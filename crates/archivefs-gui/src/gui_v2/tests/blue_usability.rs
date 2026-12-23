@@ -547,6 +547,14 @@ fn all_that_wait_for_a_system_are_used_from_the_top_of_the_page() {
         let page = text(output);
         page.iter().filter(|one| one.contains(words)).count()
     };
+    while seen(&frame(&context, &mut app, DAT_WINDOW), "Use all 60").is_none() {
+        assert!(std::time::Instant::now() < deadline, "no button");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // What the press does is said beside it, not only when pointed at.
+    let output = settled(&context, &mut app);
+    let does = "No game is moved, renamed or changed, and Undo takes it back.";
+    assert_eq!(said(&output, does), 1, "{:#?}", text(&output));
     let output = click_at_the_top(&mut app, "Use all 60");
     let used = "60 catalogues are now used for the system named in them.";
     assert_eq!(said(&output, used), 1, "{:#?}", text(&output));

@@ -344,13 +344,7 @@ fn show_need(
             } else {
                 step.label()
             };
-            let mut button = widgets::action_button(ui, label, style, true);
-            if matches!(step, Step::UseForNamedSystems { .. }) {
-                button = button.on_hover_text(
-                    "Each is used for the system it names. No game is moved, renamed or changed, and you can undo it for all of them.",
-                );
-            }
-            let clicked = button.clicked();
+            let clicked = widgets::action_button(ui, label, style, true).clicked();
             match step {
                 Step::FindFile { id, name } => {
                     if let Some(path) = crate::ui::picker::Dialog::new()
@@ -387,6 +381,11 @@ fn show_need(
             }
         }
     });
+    if matches!(need.step, Step::UseForNamedSystems { .. }) {
+        ui.weak(
+            "Each is used for the system it names; \u{201c}Review these lists\u{201d} shows which. No game is moved, renamed or changed, and Undo takes it back.",
+        );
+    }
     if let Step::RemoveOldEntries { folder, .. } = &need.step
         && state.removing.as_ref() == Some(folder)
     {
