@@ -195,6 +195,11 @@ impl Drop for UpgradeLock {
     }
 }
 
+/// Part of the refusal of [`UpgradeLock::acquire_existing_waiting`] when
+/// another holder did not let go in time.
+pub(super) const STILL_RUNNING: &str =
+    "is already running; refusing to inspect its intermediate schema";
+
 impl UpgradeLock {
     #[cfg(test)]
     pub(super) fn duplicate_for_test(&self) -> File {
@@ -257,7 +262,7 @@ impl UpgradeLock {
                 }
                 Err(fs::TryLockError::WouldBlock) => {
                     return Err(db_error(format!(
-                        "another upgrade or creation of {} is already running; refusing to inspect its intermediate schema. Nothing was changed.",
+                        "another upgrade or creation of {} {STILL_RUNNING}. Nothing was changed.",
                         database_path.display()
                     )));
                 }

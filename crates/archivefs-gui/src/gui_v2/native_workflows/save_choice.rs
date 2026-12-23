@@ -229,6 +229,7 @@ impl NativeWorkflows {
             self.pending_play = None;
             self.pending_on_card = false;
             self.play_asked = None;
+            self.play_shown_firmware = None;
             return;
         }
         if let Some(answer) = answer {

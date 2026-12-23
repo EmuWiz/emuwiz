@@ -25,11 +25,6 @@ use std::sync::atomic::AtomicBool;
 pub(super) const TITLE: &str = "Comparing ZIPs with loose files";
 const CHECKSUM_TITLE: &str = "Calculating missing checksums";
 
-/// Jobs that run beside the other commands instead of in turn.
-pub(super) fn runs_beside(title: &str) -> bool {
-    title == TITLE || title == CHECKSUM_TITLE
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Show {
     #[default]
