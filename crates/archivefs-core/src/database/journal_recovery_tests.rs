@@ -612,8 +612,8 @@ fn review_a_cut_short_database_ends_untouched_or_exactly_recovered() {
 // ---- Classification, listing and undo (guided repair in Blue) --------------
 
 use super::journal_recovery::{
-    InterruptedWrite, UNDO_STOP_AFTER_JOURNAL, changed_since_journal_recovery, interrupted_write,
-    journal_recoveries, library_database_open_by, undo_journal_recovery,
+    InterruptedWrite, UNDO_OUTSIDER, UNDO_STOP, UndoStop, changed_since_journal_recovery,
+    interrupted_write, journal_recoveries, library_database_open_by, undo_journal_recovery,
 };
 
 #[test]
@@ -817,9 +817,9 @@ fn an_undo_cut_off_after_the_journal_went_back_is_finished_by_undoing_again() {
     let originals = library_files(temp.path());
     let prepared = prepare_journal_recovery(&database).unwrap();
     apply_journal_recovery(&database, &prepared.recovery_dir).unwrap();
-    UNDO_STOP_AFTER_JOURNAL.with(|stop| stop.set(true));
+    UNDO_STOP.set(Some(UndoStop::JournalBack));
     let stopped = undo_journal_recovery(&database, &prepared.recovery_dir);
-    UNDO_STOP_AFTER_JOURNAL.with(|stop| stop.set(false));
+    UNDO_STOP.set(None);
     assert!(stopped.is_err());
     let receipt = read_journal_recovery_receipt(&prepared.recovery_dir).unwrap();
     assert_eq!(receipt.state, JournalRecoveryState::Undoing);
@@ -1065,9 +1065,9 @@ fn an_undo_that_was_cut_off_is_found_and_finishes() {
     let originals = library_files(temp.path());
     let receipt = prepare_journal_recovery(&database).unwrap();
     apply_journal_recovery(&database, &receipt.recovery_dir).unwrap();
-    super::journal_recovery::UNDO_STOP_AFTER_JOURNAL.set(true);
+    UNDO_STOP.set(Some(UndoStop::JournalBack));
     assert!(undo_journal_recovery(&database, &receipt.recovery_dir).is_err());
-    super::journal_recovery::UNDO_STOP_AFTER_JOURNAL.set(false);
+    UNDO_STOP.set(None);
     let found = cut_off_journal_recovery(&database).unwrap().unwrap();
     assert_eq!(found.state, JournalRecoveryState::Undoing);
     undo_journal_recovery(&database, &found.recovery_dir).unwrap();
@@ -1106,6 +1106,8 @@ fn copies_need_room_with_a_reserve_and_so_does_undo() {
     let error = check_journal_recovery(&database, "build-1", false).unwrap_err();
     assert!(error.to_string().contains(RECOVERY_NEEDS_ROOM), "{error}");
     assert_eq!(recovery_folder_count(temp.path()), 0);
+    // A person who asks is not held to what an automatic check leaves free.
+    ready(check_journal_recovery(&database, "build-1", true).unwrap());
     // A person's own command keeps the smaller reserve.
     let receipt = prepare_journal_recovery(&database).unwrap();
     apply_journal_recovery(&database, &receipt.recovery_dir).unwrap();
@@ -1154,4 +1156,135 @@ fn a_writer_at_work_is_never_taken_for_an_abandoned_journal() {
     drop(writer);
     let cut_off = interrupted_library(&temp.path().join("other"), true);
     assert!(super::journal_state::abandoned_journal(&cut_off).is_some());
+}
+
+/// A repaired library, its interrupted original and the recovery folder.
+fn repaired(dir: &Path) -> (PathBuf, Vec<(String, Vec<u8>)>, PathBuf) {
+    let database = interrupted_library(dir, true);
+    let originals = library_files(dir);
+    let receipt = prepare_journal_recovery(&database).unwrap();
+    apply_journal_recovery(&database, &receipt.recovery_dir).unwrap();
+    (database, originals, receipt.recovery_dir)
+}
+
+/// Wherever an undo is cut off, the library is whole, or refused; never the
+/// half-saved one opened as if it were whole. Undoing again finishes.
+#[test]
+fn an_undo_cut_off_anywhere_never_leaves_a_half_saved_library_that_opens() {
+    for (stop, opens) in [
+        (UndoStop::Staged, true),
+        (UndoStop::Recorded, true),
+        (UndoStop::JournalBack, false),
+        (UndoStop::BothBack, false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (database, originals, folder) = repaired(temp.path());
+        // What a kill during an earlier undo leaves is no obstacle.
+        fs::write(folder.join("undo-ready-database"), b"part").unwrap();
+        UNDO_STOP.set(Some(stop));
+        assert!(undo_journal_recovery(&database, &folder).is_err());
+        UNDO_STOP.set(None);
+        assert_eq!(
+            Database::open_read_only(&database).is_ok(),
+            opens,
+            "{stop:?}"
+        );
+        if opens {
+            assert_eq!(committed_rows(&database), ROWS as i64, "{stop:?}");
+        } else {
+            assert_eq!(
+                cut_off_journal_recovery(&database)
+                    .unwrap()
+                    .unwrap()
+                    .recovery_dir,
+                folder
+            );
+        }
+        undo_journal_recovery(&database, &folder).unwrap();
+        assert_eq!(library_files(temp.path()), originals, "{stop:?}");
+        assert!(!folder.join("undo-ready-database").exists());
+        assert!(!folder.join("undo-ready-journal").exists());
+    }
+}
+
+/// The interrupted database is back but its journal is gone: it looks whole
+/// to SQLite. EmuWiz refuses it in every way of opening and finishes the undo.
+#[test]
+fn the_interrupted_library_without_its_journal_is_refused_and_finished() {
+    let temp = tempfile::tempdir().unwrap();
+    let (database, originals, folder) = repaired(temp.path());
+    UNDO_STOP.set(Some(UndoStop::BothBack));
+    assert!(undo_journal_recovery(&database, &folder).is_err());
+    UNDO_STOP.set(None);
+    fs::remove_file(journal_of(&database)).unwrap();
+    for error in [
+        Database::open_read_only(&database).err().unwrap(),
+        Database::open_existing(&database).err().unwrap(),
+        Database::open_or_create(&database).err().unwrap(),
+    ] {
+        assert!(error.to_string().contains("undoing the repair"), "{error}");
+    }
+    let found = cut_off_journal_recovery(&database).unwrap().unwrap();
+    assert_eq!(found.recovery_dir, folder);
+    let undone = undo_journal_recovery(&database, &folder).unwrap();
+    assert_eq!(undone.state, JournalRecoveryState::Undone);
+    assert_eq!(library_files(temp.path()), originals);
+    // And it can be repaired again; the old note is in nobody's way.
+    let again = prepare_journal_recovery(&database).unwrap();
+    apply_journal_recovery(&database, &again.recovery_dir).unwrap();
+    assert_eq!(committed_rows(&database), ROWS as i64);
+}
+
+/// Another program opens the library between the two steps: SQLite rolls the
+/// journal back on the file that is about to go, and removes it.
+#[test]
+fn a_program_that_opens_the_library_during_the_undo_does_not_take_the_journal() {
+    fn open(database: &Path) {
+        let connection = Connection::open(database).unwrap();
+        connection
+            .query_row("SELECT COUNT(*) FROM archives", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        drop(connection);
+        assert!(!journal_of(database).exists(), "the journal was not taken");
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (database, originals, folder) = repaired(temp.path());
+    UNDO_OUTSIDER.set(Some((UndoStop::JournalBack, open)));
+    let undone = undo_journal_recovery(&database, &folder);
+    UNDO_OUTSIDER.set(None);
+    assert_eq!(undone.unwrap().state, JournalRecoveryState::Undone);
+    assert_eq!(library_files(temp.path()), originals);
+}
+
+/// Somebody changes the library while the files are made ready: the undo
+/// has not started, and nothing of it is left behind.
+#[test]
+fn a_library_changed_while_the_undo_is_made_ready_is_left_alone() {
+    fn change(database: &Path) {
+        let connection = Connection::open(database).unwrap();
+        connection
+            .execute_batch("UPDATE archives SET normalized_name = 'changed meanwhile'")
+            .unwrap();
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (database, _, folder) = repaired(temp.path());
+    UNDO_OUTSIDER.set(Some((UndoStop::Staged, change)));
+    let refused = undo_journal_recovery(&database, &folder);
+    UNDO_OUTSIDER.set(None);
+    let error = refused.unwrap_err().to_string();
+    assert!(error.contains("Nothing was changed"), "{error}");
+    assert_eq!(
+        read_journal_recovery_receipt(&folder).unwrap().state,
+        JournalRecoveryState::Applied
+    );
+    assert!(Database::open_read_only(&database).is_ok());
+    let left: Vec<_> = fs::read_dir(&folder)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("undo"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }

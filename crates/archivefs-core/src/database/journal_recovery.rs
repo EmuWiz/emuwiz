@@ -108,6 +108,30 @@ pub struct JournalRecoveryUndo {
     pub set_aside_journal: Option<PreservedFile>,
     /// Whether the library had changed since the recovery was applied.
     pub changed_since_recovery: bool,
+    /// The very file this undo puts in the library's place, which must never
+    /// be opened without its journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed_database: Option<PlacedFile>,
+}
+
+/// One file on this computer, recognised without reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacedFile {
+    pub device: u64,
+    pub inode: u64,
+    pub bytes: u64,
+    pub modified: (i64, i64),
+}
+
+impl From<Stamp> for PlacedFile {
+    fn from(stamp: Stamp) -> Self {
+        Self {
+            device: stamp.device,
+            inode: stamp.inode,
+            bytes: stamp.len,
+            modified: stamp.mtime,
+        }
+    }
 }
 
 /// The preserved pair whose recovered copy did not pass its check.
@@ -736,7 +760,44 @@ pub fn check_journal_recovery(
         }
     }
     let library = fs::symlink_metadata(database_path).map_or(0, |metadata| metadata.len());
-    prepare_locked(database_path, build, AUTOMATIC_RESERVE.max(library))
+    let reserve = if asked {
+        RESERVE
+    } else {
+        AUTOMATIC_RESERVE.max(library)
+    };
+    prepare_locked(database_path, build, reserve)
+}
+
+/// The undo that put the half-saved library back but whose journal is gone:
+/// another program opened the library between the two steps, or the computer
+/// stopped there. Such a library must not be opened, because without its
+/// journal it looks whole. Reads receipts and file facts only, never the
+/// library itself, so no lock on it is disturbed.
+fn half_undone(database_path: &Path) -> Option<JournalRecoveryReceipt> {
+    let live = PlacedFile::from(stamp(database_path).ok()?);
+    let found = journal_recoveries(database_path)
+        .into_iter()
+        .find(|receipt| {
+            receipt.state == JournalRecoveryState::Undoing
+                && receipt.undo.as_ref().is_some_and(|undo| {
+                    undo.placed_database == Some(live)
+                        && undo.set_aside_database != receipt.database
+                })
+        })?;
+    let journal = journal_state::rollback_journal_state(database_path);
+    (!matches!(journal, Ok(RollbackJournalState::LiveHeader { .. }))).then_some(found)
+}
+
+/// Refuses to open a library that an undo left without its journal.
+pub(super) fn refuse_half_undone(database_path: &Path) -> Result<()> {
+    match half_undone(database_path) {
+        None => Ok(()),
+        Some(receipt) => Err(refuse(format!(
+            "undoing the repair of this library was interrupted, and it must be finished before \
+             the library can be opened. The recovery folder is {}. Nothing was changed.",
+            receipt.recovery_dir.display()
+        ))),
+    }
 }
 
 /// Recovery folders newer than the last finished check that hold neither a
@@ -766,6 +827,9 @@ fn left_unfinished(database_path: &Path) -> Vec<PathBuf> {
 /// not one: a later cut-off write needs a check of its own. Only reads.
 pub fn cut_off_journal_recovery(database_path: &Path) -> Result<Option<JournalRecoveryReceipt>> {
     let _lock = UpgradeLock::acquire_waiting(database_path, LOCK_WAIT)?;
+    if let Some(receipt) = half_undone(database_path) {
+        return Ok(Some(receipt));
+    }
     let started: Vec<_> = journal_recoveries(database_path)
         .into_iter()
         .rev()
@@ -1335,60 +1399,140 @@ thread_local! {
     /// failing drive would make it.
     pub(super) static CHECK_TROUBLE: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
-    /// Test-only fault: stop an undo after the journal is back but before
-    /// the database is, as a kill at that moment would.
-    pub(super) static UNDO_STOP_AFTER_JOURNAL: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
+    /// Test-only fault: stop an undo at this point, as a kill would.
+    pub(super) static UNDO_STOP: std::cell::Cell<Option<UndoStop>> =
+        const { std::cell::Cell::new(None) };
+    /// Test-only: what another program does to the library at that point.
+    pub(super) static UNDO_OUTSIDER: std::cell::Cell<Option<(UndoStop, fn(&Path))>> =
+        const { std::cell::Cell::new(None) };
 }
 
-/// Copies `source` to a new staging file beside `target`, checks it is
-/// `expected`, and renames it over `target`. The staging file is removed
-/// again if anything before the rename fails; `target` is only ever
-/// replaced whole.
-fn put_back(source: &Path, target: &Path, expected: &PreservedFile) -> Result<()> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| refuse("the library database path has no parent folder"))?;
-    let name = target
-        .file_name()
-        .ok_or_else(|| refuse("the library database path has no file name"))?
-        .to_string_lossy()
-        .into_owned();
-    let mut attempt = 0_u32;
-    let staged = loop {
-        let candidate = parent.join(format!(".{name}.undo-{}-{attempt}", std::process::id()));
-        if fs::symlink_metadata(&candidate).is_err() {
-            break candidate;
+/// The points at which an undo can be cut off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UndoStop {
+    /// Both files are ready; nothing is written down or replaced.
+    Staged,
+    /// Written down; nothing is replaced.
+    Recorded,
+    /// The journal is back, the database is not.
+    JournalBack,
+    /// Both are back; that is not written down yet.
+    BothBack,
+}
+
+fn undo_reached(point: UndoStop, database_path: &Path) -> Result<()> {
+    #[cfg(test)]
+    {
+        if let Some((at, outsider)) = UNDO_OUTSIDER.get()
+            && at == point
+        {
+            outsider(database_path);
         }
-        attempt += 1;
-        if attempt > 1000 {
-            return Err(refuse("could not choose a staging name beside the library"));
+        if UNDO_STOP.get() == Some(point) {
+            return Err(refuse(format!("test fault: stopped at {point:?}")));
         }
-    };
-    let copied = copy_new(source, &staged);
-    let result = match copied {
-        Ok(copy) if &copy == expected => fs::rename(&staged, target).map_err(|error| {
-            refuse(format!(
-                "could not put {} back in place: {error}",
-                target.display()
-            ))
-        }),
-        Ok(_) => Err(refuse(format!(
+    }
+    let _ = (point, database_path);
+    Ok(())
+}
+
+/// Files an undo made and still has to answer for: removed again when it
+/// ends before they are needed.
+#[derive(Default)]
+struct Unneeded {
+    files: Vec<PathBuf>,
+    folder: Option<PathBuf>,
+}
+
+impl Unneeded {
+    fn keep(&mut self) {
+        self.files.clear();
+        self.folder = None;
+    }
+}
+
+impl Drop for Unneeded {
+    fn drop(&mut self) {
+        for file in &self.files {
+            let _ = fs::remove_file(file);
+        }
+        if let Some(folder) = &self.folder {
+            let _ = fs::remove_dir(folder);
+        }
+    }
+}
+
+/// Copies `source` to `staged`, a name of its own inside the recovery folder
+/// (the same drive as the library), and checks it is `expected`. What an
+/// undo that was cut off left under that name is replaced.
+fn stage(
+    source: &Path,
+    staged: &Path,
+    expected: &PreservedFile,
+    unneeded: &mut Unneeded,
+) -> Result<()> {
+    match fs::remove_file(staged) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(refuse(format!(
+                "could not replace {}: {error}",
+                staged.display()
+            )));
+        }
+    }
+    unneeded.files.push(staged.to_path_buf());
+    if &copy_new(source, staged)? != expected {
+        return Err(refuse(format!(
             "the safety copy {} read back differently while it was being put back",
             source.display()
-        ))),
-        Err(error) => Err(error),
-    };
-    if result.is_err() {
-        // Only the staging file this call created; never the target.
-        let _ = fs::remove_file(&staged);
+        )));
     }
-    result
+    Ok(())
+}
+
+fn swap_in(staged: &Path, target: &Path) -> Result<()> {
+    fs::rename(staged, target).map_err(|error| {
+        refuse(format!(
+            "could not put {} back in place: {error}",
+            target.display()
+        ))
+    })
+}
+
+/// Refuses while any program, this one included, has the library open.
+fn require_not_open(database_path: &Path) -> Result<()> {
+    let holders = library_database_open_by(database_path)?;
+    if !journal_state::sqlite_write_lock_held(database_path)?
+        && !journal_state::own_process_holds_lock(database_path)?
+        && holders.is_empty()
+    {
+        return Ok(());
+    }
+    Err(refuse(format!(
+        "the library database is open in a running program{}. Close every EmuWiz window and \
+         process and try again. Nothing was changed.",
+        if holders.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (process {})",
+                holders
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    )))
 }
 
 /// Why Undo is refused once the library has changed since the repair.
 pub const UNDO_REFUSED_CHANGED_SINCE_REPAIR: &str = "the library has changed since the repair, so Undo would lose those changes. Nothing was \
      changed.";
+
+const CHANGED_MEANWHILE: &str = "the library changed while the undo was being made ready, so something is still using it. \
+     Nothing was changed.";
 
 /// Whether the library database is no longer the repaired copy this
 /// receipt recorded: something was saved to it after the repair. Undo of
@@ -1404,8 +1548,11 @@ pub fn changed_since_journal_recovery(
 /// preserved database and journal from `original/`, byte for byte. The
 /// library as it is now is first copied into a new folder inside the
 /// recovery folder and recorded in the receipt, so nothing is lost. The
-/// journal goes back before the database, so an interruption never leaves
-/// the interrupted database without its journal; undoing again finishes.
+/// two files are made ready first and then take their places directly after
+/// each other, the journal first: a stop in between leaves the repaired
+/// database beside the journal, which SQLite rolls back to the same repaired
+/// database. Should the interrupted database ever end up without its journal,
+/// no EmuWiz opens it ([`refuse_half_undone`]). Undoing again finishes.
 ///
 /// Afterwards EmuWiz refuses to open the library again until it is
 /// recovered (a new recovery). Refuses while any process, this one
@@ -1452,28 +1599,7 @@ pub fn undo_journal_recovery(
         ));
     }
     let journal_path = sidecar(database_path, "-journal");
-    let holders = library_database_open_by(database_path)?;
-    if journal_state::sqlite_write_lock_held(database_path)?
-        || journal_state::own_process_holds_lock(database_path)?
-        || !holders.is_empty()
-    {
-        return Err(refuse(format!(
-            "the library database is open in a running program{}. Close every EmuWiz window and \
-             process and try again. Nothing was changed.",
-            if holders.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " (process {})",
-                    holders
-                        .iter()
-                        .map(u32::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            }
-        )));
-    }
+    require_not_open(database_path)?;
     let file_name = database_path
         .file_name()
         .ok_or_else(|| refuse("the library database path has no file name"))?
@@ -1491,6 +1617,14 @@ pub fn undo_journal_recovery(
              be put back. Nothing was changed.",
         ));
     }
+    let live_stamps = || -> Result<_> {
+        let journal = match fs::symlink_metadata(&journal_path) {
+            Ok(_) => Some(stamp(&journal_path)?),
+            Err(_) => None,
+        };
+        Ok((stamp(database_path)?, journal))
+    };
+    let before = live_stamps()?;
     let live_database = hash_file(database_path)?;
     let live_journal = match journal_state::rollback_journal_state(database_path)? {
         RollbackJournalState::Absent => None,
@@ -1507,8 +1641,8 @@ pub fn undo_journal_recovery(
         }
     };
 
-    // The library as it is now is set aside, and each original is staged
-    // beside the library before it replaces anything.
+    // The library as it is now is set aside, and both originals are made
+    // ready before anything is replaced.
     let set_aside = if receipt.state == JournalRecoveryState::Applied {
         live_database.bytes + live_journal.as_ref().map_or(0, |journal| journal.bytes)
     } else {
@@ -1524,18 +1658,13 @@ pub fn undo_journal_recovery(
     }
     require_room(UNDO_NEEDS_ROOM, recovery_dir, set_aside + staged + RESERVE)?;
 
-    if receipt.state == JournalRecoveryState::Applied {
+    let was_applied = receipt.state == JournalRecoveryState::Applied;
+    let mut set_aside_files = Unneeded::default();
+    if was_applied {
         // Undo puts back the library as it was before the repair. Anything
         // saved since the repair (a scan, a rename, corrections) would leave
         // the library silently, so Undo is offered only while the library is
         // still exactly the repaired copy (checked above).
-        let before = (
-            stamp(database_path)?,
-            live_journal
-                .as_ref()
-                .map(|_| stamp(&journal_path))
-                .transpose()?,
-        );
         let started_at = now_utc_string();
         let mut attempt = 0_u32;
         let set_aside_dir = loop {
@@ -1565,28 +1694,19 @@ pub fn undo_journal_recovery(
                 }
             }
         };
+        set_aside_files.files = vec![
+            set_aside_dir.join(&file_name),
+            set_aside_dir.join(&journal_name),
+        ];
+        set_aside_files.folder = Some(set_aside_dir.clone());
         let set_aside_database = copy_new(database_path, &set_aside_dir.join(&file_name))?;
         let set_aside_journal = live_journal
             .as_ref()
             .map(|_| copy_new(&journal_path, &set_aside_dir.join(&journal_name)))
             .transpose()?;
         sync_dir(&set_aside_dir)?;
-        let after = (
-            stamp(database_path)?,
-            live_journal
-                .as_ref()
-                .map(|_| stamp(&journal_path))
-                .transpose()?,
-        );
-        if before != after
-            || set_aside_database != live_database
-            || set_aside_journal != live_journal
-        {
-            return Err(refuse(format!(
-                "the library changed while it was being set aside in {}, so something is still \
-                 using it. Nothing was changed.",
-                set_aside_dir.display()
-            )));
+        if set_aside_database != live_database || set_aside_journal != live_journal {
+            return Err(refuse(CHANGED_MEANWHILE));
         }
         receipt.undo = Some(JournalRecoveryUndo {
             started_at,
@@ -1595,20 +1715,18 @@ pub fn undo_journal_recovery(
             changed_since_recovery: set_aside_database != receipt.recovered,
             set_aside_database,
             set_aside_journal,
+            placed_database: None,
         });
-        receipt.state = JournalRecoveryState::Undoing;
-        write_receipt(&receipt)?;
     } else {
-        // An undo that was cut off: each live file is either what it set
-        // aside or already the preserved original.
+        // An undo that was cut off: the live database is either what it set
+        // aside or already the preserved original. A journal with a live
+        // header is the preserved one (checked above); any other holds nothing.
         let undo = receipt.undo.as_ref().ok_or_else(|| {
             refuse("the recovery receipt says an undo started but has no record of it")
         })?;
         let database_known =
             live_database == undo.set_aside_database || live_database == receipt.database;
-        let journal_known = live_journal == undo.set_aside_journal
-            || live_journal.as_ref() == Some(&receipt.journal);
-        if !database_known || !journal_known {
+        if !database_known {
             return Err(refuse(
                 "the library is neither what the interrupted undo set aside nor the safety copy, \
                  so something else changed it. Nothing was changed.",
@@ -1616,21 +1734,81 @@ pub fn undo_journal_recovery(
         }
     }
 
-    if live_journal.as_ref() != Some(&receipt.journal) {
-        put_back(&original_journal, &journal_path, &receipt.journal)?;
-        // Make the restored journal durable before the database is replaced:
-        // a power cut between the two renames must never leave the old
-        // database's replacement on disk without its journal.
-        if let Some(parent) = journal_path.parent() {
-            sync_dir(parent)?;
+    let mut staged_files = Unneeded::default();
+    let staged_journal = recovery_dir.join("undo-ready-journal");
+    let staged_database = recovery_dir.join("undo-ready-database");
+    let journal_missing = live_journal.as_ref() != Some(&receipt.journal);
+    let database_missing = live_database != receipt.database;
+    if journal_missing {
+        stage(
+            &original_journal,
+            &staged_journal,
+            &receipt.journal,
+            &mut staged_files,
+        )?;
+    }
+    if database_missing {
+        stage(
+            &original_database,
+            &staged_database,
+            &receipt.database,
+            &mut staged_files,
+        )?;
+    }
+    undo_reached(UndoStop::Staged, database_path)?;
+    // Making them ready took a while: nobody may have come to the library.
+    if live_stamps()? != before {
+        return Err(refuse(CHANGED_MEANWHILE));
+    }
+    require_not_open(database_path)?;
+    let placed = stamp(if database_missing {
+        &staged_database
+    } else {
+        database_path
+    })?;
+    let applied_receipt = was_applied.then(|| JournalRecoveryReceipt {
+        undo: None,
+        ..receipt.clone()
+    });
+    if let Some(undo) = receipt.undo.as_mut() {
+        undo.placed_database = Some(placed.into());
+    }
+    receipt.state = JournalRecoveryState::Undoing;
+    write_receipt(&receipt)?;
+    if let Err(error) = require_not_open(database_path) {
+        // Nothing is replaced yet, so the undo has not started after all.
+        if let Some(applied) = applied_receipt
+            && let Err(unwritten) = write_receipt(&applied)
+        {
+            set_aside_files.keep();
+            return Err(unwritten);
         }
+        return Err(error);
     }
-    #[cfg(test)]
-    if UNDO_STOP_AFTER_JOURNAL.with(std::cell::Cell::get) {
-        return Err(refuse("test fault: stopped after the journal was put back"));
+    set_aside_files.keep();
+    undo_reached(UndoStop::Recorded, database_path)?;
+    if journal_missing {
+        swap_in(&staged_journal, &journal_path)?;
     }
-    if live_database != receipt.database {
-        put_back(&original_database, database_path, &receipt.database)?;
+    undo_reached(UndoStop::JournalBack, database_path)?;
+    if database_missing {
+        swap_in(&staged_database, database_path)?;
+    }
+    undo_reached(UndoStop::BothBack, database_path)?;
+    // A program that opened the library between those two steps has rolled
+    // the journal back on the file that is gone now, and removed it.
+    if !matches!(
+        journal_state::rollback_journal_state(database_path)?,
+        RollbackJournalState::LiveHeader { .. }
+    ) && PlacedFile::from(stamp(database_path)?) == PlacedFile::from(placed)
+    {
+        stage(
+            &original_journal,
+            &staged_journal,
+            &receipt.journal,
+            &mut staged_files,
+        )?;
+        swap_in(&staged_journal, &journal_path)?;
     }
     if let Some(parent) = database_path.parent() {
         sync_dir(parent)?;

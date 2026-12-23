@@ -252,9 +252,12 @@ impl LibraryRepair {
         if self.context.is_none() || self.working() {
             return;
         }
-        if matches!(self.phase(), Phase::Stopped(_) | Phase::Needed(_)) {
+        if matches!(self.phase(), Phase::Stopped(_) | Phase::Needed(_))
+            || self.holds_automatic_changes()
+        {
             // Keep what the person is reading; Retry on it checks again, and
-            // the repair itself checks everything once more.
+            // the repair itself checks everything once more. A repair that
+            // can still be undone stays so when the load after it fails.
             return;
         }
         let Some(database) = self.database() else {
@@ -396,6 +399,7 @@ impl LibraryRepair {
                             ..Failure::default()
                         }));
                         self.undoing = None;
+                        self.tell_workers();
                     }
                     break;
                 }
@@ -537,8 +541,13 @@ fn check(database: &Path, asked: bool, cut_off_found: &dyn Fn()) -> Phase {
         Ok(InterruptedWrite::WriterActive) => {
             Phase::StillSaving(crate::library_busy::write_lock_holder(database).map(Holder::of))
         }
-        // Not ours: the plain load-failure panel speaks.
-        Ok(InterruptedWrite::None) | Err(_) => Phase::Idle,
+        // An undo that lost the journal on its way leaves no cut-off change
+        // to see. Anything else is not ours: the load-failure panel speaks.
+        Ok(InterruptedWrite::None) => match cut_off(database) {
+            Ok(Some(offer)) => Phase::Needed(offer),
+            Ok(None) | Err(_) => Phase::Idle,
+        },
+        Err(_) => Phase::Idle,
     }
 }
 
@@ -825,14 +834,9 @@ fn no_room_to_undo_text(technical: &str) -> String {
 }
 
 fn left_unfinished_text(folders: &[PathBuf]) -> String {
-    let listed: Vec<String> = folders
-        .iter()
-        .map(|folder| folder.display().to_string())
-        .collect();
     format!(
-        "Your library needs a repair, and EmuWiz first tries it on a copy. That was cut off {} times, for example because EmuWiz was closed, and each time an unfinished copy was left behind. So that your drive does not fill up, EmuWiz has not started another copy by itself. Nothing in your library was changed.\n\nPress {CHECK_AGAIN} and leave EmuWiz open until it has finished. The unfinished copies are not needed for the repair, and EmuWiz does not delete them. They are in:\n{}",
-        folders.len(),
-        listed.join("\n")
+        "Your library needs a repair, and EmuWiz first tries it on a copy. That was cut off {} times, for example because EmuWiz was closed, and each time an unfinished copy was left behind. So that your drive does not fill up, EmuWiz has not started another copy by itself. Nothing in your library was changed.\n\nPress {CHECK_AGAIN} and leave EmuWiz open until it has finished. The unfinished copies are not needed for the repair, and EmuWiz does not delete them. Technical details says where they are.",
+        folders.len()
     )
 }
 
@@ -921,7 +925,14 @@ fn undone_notice(receipt: &JournalRecoveryReceipt) -> String {
 
 fn technical_of(phase: &Phase) -> Option<String> {
     match phase {
-        Phase::Stopped(failure) => Some(failure.technical.to_string()),
+        Phase::Stopped(failure) => {
+            let mut lines = vec![failure.technical.to_string()];
+            if let Some(left) = &failure.left_unfinished {
+                lines.push("Unfinished copies:".into());
+                lines.extend(left.folders.iter().map(|dir| dir.display().to_string()));
+            }
+            Some(lines.join("\n"))
+        }
         Phase::Repaired(repaired) | Phase::ConfirmUndo(repaired) => {
             let receipt = &repaired.receipt;
             Some(format!(
@@ -945,12 +956,15 @@ fn technical_of(phase: &Phase) -> Option<String> {
 /// since the repair) is not retried: trying again would be refused again,
 /// so it closes the card and the library stays as it is. A repair that did
 /// not work on the copy, or a check that keeps being cut off, is only tried
-/// again when the person says so.
+/// again when the person says so. A person who asks for the repair with little
+/// free space is not held to what the check by itself leaves free.
 fn stopped_action(failure: &Failure) -> Option<(&'static str, Choice)> {
     if failure.changed_since_repair {
         Some((DONE, Choice::Dismiss))
     } else if failure.copy_failed || failure.left_unfinished.is_some() {
         Some((CHECK_AGAIN, Choice::CheckAgain))
+    } else if needs_room(failure) {
+        Some(("Try again", Choice::CheckAgain))
     } else {
         Some(("Try again", Choice::Retry))
     }
@@ -1042,11 +1056,12 @@ impl App {
                     }
                 }
                 Phase::ConfirmUndo(_) => {
-                    if primary(ui, UNDO) {
-                        choice = Some(Choice::ConfirmUndo);
-                    }
-                    if ui.button("Cancel").clicked() {
+                    // The bright button is the one that changes nothing.
+                    if primary(ui, "Cancel") {
                         choice = Some(Choice::CancelUndo);
+                    }
+                    if ui.button(UNDO).clicked() {
+                        choice = Some(Choice::ConfirmUndo);
                     }
                 }
                 Phase::Idle | Phase::StillSaving(_) | Phase::Checking(_) | Phase::Working(_) => {}

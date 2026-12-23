@@ -336,8 +336,12 @@ fn apply(path: &Path, change: Change) -> Result<Option<i64>, String> {
 /// it fails, and items still show through the rename record meanwhile.
 /// Returns whether automatic updates were paused by an untrusted record
 /// (`Some(false)` when there is no record to check); `None` when the library
-/// could not be opened, which changes nothing on screen.
-fn save_journalled_moves(path: &Path) -> Option<bool> {
+/// could not be opened, which changes nothing on screen, and while a repair
+/// of the library can still be undone: the load after "Done" saves then.
+pub(super) fn save_journalled_moves(path: &Path) -> Option<bool> {
+    if super::library_repair::holds_automatic_changes_to(path) {
+        return None;
+    }
     let Some(journals) = path
         .parent()
         .map(|dir| dir.join(archivefs_core::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY))

@@ -593,7 +593,10 @@ fn too_little_room_for_the_safety_copy_is_said_plainly() {
         .into(),
         ..Failure::default()
     };
-    assert_eq!(stopped_action(&failure), Some(("Try again", Choice::Retry)));
+    assert_eq!(
+        stopped_action(&failure),
+        Some(("Try again", Choice::CheckAgain))
+    );
     let (heading, said) = words(&Phase::Stopped(failure)).unwrap();
     assert_eq!(heading, NO_ROOM_HEADING);
     assert!(
@@ -691,8 +694,12 @@ fn closing_during_the_check_again_and_again_does_not_fill_the_drive() {
             Some((CHECK_AGAIN, Choice::CheckAgain))
         );
         let (_, said) = words(repair.phase()).unwrap();
+        assert!(said.contains("does not delete them"), "{said}");
+        let details = technical_of(repair.phase()).unwrap();
         for folder in &left {
-            assert!(said.contains(&folder.display().to_string()), "{said}");
+            let folder = folder.display().to_string();
+            assert!(!said.contains(&folder), "{said}");
+            assert!(details.contains(&folder), "{details}");
         }
         assert_eq!(recovery_folders(temp.path()).len(), 2);
         assert!(repair.retry());
@@ -860,4 +867,78 @@ fn the_undo_question_stands_alone() {
     let (heading, said) = words(repair.phase()).unwrap();
     assert_eq!(heading, CONFIRM_UNDO_HEADING);
     assert_eq!(said, CONFIRM_UNDO);
+}
+
+/// The load after the repair fails (a busy library, a read error): the card
+/// with its Undo stays, and the failed load is said beside it.
+#[test]
+fn a_failed_load_after_the_repair_keeps_the_undo() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = killed_mid_write(temp.path());
+    let interrupted = library_files(&database);
+    let context = egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    app.library_repair = LibraryRepair::pinned(&context, database.clone());
+    app.library_repair.library_unavailable();
+    settle(&mut app.library_repair);
+    app.library_repair.repair();
+    settle(&mut app.library_repair);
+    for ask in [false, true] {
+        if ask {
+            app.library_repair.ask_undo();
+        }
+        app.library_load_failed("database error: the disk could not be read");
+        assert!(!app.library_repair.working());
+        assert!(app.library_repair.holds_automatic_changes());
+        assert!(holds_automatic_changes_to(&database));
+    }
+    let output = context.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            app.show_library_failure(ui);
+        });
+    });
+    let shown = format!("{:?}", output.shapes);
+    assert!(shown.contains(CONFIRM_UNDO_HEADING));
+    assert!(shown.contains("Retry"), "the failed load is not said");
+    app.library_repair.confirm_undo();
+    assert_eq!(settle(&mut app.library_repair), Some(Finished::Reload));
+    assert_eq!(library_files(&database), interrupted);
+}
+
+/// The worker is gone without a word: nothing stays held back for it. Until
+/// then the load's own save of renamed games waits too, or Undo would be
+/// refused although nobody changed anything.
+#[test]
+fn a_repair_worker_that_vanished_holds_nothing_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = killed_mid_write(temp.path());
+    let context = egui::Context::default();
+    let mut repair = LibraryRepair::pinned(&context, database.clone());
+    repair.library_unavailable();
+    settle(&mut repair);
+    repair.repair();
+    settle(&mut repair);
+    assert!(holds_automatic_changes_to(&database));
+    fs::create_dir(
+        temp.path()
+            .join(archivefs_core::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
+    )
+    .unwrap();
+    let save = || crate::gui_v2::collections::save_journalled_moves(&database);
+    let repaired_files = library_files(&database);
+    assert_eq!(save(), None);
+    assert_eq!(library_files(&database), repaired_files);
+    repair.ask_undo();
+    let Phase::ConfirmUndo(repaired) = repair.phase().clone() else {
+        panic!("{:?}", repair.phase());
+    };
+    repair.undoing = Some(repaired);
+    repair.phase = Some(Phase::Working(Step::Undoing));
+    let (gone, job) = mpsc::channel();
+    drop(gone);
+    repair.job = Some(job);
+    repair.poll();
+    assert!(matches!(repair.phase(), Phase::Stopped(_)));
+    assert!(!holds_automatic_changes_to(&database));
+    assert!(save().is_some());
 }

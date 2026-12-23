@@ -187,7 +187,7 @@ mod journal_recovery_tests;
 mod journal_state;
 pub use journal_recovery::{
     InterruptedWrite, JournalRecoveryCheck, JournalRecoveryReceipt, JournalRecoveryState,
-    JournalRecoveryUndo, PreservedFile, RECOVERY_NEEDS_ROOM, UNDO_NEEDS_ROOM,
+    JournalRecoveryUndo, PlacedFile, PreservedFile, RECOVERY_NEEDS_ROOM, UNDO_NEEDS_ROOM,
     UNDO_REFUSED_CHANGED_SINCE_REPAIR, apply_journal_recovery, changed_since_journal_recovery,
     check_journal_recovery, cut_off_journal_recovery, interrupted_write, journal_recoveries,
     library_database_open_by, own_processes_not_inspectable, prepare_journal_recovery,
@@ -3580,6 +3580,7 @@ fn open_connection_with(path: &Path, create: bool) -> Result<Connection> {
 }
 
 fn open_read_only_connection(path: &Path) -> Result<Connection> {
+    journal_recovery::refuse_half_undone(path)?;
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY

@@ -159,7 +159,10 @@ impl App {
         let retained = self.loaded;
         if self.library_repair.takes_over_failure() {
             self.show_library_repair(ui);
-            return !retained;
+            // A finished repair does not explain a load that failed after it.
+            if !self.library_repair.holds_automatic_changes() {
+                return !retained;
+            }
         }
         let mut choice = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
