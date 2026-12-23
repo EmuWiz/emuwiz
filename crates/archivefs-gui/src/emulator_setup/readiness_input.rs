@@ -113,22 +113,23 @@ fn xemu_profile_inputs(
     Option<String>,
 ) {
     let discovery = archivefs_core::patch_manager::discover_xemu_profiles(roots);
-    let mut default_profile = match chosen {
-        Some(chosen) => discovery
-            .profiles
-            .iter()
-            .find(|profile| {
-                archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
-                    .is_ok_and(|binding| binding.executable == chosen)
-            })
-            .map(|profile| profile.profile_id.clone()),
-        None => None,
-    };
+    // The programs Play was told to use: the chosen one, or the older
+    // program setting, or an EmuWiz-managed copy (the roots carry them).
+    let mut pinned: Vec<std::path::PathBuf> = roots.explicit_executables.clone();
+    pinned.extend(chosen.map(std::path::Path::to_path_buf));
+    let mut default_profile = discovery
+        .profiles
+        .iter()
+        .find(|profile| {
+            archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
+                .is_ok_and(|binding| pinned.contains(&binding.executable))
+        })
+        .map(|profile| profile.profile_id.clone());
     // Nothing chosen: exactly one xemu that can start is simply used, and
     // with more than one there is no default and no preference for the
     // Flatpak (owner rule 2026-12-22): Play asks which, because each has its
     // own virtual hard drive and saves.
-    if chosen.is_none() {
+    if pinned.is_empty() {
         let mut startable = discovery.profiles.iter().filter(|profile| {
             profile.eligible
                 && archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
@@ -145,7 +146,7 @@ fn xemu_profile_inputs(
     // too: when it cannot be started, nothing else is offered in its place.
     let follows_choice = archivefs_core::emulator_install_choice::get("xemu").is_some()
         || archivefs_core::emulator_install_choice::choices_unreadable().is_some();
-    let chosen_cannot_start = chosen.is_some() && default_profile.is_none();
+    let chosen_cannot_start = !pinned.is_empty() && default_profile.is_none();
     let inputs = discovery
         .profiles
         .iter()
@@ -3786,5 +3787,80 @@ mod xemu_choice_tests {
         if startable.len() == 1 {
             assert_eq!(default.as_deref(), Some(startable[0].profile_id.as_str()));
         }
+    }
+
+    /// What every route says for one (older setting, saved choice) pair:
+    /// Play's readiness default, Play from ZIP, and the copy the drive page
+    /// and Cheat Finder follow. All four must name the same xemu.
+    fn answers(
+        roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+        setting: Option<&Path>,
+        choice: Option<&Path>,
+    ) -> (Option<String>, Option<String>, Option<String>, usize) {
+        set_in_memory_for_test(
+            "xemu",
+            choice.map(|path| Choice::Path {
+                path: path.to_path_buf(),
+            }),
+        );
+        let program = xemu_play_program(setting);
+        let roots = super::xemu_roots_on(roots.clone(), program.as_deref(), Vec::new());
+        let (inputs, default) = xemu_profile_inputs(&roots, program.as_deref());
+        let eligible = inputs.iter().filter(|input| input.eligible).count();
+        let zip = archivefs_core::launch::xemu_choice(&roots, None)
+            .ok()
+            .map(|one| one.profile_id);
+        let copy = archivefs_core::launch::play_installation::xemu_chosen_copy(&roots)
+            .and_then(Result::ok)
+            .map(|profile| profile.profile_id);
+        set_in_memory_for_test("xemu", None);
+        (default, zip, copy, eligible)
+    }
+
+    /// Both stores filled and different: the choice made in Emulator Setup
+    /// wins and the older setting never comes back over it, in Play, Play from
+    /// ZIP and the pages that follow Play's copy; with only the older setting
+    /// it counts as the choice; when the one that wins cannot start there is a
+    /// refusal and no other xemu. (Owner rule 2026-12-22, point 8.)
+    #[test]
+    fn none_old_new_and_both_give_one_answer_everywhere() {
+        let (_temp, roots, kvm) = machine();
+        let gone = PathBuf::from("/nonexistent/emuwiz-test/xemu-kvm");
+        let kvm = kvm.as_path();
+        let native = |answer: &Option<String>| {
+            answer
+                .as_deref()
+                .is_some_and(|id| id.ends_with(".local/share/xemu/xemu"))
+        };
+
+        // Only the older setting, startable: that xemu, everywhere.
+        let (default, zip, copy, _) = answers(&roots, Some(kvm), None);
+        assert!(
+            native(&default) && default == zip && zip == copy,
+            "{default:?} {zip:?} {copy:?}"
+        );
+        // Only the saved choice, startable: the same.
+        let (default, zip, copy, _) = answers(&roots, None, Some(kvm));
+        assert!(
+            native(&default) && default == zip && zip == copy,
+            "{default:?} {zip:?} {copy:?}"
+        );
+        // Both, different: the choice wins (it can start; the setting cannot).
+        let (default, zip, copy, _) = answers(&roots, Some(&gone), Some(kvm));
+        assert!(
+            native(&default) && default == zip && zip == copy,
+            "{default:?} {zip:?} {copy:?}"
+        );
+        // Both, different, the choice cannot start: a refusal in every route,
+        // never the older setting and never the other xemu.
+        let (default, zip, copy, eligible) = answers(&roots, Some(kvm), Some(&gone));
+        assert_eq!((default, zip, copy, eligible), (None, None, None, 0));
+        // Only an older setting that cannot start: a refusal too.
+        let (default, zip, copy, eligible) = answers(&roots, Some(&gone), None);
+        assert_eq!((default, zip, copy, eligible), (None, None, None, 0));
+        // Nothing at all: no choice is invented; the routes agree.
+        let (default, zip, copy, _) = answers(&roots, None, None);
+        assert_eq!(default, zip, "{default:?} {zip:?}");
+        assert_eq!(copy, None);
     }
 }

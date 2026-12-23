@@ -405,19 +405,31 @@ pub fn xemu_play_uses(
 pub fn xemu_chosen_copy(
     roots: &XemuProfileDiscoveryRoots,
 ) -> Option<Result<crate::patch_manager::XemuProfile, String>> {
-    if emulator_install_choice::get("xemu").is_none()
-        && emulator_install_choice::choices_unreadable().is_none()
-    {
+    let saved = emulator_install_choice::get("xemu").is_some()
+        || emulator_install_choice::choices_unreadable().is_some();
+    // The programs Play was told to use (the older program setting, or an
+    // EmuWiz-managed copy): a choice too when none is saved, so every route
+    // gives the same answer as Play. A saved choice always wins over them.
+    let pinned: &[PathBuf] = if saved {
+        &[]
+    } else {
+        &roots.explicit_executables
+    };
+    if !saved && pinned.is_empty() {
         return None;
     }
     let mut bound: Vec<_> = discover_xemu_profiles(roots)
         .profiles
         .into_iter()
-        .filter(|profile| resolve_xemu_native_launch_binding(profile).is_ok())
+        .filter(|profile| {
+            resolve_xemu_native_launch_binding(profile)
+                .is_ok_and(|binding| pinned.is_empty() || pinned.contains(&binding.executable))
+        })
         .collect();
     Some(match (bound.pop(), bound.is_empty()) {
         (Some(one), true) => Ok(one),
         (Some(_), false) => Err("more than one xemu matches the copy you chose".into()),
+        (None, _) if !saved => Err("the xemu set for EmuWiz can't be started".into()),
         (None, _) => Err(why_nothing_starts("xemu")),
     })
 }
