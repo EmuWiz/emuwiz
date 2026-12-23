@@ -12,6 +12,7 @@ fn nothing_found() -> confirmed_folders_page::FolderSystems {
         stopped_part_way: None,
         unsystemed: Default::default(),
         choices: Vec::new(),
+        names_undoable: 0,
         effect: None,
     }
 }

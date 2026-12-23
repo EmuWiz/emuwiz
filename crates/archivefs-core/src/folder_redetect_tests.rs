@@ -134,7 +134,7 @@ fn a_guess_from_the_path_gives_way_to_the_folder_name_and_undo_brings_it_back() 
     );
     assert_eq!(undoable(&lib.db_path), 2);
     // One Undo takes the whole look back.
-    assert_eq!(undo(&mut lib.db, &lib.db_path).unwrap(), 2);
+    assert_eq!(undo(&mut lib.db, &lib.db_path, &lib.store).unwrap(), 2);
     assert_eq!(
         lib.system_of("dragon-32-slash-64/Guess.cas"),
         Some((
@@ -163,7 +163,7 @@ fn undo_leaves_a_game_changed_since_the_look() {
     lib.db
         .set_manual_platform_for_archives(&[id], "PSX")
         .unwrap();
-    assert_eq!(undo(&mut lib.db, &lib.db_path).unwrap(), 1);
+    assert_eq!(undo(&mut lib.db, &lib.db_path, &lib.store).unwrap(), 1);
     assert_eq!(
         lib.system_of("dragon-32-slash-64/A.cas"),
         Some(("PSX".into(), "manual".into()))
@@ -186,4 +186,54 @@ fn a_folder_the_person_confirmed_is_not_looked_at_again() {
 fn the_table_version_is_stable_and_not_empty() {
     assert_eq!(table_version(), table_version());
     assert_eq!(table_version().len(), 16);
+}
+
+fn auto(lib: &mut Lib) -> Option<AutoConfirmed> {
+    confirm_named_folders(&mut lib.db, &lib.db_path, &lib.store).unwrap()
+}
+
+#[test]
+fn a_folder_named_for_its_system_is_confirmed_by_itself_and_undo_is_final() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
+    lib.game("amiga/Bees.adf", Some(("Amiga", "folder_alias")));
+    let done = auto(&mut lib).expect("a folder named amiga holding only Amiga games");
+    assert_eq!((done.folders, done.games), (1, 2));
+    assert_eq!(
+        lib.system_of("amiga/Ants.adf"),
+        Some(("Amiga".into(), "confirmed_folder".into()))
+    );
+    // Nothing more to do.
+    assert_eq!(auto(&mut lib), None);
+    // One Undo, and the person's Undo is never overridden.
+    assert_eq!(undoable(&lib.db_path), 2);
+    assert_eq!(undo(&mut lib.db, &lib.db_path, &lib.store).unwrap(), 2);
+    assert_eq!(lib.system_of("amiga/Ants.adf"), folder_alias("Amiga"));
+    assert_eq!(auto(&mut lib), None);
+    assert_eq!(lib.system_of("amiga/Ants.adf"), folder_alias("Amiga"));
+}
+
+#[test]
+fn a_game_with_stronger_evidence_stays_and_does_not_make_the_folder_ask() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
+    lib.game("amiga/Header.adf", Some(("ZX Spectrum", "header_identity")));
+    let done = auto(&mut lib).unwrap();
+    assert_eq!(done.games, 1);
+    assert_eq!(
+        lib.system_of("amiga/Header.adf"),
+        Some(("ZX Spectrum".into(), "header_identity".into()))
+    );
+}
+
+#[test]
+fn doubt_still_asks() {
+    let mut lib = Lib::new();
+    // A folder whose own name is not a system's.
+    lib.game("Collection/Ants.adf", Some(("Amiga", "folder_alias")));
+    // A system whose discs a folder name must not vouch for.
+    lib.game("xbox/Disc.iso", Some(("Xbox", "folder_alias")));
+    assert_eq!(auto(&mut lib), None);
+    assert_eq!(lib.system_of("xbox/Disc.iso"), folder_alias("Xbox"));
+    assert_eq!(lib.system_of("Collection/Ants.adf"), folder_alias("Amiga"));
 }

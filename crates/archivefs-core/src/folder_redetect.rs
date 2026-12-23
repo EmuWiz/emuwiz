@@ -23,6 +23,12 @@ const FILE_NAME: &str = "folder-name-systems.json";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Batch {
     pub items: Vec<Item>,
+    /// Folders confirmed by themselves because their own name is the system's.
+    #[serde(default)]
+    pub folders: Vec<(PathBuf, String)>,
+    /// Games those folder confirmations set.
+    #[serde(default)]
+    pub folder_games: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +44,10 @@ struct Record {
     /// The folder-name table the last look used.
     table: String,
     last: Batch,
+    /// Folders confirmed by themselves once already. Each is done at most
+    /// once, so a folder the person takes back is never confirmed again.
+    #[serde(default)]
+    auto_seen: Vec<PathBuf>,
 }
 
 fn record_path(database_path: &Path) -> PathBuf {
@@ -146,29 +156,117 @@ pub fn look_again_if_due(
                     before,
                 })
                 .collect(),
+            ..Batch::default()
         };
     }
     save(&path, &record)?;
     Ok(Some(looked))
 }
 
-/// How many games the last look set and can still be taken back.
-pub fn undoable(database_path: &Path) -> usize {
-    load(&record_path(database_path)).last.items.len()
+/// Systems whose discs share a format with another system (Xbox and Xbox 360
+/// both use XDVDFS), where a confirmed folder would vouch for a disc's
+/// identity. A folder name never does that on its own: these always ask.
+const NEVER_BY_NAME: &[&str] = &["Xbox", "Xbox360"];
+
+/// What confirming the folders whose own name is the system's did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutoConfirmed {
+    pub folders: usize,
+    pub games: usize,
 }
 
-/// Takes the last look back. A game changed since (chosen, identified or
-/// confirmed) is left as it is. Returns how many went back.
-pub fn undo(database: &mut Database, database_path: &Path) -> crate::Result<usize> {
+/// Confirms, once each, the folders whose own name is the system's name
+/// (`.../amiga` for Amiga) and where every game agrees, so they are not asked
+/// about. Confirming never changes a game that stronger evidence or the
+/// person put on another system, nor a file the system does not use, so those
+/// do not make a folder ask. A different system in a subfolder, a folder that
+/// cannot be reached now, and the systems in `NEVER_BY_NAME` still ask. The
+/// one Undo is [`undo`]; a folder taken back is never confirmed again.
+pub fn confirm_named_folders(
+    database: &mut Database,
+    database_path: &Path,
+    store: &Path,
+) -> crate::Result<Option<AutoConfirmed>> {
     let path = record_path(database_path);
     let mut record = load(&path);
+    let candidates = folders::preview(database, store)?;
+    let mut done: Vec<(PathBuf, String)> = Vec::new();
+    let mut games = 0;
+    for candidate in candidates {
+        let named_by_itself = candidate
+            .folder
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .and_then(|name| crate::platform::detect::platform_for_folder_name(&name))
+            .is_some_and(|platform| platform.id == candidate.platform);
+        if !named_by_itself
+            || candidate.games == 0
+            || candidate.mixed > 0
+            || candidate.replaced > 0
+            || NEVER_BY_NAME.contains(&candidate.platform.as_str())
+            || candidate.already_confirmed
+            || !candidate.reachable()
+            || record.auto_seen.contains(&candidate.folder)
+        {
+            continue;
+        }
+        match folders::confirm(
+            database,
+            store,
+            &[(candidate.folder.clone(), candidate.platform.clone())],
+        ) {
+            Ok(applied) if applied.inactive.is_empty() && !applied.cancelled => {
+                games += applied.confirmed;
+                record.auto_seen.push(candidate.folder.clone());
+                done.push((candidate.folder, candidate.platform));
+            }
+            Ok(_) => {}
+            Err(error) => log::warn!("a folder named for its system was not confirmed: {error}"),
+        }
+    }
+    if done.is_empty() {
+        return Ok(None);
+    }
+    let result = AutoConfirmed {
+        folders: done.len(),
+        games,
+    };
+    record.last.folders = done;
+    record.last.folder_games = games;
+    save(&path, &record)?;
+    Ok(Some(result))
+}
+
+/// How many games the last look and the last folder confirmations set, which
+/// [`undo`] can still take back.
+pub fn undoable(database_path: &Path) -> usize {
+    let last = load(&record_path(database_path)).last;
+    last.items.len() + last.folder_games
+}
+
+/// Takes the last look back, and the folders confirmed by themselves. A game
+/// changed since (chosen, identified or confirmed) is left as it is. Returns
+/// how many went back.
+pub fn undo(database: &mut Database, database_path: &Path, store: &Path) -> crate::Result<usize> {
+    let path = record_path(database_path);
+    let mut record = load(&path);
+    let mut restored = 0;
+    if !record.last.folders.is_empty() {
+        let names: Vec<PathBuf> = record
+            .last
+            .folders
+            .iter()
+            .map(|(folder, _)| folder.clone())
+            .collect();
+        restored += folders::undo(database, store, &names)?;
+    }
     let items: Vec<(i64, String, Option<(String, String)>)> = record
         .last
         .items
         .iter()
         .map(|item| (item.archive_id, item.platform.clone(), item.before.clone()))
         .collect();
-    let restored = database.restore_before_folder_names(&items)?;
+    restored += database.restore_before_folder_names(&items)?;
     record.last = Batch::default();
     save(&path, &record)?;
     Ok(restored)

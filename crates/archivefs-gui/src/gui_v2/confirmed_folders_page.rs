@@ -169,7 +169,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         FolderAction::UndoFolderNames => {
             let mut database = archivefs_core::Database::open_or_create(database_path)
                 .map_err(|error| error.to_string())?;
-            let back = archivefs_core::folder_redetect::undo(&mut database, database_path)
+            let back = archivefs_core::folder_redetect::undo(&mut database, database_path, &store)
                 .map_err(|error| error.to_string())?;
             Some(format!(
                 "Taken back for {back} game{}. They have no system again. Your game files were not changed.",
@@ -331,19 +331,35 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
 /// gives, without reading any file. A library that cannot be written to now
 /// is simply looked at again next time.
 fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
+    use archivefs_core::folder_redetect as redetect;
     let mut database = archivefs_core::Database::open_or_create(database_path).ok()?;
-    match archivefs_core::folder_redetect::look_again_if_due(&mut database, database_path, store) {
-        Ok(Some(looked)) if looked.set > 0 => Some(format!(
-            "{} game{} now have the system their folder name gives. This is a hint from the name, not identification; Undo is below. Your game files were not changed.",
+    let mut parts = Vec::new();
+    match redetect::look_again_if_due(&mut database, database_path, store) {
+        Ok(Some(looked)) if looked.set > 0 => parts.push(format!(
+            "{} game{} now have the system their folder name gives.",
             looked.set,
-            if looked.set == 1 { "" } else { "s" }
+            plural(looked.set)
         )),
-        Ok(_) => None,
-        Err(error) => {
-            log::warn!("looking at folder names again failed: {error}");
-            None
-        }
+        Ok(_) => {}
+        Err(error) => log::warn!("looking at folder names again failed: {error}"),
     }
+    match redetect::confirm_named_folders(&mut database, database_path, store) {
+        Ok(Some(done)) => parts.push(format!(
+            "{} folder{} named for their system ({} game{}) were confirmed for you.",
+            done.folders,
+            plural(done.folders),
+            done.games,
+            plural(done.games)
+        )),
+        Ok(None) => {}
+        Err(error) => log::warn!("confirming folders named for their system failed: {error}"),
+    }
+    (!parts.is_empty()).then(|| {
+        format!(
+            "{} This is a hint from the names, not identification; one Undo takes it all back, below. Your game files were not changed.",
+            parts.join(" ")
+        )
+    })
 }
 
 /// What a per-kind choice did, in plain words.
