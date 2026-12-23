@@ -467,7 +467,7 @@ impl App {
         vec![
             Figure {
                 label: "Total Games",
-                value: library(self.library.games.len()),
+                value: library(self.library.total()),
                 route: Route::BrowsePlay,
             },
             Figure {
@@ -880,7 +880,7 @@ impl App {
         else {
             // No tip applies: Mr Wizzy still says hello, so Home always has him.
             return self.loaded.then(|| WizzyLine {
-                words: friendly_greeting(self.library.games.len()),
+                words: friendly_greeting(self.library.total()),
                 action: (!self.library.games.is_empty())
                     .then_some(("Open my games", Route::BrowsePlay)),
                 pictured: true,

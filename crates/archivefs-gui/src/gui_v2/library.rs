@@ -914,6 +914,19 @@ impl Library {
     pub(super) fn has_title_twin(&self, id: i64) -> bool {
         self.title_twins.contains(&id)
     }
+    /// The number of games the person has, the same on every page: without the
+    /// ones known to be missing, which are listed only on request.
+    pub fn total(&self) -> usize {
+        let missing: usize = self.known_missing.values().sum();
+        self.games.len().saturating_sub(missing)
+    }
+    /// [`Self::total`] system by system.
+    pub(super) fn totals(&self) -> impl Iterator<Item = (&String, usize)> {
+        self.platforms.iter().map(|(name, all)| {
+            let missing = self.known_missing.get(name).copied().unwrap_or(0);
+            (name, all.saturating_sub(missing))
+        })
+    }
     /// Marks games on storage that cannot be relied on now.
     pub fn set_storage(&mut self, findings: &[FolderFinding]) {
         self.known_missing.clear();
@@ -1498,6 +1511,9 @@ mod tests {
             (0, 0, 0)
         );
         assert_eq!(listed.accounted(), listed.records);
+        // The number of games every page names is what is left of the records.
+        let kept_aside = hidden.missing_hidden + hidden.older_versions + hidden.removed_locations;
+        assert_eq!(library.total(), hidden.records - kept_aside);
         assert_eq!(listed.unreachable, 1);
         // Impossible inputs never make a line negative or break the sum.
         let odd = library.breakdown(99, 200, false);

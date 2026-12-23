@@ -91,13 +91,13 @@ impl App {
                         ui.label(match attention {
                             Some(count) => format!(
                                 "{} games · {} systems · {} need attention",
-                                super::browse_play::thousands(self.library.games.len()),
+                                super::browse_play::thousands(self.library.total()),
                                 super::browse_play::thousands(self.library.platforms.len()),
                                 super::browse_play::thousands(count)
                             ),
                             None => format!(
                                 "{} games · {} systems · checking what needs attention",
-                                super::browse_play::thousands(self.library.games.len()),
+                                super::browse_play::thousands(self.library.total()),
                                 super::browse_play::thousands(self.library.platforms.len())
                             ),
                         });
@@ -313,8 +313,7 @@ impl App {
         }
         let family = super::platform_families::selected(ui);
         let platforms: Vec<_> = library
-            .platforms
-            .iter()
+            .totals()
             .filter(|(name, _)| {
                 family.is_none_or(|family| {
                     super::platform_families::family_of(name)
@@ -340,7 +339,7 @@ impl App {
                         for (platform, count) in platforms.iter().skip(row * columns).take(columns)
                         {
                             ui.push_id(("v2_platform_card", platform.as_str()), |ui| {
-                                match self.platform_card(ui, platform, **count, width) {
+                                match self.platform_card(ui, platform, *count, width) {
                                     Some(true) => view = Some((*platform).clone()),
                                     Some(false) => check = Some((*platform).clone()),
                                     None => {}

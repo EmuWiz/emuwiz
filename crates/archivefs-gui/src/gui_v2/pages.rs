@@ -1884,8 +1884,8 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if !self.filter_inflight && self.filter_dirty.is_none() {
                 ui.label(format!("{} catalogued games shown", self.indices.len()));
-                // Home counts every game; this list leaves out the ones known to
-                // be missing unless asked. Say so, so the two figures agree.
+                // Home and this list leave out the games known to be missing;
+                // say how to see them.
                 if !self.filter.shows_missing() && self.filter.search.trim().is_empty() {
                     let hidden: usize = if self.filter.platform.is_empty() {
                         self.library.known_missing.values().sum()
@@ -2213,7 +2213,7 @@ impl App {
 
         let library = self.library.clone();
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{} catalogued games", library.games.len()));
+            ui.label(format!("{} catalogued games", library.total()));
             ui.label(format!("{} platforms", library.platforms.len()));
             if self.artwork.index_loading {
                 ui.spinner();
@@ -2243,16 +2243,13 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let all_selected = selected_platform.is_empty();
             if ui
-                .selectable_label(
-                    all_selected,
-                    format!("All systems ({})", library.games.len()),
-                )
+                .selectable_label(all_selected, format!("All systems ({})", library.total()))
                 .clicked()
             {
                 self.filter.select_platform(String::new());
                 self.interacted = true;
             }
-            for (platform, count) in &library.platforms {
+            for (platform, count) in library.totals() {
                 if ui
                     .selectable_label(
                         selected_platform == *platform,
