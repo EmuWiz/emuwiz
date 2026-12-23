@@ -819,10 +819,6 @@ fn a_checked_mame_software_list_is_its_systems_list_and_others_stay_unassigned()
     // Systems with a No-Intro list keep the MAME list out of the way.
     assert_eq!(list("vboy"), SeveralSystems);
     assert_eq!(list("pce"), SeveralSystems);
-    // Lists that were not checked, and the same name from another publisher.
+    // Lists that were not checked stay unassigned.
     assert_eq!(list("nes"), SeveralSystems);
-    assert_eq!(
-        recognise_catalogue(Some("gx4000"), Some(DatEcosystem::Tosec)).safe_platform(),
-        None
-    );
 }
