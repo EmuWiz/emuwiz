@@ -1465,6 +1465,18 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         } => {
             #[allow(unused_mut)]
             let mut games = games;
+            // Where the Save Centre's wait goes, stage by stage (owner's
+            // real library: ~3 min before any save showed, 2026-12-23).
+            let started = std::time::Instant::now();
+            let mut stage_at = started;
+            let mut stage = |name: &str, count: usize| {
+                let now = std::time::Instant::now();
+                log::info!(
+                    "save centre: {name} took {} ms ({count})",
+                    now.duration_since(stage_at).as_millis()
+                );
+                stage_at = now;
+            };
             // Names of games inside archives, from what the library already
             // saved (no archive is opened here); a failure just means fewer
             // name matches, never a wrong one.
@@ -1477,10 +1489,12 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                     super::saves_states::fill_member_names(&mut games, &keys);
                 }
             }
+            stage("member names", games.len());
             roots.extend(super::saves_states::configured_roots());
             roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
             let (card_roots, cards_unread) = super::saves_states::memory_card_roots(&roots);
             roots.extend(card_roots);
+            stage("save folders found", roots.len());
             let state_names = archivefs_core::save_library::state_names::default_path()
                 .map(|path| archivefs_core::save_library::state_names::Associations::load(&path))
                 .unwrap_or_default();
@@ -1489,6 +1503,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
             inventory.keep_cards_as_cards();
             inventory.warnings.extend(cards_unread);
+            stage("saves read", inventory.records.len());
             // States EmuWiz saw written while it ran a game are tied to it.
             #[cfg(not(test))]
             if let Ok(records) = archivefs_core::save_library::state_origin::default_record_root() {
@@ -1497,12 +1512,21 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                     &mut inventory,
                 );
             }
+            stage("recorded games attached", inventory.records.len());
             let name_matches =
                 super::saves_states::name_matches(&inventory.records, &state_names, &games);
+            stage("file-name matches", name_matches.len());
             let suggestions =
                 super::saves_states::name_suggestions(&inventory.records, &games, &titles);
+            stage("name suggestions", games.len());
             let content_hints = super::save_content_hints::content_hints(&inventory.records);
+            stage("content hints", content_hints.len());
             let modified = super::save_centre_rows::modified_times(&inventory.records);
+            stage("modified times", inventory.records.len());
+            log::info!(
+                "save centre: whole check took {} ms",
+                started.elapsed().as_millis()
+            );
             Ok(Payload::PersistentStateInventory {
                 state_names,
                 name_matches,
