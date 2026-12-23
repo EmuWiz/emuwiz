@@ -480,3 +480,25 @@ fn settings_lists_the_keyboard_shortcuts() {
         );
     }
 }
+
+/// A dialog closes itself on Escape; the page under it must not go back on
+/// that same key press.
+#[test]
+fn an_open_dialog_counts_as_a_window_for_escape() {
+    let context = egui::Context::default();
+    let draw = |dialog: bool| {
+        let mut open = false;
+        let _ = context.run(egui::RawInput::default(), |context| {
+            open = super::other_window_open(context);
+            if dialog {
+                egui::Modal::new(egui::Id::new("a dialog")).show(context, |ui| ui.label("Sure?"));
+            }
+        });
+        open
+    };
+    assert!(!draw(false));
+    draw(true);
+    assert!(draw(true), "the dialog on screen is not seen");
+    draw(false);
+    assert!(!draw(false), "a closed dialog still counts");
+}
