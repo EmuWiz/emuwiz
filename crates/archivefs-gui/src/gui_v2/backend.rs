@@ -414,12 +414,13 @@ pub(super) enum Command {
     /// Test only: a library load that holds the worker until `gate` opens.
     #[cfg(test)]
     LoadBlock(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
-    /// Test only: runs beside the queue and holds until `gate` opens; counts
-    /// how many of it run at once (most seen kept in the second counter).
+    /// Test only: runs beside the queue as kind `.2` and holds until `gate`
+    /// opens; counts how many run at once (most seen in the second counter).
     #[cfg(test)]
     BesideBlock(
         Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
         Arc<(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize)>,
+        &'static str,
     ),
 }
 
@@ -495,7 +496,7 @@ impl Command {
             #[cfg(test)]
             Command::LoadBlock(..) => "LoadBlock",
             #[cfg(test)]
-            Command::BesideBlock(..) => "BesideBlock",
+            Command::BesideBlock(_, _, kind) => kind,
         }
     }
 
@@ -822,14 +823,31 @@ struct Queues {
     /// Numbers every queued command in the order it was sent.
     next_seq: u64,
     /// Queued commands, waiting or running, that a command started beside the
-    /// queue must let finish first (every one but a library load, which only
-    /// reads what such a command needs).
+    /// queue must let finish first: every one but a library load or scan,
+    /// which writes nothing such a command reads (none of them opens the
+    /// library database).
     unfinished: std::collections::BTreeSet<u64>,
     /// Kinds started beside the queue and not yet finished: one each.
     beside: std::collections::HashSet<&'static str>,
+    /// Commands beside the queue that have passed their wait and are running.
+    executing: usize,
+    /// Commands beside the queue whose kind was busy when sent, oldest first,
+    /// each with what it waits for. Never in the queue, so the worker never
+    /// waits for one.
+    parked: std::collections::VecDeque<Beside>,
 }
 
-/// At most this many commands run beside the queue at once; more wait in it.
+/// A command that runs beside the queue: `barrier` is the last queued
+/// command it lets finish first.
+struct Beside {
+    id: u64,
+    command: Command,
+    label: &'static str,
+    barrier: Option<u64>,
+}
+
+/// At most this many commands beside the queue run at once; more wait on
+/// their own threads (one per kind at most), never in the queue.
 const BESIDE_AT_ONCE: usize = 4;
 
 impl Queues {
@@ -861,6 +879,11 @@ impl Queues {
     }
     fn earlier_unfinished(&self, barrier: Option<u64>) -> bool {
         barrier.is_some_and(|barrier| self.unfinished.range(..=barrier).next().is_some())
+    }
+    /// The window is closing: nothing waits for anything any more.
+    fn close_beside(&mut self) {
+        self.unfinished.clear();
+        self.parked.clear();
     }
     fn waiting(&self) -> usize {
         self.recovery.len() + self.ordinary.len()
@@ -940,59 +963,115 @@ fn replaced_list_answer(id: u64, command: Command) -> Option<Event> {
 /// count up from 1), so the list's own failure can be told from others'.
 pub(super) const LIST_REQUEST_ID: u64 = u64::MAX - 1;
 
-/// Runs `command` (its kind already counted in [`Queues::beside`]) on its own
-/// thread once every queued command up to `barrier` has finished, then frees
-/// its kind and wakes whoever waits for that.
-fn spawn_beside(
+/// Where commands beside the queue run and answer.
+#[derive(Clone)]
+struct BesideLane {
     queues: Arc<std::sync::Mutex<Queues>>,
     settled: Arc<std::sync::Condvar>,
-    sent: Sender<Event>,
+    answers: Sender<Event>,
     repaint: eframe::egui::Context,
-    (id, command, label, barrier): (u64, Command, &'static str, Option<u64>),
-) {
-    let release = {
-        let (queues, settled) = (Arc::clone(&queues), Arc::clone(&settled));
-        move || {
-            queues
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .beside
-                .remove(label);
-            settled.notify_all();
-        }
-    };
-    let (answers, wake) = (sent.clone(), repaint.clone());
-    let release_on_fail = release.clone();
-    let started = std::thread::Builder::new().spawn_worker_thread(move || {
-        // Everything sent before it (but a library load) first.
-        let mut held = queues
+}
+
+impl BesideLane {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queues> {
+        self.queues
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while held.earlier_unfinished(barrier) {
-            held = settled
-                .wait(held)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Starts `command` on its own thread, or parks it while one of its kind
+    /// runs. Never waits. `wait_for_earlier`: it lets every queued command
+    /// sent before it finish first (all but a library load or scan).
+    fn offer(&self, id: u64, command: Command, wait_for_earlier: bool) {
+        let label = command.label();
+        let mut queues = self.lock();
+        let barrier = if wait_for_earlier {
+            queues.barrier()
+        } else {
+            None
+        };
+        let beside = Beside {
+            id,
+            command,
+            label,
+            barrier,
+        };
+        if queues.beside.contains(label) {
+            queues.parked.push_back(beside);
+            return;
         }
-        drop(held);
-        let _ = sent.send(Event::Started(id));
-        repaint.request_repaint();
-        let began = Instant::now();
-        let outcome =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(id, command, &sent)))
-                .unwrap_or_else(|_| Err("The background operation stopped unexpectedly.".into()));
-        log::debug!(
-            "Background worker: {label} took {} ms (beside the queue)",
-            began.elapsed().as_millis()
-        );
-        release();
-        let _ = sent.send(Event::Finished { id, outcome });
-        repaint.request_repaint();
-    });
-    if started.is_err() {
-        release_on_fail();
-        let outcome = Err("The check could not start.".to_string());
-        let _ = answers.send(Event::Finished { id, outcome });
-        wake.request_repaint();
+        queues.beside.insert(label);
+        drop(queues);
+        self.spawn(beside);
+    }
+
+    /// Runs `beside` (its kind already taken) once every queued command up
+    /// to its barrier has finished and fewer than [`BESIDE_AT_ONCE`] run.
+    fn spawn(&self, beside: Beside) {
+        let Beside {
+            id,
+            command,
+            label,
+            barrier,
+        } = beside;
+        let lane = self.clone();
+        let started = std::thread::Builder::new().spawn_worker_thread(move || {
+            let mut held = lane.lock();
+            while held.earlier_unfinished(barrier) || held.executing >= BESIDE_AT_ONCE {
+                held = lane
+                    .settled
+                    .wait(held)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            held.executing += 1;
+            drop(held);
+            if lane.answers.send(Event::Started(id)).is_err() {
+                // The window has closed: nothing may begin now.
+                lane.release(label, true);
+                return;
+            }
+            lane.repaint.request_repaint();
+            let began = Instant::now();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                execute(id, command, &lane.answers)
+            }))
+            .unwrap_or_else(|_| Err("The background operation stopped unexpectedly.".into()));
+            log::debug!(
+                "Background worker: {label} took {} ms (beside the queue)",
+                began.elapsed().as_millis()
+            );
+            let _ = lane.answers.send(Event::Finished { id, outcome });
+            lane.repaint.request_repaint();
+            lane.release(label, true);
+        });
+        if started.is_err() {
+            self.release(label, false);
+            let outcome = Err("The check could not start.".to_string());
+            let _ = self.answers.send(Event::Finished { id, outcome });
+            self.repaint.request_repaint();
+        }
+    }
+
+    /// One of `label` has ended (`ran`: it held one of the places): the
+    /// oldest parked one of that kind, if any, starts.
+    fn release(&self, label: &'static str, ran: bool) {
+        let mut queues = self.lock();
+        if ran {
+            queues.executing -= 1;
+        }
+        let next = queues
+            .parked
+            .iter()
+            .position(|parked| parked.label == label)
+            .and_then(|at| queues.parked.remove(at));
+        if next.is_none() {
+            queues.beside.remove(label);
+        }
+        drop(queues);
+        self.settled.notify_all();
+        if let Some(next) = next {
+            self.spawn(next);
+        }
     }
 }
 
@@ -1000,9 +1079,9 @@ pub(super) struct Backend {
     queues: Arc<std::sync::Mutex<Queues>>,
     /// Woken whenever a queued command finishes.
     settled: Arc<std::sync::Condvar>,
-    /// Where a command started beside the queue answers (`None` in tests
-    /// whose worker is the test itself).
-    beside: Option<(Sender<Event>, eframe::egui::Context)>,
+    /// Where commands beside the queue run (`None` in tests whose worker is
+    /// the test itself).
+    beside: Option<BesideLane>,
     list_lane: ListLane,
     /// Answers for replaced list requests, from the window's side.
     list_answers: Option<Sender<Event>>,
@@ -1089,6 +1168,7 @@ impl Drop for Backend {
         super::installed_retry::RETRIER.close();
         self.close_list_lane();
         self.page_reads.close();
+        self.close_beside();
     }
 }
 
@@ -1101,6 +1181,7 @@ impl Drop for Backend {
     fn drop(&mut self) {
         self.close_list_lane();
         self.page_reads.close();
+        self.close_beside();
         for lane in [self.list_worker.take(), self.page_reader.take()] {
             if let Some(lane) = lane
                 && !std::thread::panicking()
@@ -1148,7 +1229,13 @@ impl Backend {
         let queues = Arc::new(std::sync::Mutex::new(Queues::default()));
         let settled = Arc::new(std::sync::Condvar::new());
         let worker_settled = Arc::clone(&settled);
-        let beside = Some((answers.clone(), context.clone()));
+        let beside = Some(BesideLane {
+            queues: Arc::clone(&queues),
+            settled: Arc::clone(&settled),
+            answers: answers.clone(),
+            repaint: context.clone(),
+        });
+        let worker_beside = beside.clone();
         let list_lane = ListLane::default();
         let list_worker = {
             let (lane, sent, repaint) = (Arc::clone(&list_lane), answers.clone(), context.clone());
@@ -1196,27 +1283,11 @@ impl Backend {
                 // It can read for a long time and needs nothing the other commands
                 // change, so browsing and searching do not wait behind it.
                 if command.runs_beside_queue() {
-                    // Queued because one of its kind was running (or the
-                    // limit was reached): it waits for that, never two of a
-                    // kind at once and never more than the limit.
-                    let label = command.label();
-                    let mut held = worker_queues
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    while held.beside.contains(label) || held.beside.len() >= BESIDE_AT_ONCE {
-                        held = worker_settled
-                            .wait(held)
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    // Only reached when such a command was queued by a
+                    // backend without its own lane; it never waits here.
+                    if let Some(lane) = &worker_beside {
+                        lane.offer(id, command, false);
                     }
-                    held.beside.insert(label);
-                    drop(held);
-                    spawn_beside(
-                        Arc::clone(&worker_queues),
-                        Arc::clone(&worker_settled),
-                        answers.clone(),
-                        context.clone(),
-                        (id, command, label, None),
-                    );
                     continue;
                 }
                 // Contain third-party decoder/backend panics at the worker boundary.
@@ -1306,39 +1377,26 @@ impl Backend {
         ready.notify_all();
     }
 
-    /// Starts a command that runs beside the queue now, on its own thread,
-    /// instead of after everything queued before it: it still waits for every
-    /// earlier queued command except a library load, so a check sent after a
-    /// change sees the change. Gives the command back (to be queued as
-    /// before) when it is not such a command, when one of its kind is still
-    /// running, or when [`BESIDE_AT_ONCE`] are.
-    fn start_beside(&self, id: u64, command: Command) -> Result<(), Command> {
-        let Some((answers, context)) = &self.beside else {
-            return Err(command);
-        };
-        if !command.runs_beside_queue() {
-            return Err(command);
-        }
-        let label = command.label();
-        let barrier = {
-            let mut queues = self
-                .queues
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if queues.beside.contains(label) || queues.beside.len() >= BESIDE_AT_ONCE {
-                return Err(command);
+    /// Starts a command that runs beside the queue at once instead of after
+    /// everything queued before it (see [`BesideLane::offer`]). Gives the
+    /// command back, to be queued, when it is not such a command.
+    fn start_beside(&self, id: u64, command: Command) -> Option<Command> {
+        match &self.beside {
+            Some(lane) if command.runs_beside_queue() => {
+                lane.offer(id, command, true);
+                None
             }
-            queues.beside.insert(label);
-            queues.barrier()
-        };
-        spawn_beside(
-            Arc::clone(&self.queues),
-            Arc::clone(&self.settled),
-            answers.clone(),
-            context.clone(),
-            (id, command, label, barrier),
-        );
-        Ok(())
+            _ => Some(command),
+        }
+    }
+
+    /// Nothing beside the queue waits any longer, and nothing parked starts.
+    fn close_beside(&self) {
+        self.queues
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .close_beside();
+        self.settled.notify_all();
     }
 
     pub fn send(&self, id: u64, command: Command) -> Result<(), String> {
@@ -1366,9 +1424,8 @@ impl Backend {
             self.page_reads.add(id, command);
             return Ok(());
         }
-        let command = match self.start_beside(id, command) {
-            Ok(()) => return Ok(()),
-            Err(command) => command,
+        let Some(command) = self.start_beside(id, command) else {
+            return Ok(());
         };
         self.queues
             .lock()
@@ -1968,7 +2025,7 @@ pub(super) fn execute(
             Ok(Payload::DuplicateApplied(Box::new(record)))
         }
         #[cfg(test)]
-        Command::BesideBlock(gate, running) => {
+        Command::BesideBlock(gate, running, _) => {
             use std::sync::atomic::Ordering::SeqCst;
             let now = running.0.fetch_add(1, SeqCst) + 1;
             running.1.fetch_max(now, SeqCst);
