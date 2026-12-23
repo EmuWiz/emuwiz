@@ -429,6 +429,8 @@ impl Command {
             Command::Verify { .. } => "Verify",
             Command::ScanDuplicates { .. } => "ScanDuplicates",
             Command::LoadIdentityKnowledge { .. } => "LoadIdentityKnowledge",
+            Command::ChooseTitle { .. } => "ChooseTitle",
+            Command::UndoTitleChoice { .. } => "UndoTitleChoice",
             Command::AssignSystem { .. } => "AssignSystem",
             Command::FolderSystems { .. } => "FolderSystems",
             Command::LibraryFolders { .. } => "LibraryFolders",
