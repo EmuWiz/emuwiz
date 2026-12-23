@@ -459,7 +459,7 @@ mod link_tests {
         assert_eq!(seen, FlatpakAccess::ReadWrite);
         // Without following links the same entry would have been missed.
         assert_eq!(
-            access_from_entries(&list, Path::new("/mnt/t/games/bios"), None),
+            access_from_entries(&list[0], Path::new("/mnt/t/games/bios"), None),
             FlatpakAccess::None
         );
     }
