@@ -1697,9 +1697,11 @@ fn refuse_to_separate_a_game_from_its_saves(
         let unchanged = capture_identity(&entry.destination_path)
             .is_ok_and(|current| identity_matches(&entry.identity, &current));
         if !unchanged {
+            let group = super::game_rename::game_group(&transaction.entries, entry);
             return Err(format!(
-                "{} has changed since the rename (a save changes when the game is played), so Undo would separate the game from its saves. Nothing was undone: the game and its saves keep the new name together. To go back to the old name, rename the game again.",
-                entry.destination_path.display()
+                "{} has changed since the rename (a save changes when the game is played), so Undo would separate the game from its saves. Nothing was undone: the game and its saves keep the new name together. {}",
+                entry.destination_path.display(),
+                super::game_rename::hand_rename_advice(&group)
             ));
         }
     }

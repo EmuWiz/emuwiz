@@ -4863,6 +4863,35 @@ fn a_set_moved_by_folder_check_takes_the_save_of_a_disc_played_directly() {
         "every file of the set stays: {kept:?}"
     );
     assert!(found.carry.is_empty());
+
+    // Reviewer C B1a: an earlier Undo stopped halfway after recording Disc
+    // 1's save (Applied in the journal, the set not back). Disc 2 is played
+    // since and another save lies at its old place: the set is held, and
+    // Disc 1's recorded save stays with it (it never goes back alone).
+    std::fs::remove_file(old.join("Game (Disc 1).srm")).unwrap();
+    let mut halfway = transaction.clone();
+    halfway.entries.push(
+        serde_json::from_value(serde_json::json!({
+            "source_path": old.join("Game (Disc 1).srm"),
+            "destination_path": new.join("Game (Disc 1).srm"),
+            "original_basename": "Game (Disc 1).srm",
+            "proposed_basename": "Game (Disc 1).srm",
+            "identity": crate::dat::rename_apply::identity::capture_identity(&new.join("Game (Disc 1).srm")).unwrap(),
+            "state": "applied",
+            crate::database::organisation_paths::SAVE_KEY: {"game": old.join("Game (Disc 1).cue")},
+        }))
+        .unwrap(),
+    );
+    std::fs::write(new.join("Game (Disc 2).srm"), b"played disc 2").unwrap();
+    std::fs::write(old.join("Game (Disc 2).srm"), b"another save").unwrap();
+    let found = super::game_rename::first_save_on_undo(&halfway, &none()).unwrap();
+    assert_eq!(found.held.len(), 1, "{:?}", found.held);
+    assert!(
+        found.keep.contains(&new.join("Game (Disc 1).srm")),
+        "Disc 1's recorded save stays with its set: {:?}",
+        found.keep
+    );
+    assert!(every.iter().all(|path| found.keep.contains(path)));
 }
 
 /// Reviewer C R1: a held 7z is not told to rename the game again (a 7z or
