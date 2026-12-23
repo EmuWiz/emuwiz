@@ -814,6 +814,9 @@ pub(super) fn show(
                 }
                 ui.add_space(6.0);
                 ui.strong(format!("Saves ({})", report.saves.len()));
+                // A long title is shortened (the whole is on hover) so the
+                // other columns and the Export buttons always stay on the page.
+                let title_width = (ui.available_width() - 640.0).max(160.0);
                 egui::Grid::new("memory_card_saves")
                     .striped(true)
                     .num_columns(6)
@@ -824,6 +827,7 @@ pub(super) fn show(
                         ui.end_row();
                         for save in &report.saves {
                             ui.horizontal(|ui| {
+                                ui.set_max_width(title_width);
                                 if let Some(icon) =
                                     state.icons.iter().find(|icon| icon.save_name == save.name)
                                 {
@@ -836,8 +840,13 @@ pub(super) fn show(
                                         save.title.as_deref().unwrap_or(&save.name),
                                     );
                                 }
-                                ui.label(save.title.as_deref().unwrap_or("(no title in the save)"))
-                                    .on_hover_text(format!("Name on the card: {}", save.name));
+                                let title =
+                                    save.title.as_deref().unwrap_or("(no title in the save)");
+                                ui.add(egui::Label::new(title).truncate())
+                                    .on_hover_text(format!(
+                                        "{title}\nName on the card: {}",
+                                        save.name
+                                    ));
                             });
                             ui.label(save.product_code.as_deref().unwrap_or("-"));
                             ui.label(save.region.unwrap_or("-"));
