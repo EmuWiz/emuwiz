@@ -518,3 +518,65 @@ fn the_note_about_a_game_no_longer_listed_stays_until_the_next_action() {
             .any(|s| s == crate::gui_v2::browse_play::FOCUSED_NOT_LISTED)
     );
 }
+
+#[test]
+fn when_a_missing_game_leaves_the_list_at_completion_the_view_stays_on_the_same_game() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let temp = dat_fixture(&names(1));
+    let template = load_library(&temp.db).unwrap().games[0].archive.clone();
+    let count = crate::gui_v2::browse_play::IMMEDIATE_FILTER_LIMIT + 50;
+    let mut archives = many_archives(&template, count);
+    // One game near the top was gone at the last scan; its storage is there.
+    archives[3].last_verified_missing_at = Some("2026-12-01T00:00:00Z".into());
+    let mut first = Library::new(archives.clone());
+    first.mark_storage_pending();
+    // While storage is pending every game is listed, the missing one too.
+    let shown_first: Vec<usize> = (0..first.games.len()).collect();
+    let anchor = first.games[5_000].archive.id;
+    app.library = Arc::new(first);
+    app.loaded = true;
+    app.browse_play.indices = Arc::new(shown_first);
+    app.browse_play.top_visible = Some(anchor);
+    app.browse_play.focused_card = None;
+    app.browse_play_remember_place();
+    // Completion: storage answered, the missing game is hidden.
+    let mut done = Library::new(archives);
+    done.set_storage(&[]);
+    let shown_done: Vec<usize> = (0..done.games.len())
+        .filter(|&i| !done.games[i].known_missing())
+        .collect();
+    assert_eq!(shown_done.len(), count - 1, "one game left the list");
+    app.library = Arc::new(done);
+    app.browse_play.indices = Arc::new(shown_done.clone());
+    app.browse_play.reset_scroll = false;
+    app.browse_play_check_place();
+    let position = app
+        .browse_play
+        .scroll_to
+        .expect("the place is kept, not reset");
+    assert!(!app.browse_play.reset_scroll, "never back to the top");
+    assert_eq!(
+        app.library.games[shown_done[position]].archive.id, anchor,
+        "the same game at the top of the view"
+    );
+    assert_eq!(
+        app.browse_play.focus_game, None,
+        "no focus to a card that had none"
+    );
+
+    // The anchor itself gone: the nearest one after it that remains.
+    let gone = app.library.games[shown_done[position]].archive.id;
+    app.browse_play.top_visible = Some(gone);
+    app.browse_play_remember_place();
+    let without: Vec<usize> = shown_done
+        .iter()
+        .copied()
+        .filter(|&i| app.library.games[i].archive.id != gone)
+        .collect();
+    app.browse_play.indices = Arc::new(without.clone());
+    app.browse_play_check_place();
+    let next = app.browse_play.scroll_to.expect("kept");
+    assert_eq!(next, position, "the game after it moved up into its place");
+    assert!(!app.browse_play.reset_scroll);
+}

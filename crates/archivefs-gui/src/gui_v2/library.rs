@@ -84,6 +84,8 @@ pub(super) struct LibraryBreakdown {
     pub(super) filtered: usize,
     /// Games whose files were gone at the last scan, hidden until asked for.
     pub(super) missing_hidden: usize,
+    /// Storage not looked at yet: missing and unreachable are not known.
+    pub(super) storage_pending: bool,
     /// Older records a current game replaces.
     pub(super) older_versions: usize,
     /// Records of removed library locations, kept but not listed.
@@ -136,6 +138,7 @@ impl Library {
             removed_locations: self.retired.len(),
             unreachable,
             missing,
+            storage_pending: self.games.iter().any(|game| game.storage_pending),
         }
     }
 }

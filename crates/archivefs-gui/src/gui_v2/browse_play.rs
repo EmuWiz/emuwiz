@@ -128,6 +128,8 @@ pub(super) fn remembered_play_step(
 /// The game that had focus among the first cards is not in the whole list
 /// (it was listed under an older location or name).
 pub(super) const FOCUSED_NOT_LISTED: &str = "The game you were on is not in the finished list: it moved or was renamed. Search for it by name.";
+/// In place of a count that waits for storage to be looked at.
+pub(super) const CHECKING_STORAGE_SHORT: &str = "Checking…";
 /// In place of the number of games while a live first page is shown.
 pub(super) const COUNTING_GAMES: &str = "Counting your games…";
 /// Under the remembered cards, until the whole list is read.
@@ -318,6 +320,11 @@ pub(super) struct BrowsePlayState {
     alpha: Option<(usize, usize, [Option<usize>; ALPHA_BUCKETS])>,
     /// A jump asked for by the strip, applied by the shelf in the same pass.
     alpha_jump: Option<usize>,
+    /// The game in the shelf's top visible row last frame (first column).
+    pub(super) top_visible: Option<i64>,
+    /// Scroll so this position's row is at the top, giving no focus (the
+    /// place kept when the list changed under it).
+    pub(super) scroll_to: Option<usize>,
     /// The game to focus once the shelf has drawn it (after a jump).
     pub(super) focus_game: Option<i64>,
     /// The card holding keyboard focus this frame: (control, game id).
@@ -330,7 +337,7 @@ pub(super) struct BrowsePlayState {
     // Keep the allocation token alive so pointer-based keys cannot suffer ABA.
     library_token: std::sync::Weak<super::library::Library>,
     /// The shelf starts from the top again when the search or system changes.
-    reset_scroll: bool,
+    pub(super) reset_scroll: bool,
     /// The games shown before a reload nobody asked for: the shelf stays
     /// where it was if the new list holds the same games, in the same order.
     pub(super) place: Option<Vec<i64>>,
@@ -825,7 +832,13 @@ impl App {
                         row(ui, "Games and archives shown now", b.shown, "The list on the Games page right now.");
                         row(ui, "Extra versions grouped under one game", b.grouped, "One per Game shows a single row for several versions of a game. Turn it off in View to list every file.");
                         row(ui, "Hidden by your system, search or filters", b.filtered, "Choose All systems and clear the search to list them.");
-                        row(ui, "Missing games, hidden", b.missing_hidden, "Their files were gone at the last scan. The records and saved information are kept. Use Show missing games to list them.");
+                        if b.storage_pending {
+                            ui.label("Missing games, hidden").on_hover_text("Known once your storage has been looked at.");
+                            ui.label(RichText::new(CHECKING_STORAGE_SHORT).monospace());
+                            ui.end_row();
+                        } else {
+                            row(ui, "Missing games, hidden", b.missing_hidden, "Their files were gone at the last scan. The records and saved information are kept. Use Show missing games to list them.");
+                        }
                         row(ui, "Older versions replaced by a current game", b.older_versions, "Kept for history. A current record replaces each of them.");
                         row(ui, "Records of removed folders", b.removed_locations, "Their folder was removed from the library and the files are no longer there. Kept, not deleted.");
                         ui.strong("Total records");
@@ -833,7 +846,9 @@ impl App {
                         ui.end_row();
                     });
                 ui.add_space(theme::SPACE_SM);
-                if b.unreachable > 0 {
+                if b.storage_pending {
+                    ui.label("Your storage is still being looked at: games that can't be reached are counted in a moment.");
+                } else if b.unreachable > 0 {
                     ui.label(format!(
                         "{} of the games above can't be reached right now (storage not connected or not responding). They stay listed.",
                         thousands(b.unreachable)
@@ -1335,8 +1350,12 @@ impl App {
         });
     }
 
-    /// The new list after such a reload: a different list starts at the top.
-    fn browse_play_check_place(&mut self) {
+    /// The new list after such a reload: the same list keeps its scroll. A
+    /// different one keeps the place by game: the focused game, else the one
+    /// at the top of the view, else the nearest one before the reload that is
+    /// still listed. Only when none is left does it start at the top. Focus
+    /// is never given to a card that did not have it.
+    pub(super) fn browse_play_check_place(&mut self) {
         let Some(before) = self.browse_play.place.take() else {
             return;
         };
@@ -1348,7 +1367,32 @@ impl App {
                 .iter()
                 .zip(&before)
                 .all(|(i, id)| games.get(*i).is_some_and(|game| game.archive.id == *id));
-        self.browse_play.reset_scroll |= !same;
+        if same {
+            return;
+        }
+        let position_of: std::collections::HashMap<i64, usize> = (self.browse_play.indices.iter())
+            .enumerate()
+            .filter_map(|(position, &i)| games.get(i).map(|game| (game.archive.id, position)))
+            .collect();
+        let focused = self.browse_play.focused_card.map(|(_, id)| id);
+        let anchor = focused.or(self.browse_play.top_visible);
+        let Some(at) = anchor.and_then(|id| before.iter().position(|b| *b == id)) else {
+            self.browse_play.reset_scroll = true;
+            return;
+        };
+        // The anchor itself, then outward: after it first, then before it.
+        let found = (at..before.len())
+            .chain((0..at).rev())
+            .find_map(|k| position_of.get(&before[k]).map(|p| (before[k], *p)));
+        match found {
+            Some((id, position)) => {
+                self.browse_play.scroll_to = Some(position);
+                if focused == Some(id) {
+                    self.browse_play.focus_game = Some(id);
+                }
+            }
+            None => self.browse_play.reset_scroll = true,
+        }
     }
 
     pub(super) fn browse_play_reset_scroll(&mut self) {
@@ -2075,6 +2119,10 @@ impl App {
         if reset {
             area = area.vertical_scroll_offset(0.0);
         }
+        if let Some(position) = self.browse_play.scroll_to.take() {
+            let row = (position / columns) as f32;
+            area = area.vertical_scroll_offset(row * (row_height + spacing.y));
+        }
         if let Some(position) = self.browse_play.alpha_jump.take() {
             // Land on the letter's first game: scroll its row to the top and
             // hand it keyboard/controller focus when it is drawn.
@@ -2116,7 +2164,12 @@ impl App {
         }
         let shelf = area.show_viewport(ui, |ui, viewport| {
             ui.set_height((row_step * rows as f32 - spacing.y).max(0.0));
-            let first = ((viewport.min.y / row_step).floor().max(0.0) as usize).saturating_sub(1);
+            let top_row = (viewport.min.y / row_step).floor().max(0.0) as usize;
+            self.browse_play.top_visible = indices
+                .get(top_row * columns)
+                .and_then(|i| library.games.get(*i))
+                .map(|game| game.archive.id);
+            let first = top_row.saturating_sub(1);
             let mut last = (viewport.max.y / row_step).ceil() as usize + 1;
             let mut first = first;
             if last > rows {
@@ -2790,7 +2843,8 @@ impl App {
                             // the person confirms a preview there.
                             // A card shown before the library is read cannot
                             // be renamed yet: said, not silently ignored.
-                            let ready = self.load_job.is_none() && self.library.game(id).is_some();
+                            // Applying waits for a load by itself.
+                            let ready = self.library.game(id).is_some();
                             ui.push_id(("v2_browse_play_rename", id), |ui| {
                                 if ui
                                     .add_enabled(
