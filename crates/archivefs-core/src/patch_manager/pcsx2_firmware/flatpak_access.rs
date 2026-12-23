@@ -453,21 +453,16 @@ mod link_tests {
     fn the_xdg_names_are_recognised_also_when_translated() {
         let home = Path::new("/home/u");
         let docs = Path::new("/home/u/Documents/bios");
-        let seen = |list: &[&str], dirs| {
+        let none: std::collections::HashMap<String, PathBuf> = Default::default();
+        let seen = |list: &[&str], dirs: &std::collections::HashMap<String, PathBuf>| {
             access_from_entries_resolving(&entries(list), docs, Some(home), dirs, &|_| None)
         };
+        assert_eq!(seen(&["xdg-documents"], &none), FlatpakAccess::ReadWrite);
         assert_eq!(
-            seen(&["xdg-documents"], &Default::default()),
-            FlatpakAccess::ReadWrite
-        );
-        assert_eq!(
-            seen(&["xdg-documents/bios:ro"], &Default::default()),
+            seen(&["xdg-documents/bios:ro"], &none),
             FlatpakAccess::ReadOnly
         );
-        assert_eq!(
-            seen(&["xdg-download"], &Default::default()),
-            FlatpakAccess::None
-        );
+        assert_eq!(seen(&["xdg-download"], &none), FlatpakAccess::None);
         let translated = user_dirs_from(
             "XDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\nOTHER=\"/x\"\n",
             home,
