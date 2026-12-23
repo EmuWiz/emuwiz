@@ -62,6 +62,8 @@ static HELD_HERE: std::sync::Mutex<Vec<((u64, u64), std::thread::ThreadId)>> =
 static RELEASED_HERE: std::sync::Condvar = std::sync::Condvar::new();
 /// Longest wait for this process's own lease on the same card.
 const IN_PROCESS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The same for a caller on the window's own thread.
+const BRIEF_IN_PROCESS_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Wait until no other thread of this process holds a lease on `key`.
 /// False if none did (the holder is elsewhere) or the wait timed out.
@@ -111,12 +113,16 @@ const EXTRA_FOR_A_JOB: std::time::Duration = std::time::Duration::from_secs(2);
 pub struct LeasePatience {
     /// What is left of the extra time, shared by all files asked with this.
     extra: std::sync::Mutex<std::time::Duration>,
+    /// Longest wait, for one file, for a lease another thread of EmuWiz
+    /// itself holds.
+    own: std::time::Duration,
 }
 
 impl LeasePatience {
     pub(super) fn with_extra(extra: std::time::Duration) -> Self {
         Self {
             extra: std::sync::Mutex::new(extra),
+            own: IN_PROCESS_WAIT,
         }
     }
 
@@ -132,10 +138,15 @@ impl LeasePatience {
         Self::with_extra(EXTRA_FOR_A_JOB)
     }
 
-    /// About 100 ms for each file. For callers on the window's own thread,
-    /// which must not stand still any longer.
+    /// About 100 ms for each file another program has open, and at most
+    /// [`BRIEF_IN_PROCESS_WAIT`] more for each that EmuWiz itself holds. Not
+    /// a limit for all files together. For callers on the window's own
+    /// thread, which must not stand still for long.
     pub fn brief() -> Self {
-        Self::with_extra(std::time::Duration::ZERO)
+        Self {
+            own: BRIEF_IN_PROCESS_WAIT,
+            ..Self::with_extra(std::time::Duration::ZERO)
+        }
     }
 
     #[cfg(test)]
@@ -211,7 +222,7 @@ impl CardWriteLease {
     /// granted when the kernel shows no other descriptor at that moment; a
     /// program that keeps the card open is still reported (`Writers`). A
     /// lease held by another thread of this process is waited for (at most
-    /// `IN_PROCESS_WAIT` for one file), see `HELD_HERE`; that wait is counted
+    /// `IN_PROCESS_WAIT` for one file, less with [`LeasePatience::brief`]), see `HELD_HERE`; that wait is counted
     /// apart from the retries and is not repeated with them.
     ///
     /// One file, on a worker thread. A job over many files shares one
@@ -228,9 +239,9 @@ impl CardWriteLease {
         patience: &LeasePatience,
     ) -> CardLeaseAttempt {
         #[cfg(not(test))]
-        let own_wait = IN_PROCESS_WAIT;
+        let own_wait = patience.own;
         #[cfg(test)]
-        let own_wait = OWN_WAIT.get();
+        let own_wait = patience.own.min(OWN_WAIT.get());
         let deadline = std::time::Instant::now() + own_wait;
         let mut attempts = 0;
         let mut spent = std::time::Duration::ZERO;
