@@ -501,7 +501,21 @@ fn a_system_chosen_far_down_is_confirmed_where_the_row_was() {
     );
     assert_eq!(seen(&output, ROW), None);
 
+    // Another change starts to wait while the pointer is on Undo: that adds
+    // lines above the list, and the button stays under the pointer.
     let undo = below(&output, line.min.y - 10.0, "Undo").unwrap();
+    let over = vec![egui::Event::PointerMoved(undo.center())];
+    input(&context, &mut app, DAT_WINDOW, over);
+    app.catalogue_page().unwrap().apply(
+        crate::dat_sources_page::DatSourcesPageAction::SetEnabled {
+            id: "3".into(),
+            enabled: false,
+        },
+    );
+    let output = settled(&context, &mut app);
+    assert!(app.catalogue_page().unwrap().is_dirty());
+    let after = below(&output, undo.min.y - 10.0, "Undo").unwrap();
+    assert!((after.min.y - undo.min.y).abs() < 1.0, "{undo:?} {after:?}");
     click(&context, &mut app, DAT_WINDOW, undo.center());
     let output = settled(&context, &mut app);
     let back = seen(&output, ROW).unwrap_or_else(|| panic!("{:#?}", text(&output)));

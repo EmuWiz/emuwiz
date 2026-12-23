@@ -136,6 +136,7 @@ mod auto_card;
 mod custom;
 mod family_status_panel;
 mod file_looks;
+pub(crate) mod in_place;
 mod kept;
 mod libretro_card;
 pub(crate) mod long_list;
@@ -3752,6 +3753,9 @@ enum CoverageCoreOutcome {
     Arcade(Box<archivefs_core::dat::coverage::ArcadeDatSetCoverage>),
 }
 
+/// The catalogues whose results are being marked, and the answer to come.
+type MarkingStale = (Vec<String>, Receiver<Result<(), String>>);
+
 pub(crate) struct DatSourcesPageState {
     custom: custom::Controller,
     libretro: libretro_card::Controller,
@@ -3843,7 +3847,7 @@ pub(crate) struct DatSourcesPageState {
     /// The systems last set for many catalogues at once, with their Undo.
     suggested: suggested::Suggested,
     /// Results of catalogues taken back, being marked for another check.
-    marking_stale: Vec<(Vec<String>, Receiver<Result<(), String>>)>,
+    marking_stale: Vec<MarkingStale>,
     /// Whether EmuWiz was told not to set a system by itself, for each
     /// catalogue the person chose one for. Undo puts it back.
     declined_before_choice: BTreeMap<String, bool>,
@@ -10600,9 +10604,8 @@ pub(crate) struct DatSourcesPageUi {
     /// The systems it was offered: after Undo it is back at once, before the
     /// catalogues are counted again.
     systems_offered: Vec<String>,
-    /// A row that was pressed and how far down it was. What changes above it
-    /// must not move it.
-    keep_in_place: Option<(String, f32)>,
+    /// What is under the pointer stays there; see [`in_place`].
+    in_place: in_place::InPlace,
     /// What setting all the suggested systems would do is being shown.
     pub(crate) suggested_shown: bool,
     /// Which source's detail disclosure is open.
@@ -11118,13 +11121,27 @@ pub(crate) fn show_dat_sources_page(
         ))
         .show(ui, |ui| {
     let needs_system = ui_state.local_source_status == LocalDatStatusFilter::NeedsSystem;
+    // Moves on only after the parts are drawn, so it is taken out meanwhile.
+    let mut in_place = std::mem::take(&mut ui_state.in_place);
+    in_place.begin(ui, show_matches || ui_state.jumped_at.is_some());
     if needs_system
-        && let Some(undo) = show_needs_system_line(ui, view, ui_state)
+        && let Some(undo) = in_place.part(
+            ui,
+            "needs a system",
+            |ui| show_needs_system_line(ui, view, ui_state),
+            Option::is_some,
+        )
         && action.is_none()
     {
         action = Some(undo);
     }
-    if suggested::show_undo(ui, view) && action.is_none() {
+    if in_place.part(
+        ui,
+        "undo for all",
+        |ui| suggested::show_undo(ui, view),
+        |undo| *undo,
+    ) && action.is_none()
+    {
         action = Some(DatSourcesPageAction::UndoSuggestedSystems);
     }
     ui.label(egui::RichText::new("User-added DAT files and folders. These stay local-only and are never updateable.").color(theme::muted(ui)).small());
@@ -11229,18 +11246,9 @@ pub(crate) fn show_dat_sources_page(
                 ui_state.local_sources_all_changed,
                 needs_system,
             );
-            let top = ui.cursor().min.y;
-            if let Some((_, before)) = ui_state.keep_in_place.take_if(|(id, _)| *id == row.id)
-                && (top - before).abs() > 0.5
-            {
-                ui.scroll_with_delta_animation(
-                    egui::vec2(0.0, before - top),
-                    egui::style::ScrollAnimation::none(),
-                );
-                ui.ctx().request_repaint();
-            }
             let waiting = action.is_none();
-            long_list::row(ui, listed, name, |ui| {
+            let draw = |ui: &mut egui::Ui| {
+                long_list::row(ui, listed, name, |ui| {
                 if ui_state.shows_choice(row) {
                     if let Some(pressed) = show_chosen_system(ui, view, row) {
                         action.get_or_insert(pressed);
@@ -11288,12 +11296,13 @@ pub(crate) fn show_dat_sources_page(
                     }
                 });
                 ui.add_space(8.0);
-            });
-            if needs_system && waiting && action.is_some() {
-                ui_state.keep_in_place = Some((row.id.clone(), top));
-            }
+                });
+                waiting && action.is_some()
+            };
+            in_place.part(ui, &row.id, draw, |pressed| *pressed);
         }
     }
+    ui_state.in_place = in_place;
     });
     if show_matches {
         installed

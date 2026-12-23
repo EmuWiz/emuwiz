@@ -315,27 +315,25 @@ pub(crate) struct Covers(Kind);
 /// The way back for all that were set at once. Always there while it does
 /// something, not only while catalogues without a system are shown.
 pub(super) fn show_undo(ui: &mut egui::Ui, view: &DatSourcesPageView) -> bool {
-    match &view.suggested.said {
-        Some(Ok(said)) => {
-            ui.label(said);
-        }
-        Some(Err(error)) => {
-            ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
-        }
-        None => {}
+    if let Some(Ok(said)) = &view.suggested.said {
+        ui.label(said);
     }
-    if view.suggested.undo == 0 {
-        return false;
+    let undo = view.suggested.undo > 0
+        && ui
+            .horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "The system of {} was set in one step.",
+                    catalogues(view.suggested.undo)
+                ));
+                ui.button(format!("Undo for all {}", view.suggested.undo))
+                    .clicked()
+            })
+            .inner;
+    // Below the button, which stays where it was pressed.
+    if let Some(Err(error)) = &view.suggested.said {
+        ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.label(format!(
-            "The system of {} was set in one step.",
-            catalogues(view.suggested.undo)
-        ));
-        ui.button(format!("Undo for all {}", view.suggested.undo))
-            .clicked()
-    })
-    .inner
+    undo
 }
 
 /// The button for all that have exactly one suggestion: first what it does,

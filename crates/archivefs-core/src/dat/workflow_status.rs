@@ -772,32 +772,18 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             Step::ReadAgain,
         );
     }
-    for one in &facts.unfinished_imports {
-        let name = one.source.file_name().map_or_else(
-            || one.source.to_string_lossy(),
-            |name| name.to_string_lossy(),
-        );
-        add(
-            // One the person cancelled is settled; they can still have it.
-            one.state != AttemptState::Cancelled,
-            format!("Catalogue pack \u{201c}{name}\u{201d}: {}", one.text()),
-            Step::ImportPack {
-                source: one.source.clone(),
-                label: one.button(),
-            },
-        );
-    }
+    // First of all: one press puts thousands of catalogues to work.
     if let Some(pack) = &facts.ready_pack {
         let PackChange {
             added, newer, same, ..
         } = pack.change;
         let what = match (added, newer, same) {
             (_, 0, 0) => format!(
-                "{} not used yet.",
+                "Your TOSEC pack is not in use yet: {} waiting.",
                 counted(
                     pack.catalogues,
-                    "imported TOSEC catalogue is",
-                    "imported TOSEC catalogues are"
+                    "imported catalogue is",
+                    "imported catalogues are"
                 )
             ),
             _ => {
@@ -827,7 +813,7 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
                 } else {
                     format!("{} and {last}", parts.join(", "))
                 };
-                format!("An imported TOSEC pack is not used yet. If you use it, {all}.")
+                format!("Your TOSEC pack is not in use yet. If you use it, {all}.")
             }
         };
         add(
@@ -837,6 +823,21 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             ),
             Step::UseImported {
                 pack_id: pack.pack_id.clone(),
+            },
+        );
+    }
+    for one in &facts.unfinished_imports {
+        let name = one.source.file_name().map_or_else(
+            || one.source.to_string_lossy(),
+            |name| name.to_string_lossy(),
+        );
+        add(
+            // One the person cancelled is settled; they can still have it.
+            one.state != AttemptState::Cancelled,
+            format!("Catalogue pack \u{201c}{name}\u{201d}: {}", one.text()),
+            Step::ImportPack {
+                source: one.source.clone(),
+                label: one.button(),
             },
         );
     }
@@ -1518,10 +1519,12 @@ mod tests {
                 ..Default::default()
             },
         });
+        // It comes before anything else that needs the person.
+        facts.downloads.failed = 1;
         let status = WorkflowStatus::new(facts);
         let said = &status.needs[0].sentence;
         for part in [
-            "If you use it, up to 2,750 catalogues are added, 3 newer versions replace older ones \
+            "Your TOSEC pack is not in use yet. If you use it, up to 2,750 catalogues are added, 3 newer versions replace older ones \
              and 54 take the place of the same ones in your list.",
             "some results can change",
             "You can undo this",
