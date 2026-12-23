@@ -680,46 +680,43 @@ fn note_copied_from(save_dir: &Path, bytes: &[u8], source: &Path) {
     }
 }
 
+/// Whether a receipt's target is this save. The real places are compared (the
+/// data folder or the home folder may be a link, and the receipt keeps the
+/// path the snapshot was made under). If the two cannot both be resolved but
+/// the file names are equal, it cannot be told, so it counts as the same.
+fn same_save(receipt_target: &Path, inside: &Path) -> bool {
+    if receipt_target == inside {
+        return true;
+    }
+    match (fs::canonicalize(receipt_target), fs::canonicalize(inside)) {
+        (Ok(theirs), Ok(ours)) => theirs == ours,
+        _ => receipt_target.file_name() == inside.file_name(),
+    }
+}
+
 /// Whether a restore (or its Undo) put exactly these bytes into this very
 /// save: the restore receipts say so. Then the file's own time is the time of
 /// that write, not of the progress. A snapshot of bytes already there changes
 /// nothing about the file's time and does not count; only a write does. If a
 /// receipt cannot be read it cannot be told, so this says yes (no date).
 fn put_back_by_a_restore(roots: &Snes9xSaveRoots, inside: &Path, inside_sha: &str) -> bool {
-    let receipts = roots.data_dir.join("restore-receipts");
-    let entries = match fs::read_dir(&receipts) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(_) => return true,
-        Ok(entries) => entries,
+    let Some(receipts) = restore_receipts(&roots.data_dir.join("restore-receipts")) else {
+        return true;
     };
-    for entry in entries {
-        let Ok(entry) = entry else { return true };
-        let path = entry.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
-        let Some(receipt) = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        else {
-            return true;
-        };
+    receipts.iter().any(|receipt| {
         let target = receipt
             .pointer("/target_binding/target_path")
             .and_then(serde_json::Value::as_str);
-        if target.map(Path::new) != Some(inside) {
-            continue;
+        let Some(target) = target else { return true };
+        if !same_save(Path::new(target), inside) {
+            return false;
         }
         let wrote =
             |key: &str| receipt.get(key).and_then(serde_json::Value::as_str) == Some(inside_sha);
-        if wrote("post_restore_actual_sha256")
+        wrote("post_restore_actual_sha256")
             || wrote("post_restore_expected_sha256")
             || wrote("pre_restore_target_sha256")
-        {
-            return true;
-        }
-    }
-    false
+    })
 }
 
 /// The date of the progress in EmuWiz's save (when it is certain) and whether
@@ -1699,20 +1696,29 @@ fn try_prune_save_choices(
     ))
 }
 
-/// Every snapshot id a restore receipt in `receipts` names: the one restored
-/// and the backup its Undo needs. `None` when any receipt cannot be read.
-fn named_by_restore_receipts(receipts: &Path) -> Option<std::collections::BTreeSet<String>> {
-    let mut named = std::collections::BTreeSet::new();
+/// Every restore receipt in `receipts`, as written. `None` when the folder or
+/// any receipt cannot be read, because then what they say cannot be told.
+fn restore_receipts(receipts: &Path) -> Option<Vec<serde_json::Value>> {
     let entries = match fs::read_dir(receipts) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(named),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
         entries => entries.ok()?,
     };
+    let mut all = Vec::new();
     for entry in entries {
         let path = entry.ok()?.path();
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
-        let receipt: serde_json::Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+        all.push(serde_json::from_slice(&fs::read(&path).ok()?).ok()?);
+    }
+    Some(all)
+}
+
+/// Every snapshot id a restore receipt in `receipts` names: the one restored
+/// and the backup its Undo needs. `None` when any receipt cannot be read.
+fn named_by_restore_receipts(receipts: &Path) -> Option<std::collections::BTreeSet<String>> {
+    let mut named = std::collections::BTreeSet::new();
+    for receipt in restore_receipts(receipts)? {
         for key in ["snapshot_id", "backup_snapshot_id"] {
             if let Some(id) = receipt.get(key).and_then(serde_json::Value::as_str) {
                 named.insert(id.to_owned());

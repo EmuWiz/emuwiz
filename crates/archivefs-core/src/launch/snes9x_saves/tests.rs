@@ -2263,3 +2263,68 @@ fn an_old_copy_put_back_keeps_its_true_date_but_a_save_a_restore_wrote_has_none(
     let row = row_for(&f, &new);
     assert_eq!(row.inside_progress_unix, Some(1_780_000_000));
 }
+
+#[test]
+fn a_receipt_made_under_a_linked_folder_is_still_recognised() {
+    let f = Fixture::new();
+    let (old, new) = old_beside_new_elsewhere(&f);
+    import(&f, &row_for(&f, &old));
+    let inside = row_for(&f, &new).inside;
+    fs::write(&inside, b"played by the game").unwrap();
+    set_time(&inside, 1_740_000_000);
+    fs::write(&new, b"even newer").unwrap();
+    set_time(&new, 1_770_000_000);
+    // The receipt names the save through a link to EmuWiz's data folder.
+    let link = f.root.join("data-link");
+    std::os::unix::fs::symlink(&f.roots.data_dir, &link).unwrap();
+    let through_link = link.join(inside.strip_prefix(&f.roots.data_dir).unwrap());
+    assert_ne!(through_link, inside);
+    let receipts = f.roots.data_dir.join("restore-receipts");
+    fs::create_dir_all(&receipts).unwrap();
+    fs::write(
+        receipts.join("restore-1.json"),
+        serde_json::json!({
+            "target_binding": { "target_path": through_link },
+            "post_restore_actual_sha256": hex(&Sha256::digest(b"played by the game")),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(row_for(&f, &new).inside_progress_unix, None);
+}
+
+#[test]
+fn a_receipt_whose_place_cannot_be_resolved_but_whose_file_name_is_the_same_means_no_date() {
+    let f = Fixture::new();
+    let (old, new) = old_beside_new_elsewhere(&f);
+    import(&f, &row_for(&f, &old));
+    let inside = row_for(&f, &new).inside;
+    fs::write(&inside, b"played by the game").unwrap();
+    set_time(&inside, 1_740_000_000);
+    fs::write(&new, b"even newer").unwrap();
+    set_time(&new, 1_770_000_000);
+    let gone = Path::new("/no/longer/here").join(inside.file_name().unwrap());
+    let receipts = f.roots.data_dir.join("restore-receipts");
+    fs::create_dir_all(&receipts).unwrap();
+    fs::write(
+        receipts.join("restore-1.json"),
+        serde_json::json!({
+            "target_binding": { "target_path": gone },
+            "post_restore_actual_sha256": hex(&Sha256::digest(b"played by the game")),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(row_for(&f, &new).inside_progress_unix, None);
+    // A receipt for a different file name is no business of this save.
+    fs::write(
+        receipts.join("restore-1.json"),
+        serde_json::json!({
+            "target_binding": { "target_path": "/no/longer/here/Other.srm" },
+            "post_restore_actual_sha256": hex(&Sha256::digest(b"played by the game")),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(row_for(&f, &new).inside_progress_unix, Some(1_740_000_000));
+}
