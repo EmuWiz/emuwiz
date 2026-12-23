@@ -512,3 +512,24 @@ fn another_page_in_between_gives_one_new_check_and_keeps_the_answer() {
     assert!(s.result.is_some(), "the old answer stays on screen");
     assert!(text_rect(&out, "Check again").is_some());
 }
+
+#[test]
+fn a_bios_the_emulator_will_pick_itself_is_not_called_found_but_not_verified() {
+    let f = Fixture::new();
+    let mut readiness = inspection::inspect(f.request.clone()).unwrap();
+    readiness.state = GameFirmwareState::Unknown;
+    assert_eq!(emulator_chooses_sentence(&readiness), None);
+    readiness.evidence[0].provenance = format!(
+        "{}: the BIOS it is set to is not in its BIOS folder.",
+        archivefs_core::patch_manager::PCSX2_CHOOSES_WORDS
+    );
+    let sentence = emulator_chooses_sentence(&readiness).expect("says so");
+    assert!(
+        sentence.starts_with("PCSX2 will choose a BIOS itself"),
+        "{sentence}"
+    );
+    assert!(!sentence.contains("found, but not verified"));
+    // A verified BIOS is never turned into this sentence.
+    readiness.state = GameFirmwareState::Ready;
+    assert_eq!(emulator_chooses_sentence(&readiness), None);
+}

@@ -187,13 +187,19 @@ impl State {
             return;
         };
         // The last answer stays on screen; its age is a detail.
-        ui.label(summary_sentence(
-            self.result
-                .as_ref()
-                .map(|r| (r.requirement.label.as_str(), r.state.clone())),
-            self.error.is_some(),
-            unavailable.is_some(),
-        ));
+        ui.label(
+            if let Some(sentence) = self.result.as_ref().and_then(emulator_chooses_sentence) {
+                sentence.to_owned()
+            } else {
+                summary_sentence(
+                    self.result
+                        .as_ref()
+                        .map(|r| (r.requirement.label.as_str(), r.state.clone())),
+                    self.error.is_some(),
+                    unavailable.is_some(),
+                )
+            },
+        );
         let label = if self.result.is_some() {
             "Check again"
         } else {
@@ -251,6 +257,19 @@ impl State {
             }
         });
     }
+}
+/// When the emulator is set to a BIOS file that is not there and will pick one
+/// itself, the headline says exactly that, in the Play card's own words, never
+/// "found, but not verified".
+fn emulator_chooses_sentence(r: &GameFirmwareReadiness) -> Option<&'static str> {
+    (r.state != GameFirmwareState::Ready
+        && r.evidence.iter().any(|e| {
+            e.provenance
+                .contains(archivefs_core::patch_manager::PCSX2_CHOOSES_WORDS)
+        }))
+    .then_some(
+        "PCSX2 will choose a BIOS itself, so EmuWiz can't say which one it uses. See Details.",
+    )
 }
 /// One plain sentence for what the check shows: what's the matter, and (the
 /// button beside it) what to press.
