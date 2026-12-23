@@ -210,6 +210,9 @@ pub struct AmigaEnvironmentFacts {
     /// complete single-disk game, or the plain reason it is not launchable.
     /// `None` when not read.
     pub adf_identity: Option<Result<String, String>>,
+    /// Why a program the player CHOSE (or the saved choices) cannot be used:
+    /// nothing else takes its place, so the card says which and why.
+    pub chosen_trouble: Vec<String>,
 }
 
 /// The library's own multi-disk grouping for this entry, if any.
@@ -266,7 +269,49 @@ pub fn observe_amiga_environment(
         discovery_available: roots.is_some(),
         whdload,
         adf_identity: None,
+        chosen_trouble: chosen_trouble(),
     }
+}
+
+/// The reason a chosen Amiberry or FS-UAE (or the saved choices) cannot be
+/// used. EmuWiz starts no other copy in its place; the person fixes it or
+/// chooses another in Emulator Setup.
+fn chosen_trouble() -> Vec<String> {
+    use crate::emulator_install_choice as choice;
+    if let Some(kept) = choice::choices_unreadable() {
+        return vec![choice::choices_unreadable_sentence(
+            "Amiberry or FS-UAE",
+            &kept,
+        )];
+    }
+    let mut out = Vec::new();
+    for name in ["Amiberry", "FS-UAE"] {
+        let Some(path) = choice::chosen_program(name) else {
+            continue;
+        };
+        let why = match std::fs::symlink_metadata(&path) {
+            Err(_) => Some("it is not there any more"),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if crate::patch_manager::usable_chosen_link(&path).is_none() {
+                    Some("the link it is leads nowhere")
+                } else {
+                    None
+                }
+            }
+            Ok(meta) if !meta.is_file() => Some("it is not a program file"),
+            Ok(meta) => {
+                use std::os::unix::fs::PermissionsExt;
+                (meta.permissions().mode() & 0o111 == 0).then_some("it is not allowed to run")
+            }
+        };
+        if let Some(why) = why {
+            out.push(format!(
+                "The {name} you chose ({}) cannot be used: {why}. EmuWiz will not start another copy in its place. Fix it, or choose another {name} in Emulator Setup.",
+                path.display()
+            ));
+        }
+    }
+    out
 }
 
 /// One profile's facts, read from its own configuration and Kickstart path.
@@ -399,6 +444,13 @@ pub fn assess_amiga_game(
                 K::Emulator,
                 Blocked,
                 "EmuWiz could not look for FS-UAE or Amiberry (no home folder is set).",
+                Some(AmigaFixRoute::EmulatorSetup),
+            )
+        } else if runnable.is_empty() && !facts.chosen_trouble.is_empty() {
+            check(
+                K::Emulator,
+                Blocked,
+                facts.chosen_trouble.join(" "),
                 Some(AmigaFixRoute::EmulatorSetup),
             )
         } else if facts.profiles.is_empty() {

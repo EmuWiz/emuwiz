@@ -75,7 +75,16 @@ pub struct UnreadableChoices;
 /// cannot be read or parsed is an error, never silently "no choices".
 pub fn load_checked(file: &Path) -> Result<BTreeMap<String, Choice>, UnreadableChoices> {
     match std::fs::read_to_string(file) {
-        Ok(text) => serde_json::from_str(&text).map_err(|_| UnreadableChoices),
+        // Keys are matched in lower case everywhere; a file written or edited by
+        // hand with `"Amiberry"` must not silently choose nothing.
+        Ok(text) => serde_json::from_str::<BTreeMap<String, Choice>>(&text)
+            .map(|choices| {
+                choices
+                    .into_iter()
+                    .map(|(name, choice)| (name.to_ascii_lowercase(), choice))
+                    .collect()
+            })
+            .map_err(|_| UnreadableChoices),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(_) => Err(UnreadableChoices),
     }

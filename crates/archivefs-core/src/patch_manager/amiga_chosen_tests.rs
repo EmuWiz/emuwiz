@@ -1,0 +1,226 @@
+//! The program the player chose reaches the Amiga profiles: its kind comes
+//! from the choice (never from its file name), a chosen link is followed, and
+//! a chosen program that cannot be used is named instead of replaced.
+
+use super::*;
+use crate::emulator_install_choice::{self as choice, Choice};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+struct Scratch {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+}
+
+fn scratch() -> Scratch {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    for settings in ["amiberry", "fs-uae"] {
+        let folder = home.join(".config").join(settings);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(format!("{settings}.conf")), b"x=1\n").unwrap();
+    }
+    Scratch { _dir: dir, home }
+}
+
+fn program(path: &Path) -> PathBuf {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_path_buf()
+}
+
+/// Roots the way `from_environment` builds them, with the choice as saved.
+fn roots_for(scratch: &Scratch) -> AmigaProfileDiscoveryRoots {
+    AmigaProfileDiscoveryRoots {
+        home: scratch.home.clone(),
+        xdg_config_home: scratch.home.join(".config"),
+        xdg_data_home: scratch.home.join(".local/share"),
+        explicit_configuration_roots: Vec::new(),
+        portable_configuration_roots: Vec::new(),
+        explicit_executables: choice::chosen_programs("Amiberry")
+            .into_iter()
+            .map(|path| (AmigaEmulatorKind::Amiberry, path))
+            .chain(
+                choice::chosen_programs("FS-UAE")
+                    .into_iter()
+                    .map(|path| (AmigaEmulatorKind::FsUae, path)),
+            )
+            .collect(),
+        known_version_outputs: BTreeMap::new(),
+    }
+}
+
+fn candidates(scratch: &Scratch, kind: AmigaEmulatorKind) -> Vec<PathBuf> {
+    discover_amiga_profiles(&roots_for(scratch))
+        .profiles
+        .into_iter()
+        .filter(|profile| profile.emulator == kind)
+        .flat_map(|profile| profile.executable_candidates)
+        .filter(|executable| executable.kind == kind)
+        .map(|executable| executable.path)
+        .collect()
+}
+
+fn choose(name: &str, path: &Path) {
+    choice::set_in_memory_for_test(name, Some(Choice::Path { path: path.into() }));
+}
+
+fn forget() {
+    choice::set_in_memory_for_test("Amiberry", None);
+    choice::set_in_memory_for_test("FS-UAE", None);
+}
+
+#[test]
+fn the_exact_n4_case_a_chosen_appimage_in_applications_is_found() {
+    let _guard = choice::test_guard();
+    let s = scratch();
+    let chosen = program(&s.home.join("Applications/Amiberry-8.5.0-x86_64.AppImage"));
+    choose("Amiberry", &chosen);
+    assert_eq!(candidates(&s, AmigaEmulatorKind::Amiberry), vec![chosen]);
+    forget();
+}
+
+#[test]
+fn a_chosen_program_keeps_the_kind_of_its_choice_whatever_its_name() {
+    let _guard = choice::test_guard();
+    for (name, kind, file) in [
+        ("Amiberry", AmigaEmulatorKind::Amiberry, "Emu.AppImage"),
+        ("FS-UAE", AmigaEmulatorKind::FsUae, "my-amiberry-copy"),
+    ] {
+        let s = scratch();
+        let chosen = program(&s.home.join("Applications").join(file));
+        choose(name, &chosen);
+        assert_eq!(candidates(&s, kind), vec![chosen], "{name}");
+        forget();
+    }
+}
+
+#[test]
+fn a_chosen_link_is_followed_to_the_real_file_and_nothing_else_is_started() {
+    let _guard = choice::test_guard();
+    for (name, kind) in [
+        ("Amiberry", AmigaEmulatorKind::Amiberry),
+        ("FS-UAE", AmigaEmulatorKind::FsUae),
+    ] {
+        let s = scratch();
+        let real = program(&s.home.join("real/emulator.AppImage"));
+        let link = s.home.join("Applications/chosen-link");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        choose(name, &link);
+        let found = candidates(&s, kind);
+        assert_eq!(found, vec![fs::canonicalize(&real).unwrap()], "{name}");
+        forget();
+    }
+}
+
+#[test]
+fn nothing_changes_when_everything_is_in_the_usual_places() {
+    let _guard = choice::test_guard();
+    forget();
+    let s = scratch();
+    let amiberry = program(&s.home.join("bin/amiberry"));
+    let fs_uae = program(&s.home.join("bin/fs-uae"));
+    let mut roots = roots_for(&s);
+    roots.explicit_executables = vec![
+        (AmigaEmulatorKind::Amiberry, amiberry.clone()),
+        (AmigaEmulatorKind::FsUae, fs_uae.clone()),
+    ];
+    let found: Vec<(AmigaEmulatorKind, PathBuf)> = discover_amiga_profiles(&roots)
+        .profiles
+        .into_iter()
+        .flat_map(|profile| {
+            profile
+                .executable_candidates
+                .into_iter()
+                .map(|e| (e.kind, e.path))
+        })
+        .collect();
+    assert!(found.contains(&(AmigaEmulatorKind::Amiberry, amiberry)));
+    assert!(found.contains(&(AmigaEmulatorKind::FsUae, fs_uae)));
+}
+
+#[test]
+fn a_chosen_program_that_is_gone_is_named_and_no_other_takes_its_place() {
+    let _guard = choice::test_guard();
+    for name in ["Amiberry", "FS-UAE"] {
+        let s = scratch();
+        let other = program(&s.home.join("bin").join(name.to_ascii_lowercase()));
+        let gone = s.home.join("Applications/gone.AppImage");
+        choose(name, &gone);
+        let mut roots = roots_for(&s);
+        roots.explicit_executables.push((
+            if name == "Amiberry" {
+                AmigaEmulatorKind::Amiberry
+            } else {
+                AmigaEmulatorKind::FsUae
+            },
+            other,
+        ));
+        // The choice narrows the list to the chosen one, which is gone: empty.
+        let kind = if name == "Amiberry" {
+            AmigaEmulatorKind::Amiberry
+        } else {
+            AmigaEmulatorKind::FsUae
+        };
+        let found: Vec<PathBuf> = discover_amiga_profiles(&roots)
+            .profiles
+            .into_iter()
+            .filter(|profile| profile.emulator == kind)
+            .flat_map(|profile| profile.executable_candidates)
+            .map(|e| e.path)
+            .collect();
+        assert!(found.is_empty(), "{name}: {found:?}");
+        let facts = crate::amiga_game_readiness::observe_amiga_environment(
+            Some(&roots),
+            Path::new("/g/Game.lha"),
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        let said = facts.chosen_trouble.join(" ");
+        assert!(said.contains("not there any more"), "{said}");
+        assert!(said.contains("gone.AppImage"), "{said}");
+        forget();
+    }
+}
+
+#[test]
+fn a_set_aside_choices_file_is_said_on_the_card_not_called_a_missing_program() {
+    let _guard = choice::test_guard();
+    forget();
+    choice::set_unreadable_for_test(Some(PathBuf::from("/cfg/choices.json.unreadable-1")));
+    let facts = crate::amiga_game_readiness::observe_amiga_environment(
+        None,
+        Path::new("/g/Game.lha"),
+        &std::sync::atomic::AtomicBool::new(false),
+    );
+    choice::set_unreadable_for_test(None);
+    let said = facts.chosen_trouble.join(" ");
+    assert!(
+        said.contains("could not read your saved emulator choices"),
+        "{said}"
+    );
+    assert!(said.contains("unreadable-1"), "{said}");
+}
+
+#[test]
+fn a_choice_saved_by_emuwiz_and_one_written_with_a_capital_letter_both_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("emulator_installation_choices.json");
+    let mut saved = BTreeMap::new();
+    saved.insert(
+        "amiberry".to_string(),
+        Choice::Path {
+            path: "/a/Amiberry.AppImage".into(),
+        },
+    );
+    choice::save_at(&file, &saved).unwrap();
+    assert!(choice::load_at(&file).contains_key("amiberry"));
+    // A file edited by hand with "Amiberry" must not silently choose nothing.
+    fs::write(
+        &file,
+        br#"{"Amiberry":{"kind":"path","path":"/a/Amiberry.AppImage"}}"#,
+    )
+    .unwrap();
+    assert!(choice::load_at(&file).contains_key("amiberry"));
+}

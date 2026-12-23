@@ -85,6 +85,9 @@ pub struct AmigaWarning {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmigaExecutable {
     pub path: PathBuf,
+    /// Which emulator this program is: from the saved choice or the place it
+    /// was found under, never guessed from its file name.
+    pub kind: AmigaEmulatorKind,
     pub installation_type: AmigaInstallationType,
     pub version: Option<String>,
 }
@@ -678,16 +681,7 @@ fn kind_key(kind: AmigaEmulatorKind) -> u8 {
     }
 }
 fn executable_kind(executable: &AmigaExecutable) -> AmigaEmulatorKind {
-    if executable
-        .path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.to_ascii_lowercase().contains("amiberry"))
-    {
-        AmigaEmulatorKind::Amiberry
-    } else {
-        AmigaEmulatorKind::FsUae
-    }
+    executable.kind
 }
 /// The emulator configuration a launch hands to the emulator. FS-UAE's is
 /// `fs-uae.conf` only: `Launcher.ini` holds the FS-UAE Launcher's own
@@ -782,8 +776,24 @@ fn discover_executables_all(roots: &AmigaProfileDiscoveryRoots) -> Vec<AmigaExec
     crate::path_alias::dedup_by_real_path(&mut values, |entry| entry.1.as_path());
     values
         .into_iter()
-        .filter(|(_, path)| regular(path))
-        .map(|(_kind, path)| AmigaExecutable {
+        .filter_map(|(kind, path)| {
+            // A program the player chose is followed through a link to the
+            // real file (the same program), as the update code does; found
+            // programs stay regular files only.
+            let chosen = roots
+                .explicit_executables
+                .iter()
+                .any(|(_, candidate)| candidate == &path);
+            if regular(&path) {
+                Some((kind, path))
+            } else if chosen {
+                usable_chosen_link(&path).map(|real| (kind, real))
+            } else {
+                None
+            }
+        })
+        .map(|(kind, path)| AmigaExecutable {
+            kind,
             // Only a program set by hand is `Explicit`; the chosen one keeps
             // its location's type (see `emulator_install_choice::set_by_hand`),
             // so a chosen FS-UAE still starts the ordinary FS-UAE settings.
@@ -1082,6 +1092,16 @@ fn safe_regular(path: &Path, warnings: &mut Vec<AmigaWarning>) -> bool {
         }
     }
 }
+/// A chosen program that is a link to a regular file: the real file.
+pub fn usable_chosen_link(path: &Path) -> Option<PathBuf> {
+    let link = fs::symlink_metadata(path).ok()?;
+    if !link.file_type().is_symlink() {
+        return None;
+    }
+    let real = fs::canonicalize(path).ok()?;
+    regular(&real).then_some(real)
+}
+
 fn regular(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
@@ -1617,3 +1637,7 @@ mod chosen_per_emulator_tests {
         assert_eq!(both_chosen, vec![programs[1].clone(), programs[3].clone()]);
     }
 }
+
+#[cfg(test)]
+#[path = "amiga_chosen_tests.rs"]
+mod chosen_program_tests;

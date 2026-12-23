@@ -25,6 +25,7 @@ fn env(profiles: Vec<AmigaProfileFacts>) -> AmigaEnvironmentFacts {
         discovery_available: true,
         whdload: None,
         adf_identity: None,
+        chosen_trouble: Vec::new(),
     }
 }
 
@@ -601,4 +602,28 @@ fn a_dat_verified_single_disk_adf_gets_a_launch_route_and_others_stay_blocked() 
     }
     let cd = assess_amiga_game(AmigaCdMachine::Cd32, path, false, None, Some(&facts));
     assert!(!cd.launch_route_exists);
+}
+
+#[test]
+fn a_chosen_program_that_cannot_be_used_is_named_on_the_card_not_called_missing() {
+    let mut facts = env(vec![AmigaProfileFacts {
+        executable_found: false,
+        ..profile(AmigaEmulatorKind::Amiberry, None)
+    }]);
+    facts.chosen_trouble = vec![
+        "The Amiberry you chose (/a/b.AppImage) cannot be used: it is not there any more.".into(),
+    ];
+    let readiness = assess_amiga_game(AMIGA, Path::new("/g/Game.lha"), false, None, Some(&facts));
+    let emulator = readiness
+        .checks
+        .iter()
+        .find(|check| check.kind == K::Emulator)
+        .expect("an emulator check");
+    assert_eq!(emulator.state, Blocked);
+    assert!(
+        emulator.detail.contains("not there any more"),
+        "{}",
+        emulator.detail
+    );
+    assert!(!emulator.detail.contains("but not the program itself"));
 }

@@ -465,6 +465,7 @@ mod tests {
             &AmigaProfile {
                 executable_candidates: vec![AmigaExecutable {
                     path: "/usr/bin/fs-uae".into(),
+                    kind: crate::patch_manager::AmigaEmulatorKind::FsUae,
                     installation_type: AmigaInstallationType::Native,
                     version: None,
                 }],
