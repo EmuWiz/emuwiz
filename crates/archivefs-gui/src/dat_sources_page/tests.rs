@@ -1724,7 +1724,11 @@ fn what_the_new_catalogues_did_is_said_beside_undo() {
         checked_no_match: games,
         ..Default::default()
     };
-    let counts = BTreeMap::from([("Game Boy".to_string(), of(4)), ("SNES".to_string(), of(9))]);
+    let count = |games| {
+        let parts = [("Game Boy".to_string(), of(games)), ("SNES".into(), of(9))];
+        std::sync::Arc::new(BTreeMap::from(parts))
+    };
+    let counts = count(4);
     page.note_outcome_of_suggested(Some(&counts));
     assert_eq!(page.outcome_of_suggested(), None, "nothing was set");
 
@@ -1735,6 +1739,10 @@ fn what_the_new_catalogues_did_is_said_beside_undo() {
     let said = page.view().suggested.outcome.unwrap();
     assert!(said.starts_with("Checked 4 games with the new"), "{said}");
     assert!(said.contains("none could be verified"), "{said}");
+    // A newer count is taken in though the list is the same.
+    page.note_outcome_of_suggested(Some(&count(5)));
+    let said = page.outcome_of_suggested().unwrap();
+    assert!(said.starts_with("Checked 5 games"), "{said}");
 
     // With another list for that system nobody can tell which one it was.
     let mut saved = page.saved.clone();
@@ -1743,6 +1751,10 @@ fn what_the_new_catalogues_did_is_said_beside_undo() {
     page.take_saved(saved);
     page.note_outcome_of_suggested(Some(&counts));
     assert_eq!(page.outcome_of_suggested(), None);
+
+    page.apply(DatSourcesPageAction::UndoSuggestedSystems);
+    page.note_outcome_of_suggested(Some(&counts));
+    assert_eq!(page.outcome_of_suggested(), None, "taken back");
 }
 
 #[test]

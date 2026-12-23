@@ -3880,7 +3880,7 @@ impl NativeWorkflows {
         let counting_again = identification.updating || page.counting_catalogues();
         let library = identification.library;
         if part == StatusPart::Top {
-            page.note_outcome_of_suggested(identification.by_system.as_deref());
+            page.note_outcome_of_suggested(identification.by_system.as_ref());
         }
         let status = page.workflow_status(identification);
         let list = &mut self.app.sources_ui.dat_sources_ui;

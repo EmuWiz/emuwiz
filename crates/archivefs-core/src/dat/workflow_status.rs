@@ -390,7 +390,8 @@ pub fn first_catalogues_line<'a>(systems: impl IntoIterator<Item = &'a Buckets>)
     let mut why: std::collections::BTreeMap<&str, usize> = Default::default();
     for part in systems {
         verified += part.verified;
-        to_check += part.ready_to_check + part.needs_checking_again - part.checked_again_later;
+        let again = part.needs_checking_again;
+        to_check += part.ready_to_check + again.saturating_sub(part.checked_again_later);
         later += part.tried_again_later + part.checked_again_later;
         let reasons = [
             ("not listed in them", part.checked_no_match),
@@ -400,7 +401,7 @@ pub fn first_catalogues_line<'a>(systems: impl IntoIterator<Item = &'a Buckets>)
         let unsettled = part.unsettled_reasons.iter();
         for (reason, games) in reasons
             .into_iter()
-            .chain(unsettled.map(|(reason, games)| (reason.as_str(), *games)))
+            .chain(unsettled.map(|(reason, games)| (of_several(reason), *games)))
             .filter(|(_, games)| *games > 0)
         {
             *why.entry(reason).or_default() += games;
@@ -427,11 +428,17 @@ pub fn first_catalogues_line<'a>(systems: impl IntoIterator<Item = &'a Buckets>)
     };
     let mut why: Vec<_> = why.into_iter().collect();
     why.sort_by_key(|(_, games)| std::cmp::Reverse(*games));
+    // The rest is under Details.
+    let rest: usize = why.iter().skip(3).map(|(_, games)| games).sum();
+    why.truncate(3);
     if !why.is_empty() {
-        let why: Vec<String> = why
+        let mut why: Vec<String> = why
             .iter()
             .map(|(reason, games)| format!("{reason} ({})", number(*games)))
             .collect();
+        if rest > 0 {
+            why.push(format!("and {} for other reasons", number(rest)));
+        }
         let others = if verified > 0 {
             " Why not the others"
         } else {
@@ -450,6 +457,20 @@ pub fn first_catalogues_line<'a>(systems: impl IntoIterator<Item = &'a Buckets>)
         );
     }
     Some(line)
+}
+
+/// A reason that is worded for one game, where it stands for several.
+fn of_several(reason: &str) -> &str {
+    match reason {
+        "its format is not covered by the catalogue" => "file format not covered",
+        "its archive's contents could not be matched to a catalogue entry" => {
+            "archive contents match no entry"
+        }
+        "no installed catalogue lists it in a way that can be matched" => {
+            "no list gives a definite answer"
+        }
+        other => other,
+    }
 }
 
 /// The catalogues EmuWiz downloads itself.
@@ -1794,7 +1815,12 @@ mod tests {
         assert_eq!(line(&[]), None);
         assert_eq!(line(&[&one(9, 0, &[])]), None, "nothing checked yet");
 
-        let format = "its format is not covered by the catalogue";
+        use crate::dat::collection_counts::plain_unsettled_reason;
+        use crate::dat::library_verification::{MEMBERS_WITHOUT_RESULT, NOT_IN_CATALOGUE_FORMATS};
+        let texts =
+            [NOT_IN_CATALOGUE_FORMATS, MEMBERS_WITHOUT_RESULT, NOTHING].map(plain_unsettled_reason);
+        let [format, archive, nothing] = texts.each_ref().map(String::as_str);
+        const NOTHING: &str = "No catalogue of the system could give a definitive result for it";
         let (a, b) = (one(0, 0, &[(format, 3)]), one(0, 2, &[(format, 4)]));
         let none = Buckets {
             checked_no_match: 1_200,
@@ -1803,7 +1829,7 @@ mod tests {
         assert_eq!(
             line(&[&a, &b, &none]).unwrap(),
             "Checked 1,207 games with the new catalogues: none could be verified. \
-             Why: not listed in them (1,200); its format is not covered by the catalogue (7). \
+             Why: not listed in them (1,200); file format not covered (7). \
              2 could not be read and will be tried again."
         );
         let mut some = one(5, 0, &[(format, 1)]);
@@ -1811,7 +1837,18 @@ mod tests {
         assert_eq!(
             line(&[&some]).unwrap(),
             "So far checked 3 games with the new catalogues: 2 verified. \
-             Why not the others: its format is not covered by the catalogue (1). 5 still to check."
+             Why not the others: file format not covered (1). 5 still to check."
+        );
+        // Only the largest three; a count between two states stops nothing.
+        let mut many = one(0, 0, &[(format, 9), (archive, 8), (nothing, 7), ("odd", 2)]);
+        many.checked_no_match = 1;
+        many.checked_again_later = 1;
+        assert_eq!(
+            line(&[&many]).unwrap(),
+            "Checked 27 games with the new catalogues: none could be verified. \
+             Why: file format not covered (9); archive contents match no entry (8); \
+             no list gives a definite answer (7); and 3 for other reasons. \
+             1 could not be read and will be tried again."
         );
         some = Buckets {
             verified: 1,

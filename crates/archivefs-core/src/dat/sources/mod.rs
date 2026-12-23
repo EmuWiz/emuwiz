@@ -488,6 +488,7 @@ impl DatSourceEntry {
         self.platform = platform;
         self.platform_recognised_from = None;
         self.recognition_receipt = None;
+        self.name_if_nameless();
     }
 
     /// Who set `platform`, from what is saved with it. Never guessed: a
@@ -560,10 +561,18 @@ impl DatSourceEntry {
             .map(str::trim)
             .filter(|name| !name.is_empty() && !is_checksum(name));
         let source = header.and_then(|header| header.ecosystem);
+        // A software list has only a short code inside, like "gx4000".
+        let inside = inside.filter(|_| source != Some(DatEcosystem::MAMESoftwareList));
         self.display_name = match (inside, source, self.platform_display()) {
             (Some(name), ..) => fitting_name(name.to_string()),
             (None, Some(source), Some(system)) => {
-                fitting_name(format!("{} list for {system}", source.label()))
+                let source = source.label();
+                let list = if source.ends_with("list") {
+                    ""
+                } else {
+                    " list"
+                };
+                fitting_name(format!("{source}{list} for {system}"))
             }
             _ => UNNAMED_CATALOGUE.to_string(),
         };

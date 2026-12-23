@@ -979,6 +979,21 @@ fn a_catalogue_is_never_called_by_a_checksum() {
     assert_eq!(load(&without_name), format!("TOSEC list for {system}"));
     assert_eq!(load(&|old| old.health.header = None), UNNAMED_CATALOGUE);
 
+    // Of a software list only a short code is known, and its system with it.
+    let software_list = |old: &mut DatSourceEntry| {
+        let header = old.health.header.as_mut().unwrap();
+        header.name = Some("gx4000".into());
+        header.ecosystem = Some(crate::dat::model::DatEcosystem::MAMESoftwareList);
+    };
+    assert_eq!(load(&software_list), UNNAMED_CATALOGUE);
+    let mut list = entry.clone();
+    list.display_name = UNNAMED_CATALOGUE.into();
+    software_list(&mut list);
+    list.set_platform_by_person(Some("AmstradGX4000".into()));
+    let system = crate::platform::display_name_for("AmstradGX4000");
+    let named = format!("MAME software list for {system}");
+    assert_eq!(list.display_name, named);
+
     // A name a person gave stays, also when it only looks a little like one.
     for name in ["My list", "deadbeef", "0123456789abcdef.dat"] {
         assert_eq!(load(&|old| old.display_name = name.into()), name);

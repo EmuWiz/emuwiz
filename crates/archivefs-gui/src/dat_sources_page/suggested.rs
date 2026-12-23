@@ -8,6 +8,7 @@ use archivefs_core::dat::workflow_status::{first_catalogues_line, why_asked};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 /// A pack that is being taken into use writes the same list.
 pub(super) const BUSY: &str = "Wait for the running catalogue work to finish first.";
@@ -55,7 +56,12 @@ pub(super) struct Suggested {
     said: Option<Result<String, String>>,
     /// What the check of their games came to.
     outcome: Option<String>,
+    /// The list and the count `outcome` was made of.
+    outcome_of: Option<(u64, Option<PartsBySystem>)>,
 }
+
+/// The parts of each system in one count of the library.
+type PartsBySystem = Arc<BTreeMap<String, Buckets>>;
 
 /// What the page shows of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -227,10 +233,17 @@ impl DatSourcesPageState {
 
     /// Says what came of the systems that have no other catalogue. For one that
     /// had some before, nobody can tell which of them a game was read with.
-    pub(crate) fn note_outcome_of_suggested(
-        &mut self,
-        by_system: Option<&BTreeMap<String, Buckets>>,
-    ) {
+    pub(crate) fn note_outcome_of_suggested(&mut self, by_system: Option<&PartsBySystem>) {
+        // Asked in every picture, and there may be thousands of lists.
+        let list = self.saved.revision();
+        let same_count = |of: &Option<PartsBySystem>| match (of, by_system) {
+            (Some(of), Some(now)) => Arc::ptr_eq(of, now),
+            (of, now) => of.is_none() && now.is_none(),
+        };
+        let of = self.suggested.outcome_of.as_ref();
+        if of.is_some_and(|(of, count)| *of == list && same_count(count)) {
+            return;
+        }
         let mut outcome = None;
         if let Some(by_system) = by_system
             && !self.suggested.record.catalogues.is_empty()
@@ -254,6 +267,7 @@ impl DatSourcesPageState {
             outcome = first_catalogues_line(parts);
         }
         self.suggested.outcome = outcome;
+        self.suggested.outcome_of = Some((list, by_system.cloned()));
     }
 
     pub(crate) fn outcome_of_suggested(&self) -> Option<&str> {
@@ -362,6 +376,7 @@ impl DatSourcesPageState {
         self.draft = next.clone();
         self.take_saved(next);
         self.suggested.record = record;
+        self.suggested.outcome_of = None;
         Ok(said)
     }
 
@@ -421,6 +436,7 @@ impl DatSourcesPageState {
         restore(&mut self.draft);
         record.catalogues.clear();
         self.suggested.record = record;
+        self.suggested.outcome_of = None;
         // Left behind it would do nothing: none of them is set as it says.
         let _ = write(&self.config_path, &self.suggested.record);
         self.mark_results_stale_in_background(ids);
