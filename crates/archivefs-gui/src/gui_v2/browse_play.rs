@@ -725,6 +725,15 @@ impl App {
         if self.filter.installed_only {
             marks.push("installed only".into());
         }
+        // Not a filter, but never to be hidden: games on storage that is not
+        // connected stay listed, and the way to check them is inside.
+        let unreachable: usize = self.library.unavailable.values().sum();
+        if unreachable > 0 && self.collections.scoped().is_none() {
+            marks.push(format!(
+                "{} on storage not connected",
+                thousands(unreachable)
+            ));
+        }
         marks
     }
 

@@ -1543,10 +1543,8 @@ impl App {
             self.router.current,
             Route::BrowsePlay | Route::BrowsePlayGame(_)
         ) {
-            // A compact window keeps its height for the covers.
-            if !super::browse_play::library_compact(ui.ctx()) {
-                ui.label("Find a game, check that it is ready, then play.");
-            }
+            // The Library says nothing under its title: the games, not a
+            // sentence, are what belongs in the top third of the window.
         } else if let Route::Tool(tool) = &self.router.current {
             ui.label(tool.purpose());
         } else if matches!(self.router.current, Route::GameCheck(_)) {
