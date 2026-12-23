@@ -736,14 +736,16 @@ impl EmulatorInventoryPageState {
                 size,
                 plan.target_path.display()
             ));
-            let name = plan
-                .target_path
+            let name = review
+                .installation
+                .executable_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             if !plan.installed_version.is_empty() && name.contains(&plan.installed_version) {
                 ui.label(format!(
-                    "The file keeps its name ({name}) so shortcuts and your chosen emulator keep working; the version shown here is the real one."
+                    "The name {name} stays, though it now starts {}: shortcuts and your chosen emulator keep working, and this page shows the real version.",
+                    plan.new_version
                 ));
             }
             if let Some(why) =

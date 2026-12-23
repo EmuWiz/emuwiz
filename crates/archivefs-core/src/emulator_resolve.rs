@@ -483,7 +483,16 @@ pub fn enrich_with(
             if i.update_capability == UpdateCapability::ManualUnknown {
                 i.update_capability = UpdateCapability::UpstreamRelease;
             }
-            if i.version.is_none() {
+            // What EmuWiz installed here is the best witness of the version: a
+            // name (the file's or a link to it) keeps saying the old one.
+            if let Some(v) = crate::emulator_update::recorded_version(&real) {
+                set_version(
+                    &mut i,
+                    v,
+                    VersionSource::PackageMetadata,
+                    VersionConfidence::PackageMetadata,
+                );
+            } else if i.version.is_none() {
                 let named = crate::emulator_inventory::version_from_file_name(&name);
                 if let Some(v) = named {
                     set_version(

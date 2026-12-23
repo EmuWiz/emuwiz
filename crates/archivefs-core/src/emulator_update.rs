@@ -1500,6 +1500,30 @@ fn terminal_consistent(j: &UpdateJournal) -> Result<bool, UpdateExecutionError> 
         })
 }
 /// Directory filenames are display order only; never Undo authority.
+/// The version EmuWiz itself installed (or restored) at this exact file, from
+/// its update record, when the file is still exactly what that record made.
+/// A file or link NAME can say an older version for ever (`Cemu-2.6-x86_64.AppImage`
+/// pointing at a file that now is 2.7); the record is the better witness.
+#[must_use]
+pub fn recorded_version(real: &Path) -> Option<String> {
+    let root = real.parent()?;
+    let current = file_identity(real).ok()?;
+    let latest = discover_update_records(root)
+        .into_iter()
+        .filter_map(|entry| entry.journal.ok())
+        .filter(|journal| journal.target_path == real)
+        .max_by_key(|journal| journal.sequence.unwrap_or(0))?;
+    match latest.state {
+        UpdateTransactionState::Published if latest.staged_identity == Some(current) => {
+            Some(latest.new_version)
+        }
+        UpdateTransactionState::RolledBack if latest.original_identity == Some(current) => {
+            Some(latest.old_version)
+        }
+        _ => None,
+    }
+}
+
 pub fn discover_update_records(root: &Path) -> Vec<UpdateRecordEntry> {
     let directory = root.join(ROLLBACK_DIR);
     let failure = |message: String| UpdateRecordEntry {
@@ -3505,6 +3529,22 @@ mod tests {
             UpdateTransactionState::RolledBack
         );
         assert_eq!(target(&f), OLD);
+    }
+
+    #[test]
+    fn after_an_update_the_record_not_the_links_name_says_the_version_and_undo_restores_it() {
+        let f = fixture();
+        let real = fs::canonicalize(&f.installation.executable_path).unwrap();
+        // Nothing recorded yet: nothing to say.
+        assert_eq!(recorded_version(&real), None);
+        let journal = run(&f, stopped).unwrap();
+        assert_eq!(recorded_version(&real), Some(journal.new_version.clone()));
+        let original = fs::read(&f.plan.rollback_path).unwrap();
+        let undone = rollback_staged_update(&journal, stopped).unwrap();
+        assert_eq!(undone.state, UpdateTransactionState::RolledBack);
+        // Byte for byte the old file, and the old version again.
+        assert_eq!(target(&f), original);
+        assert_eq!(recorded_version(&real), Some(journal.old_version.clone()));
     }
 
     #[test]
