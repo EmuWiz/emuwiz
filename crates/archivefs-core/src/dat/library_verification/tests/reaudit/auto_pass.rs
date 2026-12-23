@@ -1272,3 +1272,61 @@ fn a_zip_not_read_because_its_drive_went_away_is_never_settled() {
     f.sized();
     assert!(read_again());
 }
+
+/// A game that every list was asked about is not to be checked again until its
+/// file or one of the lists changes.
+#[test]
+fn a_game_in_no_list_is_answered_until_its_file_or_a_list_changes() {
+    let f = world();
+    f.add(14, "other.gb", Some(b"in neither list"), Some("Game Boy"));
+    f.sized();
+    let registry = f.registry();
+    let answered = |id: i64| {
+        let database = Database::open_read_only(&f.db).unwrap();
+        let games = database.load_archives().unwrap();
+        let game = games.iter().find(|game| game.id == id).unwrap();
+        crate::dat::reaudit::answered_before(&database, inputs_for(&registry, &f), game).unwrap()
+    };
+    assert_eq!((answered(11), answered(14)), (None, None), "never checked");
+
+    pass(&f, limits(100, 2));
+    let one = answered(11).expect("the only list does not have it");
+    assert_eq!((one.lists, one.undecided), (1, None));
+    assert_eq!(one.only_list.as_deref(), Some("Synthetic TOSEC"));
+    let both = answered(14).expect("neither of the two lists has it");
+    assert_eq!(
+        (both.lists, both.only_list, both.undecided),
+        (2, None, None)
+    );
+    assert_eq!(answered(10), None, "a verified game");
+    assert_eq!(answered(12), None, "a game without a system");
+
+    // One of the two lists is updated: the other system's answer still holds.
+    let list = f.dir.path().join("gb-two.dat");
+    let text = std::fs::read_to_string(&list).unwrap();
+    std::fs::write(&list, text.replace("gb-two", "gb-two, newer")).unwrap();
+    assert_eq!(answered(14), None, "a list changed");
+    assert!(answered(11).is_some());
+
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    std::fs::write(f.root.join("unknown.tap"), b"another content").unwrap();
+    assert_eq!(answered(11), None, "the file changed");
+}
+
+/// A check that left it undecided is an answer too, for the same list only.
+#[test]
+fn an_undecided_check_is_answered_until_the_list_changes() {
+    let f = world();
+    f.write_unsure_dat("v2", None);
+    f.check_one(11, "unknown.tap");
+    let registry = f.registry();
+    let answered = || {
+        let database = Database::open_read_only(&f.db).unwrap();
+        let games = database.load_archives().unwrap();
+        let game = games.iter().find(|game| game.id == 11).unwrap();
+        crate::dat::reaudit::answered_before(&database, inputs_for(&registry, &f), game).unwrap()
+    };
+    assert!(answered().is_some_and(|answer| answer.undecided.is_some()));
+    f.write_unsure_dat("v3", Some(b"in no catalogue"));
+    assert_eq!(answered(), None);
+}

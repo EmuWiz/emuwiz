@@ -665,7 +665,7 @@ impl Game {
                 "Checked {day}: its content fits more than one catalogue entry, or none exactly. Review the evidence before relying on it."
             ),
             O::NotMatched => format!(
-                "Checked {day}: its content matched no entry in the catalogue. That does not prove the file is damaged. Re-check with another catalogue if you have one."
+                "Checked {day}: its content matched no entry in the catalogue. That does not prove the file is damaged. If you have another catalogue, add it and EmuWiz checks this game again."
             ),
         })
     }

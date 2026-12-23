@@ -1611,17 +1611,34 @@ impl Database {
     /// Every saved "listed in no catalogue of the set" record whose game is
     /// still at the path it had then (schema 29).
     pub fn catalogue_set_no_matches(&self) -> Result<HashMap<i64, CatalogueSetNoMatch>> {
+        self.catalogue_set_no_matches_where(None)
+    }
+
+    /// [`Self::catalogue_set_no_matches`] for one game.
+    pub(crate) fn catalogue_set_no_match_for(
+        &self,
+        archive_id: i64,
+    ) -> Result<Option<CatalogueSetNoMatch>> {
+        let mut found = self.catalogue_set_no_matches_where(Some(archive_id))?;
+        Ok(found.remove(&archive_id))
+    }
+
+    fn catalogue_set_no_matches_where(
+        &self,
+        archive_id: Option<i64>,
+    ) -> Result<HashMap<i64, CatalogueSetNoMatch>> {
+        let only = archive_id.map_or("", |_| "WHERE n.archive_id = ?1");
         let mut statement = self
             .connection
-            .prepare(
+            .prepare(&format!(
                 "SELECT n.archive_id, n.archive_path, n.platform, n.set_sha256, n.catalogue_count, \
                         n.checked_at, n.facts_json \
                  FROM dat_catalogue_set_no_matches n JOIN archives a \
-                   ON a.id = n.archive_id AND a.absolute_path_cached = n.archive_path",
-            )
+                   ON a.id = n.archive_id AND a.absolute_path_cached = n.archive_path {only}"
+            ))
             .map_err(|error| db_error("failed to prepare catalogue-set results", error))?;
         let mut rows = statement
-            .query([])
+            .query(rusqlite::params_from_iter(archive_id))
             .map_err(|error| db_error("failed to query catalogue-set results", error))?;
         let mut out = HashMap::new();
         while let Some(row) = rows

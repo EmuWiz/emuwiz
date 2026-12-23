@@ -677,6 +677,59 @@ mod one_action_in_game_details {
         assert_eq!(app.router.current, Route::GameCheck(legacy.archive.id));
     }
 
+    /// The owner's words: "recommends repeating the unsuccessful check".
+    #[test]
+    fn a_game_in_no_catalogue_offers_a_catalogue_until_one_changes() {
+        let f = VerifiedGame::built(RomState::Mismatched);
+        let (_, finding) = super::check(&f, &super::game(&f));
+        assert_eq!(finding, Finding::NoMatch);
+        let game = super::game(&f);
+        let now = || {
+            let database = Database::open_read_only(&f.database).unwrap();
+            let loaded = super::inputs(&f);
+            let answered = archivefs_core::dat::reaudit::answered_before(
+                &database,
+                loaded.inventory.inputs(),
+                &game.archive,
+            )
+            .unwrap();
+            super::super::super::game_verification_guidance::unless_answered(
+                panel(&f, &game),
+                answered.as_ref(),
+            )
+        };
+        let card = now();
+        assert_eq!(card.action, Action::AddCatalogue, "{card:?}");
+        let context = egui::Context::default();
+        let mut app = details(&context, f.library(), game.archive.id, card);
+        let strings = shown(&context, &mut app);
+        assert_eq!(count(&strings, "Add a catalogue"), 1, "{strings:?}");
+        assert!(strings.iter().any(|line| line.starts_with("Checked on 2")));
+        assert!(!strings.iter().any(|line| line.starts_with("To check it")));
+        // Still there for whoever wants it, under "More for this game".
+        assert_eq!(count(&strings, "Re-check this game"), 1, "{strings:?}");
+        click(&context, &mut app, "Add a catalogue");
+        assert_eq!(app.router.current, Route::Section(Section::Dat));
+
+        // The catalogue is updated: now another check can find something.
+        let list = std::fs::read_to_string(&f.dat).unwrap();
+        std::fs::write(
+            &f.dat,
+            list.replace("</datafile>", "<!-- newer --></datafile>"),
+        )
+        .unwrap();
+        let card = now();
+        assert_eq!(card.action, Action::Recheck, "{card:?}");
+        let mut app = details(&context, f.library(), game.archive.id, card);
+        let strings = shown(&context, &mut app);
+        assert_eq!(count(&strings, "Add a catalogue"), 0, "{strings:?}");
+        assert!(
+            strings
+                .iter()
+                .any(|line| line.contains("Re-check this game under More"))
+        );
+    }
+
     #[test]
     fn a_saved_result_and_the_system_tally_are_two_differently_named_links() {
         let f = VerifiedGame::new();

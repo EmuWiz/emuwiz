@@ -1205,20 +1205,39 @@ fn the_card_never_says_needs_setup_for_a_game_with_no_system() {
 
 /// A count from before the last check must not say "Not checked yet" over its
 /// answer, and the likely other version stands below the card with one button.
+/// Once a catalogue was added or updated, the check is that button again.
 #[test]
 fn an_older_count_never_hides_what_the_last_check_said() {
     use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
     let game = fixture("Amiga", "lha").game;
-    for (why, headline, button) in [
+    let weak = || CheckWhy::Unsettled("only a weak checksum matched".into());
+    let settled = "Verification: Checked, no certain match";
+    let again = "Verification: Worth checking again";
+    for (why, action, headline, button) in [
         (
             CheckWhy::Ready,
-            "Verification: Checked, no certain match",
-            None,
+            Action::AddCatalogue,
+            settled,
+            "Add a catalogue",
         ),
         (
-            CheckWhy::Unsettled("only a weak checksum matched".into()),
+            CheckWhy::NeedsCheckingAgain,
+            Action::AddCatalogue,
+            settled,
+            "Add a catalogue",
+        ),
+        (CheckWhy::Ready, Action::Recheck, again, "Check now"),
+        (
+            CheckWhy::NeedsCheckingAgain,
+            Action::Recheck,
+            "Verification: Needs checking again",
+            "Check now",
+        ),
+        (
+            weak(),
+            Action::Recheck,
             "Verification: Checked, not settled",
-            Some("See why"),
+            "See why",
         ),
     ] {
         let context = eframe::egui::Context::default();
@@ -1227,7 +1246,7 @@ fn an_older_count_never_hides_what_the_last_check_said() {
             game: Some(game.archive.id),
             result: Some(Guidance {
                 checked: Some("Checked on 2026-12-22 with \u{201c}Amiga\u{201d}.".into()),
-                ..guidance(CHECKED_WITHOUT_MATCH, "the saved words", Action::Recheck)
+                ..guidance(CHECKED_WITHOUT_MATCH, "the saved words", action)
             }),
             other_version: archivefs_core::dat::other_version::other_version(
                 "EvilDawn_v1.0.lha",
@@ -1251,6 +1270,10 @@ fn an_older_count_never_hides_what_the_last_check_said() {
         let all = texts.join(" ");
         assert!(!all.contains("Not checked yet"), "{all}");
         assert_eq!(all.matches("you likely have version 1.0").count(), 1);
-        assert_eq!(texts.iter().any(|text| text == "See why"), button.is_some());
+        let buttons: Vec<_> = ["Add a catalogue", "Check now", "See why"]
+            .into_iter()
+            .filter(|label| texts.iter().any(|text| text == label))
+            .collect();
+        assert_eq!(buttons, [button], "{texts:#?}");
     }
 }
