@@ -7298,8 +7298,13 @@ fn gui_v2_library_play_cancel_and_the_reason_are_in_view_at_common_sizes() {
 
 /// The Library's rarely used controls sit behind one More button, marked
 /// with what is chosen inside, and the first games start high in the window.
-#[test]
-fn gui_v2_library_more_row_hides_rare_controls_and_marks_active_ones() {
+/// (Three tests, so a failure names the step that broke.)
+mod library_more_row {
+    use super::*;
+
+    const HAND_PICKED: &str = "Collections are hand-picked sets of games.";
+    const SIZE: [f32; 2] = [1920.0, 1080.0];
+
     fn drawn(shape: &egui::Shape, needle: &str, found: &mut Vec<egui::Rect>) {
         match shape {
             egui::Shape::Text(text) if text.galley.text().contains(needle) => {
@@ -7309,59 +7314,79 @@ fn gui_v2_library_more_row_hides_rare_controls_and_marks_active_ones() {
             _ => {}
         }
     }
-    let hand_picked = "Collections are hand-picked sets of games.";
-    let size = [1920.0, 1080.0];
-    let context = egui::Context::default();
-    let mut app = fixture(&context);
-    app.simple.enabled = true;
-    app.loaded = true;
-    app.library = Arc::new(Library::new(
-        (1..=40)
-            .map(|id| archive(id, &format!("Game {id}"), Some("SNES")))
-            .collect(),
-    ));
-    app.indices = (0..app.library.games.len()).collect();
-    app.artwork.index = Some(Arc::new(MediaIndex::default()));
-    app.router.current = Route::BrowsePlay;
-    let find = |output: &egui::FullOutput, needle: &str| {
+
+    fn find(output: &egui::FullOutput, needle: &str) -> Vec<egui::Rect> {
         let mut found = Vec::new();
         for shape in &output.shapes {
             drawn(&shape.shape, needle, &mut found);
         }
         found
-    };
-    frame(&context, &mut app, size);
-    let closed = frame(&context, &mut app, size);
-    assert!(
-        !find(&closed, "More").is_empty(),
-        "the More button is drawn"
-    );
-    assert!(
-        find(&closed, hand_picked).is_empty(),
-        "the explanation is behind More"
-    );
-    let game = find(&closed, "Game 1");
-    assert!(!game.is_empty(), "the first games are drawn");
-    assert!(
-        game.iter().any(|rect| rect.min.y < size[1] * 0.62),
-        "the first game's caption starts in the top 62% of the window: {game:?}"
-    );
-    // A chosen view shows on the closed row.
-    app.one_per_game.view.enabled = true;
-    frame(&context, &mut app, size);
-    let marked = frame(&context, &mut app, size);
-    assert!(
-        !find(&marked, "More · One per Game").is_empty(),
-        "an active view is marked on the closed More row"
-    );
-    // Opened, the controls are all there.
-    app.browse_play.filters_open = true;
-    frame(&context, &mut app, size);
-    let open = frame(&context, &mut app, size);
-    assert!(
-        !find(&open, hand_picked).is_empty(),
-        "opened More shows the collections text"
-    );
+    }
+
+    fn library_app(context: &egui::Context) -> App {
+        let mut app = fixture(context);
+        app.simple.enabled = true;
+        app.loaded = true;
+        app.library = Arc::new(Library::new(
+            (1..=40)
+                .map(|id| archive(id, &format!("Game {id}"), Some("SNES")))
+                .collect(),
+        ));
+        app.indices = (0..app.library.games.len()).collect();
+        app.artwork.index = Some(Arc::new(MediaIndex::default()));
+        app.router.current = Route::BrowsePlay;
+        app
+    }
+
+    #[test]
+    fn closed_row_draws_more_and_hides_the_collections_text() {
+        let context = egui::Context::default();
+        let mut app = library_app(&context);
+        frame(&context, &mut app, SIZE);
+        let closed = frame(&context, &mut app, SIZE);
+        assert!(
+            !find(&closed, "More").is_empty(),
+            "the More button is drawn"
+        );
+        assert!(
+            find(&closed, HAND_PICKED).is_empty(),
+            "the explanation is behind More"
+        );
+    }
+
+    #[test]
+    fn the_first_games_start_high_in_the_window() {
+        let context = egui::Context::default();
+        let mut app = library_app(&context);
+        frame(&context, &mut app, SIZE);
+        let closed = frame(&context, &mut app, SIZE);
+        let game = find(&closed, "Game 1");
+        assert!(!game.is_empty(), "the first games are drawn");
+        assert!(
+            game.iter().any(|rect| rect.min.y < SIZE[1] * 0.62),
+            "the first game's caption starts in the top 62% of the window: {game:?}"
+        );
+    }
+
+    #[test]
+    fn a_chosen_view_is_marked_on_the_closed_row_and_open_shows_the_text() {
+        let context = egui::Context::default();
+        let mut app = library_app(&context);
+        app.one_per_game.view.enabled = true;
+        frame(&context, &mut app, SIZE);
+        let marked = frame(&context, &mut app, SIZE);
+        assert!(
+            !find(&marked, "More · One per Game").is_empty(),
+            "an active view is marked on the closed More row"
+        );
+        app.browse_play.filters_open = true;
+        frame(&context, &mut app, SIZE);
+        let open = frame(&context, &mut app, SIZE);
+        assert!(
+            !find(&open, HAND_PICKED).is_empty(),
+            "opened More shows the collections text"
+        );
+    }
 }
 
 #[test]
