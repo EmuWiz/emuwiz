@@ -395,6 +395,9 @@ fn chip_text(status: &PadStatus, overrides: Option<&duckstation::Overrides>) -> 
     match overrides {
         Some(o) if base == "Ready" => match &o.profile {
             Some(name) => format!("Uses profile {name}"),
+            None if o.couldnt_check && o.games == 0 => {
+                "Some games' settings couldn't be read".to_string()
+            }
             None => "Some games differ".to_string(),
         },
         _ => base.to_string(),
@@ -411,15 +414,35 @@ fn keyboard_note(status: &PadStatus) -> Option<&'static str> {
 
 /// "N of M buttons are mapped" while some have no binding; once every button
 /// has one, say how many still use only the keyboard instead.
+/// Buttons whose bindings are all keyboard or mouse ones (a combination with a
+/// controller part, like `Keyboard/Shift & SDL-0/A`, counts as a controller).
 fn keyboard_only_labels(status: &PadStatus) -> Vec<&'static str> {
     status
         .rows
         .iter()
         .filter(|r| r.essential && !r.bindings.is_empty())
         .filter(|r| {
-            !r.bindings
+            r.bindings
                 .iter()
-                .any(|b| !b.starts_with("Keyboard/") && !b.starts_with("Pointer-"))
+                .all(|b| controller::kind_of(b) == controller::BindingKind::Keyboard)
+        })
+        .map(|r| r.label)
+        .collect()
+}
+
+/// Buttons with a binding of a kind EmuWiz doesn't recognise and no controller
+/// one: left alone, and said.
+fn unrecognised_labels(status: &PadStatus) -> Vec<&'static str> {
+    status
+        .rows
+        .iter()
+        .filter(|r| r.essential && !r.bindings.is_empty())
+        .filter(|r| {
+            let kinds: Vec<_> = r.bindings.iter().map(|b| controller::kind_of(b)).collect();
+            !kinds.contains(&controller::BindingKind::Controller)
+                && !kinds
+                    .iter()
+                    .all(|k| *k == controller::BindingKind::Keyboard)
         })
         .map(|r| r.label)
         .collect()
@@ -434,16 +457,7 @@ fn partial_headline(status: &PadStatus) -> String {
         }
         return format!("{mapped} of {total} buttons are mapped.");
     }
-    let keyboard_only = status
-        .rows
-        .iter()
-        .filter(|r| r.essential)
-        .filter(|r| {
-            !r.bindings
-                .iter()
-                .any(|b| !b.starts_with("Keyboard/") && !b.starts_with("Pointer-"))
-        })
-        .count();
+    let keyboard_only = keyboard_only_labels(status).len();
     format!(
         "{} of {total} buttons use a game controller; {} only the keyboard.",
         total - keyboard_only,
@@ -632,6 +646,19 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
                 egui::RichText::new(format!(
                     "Only on the keyboard: {}. Applying adds the controller beside them; your keyboard buttons stay.",
                     only_keyboard.join(", ")
+                ))
+                .small(),
+            )
+            .wrap(),
+        );
+    }
+    let odd = unrecognised_labels(&view.status);
+    if !odd.is_empty() {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!(
+                    "Left alone (a binding EmuWiz doesn't recognise): {}.",
+                    odd.join(", ")
                 ))
                 .small(),
             )
@@ -862,11 +889,20 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View, ready: boo
             .iter()
             .any(|b| b.starts_with("Keyboard/") || b.starts_with("Pointer-"))
     });
+    let has_mouse = view
+        .status
+        .rows
+        .iter()
+        .any(|r| r.bindings.iter().any(|b| b.starts_with("Pointer-")));
     let before = state.replace_keyboard;
     if has_keyboard {
         ui.checkbox(
             &mut state.replace_keyboard,
-            "Remove my keyboard buttons and use only the controller",
+            if has_mouse {
+                "Remove my keyboard and mouse buttons and use only the controller"
+            } else {
+                "Remove my keyboard buttons and use only the controller"
+            },
         );
     } else {
         state.replace_keyboard = false;
@@ -914,7 +950,11 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View, ready: boo
             );
         }
         Ok(changes) if changes.is_empty() => {
-            ui.label("Nothing to add: every button already works with a controller.");
+            if unrecognised_labels(&view.status).is_empty() {
+                ui.label("Nothing to add: every button already works with a controller.");
+            } else {
+                ui.label("Nothing to add for the buttons EmuWiz recognises; the others are named above and left alone.");
+            }
         }
         Ok(changes) => {
             if ready {
@@ -1047,12 +1087,7 @@ fn run_undo(
     program: Option<&std::path::Path>,
 ) -> Result<String, String> {
     let undone = controller::undo_for(spec, &stores(target)?, ini, &|| target.run_state(program))?;
-    let note = undone
-        .as_ref()
-        .and_then(|r| r.note.clone())
-        .map(|n| format!(" {n}"))
-        .unwrap_or_default();
-    undone_text(target, undone).map(|text| format!("{text}{note}"))
+    undone_text(target, undone)
 }
 
 fn undone_text(target: Target, undone: Option<controller::UndoReport>) -> Result<String, String> {

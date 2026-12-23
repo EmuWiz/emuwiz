@@ -158,7 +158,7 @@ pub enum BindingKind {
     Other,
 }
 
-fn kind_of(binding: &str) -> BindingKind {
+pub fn kind_of(binding: &str) -> BindingKind {
     // A combination (`Keyboard/Shift & SDL-0/FaceSouth`) that includes a
     // controller input is the player's own controller setup.
     let kinds: Vec<BindingKind> = binding
@@ -927,6 +927,20 @@ pub fn apply_with_program_for(
             .keys
             .iter()
             .any(|k| ini.values(pad, k.key).is_ok_and(|v| !v.is_empty()));
+    // What Preview saw must still be what is there, for every key that gains
+    // or loses a line, checked once per key against the file as it is now,
+    // before anything is changed.
+    for c in changes {
+        if matches!(c.kind, ChangeKind::AddLine | ChangeKind::RemoveLine)
+            && let Some(seen) = &c.before
+            && *seen != ini.values(pad, &c.key)?.join("\n")
+        {
+            return Err(format!(
+                "{} changed since the preview. Preview again.",
+                c.label
+            ));
+        }
+    }
     for c in changes {
         if !spec.keys.iter().any(|k| k.key == c.key) && c.key != type_key {
             return Err(format!("{} is not a pad setting EmuWiz writes", c.key));
@@ -980,6 +994,15 @@ pub fn apply_with_program_for(
                 }
                 ini.push_value(pad, &c.key, &c.after)?;
             }
+        }
+    }
+    for c in changes.iter().filter(|c| c.kind == ChangeKind::RemoveLine) {
+        let left = ini.values(pad, &c.key)?;
+        if !left.iter().any(|v| kind_of(v) == BindingKind::Controller) {
+            return Err(format!(
+                "{} would be left without a controller binding, so nothing was changed. Preview again.",
+                c.label
+            ));
         }
     }
     let text = ini.text();

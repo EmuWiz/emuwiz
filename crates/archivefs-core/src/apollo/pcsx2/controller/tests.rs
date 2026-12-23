@@ -1100,3 +1100,20 @@ fn another_pad_type_is_never_ready() {
     assert_ne!(s.verdict, PadVerdict::Controller);
     assert!(s.other_pad_type);
 }
+
+/// M1: if the controller line is removed in the emulator after Preview, the
+/// removal of the keyboard line is refused (the button would end up empty).
+#[test]
+fn removing_the_keyboard_line_is_refused_when_the_controller_line_went_after_preview() {
+    let original = keyboard_pad();
+    let (f, beside) = apply_beside(&original);
+    let changes = plan(&beside, 0, Mode::ReplaceKeyboard).unwrap();
+    assert!(changes.iter().any(|c| c.kind == ChangeKind::RemoveLine));
+    // After Preview the player deletes the controller line of Cross.
+    let edited = beside.replace("Cross = SDL-0/FaceSouth\n", "");
+    assert_ne!(edited, beside);
+    fs::write(&f.ini, &edited).unwrap();
+    let err = apply(&f.stores, &f.ini, &changes, CLOSED).unwrap_err();
+    assert!(err.contains("changed since the preview"), "{err}");
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), edited);
+}
