@@ -1651,6 +1651,7 @@ impl App {
                 roots: Vec::new(),
                 snes9x_keys: saves_states::verified_cartridge_keys(&self.library.games),
                 queued_at: std::time::Instant::now(),
+                library_stamp: Arc::as_ptr(&self.library) as usize,
                 games: saves_states::name_candidates(&self.library.games),
                 titles: self
                     .library

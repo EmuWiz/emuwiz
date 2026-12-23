@@ -348,6 +348,9 @@ pub(super) enum Command {
         /// When the page asked: the log says how long the check waited in
         /// the queue before it started.
         queued_at: std::time::Instant,
+        /// Which loaded library `games` came from: archive member names read
+        /// for it are kept and reused until another library is loaded.
+        library_stamp: usize,
         /// The library's games, for states matched by file name.
         games: Vec<archivefs_core::save_library::state_names::Candidate>,
         /// Each game's title, for saves whose name reads like a game's.
@@ -1463,6 +1466,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             mut roots,
             snes9x_keys,
             queued_at,
+            library_stamp,
             games,
             titles,
             generation,
@@ -1485,19 +1489,6 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 );
                 stage_at = now;
             };
-            // Names of games inside archives, from what the library already
-            // saved (no archive is opened here); a failure just means fewer
-            // name matches, never a wrong one.
-            #[cfg(not(test))]
-            if let Ok(path) = default_database_path()
-                && let Ok(database) = Database::open_read_only(&path)
-            {
-                let ids: Vec<i64> = games.iter().map(|game| game.id).collect();
-                if let Ok(keys) = database.stored_member_keys_for_archives(&ids) {
-                    super::saves_states::fill_member_names(&mut games, &keys);
-                }
-            }
-            stage("member names", games.len());
             roots.extend(super::saves_states::configured_roots());
             stage("emulator save folders", roots.len());
             let keys = snes9x_keys.len();
@@ -1525,13 +1516,23 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             }
             stage("recorded games attached", inventory.records.len());
             // Built once for this check: each save is then a lookup, not a
-            // walk over every game in the library.
-            // (Only when there is a save to match: building it costs ~0.3 s.)
+            // walk over every game in the library. Only when a save can be
+            // matched by name: with none, neither is needed (~0.3 s + ~2 s).
             let index = if inventory
                 .records
                 .iter()
                 .any(super::saves_states::matched_by_name)
             {
+                // Names of games inside archives, from what the library already
+                // saved (no archive is opened here); a failure just means fewer
+                // name matches, never a wrong one.
+                #[cfg(not(test))]
+                if let Some(keys) = member_keys_for(library_stamp, &games) {
+                    super::saves_states::fill_member_names(&mut games, &keys);
+                }
+                #[cfg(test)]
+                let _ = library_stamp;
+                stage("member names", games.len());
                 archivefs_core::save_library::state_names::CandidateIndex::new(games.clone())
             } else {
                 archivefs_core::save_library::state_names::CandidateIndex::default()
@@ -1626,6 +1627,42 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             ),
         }),
     }
+}
+
+/// The archive member names the library saved for `games`, read once per
+/// loaded library (`stamp`) and kept: reading them for 146,952 games took
+/// 1.4-2 s of every Save Centre check (2026-12-23). A new library reads them
+/// again; a failure is not kept, so the next check tries again.
+#[cfg(not(test))]
+fn member_keys_for(
+    stamp: usize,
+    games: &[archivefs_core::save_library::state_names::Candidate],
+) -> Option<std::sync::Arc<std::collections::HashMap<i64, archivefs_core::StoredMemberKey>>> {
+    use std::hash::{Hash, Hasher};
+    type Kept = Option<(
+        (usize, u64),
+        std::sync::Arc<std::collections::HashMap<i64, archivefs_core::StoredMemberKey>>,
+    )>;
+    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(None);
+    let ids: Vec<i64> = games.iter().map(|game| game.id).collect();
+    // The library's address alone could be reused by a later library, so
+    // its game ids are part of what is compared too.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    ids.hash(&mut hasher);
+    let key = (stamp, hasher.finish());
+    if let Ok(kept) = KEPT.lock()
+        && let Some((seen, keys)) = kept.as_ref()
+        && *seen == key
+    {
+        return Some(keys.clone());
+    }
+    let path = default_database_path().ok()?;
+    let database = Database::open_read_only(&path).ok()?;
+    let keys = std::sync::Arc::new(database.stored_member_keys_for_archives(&ids).ok()?);
+    if let Ok(mut kept) = KEPT.lock() {
+        *kept = Some((key, keys.clone()));
+    }
+    Some(keys)
 }
 
 /// The Activity/notice text for a scan that saved but left folders, or
