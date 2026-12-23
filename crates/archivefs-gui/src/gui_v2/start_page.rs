@@ -206,6 +206,8 @@ pub(super) fn for_start(path: &Path) -> Option<StartPage> {
     let mut library = Library::new(archives);
     library.mark_checks_pending();
     library.mark_storage_pending();
+    // Not every row: anything that needs the whole library waits.
+    library.arriving = true;
     let indices = (remembered.ids.iter())
         .map(|id| library.by_id.get(id).copied())
         .collect::<Option<Vec<_>>>()?;
@@ -247,6 +249,8 @@ pub(super) fn live(path: &Path) -> Option<StartPage> {
     let mut library = Library::new(archives);
     library.mark_checks_pending();
     library.mark_storage_pending();
+    // Not every row: anything that needs the whole library waits.
+    library.arriving = true;
     let indices = (0..library.games.len().min(PAGE)).collect::<Vec<_>>();
     (!indices.is_empty()).then(|| StartPage {
         library: Arc::new(library),
