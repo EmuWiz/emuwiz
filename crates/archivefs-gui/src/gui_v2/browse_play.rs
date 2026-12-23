@@ -49,6 +49,88 @@ pub(super) const PLAY_WAITS_FOR_CATALOGUE: &str =
 pub(super) const PLAY_AFTER_CHECKS: &str = "Checking this game, then it starts.";
 /// The check took long: ask again rather than start out of the blue.
 pub(super) const PLAY_AFTER_LONG_CHECK: &str = "Checked. Press Play to start it now.";
+/// Play pressed during the catalogue check (see `remembered_play_step`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RememberedPlay {
+    pub(super) game: i64,
+    pub(super) pressed: std::time::Instant,
+    /// The last frame its waiting card was in front (no dialog over it).
+    pub(super) seen_pass: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RememberedStep {
+    /// Still checking (or nothing remembered for this game).
+    Wait,
+    /// Start it, as a click on Play would.
+    Start,
+    /// Checked, but it was too long or the card was not in front: ask.
+    Ask,
+}
+
+/// Remembers Play pressed on `game` during the check. A second press keeps
+/// the first one: one game, started at most once.
+pub(super) fn remember_play(
+    memory: &mut Option<RememberedPlay>,
+    game: i64,
+    now: std::time::Instant,
+    pass: u64,
+) {
+    if memory.is_none_or(|held| held.game != game) {
+        *memory = Some(RememberedPlay {
+            game,
+            pressed: now,
+            seen_pass: pass,
+        });
+    }
+}
+
+/// What a remembered Play does now on `game`'s card. A final answer always
+/// takes the memory, so it starts at most once; it starts by itself only when
+/// Play is allowed, within [`PLAY_AFTER_CHECKS_AT_MOST`], and the card has
+/// stayed in front (no other page, no dialog over it).
+pub(super) fn remembered_play_step(
+    memory: &mut Option<RememberedPlay>,
+    game: i64,
+    answer_final: bool,
+    play_enabled: bool,
+    now: std::time::Instant,
+    pass: u64,
+    in_front: bool,
+) -> RememberedStep {
+    let Some(held) = memory.as_mut() else {
+        return RememberedStep::Wait;
+    };
+    if held.game != game {
+        *memory = None;
+        return RememberedStep::Wait;
+    }
+    let stayed = in_front && pass <= held.seen_pass + 2;
+    if !answer_final {
+        if stayed {
+            held.seen_pass = pass;
+        }
+        return RememberedStep::Wait;
+    }
+    let held = memory.take().expect("held above");
+    if !play_enabled {
+        RememberedStep::Wait
+    } else if stayed && now.duration_since(held.pressed) <= PLAY_AFTER_CHECKS_AT_MOST {
+        RememberedStep::Start
+    } else {
+        RememberedStep::Ask
+    }
+}
+
+/// Whether `ui`'s area is what the person sees: no modal dialog and no
+/// window over it.
+fn card_in_front(ui: &egui::Ui) -> bool {
+    let layer = ui.layer_id();
+    let point = ui.cursor().left_top();
+    ui.ctx().memory(|memory| memory.allows_interaction(layer))
+        && ui.ctx().layer_id_at(point).is_none_or(|top| top == layer)
+}
+
 /// How long a remembered Play may wait and still start by itself.
 pub(super) const PLAY_AFTER_CHECKS_AT_MOST: std::time::Duration =
     std::time::Duration::from_secs(10);
@@ -212,7 +294,10 @@ pub(super) struct BrowsePlayState {
     place: Option<Vec<i64>>,
     /// Play pressed on this game while its catalogue results were still being
     /// read, and when: it starts once they are in, by the usual rules.
-    pub(super) play_after_checks: Option<(i64, std::time::Instant)>,
+    pub(super) play_after_checks: Option<RememberedPlay>,
+    /// A remembered Play that was not started by itself: "Checked. Press
+    /// Play…" stays under this game's card until another is selected.
+    play_checked_note: Option<i64>,
     /// Plain-language reason some covers are missing, taken from the covers
     /// drawn last frame, so it is said once instead of on every card.
     cover_note: Option<String>,
@@ -2637,10 +2722,18 @@ impl App {
             // Its saved catalogue results are still being read: Play can be
             // pressed now and is remembered; the usual rules decide once the
             // results are in. Nothing starts without them.
-            // Another game selected meanwhile: its press is dropped.
-            if (this.browse_play.play_after_checks).is_some_and(|(game, _)| game != id) {
-                this.browse_play.play_after_checks = None;
-            }
+            let pass = ui.ctx().cumulative_pass_nr();
+            // Another game selected meanwhile drops its press; this one notes
+            // that its card is still in front.
+            remembered_play_step(
+                &mut this.browse_play.play_after_checks,
+                id,
+                false,
+                false,
+                std::time::Instant::now(),
+                pass,
+                card_in_front(ui),
+            );
             let waiting = this.browse_play.play_after_checks.is_some();
             if waiting {
                 ui.horizontal(|ui| {
@@ -2661,7 +2754,12 @@ impl App {
                     )
                     .clicked()
                 {
-                    this.browse_play.play_after_checks = Some((id, std::time::Instant::now()));
+                    remember_play(
+                        &mut this.browse_play.play_after_checks,
+                        id,
+                        std::time::Instant::now(),
+                        pass,
+                    );
                 }
                 ui.add(
                     egui::Label::new(
@@ -2712,20 +2810,28 @@ impl App {
             // A Play remembered while the catalogue match was checked: once
             // the answer is final, today's rules decide; after a long wait the
             // person is asked instead.
-            let mut remembered = None;
-            if let Some((game_id, pressed)) = this.browse_play.play_after_checks {
-                if game_id != id {
-                    this.browse_play.play_after_checks = None;
-                } else if !view.pending && !view.spinner {
-                    this.browse_play.play_after_checks = None;
-                    remembered = Some(pressed.elapsed() <= PLAY_AFTER_CHECKS_AT_MOST);
-                }
+            let step = remembered_play_step(
+                &mut this.browse_play.play_after_checks,
+                id,
+                !view.pending && !view.spinner,
+                view.play_enabled,
+                std::time::Instant::now(),
+                ui.ctx().cumulative_pass_nr(),
+                card_in_front(ui),
+            );
+            if step == RememberedStep::Ask {
+                this.browse_play.play_checked_note = Some(id);
+            } else if this
+                .browse_play
+                .play_checked_note
+                .is_some_and(|game| game != id)
+            {
+                this.browse_play.play_checked_note = None;
             }
-            if remembered == Some(false) && view.play_enabled {
+            if this.browse_play.play_checked_note == Some(id) {
                 ui.label(RichText::new(PLAY_AFTER_LONG_CHECK).strong());
             }
-            if remembered == Some(true)
-                && view.play_enabled
+            if step == RememberedStep::Start
                 && let Some(route) =
                     workflows.readiness_action_route(ui.ctx(), readiness::ReadinessAction::Play, id)
             {
@@ -2738,6 +2844,9 @@ impl App {
             match readiness::show_compact(ui, &view, width, rows, Some("Game details")) {
                 Some(CompactChoice::Trailing) => true,
                 Some(CompactChoice::Action(action)) => {
+                    if action == readiness::ReadinessAction::Play {
+                        this.browse_play.play_checked_note = None;
+                    }
                     if let Some(route) = workflows.readiness_action_route(ui.ctx(), action, id) {
                         this.go(route);
                     }

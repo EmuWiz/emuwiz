@@ -497,6 +497,7 @@ impl App {
             Figure {
                 label: "Problems",
                 value: match &self.problem_summary {
+                    _ if self.loaded && self.library.checks_pending() => CHECKING.to_owned(),
                     Some(summary) if summary.checks_pending => CHECKING.to_owned(),
                     summary => known(summary.as_ref().map(|summary| summary.attention_count())),
                 },

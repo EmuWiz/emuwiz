@@ -2400,7 +2400,14 @@ pub(super) fn library_add_the_rest(
 }
 
 fn load_detail(game: &Game) -> Result<Detail, String> {
-    let metadata = fs::metadata(&game.archive.absolute_path).ok();
+    // A mount that does not answer is given up after a few seconds (the file
+    // then counts as changed: no saved region), never holding the lane.
+    let path = game.archive.absolute_path.clone();
+    let metadata = archivefs_core::bounded_paths::PathGate::new()
+        .ask(&game.archive.absolute_path, move || {
+            fs::metadata(&path).ok()
+        })
+        .flatten();
     let unchanged = metadata.as_ref().is_some_and(|metadata| {
         Some(metadata.len()) == game.archive.size_bytes
             && metadata

@@ -106,6 +106,12 @@ fn a_press_on_find_duplicates_waits_for_the_catalogue_results() {
         "nothing compared without hashes"
     );
     assert!(app.duplicates_after_checks);
+    // Problems are not counted from games still being checked.
+    app.start_problem_summary();
+    assert!(
+        app.problem_summary_job.is_none(),
+        "not started before the results"
+    );
 }
 
 #[test]
@@ -148,4 +154,78 @@ fn first_rows_are_shown_only_for_the_current_load_and_never_over_a_shown_library
             .iter()
             .any(|game| game.dat_exact.is_some())
     );
+}
+
+mod remembered_play {
+    use crate::gui_v2::browse_play::{
+        PLAY_AFTER_CHECKS_AT_MOST, RememberedStep as Step, remember_play, remembered_play_step,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_press_starts_once_when_the_answer_comes_in_time_and_the_card_stayed_in_front() {
+        let at = Instant::now();
+        let mut memory = None;
+        remember_play(&mut memory, 7, at, 10);
+        // A second quick press keeps the first: still one game.
+        remember_play(&mut memory, 7, at + Duration::from_millis(150), 11);
+        for pass in 12..20 {
+            let step = remembered_play_step(&mut memory, 7, false, false, at, pass, true);
+            assert_eq!(step, Step::Wait);
+        }
+        let done = at + Duration::from_secs(3);
+        assert_eq!(
+            remembered_play_step(&mut memory, 7, true, true, done, 20, true),
+            Step::Start
+        );
+        // The memory is used up: the next frame starts nothing.
+        assert_eq!(
+            remembered_play_step(&mut memory, 7, true, true, done, 21, true),
+            Step::Wait
+        );
+    }
+
+    #[test]
+    fn a_dialog_or_another_page_meanwhile_asks_instead_of_starting_behind_it() {
+        let at = Instant::now();
+        // A dialog over the card while it was checked.
+        let mut memory = None;
+        remember_play(&mut memory, 7, at, 10);
+        remembered_play_step(&mut memory, 7, false, false, at, 11, false);
+        let done = at + Duration::from_secs(2);
+        assert_eq!(
+            remembered_play_step(&mut memory, 7, true, true, done, 12, false),
+            Step::Ask
+        );
+        // Another page: the card was not drawn for many frames.
+        let mut memory = None;
+        remember_play(&mut memory, 7, at, 10);
+        assert_eq!(
+            remembered_play_step(&mut memory, 7, true, true, done, 400, true),
+            Step::Ask
+        );
+    }
+
+    #[test]
+    fn a_long_check_asks_and_a_refused_play_or_another_game_starts_nothing() {
+        let at = Instant::now();
+        let mut memory = None;
+        remember_play(&mut memory, 7, at, 10);
+        let late = at + PLAY_AFTER_CHECKS_AT_MOST + Duration::from_secs(1);
+        assert_eq!(
+            remembered_play_step(&mut memory, 7, true, true, late, 11, true),
+            Step::Ask
+        );
+        // The usual rules refuse Play (a fix first): nothing starts.
+        remember_play(&mut memory, 7, at, 10);
+        assert_eq!(
+            remembered_play_step(&mut memory, 7, true, false, at, 11, true),
+            Step::Wait
+        );
+        assert!(memory.is_none());
+        // Another game selected drops the press.
+        remember_play(&mut memory, 7, at, 10);
+        remembered_play_step(&mut memory, 8, false, false, at, 11, true);
+        assert!(memory.is_none());
+    }
 }

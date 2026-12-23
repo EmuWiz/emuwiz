@@ -1195,8 +1195,9 @@ impl App {
     fn first_rows_completed(&mut self, library: SharedLibrary) {
         self.browse_play_remember_place();
         free_later::free_shared_large(std::mem::replace(&mut self.library, library));
-        // Multi-disc sets are in now.
+        // Multi-disc sets are in now: a disc lookup is asked again.
         self.library.publish_launch_media();
+        self.game_detail_facts = game_detail_facts::State::default();
         self.forget_duplicate_results();
         self.collections.library_changed(&self.library);
         // Counted again with the identity results.
@@ -2236,7 +2237,9 @@ impl App {
             .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)))
     }
     fn start_problem_summary(&mut self) {
-        if self.problem_summary_job.is_some() {
+        // Identity problems need the catalogue results: counted once, after
+        // they are in (Home and Problems say "Checking…" until then).
+        if self.problem_summary_job.is_some() || !self.library.settled() {
             return;
         }
         let id = self.activity.queue(
