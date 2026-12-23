@@ -981,9 +981,9 @@ pub fn apply_game_rename_batch_in_group(
 ) -> Result<ApplyOutcome, String> {
     let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
     let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
-    let Some(first) = previews.first() else {
+    if previews.is_empty() {
         return Err("There is nothing to rename. Nothing was changed.".into());
-    };
+    }
     // Before anything is read or changed: the go-ahead must be for exactly
     // these previews, fresh, unused, with a History record writable.
     consume_approval(approval, previews, journal_dir)?;
