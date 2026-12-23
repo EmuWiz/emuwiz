@@ -1118,7 +1118,7 @@ impl App {
         let job = self.activity.queue_with(
             "Setting systems from folder names",
             Route::FolderSystems,
-            CancelPolicy::NotCancellable,
+            activity::CancelPolicy::NotCancellable,
         );
         self.send(job, Command::LookAtFolderNames);
     }

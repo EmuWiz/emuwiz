@@ -158,6 +158,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         activity_attention_only: false,
         reconcile: Default::default(),
         folder_systems: Default::default(),
+        folder_names_looked: true,
         library_folders: Default::default(),
         identify_games: Default::default(),
         verification: None,
