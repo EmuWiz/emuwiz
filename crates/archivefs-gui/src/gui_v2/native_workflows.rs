@@ -2039,11 +2039,11 @@ impl NativeWorkflows {
             return self.play_without_cheats(context, game_id);
         }
         if action == ReadinessAction::UseSavedCheats {
-            if let Some(path) = self
+            let path = self
                 .selected
                 .clone()
-                .filter(|_| self.selected_game == Some(game_id))
-            {
+                .filter(|_| self.selected_game == Some(game_id));
+            if let Some(path) = path {
                 self.use_earlier_cheats(context, &path);
             }
             return None;
