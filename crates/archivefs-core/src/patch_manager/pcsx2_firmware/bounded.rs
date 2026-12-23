@@ -73,6 +73,12 @@ impl Drop for LookEnded {
     }
 }
 
+impl Default for BoundedGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BoundedGate {
     /// For the BIOS folder and what its links lead to.
     pub fn new() -> Self {
