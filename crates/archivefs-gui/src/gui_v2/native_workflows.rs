@@ -3195,6 +3195,32 @@ impl NativeWorkflows {
         }
     }
 
+    /// Opens the shared check of one folder's drive for a page that searches
+    /// the folder once the person has accepted it.
+    pub(super) fn start_folder_check(&mut self, context: &egui::Context, folder: PathBuf) {
+        self.app.start_rebind_review(context.clone(), folder);
+        if let Some(dialog) = self.app.sources_ui.sources_rebind_dialog.as_mut() {
+            dialog.searches_after = true;
+        }
+    }
+
+    /// Shows that check and answers where it stands.
+    pub(super) fn show_folder_check(
+        &mut self,
+        context: &egui::Context,
+    ) -> super::library_folders_page::FolderCheck {
+        use super::library_folders_page::FolderCheck;
+        if self.app.show_rebind_dialog_and_apply(context) {
+            return FolderCheck::Closed;
+        }
+        // Saving the answer closes the dialog; a refusal keeps it open.
+        if self.app.sources_ui.sources_rebind_dialog.is_some() || !self.source_action_available() {
+            FolderCheck::Open
+        } else {
+            FolderCheck::Accepted
+        }
+    }
+
     pub(super) fn show_sources(
         &mut self,
         ui: &mut egui::Ui,

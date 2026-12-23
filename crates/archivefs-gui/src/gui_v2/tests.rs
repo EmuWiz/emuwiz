@@ -6136,7 +6136,7 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
     };
     // Tall enough that the whole page is painted.
     let render = |entries: Vec<SourceHealth>| text(&render_at([1280.0, 2600.0], entries));
-    // Status badges carry a tone glyph ("× Review needed"), so match the label.
+    // Status badges carry a tone glyph ("× Check needed"), so match the label.
     let has = |texts: &[String], needle: &str| {
         texts
             .iter()
@@ -6147,7 +6147,7 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
         SourceHealthState::RebindRequired,
         Some(RebindReason::NeverBound),
     )]);
-    assert!(has(&legacy, "Review and rebind source"), "{legacy:?}");
+    assert!(has(&legacy, "Check this folder"), "{legacy:?}");
     // The review is reachable at the ordinary viewport without scrolling, even
     // with the full provider setup block on the same page.
     let ordinary = render_at(
@@ -6157,22 +6157,22 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
             Some(RebindReason::NeverBound),
         )],
     );
-    assert!(clip_visible(&ordinary, "Review and rebind source"));
+    assert!(clip_visible(&ordinary, "Check this folder"));
     assert!(clip_visible(&ordinary, "Artwork and metadata providers"));
-    assert!(has(&legacy, "Review needed"));
+    assert!(has(&legacy, "Check needed"));
     assert!(!has(&legacy, "Up to date"));
 
     let swapped = render(vec![health(
         SourceHealthState::RebindRequired,
         Some(RebindReason::BackingChanged),
     )]);
-    assert!(has(&swapped, "Review and rebind source"));
-    assert!(has(&swapped, "Review needed: different storage"));
+    assert!(has(&swapped, "Check this folder"));
+    assert!(has(&swapped, "Check needed: different drive"));
 
     // No backend answer for the source: unknown, no review button, never healthy.
     let unknown = render(Vec::new());
     assert!(has(&unknown, "Not checked yet"), "{unknown:?}");
-    assert!(!has(&unknown, "Review and rebind source"));
+    assert!(!has(&unknown, "Check this folder"));
     assert!(!has(&unknown, "Up to date"));
 
     // A stale-looking or incomplete state never offers review and never reads healthy.
@@ -6183,13 +6183,13 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
         SourceHealthState::SourceUnavailable,
     ] {
         let rendered = render(vec![health(state, None)]);
-        assert!(!has(&rendered, "Review and rebind source"), "{state:?}");
+        assert!(!has(&rendered, "Check this folder"), "{state:?}");
         assert!(!has(&rendered, "Up to date"), "{state:?}");
     }
 
     let healthy = render(vec![health(SourceHealthState::Healthy, None)]);
     assert!(has(&healthy, "Up to date"));
-    assert!(!has(&healthy, "Review and rebind source"));
+    assert!(!has(&healthy, "Check this folder"));
 }
 
 /// The Sources & Providers overview must not call the game folders "Ready" while

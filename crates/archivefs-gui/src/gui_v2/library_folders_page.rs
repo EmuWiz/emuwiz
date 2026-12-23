@@ -31,6 +31,10 @@ pub(super) struct State {
     /// What the last single-folder rescan or add found.
     pub report: Option<(String, RescanReport)>,
     pub error: Option<String>,
+    /// A search of all folders ran: read the list again when it ends.
+    stale: bool,
+    /// The folder whose drive check is open here; searched once accepted.
+    checking: Option<PathBuf>,
 }
 
 /// What the background job does.
@@ -42,6 +46,17 @@ pub(super) enum FolderAction {
     Rescan(Vec<PathBuf>),
     /// Add `folder` as a game folder, scan it, then read the list again.
     Add(PathBuf),
+}
+
+/// Where the check of one folder's drive stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FolderCheck {
+    /// On screen, or its answer is still being saved.
+    Open,
+    /// Closed without a yes.
+    Closed,
+    /// The folder was accepted and saved.
+    Accepted,
 }
 
 /// What the job found.
@@ -146,6 +161,7 @@ impl App {
             // in Activity; the page shows what it found.
             QuickTarget::Rescan => {
                 self.go(Route::LibraryFolders);
+                self.library_folders.stale = true;
                 self.load(true);
             }
             QuickTarget::AddFolder => {
@@ -218,10 +234,50 @@ impl App {
         }
     }
 
+    /// Opens the check of a folder that is on another drive than before.
+    fn check_folder_drive(&mut self, context: &egui::Context, folder: PathBuf) {
+        let native = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                context.clone(),
+            ))
+        });
+        native.start_folder_check(context, folder.clone());
+        self.library_folders.checking = Some(folder);
+    }
+
+    /// Shows that check. A yes searches the folder, which is what the check
+    /// had stopped; anything else leaves everything as it was.
+    fn show_folder_check(&mut self, context: &egui::Context) {
+        if self.library_folders.checking.is_none() {
+            return;
+        }
+        let Some(native) = self.native_workflows.as_mut() else {
+            self.library_folders.checking = None;
+            return;
+        };
+        match native.show_folder_check(context) {
+            FolderCheck::Open => {}
+            FolderCheck::Closed => self.library_folders.checking = None,
+            FolderCheck::Accepted => {
+                if !self.library_scan_running()
+                    && let Some(folder) = self.library_folders.checking.take()
+                {
+                    self.start_library_folders(FolderAction::Rescan(vec![folder]));
+                }
+            }
+        }
+    }
+
     pub(super) fn library_folders_page(&mut self, ui: &mut egui::Ui) {
         use crate::ui::page_kit::{self, Chip};
         self.pick_and_add_folder(ui.ctx());
-        if !self.library_folders.loaded && self.library_folders.job.is_none() {
+        self.show_folder_check(ui.ctx());
+        self.library_folders.stale |= self.load_job.is_some();
+        if self.library_folders.job.is_none()
+            && (!self.library_folders.loaded
+                || (self.library_folders.stale && self.load_job.is_none()))
+        {
+            self.library_folders.stale = false;
             self.start_library_folders(FolderAction::Load);
         }
         let busy = self.library_scan_running();
@@ -268,6 +324,7 @@ impl App {
             ui.add_space(page_kit::GAP);
         }
         let mut choice = None;
+        let mut check = None;
         if page_kit::action_bar(ui, "Add New Folder", &[]) == Some(0) && !busy {
             choice = Some(None);
         }
@@ -291,13 +348,16 @@ impl App {
             });
             ui.horizontal_wrapped(|ui| {
                 let (text, tone) = match folder.reach {
+                    FolderReach::Available if folder.check_needed.is_some() => {
+                        ("Check needed", Chip::Attention)
+                    }
                     FolderReach::Available => ("Connected", Chip::Good),
                     FolderReach::NotThere => ("Not connected", Chip::Attention),
                     FolderReach::NotAnswering => ("Not answering", Chip::Problem),
                     FolderReach::NotChecked => ("Not checked", Chip::Neutral),
                 };
                 page_kit::status_chip(ui, text, tone);
-                if folder.last_scan_problem.is_some() {
+                if folder.last_scan_problem.is_some() && folder.check_needed.is_none() {
                     page_kit::status_chip(ui, "Last scan had a problem", Chip::Problem);
                 }
             });
@@ -305,15 +365,29 @@ impl App {
                 Some(when) => format!("Last scanned {}", friendly_time(when)),
                 None => "Never scanned".to_string(),
             });
-            let can = !busy && matches!(folder.reach, FolderReach::Available);
-            if ui
-                .add_enabled(can, egui::Button::new("Rescan this folder"))
-                .on_disabled_hover_text(if busy {
-                    "Another scan is running"
-                } else {
-                    "This folder cannot be reached right now"
-                })
+            if let Some(reason) = folder.check_needed {
+                ui.label(reason.scan_stopped_text());
+                if crate::ui::components::action_button(
+                    ui,
+                    crate::catalogue_health_ui::CHECK_FOLDER,
+                    crate::ui::components::ActionStyle::Primary,
+                    !busy,
+                )
                 .clicked()
+                {
+                    check = Some(folder.path.clone());
+                }
+            }
+            let can = !busy && matches!(folder.reach, FolderReach::Available);
+            if folder.check_needed.is_none()
+                && ui
+                    .add_enabled(can, egui::Button::new("Rescan this folder"))
+                    .on_disabled_hover_text(if busy {
+                        "Another scan is running"
+                    } else {
+                        "This folder cannot be reached right now"
+                    })
+                    .clicked()
             {
                 choice = Some(Some(folder.path.clone()));
             }
@@ -327,6 +401,9 @@ impl App {
                 }
             });
         });
+        if let Some(folder) = check {
+            self.check_folder_drive(ui.ctx(), folder);
+        }
         match choice {
             Some(None) => self.quick_target(QuickTarget::AddFolder),
             Some(Some(path)) => self.start_library_folders(FolderAction::Rescan(vec![path])),
@@ -364,6 +441,39 @@ mod tests {
         }));
         assert!(app.library_folders.add_next.is_none());
         assert!(app.library_folders.job.is_some_and(|job| job != u64::MAX));
+    }
+
+    #[test]
+    fn a_folder_on_another_drive_says_so_and_leads_to_its_check() {
+        use crate::gui_v2::tests::{frame, text};
+        let context = egui::Context::default();
+        let mut app = crate::gui_v2::tests::fixture(&context);
+        app.router.current = Route::LibraryFolders;
+        app.library_folders.loaded = true;
+        let mut folder = FolderOverview {
+            path: "/nowhere/games".into(),
+            enabled: true,
+            games: Some(3),
+            unidentified: 0,
+            reach: FolderReach::Available,
+            last_scan_at: None,
+            last_scan_problem: None,
+            check_needed: Some(archivefs_core::catalogue_health::RebindReason::BackingChanged),
+        };
+        app.library_folders.folders = vec![folder.clone()];
+        frame(&context, &mut app, [1280.0, 1600.0]);
+        let shown = text(&frame(&context, &mut app, [1280.0, 1600.0]));
+        let has = |shown: &[String], part: &str| shown.iter().any(|line| line.contains(part));
+        assert!(has(&shown, "now on a different drive"), "{shown:?}");
+        assert!(has(&shown, crate::catalogue_health_ui::CHECK_FOLDER));
+        assert!(!has(&shown, "Connected"));
+        assert!(!has(&shown, "Rescan this folder"));
+
+        folder.check_needed = None;
+        app.library_folders.folders = vec![folder];
+        let shown = text(&frame(&context, &mut app, [1280.0, 1600.0]));
+        assert!(has(&shown, "Connected"));
+        assert!(!has(&shown, crate::catalogue_health_ui::CHECK_FOLDER));
     }
 
     #[test]

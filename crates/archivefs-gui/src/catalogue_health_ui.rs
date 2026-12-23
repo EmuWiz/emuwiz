@@ -111,18 +111,17 @@ pub(crate) fn wording(health: Option<&SourceHealth>) -> Wording {
             StatusTone::Blocked,
         ),
         (SourceHealthState::RebindRequired, Some(RebindReason::BackingChanged)) => (
-            "Review needed: different storage",
-            "EmuWiz can see this folder, but it may not be the same storage source you \
-             reviewed before. Until you review it, it cannot be scanned and no game can be \
-             marked missing."
+            "Check needed: different drive",
+            "This folder is now on a different drive, or it was replaced. Until you check it, \
+             EmuWiz does not search it and shows no game in it as missing."
                 .to_string(),
             StatusTone::Blocked,
         ),
         (SourceHealthState::RebindRequired, _) => (
-            "Review needed",
-            "This folder was scanned by an older version of EmuWiz that did not record which \
-             storage it was on. Review it once so EmuWiz can tell if the drive is ever \
-             swapped. Until then it cannot be scanned and no game can be marked missing."
+            "Check needed",
+            "An older EmuWiz searched this folder without noting which drive it is on. Check it \
+             once, so EmuWiz notices if the drive is ever swapped. Until then EmuWiz does not \
+             search it and shows no game in it as missing."
                 .to_string(),
             StatusTone::Blocked,
         ),
@@ -190,7 +189,7 @@ impl Overall {
         } else if self.unknown > 0 {
             ("Checking", StatusTone::Pending)
         } else if self.review_needed > 0 {
-            ("Review needed", StatusTone::Blocked)
+            ("Check needed", StatusTone::Blocked)
         } else if self.unavailable > 0 {
             ("Some folders unavailable", StatusTone::Blocked)
         } else if self.all_clear() {
@@ -367,6 +366,8 @@ pub(crate) enum RebindStage {
 pub(crate) struct SourcesRebindDialogState {
     pub(crate) path: PathBuf,
     pub(crate) stage: RebindStage,
+    /// The page that opened it searches the folder once it is accepted.
+    pub(crate) searches_after: bool,
 }
 
 impl SourcesRebindDialogState {
@@ -377,6 +378,7 @@ impl SourcesRebindDialogState {
         Self {
             path,
             stage: RebindStage::Loading(receiver),
+            searches_after: false,
         }
     }
 
@@ -422,7 +424,7 @@ pub(crate) enum DialogAction {
 /// the internal "database error:" prefix never reaches the screen.
 pub(crate) fn rebind_refusal_text(message: &str) -> String {
     if message.contains(archivefs_core::catalogue_health::REBIND_REVIEW_AGAIN) {
-        return "The folder changed after you reviewed it, so nothing was recorded. Review it \
+        return "The folder changed after you checked it, so nothing was accepted. Check it \
                 again to continue."
             .to_string();
     }
@@ -450,149 +452,162 @@ fn storage_lines(binding: &SourceRootBinding) -> [(&'static str, String); 4] {
 pub(crate) fn rebind_reason_text(reason: RebindReason) -> &'static str {
     match reason {
         RebindReason::NeverBound => {
-            "This folder has no accepted storage binding yet. Review its current storage \
-             before importing; EmuWiz has no earlier binding to compare it with."
+            "An older EmuWiz searched this folder without noting which drive it is on. Check it \
+             once, and EmuWiz will notice if the drive is ever swapped."
         }
         RebindReason::BackingChanged => {
-            "EmuWiz sees this folder, but it may not be the same storage source you reviewed \
-             before. It could be a different disk, a restored copy, or a folder that was \
-             replaced."
+            "This folder is now on a different drive than when EmuWiz last searched it, or it \
+             was replaced or restored."
         }
     }
 }
 
+/// What every button that opens the check says.
+pub(crate) const CHECK_FOLDER: &str = "Check this folder";
+pub(crate) const ACCEPT_FOLDER: &str = "Yes, use this folder";
+const WHAT_STAYS: &str = "Your games' names, their saves and what EmuWiz has verified about them \
+     all stay. No game file is changed.";
+const DIALOG_WIDTH: f32 = 560.0;
+
+/// The check of a folder that is on another drive than before. A fixed width,
+/// the text scrolls, and the buttons below it are always on screen. Escape and
+/// a click beside it close it without accepting anything.
 pub(crate) fn show_rebind_dialog(
     context: &egui::Context,
     dialog: &mut SourcesRebindDialogState,
     busy: bool,
 ) -> Option<DialogAction> {
     let mut action = None;
-    let mut open = true;
+    let screen = context.screen_rect().size();
+    let width = DIALOG_WIDTH.min(screen.x - 60.0);
+    let searches_after = dialog.searches_after;
     let path = dialog.path.clone();
-    egui::Window::new("Review and rebind source")
-        .collapsible(false)
-        .resizable(true)
-        .default_width(520.0)
-        .open(&mut open)
-        .show(context, |ui| {
-            ui.strong("Game folder");
-            widgets::path_value(ui, "Path", &path);
-            ui.add_space(6.0);
-            match &mut dialog.stage {
-                RebindStage::Loading(_) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Reading this folder's storage...");
-                    });
+    let modal = egui::Modal::new(egui::Id::new("check_game_folder")).show(context, |ui| {
+        ui.set_width(width);
+        ui.heading("Check this game folder");
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical()
+            .id_salt("check_game_folder_text")
+            .max_height((screen.y - 260.0).max(120.0))
+            .show(ui, |ui| {
+                ui.set_width(width);
+                if widgets::path_value(ui, "Folder", &path) {
+                    ui.ctx().copy_text(path.display().to_string());
                 }
-                RebindStage::Refused(message) => {
-                    ui.colored_label(ui.visuals().warn_fg_color, message.as_str());
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if widgets::action_button(
-                            ui,
-                            "Review again",
-                            widgets::ActionStyle::Primary,
-                            !busy,
-                        )
-                        .clicked()
-                        {
-                            action = Some(DialogAction::ReviewAgain);
-                        }
-                        if widgets::action_button(
-                            ui,
-                            "Close",
-                            widgets::ActionStyle::Quiet,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            action = Some(DialogAction::Close);
-                        }
-                    });
+                ui.add_space(6.0);
+                match &dialog.stage {
+                    RebindStage::Loading(_) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Looking at this folder…");
+                        });
+                    }
+                    RebindStage::Refused(message) => {
+                        ui.colored_label(ui.visuals().warn_fg_color, message.as_str());
+                    }
+                    RebindStage::Review { review, .. } => {
+                        review_text(ui, review, searches_after);
+                    }
+                }
+            });
+        ui.add_space(8.0);
+        if let RebindStage::Review { acknowledged, .. } = &mut dialog.stage {
+            ui.checkbox(acknowledged, "This is the folder with my games");
+            if busy {
+                ui.weak("EmuWiz is still working on your library. One moment…");
+            }
+            ui.add_space(6.0);
+        }
+        ui.horizontal(|ui| {
+            match &dialog.stage {
+                RebindStage::Loading(_) => {}
+                RebindStage::Refused(_) => {
+                    if widgets::action_button(
+                        ui,
+                        "Check again",
+                        widgets::ActionStyle::Primary,
+                        !busy,
+                    )
+                    .clicked()
+                    {
+                        action = Some(DialogAction::ReviewAgain);
+                    }
                 }
                 RebindStage::Review {
                     review,
                     acknowledged,
                 } => {
-                    ui.label("Reachable now: yes");
-                    ui.add_space(4.0);
-                    ui.label(rebind_reason_text(review.reason));
-                    ui.add_space(6.0);
-                    egui::Grid::new("rebind_review_storage")
-                        .num_columns(3)
-                        .spacing([14.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.strong("");
-                            ui.strong("Reviewed before");
-                            ui.strong("This folder now");
-                            ui.end_row();
-                            let now = storage_lines(&review.current);
-                            let before = review.recorded.as_ref().map(storage_lines);
-                            for (index, (label, value)) in now.iter().enumerate() {
-                                ui.weak(*label);
-                                match &before {
-                                    Some(before) => ui.label(before[index].1.as_str()),
-                                    None => ui.weak("not recorded"),
-                                };
-                                ui.label(value.as_str());
-                                ui.end_row();
-                            }
-                        });
-                    ui.add_space(4.0);
-                    ui.label(format!(
-                        "{} game entr{} from this folder in your library. Last successful scan: {}.",
-                        review.archive_count,
-                        if review.archive_count == 1 { "y" } else { "ies" },
-                        review
-                            .last_successful_scan_at
-                            .as_deref()
-                            .unwrap_or("never")
-                    ));
-                    ui.add_space(8.0);
-                    ui.strong("What rebinding means");
-                    ui.label("- EmuWiz records that this folder is the storage you mean.");
-                    ui.label("- It does not mark any game missing, and it changes no game file.");
-                    ui.label("- It does not change your library entries or what EmuWiz knows about each game.");
-                    ui.label(
-                        "- Bounded import can follow this review. Missing-file evidence requires \
-                         a new complete scan.",
-                    );
-                    ui.add_space(8.0);
-                    ui.checkbox(
-                        acknowledged,
-                        "I have checked that this is the storage I mean",
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if widgets::action_button(
-                            ui,
-                            "Rebind this source",
-                            widgets::ActionStyle::Primary,
-                            *acknowledged && !busy,
-                        )
-                        .clicked()
-                        {
-                            action = Some(DialogAction::Confirm(review.clone()));
-                        }
-                        if widgets::action_button(
-                            ui,
-                            "Cancel",
-                            widgets::ActionStyle::Quiet,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            action = Some(DialogAction::Close);
-                        }
-                    });
+                    if widgets::action_button(
+                        ui,
+                        ACCEPT_FOLDER,
+                        widgets::ActionStyle::Primary,
+                        *acknowledged && !busy,
+                    )
+                    .clicked()
+                    {
+                        action = Some(DialogAction::Confirm(review.clone()));
+                    }
                 }
             }
+            if widgets::action_button(ui, "Cancel", widgets::ActionStyle::Secondary, true).clicked()
+            {
+                action = Some(DialogAction::Close);
+            }
         });
-    if !open {
+    });
+    if action.is_none() && modal.should_close() {
         action = Some(DialogAction::Close);
     }
     action
+}
+
+fn review_text(ui: &mut egui::Ui, review: &SourceRebindReview, searches_after: bool) {
+    ui.label(rebind_reason_text(review.reason));
+    ui.add_space(6.0);
+    ui.label(match review.archive_count {
+        1 => "1 game from this folder is in your library.".to_string(),
+        games => format!("{games} games from this folder are in your library."),
+    });
+    ui.add_space(6.0);
+    ui.label(WHAT_STAYS);
+    ui.add_space(6.0);
+    ui.label(if searches_after {
+        "If you say yes, EmuWiz searches the folder again. Games it does not find there are shown \
+         as missing, not removed."
+    } else {
+        "If you say yes, you can search the folder again. Until then no game is shown as missing."
+    });
+    ui.add_space(6.0);
+    ui.label(
+        "Is this the wrong drive? Then choose Cancel, connect the right one and search again.",
+    );
+    ui.add_space(6.0);
+    widgets::technical_details(ui, "check_game_folder_details", |ui| {
+        egui::Grid::new("rebind_review_storage")
+            .num_columns(3)
+            .spacing([14.0, 4.0])
+            .show(ui, |ui| {
+                ui.strong("");
+                ui.strong("Before");
+                ui.strong("Now");
+                ui.end_row();
+                let now = storage_lines(&review.current);
+                let before = review.recorded.as_ref().map(storage_lines);
+                for (index, (label, value)) in now.iter().enumerate() {
+                    ui.weak(*label);
+                    match &before {
+                        Some(before) => ui.label(before[index].1.as_str()),
+                        None => ui.weak("not recorded"),
+                    };
+                    ui.label(value.as_str());
+                    ui.end_row();
+                }
+            });
+        ui.label(format!(
+            "Last complete search: {}",
+            review.last_successful_scan_at.as_deref().unwrap_or("never")
+        ));
+    });
 }
 
 // --- The Sources-page section -------------------------------------------------
@@ -626,13 +641,8 @@ pub(crate) fn show_review_banner(
         ui.horizontal_wrapped(|ui| {
             widgets::status_strip(ui, &[(words.headline, words.tone)]);
             ui.label(row.path.display().to_string());
-            if widgets::action_button(
-                ui,
-                "Review and rebind source",
-                widgets::ActionStyle::Primary,
-                !busy,
-            )
-            .clicked()
+            if widgets::action_button(ui, CHECK_FOLDER, widgets::ActionStyle::Primary, !busy)
+                .clicked()
             {
                 action = Some(HealthAction::Review(row.path.clone()));
             }
@@ -675,13 +685,8 @@ pub(crate) fn show_health_section(
             widgets::status_strip(ui, &[(words.headline, words.tone)]);
             ui.label(words.explanation.as_str());
             if words.needs_review
-                && widgets::action_button(
-                    ui,
-                    "Review and rebind source",
-                    widgets::ActionStyle::Primary,
-                    !busy,
-                )
-                .clicked()
+                && widgets::action_button(ui, CHECK_FOLDER, widgets::ActionStyle::Primary, !busy)
+                    .clicked()
             {
                 action = Some(HealthAction::Review(row.path.clone()));
             }
@@ -834,7 +839,8 @@ impl crate::ArchiveFsApp {
 
     /// Draws the rebind dialog when one is open and carries out what the person
     /// chose. Shared by every Sources page so there is one implementation.
-    pub(crate) fn show_rebind_dialog_and_apply(&mut self, context: &egui::Context) {
+    /// Answers whether the person closed it without accepting the folder.
+    pub(crate) fn show_rebind_dialog_and_apply(&mut self, context: &egui::Context) -> bool {
         let busy = !self.source_action_available() || self.database_state.is_loading();
         let action = self
             .sources_ui
@@ -858,18 +864,25 @@ impl crate::ArchiveFsApp {
                 }
             }
             Some(DialogAction::ReviewAgain) => {
-                if let Some(path) = self
+                if let Some((path, searches_after)) = self
                     .sources_ui
                     .sources_rebind_dialog
                     .as_ref()
-                    .map(|dialog| dialog.path.clone())
+                    .map(|dialog| (dialog.path.clone(), dialog.searches_after))
                 {
                     self.start_rebind_review(context.clone(), path);
+                    if let Some(dialog) = self.sources_ui.sources_rebind_dialog.as_mut() {
+                        dialog.searches_after = searches_after;
+                    }
                 }
             }
-            Some(DialogAction::Close) => self.sources_ui.sources_rebind_dialog = None,
+            Some(DialogAction::Close) => {
+                self.sources_ui.sources_rebind_dialog = None;
+                return true;
+            }
             None => {}
         }
+        false
     }
 
     pub(crate) fn poll_catalogue_health(&mut self, context: &egui::Context) {
@@ -1010,13 +1023,9 @@ mod tests {
             Some(RebindReason::BackingChanged),
         )));
         assert!(never.needs_review && changed.needs_review);
-        assert!(
-            changed
-                .explanation
-                .contains("may not be the same storage source")
-        );
+        assert!(changed.explanation.contains("different drive"));
         assert_ne!(never.headline, changed.headline);
-        assert!(never.explanation.contains("no game can be marked missing"));
+        assert!(never.explanation.contains("shows no game in it as missing"));
     }
 
     #[test]
@@ -1157,6 +1166,85 @@ mod tests {
             *acknowledged = true;
         }
         assert_eq!(dialog.confirmable().map(|r| r.source_id), Some(1));
+    }
+
+    fn dialog_frame(
+        context: &egui::Context,
+        dialog: &mut SourcesRebindDialogState,
+        events: Vec<egui::Event>,
+    ) -> (Option<DialogAction>, egui::FullOutput) {
+        let mut action = None;
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |context| action = show_rebind_dialog(context, dialog, false),
+        );
+        (action, output)
+    }
+
+    /// Where a text is painted, and whether all of it is on the 1280x720 screen.
+    fn painted(output: &egui::FullOutput, wanted: &str) -> Option<(egui::Rect, bool)> {
+        fn find(shape: &egui::Shape, wanted: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == wanted => {
+                    Some(text.visual_bounding_rect())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, wanted)),
+                _ => None,
+            }
+        }
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        output.shapes.iter().find_map(|clipped| {
+            find(&clipped.shape, wanted).map(|rect| {
+                (
+                    rect,
+                    screen.contains_rect(rect) && clipped.clip_rect.contains_rect(rect),
+                )
+            })
+        })
+    }
+
+    #[test]
+    fn the_folder_check_keeps_its_size_with_its_buttons_on_screen_and_escape_accepts_nothing() {
+        let context = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let long = format!("/mnt/{}/games", "a-long-folder-name/".repeat(12));
+        let mut dialog = SourcesRebindDialogState::loading(PathBuf::from(long), rx);
+        tx.send(Ok(review())).unwrap();
+        assert!(dialog.poll());
+        for _ in 0..5 {
+            dialog_frame(&context, &mut dialog, Vec::new());
+        }
+        let (_, first) = dialog_frame(&context, &mut dialog, Vec::new());
+        let mut last = None;
+        for _ in 0..120 {
+            let (action, output) = dialog_frame(&context, &mut dialog, Vec::new());
+            assert!(action.is_none());
+            last = Some(output);
+        }
+        let last = last.unwrap();
+        for label in [ACCEPT_FOLDER, "Cancel", "Copy"] {
+            let (before, _) = painted(&first, label).expect(label);
+            let (after, visible) = painted(&last, label).expect(label);
+            assert!(visible, "{label} is on screen: {after:?}");
+            assert_eq!(before, after, "{label} stays where it is");
+        }
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (action, _) = dialog_frame(&context, &mut dialog, vec![escape]);
+        assert!(matches!(action, Some(DialogAction::Close)));
+        assert!(dialog.confirmable().is_none());
     }
 
     #[test]

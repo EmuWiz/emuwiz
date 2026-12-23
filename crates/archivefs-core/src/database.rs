@@ -11963,9 +11963,12 @@ fn scan_and_persist_folders_transaction(
             && !database.bind_scan_source(folder.id, identity)?
         {
             covered.state = ScanCoverageState::Failed;
-            covered.diagnostic = Some(
-                "source differs from its accepted generation; reviewed rebind required".into(),
-            );
+            let reason = if database.source_binding(folder.id)?.is_some() {
+                crate::catalogue_health::RebindReason::BackingChanged
+            } else {
+                crate::catalogue_health::RebindReason::NeverBound
+            };
+            covered.diagnostic = Some(reason.scan_stopped_text().into());
             counts.errors_count += 1;
             folder_errors.push((folder.path.clone(), covered.diagnostic.clone().unwrap()));
             continue;

@@ -111,6 +111,28 @@ pub enum RebindReason {
     BackingChanged,
 }
 
+impl RebindReason {
+    /// Why a scan stopped at this folder, for the player. Every place that
+    /// shows it also offers the check itself.
+    pub fn scan_stopped_text(self) -> &'static str {
+        match self {
+            Self::NeverBound => {
+                "EmuWiz has not noted yet which drive this folder is on. Check it once and continue."
+            }
+            Self::BackingChanged => {
+                "This folder is now on a different drive, or it was replaced. Check it and continue."
+            }
+        }
+    }
+
+    /// The reason behind a saved scan message, if that is what it says.
+    pub fn from_scan_stopped_text(text: &str) -> Option<Self> {
+        [Self::NeverBound, Self::BackingChanged]
+            .into_iter()
+            .find(|reason| text == reason.scan_stopped_text())
+    }
+}
+
 /// Source-level catalogue state, from the backend only. A source can establish
 /// new Missing evidence only when it is [`SourceHealthState::Healthy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

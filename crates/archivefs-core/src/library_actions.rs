@@ -7,6 +7,7 @@
 //! Slow or remote storage is only ever asked through the bounded probe, so a
 //! stuck mount answers "did not answer in time" and never hangs a worker.
 
+use crate::catalogue_health::RebindReason;
 use crate::database::{Database, ScanPersistSummary};
 use crate::source_availability::{Bounded, SourceProber};
 use crate::{Result, SourceFolderConfig};
@@ -107,6 +108,12 @@ impl RescanReport {
     fn result(&self) -> String {
         if !self.folders_not_read.is_empty() {
             let folders = self.folders_not_read.len();
+            if let [(folder, why)] = self.folders_not_read.as_slice()
+                && RebindReason::from_scan_stopped_text(why).is_some()
+            {
+                let name = folder.file_name().unwrap_or(folder.as_os_str());
+                return format!("{}: {why} Its games are unchanged.", name.to_string_lossy());
+            }
             return format!(
                 "Rescan finished, but {folders} {} could not be read. Their games are unchanged.",
                 if folders == 1 { "folder" } else { "folders" }
@@ -191,6 +198,9 @@ pub struct FolderOverview {
     pub last_scan_at: Option<String>,
     /// The last scan could not read it, with why.
     pub last_scan_problem: Option<String>,
+    /// The folder is there, but not on the drive EmuWiz knows it on: no scan
+    /// reads it until the player has checked it.
+    pub check_needed: Option<RebindReason>,
 }
 
 /// Every configured source folder with its game count, whether it can be
@@ -231,7 +241,25 @@ pub fn manage_folders(
             reach,
             last_scan_at: record.and_then(|record| record.last_scan_at.clone()),
             last_scan_problem: record.and_then(|record| record.last_scan_error.clone()),
+            check_needed: None,
         });
+    }
+    // Asked only about folders that just answered, so a stuck drive is never
+    // read here without a limit.
+    let answering: Vec<_> = folders
+        .iter()
+        .filter(|folder| matches!(folder.reach, FolderReach::Available))
+        .map(|folder| folder.path.clone())
+        .collect();
+    if let Some(database) = &database
+        && let Ok(health) = database.source_health(&answering)
+    {
+        for folder in &mut folders {
+            folder.check_needed = health
+                .iter()
+                .find(|entry| entry.path == folder.path)
+                .and_then(|entry| entry.rebind);
+        }
     }
     Ok(folders)
 }
