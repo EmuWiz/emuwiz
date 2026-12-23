@@ -400,7 +400,7 @@ fn fold_title(title: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::compatible_release_names as same;
+    use super::{compatible_release_names as same, plain_name};
 
     #[test]
     fn two_conventions_of_one_release_are_compatible() {
