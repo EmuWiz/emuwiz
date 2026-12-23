@@ -261,7 +261,7 @@ fn a_rename_says_so_when_the_title_is_the_persons_choice() {
         panic!("a chosen title has no catalogue file name to rename by");
     };
     assert!(why.contains("you chose this title yourself"), "{why}");
-    assert!(why.contains("Rename by rule can"), "{why}");
+    assert!(why.contains("choose again"), "{why}");
 }
 
 #[test]
@@ -858,4 +858,101 @@ fn every_rename_gives_the_same_answer_for_one_file() {
             }
         }
     }
+}
+
+/// The catalogue lists the same bytes twice, and the person says which title
+/// theirs is. Every rename then uses that title, also beside another
+/// catalogue that would go first; after Undo it asks again.
+#[test]
+fn a_title_the_person_chose_names_the_file_in_every_rename() {
+    use crate::dat::library_identity_summary::DatVerificationState as State;
+    use crate::dat::rom_organisation::name_sources::{
+        NAME_OPEN, NameSource, RuleGame, preview_by_rule,
+    };
+    let f = Fixture::new();
+    let hash = "3841bbf35b3033e9f06b30c4d6f9d9127a8288b3";
+    let entry = |name: &str| {
+        format!(
+            "<game name=\"{name}\"><rom name=\"{name}.tap\" size=\"23\" sha1=\"{hash}\"/></game>"
+        )
+    };
+    let header = "Sinclair ZX Spectrum - Games - [TAP]";
+    let (first, theirs) = ("Racer (1991)(Pub)(Side A)", "Racer (1991)(Pub)(Dual)");
+    std::fs::write(
+        &f.dat,
+        format!(
+            "<datafile><header><name>{header}</name><description>{header}</description><version>synthetic-1</version><author>TOSEC</author></header>{}{}</datafile>",
+            entry(first),
+            entry(theirs)
+        ),
+    )
+    .unwrap();
+    f.add(1, "a.tap", Some(MATCHING), Some("ZX Spectrum"));
+    f.run();
+    f.sized();
+    let configured = f.configured();
+    let game = [RuleGame {
+        path: f.root.join("a.tap"),
+        title: "a".into(),
+        platform: "ZX Spectrum".into(),
+    }];
+    // What each rename says: the single one, and by rule.
+    let names = |configured: &std::collections::HashMap<_, _>| {
+        let db = Database::open_read_only(&f.db).unwrap();
+        let single = match db.verified_dat_name_for_archive(1, configured).unwrap() {
+            VerifiedDatName::Usable { rom_name, .. } => Ok(rom_name),
+            other => Err(format!("{other:?}")),
+        };
+        let rows = preview_by_rule(
+            &db,
+            &game,
+            &NameSource::Catalogue,
+            &Default::default(),
+            configured,
+            0,
+            &Default::default(),
+            false,
+        );
+        let by_rule = match &rows[0].proposed {
+            Some(one) => Ok(one.stem.clone()),
+            None => Err(rows[0].preview.as_ref().unwrap_err().clone()),
+        };
+        (single, by_rule)
+    };
+    let asks = |(single, by_rule): (Result<String, String>, Result<String, String>)| {
+        assert!(single.is_err(), "{single:?}");
+        assert!(!by_rule.unwrap_err().is_empty());
+    };
+    asks(names(&configured));
+
+    let mut db = Database::open_or_create(&f.db).unwrap();
+    db.choose_library_dat_title(1, "synthetic", theirs).unwrap();
+    let chosen = || (Ok(format!("{theirs}.tap")), Ok(theirs.to_string()));
+    assert_eq!(names(&configured), chosen());
+
+    // Another catalogue, of the kind that names files first, says otherwise.
+    let mut both = configured.clone();
+    let mut second = both["synthetic"].clone();
+    second.source_id = "a-second".into();
+    both.insert("a-second".into(), second);
+    let mut row = db
+        .library_dat_identity_for_item(1, "synthetic")
+        .unwrap()
+        .unwrap();
+    row.source.source_id = "a-second".into();
+    row.source.ecosystem = Some(crate::dat::model::DatEcosystem::NoIntro);
+    row.person_choice = None;
+    row.canonical.canonical_dat_name = Some("Other (USA)".into());
+    row.canonical.canonical_rom_name = Some("Other (USA).tap".into());
+    assert!(matches!(
+        row.verification_state,
+        State::VerifiedSingleMatch { .. }
+    ));
+    db.persist_library_dat_identity(1, &row).unwrap();
+    assert_eq!(names(&both), chosen());
+
+    db.undo_library_dat_title_choice(1, "synthetic").unwrap();
+    let (single, by_rule) = names(&both);
+    assert!(single.is_err(), "{single:?}");
+    assert!(by_rule.unwrap_err().starts_with(NAME_OPEN));
 }

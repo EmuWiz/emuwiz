@@ -28,6 +28,7 @@
 use super::*;
 use crate::identity_source::hashing::FileFingerprint;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 
 /// The recorded state of one file just before enrollment.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -180,7 +181,7 @@ pub fn capture(
         if binding.proofs.is_empty() {
             continue;
         }
-        binding.verify_storage()?;
+        let binding = binding.adopt()?;
         let state = FileState::observe(&entry.source_path)
             .map_err(|why| format!("{}: {why}", entry.source_path.display()))?;
         let c = open_read_only_connection(&binding.database).map_err(|e| e.to_string())?;
@@ -348,6 +349,7 @@ pub fn reattest(
         }
         let binding: Binding = serde_json::from_value(file.binding.clone())
             .map_err(|_| refuse("its library binding cannot be read"))?;
+        let binding = binding.adopt().map_err(|e| refuse(&e))?;
         confirmed.push((file, binding, observed, fresh, sha256));
     }
     let Some(first) = confirmed.first() else {

@@ -727,6 +727,7 @@ pub(super) const SAFETY_FIRST: &str = "EmuWiz has already made a safety copy and
 pub(super) const UNSEEN: &str = "If another EmuWiz window is open, close it first.";
 pub(super) const NO_ROOM_HEADING: &str = "Not enough free space to repair your library";
 pub(super) const NO_ROOM_TO_UNDO_HEADING: &str = "Not enough free space to undo the repair";
+pub(super) const COPY_DAMAGED_HEADING: &str = "The safety copy cannot be used";
 pub(super) const LEFT_UNFINISHED_HEADING: &str = "Checking your library was cut off before";
 pub(super) const CHECK_AGAIN: &str = "Check again";
 pub(super) const UNTIL_DONE: &str = "You can undo the repair until you press Done. Until then EmuWiz adds nothing to your library by itself; if you change something in it yourself, the repair can no longer be undone.";
@@ -769,6 +770,9 @@ fn holder_sentence(holder: &Holder) -> String {
     }
 }
 
+/// The one thing to know beside a finished repair's two buttons.
+const UNDO_UNTIL_DONE: &str = "You can undo the repair until you press Done.";
+
 /// Heading and plain text for a phase. `None` for phases with no panel.
 pub(super) fn words(phase: &Phase) -> Option<(&'static str, String)> {
     Some(match phase {
@@ -791,10 +795,15 @@ pub(super) fn words(phase: &Phase) -> Option<(&'static str, String)> {
                 (UNDO_REFUSED_HEADING, undo_refused_text(failure))
             }
             None if needs_room(failure) => (NO_ROOM_HEADING, no_room_text(&failure.technical)),
-            None if failure.technical.contains(archivefs_core::UNDO_NEEDS_ROOM) => (
-                NO_ROOM_TO_UNDO_HEADING,
-                no_room_to_undo_text(&failure.technical),
-            ),
+            None if failure.technical.contains(archivefs_core::UNDO_NEEDS_ROOM) => {
+                (NO_ROOM_TO_UNDO_HEADING, no_room_to_undo_text(failure))
+            }
+            None if failure
+                .technical
+                .contains(archivefs_core::UNDO_COPY_DAMAGED) =>
+            {
+                (COPY_DAMAGED_HEADING, copy_damaged_text(failure))
+            }
             None if failure.copy_failed => (COPY_FAILED_HEADING, copy_failed_text(failure)),
             None => match &failure.left_unfinished {
                 Some(left) => (LEFT_UNFINISHED_HEADING, left_unfinished_text(&left.folders)),
@@ -826,11 +835,33 @@ fn amounts(technical: &str) -> String {
     }
 }
 
-fn no_room_to_undo_text(technical: &str) -> String {
-    let amounts = amounts(technical);
+/// Whether an undo was cut off, so that the library waits for its rest.
+fn half_undone(failure: &Failure) -> bool {
+    matches!(failure.next, Some(Offer::FinishUndo(_)))
+}
+
+fn no_room_to_undo_text(failure: &Failure) -> String {
+    let amounts = amounts(&failure.technical);
+    if half_undone(failure) {
+        return format!(
+            "Undoing the repair is not finished yet, and there is not enough free space for the rest on the drive your library is on.{amounts} EmuWiz cannot open your library until it is finished. Nothing was changed just now, and the safety copy is still kept. Free some space, then try again."
+        );
+    }
     format!(
         "Undoing the repair first keeps a copy of your library as it is now, and there is not enough free space for it on the drive your library is on.{amounts} Nothing was changed: your library is repaired and works. Free some space, then try again."
     )
+}
+
+fn copy_damaged_text(failure: &Failure) -> String {
+    let mut text = String::from(if half_undone(failure) {
+        "EmuWiz cannot finish undoing the repair, because a file of the safety copy is missing or has changed. Nothing was changed just now. Your library as it was after the repair is kept as well, and you can put that back by hand: the steps are in the EmuWiz documentation (DATABASE_RECOVERY.md, \"Put the repaired library back by hand\"). Press Try again when you have done that."
+    } else {
+        "EmuWiz cannot undo the repair, because a file of the safety copy is missing or has changed. Nothing was changed: your library is repaired and works."
+    });
+    if let Some(folder) = &failure.folder {
+        text.push_str(&format!(" The repair folder is {}.", folder.display()));
+    }
+    text
 }
 
 fn left_unfinished_text(folders: &[PathBuf]) -> String {
@@ -872,7 +903,7 @@ fn copy_failed_text(failure: &Failure) -> String {
 fn stopped_text(failure: &Failure) -> String {
     let mut text = String::from(if failure.unchanged {
         "EmuWiz stopped before changing anything: your library is exactly as it was."
-    } else if matches!(failure.next, Some(Offer::FinishUndo(_))) {
+    } else if half_undone(failure) {
         "Undoing the repair stopped part-way. Press Try again: EmuWiz looks at your library again and finishes what is left."
     } else if matches!(failure.next, Some(Offer::FinishRepair(_))) {
         "The repair stopped part-way. Press Try again to finish it; it continues from the same checked safety copy."
@@ -993,7 +1024,10 @@ impl App {
 
     /// The repair panel. Drawn in place of the load-failure panel while a
     /// repair is offered or running, and above the page to report one.
-    pub(super) fn show_library_repair(&mut self, ui: &mut egui::Ui) {
+    /// `compact`: on the Library pages, which do not scroll, a finished repair
+    /// takes only two lines, with its report under Details. The games and Retry
+    /// stay in reach on a small window without Done, which ends Undo.
+    pub(super) fn show_library_repair(&mut self, ui: &mut egui::Ui, compact: bool) {
         let phase = self.library_repair.phase().clone();
         let Some((heading, text)) = words(&phase) else {
             return;
@@ -1024,8 +1058,16 @@ impl App {
                 }
                 _ => {}
             }
-            ui.heading(heading);
-            ui.label(&text);
+            let compact = compact && matches!(phase, Phase::Repaired(_));
+            if compact {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(heading);
+                    ui.label(UNDO_UNTIL_DONE);
+                });
+            } else {
+                ui.heading(heading);
+                ui.label(&text);
+            }
             if self.library_repair.unseen_programs && matches!(phase, Phase::Needed(_)) {
                 ui.label(UNSEEN);
             }
@@ -1067,9 +1109,17 @@ impl App {
                 Phase::Idle | Phase::StillSaving(_) | Phase::Checking(_) | Phase::Working(_) => {}
             });
             if let Some(technical) = technical_of(&phase) {
-                egui::CollapsingHeader::new("Technical details")
+                let title = if compact {
+                    "Details"
+                } else {
+                    "Technical details"
+                };
+                egui::CollapsingHeader::new(title)
                     .id_salt("library_repair_details")
                     .show(ui, |ui| {
+                        if compact {
+                            ui.label(&text);
+                        }
                         ui.label(technical);
                     });
             }

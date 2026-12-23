@@ -1287,9 +1287,6 @@ pub fn decide_dat_name(rows: &[SavedDatNameRow]) -> DatNameDecision {
         return D::Open("a catalogue check found more than one possible match".into());
     }
     let matches = |row: &&SavedDatNameRow| row.saved_verdict == "verified_single_match";
-    let proved = rows
-        .iter()
-        .any(|row| matches(&row) && row.status == S::Current);
     let mut named = Vec::new();
     for row in rows.iter().filter(counts).filter(matches) {
         let text = |name: &Option<String>| {
@@ -1301,7 +1298,7 @@ pub fn decide_dat_name(rows: &[SavedDatNameRow]) -> DatNameDecision {
         else {
             if row.person_choice {
                 return D::NotUsable(
-                    "you chose this title yourself, and EmuWiz cannot name the file after it yet (Rename by rule can)"
+                    "you chose this title yourself, and the catalogue's file name for it was not saved. If the catalogue changed, undo your choice and choose again to read it; if the catalogue lists the file more than once, choosing again will not help"
                         .into(),
                 );
             }
@@ -1313,6 +1310,11 @@ pub fn decide_dat_name(rows: &[SavedDatNameRow]) -> DatNameDecision {
         let stem = file_stem_for(&game, (!whole).then_some(rom.as_str()));
         named.push((row, rom, game, stem));
     }
+    // The person said which title this is: no other catalogue names it then.
+    if named.iter().any(|(row, ..)| row.person_choice) {
+        named.retain(|(row, ..)| row.person_choice);
+    }
+    let proved = named.iter().any(|(row, ..)| row.status == S::Current);
     named.sort_by(|a, b| a.0.dat_source_id.cmp(&b.0.dat_source_id));
     let choose = |only_proved: bool| {
         let counted = named.iter().enumerate();
