@@ -82,6 +82,7 @@ mod history_retroarch_cheats;
 mod history_save_restores;
 mod history_system_choices;
 mod history_view;
+mod hero_panel;
 mod home_blue;
 mod homebrew_browser;
 mod host_diagnostics;

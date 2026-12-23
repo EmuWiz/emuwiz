@@ -1,0 +1,131 @@
+//! One tall hero for a page, as in the design: the page's own picture on the
+//! right, and inside it the title, a one-line subtitle and the page's
+//! counters. Pages share this shape (Save Centre, Memory Cards, Museum).
+//!
+//! The picture is one bundled file per page, decoded once on a worker thread
+//! by `front::bundled_art`; until it is ready the plain panel shows. The left
+//! ~45% of a picture is kept quiet so the words stay readable.
+
+use eframe::egui::{self, Color32, RichText, Sense, Stroke, vec2};
+
+use super::{
+    home_blue::front,
+    nav_groups::{NavIcon, paint_icon},
+};
+use crate::ui::{components::blue_compact, page_kit as kit, theme::blue};
+
+/// The hero's height at a normal window and in a short one.
+pub(super) const HEIGHT: f32 = 190.0;
+pub(super) const COMPACT_HEIGHT: f32 = 150.0;
+
+/// The tall hero. `stats` draws the counters in a wrapping row under the
+/// subtitle (use [`stat_pill`] and `kit::status_chip`).
+pub(super) fn hero_panel(
+    ui: &mut egui::Ui,
+    art_name: &'static str,
+    art_bytes: &'static [u8],
+    icon: NavIcon,
+    title: &str,
+    subtitle: &str,
+    stats: impl FnOnce(&mut egui::Ui),
+) {
+    let compact = blue_compact(ui);
+    let height = if compact { COMPACT_HEIGHT } else { HEIGHT };
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let art = front::bundled_art(ui.ctx(), art_name, art_bytes);
+    front::paint_hero(ui.painter(), rect, art.as_ref());
+    let margin = if compact { 16.0 } else { 30.0 };
+    let size = if compact { 26.0 } else { 38.0 };
+    let top = rect.top() + if compact { 10.0 } else { 18.0 };
+    let mut words = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(margin, 0.0)).with_min_y(top))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    words.set_max_width((rect.width() * 0.62).max(260.0));
+    words.horizontal(|ui| {
+        let (slot, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+        paint_icon(ui.painter(), icon, slot, blue::VIOLET);
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(title)
+                .size(size)
+                .strong()
+                .color(Color32::WHITE),
+        );
+    });
+    words.add(
+        egui::Label::new(
+            RichText::new(subtitle)
+                .size(kit::BODY)
+                .color(blue::PRIMARY_TEXT),
+        )
+        .truncate(),
+    );
+    words.add_space(if compact { 6.0 } else { 12.0 });
+    words.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+        stats(ui);
+    });
+    ui.add_space(14.0);
+}
+
+/// A counter inside a hero: the number large in the accent colour, its name
+/// beside it, on a dark pill so it reads over any picture.
+pub(super) fn stat_pill(ui: &mut egui::Ui, count: &str, what: &str, accent: Color32) {
+    egui::Frame::new()
+        .fill(Color32::from_black_alpha(150))
+        .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.75)))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::symmetric(12, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new(count).size(20.0).strong().color(accent));
+                ui.label(RichText::new(what).size(13.0).color(blue::PRIMARY_TEXT));
+            });
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hero takes the same height whether the picture is ready or not,
+    /// and its stats slot is drawn.
+    #[test]
+    fn the_hero_has_a_fixed_height_and_draws_its_counters() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut drawn = false;
+        let mut used = 0.0;
+        for _ in 0..2 {
+            let _ = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let before = ui.cursor().top();
+                    hero_panel(
+                        ui,
+                        "hero-test",
+                        &[],
+                        NavIcon::Card,
+                        "Title",
+                        "Subtitle",
+                        |ui| {
+                            stat_pill(ui, "2", "game saves", blue::CYAN);
+                            drawn = true;
+                        },
+                    );
+                    used = ui.cursor().top() - before;
+                });
+            });
+        }
+        assert!(drawn, "the stats slot is called");
+        assert!(used >= HEIGHT.min(COMPACT_HEIGHT));
+    }
+}
