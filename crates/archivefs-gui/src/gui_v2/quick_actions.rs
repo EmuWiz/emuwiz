@@ -185,7 +185,10 @@ pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
     // Clean Up Library sits beside Search for Games when the row has room; in a
     // compact window it is in the Quick actions menu instead, so the title row
     // keeps its height and nothing is pushed out of view.
-    let compact = crate::ui::components::blue_compact(ui);
+    // Under 1500 points there is no room for it beside the other four buttons:
+    // it moves into the menu rather than wrapping Quick actions onto its own row.
+    let compact =
+        crate::ui::components::blue_compact(ui) || ui.ctx().content_rect().width() < 1500.0;
     if !compact
         && super::library_cleanup_ui::available()
         && ui

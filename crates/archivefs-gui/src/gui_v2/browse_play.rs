@@ -660,9 +660,8 @@ impl App {
         if !self.filter.platform.is_empty() {
             chosen.push(self.filter.platform.clone());
         }
-        if self.collections.scoped().is_some() {
-            chosen.push("collection".to_string());
-        }
+        // Every hidden choice is named, so a filter inside is never a surprise.
+        chosen.extend(self.library_more_marks());
         let title = if chosen.is_empty() {
             "Collections, systems and view".to_string()
         } else {
@@ -750,11 +749,12 @@ impl App {
         let open = self.browse_play.filters_open || working_in_collection;
         let marks = self.library_more_marks();
         ui.horizontal_wrapped(|ui| {
-            let arrow = if open { "▼" } else { "▶" };
-            let label = if marks.is_empty() {
-                format!("{arrow} More")
-            } else {
-                format!("{arrow} More · {}", marks.join(" · "))
+            // The font has no down-pointing triangle: an open row says so in words.
+            let label = match (open, marks.is_empty()) {
+                (false, true) => "▶ More".to_string(),
+                (false, false) => format!("▶ More · {}", marks.join(" · ")),
+                (true, true) => "Fewer".to_string(),
+                (true, false) => format!("Fewer · {}", marks.join(" · ")),
             };
             let button = ui.button(label).on_hover_text(
                 "Collections, Favourites, One per Game, missing games and Library Views.",
@@ -1207,7 +1207,9 @@ impl App {
             0.0
         };
         let available = ui.available_width();
-        let room = available - switch - clear - attention - gap;
+        // Measured text runs a little narrower than the drawn buttons: keep
+        // some width free so "Not checked" never runs under Big Picture.
+        let room = available - switch - clear - attention - gap - 24.0;
         let search = room.min(300.0);
         let stacked = search < SEARCH_MIN_WIDTH;
         // On one row a longer artwork label may take width from the search,
@@ -1893,9 +1895,12 @@ impl App {
             .unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+            // 28 letters fit one row in a 1280 window only with slim buttons.
+            ui.spacing_mut().button_padding.x = 3.0;
+            ui.spacing_mut().interact_size.x = 20.0;
             for (bucket, position) in first.iter().enumerate() {
                 let button = egui::Button::new(RichText::new(bucket_label(bucket)).strong())
-                    .min_size(egui::vec2(26.0, 24.0));
+                    .min_size(egui::vec2(20.0, 24.0));
                 let response = ui
                     .add_enabled(position.is_some(), button)
                     .on_hover_text(format!("Jump to {}", bucket_label(bucket)));
@@ -2779,7 +2784,7 @@ pub(super) fn retired_note(library: &super::library::Library) -> Option<(String,
     };
     Some((
         format!(
-            "{} older records not listed: their library location was removed and the files are no longer there.",
+            "{} older records not listed (their library location was removed).",
             thousands(library.retired.len())
         ),
         format!(
