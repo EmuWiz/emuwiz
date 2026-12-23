@@ -2347,11 +2347,6 @@ impl NativeWorkflows {
         self.spawn_installed(context, content, true);
     }
 
-    /// Forget the answer: a cheat file was just written.
-    pub(super) fn forget_installed(&mut self) {
-        self.installed = None;
-    }
-
     /// Stage B: Play once without the cheats turned on in Game Details
     /// (offered when the saves cannot be protected or the cheats not used).
     pub(super) fn play_without_cheats(

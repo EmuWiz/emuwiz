@@ -225,10 +225,7 @@ impl GameCheats {
                 .and_then(|()| {
                     cht_add::switch(&place, &cheats, index, on, &here.data_dir, &here.idle)
                 })
-                .map(|run| {
-                    tie_after_write(target.as_ref(), &here.data_dir, &place.path());
-                    run
-                })
+                .inspect(|_| tie_after_write(target.as_ref(), &here.data_dir, &place.path()))
                 .map(|_| {
                     let word = if on { "on" } else { "off" };
                     format!("Switched {word}. Undo is in History.")
