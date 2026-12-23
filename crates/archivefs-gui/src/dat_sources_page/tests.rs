@@ -1139,6 +1139,24 @@ fn a_dat_imported_by_hand_is_checked_and_saved_with_no_further_step() {
     assert!(saved.health.current_header().is_some());
 }
 
+/// A list of one's own is kept under its checksum; it shows under the name
+/// the person gave it, read and saved.
+#[test]
+fn a_list_added_under_a_name_is_read_and_saved_under_it() {
+    let fixture = Fixture::new();
+    let dat = fixture.write("0f3a9c", LOGIQX);
+    let mut page = fixture.page();
+    page.import_under_name(dat, Some("My GX4000 list".into()));
+    run_to_completion(&mut page);
+    assert!(!page.is_dirty());
+    let saved = fixture.page().saved.clone();
+    let [entry] = saved.entries() else {
+        panic!("one list")
+    };
+    assert_eq!(entry.display_name, "My GX4000 list");
+    assert!(entry.health.current_header().is_some());
+}
+
 /// The dev.10.4 after-run: a homebrew list was imported and given its system
 /// by hand, and was silently never used.
 #[test]

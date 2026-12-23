@@ -482,8 +482,47 @@ pub(super) fn show_undo(ui: &mut egui::Ui, view: &DatSourcesPageView) -> bool {
     undo
 }
 
-/// The button for all that have exactly one suggestion: first what it does,
-/// then the choice.
+/// The catalogues that have exactly one suggestion, by that system.
+fn by_system<'a>(
+    view: &'a DatSourcesPageView,
+    ui_state: &'a DatSourcesPageUi,
+) -> BTreeMap<&'a str, Vec<&'a DatSourceRowView>> {
+    let mut systems: BTreeMap<&str, Vec<&DatSourceRowView>> = BTreeMap::new();
+    let Some(asked) = &ui_state.needs_system else {
+        return systems;
+    };
+    for row in &view.rows {
+        if ui_state.needs_a_system(row)
+            && let Some([one]) = asked.get(&row.id).map(Vec::as_slice)
+        {
+            systems.entry(one).or_default().push(row);
+        }
+    }
+    systems
+}
+
+/// Those that one button sets together. They are not listed one by one until
+/// the person asks for it; what only the person can decide always is.
+pub(super) fn folded(view: &DatSourcesPageView, ui_state: &DatSourcesPageUi) -> BTreeSet<String> {
+    let asks = ui_state.local_source_status == LocalDatStatusFilter::NeedsSystem
+        && !ui_state.one_by_one
+        && ui_state.local_source_query.trim().is_empty();
+    if !asks {
+        return BTreeSet::new();
+    }
+    let together: BTreeSet<_> = by_system(view, ui_state)
+        .into_values()
+        .flatten()
+        .map(|row| row.id.clone())
+        .collect();
+    // One alone has its own button in its row.
+    if together.len() < 2 {
+        return BTreeSet::new();
+    }
+    together
+}
+
+/// The button for all that have exactly one suggestion, and what it does.
 pub(super) fn show(
     ui: &mut egui::Ui,
     view: &DatSourcesPageView,
@@ -502,65 +541,54 @@ pub(super) fn show(
         .iter()
         .any(|row| asked.get(&row.id).is_some_and(|systems| systems.len() > 1));
     ui.label(why_asked(open.len(), several));
-    let mut systems: BTreeMap<&str, Vec<&DatSourceRowView>> = BTreeMap::new();
-    for row in open {
-        if let Some([one]) = asked.get(&row.id).map(Vec::as_slice) {
-            systems.entry(one).or_default().push(row);
-        }
-    }
+    let systems = by_system(view, ui_state);
     let number: usize = systems.values().map(Vec::len).sum();
-    // One alone has its own button in its row.
     if number < 2 {
         return None;
     }
-    if !ui_state.suggested_shown {
-        ui_state.suggested_shown = ui
-            .add_enabled(
-                !view.dirty,
-                egui::Button::new(format!(
-                    "Use the suggested system for {}\u{2026}",
-                    catalogues(number)
-                )),
-            )
-            .on_disabled_hover_text("Save or discard the other changes first.")
+    let (mut set, mut turn) = (false, false);
+    ui.horizontal_wrapped(|ui| {
+        set = widgets::action_button(
+            ui,
+            &format!("Set the system for all {number}"),
+            widgets::ActionStyle::Primary,
+            !view.dirty,
+        )
+        .on_disabled_hover_text("Save or discard the other changes first.")
+        .clicked();
+        turn = ui
+            .button(if ui_state.one_by_one {
+                "Fold them up"
+            } else {
+                "Choose one by one"
+            })
             .clicked();
-        return None;
-    }
-    let (mut set, mut close) = (false, false);
-    ui.group(|ui| {
-        ui.strong(format!("What this does for {}:", catalogues(number)));
-        for (system, rows) in &systems {
-            let name = archivefs_core::platform::display_name_for(system);
-            egui::CollapsingHeader::new(format!("{name}: {}", rows.len()))
-                .id_salt(("suggested-systems", *system))
-                .default_open(systems.len() < 4)
-                .show(ui, |ui| {
-                    let mut kinds: BTreeMap<Kind, Vec<&&DatSourceRowView>> = BTreeMap::new();
-                    for row in rows {
-                        let kind = row.covers.map_or(Kind::Other, |covers| covers.0);
-                        kinds.entry(kind).or_default().push(row);
-                    }
-                    for (kind, rows) in kinds {
-                        ui.label(kind.says());
-                        for row in rows {
-                            ui.weak(format!("  \u{2022} {}", row.name_told_apart()));
-                        }
-                    }
-                });
-        }
-        ui.label(
-            "A game that is missing from one of these lists is not marked as wrong. No game is moved, renamed or changed. You can undo it for all of them, also after a restart.",
-        );
-        ui.horizontal_wrapped(|ui| {
-            set = ui
-                .add_enabled(
-                    !view.dirty,
-                    egui::Button::new(format!("Set the system for all {number}")),
-                )
-                .clicked();
-            close = ui.button("Not now").clicked();
-        });
     });
+    ui.label("No game is moved, renamed or changed. You can undo it for all of them, also after a restart.");
+    egui::CollapsingHeader::new("What this does, system by system")
+        .id_salt("suggested-systems")
+        .show(ui, |ui| {
+            ui.label("A game that is missing from one of these lists is not marked as wrong.");
+            for (system, rows) in &systems {
+                let name = archivefs_core::platform::display_name_for(system);
+                egui::CollapsingHeader::new(format!("{name}: {}", rows.len()))
+                    .id_salt(("suggested-systems", *system))
+                    .default_open(systems.len() < 4)
+                    .show(ui, |ui| {
+                        let mut kinds: BTreeMap<Kind, Vec<&&DatSourceRowView>> = BTreeMap::new();
+                        for row in rows {
+                            let kind = row.covers.map_or(Kind::Other, |covers| covers.0);
+                            kinds.entry(kind).or_default().push(row);
+                        }
+                        for (kind, rows) in kinds {
+                            ui.label(kind.says());
+                            for row in rows {
+                                ui.weak(format!("  \u{2022} {}", row.name_told_apart()));
+                            }
+                        }
+                    });
+            }
+        });
     let action = set.then(|| {
         let all = systems.iter().flat_map(|(system, rows)| {
             rows.iter()
@@ -568,8 +596,8 @@ pub(super) fn show(
         });
         DatSourcesPageAction::UseSuggestedSystems(all.collect())
     });
-    if set || close {
-        ui_state.suggested_shown = false;
+    if turn {
+        ui_state.one_by_one = !ui_state.one_by_one;
     }
     if set {
         ui_state.system_chosen_for = None;

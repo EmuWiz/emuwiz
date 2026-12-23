@@ -8100,6 +8100,11 @@ impl DatSourcesPageState {
     /// passes. The save is only automatic when the page had no other unsaved
     /// edits, so nothing unrelated is ever written along with it.
     fn import_catalogue_file(&mut self, path: PathBuf) {
+        self.import_under_name(path, None);
+    }
+
+    /// `name`: what the person called it, when the file's name says nothing.
+    fn import_under_name(&mut self, path: PathBuf, name: Option<String>) {
         if self.is_busy() {
             return;
         }
@@ -8108,6 +8113,9 @@ impl DatSourcesPageState {
         self.add(path, DatSourceKind::File);
         if self.action_error.is_some() {
             return;
+        }
+        if let (Some(name), Some(entry)) = (name, self.draft.get_mut(&id)) {
+            entry.display_name = name;
         }
         self.start_validate(id.clone());
         if was_clean && self.job.is_some() {
@@ -10639,8 +10647,9 @@ pub(crate) struct DatSourcesPageUi {
     systems_offered: Vec<String>,
     /// What is under the pointer stays there; see [`in_place`].
     in_place: in_place::InPlace,
-    /// What setting all the suggested systems would do is being shown.
-    pub(crate) suggested_shown: bool,
+    /// Those that one button sets together are listed too; see
+    /// [`suggested::folded`].
+    pub(crate) one_by_one: bool,
     /// Which source's detail disclosure is open.
     pub(crate) open_inspect: Option<String>,
     /// Which source's platform picker is open.
@@ -10747,7 +10756,7 @@ impl DatSourcesPageUi {
     pub(crate) fn show_needs_system(&mut self) {
         self.local_source_query.clear();
         self.local_source_status = LocalDatStatusFilter::NeedsSystem;
-        self.suggested_shown = false;
+        self.one_by_one = false;
         self.system_chosen_for = None;
         self.show_unassigned_local_dat_sources = true;
         self.go_to_local_source = true;
@@ -11323,10 +11332,13 @@ fn show_catalogue_list(
             None,
         );
     } else {
+        let folded = suggested::folded(view, ui_state);
         let visible_rows = view
             .rows
             .iter()
-            .filter(|row| ui_state.lists(row) || ui_state.shows_choice(row))
+            .filter(|row| {
+                ui_state.lists(row) && !folded.contains(&row.id) || ui_state.shows_choice(row)
+            })
             .collect::<Vec<_>>();
         // The line above the list says it when none needs a system.
         if visible_rows.is_empty() && !(needs_system && !searching) {
@@ -13890,6 +13902,7 @@ fn show_needs_system_line(
     };
     let shown = count(&|row| ui_state.lists(row));
     let all = count(&|row| ui_state.needs_a_system(row));
+    let folded = !suggested::folded(view, ui_state).is_empty();
     ui.horizontal_wrapped(|ui| {
         ui.strong(match all {
             _ if view.load_error.is_some() => {
@@ -13911,6 +13924,7 @@ fn show_needs_system_line(
                 format!("Showing {shown} of the {all} catalogues that need a system.")
             }
             1 => "Showing the 1 catalogue that needs a system.".to_string(),
+            n if folded => format!("{n} catalogues need a system."),
             n => format!("Showing the {n} catalogues that need a system."),
         });
         if ui_state.counting_again && ui_state.needs_system.is_some() {
@@ -17794,16 +17808,17 @@ impl ArchiveFsApp {
                     managed_root: page.managed_root.clone(),
                 });
         }
-        if !simple_check
-            && !identify_rename
-            && with_details
-            && let Some(path) = page.custom.show(
+        if !simple_check && !identify_rename && with_details {
+            let busy = page.is_busy();
+            let read = page.custom.show(
                 ui,
                 page.config_path.with_file_name("custom_dat_sources.json"),
                 page.managed_root.join("custom"),
-            )
-        {
-            page.apply(DatSourcesPageAction::AddFile { path });
+                busy,
+            );
+            if let Some(read) = read {
+                page.import_under_name(read.path, Some(read.name));
+            }
         }
         if !simple_check && !identify_rename && with_details {
             let registry = page.config_path.with_file_name("custom_dat_sources.json");

@@ -515,6 +515,7 @@ fn a_system_chosen_far_down_is_confirmed_where_the_row_was() {
     let lists = [("Nintendo - Game Boy (Private)", ""); 60];
     let (_folder, mut app) = dat_page(&context, &lists, &["Game Boy"]);
     press(&context, &mut app, "Review these lists");
+    press(&context, &mut app, "Choose one by one");
     settled(&context, &mut app);
     const ROW: &str = "Catalogue 40 · DAT file · no system set yet";
     const CHOSEN: &str = "\u{201c}Catalogue 40\u{201d} is now used for Nintendo Game Boy.";
@@ -640,6 +641,13 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
 
     press(&context, &mut app, "Review these lists");
     let output = settled(&context, &mut app);
+    // The two that one button sets come as that button, the third asks.
+    let line = "3 catalogues need a system.";
+    assert!(seen(&output, line).is_some(), "{:#?}", text(&output));
+    assert!(seen(&output, "Set the system for all 2").is_some());
+    assert_eq!(listed(&output), ["Catalogue 2"]);
+    press(&context, &mut app, "Choose one by one");
+    let output = settled(&context, &mut app);
     let line = "Showing the 3 catalogues that need a system.";
     assert!(seen(&output, line).is_some(), "{:#?}", text(&output));
     let three = ["Catalogue 0", "Catalogue 1", "Catalogue 2"];
@@ -718,10 +726,7 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
         }
         press(&context, app, label);
     };
-    from_top(
-        &mut app,
-        "Use the suggested system for 2 catalogues\u{2026}",
-    );
+    from_top(&mut app, "What this does, system by system");
     let texts = text(&whole_page(&context, &mut app));
     for line in ["Nintendo Game Boy: 1", "Sega Dreamcast: 1"] {
         assert!(texts.iter().any(|one| one == line), "{line}: {texts:#?}");
