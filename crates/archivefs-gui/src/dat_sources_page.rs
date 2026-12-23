@@ -3878,6 +3878,9 @@ pub(crate) struct DatSourcesPageState {
     journal_dir_unavailable: Option<String>,
     /// The transaction built at review time, awaiting confirmation.
     apply_review: Option<archivefs_core::dat::rename_apply::RenameTransaction>,
+    /// 7z and RAR archives among the approved rows: they keep their file name,
+    /// so they are not in the review's transaction; shown as rows saying so.
+    apply_kept: Vec<std::path::PathBuf>,
     /// The approved source paths the review was built from.
     apply_approved: std::collections::BTreeSet<String>,
     /// The last apply outcome (worker result).
@@ -4223,6 +4226,7 @@ impl DatSourcesPageState {
             transaction_dir,
             journal_dir_unavailable: journal_dir_unavailable.clone(),
             apply_review: None,
+            apply_kept: Vec::new(),
             apply_approved: std::collections::BTreeSet::new(),
             apply_outcome: None,
             // Shown as soon as the page opens, not only when an action is
@@ -5718,10 +5722,14 @@ impl DatSourcesPageState {
             );
             return;
         }
-        match archivefs_core::dat::rename_apply::build_transaction(plan, &approved, plan.generation)
-        {
-            Ok(transaction) => {
+        match archivefs_core::dat::rename_apply::build_transaction_reporting_kept(
+            plan,
+            &approved,
+            plan.generation,
+        ) {
+            Ok((transaction, kept)) => {
                 self.apply_approved = approved;
+                self.apply_kept = kept;
                 self.apply_review = Some(transaction);
                 self.apply_error = None;
                 self.subset_available = false;
@@ -9171,6 +9179,18 @@ impl DatSourcesPageState {
                         current_basename: entry.original_basename.clone(),
                         proposed_basename: entry.proposed_basename.clone(),
                     })
+                    .chain(self.apply_kept.iter().map(|path| {
+                        ApplyReviewRow {
+                            current_basename: path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                            proposed_basename: format!(
+                                "{} (7z and RAR archives keep their file name)",
+                                archivefs_core::dat::rename_policy::KEEPS_ITS_NAME
+                            ),
+                        }
+                    }))
                     .collect(),
                 trusted_root: self
                     .trusted
