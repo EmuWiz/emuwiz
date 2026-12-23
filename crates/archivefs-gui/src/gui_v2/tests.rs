@@ -7303,6 +7303,101 @@ fn gui_v2_library_play_cancel_and_the_reason_are_in_view_at_common_sizes() {
     }
 }
 
+/// The Library's rarely used controls sit behind one More button, marked
+/// with what is chosen inside, and the first games start high in the window.
+/// (Three tests, so a failure names the step that broke.)
+mod library_more_row {
+    use super::*;
+
+    const HAND_PICKED: &str = "Collections are hand-picked sets of games.";
+    const SIZE: [f32; 2] = [1920.0, 1080.0];
+
+    fn drawn(shape: &egui::Shape, needle: &str, found: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                found.push(egui::Rect::from_min_size(text.pos, text.galley.size()));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| drawn(shape, needle, found)),
+            _ => {}
+        }
+    }
+
+    fn find(output: &egui::FullOutput, needle: &str) -> Vec<egui::Rect> {
+        let mut found = Vec::new();
+        for shape in &output.shapes {
+            drawn(&shape.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn library_app(context: &egui::Context) -> App {
+        let mut app = fixture(context);
+        app.simple.enabled = true;
+        app.loaded = true;
+        app.library = Arc::new(Library::new(
+            (1..=40)
+                .map(|id| archive(id, &format!("Game {id}"), Some("SNES")))
+                .collect(),
+        ));
+        app.indices = (0..app.library.games.len()).collect();
+        app.artwork.index = Some(Arc::new(MediaIndex::default()));
+        app.router.current = Route::BrowsePlay;
+        app
+    }
+
+    #[test]
+    fn closed_row_draws_more_and_hides_the_collections_text() {
+        let context = egui::Context::default();
+        let mut app = library_app(&context);
+        frame(&context, &mut app, SIZE);
+        let closed = frame(&context, &mut app, SIZE);
+        assert!(
+            !find(&closed, "More").is_empty(),
+            "the More button is drawn"
+        );
+        assert!(
+            find(&closed, HAND_PICKED).is_empty(),
+            "the explanation is behind More"
+        );
+    }
+
+    #[test]
+    fn the_first_games_start_high_in_the_window() {
+        let context = egui::Context::default();
+        let mut app = library_app(&context);
+        frame(&context, &mut app, SIZE);
+        let closed = frame(&context, &mut app, SIZE);
+        let game = find(&closed, "Game 1");
+        assert!(!game.is_empty(), "the first games are drawn");
+        assert!(
+            game.iter().any(|rect| rect.min.y < SIZE[1] * 0.62),
+            "the first game's caption starts in the top 62% of the window: {game:?}"
+        );
+    }
+
+    #[test]
+    fn a_chosen_view_is_marked_on_the_closed_row_and_open_shows_the_text() {
+        let context = egui::Context::default();
+        let mut app = library_app(&context);
+        app.one_per_game.view.enabled = true;
+        frame(&context, &mut app, SIZE);
+        let marked = frame(&context, &mut app, SIZE);
+        assert!(
+            !find(&marked, "More · One per Game").is_empty(),
+            "an active view is marked on the closed More row"
+        );
+        app.browse_play.filters_open = true;
+        frame(&context, &mut app, SIZE);
+        let open = frame(&context, &mut app, SIZE);
+        // The saved collections are not loaded in this fixture, so the open
+        // row shows the View choice (the collections text needs them).
+        assert!(
+            !find(&open, "View:").is_empty(),
+            "opened More shows the View choices"
+        );
+    }
+}
+
 #[test]
 fn gui_v2_browse_play_many_platforms_do_not_push_the_selected_game_off_screen() {
     let context = egui::Context::default();
@@ -13628,4 +13723,59 @@ fn the_cheats_centre_renders_at_every_size_and_scale_without_clipping_panics() {
             frame(&context, &mut app, size);
         }
     }
+}
+
+/// At 1280x720 the readiness choices and Big Picture are two separate
+/// buttons with a real gap between the FRAMES (not just between the texts).
+#[test]
+fn gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.loaded = true;
+    app.library = Arc::new(Library::new(
+        (1..=10)
+            .map(|id| archive(id, &format!("Game {id}"), Some("SNES")))
+            .collect(),
+    ));
+    app.indices = (0..app.library.games.len()).collect();
+    app.artwork.index = Some(Arc::new(MediaIndex::default()));
+    app.router.current = Route::BrowsePlay;
+    let size = [1280.0, 720.0];
+    frame(&context, &mut app, size);
+    let output = frame(&context, &mut app, size);
+    // The smallest drawn rectangle around a text: its button frame.
+    let frame_of = |label: &str| {
+        let text = text_bounds(&output, label)
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("{label} is drawn"));
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if shape.rect.contains(text.center())
+                        && shape.rect.height() >= 20.0
+                        && shape.rect.height() <= 60.0
+                        && shape.rect.width() < 400.0 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .unwrap_or_else(|| text.expand2(egui::vec2(6.0, 4.0)))
+    };
+    let left = frame_of("Not checked");
+    let right = frame_of("Big Picture");
+    assert!(
+        right.min.x - left.max.x >= 10.0,
+        "Not checked {left:?} is too close to Big Picture {right:?}"
+    );
+    // The search keeps a usable width: its hint is whole.
+    assert!(
+        !text_bounds(&output, "Search games").is_empty(),
+        "the search hint is shown whole"
+    );
 }
