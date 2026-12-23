@@ -62,11 +62,8 @@ pub(crate) fn extras_proposals_in(
         .values()
         .map(|c| (c.display_name.as_str(), c.source_id.as_str()))
         .collect();
-    let conn = rusqlite::Connection::open_with_flags(
-        database_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(|e| e.to_string())?;
+    let conn =
+        crate::database::open_read_only_connection(database_path).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for catalogue in configured.values() {
         super::reaudit::note_progress();

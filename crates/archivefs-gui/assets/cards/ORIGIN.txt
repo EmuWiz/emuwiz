@@ -4,3 +4,11 @@ and gradients (Python Pillow). No console maker logos, no product photos, no
 third-party images; no licence to carry. Regenerate with
 `python3 -I scripts/art/make_card_art.py`. Kinds: ps1, ps2, vmu, gamecube,
 n64pak, saturn, xbox, handheld (3DS/Vita), neutral. About 220 KB for all 18 files.
+
+Added 2026-12-22: card_empty (a quiet blank card, same script) and
+hero_memory_cards.png (1280x240, page header banner) drawn by
+scripts/art/hero_save_centre.py OUT.png cards. The Save Centre banner
+crates/archivefs-gui/assets/hero_save_centre.jpg (1760x560) comes from the same
+script (OUT.jpg). Original scenes: no characters, no logos, nothing third-party.
+One file per page, left ~45% kept quiet for the title, so a richer picture can
+replace a file later without code.
