@@ -153,6 +153,7 @@ fn configure_at(content: &mut RommVerifiedContent, dat: &Path) {
             kind: DatSourceKind::File,
             sha256: Some(CATALOGUE_SHA256.into()),
             revision: Some("v1".into()),
+            needs_system: false,
         },
     );
     content.catalogues_read.insert(SOURCE.into());
@@ -477,6 +478,7 @@ fn a_managed_catalogue_updated_to_a_new_snapshot_is_a_change() {
             kind: DatSourceKind::File,
             sha256: Some(CATALOGUE_SHA256.into()),
             revision: Some("v1".into()),
+            needs_system: false,
         },
     );
     matcher.content.catalogues_read.insert(SOURCE.into());

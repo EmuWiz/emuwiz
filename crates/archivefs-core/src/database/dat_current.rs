@@ -342,7 +342,30 @@ fn look_at(
 
 /// The single rule for whether a saved row is current. The summary is
 /// returned only for a current row: an unconfirmed one gives no evidence.
+///
+/// A result that would have to be checked again with a catalogue that has no
+/// system waits for that catalogue instead: the check would be refused, so none
+/// is planned and none is promised.
 fn judge_saved_row(
+    saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    row: &SavedRowInputs<'_>,
+    look: impl FnOnce() -> Option<(DiscFileState, bool)>,
+) -> (
+    SavedDatEvidenceStatus,
+    Option<crate::dat::library_identity_summary::LibraryDatIdentitySummary>,
+) {
+    use SavedDatEvidenceStatus as S;
+    match judge_whether_current(saved, row, look) {
+        (S::MissingProof | S::FileChanged | S::CatalogueChanged, _)
+            if row.source.is_some_and(|source| source.needs_system) =>
+        {
+            (S::CatalogueUnavailable, None)
+        }
+        judged => judged,
+    }
+}
+
+fn judge_whether_current(
     saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
     row: &SavedRowInputs<'_>,
     look: impl FnOnce() -> Option<(DiscFileState, bool)>,
@@ -1014,7 +1037,9 @@ fn status_reason(status: SavedDatEvidenceStatus) -> &'static str {
         S::CatalogueChanged => {
             "the catalogue has changed since the game was checked; check the game again"
         }
-        S::CatalogueUnavailable => "the catalogue that checked this game is not available now",
+        S::CatalogueUnavailable => {
+            "the catalogue that checked this game is not available now, or has no system"
+        }
         S::DoesNotApply => "the saved check does not apply to this game",
     }
 }

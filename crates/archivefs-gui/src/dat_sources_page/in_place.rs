@@ -3,7 +3,9 @@
 //!
 //! The part of the page under the pointer is remembered with its place on the
 //! page, not in the window, so scrolling is never taken for a move. When it is
-//! at another place in the next picture, the page scrolls by as much.
+//! at another place in the next picture, the page scrolls by as much. Someone
+//! using the keyboard or a controller aims with the marked button, not with a
+//! pointer that lies somewhere: then the part with that button is held.
 //!
 //! A part that was pressed is held until the person aims anew. What became of
 //! the press is read there, and it may be lower than before, so that the
@@ -22,8 +24,19 @@ pub(crate) struct InPlace {
     now: Option<Held>,
     /// `before` was pressed, and nobody has aimed anew since.
     keep: bool,
-    /// The same of `now`.
-    pressed: bool,
+    /// Why that part is held; a stronger reason replaces it.
+    aim: Aim,
+    /// The marked button moved after the pointer did.
+    by_keys: bool,
+    marked: Option<egui::Id>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Aim {
+    #[default]
+    Pointer,
+    Marked,
+    Pressed,
 }
 
 fn page_top_id() -> egui::Id {
@@ -44,7 +57,7 @@ impl InPlace {
         let known = noted.filter(|(pass, _)| *pass == ui.ctx().cumulative_pass_nr());
         self.page_top = known.map_or(ui.max_rect().top(), |(_, top)| top);
         self.before = self.now.take().filter(|_| !jumps);
-        self.keep = std::mem::take(&mut self.pressed)
+        self.keep = std::mem::take(&mut self.aim) == Aim::Pressed
             && ui.input(|input| {
                 input.pointer.delta() == egui::Vec2::ZERO
                     && !input.pointer.any_pressed()
@@ -54,6 +67,15 @@ impl InPlace {
                         .iter()
                         .any(|event| matches!(event, egui::Event::Key { .. }))
             });
+        let marked = ui.memory(|memory| memory.focused());
+        let pointed =
+            ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_pressed());
+        if pointed || marked.is_none() {
+            self.by_keys = false;
+        } else if marked != self.marked {
+            self.by_keys = true;
+        }
+        self.marked = marked;
     }
 
     /// Draws one part. `pressed` says of its answer that it was used, also by
@@ -80,14 +102,167 @@ impl InPlace {
         }
         let answer = draw(ui);
         let end = egui::pos2(ui.max_rect().right(), ui.cursor().min.y);
-        let under_pointer = ui.rect_contains_pointer(egui::Rect::from_min_max(start, end));
-        let pressed = pressed(&answer);
-        if pressed || still_held {
-            self.pressed = true;
+        let part = egui::Rect::from_min_max(start, end);
+        let aim = if pressed(&answer) || still_held {
+            Some(Aim::Pressed)
+        } else if self.by_keys && self.has_marked(ui, part) {
+            Some(Aim::Marked)
+        } else {
+            ui.rect_contains_pointer(part).then_some(Aim::Pointer)
+        };
+        if let Some(aim) = aim
+            && (self.now.is_none() || aim > self.aim || aim == Aim::Pressed)
+        {
             self.now = Some((name.to_string(), place));
-        } else if under_pointer && self.now.is_none() {
-            self.now = Some((name.to_string(), place));
+            self.aim = aim;
         }
         answer
+    }
+
+    /// Whether the marked button is in `part`, also outside the window.
+    fn has_marked(&self, ui: &egui::Ui, part: egui::Rect) -> bool {
+        self.marked
+            .and_then(|id| ui.ctx().read_response(id))
+            .is_some_and(|button| part.contains(button.rect.center()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Pos2, RawInput, Rect, vec2};
+
+    const ROW: f32 = 40.0;
+
+    /// A window on a page of 40 rows with one button each, below lines that
+    /// come and go.
+    struct Page {
+        context: egui::Context,
+        held: InPlace,
+        time: f64,
+        rows: Vec<Rect>,
+    }
+
+    impl Page {
+        fn new() -> Self {
+            Self {
+                context: egui::Context::default(),
+                held: InPlace::default(),
+                time: 0.0,
+                rows: Vec::new(),
+            }
+        }
+
+        fn draw(&mut self, above: f32, events: Vec<Event>) {
+            self.time += 0.1;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let (held, rows) = (&mut self.held, &mut self.rows);
+            rows.clear();
+            let _ = self.context.run(input, |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        rows.clear();
+                        note_page_top(ui);
+                        ui.set_min_width(300.0);
+                        held.begin(ui, false);
+                        ui.allocate_space(vec2(300.0, above));
+                        for row in 0..40 {
+                            let draw = |ui: &mut egui::Ui| {
+                                ui.add_sized([300.0, ROW], egui::Button::new(row.to_string()))
+                            };
+                            let button = held.part(ui, &row.to_string(), draw, |b| b.clicked());
+                            rows.push(button.rect);
+                        }
+                    });
+                });
+            });
+        }
+
+        /// Draws until nothing moves any more.
+        fn settle(&mut self, above: f32) {
+            for _ in 0..3 {
+                self.draw(above, Vec::new());
+            }
+        }
+
+        fn row_at(&self, y: f32) -> usize {
+            self.rows
+                .iter()
+                .position(|row| row.y_range().contains(y))
+                .unwrap()
+        }
+
+        fn scroll_down(&mut self, by: f32, pointer: Pos2) {
+            let wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -by),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.draw(0.0, vec![Event::PointerMoved(pointer), wheel]);
+            for _ in 0..20 {
+                self.draw(0.0, Vec::new());
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_stays_under_the_pointer_while_lines_above_come_and_go() {
+        let pointer = Pos2::new(100.0, 150.0);
+        // In the middle of the page, and at its very end.
+        for down in [400.0, 100_000.0] {
+            let mut page = Page::new();
+            page.settle(0.0);
+            page.scroll_down(down, pointer);
+            let aimed = page.row_at(pointer.y);
+            assert!(aimed > 5, "the page is scrolled");
+            let at = page.rows[aimed].top();
+            for above in [60.0, 0.0, 200.0, 20.0, 0.0, 90.0, 0.0] {
+                page.settle(above);
+                assert_eq!(page.row_at(pointer.y), aimed, "{down} {above}");
+                assert!((page.rows[aimed].top() - at).abs() < 1.0, "{down} {above}");
+            }
+        }
+    }
+
+    #[test]
+    fn with_keys_or_a_controller_the_marked_row_stays_not_the_one_under_the_pointer() {
+        let pointer = Pos2::new(100.0, 40.0);
+        let mut page = Page::new();
+        page.settle(0.0);
+        page.scroll_down(400.0, pointer);
+        let marked = page.row_at(200.0);
+        let tab = |pressed| Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for _ in 0..=marked {
+            page.draw(0.0, vec![tab(true), tab(false)]);
+        }
+        page.settle(0.0);
+        let on = |page: &Page| {
+            let id = page.context.memory(|memory| memory.focused()).unwrap();
+            let y = page.context.read_response(id).unwrap().rect.center().y;
+            page.row_at(y)
+        };
+        let marked = on(&page);
+        let at = page.rows[marked].top();
+        for above in [60.0, 0.0, 200.0, 0.0] {
+            page.settle(above);
+            assert_eq!(on(&page), marked);
+            assert!((page.rows[marked].top() - at).abs() < 1.0, "{above}");
+        }
+        // The pointer is used again: from now on it decides.
+        page.draw(0.0, vec![Event::PointerMoved(pointer)]);
+        assert!(!page.held.by_keys);
     }
 }

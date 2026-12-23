@@ -106,7 +106,7 @@ pub(super) fn reason_text(status: SavedDatEvidenceStatus) -> &'static str {
 pub(super) fn block_text(block: ReauditBlock) -> &'static str {
     match block {
         ReauditBlock::CatalogueUnavailable => {
-            "their catalogue is switched off, removed or a folder of several files (see DAT Management)"
+            "their catalogue is switched off, removed, without a system or a folder of several files (see DAT Management)"
         }
         ReauditBlock::SystemUnknown => "the game's system is not known (set it on Game Details)",
         ReauditBlock::FileUnavailable => "the file is missing or its drive is not connected",

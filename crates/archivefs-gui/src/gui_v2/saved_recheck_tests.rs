@@ -156,7 +156,7 @@ fn the_list_says_how_many_why_and_that_they_count_as_not_verified() {
     );
     assert!(text.contains("• 2 cannot be checked now"), "{text}");
     assert!(
-        text.contains("switched off, removed or a folder of several files"),
+        text.contains("switched off, removed, without a system or a folder of several files"),
         "{text}"
     );
     assert!(

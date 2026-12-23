@@ -190,6 +190,7 @@ fn library() -> Library {
             kind: DatSourceKind::File,
             sha256: Some(sha256(body.as_bytes())),
             revision: Some("20260101".into()),
+            needs_system: false,
         },
     )]);
     Library {
@@ -584,6 +585,7 @@ fn b6_rehearsal_on_copied_gbc_files() {
             kind: DatSourceKind::File,
             sha256: Some(sha256(&body)),
             revision: None,
+            needs_system: false,
         },
     )]);
     let lib = Library {

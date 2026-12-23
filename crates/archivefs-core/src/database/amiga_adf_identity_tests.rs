@@ -191,6 +191,7 @@ fn catalogue(dat: &Path) -> ConfiguredCatalogue {
         kind: DatSourceKind::File,
         sha256: Some(hex(&Sha256::digest(fs::read(dat).unwrap()))),
         revision: Some(VERSION.into()),
+        needs_system: false,
     }
 }
 

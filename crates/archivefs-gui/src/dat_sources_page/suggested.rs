@@ -19,8 +19,9 @@ struct SetOne {
 }
 
 impl SetOne {
-    fn still_so(&self, list: &DatSourceRegistry) -> bool {
-        list.get(&self.id).is_some_and(|entry| {
+    /// `entry`: this catalogue as it is now.
+    fn still_so(&self, entry: Option<&DatSourceEntry>) -> bool {
+        entry.is_some_and(|entry| {
             entry.platform_chosen_by_person && entry.platform.as_ref() == Some(&self.system)
         })
     }
@@ -54,11 +55,16 @@ pub(crate) struct SuggestedView {
 
 impl Suggested {
     pub(super) fn load(config_path: &Path) -> Self {
-        let record = std::fs::read(config_path.with_file_name(FILE))
-            .ok()
-            .and_then(|text| serde_json::from_slice(&text).ok())
-            .unwrap_or_default();
-        Self { record, said: None }
+        let Ok(text) = std::fs::read(config_path.with_file_name(FILE)) else {
+            return Self::default();
+        };
+        match serde_json::from_slice(&text) {
+            Ok(record) => Self { record, said: None },
+            Err(_) => Self {
+                record: Record::default(),
+                said: Some(Err(damaged(config_path, &text))),
+            },
+        }
     }
 
     pub(super) fn still_to_mark(&self) -> Vec<String> {
@@ -86,6 +92,32 @@ impl Suggested {
     }
 }
 
+/// The note could not be understood: it is kept under another name, and a new
+/// one takes its place, so this is said once.
+fn damaged(config_path: &Path, text: &[u8]) -> String {
+    use std::io::Write;
+    let kept = (1..1000).find_map(|number| {
+        let name = format!("suggested_systems.damaged-{number}.json");
+        let mut file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(config_path.with_file_name(&name))
+            .ok()?;
+        file.write_all(text).ok()?;
+        Some(name)
+    });
+    let kept = match kept {
+        Some(name) => {
+            let _ = write(config_path, &Record::default());
+            format!(" The damaged note was kept as {name}.")
+        }
+        None => String::new(),
+    };
+    format!(
+        "The systems that were set in one step can no longer be taken back in one step, because the note about them is damaged. The catalogues keep their systems, and each can be changed by itself.{kept}"
+    )
+}
+
 /// Whole or not at all: an interrupted save leaves the earlier record.
 fn write(config_path: &Path, record: &Record) -> Result<(), String> {
     use std::io::Write;
@@ -101,6 +133,16 @@ fn write(config_path: &Path, record: &Record) -> Result<(), String> {
     Ok(())
 }
 
+/// Some names in full, and how many more there are.
+fn some(names: &[impl std::borrow::Borrow<str>]) -> String {
+    const SHOWN: usize = 5;
+    let shown = names[..names.len().min(SHOWN)].join(", ");
+    match names.len().saturating_sub(SHOWN) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 fn catalogues(number: usize) -> String {
     match number {
         1 => "1 catalogue".into(),
@@ -110,9 +152,18 @@ fn catalogues(number: usize) -> String {
 
 impl DatSourcesPageState {
     pub(super) fn suggested_view(&self) -> SuggestedView {
-        let set = self.suggested.record.catalogues.iter();
+        let set = &self.suggested.record.catalogues;
+        // Asked in every picture: most people have none.
+        let undo = match set.is_empty() {
+            true => 0,
+            false => {
+                let saved = by_id(&self.saved);
+                let now = |one: &&SetOne| one.still_so(saved.get(one.id.as_str()).copied());
+                set.iter().filter(now).count()
+            }
+        };
         SuggestedView {
-            undo: set.filter(|one| one.still_so(&self.saved)).count(),
+            undo,
             said: self.suggested.said.clone(),
         }
     }
@@ -134,10 +185,20 @@ impl DatSourcesPageState {
             return Err("Not saved: save or discard the other changes first.".into());
         }
         let mut next = self.saved.clone();
+        // What was set before and is still so can be taken back as well.
         let mut record = Record {
+            catalogues: self
+                .suggested
+                .record
+                .catalogues
+                .iter()
+                .filter(|one| one.still_so(self.saved.get(&one.id)))
+                .cloned()
+                .collect(),
             still_to_mark: self.suggested.record.still_to_mark.clone(),
-            ..Record::default()
         };
+        let before = record.catalogues.len();
+        let (mut left, mut removed) = (Vec::new(), 0_usize);
         for (id, system) in choices {
             // One that got a system meanwhile keeps it.
             if archivefs_core::canonical_platform_for_alias(system) == Some(system.as_str())
@@ -150,9 +211,13 @@ impl DatSourcesPageState {
                     declined_before: entry.automatic_system_declined,
                 });
                 entry.set_platform_by_person(Some(system.clone()));
+            } else if let Some(entry) = self.saved.get(id) {
+                left.push(entry.display_name.clone());
+            } else {
+                removed += 1;
             }
         }
-        let set = record.catalogues.len();
+        let set = record.catalogues.len() - before;
         if set == 0 {
             return Err("Nothing was changed: these catalogues have a system by now.".into());
         }
@@ -165,17 +230,31 @@ impl DatSourcesPageState {
             let _ = write(&self.config_path, &self.suggested.record);
             return Err(format!("{} Nothing was changed.", not_saved(&error)));
         }
-        self.draft = next.clone();
-        self.take_saved(next);
-        self.suggested.record = record;
-        Ok(format!(
+        let mut said = format!(
             "Saved: {} now used for the system named in {}.",
             match set {
                 1 => "1 catalogue is".into(),
                 n => format!("{n} catalogues are"),
             },
             if set == 1 { "it" } else { "them" },
-        ))
+        );
+        if !left.is_empty() {
+            said.push_str(&format!(
+                " Left as they are, because they have a system by now: {}.",
+                some(&left)
+            ));
+        }
+        said.push_str(&removed_meanwhile(removed));
+        if before > 0 {
+            said.push_str(&format!(
+                " Undo takes back all {}, with the {before} set before.",
+                set + before
+            ));
+        }
+        self.draft = next.clone();
+        self.take_saved(next);
+        self.suggested.record = record;
+        Ok(said)
     }
 
     /// Takes back those that are still as [`Self::try_use_suggested`] left
@@ -187,14 +266,14 @@ impl DatSourcesPageState {
             .catalogues
             .iter()
             .cloned()
-            .partition(|one| one.still_so(&self.saved));
+            .partition(|one| one.still_so(self.saved.get(&one.id)));
         if back.is_empty() {
             return Err("There is nothing to undo.".into());
         }
         let restore = |list: &mut DatSourceRegistry| {
             for one in back
                 .iter()
-                .filter(|one| one.still_so(list))
+                .filter(|one| one.still_so(list.get(&one.id)))
                 .cloned()
                 .collect::<Vec<_>>()
             {
@@ -207,18 +286,34 @@ impl DatSourcesPageState {
         };
         let mut next = self.saved.clone();
         restore(&mut next);
-        self.save_checked(&next)
-            .map_err(|error| format!("{} Nothing was changed.", not_saved(&error)))?;
+        let ids: Vec<String> = back.iter().map(|one| one.id.clone()).collect();
+        // First that their results have to be marked: if EmuWiz ends right
+        // after the save, the next start does it. Too much of it only has
+        // some games checked once more.
+        let mut record = Record {
+            catalogues: self.suggested.record.catalogues.clone(),
+            still_to_mark: self.suggested.record.still_to_mark.clone(),
+        };
+        if self.database_path.is_some() {
+            record.still_to_mark.extend(ids.iter().cloned());
+        }
+        write(&self.config_path, &record).map_err(|error| {
+            format!("Not saved, because it could not be noted: {error}. Nothing was changed.")
+        })?;
+        if let Err(error) = self.save_checked(&next) {
+            let _ = write(&self.config_path, &self.suggested.record);
+            return Err(format!("{} Nothing was changed.", not_saved(&error)));
+        }
         self.take_saved(next);
         // Other changes that wait for Save stay.
         restore(&mut self.draft);
-        self.suggested.record.catalogues.clear();
+        record.catalogues.clear();
+        self.suggested.record = record;
         // Left behind it would do nothing: none of them is set as it says.
         let _ = write(&self.config_path, &self.suggested.record);
-        let ids = back.iter().map(|one| one.id.clone()).collect();
         self.mark_results_stale_in_background(ids);
         let mut said = format!(
-            "Saved: {} without a system again. Games that were checked with {} are checked again.",
+            "Saved: {} without a system again. Games that were verified with {} are checked again if another catalogue for their system is in use.",
             match back.len() {
                 1 => "1 catalogue is".into(),
                 n => format!("{n} catalogues are"),
@@ -233,10 +328,19 @@ impl DatSourcesPageState {
         if !left.is_empty() {
             said.push_str(&format!(
                 " Changed since and left as they are: {}.",
-                left.join(", ")
+                some(&left)
             ));
         }
+        said.push_str(&removed_meanwhile(changed.len() - left.len()));
         Ok(said)
+    }
+}
+
+fn removed_meanwhile(number: usize) -> String {
+    match number {
+        0 => String::new(),
+        1 => " 1 catalogue is no longer in your list.".into(),
+        n => format!(" {n} catalogues are no longer in your list."),
     }
 }
 

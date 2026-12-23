@@ -1745,6 +1745,68 @@ mod first_matching {
         f
     }
 
+    /// Undo of a chosen system: the check with that list would be refused, so
+    /// its games are not planned again and again. Another list takes them.
+    #[test]
+    fn games_of_a_list_that_lost_its_system_wait_unless_another_list_can_check_them() {
+        let f = Fixture::new();
+        f.write_games_dat(2, "v1");
+        let ordinary = std::fs::read_to_string(&f.dat).unwrap();
+        let name = "Sinclair ZX Spectrum - Games - [TAP]";
+        std::fs::write(&f.dat, ordinary.replace(name, "Tapes of a friend")).unwrap();
+        for n in 0..2 {
+            let file = format!("g{n:04}.tap");
+            f.add(n + 1, &file, Some(&body(n as usize)), Some("ZX Spectrum"));
+        }
+        f.sized();
+        let list = |system: Option<&str>| {
+            let mut entry = DatSourceEntry::new(
+                "friend".into(),
+                "Tapes of a friend".into(),
+                f.dat.clone(),
+                DatSourceKind::File,
+            );
+            entry.set_platform_by_person(system.map(str::to_string));
+            validated(&mut entry);
+            let mut registry = DatSourceRegistry::default();
+            registry.add(entry).unwrap();
+            registry
+        };
+        let chosen = list(Some("ZX Spectrum"));
+        let report = read_all(&f, inputs_for(&chosen, &f));
+        assert_eq!(report.verified, 2);
+        let conn = rusqlite::Connection::open(&f.db).unwrap();
+        conn.execute(
+            "UPDATE library_dat_identities SET revision_marked_stale = 1",
+            [],
+        )
+        .unwrap();
+
+        let recheck = |registry: &DatSourceRegistry| {
+            let inputs = inputs_for(registry, &f);
+            let configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
+            plan_reaudit(&f.db, &configured).unwrap()
+        };
+        assert_eq!(recheck(&chosen).games(), 2, "with its system");
+        let mut undone = list(None);
+        let plan = recheck(&undone);
+        assert_eq!(plan.games(), 0);
+        assert_eq!(plan.blocked.len(), 2);
+        let waits = ReauditBlock::CatalogueUnavailable;
+        assert!(plan.blocked.iter().all(|blocked| blocked.block == waits));
+        assert_eq!(plan_with(&f.db, inputs_for(&undone, &f)).plan.games(), 0);
+
+        let path = f.dir.path().join("ordinary.dat");
+        std::fs::write(&path, ordinary).unwrap();
+        let mut other =
+            DatSourceEntry::new("other".into(), "Other".into(), path, DatSourceKind::File);
+        validated(&mut other);
+        undone.add(other).unwrap();
+        assert_eq!(recheck(&undone).games(), 0);
+        assert_eq!(plan_with(&f.db, inputs_for(&undone, &f)).plan.games(), 2);
+        assert_eq!(read_all(&f, inputs_for(&undone, &f)).verified, 2);
+    }
+
     // ---- X68000 answers from before raw disks were compared with DIM images.
 
     /// `lists` catalogues of X68000 games; none lists what [`old_library`] has.

@@ -1554,6 +1554,132 @@ fn undo_for_all_leaves_what_was_changed_since_and_names_it() {
     assert_eq!(fixture.page().view().suggested.undo, 0);
 }
 
+fn use_suggested(ids: &[&str]) -> DatSourcesPageAction {
+    let choice = |id: &&str| (id.to_string(), "Game Boy".to_string());
+    DatSourcesPageAction::UseSuggestedSystems(ids.iter().map(choice).collect())
+}
+
+#[test]
+fn undo_after_two_uses_takes_back_both() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat", "four.dat"]);
+    page.apply(use_suggested(&["one", "two"]));
+    page.apply(use_suggested(&["three", "four"]));
+    let said = page.view().suggested.said.unwrap().unwrap();
+    assert!(
+        said.starts_with("Saved: 2 catalogues are now used"),
+        "{said}"
+    );
+    assert!(
+        said.contains("Undo takes back all 4, with the 2 set before."),
+        "{said}"
+    );
+    assert_eq!(page.view().suggested.undo, 4);
+    let mut page = fixture.page();
+    assert_eq!(page.view().suggested.undo, 4, "after a restart");
+    page.apply(DatSourcesPageAction::UndoSuggestedSystems);
+    let said = page.view().suggested.said.unwrap().unwrap();
+    assert!(
+        said.starts_with("Saved: 4 catalogues are without"),
+        "{said}"
+    );
+    let saved = fixture.page().saved.clone();
+    assert!(saved.entries().iter().all(|entry| entry.platform.is_none()));
+}
+
+/// What changed between the preview and the button is left alone and named; the
+/// same for Undo.
+#[test]
+fn lists_given_a_system_or_removed_meanwhile_are_left_and_named() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat"]);
+    page.apply(choose("two", "N64"));
+    page.apply(DatSourcesPageAction::Remove { id: "three".into() });
+    page.apply(DatSourcesPageAction::Save);
+    page.apply(use_suggested(&["one", "two", "three"]));
+    let said = page.view().suggested.said.unwrap().unwrap();
+    let two = page.saved.get("two").unwrap().display_name.clone();
+    assert!(said.starts_with("Saved: 1 catalogue is now used"), "{said}");
+    assert!(
+        said.contains(&format!("they have a system by now: {two}.")),
+        "{said}"
+    );
+    assert!(
+        said.contains("1 catalogue is no longer in your list."),
+        "{said}"
+    );
+    assert_eq!(
+        page.saved.get("two").unwrap().platform.as_deref(),
+        Some("N64")
+    );
+
+    let mut page = page_without_systems(&Fixture::new(), &["one.dat", "two.dat"]);
+    page.apply(use_suggested(&["one", "two"]));
+    page.apply(DatSourcesPageAction::Remove { id: "two".into() });
+    page.apply(DatSourcesPageAction::Save);
+    assert_eq!(page.view().suggested.undo, 1);
+    page.apply(DatSourcesPageAction::UndoSuggestedSystems);
+    let said = page.view().suggested.said.unwrap().unwrap();
+    assert!(
+        said.contains("1 catalogue is no longer in your list."),
+        "{said}"
+    );
+}
+
+/// Another program wrote the list: both buttons change nothing, and the way
+/// back is as it was, also on disk.
+#[test]
+fn using_and_undoing_all_never_write_over_a_list_changed_elsewhere() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat"]);
+    page.apply(use_suggested(&["one", "two"]));
+    let note = fixture.config_path.with_file_name("suggested_systems.json");
+    let noted = std::fs::read(&note).unwrap();
+    let mut elsewhere = std::fs::read_to_string(&fixture.config_path).unwrap();
+    elsewhere.push_str("\n# changed elsewhere\n");
+    std::fs::write(&fixture.config_path, &elsewhere).unwrap();
+    for action in [
+        use_suggested(&["three"]),
+        DatSourcesPageAction::UndoSuggestedSystems,
+    ] {
+        page.apply(action);
+        let said = page.view().suggested.said.unwrap().unwrap_err();
+        assert!(said.ends_with("Nothing was changed."), "{said}");
+        assert_eq!(page.view().suggested.undo, 2);
+        assert_eq!(std::fs::read(&note).unwrap(), noted);
+        let on_disk = std::fs::read_to_string(&fixture.config_path).unwrap();
+        assert_eq!(on_disk, elsewhere);
+    }
+}
+
+#[test]
+fn a_damaged_note_is_kept_and_said_once() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat"]);
+    page.apply(use_suggested(&["one", "two"]));
+    let note = fixture.config_path.with_file_name("suggested_systems.json");
+    std::fs::write(&note, b"{\"catalogues\": [").unwrap();
+    let page = fixture.page();
+    let view = page.view();
+    let said = view.suggested.said.clone().unwrap().unwrap_err();
+    assert!(said.contains("suggested_systems.damaged-1.json"), "{said}");
+    let output = render(&view, &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(
+        &output,
+        "the note about them is damaged"
+    ));
+    let kept = note.with_file_name("suggested_systems.damaged-1.json");
+    assert_eq!(std::fs::read(kept).unwrap(), b"{\"catalogues\": [");
+    assert_eq!(
+        page.saved.get("one").unwrap().platform.as_deref(),
+        Some("Game Boy")
+    );
+    assert_eq!(
+        fixture.page().view().suggested,
+        suggested::SuggestedView::default()
+    );
+}
+
 #[test]
 fn a_cleared_or_removed_list_can_be_put_back_on_the_page() {
     let fixture = Fixture::new();
