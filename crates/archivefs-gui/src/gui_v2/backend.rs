@@ -543,6 +543,11 @@ impl Command {
             // nothing the queue changes; in front of the library load
             // it held every first opening of the game list for seconds.
             Command::EnvironmentCheck
+                // The Save Centre check only reads save folders, the
+                // person's remembered choices and (read-only) member names;
+                // its one write is its own last-check file, written whole.
+                // Behind a library load it waited 29 s (2026-12-23).
+                | Command::PersistentStateInventory { .. }
         ) || matches!(
             self,
             Command::CardRestore(job)

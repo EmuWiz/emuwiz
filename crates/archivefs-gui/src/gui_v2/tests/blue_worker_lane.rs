@@ -312,6 +312,19 @@ fn a_list_request_that_cannot_start_does_not_leave_the_list_waiting() {
 fn the_setup_check_runs_beside_the_queue_and_the_library_load_does_not() {
     use super::backend::Command;
     assert!(Command::EnvironmentCheck.runs_beside_queue());
+    let saves = Command::PersistentStateInventory {
+        roots: Vec::new(),
+        snes9x_keys: Vec::new(),
+        queued_at: std::time::Instant::now(),
+        library_stamp: 1,
+        games: Vec::new(),
+        titles: Default::default(),
+        generation: 1,
+    };
+    assert!(
+        saves.runs_beside_queue(),
+        "the Save Centre check never waits for a load"
+    );
     let load = Command::Load {
         scan: false,
         cancel: Arc::new(AtomicBool::new(false)),
