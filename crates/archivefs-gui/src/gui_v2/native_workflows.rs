@@ -8563,11 +8563,14 @@ struct InstalledEntry {
     /// The write count when the read started; a later write makes it old.
     writes: u64,
     state: Option<launch_readiness_page::installed_cheats::InstalledState>,
-    pending: Option<(
-        std::time::Instant,
-        mpsc::Receiver<launch_readiness_page::installed_cheats::InstalledState>,
-    )>,
+    pending: Option<PendingRead>,
 }
+
+/// A read of the cheat file in progress: when it began, and its answer.
+type PendingRead = (
+    std::time::Instant,
+    mpsc::Receiver<launch_readiness_page::installed_cheats::InstalledState>,
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlayOutcome {

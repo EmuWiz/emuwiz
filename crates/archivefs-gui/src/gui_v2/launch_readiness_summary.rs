@@ -1901,7 +1901,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::AddArcadeFolder => "Add a ROM or BIOS folder",
         ReadinessAction::OpenActivity => "Open Activity",
         ReadinessAction::PlayWithoutCheats => "Play without cheats",
-        ReadinessAction::UseSavedCheats => "Use them for this game",
+        ReadinessAction::UseSavedCheats => "Use for this game",
         ReadinessAction::PlayFromZip => "Play from ZIP",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
         ReadinessAction::UseOtherCopy(_) => "Use the other copy instead",

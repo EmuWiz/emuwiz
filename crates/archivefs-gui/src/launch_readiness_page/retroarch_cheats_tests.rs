@@ -1183,8 +1183,8 @@ fn a_file_of_an_earlier_version_asks_on_the_game_page_and_is_not_used_by_this_pl
     };
     let (words, button) = card_words(&earlier).unwrap();
     assert!(
-        words.contains("1 cheat (Infinite Health) are in this game's cheat file")
-            && words.ends_with("Use them for this game?"),
+        words.contains("1 cheat (Infinite Health) is in this game's cheat file")
+            && words.ends_with("Use it for this game?"),
         "{words}"
     );
     assert_eq!(button, CardButton::UseForThisGame);

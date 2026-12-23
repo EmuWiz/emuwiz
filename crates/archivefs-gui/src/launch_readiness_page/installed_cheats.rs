@@ -116,6 +116,11 @@ pub(crate) fn card_words(state: &InstalledState) -> Option<(String, CardButton)>
     }
     let n = state.on.len();
     let many = if n == 1 { "cheat" } else { "cheats" };
+    let (are, them) = if n == 1 {
+        ("is", "it")
+    } else {
+        ("are", "them")
+    };
     let names = state.on.join(", ");
     match &state.written {
         WrittenCht::Ours(_) => Some((
@@ -124,12 +129,12 @@ pub(crate) fn card_words(state: &InstalledState) -> Option<(String, CardButton)>
         )),
         WrittenCht::Ask(_) => Some((
             format!(
-                "{n} {many} ({names}) are in this game's cheat file, which EmuWiz did not leave as it is now (an earlier version wrote it, or something changed it since). Use them for this game?"
+                "{n} {many} ({names}) {are} in this game's cheat file, which EmuWiz did not leave as it is now (an earlier version wrote it, or something changed it since). Use {them} for this game?"
             ),
             CardButton::UseForThisGame,
         )),
         WrittenCht::Unusable { why, .. } => Some((
-            format!("{n} {many} ({names}) are saved, but Play does not use them: {why}."),
+            format!("{n} {many} ({names}) {are} saved, but Play does not use {them}: {why}."),
             CardButton::None,
         )),
         WrittenCht::None => None,
