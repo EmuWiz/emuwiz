@@ -375,8 +375,6 @@ fn reset_changes_can_be_brought_back_exactly_and_neither_action_deletes() {
     assert!(journal_of(&overlay).contains("brought back"));
 }
 
-/// Review R1 of #776: when the removal's journal line cannot be written,
-/// nothing is deleted and the folder is put back where it was.
 /// A folder that cannot be read counts for nothing: its size is never given
 /// as exact, nor as zero.
 #[test]
@@ -388,6 +386,8 @@ fn what_is_left_is_given_as_the_least_it_can_be() {
     assert!(said.contains("What is left is in"), "{said}");
 }
 
+/// Review R1 of #776: when the removal's journal line cannot be written,
+/// nothing is deleted and the folder is put back where it was.
 #[test]
 fn a_removal_that_cannot_be_written_down_deletes_nothing() {
     let world = world();
