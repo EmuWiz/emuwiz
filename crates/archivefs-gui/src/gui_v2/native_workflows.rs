@@ -156,6 +156,9 @@ pub(super) struct NativeWorkflows {
     /// When the Play being answered was pressed, and for which game: its BIOS
     /// answers are verified after that.
     play_asked: Option<(i64, std::time::Instant)>,
+    /// What the card showed about PCSX2's BIOS when Play was pressed on this game,
+    /// taken once at the press and kept as long as `play_asked`.
+    play_shown_firmware: Option<(i64, archivefs_core::launch::Pcsx2ExpectedFirmware)>,
     /// The last answer to Play was that its BIOS check is still running.
     waiting_for_bios: bool,
     /// The save check of the current Play press (see `save_choice`).
@@ -852,6 +855,7 @@ impl NativeWorkflows {
             setup_for_game: None,
             pending_on_card: false,
             play_asked: None,
+            play_shown_firmware: None,
             waiting_for_bios: false,
             save_check: None,
             save_choice: None,
@@ -2048,6 +2052,7 @@ impl NativeWorkflows {
             self.waiting_for_arcade_check = false;
             self.rechecking_arcade = false;
             self.play_asked = None;
+            self.play_shown_firmware = None;
             // A "Play once using …" that was waiting leaves nothing behind.
             self.end_play_once();
             return None;
@@ -2094,6 +2099,15 @@ impl NativeWorkflows {
         // on its card for the new answer; every other Play is as before.
         // Decided before anything is cleared: clearing the failed answer turns
         // the card into "Checking" with Play off, and Play must not read that.
+        // What the card showed about the BIOS, taken once here, before anything
+        // is asked or rebuilt, and kept for every attempt of this press.
+        if action == ReadinessAction::Play {
+            self.play_shown_firmware = self
+                .launch_input_memo
+                .last()
+                .and_then(|shown| launch_readiness_page::pcsx2_firmware_shown(&shown))
+                .map(|shown| (game_id, shown));
+        }
         let play_was_offered = action == ReadinessAction::Play && self.play_offered(game_id);
         self.rechecking_arcade =
             action == ReadinessAction::Play && self.arcade_check_unfinished(game_id);
@@ -2115,6 +2129,7 @@ impl NativeWorkflows {
             // is pressed again once they pass.
             self.pending_play = None;
             self.play_asked = None;
+            self.play_shown_firmware = None;
         } else if action == ReadinessAction::Play || play_once {
             // Play launches. The Launch page is only the fallback for a plan
             // that needs an emulator choice, is blocked, or changed since.
@@ -2298,9 +2313,9 @@ impl NativeWorkflows {
         }
         // What the card showed about the BIOS at the press, before the fresh answer.
         let shown_firmware = self
-            .launch_input_memo
-            .last()
-            .and_then(|shown| launch_readiness_page::pcsx2_firmware_shown(&shown));
+            .play_shown_firmware
+            .filter(|(game, _)| *game == game_id)
+            .map(|(_, shown)| shown);
         let (input, firmware) = self.play_input(asked);
         self.waiting_for_bios = false;
         self.waiting_for_arcade_check = false;
@@ -2312,6 +2327,7 @@ impl NativeWorkflows {
             }
             LaunchAnswer::Failed => {
                 self.play_asked = None;
+                self.play_shown_firmware = None;
                 self.play_check_failed = Some(game_id);
                 return PlayOutcome::Blocked;
             }
@@ -2326,6 +2342,7 @@ impl NativeWorkflows {
                 // An earlier launch still waits for its RetroArch to close:
                 // the Launch page says which and what helps.
                 self.play_asked = None;
+                self.play_shown_firmware = None;
                 PlayOutcome::Blocked
             }
             GamerPlayAction::Launch(mut request) => {
@@ -2341,6 +2358,7 @@ impl NativeWorkflows {
                     return PlayOutcome::Waiting;
                 }
                 self.play_asked = None;
+                self.play_shown_firmware = None;
                 // Stage B: cheats saved for this game in Game Details (those
                 // turned on start on, the others can be switched on later):
                 // the canonical cheat launch with the person's own RetroArch
@@ -2389,6 +2407,7 @@ impl NativeWorkflows {
             }
             GamerPlayAction::BlockedTyped(_) => {
                 self.play_asked = None;
+                self.play_shown_firmware = None;
                 PlayOutcome::Blocked
             }
         }
@@ -2666,6 +2685,7 @@ impl NativeWorkflows {
             }
             Answer::Known(result) if !result.availability.playable() => {
                 self.play_asked = None;
+                self.play_shown_firmware = None;
                 self.source_refused = true;
                 Some(PlayOutcome::Blocked)
             }
