@@ -2763,3 +2763,130 @@ fn a_chosen_platform_folder_is_used_only_when_it_reads_as_that_platform() {
         assert!(refused.is_err(), "{bad:?} was accepted: {refused:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// 7z and RAR keep their file names (owner decision 26 Nov 2026)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_7z_moves_into_its_platform_folder_with_its_exact_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("roms");
+    let source = dir.path().join("library");
+    std::fs::create_dir_all(&source).unwrap();
+    for name in ["My Game v1.2 (USA).7z", "UPPER lower.RAR"] {
+        let cand = candidate(&source, name, resolved("PSP", PlatformIdentitySource::Romm));
+        let plan = plan_for(
+            &master,
+            OrganisationMode::MoveRealFile,
+            std::slice::from_ref(&cand),
+            1,
+        );
+        let entry = &plan.entries[0];
+        assert_eq!(entry.status, OrganisationStatus::Suggested, "{name}");
+        assert_eq!(
+            entry
+                .destination_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            name,
+            "the exact file name stays, case and spaces included"
+        );
+    }
+}
+
+#[test]
+fn a_7z_is_never_given_another_name_by_the_planner_or_the_builder() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("roms");
+    let source = dir.path().join("library");
+    std::fs::create_dir_all(&source).unwrap();
+    // The planner refuses by name.
+    let cand = candidate_with_name(
+        &source,
+        "old.7z",
+        "New Name (USA).7z",
+        resolved("PSP", PlatformIdentitySource::Romm),
+    );
+    let plan = plan_for(
+        &master,
+        OrganisationMode::RenameInPlace,
+        std::slice::from_ref(&cand),
+        1,
+    );
+    assert_eq!(plan.entries[0].status, OrganisationStatus::Unsupported);
+    assert!(
+        plan.entries[0]
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("keep the file name")),
+        "{:?}",
+        plan.entries[0].reason
+    );
+    // A 7z under a plain name is caught at Apply, by content: the builder
+    // leaves it out and names it.
+    let lies = candidate_with_name(
+        &source,
+        "Lies.iso",
+        "Truth (USA).iso",
+        resolved("PSP", PlatformIdentitySource::Romm),
+    );
+    std::fs::write(
+        &lies.source_path,
+        [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 0],
+    )
+    .unwrap();
+    let plan = plan_for(
+        &master,
+        OrganisationMode::RenameInPlace,
+        std::slice::from_ref(&lies),
+        1,
+    );
+    assert_eq!(plan.entries[0].status, OrganisationStatus::Suggested);
+    let approved = approved_of(&[&lies.source_path]);
+    assert_eq!(
+        kept_file_names(&plan, &approved),
+        vec![lies.source_path.clone()]
+    );
+    // Nothing else is approved, so the builder says nothing is left to rename
+    // (the window shows the kept reason in its place); nothing is renamed.
+    let error = build_organisation_transaction(&plan, &approved, plan.generation).unwrap_err();
+    assert_eq!(error, NO_APPROVED_ENTRIES);
+    assert!(lies.source_path.exists());
+}
+
+#[test]
+fn the_catalogue_preparation_opens_no_file_and_marks_by_name_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("roms");
+    let source = dir.path().join("library");
+    std::fs::create_dir_all(&source).unwrap();
+    let mut db = crate::Database::open_or_create(dir.path().join("l.sqlite3")).unwrap();
+    let _ = &mut db;
+    let named = candidate_with_name(
+        &source,
+        "Old Name.7z",
+        "New Name (USA).7z",
+        resolved("PSP", PlatformIdentitySource::Romm),
+    );
+    let mut plan = plan_for(
+        &master,
+        OrganisationMode::RenameInPlace,
+        std::slice::from_ref(&named),
+        1,
+    );
+    // A saved-evidence preview of a file that cannot be read now: it is
+    // neither opened nor marked, by content.
+    let mut unreadable = plan.entries[0].clone();
+    unreadable.source_path = source.join("Cannot Read.zip");
+    unreadable.destination_path = source.join("Other (USA).zip");
+    unreadable.status = OrganisationStatus::Suggested;
+    unreadable.reason = None;
+    plan.entries.push(unreadable);
+    plan.entries[0].status = OrganisationStatus::Suggested;
+    plan.entries[0].destination_path = source.join("New Name (USA).7z");
+    let _ = prepare_organisation_catalogue_with_platforms(&mut plan, &db, &Default::default());
+    assert_eq!(plan.entries[0].status, OrganisationStatus::Unsupported);
+    assert_eq!(plan.entries[1].status, OrganisationStatus::Suggested);
+}

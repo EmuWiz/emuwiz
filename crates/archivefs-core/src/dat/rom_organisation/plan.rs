@@ -546,6 +546,13 @@ fn plan_entry_from(
     if !is_safe_basename(&proposed_basename) {
         return blocked("the canonical filename is not a safe single path component");
     }
+    // A 7z or RAR keeps the file name it has (owner decision 26 Nov 2026):
+    // moving it between folders is fine, giving it another name is not.
+    if proposed_basename != source_basename
+        && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name(&candidate.source_path)
+    {
+        return unsupported(why, Some(platform), &display_name, &platform_source);
+    }
 
     // Destination derivation. Rename-in-place stays in the source directory;
     // the move modes place the file under the master root's platform folder.

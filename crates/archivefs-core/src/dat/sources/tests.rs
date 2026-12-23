@@ -3542,19 +3542,12 @@ fn combined_audit_verifies_a_supported_rar5_member_and_proposes_a_canonical_rena
     assert_eq!(plan.proposals.len(), 1);
     let proposal = &plan.proposals[0];
     assert!(proposal.is_outer_archive);
+    // Owner decision (26 Nov 2026): a RAR (or 7z) keeps the file name it has.
+    // The audit still verifies it; no rename is proposed, and the member's own
+    // name never becomes a target either.
     assert_eq!(
-        proposal.proposed_basename.as_deref(),
-        Some("Hello World (Demo).rar")
-    );
-    assert_ne!(
-        proposal.proposed_basename.as_deref(),
-        Some("helloworld.txt"),
-        "the RAR member's own filename must never become the rename target"
-    );
-    assert_ne!(
-        proposal.proposed_basename.as_deref().unwrap(),
-        "random-name.rar",
-        "the archive's own prior name must not leak into the proposal"
+        proposal.proposed_basename, None,
+        "a RAR archive keeps its file name"
     );
 }
 
