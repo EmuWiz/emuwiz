@@ -218,6 +218,8 @@ pub(crate) fn dat_order_still_backed(
                 .collect::<Vec<_>>();
             let backed = current.iter().any(|summary| {
                 summary.is_verified()
+                    // A title a person chose never backs a saved disk order.
+                    && summary.person_choice.is_none()
                     && summary.source.source_id == source
                     && summary.source.catalogue_sha256.as_deref()
                         == archivefs_core::media_set::dat_disc_order::dat_disc_catalogue_sha256(
