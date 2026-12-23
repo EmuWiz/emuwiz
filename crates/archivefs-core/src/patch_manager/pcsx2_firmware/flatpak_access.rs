@@ -94,9 +94,10 @@ fn permission_files_in(app_id: &str, user: Option<PathBuf>, system: &Path) -> Ve
 }
 
 /// Folders Flatpak never shows an app from the host, whatever the permissions
-/// say: `/tmp`, `/var`, `/root` and `/run` (except `/run/media`).
+/// say: `/tmp`, `/var`, `/root` and `/run` (except `/run/media`, and
+/// `/var/home`, where some systems keep the home folders).
 fn reserved_by_flatpak(path: &Path) -> bool {
-    if path.starts_with("/run/media") {
+    if path.starts_with("/run/media") || path.starts_with("/var/home") {
         return false;
     }
     ["/tmp", "/var", "/root", "/run"]
@@ -203,6 +204,12 @@ pub fn access_from_entries(entries: &[String], path: &Path, home: Option<&Path>)
 /// really is (`resolve`): an entry written through a link, a linked home folder
 /// and the `xdg-*` names all count. A path that might be writable is never
 /// reported as only readable.
+///
+/// Flatpak's rules (flatpak-run, `--nofilesystem`): a later file replaces the
+/// SAME entry of an earlier one; `!host:reset` clears everything before it;
+/// then the most specific (longest) matching folder decides, `host` being the
+/// least specific, because a refusal "does not prevent access to a more
+/// narrowly-scoped --filesystem".
 pub fn access_from_entries_resolving(
     entries: &[String],
     path: &Path,
@@ -223,15 +230,15 @@ pub fn access_from_entries_resolving(
     if paths.iter().any(|p| reserved_by_flatpak(p)) {
         return FlatpakAccess::None;
     }
-    let homes: Vec<PathBuf> = home.map(both).unwrap_or_default();
-    let mut best = FlatpakAccess::None;
+    // The settled entries: (spec, refused, mode), one per spec.
+    let mut settled: Vec<(String, bool, FlatpakAccess)> = Vec::new();
     for entry in entries {
         let (negated, entry) = match entry.strip_prefix('!') {
             Some(rest) => (true, rest),
             None => (false, entry.as_str()),
         };
         if negated && entry.ends_with(":reset") {
-            best = FlatpakAccess::None;
+            settled.clear();
             continue;
         }
         let (spec, mode) = match entry.rsplit_once(':') {
@@ -239,13 +246,17 @@ pub fn access_from_entries_resolving(
             Some((spec, "rw" | "create")) => (spec, FlatpakAccess::ReadWrite),
             _ => (entry, FlatpakAccess::ReadWrite),
         };
-        let bases: Vec<PathBuf> = match spec {
-            "host" => {
-                // Everything.
-                best = if negated { FlatpakAccess::None } else { mode };
-                continue;
-            }
-            "home" => homes.clone(),
+        let spec = spec.trim_end_matches('/');
+        settled.retain(|(seen, _, _)| seen != spec);
+        settled.push((spec.to_string(), negated, mode));
+    }
+    let homes: Vec<PathBuf> = home.map(both).unwrap_or_default();
+    // (specificity, access) of the best match so far; a later one wins a tie.
+    let mut best: Option<(usize, FlatpakAccess)> = None;
+    for (spec, negated, mode) in &settled {
+        let bases: Vec<PathBuf> = match spec.as_str() {
+            "host" => vec![PathBuf::from("/")],
+            "home" | "~" => homes.clone(),
             _ if spec.starts_with("xdg-") => {
                 let (name, sub) = spec.split_once('/').unwrap_or((spec, ""));
                 homes
@@ -254,21 +265,27 @@ pub fn access_from_entries_resolving(
                     .flat_map(|b| both(&b.join(sub)))
                     .collect()
             }
-            _ if spec.starts_with("~/") => homes
-                .iter()
-                .flat_map(|h| both(&h.join(&spec[2..])))
-                .collect(),
+            _ if spec.starts_with("~/") || spec.starts_with("home/") => {
+                let rest = spec.split_once('/').map_or("", |(_, rest)| rest);
+                homes.iter().flat_map(|h| both(&h.join(rest))).collect()
+            }
             _ if spec.starts_with('/') => both(Path::new(spec)),
             _ => Vec::new(),
         };
-        if bases
+        let specificity = bases
             .iter()
-            .any(|base| paths.iter().any(|p| p.starts_with(base)))
-        {
-            best = if negated { FlatpakAccess::None } else { mode };
+            .filter(|base| paths.iter().any(|p| p.starts_with(base)))
+            .map(|base| base.components().count())
+            .max();
+        let Some(specificity) = specificity else {
+            continue;
+        };
+        let access = if *negated { FlatpakAccess::None } else { *mode };
+        if best.is_none_or(|(seen, _)| specificity >= seen) {
+            best = Some((specificity, access));
         }
     }
-    best
+    best.map_or(FlatpakAccess::None, |(_, access)| access)
 }
 
 /// What the app `app_id` already has for `path`, from its manifest and overrides.
@@ -381,81 +398,78 @@ mod order_tests {
 #[cfg(test)]
 mod link_tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::collections::HashMap;
 
-    fn real(p: &Path) -> Option<PathBuf> {
-        fs::canonicalize(p).ok()
-    }
-
-    fn tree(label: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "archivefs-flatpak-link-{label}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        fs::canonicalize(root).unwrap()
+    // Invented places under /mnt/t (never /tmp, which Flatpak never shows) and a
+    // pretend resolver that follows these "links": a path starting with a key
+    // continues under its value.
+    fn follow(links: &'static [(&'static str, &'static str)]) -> impl Fn(&Path) -> Option<PathBuf> {
+        move |p: &Path| {
+            links.iter().find_map(|(from, to)| {
+                p.strip_prefix(from)
+                    .ok()
+                    .map(|rest| Path::new(to).join(rest))
+            })
+        }
     }
 
     fn entries(list: &[&str]) -> Vec<String> {
         list.iter().map(|e| e.to_string()).collect()
     }
 
+    fn at(list: &[&str], path: &str, home: Option<&str>) -> FlatpakAccess {
+        access_from_entries_resolving(
+            &entries(list),
+            Path::new(path),
+            home.map(Path::new),
+            &HashMap::new(),
+            &|_| None,
+        )
+    }
+
     #[test]
     fn an_override_written_through_a_link_covers_the_real_folder() {
-        let root = tree("override");
-        fs::create_dir_all(root.join("games/bios")).unwrap();
-        symlink(root.join("games"), root.join("shortcut")).unwrap();
-        let entry = format!("{}/shortcut:rw", root.display());
-        let at = root.join("games/bios");
+        let resolve = follow(&[("/mnt/t/shortcut", "/mnt/t/games")]);
+        let list = entries(&["/mnt/t/shortcut:rw"]);
+        let none = HashMap::new();
         let seen = access_from_entries_resolving(
-            &entries(&[&entry]),
-            &at,
+            &list,
+            Path::new("/mnt/t/games/bios"),
             None,
-            &Default::default(),
-            &real,
+            &none,
+            &resolve,
         );
         assert_eq!(seen, FlatpakAccess::ReadWrite);
         // Without following links the same entry would have been missed.
         assert_eq!(
-            access_from_entries(&entries(&[&entry]), &at, None),
+            access_from_entries(&list, Path::new("/mnt/t/games/bios"), None),
             FlatpakAccess::None
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn a_linked_home_still_counts_as_home() {
-        let root = tree("home");
-        fs::create_dir_all(root.join("data/home/u/bios")).unwrap();
-        symlink(root.join("data/home"), root.join("home")).unwrap();
-        let home = root.join("home/u");
-        let at = root.join("data/home/u/bios");
-        let seen = access_from_entries_resolving(
-            &entries(&["home"]),
-            &at,
-            Some(&home),
-            &Default::default(),
-            &real,
+        let resolve = follow(&[("/mnt/t/homelink", "/mnt/t/data")]);
+        let none = HashMap::new();
+        let home = Path::new("/mnt/t/homelink/u");
+        let bios = Path::new("/mnt/t/data/u/bios");
+        for list in [&["home"][..], &["~/bios"][..], &["home/bios"][..]] {
+            let seen =
+                access_from_entries_resolving(&entries(list), bios, Some(home), &none, &resolve);
+            assert_eq!(seen, FlatpakAccess::ReadWrite, "{list:?}");
+        }
+        assert_eq!(
+            at(&["~"], "/mnt/t/u/x", Some("/mnt/t/u")),
+            FlatpakAccess::ReadWrite
         );
-        assert_eq!(seen, FlatpakAccess::ReadWrite);
-        let seen = access_from_entries_resolving(
-            &entries(&["~/bios"]),
-            &at,
-            Some(&home),
-            &Default::default(),
-            &real,
-        );
-        assert_eq!(seen, FlatpakAccess::ReadWrite);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn the_xdg_names_are_recognised_also_when_translated() {
         let home = Path::new("/home/u");
         let docs = Path::new("/home/u/Documents/bios");
-        let none: std::collections::HashMap<String, PathBuf> = Default::default();
-        let seen = |list: &[&str], dirs: &std::collections::HashMap<String, PathBuf>| {
+        let none: HashMap<String, PathBuf> = HashMap::new();
+        let seen = |list: &[&str], dirs: &HashMap<String, PathBuf>| {
             access_from_entries_resolving(&entries(list), docs, Some(home), dirs, &|_| None)
         };
         assert_eq!(seen(&["xdg-documents"], &none), FlatpakAccess::ReadWrite);
@@ -469,14 +483,104 @@ mod link_tests {
             home,
         );
         assert_eq!(seen(&["xdg-documents"], &translated), FlatpakAccess::None);
+        let german = Path::new("/home/u/Dokumente/b");
         assert_eq!(
             access_from_entries_resolving(
                 &entries(&["xdg-documents"]),
-                Path::new("/home/u/Dokumente/b"),
+                german,
                 Some(home),
                 &translated,
                 &|_| None
             ),
+            FlatpakAccess::ReadWrite
+        );
+        // A user-dirs value that is the home folder itself is ignored: the
+        // default name applies, not "the whole home".
+        let silly = user_dirs_from("XDG_DOCUMENTS_DIR=\"$HOME/\"\n", home);
+        assert_eq!(
+            access_from_entries_resolving(
+                &entries(&["xdg-documents"]),
+                Path::new("/home/u/other"),
+                Some(home),
+                &silly,
+                &|_| None
+            ),
+            FlatpakAccess::None
+        );
+    }
+
+    #[test]
+    fn a_narrower_grant_survives_a_wider_refusal_in_either_order() {
+        for (a, b) in [("/mnt/usb/bios", "!host"), ("!host", "/mnt/usb/bios")] {
+            assert_eq!(
+                at(&[a, b], "/mnt/usb/bios/x", None),
+                FlatpakAccess::ReadWrite,
+                "{a};{b}"
+            );
+        }
+        for (a, b) in [("~/Games/bios", "!home"), ("!home", "~/Games/bios")] {
+            assert_eq!(
+                at(&[a, b], "/mnt/t/u/Games/bios/x", Some("/mnt/t/u")),
+                FlatpakAccess::ReadWrite,
+                "{a};{b}"
+            );
+        }
+        for (a, b) in [
+            ("!/mnt/usb/bios", "/mnt/usb"),
+            ("/mnt/usb", "!/mnt/usb/bios"),
+        ] {
+            assert_eq!(
+                at(&[a, b], "/mnt/usb/bios/x", None),
+                FlatpakAccess::None,
+                "{a};{b}"
+            );
+        }
+        for (a, b) in [
+            ("/mnt/usb/bios:ro", "/mnt/usb"),
+            ("/mnt/usb", "/mnt/usb/bios:ro"),
+        ] {
+            assert_eq!(
+                at(&[a, b], "/mnt/usb/bios/x", None),
+                FlatpakAccess::ReadOnly,
+                "{a};{b}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_later_file_replaces_the_same_entry_and_a_reset_clears_the_earlier_ones() {
+        assert_eq!(
+            at(&["/mnt/a", "/mnt/a:ro"], "/mnt/a/x", None),
+            FlatpakAccess::ReadOnly
+        );
+        assert_eq!(
+            at(&["/mnt/a:ro", "/mnt/a"], "/mnt/a/x", None),
+            FlatpakAccess::ReadWrite
+        );
+        assert_eq!(
+            at(&["/mnt/a", "!/mnt/a"], "/mnt/a/x", None),
+            FlatpakAccess::None
+        );
+        assert_eq!(
+            at(&["/mnt/a", "!host:reset"], "/mnt/a/x", None),
+            FlatpakAccess::None
+        );
+        assert_eq!(
+            at(&["!host:reset", "/mnt/a"], "/mnt/a/x", None),
+            FlatpakAccess::ReadWrite
+        );
+    }
+
+    #[test]
+    fn a_home_under_var_home_is_not_reserved() {
+        assert_eq!(
+            at(&["home"], "/var/home/u/bios", Some("/var/home/u")),
+            FlatpakAccess::ReadWrite
+        );
+        assert_eq!(at(&["host"], "/var/tmp/x", None), FlatpakAccess::None);
+        assert_eq!(at(&["host"], "/tmp/x", None), FlatpakAccess::None);
+        assert_eq!(
+            at(&["host"], "/var/home/u/x", None),
             FlatpakAccess::ReadWrite
         );
     }

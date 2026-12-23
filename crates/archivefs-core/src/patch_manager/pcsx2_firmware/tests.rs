@@ -2086,12 +2086,16 @@ fn the_arguments_equal_those_of_the_two_real_starts() {
 }
 
 /// A folder PCSX2 can already write, said in a way the plain text comparison
-/// misses: never a `:ro` grant and no read-only note.
+/// misses: never a `:ro` grant and no read-only note. The fixture lives under a
+/// temporary folder (which Flatpak never shows an app), so the access closure
+/// moves the fixture root to the invented `/mnt/t` before it judges a path;
+/// `resolve` pretends to follow links there.
 fn assert_writable_folder_is_left_alone(
     root: &std::path::Path,
     folder: &std::path::Path,
-    home: &std::path::Path,
-    entries: &[String],
+    home: &str,
+    entries: &[&str],
+    resolve: fn(&std::path::Path) -> Option<PathBuf>,
 ) {
     let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
     write_bios(folder, "x.bin", BIOS_BYTES);
@@ -2108,12 +2112,17 @@ fn assert_writable_folder_is_left_alone(
         selection.outcome,
         Pcsx2BiosVerificationOutcome::Verified(_)
     ));
-    let home = home.to_path_buf();
-    let entries = entries.to_vec();
+    let (plain, real) = (root.to_path_buf(), fs::canonicalize(root).unwrap());
+    let home = PathBuf::from(home);
+    let entries: Vec<String> = entries.iter().map(|e| e.to_string()).collect();
+    let no_dirs: std::collections::HashMap<String, PathBuf> = Default::default();
     let access = move |path: &std::path::Path| {
-        access_from_entries_resolving(&entries, path, Some(&home), &Default::default(), &|p| {
-            fs::canonicalize(p).ok()
-        })
+        let moved = path
+            .strip_prefix(&real)
+            .or_else(|_| path.strip_prefix(&plain))
+            .map(|rest| std::path::Path::new("/mnt/t").join(rest))
+            .unwrap_or_else(|_| path.to_path_buf());
+        access_from_entries_resolving(&entries, &moved, Some(&home), &no_dirs, &resolve)
     };
     let grants = pcsx2_bios_read_grants_with(&profile, &selection, &access).unwrap();
     assert!(
@@ -2123,28 +2132,46 @@ fn assert_writable_folder_is_left_alone(
     assert!(pcsx2_bios_read_only_note_with(&profile, &selection, &access).is_none());
 }
 
+fn pretend_link(p: &std::path::Path) -> Option<PathBuf> {
+    p.strip_prefix("/mnt/t/shortcut")
+        .ok()
+        .map(|rest| std::path::Path::new("/mnt/t/shared-bios").join(rest))
+}
+
+fn pretend_home_link(p: &std::path::Path) -> Option<PathBuf> {
+    p.strip_prefix("/mnt/t/homelink")
+        .ok()
+        .map(|rest| std::path::Path::new("/mnt/t/data").join(rest))
+}
+
+fn no_links(_: &std::path::Path) -> Option<PathBuf> {
+    None
+}
+
 #[test]
 fn a_permission_written_through_a_link_never_turns_a_writable_folder_read_only() {
     let root = fixture_root("w1-link");
     let folder = root.join("shared-bios");
-    fs::create_dir_all(&folder).unwrap();
-    symlink(&folder, root.join("shortcut")).unwrap();
-    let entry = format!("{}:rw", root.join("shortcut").display());
-    assert_writable_folder_is_left_alone(&root, &folder, &root.join("nohome"), &[entry]);
+    assert_writable_folder_is_left_alone(
+        &root,
+        &folder,
+        "/mnt/t/nohome",
+        &["/mnt/t/shortcut:rw"],
+        pretend_link,
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn a_linked_home_folder_never_turns_a_writable_folder_read_only() {
     let root = fixture_root("w1-home");
-    fs::create_dir_all(root.join("data/u")).unwrap();
-    symlink(root.join("data"), root.join("homelink")).unwrap();
     let folder = root.join("data/u/bios");
     assert_writable_folder_is_left_alone(
         &root,
         &folder,
-        &root.join("homelink/u"),
-        &["home".to_string()],
+        "/mnt/t/homelink/u",
+        &["home"],
+        pretend_home_link,
     );
     fs::remove_dir_all(root).unwrap();
 }
@@ -2152,9 +2179,14 @@ fn a_linked_home_folder_never_turns_a_writable_folder_read_only() {
 #[test]
 fn the_xdg_documents_name_never_turns_a_writable_folder_read_only() {
     let root = fixture_root("w1-xdg");
-    let home = root.join("home");
-    let folder = home.join("Documents/bios");
-    assert_writable_folder_is_left_alone(&root, &folder, &home, &["xdg-documents".to_string()]);
+    let folder = root.join("home/Documents/bios");
+    assert_writable_folder_is_left_alone(
+        &root,
+        &folder,
+        "/mnt/t/home",
+        &["xdg-documents"],
+        no_links,
+    );
     fs::remove_dir_all(root).unwrap();
 }
 

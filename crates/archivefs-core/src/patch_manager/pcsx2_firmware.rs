@@ -1030,7 +1030,12 @@ fn home_private_folder(
         let named = ["Documents", "Desktop", "Downloads"]
             .iter()
             .map(|name| home.join(name))
-            .chain(user_dirs.values().cloned());
+            .chain(
+                user_dirs
+                    .values()
+                    .filter(|dir| dir.as_path() != home.as_path())
+                    .cloned(),
+            );
         for private in named {
             if both(&private).iter().any(|p| folder.starts_with(p)) {
                 return true;
