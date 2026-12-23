@@ -1568,6 +1568,7 @@ mod tests {
             left_out,
             conflicts,
             mixed,
+            own_folder: 0,
             replaced: 0,
             already_confirmed: false,
             reach: folders::Reach::Reachable,
