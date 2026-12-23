@@ -91,22 +91,25 @@ impl VerifiedSystem {
     /// ([`crate::dat::identity::identifies_system`]), from a catalogue of
     /// exactly the recorded one, counts; a disc's other files are not covered
     /// by the stamp, so disc sets never do.
-    fn of(
+    ///
+    /// This part needs no file: the system such a match may stand for, or
+    /// `None` when it cannot stand for one (then the file needs no stamp).
+    fn could_be(
         saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
         recorded: Option<&str>,
-        path: &std::path::Path,
-    ) -> Option<Self> {
+    ) -> Option<&'static str> {
         let platform = recorded.and_then(crate::canonical_platform_for_alias)?;
-        if !crate::dat::identity::identifies_system(saved)
-            || !saved.disc_members.is_empty()
-            || !names_system(saved, platform)
-        {
-            return None;
-        }
-        let stamp = file_stamp(path)?;
-        // Judged again after the stamp, so the stamp is of the matched file.
-        (saved.file_state_for_path(path) == DiscFileState::Unchanged)
-            .then_some(Self { platform, stamp })
+        (crate::dat::identity::identifies_system(saved)
+            && saved.disc_members.is_empty()
+            && names_system(saved, platform))
+        .then_some(platform)
+    }
+
+    /// From the file's one look ([`look_once`]): its stamp, taken first, and
+    /// its state judged after it, so the stamp is of the matched file.
+    fn from_look(platform: &'static str, look: &LookOnce) -> Option<Self> {
+        let stamp = look.stamp?;
+        (look.state.0 == DiscFileState::Unchanged).then_some(Self { platform, stamp })
     }
 }
 
@@ -335,6 +338,25 @@ fn look_at(
     let weak = matches!(state, DiscFileState::IdentityUncertain(_))
         && crate::identity_source::hashing::storage_is_weak(path);
     (state, weak)
+}
+
+/// One look at a matched file for both of its uses: its stamp (only when
+/// the match may stand for a system), taken first, then its state.
+struct LookOnce {
+    state: (DiscFileState, bool),
+    stamp: Option<FileStamp>,
+}
+
+fn look_once(
+    saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    path: &std::path::Path,
+    wants_stamp: bool,
+) -> LookOnce {
+    let stamp = if wants_stamp { file_stamp(path) } else { None };
+    LookOnce {
+        state: look_at(saved, path),
+        stamp,
+    }
 }
 
 /// The single rule for whether a saved row is current. The summary is
@@ -688,6 +710,10 @@ impl Database {
             })?);
             let path = PathBuf::from(std::ffi::OsString::from_vec(path_bytes));
             // The query already excludes rows marked stale or missing.
+            // One look at the file serves both the judgement and the system
+            // below (it used to be looked at twice).
+            let could_be = VerifiedSystem::could_be(&saved, platform.as_deref());
+            let mut looked_once = None;
             let (status, summary) = judge_saved_row(
                 &saved,
                 &SavedRowInputs {
@@ -700,7 +726,11 @@ impl Database {
                 },
                 || {
                     let (looked, at) = (saved.clone(), path.clone());
-                    gate.ask(&path, move || look_at(&looked, &at))
+                    let look =
+                        gate.ask(&path, move || look_once(&looked, &at, could_be.is_some()))?;
+                    let state = look.state.clone();
+                    looked_once = Some(look);
+                    Some(state)
                 },
             );
             if status == SavedDatEvidenceStatus::ContentUnconfirmed {
@@ -751,10 +781,8 @@ impl Database {
             {
                 system_unsettled.insert(archive_id);
             } else if state == LibraryDatState::Verified
-                && let (looked, at) = (saved.clone(), path.clone())
-                && let Some(Some(system)) = gate.ask(&path, move || {
-                    VerifiedSystem::of(&looked, platform.as_deref(), &at)
-                })
+                && let (Some(platform), Some(look)) = (could_be, &looked_once)
+                && let Some(system) = VerifiedSystem::from_look(platform, look)
             {
                 result.verified_systems.insert(archive_id, system);
             }
