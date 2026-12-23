@@ -140,6 +140,10 @@ impl DatSourcesPageState {
         false
     }
 
+    pub(crate) fn counting_catalogues(&self) -> bool {
+        self.status_counts.job.is_some()
+    }
+
     /// Work that ends, or an action, may have changed what is installed.
     pub(super) fn read_downloads_again(&mut self) {
         self.status_counts.downloads.take();

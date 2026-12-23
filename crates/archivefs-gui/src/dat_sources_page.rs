@@ -10590,6 +10590,8 @@ pub(crate) struct DatSourcesPageUi {
     /// The catalogues the status asks a system for, by id, with the systems
     /// their headers name. `None` before they are counted.
     pub(crate) needs_system: Option<BTreeMap<String, Vec<String>>>,
+    /// They are being counted anew; until then the last ones are shown.
+    pub(crate) counting_again: bool,
     /// The catalogue a system was last chosen for in that list. What became of
     /// the choice, and Undo, are shown in its place there.
     pub(crate) system_chosen_for: Option<String>,
@@ -13878,6 +13880,9 @@ fn show_needs_system_line(
             1 => "Showing the 1 catalogue that needs a system.".to_string(),
             n => format!("Showing the {n} catalogues that need a system."),
         });
+        if ui_state.counting_again && ui_state.needs_system.is_some() {
+            ui.weak("Counting again\u{2026}");
+        }
         if ui.button("Show all").clicked() {
             ui_state.local_source_query.clear();
             ui_state.local_source_status = LocalDatStatusFilter::All;

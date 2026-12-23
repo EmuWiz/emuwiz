@@ -3798,10 +3798,12 @@ impl NativeWorkflows {
         // Without a settings folder the page below says so.
         self.app.ensure_dat_sources_page_loaded().ok()?;
         let page = self.app.sources_ui.dat_sources_page.as_mut()?;
+        let counting_again = identification.updating || page.counting_catalogues();
         let status = page.workflow_status(identification);
         let list = &mut self.app.sources_ui.dat_sources_ui;
         if list.local_source_status == crate::dat_sources_page::LocalDatStatusFilter::NeedsSystem {
             // While it counts anew, the list stays.
+            list.counting_again = counting_again;
             list.needs_system = needs_system(&status).or(list.needs_system.take());
         }
         let ui_state = &mut self.status_ui;
