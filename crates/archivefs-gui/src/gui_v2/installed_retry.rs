@@ -199,6 +199,9 @@ impl Retrier {
         if self.latest.load(Ordering::Acquire) != job.0 {
             return None;
         }
+        if super::library_repair::holds_automatic_changes_to(&(job.1).0) {
+            return Some(Err("the repair can still be undone".into()));
+        }
         Some(write(&(job.1).0, &(job.1).1))
     }
 

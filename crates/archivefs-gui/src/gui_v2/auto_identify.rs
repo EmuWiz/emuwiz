@@ -1471,7 +1471,9 @@ impl super::App {
         let frame = Frame {
             ready: self.loaded && self.preferences_restored,
             loading: self.load_job.is_some(),
-            others_busy: self.other_library_work(),
+            // It would save by itself, and a repair could no longer be undone.
+            others_busy: self.other_library_work()
+                || self.library_repair.holds_automatic_changes(),
             gaming: self.auto_identify.gaming.is_some(),
         };
         self.sync_activity();

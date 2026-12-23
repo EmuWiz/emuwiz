@@ -80,7 +80,7 @@ impl Step {
 }
 
 /// A repair or undo that stopped.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Failure {
     /// Set when it stopped because something still had the library open.
     pub holder: Option<Holder>,
@@ -95,6 +95,9 @@ pub(super) struct Failure {
     pub changed_since_repair: bool,
     /// The repair did not work on the copy, so it is not offered.
     pub copy_failed: bool,
+    /// Checks that were cut off left these folders with unfinished copies, so
+    /// no further copy is made without being asked for.
+    pub left_unfinished: Vec<PathBuf>,
     pub technical: String,
 }
 
@@ -148,6 +151,12 @@ pub(super) struct LibraryRepair {
     /// Some of this person's programs could not be looked at, so one may
     /// have the library open unseen.
     unseen_programs: bool,
+    /// The repair an undo was asked for: what "Try again" goes back to when
+    /// the undo stopped before it changed anything.
+    undoing: Option<Repaired>,
+    /// The person asked for another check: earlier results that did not pass
+    /// and unfinished copies hold nothing back.
+    asked: bool,
     job: Option<Receiver<Message>>,
 }
 
@@ -179,6 +188,29 @@ impl LibraryRepair {
     /// A check, repair or undo is running on the worker. Library loads wait.
     pub(super) fn working(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// Whether a finished repair can still be undone from its card. Nothing
+    /// is saved to the library by itself then, because Undo is refused once
+    /// the library has changed.
+    pub(super) fn holds_automatic_changes(&self) -> bool {
+        self.undoing.is_some() || matches!(self.phase(), Phase::Repaired(_) | Phase::ConfirmUndo(_))
+    }
+
+    /// Tells the workers beside the window what
+    /// [`Self::holds_automatic_changes`] says.
+    fn tell_workers(&self) {
+        if self.context.is_none() {
+            return;
+        }
+        let Some(database) = self.database() else {
+            return;
+        };
+        let mut held = held_libraries();
+        held.retain(|path| path != &database);
+        if self.holds_automatic_changes() {
+            held.push(database);
+        }
     }
 
     fn database(&self) -> Option<PathBuf> {
@@ -215,8 +247,9 @@ impl LibraryRepair {
             return;
         };
         self.phase = Some(Phase::Checking);
+        let asked = std::mem::take(&mut self.asked);
         self.start(move |tx| {
-            let phase = check(&database);
+            let phase = check(&database, asked);
             let unseen = matches!(phase, Phase::Needed(_))
                 && archivefs_core::own_processes_not_inspectable() > 0;
             let _ = tx.send(Message::Checked(phase, unseen));
@@ -229,7 +262,8 @@ impl LibraryRepair {
         if self.working() {
             return;
         }
-        if !matches!(self.phase(), Phase::Repaired(_) | Phase::ConfirmUndo(_)) {
+        self.asked = false;
+        if !self.holds_automatic_changes() {
             self.phase = None;
             self.notice = None;
         }
@@ -281,6 +315,7 @@ impl LibraryRepair {
             return;
         };
         let folder = repaired.receipt.recovery_dir.clone();
+        self.undoing = Some(repaired);
         self.phase = Some(Phase::Working(Step::Checking));
         self.start(move |tx| {
             let report = |step: Step| {
@@ -290,19 +325,45 @@ impl LibraryRepair {
         });
     }
 
-    /// Retry: forget what was shown. The app loads the library again, and
-    /// a load that still fails starts a fresh check.
-    pub(super) fn retry(&mut self) {
-        if !self.working() {
-            self.phase = None;
+    /// Retry: forget what was shown. The app loads the library again (when
+    /// this says so), and a load that still fails starts a fresh check. An
+    /// undo that stopped before it changed anything goes back to its repair,
+    /// where it can be asked for again.
+    #[must_use]
+    pub(super) fn retry(&mut self) -> bool {
+        if self.working() {
+            return false;
         }
+        if let Some(repaired) = self.undoing.take() {
+            self.phase = Some(Phase::Repaired(repaired));
+            self.tell_workers();
+            return false;
+        }
+        self.phase = None;
+        true
     }
 
-    pub(super) fn dismiss(&mut self) {
-        if !self.working() {
-            self.phase = None;
-            self.notice = None;
+    /// Like [`Self::retry`], and the check tries again even where it stopped
+    /// by itself.
+    #[must_use]
+    pub(super) fn check_again(&mut self) -> bool {
+        self.asked = true;
+        self.retry()
+    }
+
+    /// True when changes were held back until now: the library is to be
+    /// loaded again, which brings them in.
+    pub(super) fn dismiss(&mut self) -> bool {
+        if self.working() {
+            return false;
         }
+        let held = self.holds_automatic_changes()
+            || matches!(self.phase(), Phase::Stopped(failure) if failure.changed_since_repair);
+        self.phase = None;
+        self.notice = None;
+        self.undoing = None;
+        self.tell_workers();
+        held
     }
 
     pub(super) fn poll(&mut self) -> Option<Finished> {
@@ -315,14 +376,10 @@ impl LibraryRepair {
                     self.job = None;
                     if matches!(self.phase(), Phase::Working(_) | Phase::Checking) {
                         self.phase = Some(Phase::Stopped(Failure {
-                            holder: None,
-                            unchanged: false,
-                            folder: None,
-                            next: None,
-                            changed_since_repair: false,
-                            copy_failed: false,
                             technical: "The repair worker stopped before reporting.".into(),
+                            ..Failure::default()
                         }));
+                        self.undoing = None;
                     }
                     break;
                 }
@@ -339,6 +396,8 @@ impl LibraryRepair {
                     match result {
                         Ok(Some(repaired)) => {
                             self.phase = Some(Phase::Repaired(repaired));
+                            // Before the reload, which looks for new games.
+                            self.tell_workers();
                             finished = Some(Finished::Reload);
                         }
                         Ok(None) => {
@@ -354,10 +413,18 @@ impl LibraryRepair {
                         Ok(receipt) => {
                             self.notice = Some(undone_notice(&receipt));
                             self.phase = None;
+                            self.undoing = None;
                             finished = Some(Finished::Reload);
                         }
-                        Err(failure) => self.phase = Some(Phase::Stopped(failure)),
+                        Err(failure) => {
+                            // Undo stays possible only while nothing changed.
+                            if !failure.unchanged || failure.changed_since_repair {
+                                self.undoing = None;
+                            }
+                            self.phase = Some(Phase::Stopped(failure));
+                        }
                     }
+                    self.tell_workers();
                 }
             }
         }
@@ -372,13 +439,35 @@ impl LibraryRepair {
     }
 }
 
-/// The most recent recovery of this library, when it was cut off.
-fn unfinished(database: &Path) -> Option<Offer> {
-    let latest = archivefs_core::journal_recoveries(database).pop()?;
-    match latest.state {
-        JournalRecoveryState::Applying => Some(Offer::FinishRepair(latest.recovery_dir)),
-        JournalRecoveryState::Undoing => Some(Offer::FinishUndo(latest.recovery_dir)),
-        _ => None,
+static HELD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn held_libraries() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether nothing may be saved to this library by itself right now, because
+/// the person can still undo its repair.
+pub(super) fn holds_automatic_changes_to(database: &Path) -> bool {
+    held_libraries().iter().any(|path| path == database)
+}
+
+/// Which EmuWiz this is, so that another one checks a failed copy again.
+fn this_build() -> &'static str {
+    crate::build_identity::build_commit().unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// A repair or undo of exactly this cut-off change that can be finished.
+fn cut_off(database: &Path) -> Result<Option<Offer>, Failure> {
+    match archivefs_core::cut_off_journal_recovery(database) {
+        Ok(found) => Ok(found.map(|receipt| match receipt.state {
+            JournalRecoveryState::Undoing => Offer::FinishUndo(receipt.recovery_dir),
+            _ => Offer::FinishRepair(receipt.recovery_dir),
+        })),
+        Err(error) => Err(Failure {
+            unchanged: true,
+            technical: error.to_string(),
+            ..Failure::default()
+        }),
     }
 }
 
@@ -387,12 +476,9 @@ const OWN_READS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Finds out what is wrong and tries the repair on a copy. Changes nothing
 /// in the library.
-fn check(database: &Path) -> Phase {
+fn check(database: &Path, asked: bool) -> Phase {
     match archivefs_core::interrupted_write(database) {
         Ok(InterruptedWrite::NeedsRecovery) => {
-            if let Some(offer) = unfinished(database) {
-                return Phase::Needed(offer);
-            }
             // Another page may just be reading the library file.
             let until = std::time::Instant::now() + OWN_READS_WAIT;
             loop {
@@ -407,7 +493,12 @@ fn check(database: &Path) -> Phase {
                     Err(failure) => return Phase::Stopped(failure),
                 }
             }
-            match checked_copy(database) {
+            match cut_off(database) {
+                Ok(Some(offer)) => return Phase::Needed(offer),
+                Ok(None) => {}
+                Err(failure) => return Phase::Stopped(failure),
+            }
+            match checked_copy(database, asked) {
                 Ok(_) => Phase::Needed(Offer::Repair),
                 Err(failure) => Phase::Stopped(failure),
             }
@@ -422,23 +513,25 @@ fn check(database: &Path) -> Phase {
 
 /// The recovery whose copy was repaired and checked: the one made before when
 /// the library is still exactly the same, otherwise a new one.
-fn checked_copy(database: &Path) -> Result<PathBuf, Failure> {
+fn checked_copy(database: &Path, asked: bool) -> Result<PathBuf, Failure> {
     use archivefs_core::JournalRecoveryCheck;
     let stopped = |folder, copy_failed, technical| Failure {
-        holder: None,
         unchanged: true,
         folder,
-        next: None,
-        changed_since_repair: false,
         copy_failed,
         technical,
+        ..Failure::default()
     };
-    match archivefs_core::check_journal_recovery(database) {
+    match archivefs_core::check_journal_recovery(database, this_build(), asked) {
         Ok(JournalRecoveryCheck::Ready(receipt)) => Ok(receipt.recovery_dir),
         Ok(JournalRecoveryCheck::CopyFailed {
             recovery_dir,
             reason,
         }) => Err(stopped(Some(recovery_dir), true, reason)),
+        Ok(JournalRecoveryCheck::LeftUnfinished { folders }) => Err(Failure {
+            left_unfinished: folders,
+            ..stopped(None, false, "Earlier checks were cut off.".into())
+        }),
         Err(error) => Err(stopped(None, false, error.to_string())),
     }
 }
@@ -448,11 +541,8 @@ fn require_nobody_holds(database: &Path) -> Result<(), Failure> {
     let stopped = |holder, technical| Failure {
         holder,
         unchanged: true,
-        folder: None,
-        next: None,
-        changed_since_repair: false,
-        copy_failed: false,
         technical,
+        ..Failure::default()
     };
     match archivefs_core::interrupted_write(database) {
         Ok(InterruptedWrite::WriterActive) => {
@@ -505,7 +595,7 @@ pub(super) fn run_repair(
     report(Step::SafetyCopy);
     let folder = match offer {
         Offer::FinishRepair(folder) => folder.clone(),
-        _ => checked_copy(database)?,
+        _ => checked_copy(database, true)?,
     };
     report(Step::Repairing);
     let receipt = archivefs_core::apply_journal_recovery(database, &folder).map_err(|error| {
@@ -513,7 +603,6 @@ pub(super) fn run_repair(
         let cut_off = archivefs_core::read_journal_recovery_receipt(&folder)
             .is_ok_and(|receipt| receipt.state == JournalRecoveryState::Applying);
         Failure {
-            holder: None,
             unchanged: !cut_off,
             folder: Some(folder.clone()),
             next: Some(if cut_off {
@@ -521,9 +610,8 @@ pub(super) fn run_repair(
             } else {
                 Offer::Repair
             }),
-            changed_since_repair: false,
-            copy_failed: false,
             technical: error.to_string(),
+            ..Failure::default()
         }
     })?;
     report(Step::CheckingResult);
@@ -550,10 +638,8 @@ pub(super) fn run_undo(
                 holder: Some(Holder::of(holders[0])),
                 unchanged: true,
                 folder: Some(folder.to_path_buf()),
-                next: None,
-                changed_since_repair: false,
-                copy_failed: false,
                 technical: format!("The library database is open in process {}.", holders[0]),
+                ..Failure::default()
             });
         }
         _ => {}
@@ -565,13 +651,11 @@ pub(super) fn run_undo(
         && archivefs_core::changed_since_journal_recovery(database, &receipt).unwrap_or(false)
     {
         return Err(Failure {
-            holder: None,
             unchanged: true,
             folder: Some(folder.to_path_buf()),
-            next: None,
             changed_since_repair: true,
-            copy_failed: false,
             technical: archivefs_core::UNDO_REFUSED_CHANGED_SINCE_REPAIR.into(),
+            ..Failure::default()
         });
     }
     report(Step::Undoing);
@@ -582,7 +666,6 @@ pub(super) fn run_undo(
                 .map(|receipt| receipt.state)
                 .ok();
             Failure {
-                holder: None,
                 unchanged: state == Some(JournalRecoveryState::Applied),
                 folder: Some(folder.to_path_buf()),
                 next: (state == Some(JournalRecoveryState::Undoing))
@@ -590,8 +673,8 @@ pub(super) fn run_undo(
                 changed_since_repair: error
                     .to_string()
                     .contains(archivefs_core::UNDO_REFUSED_CHANGED_SINCE_REPAIR),
-                copy_failed: false,
                 technical: error.to_string(),
+                ..Failure::default()
             }
         })
 }
@@ -600,9 +683,13 @@ pub(super) fn run_undo(
 
 pub(super) const NEEDED_HEADING: &str = "Your library needs a quick repair";
 pub(super) const NEEDED: &str = "EmuWiz was closed while it was saving a change to your library, so the change was left half-finished and EmuWiz cannot open your library until it is repaired. The repair undoes that half-finished change, which puts your library back exactly as it was last saved. Your games and saves are not affected.";
-pub(super) const SAFETY_FIRST: &str = "EmuWiz has already made a safety copy and tried the repair on a second copy, which worked. You can undo the repair afterwards. If EmuWiz was scanning when it closed, scan again afterwards to pick up what that scan had not saved.";
+pub(super) const SAFETY_FIRST: &str = "EmuWiz has already made a safety copy and tried the repair on a second copy, which worked. You can undo the repair as long as nothing new has been saved to your library. If EmuWiz was scanning when it closed, scan again afterwards to pick up what that scan had not saved.";
 pub(super) const UNSEEN: &str = "If another EmuWiz window is open, close it first.";
 pub(super) const NO_ROOM_HEADING: &str = "Not enough free space to repair your library";
+pub(super) const NO_ROOM_TO_UNDO_HEADING: &str = "Not enough free space to undo the repair";
+pub(super) const LEFT_UNFINISHED_HEADING: &str = "Checking your library was cut off before";
+pub(super) const CHECK_AGAIN: &str = "Check again";
+pub(super) const UNTIL_DONE: &str = "You can undo the repair until you press Done. Until then EmuWiz adds nothing to your library by itself; if you change something in it yourself, the repair can no longer be undone.";
 pub(super) const COPY_FAILED_HEADING: &str = "Your library could not be repaired automatically";
 pub(super) const COPY_FAILED: &str = "EmuWiz tried the repair on a copy of your library, and the copy did not pass its check. So EmuWiz has not repaired your library, and nothing in it was changed. Your games and saves are not affected.";
 pub(super) const REPAIR: &str = "Repair my library";
@@ -658,8 +745,18 @@ pub(super) fn words(phase: &Phase) -> Option<(&'static str, String)> {
                 HELD_HEADING,
                 format!("{} Nothing was changed.", holder_sentence(holder)),
             ),
-            None if failure.changed_since_repair => (UNDO_REFUSED_HEADING, UNDO_REFUSED.into()),
+            None if failure.changed_since_repair => {
+                (UNDO_REFUSED_HEADING, undo_refused_text(failure))
+            }
             None if needs_room(failure) => (NO_ROOM_HEADING, no_room_text(&failure.technical)),
+            None if failure.technical.contains(archivefs_core::UNDO_NEEDS_ROOM) => (
+                NO_ROOM_TO_UNDO_HEADING,
+                no_room_to_undo_text(&failure.technical),
+            ),
+            None if !failure.left_unfinished.is_empty() => (
+                LEFT_UNFINISHED_HEADING,
+                left_unfinished_text(&failure.left_unfinished),
+            ),
             None if failure.copy_failed => (COPY_FAILED_HEADING, copy_failed_text(failure)),
             None => (STOPPED_HEADING, stopped_text(failure)),
         },
@@ -676,16 +773,47 @@ fn needs_room(failure: &Failure) -> bool {
         .contains(archivefs_core::RECOVERY_NEEDS_ROOM)
 }
 
-fn no_room_text(technical: &str) -> String {
-    // The refusal names the needed and the free space, in that order.
+/// The needed and the free space a refusal names, in that order.
+fn amounts(technical: &str) -> String {
     let mib: Vec<&str> = technical
         .split_whitespace()
         .filter(|word| word.chars().all(|c| c.is_ascii_digit()))
         .collect();
-    let amounts = match mib[..] {
+    match mib[..] {
         [needed, free, ..] => format!(" It needs about {needed} MB, and {free} MB is free."),
         _ => String::new(),
-    };
+    }
+}
+
+fn no_room_to_undo_text(technical: &str) -> String {
+    let amounts = amounts(technical);
+    format!(
+        "Undoing the repair first keeps a copy of your library as it is now, and there is not enough free space for it on the drive your library is on.{amounts} Nothing was changed: your library is repaired and works. Free some space, then try again."
+    )
+}
+
+fn left_unfinished_text(folders: &[PathBuf]) -> String {
+    let listed: Vec<String> = folders
+        .iter()
+        .map(|folder| folder.display().to_string())
+        .collect();
+    format!(
+        "Your library needs a repair, and EmuWiz first tries it on a copy. That was cut off {} times, for example because EmuWiz was closed, and each time an unfinished copy was left behind. So that your drive does not fill up, EmuWiz has not started another copy by itself. Nothing in your library was changed.\n\nPress {CHECK_AGAIN} and leave EmuWiz open until it has finished. The unfinished copies are not needed for the repair, and EmuWiz does not delete them. They are in:\n{}",
+        folders.len(),
+        listed.join("\n")
+    )
+}
+
+fn undo_refused_text(failure: &Failure) -> String {
+    let mut text = String::from(UNDO_REFUSED);
+    if let Some(folder) = &failure.folder {
+        text.push_str(&format!(" It is in {}.", folder.display()));
+    }
+    text
+}
+
+fn no_room_text(technical: &str) -> String {
+    let amounts = amounts(technical);
     format!(
         "Your library needs a quick repair, but there is not enough free space on the drive it is on for the safety copy EmuWiz makes first.{amounts} Nothing was copied or changed. Your games and saves are not affected. Free some space, then try again."
     )
@@ -700,7 +828,7 @@ fn copy_failed_text(failure: &Failure) -> String {
         ));
     }
     text.push_str(
-        " The manual recovery steps are in the EmuWiz documentation (DATABASE_RECOVERY.md).",
+        " Check again makes a new copy and tries once more. If that does not work either, the manual recovery steps are in the EmuWiz documentation (DATABASE_RECOVERY.md).",
     );
     text
 }
@@ -709,7 +837,7 @@ fn stopped_text(failure: &Failure) -> String {
     let mut text = String::from(if failure.unchanged {
         "EmuWiz stopped before changing anything: your library is exactly as it was."
     } else if matches!(failure.next, Some(Offer::FinishUndo(_))) {
-        "Undoing the repair stopped part-way. Press Try again to finish it."
+        "Undoing the repair stopped part-way. Press Try again: EmuWiz looks at your library again and finishes what is left."
     } else if matches!(failure.next, Some(Offer::FinishRepair(_))) {
         "The repair stopped part-way. Press Try again to finish it; it continues from the same checked safety copy."
     } else {
@@ -746,6 +874,8 @@ fn repaired_text(repaired: &Repaired) -> String {
         "\n\nA safety copy of your library as it was before the repair is kept in {}. EmuWiz never deletes it; you can delete it yourself when you no longer need it.",
         receipt.recovery_dir.display()
     ));
+    text.push_str("\n\n");
+    text.push_str(UNTIL_DONE);
     text
 }
 
@@ -785,12 +915,13 @@ fn technical_of(phase: &Phase) -> Option<String> {
 /// The one button on a stopped card. A refused Undo (the library changed
 /// since the repair) is not retried: trying again would be refused again,
 /// so it closes the card and the library stays as it is. A repair that did
-/// not work on the copy has no button: the same copy would fail again.
+/// not work on the copy, or a check that keeps being cut off, is only tried
+/// again when the person says so.
 fn stopped_action(failure: &Failure) -> Option<(&'static str, Choice)> {
     if failure.changed_since_repair {
         Some((DONE, Choice::Dismiss))
-    } else if failure.copy_failed {
-        None
+    } else if failure.copy_failed || !failure.left_unfinished.is_empty() {
+        Some((CHECK_AGAIN, Choice::CheckAgain))
     } else {
         Some(("Try again", Choice::Retry))
     }
@@ -801,6 +932,7 @@ enum Choice {
     Repair,
     CancelUndo,
     Retry,
+    CheckAgain,
     AskUndo,
     ConfirmUndo,
     Dismiss,
@@ -908,12 +1040,23 @@ impl App {
             Some(Choice::CancelUndo) => self.library_repair.cancel_undo(),
             Some(Choice::Retry) => {
                 // A library that has become readable simply loads.
-                self.library_repair.retry();
-                self.retry_library_load();
+                if self.library_repair.retry() {
+                    self.retry_library_load();
+                }
+            }
+            Some(Choice::CheckAgain) => {
+                if self.library_repair.check_again() {
+                    self.retry_library_load();
+                }
             }
             Some(Choice::AskUndo) => self.library_repair.ask_undo(),
             Some(Choice::ConfirmUndo) => self.library_repair.confirm_undo(),
-            Some(Choice::Dismiss) => self.library_repair.dismiss(),
+            Some(Choice::Dismiss) => {
+                if self.library_repair.dismiss() {
+                    // Brings in what waited (newly installed games).
+                    self.library_reload_wanted = true;
+                }
+            }
             None => {}
         }
     }

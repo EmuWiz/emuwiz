@@ -354,6 +354,20 @@ pub(super) fn classify_live_journal(database_path: &Path) -> Result<Option<LiveJ
     }
 }
 
+/// Which journal (identity, size, time) lies beside the database with a live
+/// header and no visible writer. `None` when there is none or it is not clear.
+pub(super) fn abandoned_journal(database_path: &Path) -> Option<(u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    if !matches!(
+        classify_live_journal(database_path),
+        Ok(Some(LiveJournalVerdict::ActivityUndetermined))
+    ) {
+        return None;
+    }
+    let found = std::fs::symlink_metadata(sidecar(database_path, "-journal")).ok()?;
+    Some((found.ino(), found.len(), found.mtime(), found.mtime_nsec()))
+}
+
 /// Refuses when a rollback journal exists that SQLite might treat as hot or
 /// that cannot be read. Accepts: absent, zero-length, or header-zeroed.
 ///

@@ -182,10 +182,11 @@ mod journal_recovery_tests;
 mod journal_state;
 pub use journal_recovery::{
     InterruptedWrite, JournalRecoveryCheck, JournalRecoveryReceipt, JournalRecoveryState,
-    JournalRecoveryUndo, PreservedFile, RECOVERY_NEEDS_ROOM, UNDO_REFUSED_CHANGED_SINCE_REPAIR,
-    apply_journal_recovery, changed_since_journal_recovery, check_journal_recovery,
-    interrupted_write, journal_recoveries, library_database_open_by, own_processes_not_inspectable,
-    prepare_journal_recovery, read_journal_recovery_receipt, undo_journal_recovery,
+    JournalRecoveryUndo, PreservedFile, RECOVERY_NEEDS_ROOM, UNDO_NEEDS_ROOM,
+    UNDO_REFUSED_CHANGED_SINCE_REPAIR, apply_journal_recovery, changed_since_journal_recovery,
+    check_journal_recovery, cut_off_journal_recovery, interrupted_write, journal_recoveries,
+    library_database_open_by, own_processes_not_inspectable, prepare_journal_recovery,
+    read_journal_recovery_receipt, undo_journal_recovery,
 };
 #[cfg(test)]
 #[path = "database/migration_protection_tests.rs"]
@@ -1733,8 +1734,7 @@ impl Database {
         let path = path.as_ref();
         fs::symlink_metadata(path)
             .map_err(|error| ArchiveFsError::io(path.to_path_buf(), error))?;
-        let _lock =
-            backup_ownership::UpgradeLock::acquire_existing_waiting(path, Duration::from_secs(10))?;
+        let _lock = wait_for_upgrade_lock(path)?;
         if !matches!(
             classify_existing_database(path, MIGRATIONS)?,
             ExistingDatabase::Current
@@ -2328,6 +2328,36 @@ fn open_existing_current(path: &Path, migrations: &[Migration]) -> Result<Databa
     })
 }
 
+/// Waits (at most ten seconds) for a creator or upgrader of an existing
+/// library. The check and repair of a library whose last change was cut off
+/// hold the same lock for as long as copying it takes, and the library cannot
+/// be opened until that repair anyway: a journal that lies there unchanged
+/// with no writer is refused at once instead of being waited for.
+fn wait_for_upgrade_lock(path: &Path) -> Result<Option<backup_ownership::UpgradeLock>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut journal_seen = None;
+    loop {
+        let refused = match backup_ownership::UpgradeLock::acquire_existing_waiting(
+            path,
+            Duration::from_millis(100),
+        ) {
+            Ok(lock) => return Ok(lock),
+            Err(error) if error.to_string().contains(backup_ownership::STILL_RUNNING) => error,
+            Err(error) => return Err(error),
+        };
+        // A creator commits several times and between two commits its journal
+        // can look abandoned for a moment, so it must be the same one twice.
+        let journal = journal_state::abandoned_journal(path);
+        if journal.is_some() && journal == journal_seen {
+            journal_state::require_inert_rollback_journal(path)?;
+        }
+        journal_seen = journal;
+        if Instant::now() >= deadline {
+            return Err(refused);
+        }
+    }
+}
+
 fn open_or_create_with_migrations(path: &Path, migrations: &[Migration]) -> Result<Database> {
     let mut existing_lock = None;
     match fs::symlink_metadata(path) {
@@ -2335,10 +2365,7 @@ fn open_or_create_with_migrations(path: &Path, migrations: &[Migration]) -> Resu
             // A creator publishes intermediate per-migration commits while
             // holding this lock. Wait before classifying that visible file;
             // otherwise a fresh library can look like an outdated one.
-            existing_lock = backup_ownership::UpgradeLock::acquire_existing_waiting(
-                path,
-                Duration::from_secs(10),
-            )?;
+            existing_lock = wait_for_upgrade_lock(path)?;
             if matches!(
                 classify_existing_database(path, migrations)?,
                 ExistingDatabase::Current

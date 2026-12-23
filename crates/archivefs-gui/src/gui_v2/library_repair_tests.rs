@@ -273,7 +273,7 @@ fn a_repair_that_fails_leaves_the_library_byte_for_byte_and_says_so() {
     assert_eq!(heading, STOPPED_HEADING);
     assert!(said.contains("your library is exactly as it was"), "{said}");
     // Try again, once the folder is writable, repairs it.
-    repair.retry();
+    assert!(repair.retry());
     assert_eq!(repair.phase(), &Phase::Idle);
     // The app's reload fails again and asks for a fresh check.
     repair.library_unavailable();
@@ -376,9 +376,11 @@ fn undo_after_the_library_changed_since_the_repair_is_refused_and_says_why() {
         "{said}"
     );
     assert!(said.contains("Nothing was changed"), "{said}");
+    let kept = repaired.receipt.recovery_dir.display().to_string();
+    assert!(said.contains(&kept), "{said}");
     // Its button closes the card: trying again would only be refused again.
     assert_eq!(stopped_action(&failure), Some((DONE, Choice::Dismiss)));
-    repair.dismiss();
+    assert!(repair.dismiss());
     assert_eq!(repair.phase(), &Phase::Idle);
     assert_eq!(library_files(&database), changed);
     assert_eq!(
@@ -406,15 +408,18 @@ fn what_the_player_reads_never_names_the_journal_or_a_command() {
         unchanged,
         folder: Some(folder.clone()),
         next,
-        changed_since_repair: false,
-        copy_failed: false,
         technical: "rollback journal".into(),
+        ..Failure::default()
     };
     let phases = [
         Phase::Checking,
         Phase::Needed(Offer::Repair),
         Phase::Stopped(Failure {
             copy_failed: true,
+            ..failure(None, true, None)
+        }),
+        Phase::Stopped(Failure {
+            left_unfinished: vec![folder.clone()],
             ..failure(None, true, None)
         }),
         Phase::Needed(Offer::FinishRepair(folder.clone())),
@@ -541,7 +546,19 @@ fn a_repair_that_fails_on_the_copy_is_not_offered() {
         panic!("{:?}", repair.phase());
     };
     assert!(failure.copy_failed);
-    assert_eq!(stopped_action(&failure), None);
+    // Not offered by itself again, but the person can ask for another try.
+    assert_eq!(
+        stopped_action(&failure),
+        Some((CHECK_AGAIN, Choice::CheckAgain))
+    );
+    assert!(repair.retry());
+    repair.library_unavailable();
+    settle(&mut repair);
+    assert_eq!(recovery_folders(temp.path()).len(), 1, "remembered");
+    assert!(repair.check_again());
+    repair.library_unavailable();
+    settle(&mut repair);
+    assert_eq!(recovery_folders(temp.path()).len(), 2, "asked for");
     let (heading, said) = words(repair.phase()).unwrap();
     assert_eq!(heading, COPY_FAILED_HEADING);
     assert!(said.contains("nothing in it was changed"), "{said}");
@@ -552,16 +569,12 @@ fn a_repair_that_fails_on_the_copy_is_not_offered() {
 #[test]
 fn too_little_room_for_the_safety_copy_is_said_plainly() {
     let failure = Failure {
-        holder: None,
         unchanged: true,
-        folder: None,
-        next: None,
-        changed_since_repair: false,
-        copy_failed: false,
         technical: format!(
             "database error: {} 900 MiB free beside the library database and only 120 MiB is free. Nothing was changed.",
             archivefs_core::RECOVERY_NEEDS_ROOM
         ),
+        ..Failure::default()
     };
     assert_eq!(stopped_action(&failure), Some(("Try again", Choice::Retry)));
     let (heading, said) = words(&Phase::Stopped(failure)).unwrap();
@@ -571,4 +584,224 @@ fn too_little_room_for_the_safety_copy_is_said_plainly() {
         "{said}"
     );
     assert!(said.contains("Nothing was copied or changed"), "{said}");
+}
+
+fn recovery_folders(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.to_string_lossy().contains(".journal-recovery-"))
+        .collect()
+}
+
+/// Another change to an existing library that is cut off by a kill.
+fn cut_off_again(database: &Path) {
+    // The first writer's sign that it had started.
+    fs::remove_file(database.with_file_name("writer-ready")).unwrap();
+    let mut writer = start_writer(database);
+    writer.kill().unwrap();
+    writer.wait().unwrap();
+}
+
+/// EmuWiz ended after the repair (or its undo) had done its work but before
+/// that was written down. The library loads, and the note stays behind. A
+/// later cut-off change is a new one: it gets its own check and repair.
+#[test]
+fn a_step_that_only_looks_unfinished_never_stands_in_for_a_later_cut_off_change() {
+    for left_as in ["applying", "undoing"] {
+        let temp = tempfile::tempdir().unwrap();
+        let database = killed_mid_write(temp.path());
+        let context = egui::Context::default();
+        let mut repair = LibraryRepair::pinned(&context, database.clone());
+        repair.library_unavailable();
+        settle(&mut repair);
+        repair.repair();
+        settle(&mut repair);
+        let Phase::Repaired(repaired) = repair.phase().clone() else {
+            panic!("{:?}", repair.phase());
+        };
+        repair.dismiss();
+        let note = repaired.receipt.recovery_dir.join("receipt.json");
+        let text = fs::read_to_string(&note).unwrap();
+        let changed = text.replace("\"applied\"", &format!("\"{left_as}\""));
+        assert_ne!(text, changed);
+        fs::write(&note, changed).unwrap();
+        assert!(archivefs_core::Database::open_read_only(&database).is_ok());
+
+        cut_off_again(&database);
+        repair.library_unavailable();
+        settle(&mut repair);
+        assert_eq!(repair.phase(), &Phase::Needed(Offer::Repair), "{left_as}");
+        repair.repair();
+        assert_eq!(settle(&mut repair), Some(Finished::Reload));
+        let Phase::Repaired(second) = repair.phase().clone() else {
+            panic!("{left_as}: {:?}", repair.phase());
+        };
+        assert_ne!(second.receipt.recovery_dir, repaired.receipt.recovery_dir);
+        assert_eq!(committed_games(&database), GAMES);
+        repair.dismiss();
+    }
+}
+
+/// EmuWiz was closed during the check, twice: it stops copying by itself,
+/// says where the copies are, deletes none, and goes on when asked.
+#[test]
+fn closing_during_the_check_again_and_again_does_not_fill_the_drive() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = killed_mid_write(temp.path());
+    let left: Vec<PathBuf> = (1..=2)
+        .map(|n| {
+            let folder = temp.path().join(format!(
+                "library.sqlite3.journal-recovery-20261223T10000{n}Z-1"
+            ));
+            fs::create_dir_all(folder.join("original")).unwrap();
+            fs::write(folder.join("original/library.sqlite3"), b"part").unwrap();
+            folder
+        })
+        .collect();
+    let context = egui::Context::default();
+    let mut repair = LibraryRepair::pinned(&context, database.clone());
+    for _ in 0..2 {
+        repair.library_unavailable();
+        settle(&mut repair);
+        let Phase::Stopped(failure) = repair.phase().clone() else {
+            panic!("{:?}", repair.phase());
+        };
+        assert_eq!(failure.left_unfinished, left);
+        assert_eq!(
+            stopped_action(&failure),
+            Some((CHECK_AGAIN, Choice::CheckAgain))
+        );
+        let (_, said) = words(repair.phase()).unwrap();
+        for folder in &left {
+            assert!(said.contains(&folder.display().to_string()), "{said}");
+        }
+        assert_eq!(recovery_folders(temp.path()).len(), 2);
+        assert!(repair.retry());
+    }
+    assert!(repair.check_again());
+    repair.library_unavailable();
+    settle(&mut repair);
+    assert_eq!(repair.phase(), &Phase::Needed(Offer::Repair));
+    assert!(left.iter().all(|folder| folder.exists()));
+}
+
+/// The load after the repair looks for installed games by itself. What it
+/// finds waits until the card is closed, so that Undo still works.
+#[test]
+fn nothing_is_saved_by_itself_while_the_repair_can_be_undone() {
+    use archivefs_core::launch::installed_game::{
+        InstalledFolderReport, InstalledGameIdentity, InstalledGameRecord, InstallerKind,
+    };
+    let root = PathBuf::from("/rpcs3/dev_hdd0/game");
+    let found = || {
+        Some(vec![InstalledFolderReport {
+            install_root: root.clone(),
+            listed: true,
+            complete: true,
+            records: vec![InstalledGameRecord {
+                identity: InstalledGameIdentity {
+                    installer: InstallerKind::Rpcs3,
+                    platform: "PS3".into(),
+                    stable_id: "NPEB00747".into(),
+                },
+                title: Some("A Game".into()),
+                version: Some("01.00".into()),
+                install_folder: root.join("NPEB00747"),
+                startable: Ok(()),
+            }],
+            not_judged: Vec::new(),
+        }])
+    };
+    let installed = |database: &Path| {
+        archivefs_core::Database::open_read_only(database)
+            .unwrap()
+            .installed_game_rows()
+            .unwrap()
+            .len()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let database = killed_mid_write(temp.path());
+    let interrupted = library_files(&database);
+    let context = egui::Context::default();
+    let mut repair = LibraryRepair::pinned(&context, database.clone());
+    repair.library_unavailable();
+    settle(&mut repair);
+    repair.repair();
+    settle(&mut repair);
+    assert!(repair.holds_automatic_changes());
+    let (_, said) = words(repair.phase()).unwrap();
+    assert!(said.contains(UNTIL_DONE), "{said}");
+    crate::gui_v2::installed_look::record_look(&database, found());
+    assert_eq!(installed(&database), 0);
+    repair.library_loaded();
+    repair.ask_undo();
+    repair.confirm_undo();
+    assert_eq!(settle(&mut repair), Some(Finished::Reload));
+    assert_eq!(library_files(&database), interrupted);
+    assert!(!repair.holds_automatic_changes());
+
+    // Repaired again and closed with Done: now it is saved.
+    repair.library_unavailable();
+    settle(&mut repair);
+    repair.repair();
+    settle(&mut repair);
+    assert!(repair.dismiss(), "the library is loaded again");
+    crate::gui_v2::installed_look::record_look(&database, found());
+    assert_eq!(installed(&database), 1);
+}
+
+/// An undo that stopped before it changed anything can be asked for again.
+#[test]
+fn try_again_after_a_stopped_undo_goes_back_to_the_repair() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = killed_mid_write(temp.path());
+    let context = egui::Context::default();
+    let mut repair = LibraryRepair::pinned(&context, database.clone());
+    repair.library_unavailable();
+    settle(&mut repair);
+    repair.repair();
+    settle(&mut repair);
+    let open_here = rusqlite::Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    open_here
+        .query_row("SELECT COUNT(*) FROM archives", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap();
+    repair.ask_undo();
+    repair.confirm_undo();
+    settle(&mut repair);
+    assert!(matches!(repair.phase(), Phase::Stopped(_)));
+    assert!(repair.holds_automatic_changes());
+    drop(open_here);
+    assert!(!repair.retry(), "nothing to load again");
+    assert!(matches!(repair.phase(), Phase::Repaired(_)));
+    repair.ask_undo();
+    repair.confirm_undo();
+    assert_eq!(settle(&mut repair), Some(Finished::Reload));
+    assert!(repair.notice().is_some());
+}
+
+/// Too little room to undo is not the message about repairing.
+#[test]
+fn too_little_room_to_undo_is_said_plainly() {
+    let failure = Failure {
+        unchanged: true,
+        technical: format!(
+            "database error: {} 900 MiB free beside the library database and only 120 MiB is free. Nothing was changed.",
+            archivefs_core::UNDO_NEEDS_ROOM
+        ),
+        ..Failure::default()
+    };
+    let (heading, said) = words(&Phase::Stopped(failure)).unwrap();
+    assert_eq!(heading, NO_ROOM_TO_UNDO_HEADING);
+    assert!(
+        said.contains("needs about 900 MB, and 120 MB is free"),
+        "{said}"
+    );
 }
