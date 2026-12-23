@@ -2211,7 +2211,36 @@ fn the_first_automatic_copy_records_where_it_came_from() {
     let f = Fixture::new();
     let (_, inside) = seeded(&f);
     let copied = copied_from(inside.parent().unwrap());
-    let note = copied.get("Game (USA).srm").expect("recorded at the copy");
-    assert_eq!(note.sha, hex(&Sha256::digest(b"v1")));
-    assert!(note.source_modified_unix.is_some());
+    let from = copied
+        .get(&hex(&Sha256::digest(b"v1")))
+        .expect("recorded at the copy");
+    assert!(from.is_some());
+}
+
+#[test]
+fn an_old_copy_put_back_keeps_its_true_date_but_a_save_put_back_that_was_not_a_copy_has_none() {
+    let f = Fixture::new();
+    let (old, new) = old_beside_new_elsewhere(&f);
+    import(&f, &row_for(&f, &old));
+    let inside = row_for(&f, &new).inside;
+    // The game plays on: its own write, in 2025.
+    fs::write(&inside, b"played by the game").unwrap();
+    set_time(&inside, 1_740_000_000);
+    // Taking over the newer save keeps the played one first (a snapshot).
+    import(&f, &row_for(&f, &new));
+    // The person's newer save moves on, so a question is open again.
+    fs::write(&new, b"even newer").unwrap();
+    set_time(&new, 1_770_000_000);
+
+    // Restore of the first copy: its bytes are back with the time of the restore.
+    fs::write(&inside, b"progress from 2023").unwrap();
+    let row = row_for(&f, &new);
+    assert!(row.inside_is_copy);
+    assert_eq!(row.inside_progress_unix, Some(1_700_000_000)); // not the restore's time
+
+    // Restore of the game-written save: EmuWiz wrote it back, the game did not.
+    fs::write(&inside, b"played by the game").unwrap();
+    let row = row_for(&f, &new);
+    assert!(!row.inside_is_copy);
+    assert_eq!(row.inside_progress_unix, None, "no date, so no newest mark");
 }

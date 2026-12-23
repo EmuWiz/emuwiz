@@ -301,17 +301,20 @@ fn forget_check(rom: &Path) {
         .remove(rom);
 }
 
-/// A date as people read it, in local time: "14 November 2023, 22:13". If this
-/// computer's time zone cannot be read, UTC is used and says so.
+/// A date as people read it, in local time: "14 November 2023, 22:13". The
+/// zone's offset is that of the moment itself, so a July save reads right in
+/// December. If this computer's time zone cannot be read, UTC is used and says so.
 fn when(seconds: Option<i64>) -> String {
-    let Some(seconds) = seconds else {
-        return "an unknown date".into();
-    };
-    let offset = time::UtcOffset::current_local_offset().ok();
-    readable_date(seconds, offset)
+    match seconds {
+        Some(seconds) => readable_date(seconds, &|at| time::UtcOffset::local_offset_at(at).ok()),
+        None => "an unknown date".into(),
+    }
 }
 
-pub(crate) fn readable_date(seconds: i64, offset: Option<time::UtcOffset>) -> String {
+pub(crate) fn readable_date(
+    seconds: i64,
+    offset_at: &dyn Fn(time::OffsetDateTime) -> Option<time::UtcOffset>,
+) -> String {
     const MONTHS: [&str; 12] = [
         "January",
         "February",
@@ -329,6 +332,7 @@ pub(crate) fn readable_date(seconds: i64, offset: Option<time::UtcOffset>) -> St
     let Ok(utc) = time::OffsetDateTime::from_unix_timestamp(seconds) else {
         return "an unknown date".into();
     };
+    let offset = offset_at(utc);
     let at = utc.to_offset(offset.unwrap_or(time::UtcOffset::UTC));
     format!(
         "{} {} {}, {:02}:{:02}{}",
@@ -446,11 +450,12 @@ pub(crate) fn save_lines(item: &BesideItem) -> (String, String) {
             newest(outside_newer == Some(false))
         ),
         (true, None) => "EmuWiz's: a copy of one of your saves (its date was not recorded)".into(),
-        (false, own) => format!(
+        (false, Some(own)) => format!(
             "EmuWiz's: saved {}{}",
-            when(own.or(item.inside_modified_unix)),
+            when(Some(own)),
             newest(outside_newer == Some(false))
         ),
+        (false, None) => "EmuWiz's: a save whose date is not certain".into(),
     };
     (yours, theirs)
 }
@@ -1395,11 +1400,31 @@ mod save_date_tests {
     #[test]
     fn dates_read_like_people_write_them_in_local_time() {
         let plus_two = time::UtcOffset::from_hms(2, 0, 0).ok();
-        assert_eq!(readable_date(NOV_2023, plus_two), "15 November 2023, 00:13");
+        let fixed = |_| plus_two;
+        assert_eq!(readable_date(NOV_2023, &fixed), "15 November 2023, 00:13");
         assert_eq!(
-            readable_date(NOV_2023, None),
+            readable_date(NOV_2023, &|_| None),
             "14 November 2023, 22:13 (UTC)"
         );
-        assert!(!readable_date(NOV_2023, plus_two).contains('T'));
+        assert!(!readable_date(NOV_2023, &fixed).contains('T'));
+    }
+
+    #[test]
+    fn each_date_uses_the_offset_of_its_own_moment_so_summer_and_winter_both_read_right() {
+        // Central Europe: +1 in winter, +2 in summer. A July save read in December.
+        let europe = |at: time::OffsetDateTime| {
+            let summer = (4..=9).contains(&u8::from(at.month()));
+            time::UtcOffset::from_hms(if summer { 2 } else { 1 }, 0, 0).ok()
+        };
+        let july_2025 = 1_752_000_000; // 8 July 2025, 18:40 UTC
+        assert_eq!(readable_date(july_2025, &europe), "8 July 2025, 20:40");
+        assert_eq!(readable_date(NOV_2023, &europe), "14 November 2023, 23:13");
+    }
+
+    #[test]
+    fn a_save_that_may_have_been_put_back_by_emuwiz_has_no_date_and_no_mark() {
+        let (yours, theirs) = save_lines(&item(None, false));
+        assert!(theirs.contains("date is not certain"), "{theirs}");
+        assert!(!yours.contains("newest") && !theirs.contains("newest"));
     }
 }

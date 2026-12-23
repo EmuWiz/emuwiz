@@ -498,7 +498,7 @@ fn seed_battery_save(rom: &Path, roots: &Snes9xSaveRoots, save_dir: &Path) -> Re
         let bytes = read_small(&from)?;
         write_private(&save_dir.join(&name), &bytes)?;
         remember(save_dir, &seen_key(rom, &from), &bytes)?;
-        note_copied_from(save_dir, &name.to_string_lossy(), &bytes, &from);
+        note_copied_from(save_dir, &bytes, &from);
     }
     Ok(())
 }
@@ -653,19 +653,15 @@ fn remember_record(save_dir: &Path, key: &str, value: String) -> Result<(), Stri
     replace_private(&save_dir.join(SEEN_RECORD), &text)
 }
 
-/// Where each copy EmuWiz made came from, by the name of EmuWiz's file: the
-/// fingerprint of what was copied and the date of the save it came from. A
-/// separate record, so no file time is changed and nothing that looks at file
-/// times (the keeper, snapshots, "asked again") is affected.
+/// Where each copy EmuWiz made came from: the fingerprint of the bytes copied
+/// and the date of the save they came from (`None` if it could not be read).
+/// Keyed by fingerprint, so the date follows the bytes: an old copy put back
+/// from the Saves page (a restore, Undo) still has its true date. A separate
+/// record, so no file time is changed and nothing that looks at file times
+/// (the keeper, snapshots, "asked again") is affected.
 const COPIED_RECORD: &str = "copied-from-beside.json";
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct CopiedFrom {
-    sha: String,
-    source_modified_unix: Option<i64>,
-}
-
-fn copied_from(save_dir: &Path) -> std::collections::BTreeMap<String, CopiedFrom> {
+fn copied_from(save_dir: &Path) -> std::collections::BTreeMap<String, Option<i64>> {
     fs::read(save_dir.join(COPIED_RECORD))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -674,35 +670,53 @@ fn copied_from(save_dir: &Path) -> std::collections::BTreeMap<String, CopiedFrom
 
 /// Notes where a copy came from. Best effort: if it cannot be written the
 /// date simply stays unknown, which shows no "newest" mark, never a wrong one.
-fn note_copied_from(save_dir: &Path, inside_name: &str, bytes: &[u8], source: &Path) {
+fn note_copied_from(save_dir: &Path, bytes: &[u8], source: &Path) {
     let mut record = copied_from(save_dir);
-    record.insert(
-        inside_name.to_string(),
-        CopiedFrom {
-            sha: hex(&Sha256::digest(bytes)),
-            source_modified_unix: modified(source),
-        },
-    );
+    record
+        .entry(hex(&Sha256::digest(bytes)))
+        .or_insert_with(|| modified(source));
     if let Ok(text) = serde_json::to_vec_pretty(&record) {
         let _ = replace_private(&save_dir.join(COPIED_RECORD), &text);
     }
 }
 
-/// The date of the progress in EmuWiz's save and whether it is a copy.
+/// Whether EmuWiz itself kept a snapshot of this very save holding exactly
+/// these bytes: then EmuWiz may have written them back (a restore), and the
+/// file's own time is the time of that write, not of the progress.
+fn kept_by_emuwiz(roots: &Snes9xSaveRoots, inside: &Path, inside_sha: &str) -> bool {
+    crate::save_snapshots::history::list_snapshots(&roots.data_dir.join("snapshots"))
+        .snapshots
+        .iter()
+        .any(|snapshot| {
+            snapshot.manifest.original_save_path == inside
+                && snapshot
+                    .manifest
+                    .artifacts
+                    .iter()
+                    .any(|artifact| artifact.sha256 == inside_sha)
+        })
+}
+
+/// The date of the progress in EmuWiz's save (when it is certain) and whether
+/// the save is a copy EmuWiz made. Only a write by the game counts by its own
+/// file time; where who wrote the bytes cannot be told for certain, no date.
 fn inside_progress(
+    roots: &Snes9xSaveRoots,
     save_dir: &Path,
-    inside_name: &str,
+    inside: &Path,
     inside_sha: &str,
     own_time: Option<i64>,
 ) -> (Option<i64>, bool) {
-    if let Some(note) = copied_from(save_dir).get(inside_name)
-        && note.sha == inside_sha
-    {
-        return (note.source_modified_unix, true);
+    if let Some(from) = copied_from(save_dir).get(inside_sha) {
+        return (*from, true);
     }
     // Copied in before the source date was recorded: still a copy, date unknown.
     if seen(save_dir).values().any(|digest| digest == inside_sha) {
         return (None, true);
+    }
+    // Possibly put back by EmuWiz (a restore): its file time is the restore's.
+    if kept_by_emuwiz(roots, inside, inside_sha) {
+        return (None, false);
     }
     // Written by the game since (or never copied): its own date is the progress.
     (own_time, false)
@@ -1050,12 +1064,9 @@ pub fn beside_game_items(rom: &Path, game_key: &str, roots: &Snes9xSaveRoots) ->
             }
             let inside_sha = inside.as_deref().map(|b| hex(&Sha256::digest(b)));
             let (inside_progress_unix, inside_is_copy) = match &inside_sha {
-                Some(sha) => inside_progress(
-                    &save_dir,
-                    &name.to_string_lossy(),
-                    sha,
-                    modified(&inside_path),
-                ),
+                Some(sha) => {
+                    inside_progress(roots, &save_dir, &inside_path, sha, modified(&inside_path))
+                }
                 None => (None, false),
             };
             items.push(BesideItem {
@@ -1271,12 +1282,7 @@ fn use_beside_item_with(
     // The records come last: a save is only remembered as dealt with once
     // everything it brings is in place, so a failure never silences the question.
     remember(&pair.save_dir, &seen_key(rom, &pair.outside), &bytes)?;
-    note_copied_from(
-        &pair.save_dir,
-        &pair.name.to_string_lossy(),
-        &bytes,
-        &pair.outside,
-    );
+    note_copied_from(&pair.save_dir, &bytes, &pair.outside);
     if let Some((clock, theirs)) = clock {
         remember_record(
             &clock.save_dir,
