@@ -198,7 +198,7 @@ fn a_chosen_title_without_a_file_name_says_so_instead_of_staying_silent() {
     let mut card = state(temp.path(), database.clone());
     let game = &games(&database)[0];
     let answer = opened_waiting(&mut card, game);
-    let why = "you chose this title yourself, and the catalogue's file name for it was not saved. Undo your choice and choose again to read it";
+    let why = "you chose this title yourself, and the catalogue's file name for it was not saved. If the catalogue changed, undo your choice and choose again to read it; if the catalogue lists the file more than once, choosing again will not help";
     answer
         .send(Some(super::Suggested::Because(why.into())))
         .unwrap();

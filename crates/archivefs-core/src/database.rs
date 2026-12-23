@@ -25807,12 +25807,6 @@ echo "$out"
             );
         }
 
-        /// Owner policy 2026-11-26 (Check Games Stage C): a result is saved
-        /// only where it applies to the game's system. Every save route goes
-        /// through the same row writer, so this covers them all.
-        /// A catalogue update (new digest, new audited file) that still lists the
-        /// chosen entry must leave the row current with the choice kept, and Undo
-        /// must still work; two copies of the same bytes choose independently.
         #[test]
         fn a_name_read_for_one_check_is_never_written_for_another_and_never_outlives_its_catalogue()
         {
@@ -25878,6 +25872,22 @@ echo "$out"
                 stored.canonical.canonical_rom_name.as_deref(),
                 Some("Zelda (USA) (Rev 1).nes")
             );
+            // The same catalogue, seen again by a newer check: the name stays,
+            // so dropping it always would not pass.
+            let mut again = other.clone();
+            again.source.source_revision = Some("20250202".into());
+            for entry in &mut again.matched_entries {
+                entry.rom_name = None;
+            }
+            database.persist_library_dat_identity(id, &again).unwrap();
+            let kept = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                kept.canonical.canonical_rom_name.as_deref(),
+                Some("Zelda (USA) (Rev 1).nes")
+            );
             let mut updated = other.clone();
             updated.source.catalogue_sha256 = Some("d".repeat(64));
             for entry in &mut updated.matched_entries {
@@ -25895,6 +25905,12 @@ echo "$out"
             );
         }
 
+        /// Owner policy 2026-11-26 (Check Games Stage C): a result is saved
+        /// only where it applies to the game's system. Every save route goes
+        /// through the same row writer, so this covers them all.
+        /// A catalogue update (new digest, new audited file) that still lists the
+        /// chosen entry must leave the row current with the choice kept, and Undo
+        /// must still work; two copies of the same bytes choose independently.
         #[test]
         fn a_kept_choice_follows_a_catalogue_update_and_copies_choose_alone() {
             let (_root, mut database) = open("title-choice-update");

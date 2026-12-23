@@ -1063,7 +1063,7 @@ pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
         ) else {
             if row.person_choice {
                 return VerifiedDatName::NotUsable(
-                    "you chose this title yourself, and the catalogue's file name for it was not saved. Undo your choice and choose again to read it"
+                    "you chose this title yourself, and the catalogue's file name for it was not saved. If the catalogue changed, undo your choice and choose again to read it; if the catalogue lists the file more than once, choosing again will not help"
                         .into(),
                 );
             }

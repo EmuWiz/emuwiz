@@ -136,8 +136,14 @@ fn suggest_now(
         .ok()?
         .verified_dat_name_for_archive(archive_id, &catalogues)
         .ok()?;
+    // A 7z or RAR is never renamed by any tool, so "choose again" would be
+    // a promise nothing can keep: the ordinary rule speaks for it.
+    let never_renamed = source.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("7z") || extension.eq_ignore_ascii_case("rar")
+    });
     if let archivefs_core::VerifiedDatName::NotUsable(why) = &dat
         && why.starts_with("you chose this title yourself")
+        && !never_renamed
     {
         return Some(Suggested::Because(why.clone()));
     }
