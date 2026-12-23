@@ -1248,11 +1248,18 @@ fn snapshot_trainer_mode_overrides_auto_state_loading_only_in_scratch() {
     wait_finished(&mut launched);
 }
 
-/// A launch's own folder root inside the test's temp folder, so no test
-/// ever touches the folder an installed EmuWiz looks at.
-fn own_roots(world: &World) -> CheatRuntimeRoots {
-    CheatRuntimeRoots {
-        approved_root: world.root.join("retroarch-launches"),
+/// The launch roots the runtime accepts (a launch outside them is refused),
+/// and a guard that removes this test's own launch folder at the end, also
+/// when an assertion fails. The id is unique to the test.
+fn own_roots(_world: &World) -> CheatRuntimeRoots {
+    CheatRuntimeRoots::default()
+}
+
+struct RemoveLaunch(PathBuf);
+
+impl Drop for RemoveLaunch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -1295,6 +1302,7 @@ fn a_successful_start_keeps_the_settings_journal_and_the_end_saves_and_leaves_no
     let world = World::new("journal-kept", true);
     let id = unique("journal-kept");
     let roots = own_roots(&world);
+    let _gone = RemoveLaunch(roots.approved_root.join(workspace_name(&id)));
     let mut launched = quick_launch(&world, &id, &roots);
     let root = roots.approved_root.join(workspace_name(&id));
     let marker = crate::launch::cheat_runtime::read_journal(&roots.approved_root, &root).unwrap();
@@ -1341,6 +1349,7 @@ fn a_change_by_someone_else_to_retroarch_cfg_during_play_is_still_reported() {
     let world = World::new("someone-else", true);
     let id = unique("someone-else");
     let roots = own_roots(&world);
+    let _gone = RemoveLaunch(roots.approved_root.join(workspace_name(&id)));
     let mut launched = quick_launch(&world, &id, &roots);
     let mut text = fs::read_to_string(world.real_config()).unwrap();
     text.push_str("video_vsync = \"true\"\n");
@@ -1381,6 +1390,7 @@ fn the_players_own_retroarch_open_at_the_end_keeps_the_folder_and_the_settings()
     let world = World::new("own-open", true);
     let id = unique("own-open");
     let roots = own_roots(&world);
+    let _gone = RemoveLaunch(roots.approved_root.join(workspace_name(&id)));
     let real = world.real_config();
     let _open = PretendOpen::new(real.clone());
     let before = fs::read_to_string(&real).unwrap();
