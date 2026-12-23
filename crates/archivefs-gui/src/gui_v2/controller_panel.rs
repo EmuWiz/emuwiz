@@ -429,6 +429,9 @@ fn partial_headline(status: &PadStatus) -> String {
     let total = status.total_essential();
     let mapped = status.mapped_essential();
     if mapped < total {
+        if keyboard_only_labels(status).len() == mapped && mapped > 0 {
+            return format!("{mapped} of {total} buttons are set, all on the keyboard.");
+        }
         return format!("{mapped} of {total} buttons are mapped.");
     }
     let keyboard_only = status
@@ -676,7 +679,10 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
         );
     } else {
         if view.status.verdict != PadVerdict::Controller {
-            offer(ui, state, view);
+            offer(ui, state, view, false);
+        } else if view.status.keyboard_kept {
+            // Ready, with the keyboard lines kept: the way to remove them.
+            offer(ui, state, view, true);
         }
         streaming(ui, state, view);
     }
@@ -715,7 +721,11 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
     ui.add(
         egui::Label::new(
             egui::RichText::new(
-                "EmuWiz can't press your buttons. After applying, start a game and try them yourself. If only one of the keyboard and the controller responds, press Undo or use the box above.",
+                if view.status.keyboard_kept {
+                    "EmuWiz can't press your buttons. After applying, start a game and try them yourself. If only one of the keyboard and the controller responds, press Undo or use the box above."
+                } else {
+                    "EmuWiz can't press your buttons. After applying, start a game and try them yourself. If something doesn't respond, press Undo."
+                },
             )
             .small()
             .weak(),
@@ -820,30 +830,32 @@ fn undo_earlier(
     }
 }
 
-fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
+fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View, ready: bool) {
     let device = state
         .device
         .get_or_insert_with(|| view.status.devices.first().copied().unwrap_or(0));
     let mut d = *device;
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label("Use controller number");
-        ui.add(egui::DragValue::new(&mut d).range(0..=MAX_DEVICE));
-    });
-    if d != *device {
-        *device = d;
-        state.plan = None;
-    }
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(
-                "The emulator counts game controllers from 0 in the order the system lists them. EmuWiz doesn't open input devices, so it can't tell which pad is number 0. If the wrong pad responds, Undo and try another number.",
+    if !ready {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Use controller number");
+            ui.add(egui::DragValue::new(&mut d).range(0..=MAX_DEVICE));
+        });
+        if d != *device {
+            *device = d;
+            state.plan = None;
+        }
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "The emulator counts game controllers from 0 in the order the system lists them. EmuWiz doesn't open input devices, so it can't tell which pad is number 0. If the wrong pad responds, Undo and try another number.",
+                )
+                .small()
+                .weak(),
             )
-            .small()
-            .weak(),
-        )
-        .wrap(),
-    );
+            .wrap(),
+        );
+    }
     let device = *device;
     let has_keyboard = view.status.rows.iter().any(|r| {
         r.bindings
@@ -861,6 +873,10 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
     }
     if before != state.replace_keyboard {
         state.plan = None;
+    }
+    if ready && !state.replace_keyboard {
+        // Nothing to change unless the person asks for the keyboard to go.
+        return;
     }
     let mode = if state.replace_keyboard {
         Mode::ReplaceKeyboard
@@ -901,6 +917,19 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
             ui.label("Nothing to add: every button already works with a controller.");
         }
         Ok(changes) => {
+            if ready {
+                let mut keys: Vec<&str> = changes
+                    .iter()
+                    .filter(|c| c.kind == controller::ChangeKind::RemoveLine)
+                    .map(|c| c.key.as_str())
+                    .collect();
+                keys.sort_unstable();
+                keys.dedup();
+                ui.label(format!(
+                    "{} keyboard button(s) will be removed; the controller stays.",
+                    keys.len()
+                ));
+            }
             for line in controller::preview_lines(&changes) {
                 ui.add(egui::Label::new(egui::RichText::new(line).small()).wrap());
             }

@@ -412,3 +412,30 @@ fn undo_after_the_player_removed_the_keyboard_line_says_the_button_is_empty() {
     assert!(note.contains("empty"), "{note}");
     assert!(!fs::read_to_string(&f.ini).unwrap().contains("Cross ="));
 }
+
+/// The page's path from the "Ready, keyboard kept" state: Apply beside, tick
+/// "remove my keyboard buttons", Apply, then Undo twice: the file is as at the
+/// start, byte for byte.
+#[test]
+fn beside_then_remove_keyboard_then_two_undos_restore_the_original_file() {
+    use crate::apollo::pcsx2::controller::{PadVerdict, analyze_for};
+    let original = digital_keyboard();
+    let f = applied(&original, Mode::BesideKeyboard);
+    let beside = fs::read_to_string(&f.ini).unwrap();
+    let spec = spec_for(&beside);
+    let changes = plan_for(spec, &beside, 0, Mode::ReplaceKeyboard).unwrap();
+    assert!(!changes.is_empty());
+    apply_with_program_for(spec, &f.stores, &f.ini, None, &changes, CLOSED).unwrap();
+    let only_controller = fs::read_to_string(&f.ini).unwrap();
+    assert!(!only_controller.contains("Keyboard/K"));
+    assert!(only_controller.contains("Cross = SDL-0/A"));
+    let s = analyze_for(spec, Some(&only_controller)).unwrap();
+    assert_eq!(s.verdict, PadVerdict::Controller);
+    assert!(!s.keyboard_kept);
+    let first = undo_for(spec, &f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(first.restored_exactly);
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), beside);
+    let second = undo_for(spec, &f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(second.restored_exactly);
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+}
