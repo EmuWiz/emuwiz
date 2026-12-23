@@ -15,6 +15,9 @@ use archivefs_core::launch::RetroArchLaunchRequest;
 use archivefs_core::patch_manager::{WrittenCht, written_cht_for_game};
 use std::path::Path;
 
+/// How the note after a start begins; the card shows it as plain information.
+pub(crate) const STARTED_WITH: &str = "Started with ";
+
 /// What a plain Play does about the cheats switched on in EmuWiz's file.
 #[derive(Debug)]
 pub(crate) enum Offer {
@@ -196,7 +199,7 @@ pub(crate) fn offer_from(request: &RetroArchLaunchRequest, written: WrittenCht) 
         names.push(row.candidate.title.clone());
     }
     let note = format!(
-        "Started with {} cheat{} on: {}.",
+        "{STARTED_WITH}{} cheat{} on: {}.",
         names.len(),
         if names.len() == 1 { "" } else { "s" },
         names.join(", ")

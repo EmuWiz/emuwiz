@@ -3928,8 +3928,10 @@ impl RetroArchLaunchState {
         let left_out = self
             .cheats_left_out_for_key(&key)
             .map(|text| CheatTrackingNote {
+                // "Started with 2 cheats on: …" is good news; only a cheat that
+                // was left out is a warning.
+                attention: !text.starts_with(installed_cheats::STARTED_WITH),
                 text,
-                attention: true,
             });
         left_out
             .into_iter()
