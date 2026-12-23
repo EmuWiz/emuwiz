@@ -351,6 +351,9 @@ pub(super) struct Game {
     pub storage: Option<FolderState>,
     pub screenscraper:
         Option<archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
+    /// The library is still reading this game's saved catalogue results:
+    /// nothing about them is known yet (never "verified", never "no match").
+    pub checks_pending: bool,
     /// An installed game whose installer's folder could not be read at the
     /// last look: it stays listed, and is not offered for play until it can.
     pub installed_unchecked: bool,
@@ -389,12 +392,35 @@ pub(super) struct VerificationCounts {
     pub verified: usize,
     pub this_session: usize,
     pub previously_matched: usize,
+    /// Catalogue results are still being read: no figure is final.
+    pub pending: bool,
+    /// Catalogue results could not be read: there is no figure.
+    pub unavailable: bool,
 }
+
+/// A game whose saved catalogue results are still being read.
+pub(super) const CHECKING: &str = "Checking…";
+pub(super) const CHECKING_CATALOGUE: &str = "Checking catalogue…";
+pub(super) const CHECKING_MATCHES: &str = "Checking catalogue matches…";
+pub(super) const MATCHES_NOT_READ: &str = "Catalogue matches could not be read";
+/// The banner when the games loaded but their catalogue results did not.
+pub(super) const PART_LOADED: &str = "Only part of your library could be loaded.";
+pub(super) const PART_LOADED_DETAIL: &str = "Your games are listed, but their catalogue matches could not be read, so none is shown as verified. Your game files were not changed.";
+pub(super) const LOOKUP_AFTER_CHECKS: &str =
+    "Checking which games are already verified. The lookup list appears as soon as that is done.";
+pub(super) const LOOKUP_AFTER_FAILED_CHECKS: &str = "EmuWiz could not read which games are verified, so nothing is offered for a lookup. Try loading the library again.";
+pub(super) const DETAILS_UNAVAILABLE: &str = "Descriptions and pictures from ScreenScraper could not be read this time; verification is complete and nothing was changed.";
+pub(crate) const APPLY_AFTER_LOADING: &str =
+    "Your library is being read. This can start as soon as that is done.";
+pub(super) const DUPLICATES_AFTER_FAILED_CHECKS: &str = "Comparing needs the catalogue matches, which could not be read. It starts once the library loads completely.";
+pub(super) const DUPLICATES_AFTER_CHECKS: &str =
+    "Comparing starts as soon as the catalogue matches are checked.";
 
 impl VerificationCounts {
     pub fn of(games: &[Game]) -> Self {
         let mut counts = Self::default();
         for game in games {
+            counts.pending |= game.checks_pending;
             match game.dat_identity_summary() {
                 "Verified" => counts.verified += 1,
                 VERIFIED_THIS_SESSION => counts.this_session += 1,
@@ -407,6 +433,12 @@ impl VerificationCounts {
 
     /// "12 verified · 1 verified this session · 25 previously matched".
     pub fn text(self) -> String {
+        if self.pending {
+            return CHECKING_MATCHES.into();
+        }
+        if self.unavailable {
+            return MATCHES_NOT_READ.into();
+        }
         let mut text = format!("{} verified", self.verified);
         if self.this_session > 0 {
             text += &format!(" · {} verified this session", self.this_session);
@@ -419,6 +451,23 @@ impl VerificationCounts {
 }
 
 impl Game {
+    /// Which catalogue's match states this game's system, as last loaded, for
+    /// a page whose own check says the game is Verified now. The person's own
+    /// choice of system is said as that instead.
+    pub fn system_confirmed_note(&self) -> Option<String> {
+        let manual =
+            self.archive.platform_source.as_deref() == Some(archivefs_core::MANUAL_PLATFORM_SOURCE);
+        if manual || self.dat_proof_invalidated || self.verified_system.is_none() {
+            return None;
+        }
+        // "Generic Logiqx" names a file format, not a catalogue.
+        let catalogue = self
+            .dat_exact?
+            .filter(|name| !name.starts_with("Generic "))
+            .unwrap_or("a catalogue");
+        Some(format!("Confirmed by an exact match in {catalogue}"))
+    }
+
     /// The title for cards and headings. Never for a file name, a rename or a
     /// comparison with a stored title: those use `title`.
     pub fn shown_title(&self) -> String {
@@ -465,6 +514,7 @@ impl Game {
             attention,
             storage: None,
             screenscraper: None,
+            checks_pending: false,
             installed_unchecked: false,
             search,
         }
@@ -545,6 +595,8 @@ impl Game {
             "Rescan to finish checking"
         } else if self.identity_summary() == "Mismatch" {
             "Identity conflict · review evidence"
+        } else if self.checks_pending && !self.identified {
+            CHECKING_CATALOGUE
         } else if self.identified {
             "Identified · not yet checked for play"
         } else if self.platform != UNKNOWN_PLATFORM {
@@ -580,6 +632,9 @@ impl Game {
 
     /// DAT verification is independent of scan-time identification and launch readiness.
     pub fn dat_identity_summary(&self) -> &'static str {
+        if self.checks_pending {
+            return CHECKING;
+        }
         if self.dat_proof_invalidated {
             return "Re-check needed";
         }
@@ -655,6 +710,9 @@ impl Game {
         {
             return "Mismatch";
         }
+        if self.checks_pending && !self.identified {
+            return CHECKING_CATALOGUE;
+        }
         if self.dat_exact.is_some()
             || self.dat_state.is_some()
             || self.dat_proof_invalidated
@@ -725,6 +783,16 @@ pub(super) struct Library {
     pub attention: usize,
     pub sources: usize,
     pub load_ms: u128,
+    /// Games still arriving (a first part of the list): counts are "so far".
+    pub arriving: bool,
+    /// Saved catalogue results still being read (see [`Game::checks_pending`]).
+    pub pending_checks: bool,
+    /// The catalogue results could not be read for this list: no game is
+    /// verified by it, and none waits for it any longer.
+    pub results_failed: bool,
+    /// The saved ScreenScraper details could not be read: verification is
+    /// complete, only descriptions and pictures from it are left out.
+    pub details_unavailable: bool,
     pub scan_warning: Option<String>,
     pub verification: VerificationCounts,
     /// Informational scan detail (archive mounts read), not a warning.
@@ -774,6 +842,60 @@ pub(super) struct IdentityContext {
 }
 
 impl Library {
+    /// Games are still arriving: any count is "so far".
+    pub fn still_loading(&self) -> bool {
+        self.arriving
+    }
+
+    /// Saved catalogue (and storage) results are not in yet: such counts
+    /// read "Checking…", never 0, and nothing is verified yet.
+    pub fn checks_pending(&self) -> bool {
+        self.pending_checks
+    }
+
+    /// Everything is in: only now is a count of 0 final.
+    pub fn settled(&self) -> bool {
+        !self.still_loading() && !self.checks_pending()
+    }
+
+    /// The first part of a read: every game waits for its catalogue results.
+    /// The same games, by id, in the same order.
+    pub(super) fn same_games_as(&self, other: &Library) -> bool {
+        self.games.len() == other.games.len()
+            && self
+                .games
+                .iter()
+                .zip(&other.games)
+                .all(|(a, b)| a.archive.id == b.archive.id)
+    }
+    pub(super) fn mark_checks_pending(&mut self) {
+        self.pending_checks = true;
+        for game in &mut self.games {
+            game.checks_pending = true;
+        }
+    }
+
+    /// The rest of the read failed: nothing is verified, nothing waits.
+    pub(super) fn checks_failed(&mut self) {
+        self.checks_done();
+        self.results_failed = true;
+        self.verification = VerificationCounts::of(&self.games);
+        self.verification.unavailable = true;
+    }
+
+    /// Only part of the library loaded: catalogue results were not read.
+    pub fn results_failed(&self) -> bool {
+        self.results_failed
+    }
+
+    /// The catalogue results are in (applied by the rest of the read).
+    pub(super) fn checks_done(&mut self) {
+        self.pending_checks = false;
+        for game in &mut self.games {
+            game.checks_pending = false;
+        }
+    }
+
     pub fn new(archives: Vec<PersistedArchive>) -> Self {
         Self::with_history_retiring(archives, &[], None, |_| false)
     }
@@ -1696,6 +1818,7 @@ mod tests {
                         },
                     receipt:
                         archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                            undo: None,
                             provider: "ScreenScraper".into(),
                             provider_record_id: "fixture".into(),
                             retrieved_at_unix_seconds: 1,

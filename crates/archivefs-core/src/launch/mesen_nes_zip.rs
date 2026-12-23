@@ -508,7 +508,14 @@ pub fn mesen_nes_catalogue_evidence_at(
         .zip(archive_id)
         .and_then(|(db, id)| db.verified_dat_name_for_archive(id, &catalogues).ok());
     match verified {
-        Some(crate::database::VerifiedDatName::Usable { dat_source_id, .. }) => {
+        Some(crate::database::VerifiedDatName::Usable { dat_source_id, .. })
+            if !database
+                .as_ref()
+                .zip(archive_id)
+                .and_then(|(db, id)| db.library_dat_identity_for_item(id, &dat_source_id).ok())
+                .flatten()
+                .is_some_and(|saved| saved.person_choice.is_some()) =>
+        {
             MesenNesCatalogueEvidence {
                 library_verified: true,
                 headered_catalogue: catalogues

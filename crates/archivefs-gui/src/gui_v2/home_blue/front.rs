@@ -9,7 +9,7 @@ use std::sync::{
     Arc, Mutex,
     mpsc::{self, Receiver, TryRecvError},
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use archivefs_core::catalogue_health::{FolderFinding, FolderState};
 use eframe::egui::{self, Color32, CornerRadius, Rect, RichText, Sense, Stroke, pos2, vec2};
@@ -18,7 +18,7 @@ use super::super::{
     App,
     backend::SpawnWorkerThread as _,
     guidance::GuidanceCategory,
-    library::UNKNOWN_PLATFORM,
+    library::{CHECKING, UNKNOWN_PLATFORM},
     media_sources::Kind,
     nav_groups::{self, NavIcon, paint_icon},
     played_page::{Filter, did_not_start},
@@ -50,8 +50,6 @@ const TILE_MIN_WIDTH: f32 = 168.0;
 pub(super) const ACTIONS_WIDTH: f32 = 290.0;
 /// Page width from which Quick Actions stands beside the games.
 pub(super) const TWO_COLUMNS: f32 = 860.0;
-/// How old the play history may get while Home stays open.
-const HISTORY_REFRESH: Duration = Duration::from_secs(30);
 
 /// The Quick Actions, by sidebar entry, so a shortcut opens the same page as
 /// its sidebar row. The words are the design's.
@@ -477,7 +475,12 @@ impl App {
             },
             Figure {
                 label: "Verified",
-                value: library(self.library.verification.verified),
+                // Catalogue results still being read: no figure yet.
+                value: if self.loaded && self.library.checks_pending() {
+                    CHECKING.to_owned()
+                } else {
+                    library(self.library.verification.verified)
+                },
                 route: Route::Section(Section::Check),
             },
             Figure {
@@ -491,11 +494,11 @@ impl App {
             },
             Figure {
                 label: "Problems",
-                value: known(
-                    self.problem_summary
-                        .as_ref()
-                        .map(|summary| summary.attention_count()),
-                ),
+                value: match &self.problem_summary {
+                    _ if self.loaded && self.library.checks_pending() => CHECKING.to_owned(),
+                    Some(summary) if summary.checks_pending => CHECKING.to_owned(),
+                    summary => known(summary.as_ref().map(|summary| summary.attention_count())),
+                },
                 route: Route::Section(Section::Problems),
             },
         ]
@@ -622,14 +625,6 @@ impl App {
     fn home_card_row(&mut self, context: &egui::Context) -> Option<CardRow> {
         let library = self.library.clone();
         self.tools.save_continuity.poll(context);
-        let checked = egui::Id::new("v2_home_history_checked");
-        let last = context.data(|data| data.get_temp::<Instant>(checked));
-        if last.is_none_or(|at| at.elapsed() >= HISTORY_REFRESH) {
-            if last.is_some() && !self.tools.save_continuity.is_inert() {
-                self.tools.save_continuity.reload(context);
-            }
-            context.data_mut(|data| data.insert_temp(checked, Instant::now()));
-        }
         let retroarch = self
             .home_play_history(context)
             .map(|history| history.games())

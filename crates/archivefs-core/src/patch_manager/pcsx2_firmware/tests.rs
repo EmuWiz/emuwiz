@@ -716,9 +716,21 @@ fn bios_only_verification_matches_the_full_inspection() {
 /// A synthetic "BIOS" of the size PCSX2's own search accepts (4 MiB), made of
 /// bytes this test invents.
 fn big_bios(tag: u8) -> Vec<u8> {
-    (0..4 * 1024 * 1024u32)
+    let mut bytes: Vec<u8> = (0..4 * 1024 * 1024u32)
         .map(|i| (i as u8).wrapping_add(tag))
-        .collect()
+        .collect();
+    // What a PS2 BIOS ROM has: its table of 16-byte entries RESET, ROMDIR, ROMVER,
+    // then an empty one.
+    for (n, name) in [b"RESET".as_slice(), b"ROMDIR", b"ROMVER"]
+        .iter()
+        .enumerate()
+    {
+        let at = 0x100 + n * 16;
+        bytes[at..at + 16].fill(0);
+        bytes[at..at + name.len()].copy_from_slice(name);
+    }
+    bytes[0x100 + 3 * 16..0x100 + 4 * 16].fill(0);
+    bytes
 }
 
 fn write_ini(root: &std::path::Path, text: &str) {
@@ -1253,16 +1265,11 @@ fn a_bios_folder_that_does_not_answer_gives_up_instead_of_waiting() {
     // A FIFO as the folder's file would block a plain open; the folder itself
     // is local here, so this checks the contract the gate gives: a look that
     // returns `None` becomes `Unreadable`, never a hang.
-    use crate::bounded_paths::PathGate;
-    use crate::repair::duplicate_storage::StorageMap;
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
-    let table =
-        "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /net-bios-hang-test rw - nfs4 server:/x rw\n";
-    let gate = PathGate::with(
-        StorageMap::from_mountinfo(table),
-        Duration::from_millis(100),
-        Duration::from_secs(5),
+    let gate = super::bounded::BoundedGate::with_limits(
+        Duration::from_millis(300),
+        Duration::from_secs(1),
     );
     let (_keep, held) = channel::<()>();
     let started = Instant::now();
@@ -2227,5 +2234,173 @@ fn details_name_how_many_odd_links_are_not_opened_one_by_one() {
         details.contains("1 of them has a name a sandbox grant cannot carry"),
         "{details}"
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_file_of_the_right_size_without_the_bios_marker_is_not_a_bios_pcsx2_can_pick() {
+    let root = fixture_root("no-marker");
+    let folder = root.join("bios");
+    // Right size, no ROMDIR/ROMVER: not a BIOS.
+    write_bios(&folder, "photo.bin", &vec![7u8; 4 * 1024 * 1024]);
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &[]);
+    assert!(
+        matches!(selection.outcome, Pcsx2BiosVerificationOutcome::Missing),
+        "{selection:?}"
+    );
+    assert!(!selection.picks_itself);
+    // The same size WITH the marker is what PCSX2 may pick, unverified.
+    write_bios(&folder, "photo.bin", &big_bios(3));
+    let selection = answer(&profile, &[]);
+    assert!(selection.picks_itself, "{selection:?}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_healthy_bios_is_answered_and_offered_while_three_permission_places_hang() {
+    use super::bounded::{BoundedGate, Class};
+    let root = fixture_root("three-dead-places");
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    let folder = root.join("shared-bios");
+    write_bios(&folder, "x.bin", BIOS_BYTES);
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = x.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&profile_root);
+    let started = std::time::Instant::now();
+    let selection = selected(&profile, &[record_for("synthetic", BIOS_BYTES)]);
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Verified(_)
+    ));
+    // Every permission-rule question goes to three places that never answer.
+    let dead = BoundedGate::with_limits_for(
+        Class::Probe,
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_millis(400),
+    );
+    let access = move |_: &std::path::Path| {
+        for place in ["/mnt/t/dead-a", "/mnt/t/dead-b", "/mnt/t/dead-c"] {
+            let _ = dead.ask(std::path::Path::new(place), || {
+                std::thread::sleep(std::time::Duration::from_secs(3))
+            });
+        }
+        FlatpakAccess::None
+    };
+    // Play is offered (the grants are made), the BIOS file is among them.
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &access).expect("grants");
+    assert!(!grants.is_empty(), "{grants:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn many_bios_sized_files_without_the_marker_are_not_confirmed_and_play_stays_offered() {
+    let root = fixture_root("many-no-marker");
+    let folder = root.join("bios");
+    fs::create_dir_all(&folder).unwrap();
+    for n in 0..17 {
+        // Sparse files of BIOS size; the marker is looked for in their first bytes only.
+        let file = fs::File::create(folder.join(format!("f{n}.bin"))).unwrap();
+        file.set_len(4 * 1024 * 1024).unwrap();
+    }
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &[]);
+    assert!(
+        selection.picks_itself,
+        "Play stays offered, with the warning: {selection:?}"
+    );
+    let (_, details) = selection.choice_words().unwrap();
+    assert!(
+        details.contains("could not confirm a BIOS there"),
+        "{details}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_bios_marker_follows_pcsx2s_own_table_walk() {
+    let root = fixture_root("marker-walk");
+    let table = |at: usize, names: &[&[u8]]| {
+        let mut bytes = vec![0xAAu8; 4 * 1024 * 1024];
+        for (n, name) in names.iter().enumerate() {
+            let start = at + n * 16;
+            bytes[start..start + 16].fill(0);
+            bytes[start..start + name.len()].copy_from_slice(name);
+        }
+        bytes[at + names.len() * 16..at + names.len() * 16 + 16].fill(0);
+        bytes
+    };
+    let check = |name: &str, bytes: Vec<u8>| {
+        let path = write_bios(&root, name, &bytes);
+        super::has_ps2_bios_marker(&path) == super::BiosMarker::Found
+    };
+    // RESET far in (the owner's real files have it at 10112 at most) still counts.
+    assert!(check(
+        "late.bin",
+        table(10112, &[b"RESET", b"ROMDIR", b"EXTINFO", b"ROMVER"])
+    ));
+    assert!(check(
+        "later.bin",
+        table(3 * 1024 * 1024, &[b"RESET", b"ROMVER"])
+    ));
+    // No RESET, or no ROMVER before the empty entry, or the names only as text.
+    assert!(!check("noreset.bin", table(256, &[b"ROMDIR", b"ROMVER"])));
+    assert!(!check("nover.bin", table(256, &[b"RESET", b"ROMDIR"])));
+    let mut text = vec![0xAAu8; 4 * 1024 * 1024];
+    text[5..11].copy_from_slice(b"ROMDIR");
+    text[40..46].copy_from_slice(b"ROMVER");
+    assert!(!check("text.bin", text));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_unknown_not_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = fixture_root("marker-unreadable");
+    let path = write_bios(&root, "locked.bin", &big_bios(1));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    // (A superuser can read it anyway; then it is simply found.)
+    let readable = fs::File::open(&path).is_ok();
+    let marker = super::has_ps2_bios_marker(&path);
+    if readable {
+        assert_eq!(marker, super::BiosMarker::Found);
+    } else {
+        assert_eq!(marker, super::BiosMarker::Unreadable);
+        let selection =
+            select_in_folder_with(&super::bounded::BoundedGate::new(), &root, None, &[]);
+        assert!(
+            matches!(
+                selection.outcome,
+                Pcsx2BiosVerificationOutcome::Unreadable { .. }
+            ),
+            "{:?}",
+            selection.outcome
+        );
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     fs::remove_dir_all(root).unwrap();
 }

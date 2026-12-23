@@ -45,8 +45,9 @@ use super::pcsx2_local::{
     Pcsx2BiosVerification, Pcsx2Config, Pcsx2GameInspection, Pcsx2GameRequest, Pcsx2Profile,
     inspect_pcsx2_config, inspect_pcsx2_game, pcsx2_bios_folder, pcsx2_global_config_path,
 };
-use crate::bounded_paths::PathGate;
+use bounded::BoundedGate;
 
+pub(crate) mod bounded;
 mod flatpak_access;
 pub use flatpak_access::{
     FlatpakAccess, flatpak_access_checker, flatpak_app_id_of, flatpak_existing_access,
@@ -260,6 +261,72 @@ fn configured_bios_filename(global_config: &Pcsx2Config) -> Option<&str> {
 const PCSX2_MIN_BIOS_BYTES: u64 = 4 * 1024 * 1024;
 const PCSX2_MAX_BIOS_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_FALLBACK_ENTRIES: usize = 2048;
+/// How many BIOS-sized files are looked at, one after the other, for the PS2
+/// BIOS marker; the first one that has it is enough.
+const MARKER_LOOK_LIMIT: usize = 16;
+/// Whether a file's content is what PCSX2 itself reads as a PS2 BIOS: the
+/// table of parts has a `RESET` entry (searched for in 16-byte entries, at most
+/// 512 * 1024 of them, i.e. up to the 8 MiB BIOS limit) followed by entries up
+/// to an empty one that include `ROMVER`. This follows PCSX2's own
+/// `LoadBiosVersion` in `pcsx2/ps2/BiosTools.cpp` (read from its master source
+/// on 2026-12-23; the installed version is not probed). On the owner's real
+/// BIOS folder 77 of 79 BIOS-sized files have it within the first 32 KiB, none
+/// only further in. A real BIOS is found at once; only a file that is not a BIOS
+/// is read to the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BiosMarker {
+    Found,
+    Absent,
+    /// The file could not be opened or read: nothing is known about it.
+    Unreadable,
+}
+
+fn has_ps2_bios_marker(path: &Path) -> BiosMarker {
+    use std::io::{BufReader, ErrorKind, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+    const RESET: &[u8; 10] = b"RESET\0\0\0\0\0";
+    const ROMVER: &[u8; 10] = b"ROMVER\0\0\0\0";
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        return BiosMarker::Unreadable;
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(PCSX2_MAX_BIOS_BYTES));
+    let mut entry = [0u8; 16];
+    // A file that ends is simply not a BIOS; any other failure is unknown.
+    let mut next = |entry: &mut [u8; 16]| match reader.read_exact(entry) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Err(BiosMarker::Absent),
+        Err(_) => Err(BiosMarker::Unreadable),
+    };
+    let mut found_reset = false;
+    for _ in 0..512 * 1024 {
+        if let Err(result) = next(&mut entry) {
+            return result;
+        }
+        if &entry[..10] == RESET {
+            found_reset = true;
+            break;
+        }
+    }
+    if !found_reset {
+        return BiosMarker::Absent;
+    }
+    // The entries from RESET on, until one with an empty name.
+    loop {
+        if entry[0] == 0 {
+            return BiosMarker::Absent;
+        }
+        if &entry[..10] == ROMVER {
+            return BiosMarker::Found;
+        }
+        if let Err(result) = next(&mut entry) {
+            return result;
+        }
+    }
+}
 fn fallback_choice(
     bios_root: &Path,
     evidence: &[FirmwareIdentityRecord],
@@ -326,6 +393,37 @@ fn fallback_choice_inner(
                 candidates.push(path);
             }
         }
+    }
+    // Right size, but is it a BIOS? The first few are looked at; the first with
+    // the PS2 BIOS marker is enough to say PCSX2 can pick one.
+    let looked_at = candidates.len().min(MARKER_LOOK_LIMIT);
+    // Stops at the first file that has the marker; the rest are not read.
+    let mut marks = Vec::new();
+    for candidate in &candidates[..looked_at] {
+        let mark = has_ps2_bios_marker(candidate);
+        marks.push(mark);
+        if mark == BiosMarker::Found {
+            break;
+        }
+    }
+    let confirmed = marks.contains(&BiosMarker::Found);
+    if !confirmed && marks.contains(&BiosMarker::Unreadable) {
+        // Not "no BIOS": a file that could not be read says nothing.
+        return Pcsx2BiosVerificationOutcome::Unreadable {
+            detail: "a file in the BIOS folder could not be read, so EmuWiz could not check whether it is a BIOS".into(),
+        };
+    }
+    if !confirmed && !candidates.is_empty() {
+        if candidates.len() <= MARKER_LOOK_LIMIT {
+            // Every one of them was looked at: none is a BIOS.
+            return Pcsx2BiosVerificationOutcome::Missing;
+        }
+        return Pcsx2BiosVerificationOutcome::Ambiguous {
+            detail: format!(
+                "EmuWiz could not confirm a BIOS there (none of the first {MARKER_LOOK_LIMIT} of its {} files of BIOS size has the PS2 BIOS marker)",
+                candidates.len()
+            ),
+        };
     }
     match candidates.as_slice() {
         [] => Pcsx2BiosVerificationOutcome::Missing,
@@ -529,7 +627,7 @@ impl Pcsx2BiosSelection {
         if !self.picks_itself {
             return;
         }
-        let gate = PathGate::new();
+        let gate = BoundedGate::new();
         let folder = self.folder.clone();
         let real = gate
             .ask(&lexical_normal(&folder), {
@@ -722,18 +820,18 @@ fn effective_bios_name(global: &Pcsx2Config, per_game: Option<&Pcsx2Config>) -> 
 }
 
 /// Resolves and verifies the BIOS PCSX2 would load from `bios_root`, waiting on
-/// the storage only as long as [`PathGate`] allows: a BIOS folder on a share
+/// the storage only as long as [`BoundedGate`] allows: a BIOS folder on a share
 /// that does not answer gives `Unreadable`, never a hang.
 fn select_in_folder(
     bios_root: &Path,
     configured: Option<String>,
     evidence: &[FirmwareIdentityRecord],
 ) -> Pcsx2BiosSelection {
-    select_in_folder_with(&PathGate::new(), bios_root, configured, evidence)
+    select_in_folder_with(&BoundedGate::new(), bios_root, configured, evidence)
 }
 
 fn select_in_folder_with(
-    gate: &PathGate,
+    gate: &BoundedGate,
     bios_root: &Path,
     configured: Option<String>,
     evidence: &[FirmwareIdentityRecord],
@@ -746,7 +844,7 @@ fn select_in_folder_with(
     });
     let resolved = answered.unwrap_or_else(|| Resolved {
         outcome: Pcsx2BiosVerificationOutcome::Unreadable {
-            detail: "the storage holding the BIOS folder did not answer in time".to_string(),
+            detail: "a drive did not answer in time, so EmuWiz could not check the BIOS; it will look again in a moment".to_string(),
         },
         fallback: false,
         picks_itself: false,
@@ -887,7 +985,7 @@ impl LinkTargets {
 /// Reads the folder (behind the gate, no link followed), then asks about each
 /// target's own folder behind the gate too: a link to a hanging drive costs one
 /// refused look, never a wait. `None` when the folder itself did not answer.
-fn resolve_link_targets(gate: &PathGate, folder: &Path) -> Option<LinkTargets> {
+fn resolve_link_targets(gate: &BoundedGate, folder: &Path) -> Option<LinkTargets> {
     let listed = folder.to_path_buf();
     let (direct, links) = gate.ask(&lexical_normal(folder), move || {
         let mut direct = 0usize;
@@ -1047,7 +1145,7 @@ fn home_private_folder(
 
 /// [`home_private_folder`] for the real home and the real `user-dirs.dirs`,
 /// links followed through the path gate.
-fn is_home_private(gate: &PathGate, folder: &Path) -> bool {
+fn is_home_private(gate: &BoundedGate, folder: &Path) -> bool {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return false;
     };
@@ -1170,7 +1268,9 @@ pub fn pcsx2_bios_read_grants_with(
                 .as_ref()
                 .is_some_and(|own| path.starts_with(own))
     };
-    let gate = PathGate::new();
+    let gate = BoundedGate::new();
+    // Places only the permission rules mention have their own time and list.
+    let entries_gate = BoundedGate::for_entries();
     let did_not_answer = |what: &Path| {
         format!(
             "the BIOS {} could not be located for the sandbox (the storage did not answer or the link is broken)",
@@ -1250,7 +1350,7 @@ pub fn pcsx2_bios_read_grants_with(
                     .ask(target, move || bios_folder_grant_is_safe(&checked))
                     .and_then(Result::ok)
                     .is_some()
-                    && !is_home_private(&gate, target);
+                    && !is_home_private(&entries_gate, target);
                 if opened < PCSX2_BIOS_FOLDER_GRANT_LIMIT && safe {
                     opened += 1;
                     if !grants.contains(target) {
@@ -1398,7 +1498,7 @@ pub fn pcsx2_bios_read_only_note_with(
     // The folder's real place is looked up through the gate: a share that does
     // not answer gives no note, never a wait.
     let looked = selection.folder.clone();
-    let folder = PathGate::new().ask(&lexical_normal(&selection.folder), move || {
+    let folder = BoundedGate::new().ask(&lexical_normal(&selection.folder), move || {
         fs::canonicalize(&looked).unwrap_or(looked)
     })?;
     let own = fs::canonicalize(&own).unwrap_or(own);

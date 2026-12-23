@@ -185,13 +185,18 @@ mod journal_recovery;
 #[path = "database/journal_recovery_tests.rs"]
 mod journal_recovery_tests;
 mod journal_state;
+mod library_file;
+#[cfg(test)]
+pub(crate) use journal_recovery::mark_half_undone;
 pub use journal_recovery::{
-    InterruptedWrite, JournalRecoveryReceipt, JournalRecoveryState, JournalRecoveryUndo,
-    PreservedFile, UNDO_REFUSED_CHANGED_SINCE_REPAIR, apply_journal_recovery,
-    changed_since_journal_recovery, interrupted_write, journal_recoveries,
-    library_database_open_by, prepare_journal_recovery, read_journal_recovery_receipt,
-    undo_journal_recovery,
+    InterruptedWrite, JournalRecoveryCheck, JournalRecoveryReceipt, JournalRecoveryState,
+    JournalRecoveryUndo, PlacedFile, PreservedFile, RECOVERY_NEEDS_ROOM, UNDO_COPY_DAMAGED,
+    UNDO_NEEDS_ROOM, UNDO_REFUSED_CHANGED_SINCE_REPAIR, apply_journal_recovery,
+    changed_since_journal_recovery, check_journal_recovery, cut_off_journal_recovery,
+    interrupted_write, journal_recoveries, library_database_open_by, own_processes_not_inspectable,
+    prepare_journal_recovery, read_journal_recovery_receipt, undo_journal_recovery,
 };
+pub use library_file::{LibraryFile, LibraryFilesystem, LibraryReplacement};
 #[cfg(test)]
 #[path = "database/migration_protection_tests.rs"]
 mod migration_protection_tests;
@@ -1738,8 +1743,7 @@ impl Database {
         let path = path.as_ref();
         fs::symlink_metadata(path)
             .map_err(|error| ArchiveFsError::io(path.to_path_buf(), error))?;
-        let _lock =
-            backup_ownership::UpgradeLock::acquire_existing_waiting(path, Duration::from_secs(10))?;
+        let _lock = wait_for_upgrade_lock(path)?;
         if !matches!(
             classify_existing_database(path, MIGRATIONS)?,
             ExistingDatabase::Current
@@ -2333,6 +2337,36 @@ fn open_existing_current(path: &Path, migrations: &[Migration]) -> Result<Databa
     })
 }
 
+/// Waits (at most ten seconds) for a creator or upgrader of an existing
+/// library. The check and repair of a library whose last change was cut off
+/// hold the same lock for as long as copying it takes, and the library cannot
+/// be opened until that repair anyway: a journal that lies there unchanged
+/// with no writer is refused at once instead of being waited for.
+fn wait_for_upgrade_lock(path: &Path) -> Result<Option<backup_ownership::UpgradeLock>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut journal_seen = None;
+    loop {
+        let refused = match backup_ownership::UpgradeLock::acquire_existing_waiting(
+            path,
+            Duration::from_millis(100),
+        ) {
+            Ok(lock) => return Ok(lock),
+            Err(error) if error.to_string().contains(backup_ownership::STILL_RUNNING) => error,
+            Err(error) => return Err(error),
+        };
+        // A creator commits several times and between two commits its journal
+        // can look abandoned for a moment, so it must be the same one twice.
+        let journal = journal_state::abandoned_journal(path);
+        if journal.is_some() && journal == journal_seen {
+            journal_state::require_inert_rollback_journal(path)?;
+        }
+        journal_seen = journal;
+        if Instant::now() >= deadline {
+            return Err(refused);
+        }
+    }
+}
+
 fn open_or_create_with_migrations(path: &Path, migrations: &[Migration]) -> Result<Database> {
     let mut existing_lock = None;
     match fs::symlink_metadata(path) {
@@ -2340,10 +2374,7 @@ fn open_or_create_with_migrations(path: &Path, migrations: &[Migration]) -> Resu
             // A creator publishes intermediate per-migration commits while
             // holding this lock. Wait before classifying that visible file;
             // otherwise a fresh library can look like an outdated one.
-            existing_lock = backup_ownership::UpgradeLock::acquire_existing_waiting(
-                path,
-                Duration::from_secs(10),
-            )?;
+            existing_lock = wait_for_upgrade_lock(path)?;
             if matches!(
                 classify_existing_database(path, migrations)?,
                 ExistingDatabase::Current
@@ -3275,6 +3306,18 @@ pub fn diagnose_database(path: impl AsRef<Path>) -> DatabaseHealthReport {
         return report;
     }
 
+    // It would read as whole without its journal, which it is not.
+    if let Err(error) = journal_recovery::refuse_half_undone(path) {
+        report.open_outcome = DatabaseOpenOutcome::Failed;
+        report.diagnostics.push(diagnostic(
+            DatabaseDiagnosticCode::RollbackRecoveryRequired,
+            DatabaseDiagnosticSeverity::Error,
+            error.to_string(),
+            None,
+        ));
+        return report;
+    }
+
     let connection = match Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -3528,6 +3571,7 @@ fn open_connection(path: &Path) -> Result<Connection> {
 }
 
 fn open_connection_with(path: &Path, create: bool) -> Result<Connection> {
+    journal_recovery::refuse_half_undone(path)?;
     let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
@@ -3552,7 +3596,10 @@ fn open_connection_with(path: &Path, create: bool) -> Result<Connection> {
     Ok(connection)
 }
 
-fn open_read_only_connection(path: &Path) -> Result<Connection> {
+/// Every read of the library outside [`Database`] opens it here: a library
+/// that an undo left without its journal is refused.
+pub(crate) fn open_read_only_connection(path: &Path) -> Result<Connection> {
+    journal_recovery::refuse_half_undone(path)?;
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -4814,6 +4861,12 @@ fn busy_message(context: &str, error: &rusqlite::Error) -> Option<String> {
         })
 }
 
+/// Whether `message` is the sentence of [`busy_message`]: another task is
+/// saving, and the same read works again in a moment.
+pub fn says_library_is_busy(message: &str) -> bool {
+    message.contains("your library is busy right now") || message.contains("database is locked")
+}
+
 fn db_error(context: &str, error: rusqlite::Error) -> ArchiveFsError {
     if let Some(message) = busy_message(context, &error) {
         return ArchiveFsError::Database(message);
@@ -4984,6 +5037,15 @@ fn enrichment_source(
     }
 }
 
+/// What a title choice was read from (see `Database::read_for_title_choice`).
+#[derive(Debug, Clone)]
+pub(crate) struct TitleChoiceRead {
+    catalogue_sha256: Option<String>,
+    matched_algorithm: Option<String>,
+    matched_value: Option<String>,
+    rom_name: Option<String>,
+}
+
 /// What [`Database::persist_library_dat_identity`] did with one per-item DAT
 /// identity result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5101,10 +5163,93 @@ fn persist_library_dat_identity_row(
     persisted: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
     now: &str,
 ) -> Result<LibraryDatIdentityPersistOutcome> {
+    persist_library_dat_identity_row_as(conn, archive_id, persisted, now, false)
+}
+
+/// [`persist_library_dat_identity_row`], where `own_choice` is true only for the
+/// person's own choice of title or its Undo. Every automatic save leaves a
+/// person's choice of title in place when it finds the same bytes under the
+/// same entries again.
+fn persist_library_dat_identity_row_as(
+    conn: &Connection,
+    archive_id: i64,
+    persisted: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    now: &str,
+    own_choice: bool,
+) -> Result<LibraryDatIdentityPersistOutcome> {
     use crate::dat::library_identity_summary::DatAuditCompleteness;
 
     let source_id = persisted.source.source_id.clone();
     let existing = library_dat_identity_for_item_conn(conn, archive_id, &source_id)?;
+
+    // The same bytes under the entries a person chose from: their title stays,
+    // but the row must also carry what this check proved (catalogue digest and
+    // revision, audited file, hashes), or it would be judged stale for good.
+    // The ambiguous result goes to history, which is what Undo restores.
+    let kept_choice;
+    let mut persisted = persisted;
+    if !own_choice
+        && let Some(prior) = existing.as_ref()
+        && let Some(choice) = prior.person_choice.as_ref()
+        && prior.keeps_choice_over(persisted)
+    {
+        let stale: bool = conn
+            .query_row(
+                "SELECT revision_marked_stale FROM library_dat_identities \
+                 WHERE archive_id = ?1 AND dat_source_id = ?2",
+                params![archive_id, source_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to read a chosen result's stale mark", error))?
+            .unwrap_or(false);
+        let nothing_new = !stale
+            && prior.source.catalogue_sha256 == persisted.source.catalogue_sha256
+            && prior.source.source_revision == persisted.source.source_revision
+            && prior.audit_file == persisted.audit_file
+            && prior.audited_hashes == persisted.audited_hashes;
+        if nothing_new {
+            return Ok(LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult);
+        }
+        let Ok(mut chosen) = persisted.with_title_chosen(&choice.title, &choice.chosen_at) else {
+            return Ok(LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult);
+        };
+        // The file name found when the person chose stays with their choice,
+        // but only while the catalogue is the very one it was read from: a
+        // newer catalogue may spell it differently, and a wrong name would
+        // count as verified. Until it is read again the name is missing.
+        if chosen.canonical.canonical_rom_name.is_none()
+            && prior.source.catalogue_sha256 == persisted.source.catalogue_sha256
+        {
+            chosen.canonical.canonical_rom_name = prior.canonical.canonical_rom_name.clone();
+        }
+        let ambiguous_facts = serde_json::to_vec(persisted).map_err(|error| {
+            ArchiveFsError::Database(format!("failed to serialize library DAT identity: {error}"))
+        })?;
+        conn.execute(
+            "INSERT INTO library_dat_identity_history \
+             (archive_id, archive_path, dat_source_id, verification_state, completeness, audited_at, \
+              revision_marked_stale, facts_json, row_created_at, row_updated_at, replaced_at, replaced_by_state) \
+             VALUES (?1, (SELECT absolute_path_cached FROM archives WHERE id = ?1), ?2, \
+                     'ambiguous_multiple_candidates', ?3, ?4, 0, ?5, ?6, ?6, ?6, 'verified_single_match')",
+            params![
+                archive_id,
+                source_id,
+                match persisted.completeness {
+                    crate::dat::library_identity_summary::DatAuditCompleteness::Exhaustive =>
+                        "exhaustive",
+                    crate::dat::library_identity_summary::DatAuditCompleteness::Partial =>
+                        "partial",
+                },
+                persisted.audited_at,
+                ambiguous_facts,
+                now,
+            ],
+        )
+        .map_err(|error| db_error("failed to keep the result a choice was made from", error))?;
+        kept_choice = chosen;
+        persisted = &kept_choice;
+    }
 
     if persisted.completeness == DatAuditCompleteness::Partial
         && !persisted.carries_identity()
@@ -9088,7 +9233,7 @@ impl Database {
         archive_id: i64,
         values: &crate::screenscraper_enrichment::AcceptedScreenScraperMetadata,
         receipt: &crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
-    ) -> Result<()> {
+    ) -> Result<crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt> {
         self.apply_screenscraper_enrichment_checked(archive_id, None, None, values, receipt)
     }
 
@@ -9117,7 +9262,7 @@ impl Database {
         prior_receipt: Option<&crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt>,
         values: &crate::screenscraper_enrichment::AcceptedScreenScraperMetadata,
         receipt: &crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
-    ) -> Result<()> {
+    ) -> Result<crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt> {
         self.apply_screenscraper_enrichment_checked(
             expected.id,
             Some(expected),
@@ -9137,7 +9282,7 @@ impl Database {
         )>,
         values: &crate::screenscraper_enrichment::AcceptedScreenScraperMetadata,
         receipt: &crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
-    ) -> Result<()> {
+    ) -> Result<crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt> {
         if receipt.provider != "ScreenScraper" {
             return Err(ArchiveFsError::Database(
                 "metadata enrichment receipt has an unexpected provider".to_string(),
@@ -9145,9 +9290,6 @@ impl Database {
         }
         let values_json = serde_json::to_vec(values).map_err(|error| {
             ArchiveFsError::Database(format!("failed to encode ScreenScraper metadata: {error}"))
-        })?;
-        let receipt_json = serde_json::to_vec(receipt).map_err(|error| {
-            ArchiveFsError::Database(format!("failed to encode ScreenScraper receipt: {error}"))
         })?;
         let now = now_utc_string();
         let transaction = self.connection.savepoint().map_err(|error| {
@@ -9193,15 +9335,15 @@ impl Database {
                 ));
             }
         }
+        let current: Option<(Vec<u8>, Vec<u8>)> = transaction
+            .query_row(
+                "SELECT values_json, receipt_json FROM screenscraper_enrichments WHERE archive_id = ?1",
+                [archive_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to validate previous enrichment", error))?;
         if let Some((prior_values, prior_receipt)) = prior {
-            let current: Option<(Vec<u8>, Vec<u8>)> = transaction
-                .query_row(
-                    "SELECT values_json, receipt_json FROM screenscraper_enrichments WHERE archive_id = ?1",
-                    [archive_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|error| db_error("failed to validate previous enrichment", error))?;
             let expected = prior_values
                 .zip(prior_receipt)
                 .map(|(values, receipt)| {
@@ -9227,6 +9369,33 @@ impl Database {
                 ));
             }
         }
+        // The row this apply replaces, kept inside the new receipt so Undo can
+        // put it back exactly (one step: its own earlier undo is not nested).
+        let previous = current.as_ref().and_then(|(values, receipt)| {
+            let values = serde_json::from_slice::<
+                crate::screenscraper_enrichment::AcceptedScreenScraperMetadata,
+            >(values)
+            .ok()?;
+            let mut receipt = serde_json::from_slice::<
+                crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+            >(receipt)
+            .ok()?;
+            receipt.undo = None;
+            Some((values, Box::new(receipt)))
+        });
+        // An unreadable earlier row cannot be restored, so then this apply
+        // offers no Undo rather than a wrong one.
+        let mut stored = receipt.clone();
+        stored.undo = (current.is_none() || previous.is_some()).then(|| {
+            Box::new(crate::screenscraper_enrichment::EnrichmentUndo {
+                applied_values: values.clone(),
+                previous_values: previous.as_ref().map(|(values, _)| values.clone()),
+                previous_receipt: previous.map(|(_, receipt)| receipt),
+            })
+        });
+        let receipt_json = serde_json::to_vec(&stored).map_err(|error| {
+            ArchiveFsError::Database(format!("failed to encode ScreenScraper receipt: {error}"))
+        })?;
         transaction
             .execute(
                 "INSERT INTO screenscraper_enrichments \
@@ -9239,6 +9408,119 @@ impl Database {
         transaction
             .commit()
             .map_err(|error| db_error("failed to commit ScreenScraper enrichment", error))?;
+        Ok(stored)
+    }
+
+    /// Undo for several games (one batch): each game is its own transaction, so
+    /// a game that cannot be undone is refused with its sentence and the rest
+    /// still are. Returns one result per id, in order.
+    ///
+    /// Each entry carries the receipt its Apply returned: a game whose stored
+    /// receipt is any other (a newer Apply, or an Undo, happened since) is left
+    /// exactly as it is.
+    pub fn undo_screenscraper_enrichments(
+        &mut self,
+        applied: &[(
+            i64,
+            crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+        )],
+    ) -> Vec<(i64, std::result::Result<(), String>)> {
+        applied
+            .iter()
+            .map(|(id, receipt)| {
+                let result = self
+                    .undo_screenscraper_enrichment(*id, receipt)
+                    .map_err(|error| {
+                        let text = error.to_string();
+                        text.strip_prefix("database error: ")
+                            .unwrap_or(&text)
+                            .to_string()
+                    });
+                (*id, result)
+            })
+            .collect()
+    }
+
+    /// Puts back, exactly, what the Apply that produced `expected` replaced.
+    /// `expected` is the receipt that Apply returned (or the one on screen):
+    /// refused with a plain sentence, in the same transaction, when the stored
+    /// receipt is any other, when that Apply cannot be undone, or when the
+    /// stored metadata is no longer what it wrote. Works after a restart: it
+    /// reads only the stored row.
+    pub fn undo_screenscraper_enrichment(
+        &mut self,
+        archive_id: i64,
+        expected: &crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+    ) -> Result<()> {
+        use crate::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
+        };
+        let transaction = self
+            .connection
+            .savepoint()
+            .map_err(|error| db_error("failed to start ScreenScraper undo transaction", error))?;
+        let current: Option<(Vec<u8>, Vec<u8>)> = transaction
+            .query_row(
+                "SELECT values_json, receipt_json FROM screenscraper_enrichments WHERE archive_id = ?1",
+                [archive_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to read the stored metadata for undo", error))?;
+        let refuse = |text: &str| ArchiveFsError::Database(text.to_string());
+        let Some((values_json, receipt_json)) = current else {
+            return Err(refuse(
+                "There is no earlier step to go back to for this game.",
+            ));
+        };
+        let values: AcceptedScreenScraperMetadata = serde_json::from_slice(&values_json)
+            .map_err(|_| refuse("The stored metadata could not be read, so nothing was undone."))?;
+        let receipt: ScreenScraperEnrichmentReceipt = serde_json::from_slice(&receipt_json)
+            .map_err(|_| refuse("The stored metadata could not be read, so nothing was undone."))?;
+        // Compared decoded, not as bytes: a row written by an older version, or
+        // read and encoded again, is the same receipt when nothing changed.
+        if receipt != *expected {
+            return Err(refuse(
+                "This is no longer the change you are undoing (it was undone, or a newer change was made), so nothing was undone.",
+            ));
+        }
+        let Some(undo) = receipt.undo else {
+            return Err(refuse(
+                "This metadata was applied before Undo existed, so it cannot be undone here.",
+            ));
+        };
+        if undo.applied_values != values {
+            return Err(refuse(
+                "The metadata has changed since that Apply, so nothing was undone.",
+            ));
+        }
+        match (undo.previous_values, undo.previous_receipt) {
+            (Some(previous_values), Some(previous_receipt)) => {
+                let values_json = serde_json::to_vec(&previous_values).map_err(|error| {
+                    ArchiveFsError::Database(format!("failed to encode metadata: {error}"))
+                })?;
+                let receipt_json = serde_json::to_vec(&*previous_receipt).map_err(|error| {
+                    ArchiveFsError::Database(format!("failed to encode receipt: {error}"))
+                })?;
+                transaction
+                    .execute(
+                        "UPDATE screenscraper_enrichments SET values_json = ?2, receipt_json = ?3, updated_at = ?4 WHERE archive_id = ?1",
+                        params![archive_id, values_json, receipt_json, now_utc_string()],
+                    )
+                    .map_err(|error| db_error("failed to restore the earlier metadata", error))?;
+            }
+            _ => {
+                transaction
+                    .execute(
+                        "DELETE FROM screenscraper_enrichments WHERE archive_id = ?1",
+                        [archive_id],
+                    )
+                    .map_err(|error| db_error("failed to remove the applied metadata", error))?;
+            }
+        }
+        transaction
+            .commit()
+            .map_err(|error| db_error("failed to commit the undo", error))?;
         Ok(())
     }
 
@@ -9312,6 +9594,151 @@ impl Database {
             db_error("failed to commit library DAT identity transaction", error)
         })?;
         Ok(outcome)
+    }
+
+    /// Saves the person's choice of title for a file whose exact bytes match
+    /// several catalogue entries (see [`crate::dat::title_choice`]). The result
+    /// it replaces is kept in history in the same transaction, so
+    /// [`Self::undo_library_dat_title_choice`] can put it back. Nothing but
+    /// this one saved result changes; no file is touched.
+    pub fn choose_library_dat_title(
+        &mut self,
+        archive_id: i64,
+        dat_source_id: &str,
+        title: &str,
+    ) -> Result<()> {
+        // The catalogue's own file name for this title is read before the
+        // write lock is taken (it parses the catalogue file).
+        let read = self.read_for_title_choice(archive_id, dat_source_id, title)?;
+        self.commit_title_choice(archive_id, dat_source_id, title, read)
+    }
+
+    /// What a choice is made from: the saved row as first read, and the
+    /// catalogue's own file name for the title found from that very row.
+    pub(crate) fn read_for_title_choice(
+        &self,
+        archive_id: i64,
+        dat_source_id: &str,
+        title: &str,
+    ) -> Result<TitleChoiceRead> {
+        let saved =
+            library_dat_identity_for_item_conn(&self.connection, archive_id, dat_source_id)?
+                .ok_or_else(|| {
+                    ArchiveFsError::Database("This game has no saved check to choose from.".into())
+                })?;
+        let rom_name = crate::dat::title_choice::catalogue_rom_name_for(&saved, title);
+        Ok(TitleChoiceRead {
+            catalogue_sha256: saved.source.catalogue_sha256.clone(),
+            matched_algorithm: saved.hash_evidence.matched_algorithm.clone(),
+            matched_value: saved.hash_evidence.matched_value.clone(),
+            rom_name,
+        })
+    }
+
+    /// Writes the choice, only if the row is still the one the file name was
+    /// read for; otherwise the name could belong to another check.
+    pub(crate) fn commit_title_choice(
+        &mut self,
+        archive_id: i64,
+        dat_source_id: &str,
+        title: &str,
+        read: TitleChoiceRead,
+    ) -> Result<()> {
+        let now = now_utc_string();
+        let rom_name = read.rom_name.clone();
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| db_error("failed to start title choice transaction", error))?;
+        let existing = library_dat_identity_for_item_conn(&tx, archive_id, dat_source_id)?
+            .ok_or_else(|| {
+                ArchiveFsError::Database("This game has no saved check to choose from.".into())
+            })?;
+        if existing.source.catalogue_sha256 != read.catalogue_sha256
+            || existing.hash_evidence.matched_algorithm != read.matched_algorithm
+            || existing.hash_evidence.matched_value != read.matched_value
+        {
+            return Err(ArchiveFsError::Database(
+                "The check changed, look again.".into(),
+            ));
+        }
+        let mut chosen = existing
+            .with_title_chosen(title, &now)
+            .map_err(|refusal| ArchiveFsError::Database(refusal.message().to_string()))?;
+        if chosen.canonical.canonical_rom_name.is_none() {
+            chosen.canonical.canonical_rom_name = rom_name;
+        }
+        if let LibraryDatIdentityPersistOutcome::RefusedPlatform(reason) =
+            persist_library_dat_identity_row_as(&tx, archive_id, &chosen, &now, true)?
+        {
+            return Err(ArchiveFsError::Database(format!(
+                "The choice was not saved: {}",
+                reason.reason()
+            )));
+        }
+        tx.commit()
+            .map_err(|error| db_error("failed to commit title choice", error))?;
+        Ok(())
+    }
+
+    /// Puts back the several-entries result a person's choice of title
+    /// replaced. The choice itself is kept in history.
+    pub fn undo_library_dat_title_choice(
+        &mut self,
+        archive_id: i64,
+        dat_source_id: &str,
+    ) -> Result<()> {
+        let now = now_utc_string();
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| db_error("failed to start title choice undo", error))?;
+        let current = library_dat_identity_for_item_conn(&tx, archive_id, dat_source_id)?
+            .and_then(|row| row.person_choice.clone())
+            .ok_or_else(|| {
+                ArchiveFsError::Database("There is no choice of yours to undo here.".into())
+            })?;
+        let mut statement = tx
+            .prepare(
+                "SELECT facts_json FROM library_dat_identity_history \
+                 WHERE archive_id = ?1 AND dat_source_id = ?2 \
+                 ORDER BY id DESC",
+            )
+            .map_err(|error| db_error("failed to prepare title choice undo", error))?;
+        let rows = statement
+            .query_map(params![archive_id, dat_source_id], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .map_err(|error| db_error("failed to read replaced results", error))?;
+        let mut earlier = None;
+        for row in rows {
+            let bytes = row.map_err(|error| db_error("failed to read a replaced result", error))?;
+            if let Ok(identity) = serde_json::from_slice::<
+                crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+            >(&bytes)
+                && identity.is_what_choice_replaced(&current)
+            {
+                earlier = Some(identity);
+                break;
+            }
+        }
+        drop(statement);
+        let Some(earlier) = earlier else {
+            return Err(ArchiveFsError::Database(
+                "The result your choice replaced was not kept, so it cannot be undone here.".into(),
+            ));
+        };
+        if let LibraryDatIdentityPersistOutcome::RefusedPlatform(reason) =
+            persist_library_dat_identity_row_as(&tx, archive_id, &earlier, &now, true)?
+        {
+            return Err(ArchiveFsError::Database(format!(
+                "The earlier result was not put back: {}",
+                reason.reason()
+            )));
+        }
+        tx.commit()
+            .map_err(|error| db_error("failed to commit title choice undo", error))?;
+        Ok(())
     }
 
     /// The stored DAT identity for one library item and one DAT source, if
@@ -10079,6 +10506,7 @@ impl Database {
             current_hashes
         };
         let mut summary = persisted.reconstruct_summary(effective_hashes, context);
+        summary.person_choice = persisted.person_choice.clone();
         if has_proof {
             if matches!(
                 proof_state,
@@ -10422,6 +10850,9 @@ impl Database {
                     && let Some(name) = &persisted.canonical.canonical_dat_name
                 {
                     verified_current_names.insert(name.clone());
+                    // A game of several disks has a name no entry has.
+                    let entries = persisted.matched_entries.iter();
+                    verified_current_names.extend(entries.map(|entry| entry.game_name.clone()));
                     *verified_current_name_hits.entry(name.clone()).or_insert(0) += 1;
                 }
             }
@@ -10709,6 +11140,7 @@ impl Database {
                     ))
                 })?;
             if let Some(name) = persisted.canonical.canonical_dat_name {
+                names.extend(persisted.matched_entries.into_iter().map(|e| e.game_name));
                 names.insert(name);
             }
         }
@@ -11963,9 +12395,12 @@ fn scan_and_persist_folders_transaction(
             && !database.bind_scan_source(folder.id, identity)?
         {
             covered.state = ScanCoverageState::Failed;
-            covered.diagnostic = Some(
-                "source differs from its accepted generation; reviewed rebind required".into(),
-            );
+            let reason = if database.source_binding(folder.id)?.is_some() {
+                crate::catalogue_health::RebindReason::BackingChanged
+            } else {
+                crate::catalogue_health::RebindReason::NeverBound
+            };
+            covered.diagnostic = Some(reason.scan_stopped_text().into());
             counts.errors_count += 1;
             folder_errors.push((folder.path.clone(), covered.diagnostic.clone().unwrap()));
             continue;
@@ -22230,6 +22665,21 @@ echo "$out"
             .0
     }
 
+    /// Undo with the receipt the stored row carries now (the "on screen" case).
+    fn undo_latest(database: &mut Database, archive_id: i64) -> Result<()> {
+        match database
+            .load_screenscraper_enrichments()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.archive_id == archive_id)
+        {
+            Some(row) => database.undo_screenscraper_enrichment(archive_id, &row.receipt),
+            None => Err(ArchiveFsError::Database(
+                "There is no earlier step to go back to for this game.".into(),
+            )),
+        }
+    }
+
     fn unknown_archive_database(name: &str) -> (PathBuf, Database, i64) {
         let root = temp_dir(name);
         let source = root.join("source");
@@ -22253,6 +22703,7 @@ echo "$out"
             ..Default::default()
         };
         let receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider: "ScreenScraper".into(),
             provider_record_id: "123".into(),
             retrieved_at_unix_seconds: 10,
@@ -22275,6 +22726,315 @@ echo "$out"
     }
 
     #[test]
+    fn screenscraper_undo_puts_the_earlier_row_back_exactly_and_refuses_when_changed() {
+        use crate::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
+        };
+        let (root, mut database, archive_id) = unknown_archive_database("screenscraper-undo");
+        let receipt_for =
+            |id: &str, values: &AcceptedScreenScraperMetadata| ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: id.into(),
+                retrieved_at_unix_seconds: 10,
+                match_basis: "search".into(),
+                before: Default::default(),
+                accepted: values.clone(),
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            };
+        let first = AcceptedScreenScraperMetadata {
+            developer: Some("First Studio".into()),
+            genre: Some("Puzzle".into()),
+            ..Default::default()
+        };
+        database
+            .apply_screenscraper_enrichment(archive_id, &first, &receipt_for("1", &first))
+            .unwrap();
+        // The first apply had no row before it: Undo removes the row again.
+        undo_latest(&mut database, archive_id).unwrap();
+        assert!(
+            database
+                .load_screenscraper_enrichments()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(undo_latest(&mut database, archive_id).is_err());
+
+        database
+            .apply_screenscraper_enrichment(archive_id, &first, &receipt_for("1", &first))
+            .unwrap();
+        let second = AcceptedScreenScraperMetadata {
+            developer: Some("First Studio".into()),
+            genre: Some("Puzzle".into()),
+            players: Some("2".into()),
+            ..Default::default()
+        };
+        database
+            .apply_screenscraper_enrichment(archive_id, &second, &receipt_for("2", &second))
+            .unwrap();
+        assert_eq!(
+            database.load_screenscraper_enrichments().unwrap()[0].values,
+            second
+        );
+        // Undo restores the first row's values and its provider record.
+        undo_latest(&mut database, archive_id).unwrap();
+        let restored = database.load_screenscraper_enrichments().unwrap();
+        assert_eq!(restored[0].values, first);
+        assert_eq!(restored[0].receipt.provider_record_id, "1");
+
+        // After a later change of the stored values, Undo is refused and
+        // the row is left alone.
+        database
+            .apply_screenscraper_enrichment(archive_id, &second, &receipt_for("2", &second))
+            .unwrap();
+        let tampered = serde_json::to_vec(&AcceptedScreenScraperMetadata {
+            genre: Some("Changed elsewhere".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        database
+            .connection
+            .execute(
+                "UPDATE screenscraper_enrichments SET values_json = ?2 WHERE archive_id = ?1",
+                params![archive_id, tampered],
+            )
+            .unwrap();
+        let refusal = undo_latest(&mut database, archive_id)
+            .unwrap_err()
+            .to_string();
+        assert!(refusal.contains("changed since"), "{refusal}");
+        let after = database.load_screenscraper_enrichments().unwrap();
+        assert_eq!(after[0].values.genre.as_deref(), Some("Changed elsewhere"));
+
+        // A row written before Undo existed says so and stays as it is.
+        let mut old = receipt_for("3", &second);
+        old.undo = None;
+        let old_json = serde_json::to_vec(&old).unwrap();
+        let second_json = serde_json::to_vec(&second).unwrap();
+        database
+            .connection
+            .execute(
+                "UPDATE screenscraper_enrichments SET values_json = ?2, receipt_json = ?3 WHERE archive_id = ?1",
+                params![archive_id, second_json, old_json],
+            )
+            .unwrap();
+        let refusal = undo_latest(&mut database, archive_id)
+            .unwrap_err()
+            .to_string();
+        assert!(refusal.contains("before Undo existed"), "{refusal}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// What the core stores after a second Apply of one game: the earlier
+    /// fields are still there, read back from a real scratch database, and the
+    /// second write goes through the prior-row check with the stored receipt.
+    #[test]
+    fn screenscraper_second_apply_keeps_the_stored_fields_in_the_database() {
+        use crate::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
+        };
+        let (root, mut database, archive_id) = unknown_archive_database("screenscraper-second");
+        let expected = database.load_archives().unwrap().remove(0);
+        let receipt_for =
+            |id: &str, values: &AcceptedScreenScraperMetadata| ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: id.into(),
+                retrieved_at_unix_seconds: 10,
+                match_basis: "search".into(),
+                before: Default::default(),
+                accepted: values.clone(),
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            };
+        let first = AcceptedScreenScraperMetadata {
+            developer: Some("Earlier Dev".into()),
+            genre: Some("Puzzle".into()),
+            synopsis: Some("Earlier text".into()),
+            ..Default::default()
+        };
+        database
+            .apply_screenscraper_enrichment_if_current(
+                &expected,
+                None,
+                None,
+                &first,
+                &receipt_for("1", &first),
+            )
+            .unwrap();
+        let stored = database.load_screenscraper_enrichments().unwrap().remove(0);
+        // The second lookup adds players; the earlier three are merged in.
+        let added = AcceptedScreenScraperMetadata {
+            players: Some("2".into()),
+            ..Default::default()
+        };
+        let mut merged = stored.values.clone();
+        merged.players = added.players.clone();
+        database
+            .apply_screenscraper_enrichment_if_current(
+                &expected,
+                Some(&stored.values),
+                Some(&stored.receipt),
+                &merged,
+                &receipt_for("2", &added),
+            )
+            .unwrap();
+        let after = database.load_screenscraper_enrichments().unwrap().remove(0);
+        assert_eq!(after.values.developer.as_deref(), Some("Earlier Dev"));
+        assert_eq!(after.values.genre.as_deref(), Some("Puzzle"));
+        assert_eq!(after.values.synopsis.as_deref(), Some("Earlier text"));
+        assert_eq!(after.values.players.as_deref(), Some("2"));
+        // And Undo returns to exactly the first row's values.
+        undo_latest(&mut database, archive_id).unwrap();
+        let undone = database.load_screenscraper_enrichments().unwrap().remove(0);
+        assert_eq!(undone.values, first);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A batch is undone with the receipts its own Applies returned: a game
+    /// that got a newer change on its own page afterwards keeps that change,
+    /// byte for byte, and is refused; the other game is restored.
+    #[test]
+    fn screenscraper_batch_undo_leaves_a_game_with_a_newer_change_alone() {
+        use crate::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
+        };
+        let root = temp_dir("screenscraper-batch-undo");
+        let source = root.join("source");
+        let mount = root.join("mount");
+        write_archive_file(&source, "Alpha.zip", b"alpha bytes");
+        write_archive_file(&source, "Beta.zip", b"beta bytes");
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config_for(&source, &mount), "test").unwrap();
+        let archives = database.load_archives().unwrap();
+        let alpha = find_archive(&archives, "Alpha.zip").id;
+        let beta = find_archive(&archives, "Beta.zip").id;
+        let receipt_for =
+            |id: &str, values: &AcceptedScreenScraperMetadata| ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: id.into(),
+                retrieved_at_unix_seconds: 10,
+                match_basis: "search".into(),
+                before: Default::default(),
+                accepted: values.clone(),
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            };
+        let batch = AcceptedScreenScraperMetadata {
+            genre: Some("Batch genre".into()),
+            ..Default::default()
+        };
+        let stored_alpha = database
+            .apply_screenscraper_enrichment(alpha, &batch, &receipt_for("1", &batch))
+            .unwrap();
+        let stored_beta = database
+            .apply_screenscraper_enrichment(beta, &batch, &receipt_for("2", &batch))
+            .unwrap();
+        // Later, on Alpha's own page, a normal Apply.
+        let newer = AcceptedScreenScraperMetadata {
+            genre: Some("Batch genre".into()),
+            players: Some("4".into()),
+            ..Default::default()
+        };
+        database
+            .apply_screenscraper_enrichment(alpha, &newer, &receipt_for("3", &newer))
+            .unwrap();
+        let raw = |database: &Database, id: i64| -> (Vec<u8>, Vec<u8>) {
+            database
+                .connection
+                .query_row(
+                    "SELECT values_json, receipt_json FROM screenscraper_enrichments WHERE archive_id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+        let alpha_before = raw(&database, alpha);
+
+        let results =
+            database.undo_screenscraper_enrichments(&[(alpha, stored_alpha), (beta, stored_beta)]);
+        assert!(results[0].1.is_err(), "Alpha has a newer change");
+        assert!(
+            results[0]
+                .1
+                .as_ref()
+                .unwrap_err()
+                .contains("no longer the change")
+        );
+        assert!(results[1].1.is_ok(), "Beta is restored");
+        // Alpha is byte for byte as it was; Beta's row is gone (nothing before).
+        assert_eq!(raw(&database, alpha), alpha_before);
+        let rows = database.load_screenscraper_enrichments().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].archive_id, alpha);
+        assert_eq!(rows[0].values.players.as_deref(), Some("4"));
+        // The one already undone says so, not "before Undo existed".
+        let again = database.undo_screenscraper_enrichments(&[(beta, receipt_for("2", &batch))]);
+        assert!(again[0].1.as_ref().unwrap_err().contains("no earlier step"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A row written in an older form (other spacing and key order, no `undo`
+    /// key) counts as unchanged: Undo compares the decoded receipt, and the
+    /// earlier row comes back exactly.
+    #[test]
+    fn screenscraper_undo_compares_decoded_receipts_not_bytes() {
+        use crate::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
+        };
+        let (root, mut database, archive_id) = unknown_archive_database("screenscraper-decoded");
+        let receipt_for =
+            |id: &str, values: &AcceptedScreenScraperMetadata| ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: id.into(),
+                retrieved_at_unix_seconds: 10,
+                match_basis: "search".into(),
+                before: Default::default(),
+                accepted: values.clone(),
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            };
+        let old_values = AcceptedScreenScraperMetadata {
+            genre: Some("Puzzle".into()),
+            ..Default::default()
+        };
+        let old_receipt = receipt_for("1", &old_values);
+        // The old form: pretty-printed (other spacing), no `undo` key.
+        let old_values_json = serde_json::to_vec_pretty(&old_values).unwrap();
+        let old_receipt_json = serde_json::to_vec_pretty(&old_receipt).unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO screenscraper_enrichments (archive_id, values_json, receipt_json, updated_at) VALUES (?1, ?2, ?3, 'then')",
+                params![archive_id, old_values_json, old_receipt_json],
+            )
+            .unwrap();
+        // The new version applies once over that row.
+        let loaded = database.load_screenscraper_enrichments().unwrap().remove(0);
+        assert_eq!(loaded.receipt, old_receipt);
+        let new_values = AcceptedScreenScraperMetadata {
+            genre: Some("Puzzle".into()),
+            players: Some("2".into()),
+            ..Default::default()
+        };
+        let stored = database
+            .apply_screenscraper_enrichment(archive_id, &new_values, &receipt_for("2", &new_values))
+            .unwrap();
+        // Undo with the receipt that Apply returned: not "changed", and the old
+        // row is back, as the same values and the same receipt.
+        database
+            .undo_screenscraper_enrichment(archive_id, &stored)
+            .unwrap();
+        let back = database.load_screenscraper_enrichments().unwrap().remove(0);
+        assert_eq!(back.values, old_values);
+        assert_eq!(back.receipt, old_receipt);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn screenscraper_batch_write_rejects_stale_game_and_prior_metadata() {
         use crate::screenscraper_enrichment::{
             AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
@@ -22290,6 +23050,7 @@ echo "$out"
             ..Default::default()
         };
         let receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider: "ScreenScraper".into(),
             provider_record_id: "42".into(),
             retrieved_at_unix_seconds: 10,
@@ -22401,6 +23162,7 @@ echo "$out"
             ..Default::default()
         };
         let receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider: "ScreenScraper".into(),
             provider_record_id: "42".into(),
             retrieved_at_unix_seconds: 10,
@@ -22500,6 +23262,7 @@ echo "$out"
             ..Default::default()
         };
         let receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider: "ScreenScraper".into(),
             provider_record_id: "42".into(),
             retrieved_at_unix_seconds: 10,
@@ -22536,6 +23299,7 @@ echo "$out"
         );
 
         let changed_receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider_record_id: "new-provider-id".into(),
             ..receipt.clone()
         };
@@ -23358,6 +24122,7 @@ echo "$out"
             catalogue_author: None,
             catalogue_homepage: None,
             catalogue_ecosystem: None,
+            downloaded_disks: None,
             catalogue_variant: None,
             unreadable_catalogues: Vec::new(),
             report: AuditReport {
@@ -23440,6 +24205,7 @@ echo "$out"
             catalogue_author: None,
             catalogue_homepage: None,
             catalogue_ecosystem: Some(DatEcosystem::MAMEArcade),
+            downloaded_disks: None,
             catalogue_variant: None,
             unreadable_catalogues: Vec::new(),
             report: AuditReport {
@@ -23581,6 +24347,7 @@ echo "$out"
             catalogue_author: Some("No-Intro".to_string()),
             catalogue_homepage: None,
             catalogue_ecosystem: Some(crate::dat::model::DatEcosystem::NoIntro),
+            downloaded_disks: None,
             catalogue_variant: Some(crate::identity_source::no_intro::NoIntroVariant::Unknown),
             unreadable_catalogues: Vec::new(),
             report: AuditReport {
@@ -25420,6 +26187,7 @@ echo "$out"
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
                 raw_disks_as_dim: false,
+                person_choice: None,
             }
         }
 
@@ -25447,6 +26215,7 @@ echo "$out"
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
                 raw_disks_as_dim: false,
+                person_choice: None,
             }
         }
 
@@ -25467,9 +26236,285 @@ echo "$out"
                 .expect("a stored summary")
         }
 
+        /// A person's choice of title for a file whose exact bytes match several
+        /// entries: saved as a verified result that says it is the person's,
+        /// kept when the same check runs again, and undone from history.
+        #[test]
+        fn a_persons_title_choice_is_kept_by_later_checks_and_can_be_undone() {
+            let (_root, mut database) = open("title-choice");
+            let id = seed_archive(&database, "Zelda.nes");
+            let mut several = verified(
+                "no-intro-nes",
+                DatEcosystem::NoIntro,
+                Some("20240501"),
+                "Zelda (USA)",
+                DatAuditCompleteness::Exhaustive,
+            );
+            several.verification_state = DatVerificationState::AmbiguousMultipleCandidates {
+                algorithm: "SHA-1".into(),
+                candidate_count: 2,
+            };
+            several.canonical = DatCanonicalIdentity::default();
+            several.ambiguous_candidates = vec!["Zelda (USA)".into(), "Zelda (USA) (Rev 1)".into()];
+            let mut second = several.matched_entries[0].clone();
+            second.game_name = "Zelda (USA) (Rev 1)".into();
+            several.matched_entries.push(second);
+            database.persist_library_dat_identity(id, &several).unwrap();
+
+            // Nothing outside the offered entries can be chosen.
+            assert!(
+                database
+                    .choose_library_dat_title(id, "no-intro-nes", "Mario (USA)")
+                    .is_err()
+            );
+            database
+                .choose_library_dat_title(id, "no-intro-nes", "Zelda (USA) (Rev 1)")
+                .unwrap();
+            let stored = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                stored.verification_state,
+                DatVerificationState::VerifiedSingleMatch { .. }
+            ));
+            assert_eq!(
+                stored.canonical.canonical_dat_name.as_deref(),
+                Some("Zelda (USA) (Rev 1)")
+            );
+            assert_eq!(
+                stored.person_choice.as_ref().map(|c| c.title.as_str()),
+                Some("Zelda (USA) (Rev 1)")
+            );
+
+            // The same check finding the same bytes again leaves the choice.
+            assert_eq!(
+                database.persist_library_dat_identity(id, &several).unwrap(),
+                LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult
+            );
+            assert!(
+                database
+                    .library_dat_identity_for_item(id, "no-intro-nes")
+                    .unwrap()
+                    .unwrap()
+                    .person_choice
+                    .is_some()
+            );
+
+            // Undo puts the several-entries result back, and a second Undo has
+            // nothing to undo.
+            database
+                .undo_library_dat_title_choice(id, "no-intro-nes")
+                .unwrap();
+            let back = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert!(back.person_choice.is_none());
+            assert!(matches!(
+                back.verification_state,
+                DatVerificationState::AmbiguousMultipleCandidates { .. }
+            ));
+            assert_eq!(back.ambiguous_candidates, several.ambiguous_candidates);
+            assert!(
+                database
+                    .undo_library_dat_title_choice(id, "no-intro-nes")
+                    .is_err()
+            );
+        }
+
+        #[test]
+        fn a_name_read_for_one_check_is_never_written_for_another_and_never_outlives_its_catalogue()
+        {
+            let (_root, mut database) = open("title-choice-name-tied");
+            let id = seed_archive(&database, "Zelda.nes");
+            let mut several = verified(
+                "no-intro-nes",
+                DatEcosystem::NoIntro,
+                Some("20240501"),
+                "Zelda (USA)",
+                DatAuditCompleteness::Exhaustive,
+            );
+            several.verification_state = DatVerificationState::AmbiguousMultipleCandidates {
+                algorithm: "SHA-1".into(),
+                candidate_count: 2,
+            };
+            several.canonical = DatCanonicalIdentity::default();
+            several.ambiguous_candidates = vec!["Zelda (USA)".into(), "Zelda (USA) (Rev 1)".into()];
+            several.matched_entries[0].rom_name = Some("Zelda (USA).nes".into());
+            let mut second = several.matched_entries[0].clone();
+            second.game_name = "Zelda (USA) (Rev 1)".into();
+            second.rom_name = Some("Zelda (USA) (Rev 1).nes".into());
+            several.matched_entries.push(second);
+            database.persist_library_dat_identity(id, &several).unwrap();
+
+            // R1: the check changes between the read and the write.
+            let read = database
+                .read_for_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)")
+                .unwrap();
+            let mut other = several.clone();
+            other.source.catalogue_sha256 = Some("e".repeat(64));
+            database.persist_library_dat_identity(id, &other).unwrap();
+            let refused = database
+                .commit_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)", read)
+                .unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .contains("The check changed, look again.")
+            );
+            assert!(
+                database
+                    .library_dat_identity_for_item(id, "no-intro-nes")
+                    .unwrap()
+                    .unwrap()
+                    .person_choice
+                    .is_none()
+            );
+
+            // R2: a choice with a file name, then a catalogue update that spells
+            // it differently: the old name is not carried over.
+            let read = database
+                .read_for_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)")
+                .unwrap();
+            database
+                .commit_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)", read)
+                .unwrap();
+            let stored = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.canonical.canonical_rom_name.as_deref(),
+                Some("Zelda (USA) (Rev 1).nes")
+            );
+            // The same catalogue, seen again by a newer check: the name stays,
+            // so dropping it always would not pass.
+            let mut again = other.clone();
+            again.source.source_revision = Some("20250202".into());
+            for entry in &mut again.matched_entries {
+                entry.rom_name = None;
+            }
+            database.persist_library_dat_identity(id, &again).unwrap();
+            let kept = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                kept.canonical.canonical_rom_name.as_deref(),
+                Some("Zelda (USA) (Rev 1).nes")
+            );
+            let mut updated = other.clone();
+            updated.source.catalogue_sha256 = Some("d".repeat(64));
+            for entry in &mut updated.matched_entries {
+                entry.rom_name = None;
+            }
+            database.persist_library_dat_identity(id, &updated).unwrap();
+            let after = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert!(after.person_choice.is_some());
+            assert_eq!(
+                after.canonical.canonical_rom_name, None,
+                "a name from another catalogue must not count as current"
+            );
+        }
+
         /// Owner policy 2026-11-26 (Check Games Stage C): a result is saved
         /// only where it applies to the game's system. Every save route goes
         /// through the same row writer, so this covers them all.
+        /// A catalogue update (new digest, new audited file) that still lists the
+        /// chosen entry must leave the row current with the choice kept, and Undo
+        /// must still work; two copies of the same bytes choose independently.
+        #[test]
+        fn a_kept_choice_follows_a_catalogue_update_and_copies_choose_alone() {
+            let (_root, mut database) = open("title-choice-update");
+            let first = seed_archive(&database, "Zelda.nes");
+            let second_copy = seed_archive(&database, "Zelda copy.nes");
+            let mut several = verified(
+                "no-intro-nes",
+                DatEcosystem::NoIntro,
+                Some("20240501"),
+                "Zelda (USA)",
+                DatAuditCompleteness::Exhaustive,
+            );
+            several.verification_state = DatVerificationState::AmbiguousMultipleCandidates {
+                algorithm: "SHA-1".into(),
+                candidate_count: 2,
+            };
+            several.canonical = DatCanonicalIdentity::default();
+            several.ambiguous_candidates = vec!["Zelda (USA)".into(), "Zelda (USA) (Rev 1)".into()];
+            let mut second = several.matched_entries[0].clone();
+            second.game_name = "Zelda (USA) (Rev 1)".into();
+            several.matched_entries.push(second);
+            for id in [first, second_copy] {
+                database.persist_library_dat_identity(id, &several).unwrap();
+            }
+            database
+                .choose_library_dat_title(first, "no-intro-nes", "Zelda (USA) (Rev 1)")
+                .unwrap();
+
+            // The other copy is untouched by that choice.
+            assert!(
+                database
+                    .library_dat_identity_for_item(second_copy, "no-intro-nes")
+                    .unwrap()
+                    .unwrap()
+                    .person_choice
+                    .is_none()
+            );
+
+            // The catalogue is updated (still lists both entries): the row takes
+            // the new digest and revision, keeps the choice, history keeps the
+            // ambiguous result.
+            let mut updated = several.clone();
+            updated.source.catalogue_sha256 = Some("f".repeat(64));
+            updated.source.source_revision = Some("20250101".into());
+            assert_eq!(
+                database
+                    .persist_library_dat_identity(first, &updated)
+                    .unwrap(),
+                LibraryDatIdentityPersistOutcome::Updated
+            );
+            let stored = database
+                .library_dat_identity_for_item(first, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.source.catalogue_sha256,
+                updated.source.catalogue_sha256
+            );
+            assert_eq!(
+                stored.source.source_revision,
+                updated.source.source_revision
+            );
+            assert!(stored.person_choice.is_some());
+            assert!(matches!(
+                stored.verification_state,
+                DatVerificationState::VerifiedSingleMatch { .. }
+            ));
+            // Seeing it again changes nothing.
+            assert_eq!(
+                database
+                    .persist_library_dat_identity(first, &updated)
+                    .unwrap(),
+                LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult
+            );
+            // Undo still finds what the choice replaced.
+            database
+                .undo_library_dat_title_choice(first, "no-intro-nes")
+                .unwrap();
+            assert!(
+                database
+                    .library_dat_identity_for_item(first, "no-intro-nes")
+                    .unwrap()
+                    .unwrap()
+                    .person_choice
+                    .is_none()
+            );
+        }
+
         #[test]
         fn every_save_applies_the_platform_rules() {
             let (root, mut database) = open("persist-platform-rules");
@@ -26651,6 +27696,7 @@ echo "$out"
         #[test]
         fn the_from_summary_builder_keeps_a_durable_matched_entry_and_snapshot() {
             let summary = LibraryDatIdentitySummary {
+                person_choice: None,
                 verification_state: DatVerificationState::VerifiedSingleMatch {
                     algorithm: "MD5".into(),
                 },

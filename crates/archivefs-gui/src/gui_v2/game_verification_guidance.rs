@@ -598,37 +598,121 @@ impl super::App {
             return;
         };
         let one_game = Action::one_game_check(game, Some(&guidance));
-        if show(ui, &guidance, one_game) {
+        let check = self
+            .auto_identify
+            .counts
+            .as_ref()
+            .and_then(|counts| counts.by_game.get(&game.archive.id))
+            .cloned();
+        let mut route = None;
+        let mut more = false;
+        match check.filter(|check| check.fix().is_some()) {
+            // One problem, one button: the step that really helps. The older
+            // card, with its own button, stays one click away.
+            Some(check) => {
+                let view = self.choice_card_for(game, &check);
+                let can_choose = match &view {
+                    Some(ChoiceCard::Choose) => Some(true),
+                    Some(ChoiceCard::SeePossible) => Some(false),
+                    _ => None,
+                };
+                let (headline, sentence, button) = match view {
+                    // Nothing to choose: say why, with the way to see why.
+                    Some(ChoiceCard::Explained(why)) => (
+                        "Checked, not settled",
+                        why,
+                        Some((
+                            "See why",
+                            super::routes::Route::ReviewIdentity(game.archive.id),
+                        )),
+                    ),
+                    _ => (
+                        card_headline(&check.why),
+                        check.sentence(),
+                        check
+                            .fix()
+                            .and_then(|fix| card_button(fix, game, one_game, can_choose)),
+                    ),
+                };
+                route = show_one_problem(ui, headline, &sentence, button);
+                // A read of what is recorded that failed: said, and read again
+                // only when asked (otherwise this card stays without an answer).
+                if self.review.knowledge_failed == Some(game.archive.id) {
+                    ui.label("EmuWiz could not read what it has recorded for this game.");
+                    if ui.button("Read again").clicked() {
+                        self.read_identity_again(game.archive.id);
+                    }
+                }
+                ui.collapsing("More for this game", |ui| {
+                    more = show(ui, &guidance, one_game);
+                });
+            }
+            None => {
+                more = show(ui, &guidance, one_game);
+                let check = self
+                    .auto_identify
+                    .counts
+                    .as_ref()
+                    .and_then(|counts| counts.by_game.get(&game.archive.id));
+                match check {
+                    // A reason with nothing to press (old location, no match).
+                    Some(check) => {
+                        ui.add(eframe::egui::Label::new(check.sentence()).wrap());
+                    }
+                    // The reason is not known yet. If a running game is why,
+                    // say so here, where the player is looking.
+                    None => {
+                        if let Some(running) = self.auto_identify.held_by_game() {
+                            ui.add(
+                                eframe::egui::Label::new(format!(
+                                    "Identification is paused while {running} is running. It continues when you stop playing."
+                                ))
+                                .wrap(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if more {
             if guidance.action == Action::Validate {
                 self.review.dat_context = Some((game.archive.id, game.platform.clone()));
             }
             // Navigation only: the existing workflow owns selection,
             // population preview and explicit audit confirmation.
-            self.go_verification(guidance.action.route(game));
+            route = Some(guidance.action.route(game));
         }
-        if let Some(route) = self.show_why_unchecked(ui, game) {
+        if let Some(route) = route {
             self.go_verification(route);
         }
     }
 
-    /// Why this game has no verified result, in the collection counting pass's
-    /// own terms (one sentence), with the existing button that fixes it. Shown
-    /// only once that pass has answered; nothing is read here, and the button
-    /// only opens the page that owns the fix.
-    fn show_why_unchecked(
-        &self,
-        ui: &mut eframe::egui::Ui,
+    /// What the card offers for a game that fits several entries, read from
+    /// the saved result the review page reads (once). `None` until it is read
+    /// and for every other reason.
+    fn choice_card_for(
+        &mut self,
         game: &Game,
-    ) -> Option<super::routes::Route> {
-        let check = self
-            .auto_identify
-            .counts
-            .as_ref()?
-            .by_game
-            .get(&game.archive.id)?;
-        ui.add(eframe::egui::Label::new(check.sentence()).wrap());
-        let (label, route) = why_unchecked_button(check.fix()?, game)?;
-        ui.button(label).clicked().then_some(route)
+        check: &archivefs_core::dat::game_check::GameCheck,
+    ) -> Option<ChoiceCard> {
+        use archivefs_core::dat::game_check::CheckFix;
+        if check.fix() != Some(CheckFix::ChooseMatch) {
+            return None;
+        }
+        let id = game.archive.id;
+        self.ensure_identity_knowledge(id);
+        if self.review.knowledge_for != Some(id) {
+            return None;
+        }
+        let saved = self
+            .review
+            .knowledge
+            .as_ref()
+            .and_then(|known| known.saved.as_deref());
+        Some(choice_card(
+            saved,
+            &game.archive.relative_path.to_string_lossy(),
+        ))
     }
 
     /// Opens a verification route for a game. Check Games without a system
@@ -641,6 +725,124 @@ impl super::App {
             self.verification = None;
         }
         self.go(route);
+    }
+}
+
+/// The card's heading for each reason: it says what the player needs to do,
+/// never "needs setup" for a game whose system is not even known.
+fn card_headline(why: &archivefs_core::dat::game_check::CheckWhy) -> &'static str {
+    use archivefs_core::dat::collection_counts::WaitingFor;
+    use archivefs_core::dat::game_check::CheckWhy;
+    match why {
+        CheckWhy::Ready => "Not checked yet",
+        CheckWhy::NoMatch => "Not recognised",
+        CheckWhy::Unsettled(_) => "Checked, not settled",
+        CheckWhy::NeedsChoice => "Needs your choice",
+        CheckWhy::FileMoved => "Old location",
+        CheckWhy::NeedsCheckingAgain => "Needs checking again",
+        CheckWhy::Waiting(WaitingFor::SystemKnown) => "Needs a system",
+        CheckWhy::Waiting(WaitingFor::Catalogue) => "No catalogue yet",
+        CheckWhy::Waiting(WaitingFor::FileAccess) => "File not reachable",
+        CheckWhy::Waiting(WaitingFor::NetworkStorage) => "Waiting to be read",
+    }
+}
+
+/// What the card offers for a game that fits several entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChoiceCard {
+    /// The same bytes under several titles: the person can choose.
+    Choose,
+    /// Entries that only resemble the file: the page lists them.
+    SeePossible,
+    /// Nothing to choose; this sentence says why.
+    Explained(String),
+}
+
+/// Decides the card from the saved result (the same decision the review page
+/// makes with `match_case`).
+fn choice_card(
+    saved: Option<&archivefs_core::dat::library_identity_summary::PersistedLibraryDatIdentity>,
+    file_name: &str,
+) -> ChoiceCard {
+    use archivefs_core::dat::library_identity_summary::DatVerificationState;
+    use archivefs_core::dat::title_choice::{match_case, no_choice_sentence};
+    let Some(saved) = saved else {
+        return ChoiceCard::Explained(nothing_to_choose_sentence(file_name).into());
+    };
+    let name = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    match match_case(saved, name) {
+        Some(case) if case.can_choose() => ChoiceCard::Choose,
+        Some(_) => ChoiceCard::SeePossible,
+        None => ChoiceCard::Explained(match &saved.verification_state {
+            DatVerificationState::Conflicting { .. } => no_choice_sentence(saved)
+                .unwrap_or_else(|| nothing_to_choose_sentence(file_name).to_string()),
+            // Only when the several entries are one title listed again.
+            DatVerificationState::AmbiguousMultipleCandidates { .. }
+                if archivefs_core::dat::title_choice::is_one_title_listed_again(saved) =>
+            {
+                "The catalogue lists the same title more than once, so there is nothing to choose between."
+                    .to_string()
+            }
+            _ => nothing_to_choose_sentence(file_name).to_string(),
+        }),
+    }
+}
+
+/// Said on the card where a game fits several entries but EmuWiz has nothing
+/// saved to choose from, so the missing button is explained, not just absent.
+/// Only the reason that applies: an archive file, or else several catalogues
+/// (read from the file ending, so a 7z named .zip gets the other sentence).
+fn nothing_to_choose_sentence(file_name: &str) -> &'static str {
+    let lower = file_name.to_ascii_lowercase();
+    if [".zip", ".7z", ".rar"]
+        .iter()
+        .any(|end| lower.ends_with(end))
+    {
+        "EmuWiz cannot offer a choice for games inside an archive yet."
+    } else {
+        "Several catalogues cover this system, so EmuWiz cannot offer a choice yet."
+    }
+}
+
+/// The card for one problem: its heading, the one sentence and the one button
+/// (if any). Returns where the button leads when it was pressed.
+fn show_one_problem(
+    ui: &mut eframe::egui::Ui,
+    headline: &str,
+    sentence: &str,
+    button: Option<(&'static str, super::routes::Route)>,
+) -> Option<super::routes::Route> {
+    let mut route = None;
+    ui.strong(format!("Verification: {headline}"));
+    ui.add(eframe::egui::Label::new(sentence).wrap());
+    if let Some((label, to)) = button
+        && ui.button(label).clicked()
+    {
+        route = Some(to);
+    }
+    route
+}
+
+/// The card's one button: the next step that really helps. "Check now" is the
+/// game's own one-game check; a choice of match says so only when choosing
+/// would verify the game.
+fn card_button(
+    fix: archivefs_core::dat::game_check::CheckFix,
+    game: &Game,
+    one_game: Action,
+    can_choose: Option<bool>,
+) -> Option<(&'static str, super::routes::Route)> {
+    use archivefs_core::dat::game_check::CheckFix;
+    match fix {
+        CheckFix::CheckNow => Some(("Check now", one_game.route(game))),
+        // Nothing saved to show (several catalogues, a member inside an
+        // archive, not read yet): a button would lead to an empty page.
+        CheckFix::ChooseMatch if can_choose.is_none() => None,
+        CheckFix::ChooseMatch if can_choose == Some(false) => Some((
+            "See the possible matches",
+            super::routes::Route::ReviewIdentity(game.archive.id),
+        )),
+        other => why_unchecked_button(other, game),
     }
 }
 

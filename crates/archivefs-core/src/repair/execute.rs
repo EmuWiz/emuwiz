@@ -256,6 +256,20 @@ pub fn build_repair_transaction(
             });
         };
 
+        // 3b. A 7z or RAR keeps its file name (owner decision 26 Nov 2026): a
+        //     proposal that gives one another name is refused; moving it
+        //     under the same name is fine.
+        if source_basename != destination_basename
+            && let Some(why) = crate::dat::rename_policy::keeps_its_name(&proposal.source_path)
+        {
+            return Err(RepairExecutionError::NotExecutable {
+                detail: format!(
+                    "proposal '{}' would give a 7z or RAR another file name: {why}",
+                    proposal.id
+                ),
+            });
+        }
+
         // 4. The live source must still be the exact audited object.
         let current = capture_identity(&proposal.source_path).map_err(|_| {
             RepairExecutionError::StaleSource {

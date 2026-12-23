@@ -8,8 +8,8 @@ use rusqlite::Connection;
 
 use super::Database;
 use super::journal_recovery::{
-    JournalRecoveryState, apply_journal_recovery, prepare_journal_recovery,
-    read_journal_recovery_receipt,
+    JournalRecoveryCheck, JournalRecoveryState, apply_journal_recovery, check_journal_recovery,
+    prepare_journal_recovery, read_journal_recovery_receipt,
 };
 
 const ROWS: usize = 400;
@@ -612,8 +612,8 @@ fn review_a_cut_short_database_ends_untouched_or_exactly_recovered() {
 // ---- Classification, listing and undo (guided repair in Blue) --------------
 
 use super::journal_recovery::{
-    InterruptedWrite, UNDO_STOP_AFTER_JOURNAL, changed_since_journal_recovery, interrupted_write,
-    journal_recoveries, library_database_open_by, undo_journal_recovery,
+    InterruptedWrite, UNDO_OUTSIDER, UNDO_STOP, UndoStop, changed_since_journal_recovery,
+    interrupted_write, journal_recoveries, library_database_open_by, undo_journal_recovery,
 };
 
 #[test]
@@ -817,9 +817,9 @@ fn an_undo_cut_off_after_the_journal_went_back_is_finished_by_undoing_again() {
     let originals = library_files(temp.path());
     let prepared = prepare_journal_recovery(&database).unwrap();
     apply_journal_recovery(&database, &prepared.recovery_dir).unwrap();
-    UNDO_STOP_AFTER_JOURNAL.with(|stop| stop.set(true));
+    UNDO_STOP.set(Some(UndoStop::JournalBack));
     let stopped = undo_journal_recovery(&database, &prepared.recovery_dir);
-    UNDO_STOP_AFTER_JOURNAL.with(|stop| stop.set(false));
+    UNDO_STOP.set(None);
     assert!(stopped.is_err());
     let receipt = read_journal_recovery_receipt(&prepared.recovery_dir).unwrap();
     assert_eq!(receipt.state, JournalRecoveryState::Undoing);
@@ -844,5 +844,496 @@ fn an_undo_cut_off_after_the_journal_went_back_is_finished_by_undoing_again() {
     let finished = undo_journal_recovery(&database, &prepared.recovery_dir).unwrap();
     assert_eq!(finished.state, JournalRecoveryState::Undone);
     assert!(!finished.undo.unwrap().changed_since_recovery);
+    assert_eq!(library_files(temp.path()), originals);
+}
+
+fn recovery_folder_count(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains(".journal-recovery-")
+        })
+        .count()
+}
+
+/// The check runs by itself at every start: it must not copy the library
+/// again each time, and what it gives back must still repair the library.
+#[test]
+fn a_repeated_check_reuses_the_checked_copy_and_changes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    let before = library_files(temp.path());
+    let JournalRecoveryCheck::Ready(first) =
+        check_journal_recovery(&database, "build-1", false).unwrap()
+    else {
+        panic!("the copy recovers");
+    };
+    let JournalRecoveryCheck::Ready(second) =
+        check_journal_recovery(&database, "build-1", false).unwrap()
+    else {
+        panic!("the copy recovers");
+    };
+    assert_eq!(first, second);
+    assert_eq!(recovery_folder_count(temp.path()), 1);
+    assert_eq!(library_files(temp.path()), before);
+    let applied = apply_journal_recovery(&database, &second.recovery_dir).unwrap();
+    assert_eq!(applied.state, JournalRecoveryState::Applied);
+    assert_eq!(committed_rows(&database), ROWS as i64);
+}
+
+#[test]
+fn a_checked_copy_that_no_longer_matches_is_not_reused() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    let JournalRecoveryCheck::Ready(first) =
+        check_journal_recovery(&database, "build-1", false).unwrap()
+    else {
+        panic!("the copy recovers");
+    };
+    let kept = first.recovery_dir.join("recovered/library.sqlite3");
+    let mut bytes = fs::read(&kept).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    fs::write(&kept, bytes).unwrap();
+    let JournalRecoveryCheck::Ready(second) =
+        check_journal_recovery(&database, "build-1", false).unwrap()
+    else {
+        panic!("the copy recovers");
+    };
+    assert_ne!(first.recovery_dir, second.recovery_dir);
+    assert!(first.recovery_dir.exists(), "nothing is deleted");
+    assert_eq!(journal_recoveries(&database).len(), 2);
+}
+
+/// A copy that does not recover is said once, found again without another
+/// copy, and never becomes something that can be applied.
+#[test]
+fn a_copy_that_does_not_recover_is_remembered_and_cannot_be_applied() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    // Everything after the first page is damaged, and the journal does not
+    // hold those pages: it is cut to its header.
+    let mut bytes = fs::read(&database).unwrap();
+    for byte in &mut bytes[4096..] {
+        *byte = 0x5a;
+    }
+    fs::write(&database, bytes).unwrap();
+    let journal = fs::read(journal_of(&database)).unwrap();
+    fs::write(journal_of(&database), &journal[..512]).unwrap();
+    let before = library_files(temp.path());
+    let JournalRecoveryCheck::CopyFailed {
+        recovery_dir,
+        reason,
+    } = check_journal_recovery(&database, "build-1", false).unwrap()
+    else {
+        panic!("a damaged copy must not pass");
+    };
+    assert_eq!(
+        check_journal_recovery(&database, "build-1", false).unwrap(),
+        JournalRecoveryCheck::CopyFailed {
+            recovery_dir: recovery_dir.clone(),
+            reason,
+        }
+    );
+    assert_eq!(recovery_folder_count(temp.path()), 1);
+    assert!(journal_recoveries(&database).is_empty());
+    assert!(apply_journal_recovery(&database, &recovery_dir).is_err());
+    assert_eq!(library_files(temp.path()), before);
+}
+
+use super::journal_recovery::{
+    CHECK_TROUBLE, RECOVERY_NEEDS_ROOM, TEST_FREE_SPACE, UNDO_NEEDS_ROOM, cut_off_journal_recovery,
+};
+
+fn ready(check: JournalRecoveryCheck) -> super::JournalRecoveryReceipt {
+    match check {
+        JournalRecoveryCheck::Ready(receipt) => *receipt,
+        other => panic!("the copy recovers: {other:?}"),
+    }
+}
+
+/// Cuts off another write on a library that is whole.
+fn cut_off_again(database: &Path) {
+    let staging = tempfile::tempdir().unwrap();
+    let live = staging.path().join("library.sqlite3");
+    fs::copy(database, &live).unwrap();
+    let connection = Connection::open(&live).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA cache_size=5; BEGIN;
+             UPDATE archives SET normalized_name = 'cut off again', display_name = hex(randomblob(310));",
+        )
+        .unwrap();
+    fs::copy(journal_of(&live), journal_of(database)).unwrap();
+    fs::copy(&live, database).unwrap();
+    drop(connection);
+}
+
+fn set_state(recovery_dir: &Path, from: &str, to: &str) {
+    let path = recovery_dir.join("receipt.json");
+    let text = fs::read_to_string(&path).unwrap();
+    let changed = text.replace(&format!("\"{from}\""), &format!("\"{to}\""));
+    assert_ne!(text, changed);
+    fs::write(&path, changed).unwrap();
+}
+
+/// A drive that fails or fills up says nothing about the copy: the next try
+/// is a real one, and it can succeed.
+#[test]
+fn a_check_that_something_got_in_the_way_of_is_not_remembered() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    CHECK_TROUBLE.set(Some("disk I/O error"));
+    let error = check_journal_recovery(&database, "build-1", false).unwrap_err();
+    assert!(error.to_string().contains("disk I/O error"), "{error}");
+    let receipt = ready(check_journal_recovery(&database, "build-1", false).unwrap());
+    apply_journal_recovery(&database, &receipt.recovery_dir).unwrap();
+    assert_eq!(committed_rows(&database), ROWS as i64);
+}
+
+#[test]
+fn a_copy_that_did_not_pass_is_checked_again_when_asked_and_by_another_build() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    let mut bytes = fs::read(&database).unwrap();
+    bytes[4096..].fill(0x5a);
+    fs::write(&database, bytes).unwrap();
+    let journal = fs::read(journal_of(&database)).unwrap();
+    fs::write(journal_of(&database), &journal[..512]).unwrap();
+    for (build, asked, folders) in [
+        ("build-1", false, 1),
+        ("build-1", false, 1),
+        ("build-1", true, 2),
+        ("build-2", false, 3),
+        ("build-2", false, 3),
+    ] {
+        assert!(matches!(
+            check_journal_recovery(&database, build, asked).unwrap(),
+            JournalRecoveryCheck::CopyFailed { .. }
+        ));
+        assert_eq!(recovery_folder_count(temp.path()), folders, "{build}");
+    }
+}
+
+#[test]
+fn a_leftover_note_of_a_step_is_not_offered_for_a_later_cut_off_write() {
+    for left_as in ["applying", "undoing"] {
+        let temp = tempfile::tempdir().unwrap();
+        let database = interrupted_library(temp.path(), true);
+        let first = prepare_journal_recovery(&database).unwrap();
+        // Really cut off: it is found, and finishes.
+        set_state(&first.recovery_dir, "prepared", "applying");
+        assert_eq!(
+            cut_off_journal_recovery(&database)
+                .unwrap()
+                .unwrap()
+                .recovery_dir,
+            first.recovery_dir
+        );
+        apply_journal_recovery(&database, &first.recovery_dir).unwrap();
+        // Done, but the note never said so; then the library went on.
+        set_state(&first.recovery_dir, "applied", left_as);
+        cut_off_again(&database);
+        assert_eq!(cut_off_journal_recovery(&database).unwrap(), None);
+        let second = ready(check_journal_recovery(&database, "build-1", false).unwrap());
+        assert_ne!(second.recovery_dir, first.recovery_dir);
+        apply_journal_recovery(&database, &second.recovery_dir).unwrap();
+        assert_eq!(committed_rows(&database), ROWS as i64);
+    }
+}
+
+/// A safety copy that is damaged cannot finish the step: a new check starts
+/// instead of an offer that is refused every time.
+#[test]
+fn a_cut_off_step_without_a_whole_safety_copy_is_not_offered() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    let first = prepare_journal_recovery(&database).unwrap();
+    set_state(&first.recovery_dir, "prepared", "applying");
+    fs::write(first.recovery_dir.join("recovered/library.sqlite3"), b"x").unwrap();
+    assert_eq!(cut_off_journal_recovery(&database).unwrap(), None);
+}
+
+#[test]
+fn an_undo_that_was_cut_off_is_found_and_finishes() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    let originals = library_files(temp.path());
+    let receipt = prepare_journal_recovery(&database).unwrap();
+    apply_journal_recovery(&database, &receipt.recovery_dir).unwrap();
+    UNDO_STOP.set(Some(UndoStop::JournalBack));
+    assert!(undo_journal_recovery(&database, &receipt.recovery_dir).is_err());
+    UNDO_STOP.set(None);
+    let found = cut_off_journal_recovery(&database).unwrap().unwrap();
+    assert_eq!(found.state, JournalRecoveryState::Undoing);
+    undo_journal_recovery(&database, &found.recovery_dir).unwrap();
+    assert_eq!(library_files(temp.path()), originals);
+}
+
+#[test]
+fn copies_left_unfinished_stop_further_copies_until_asked() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    for _ in 0..2 {
+        CHECK_TROUBLE.set(Some("cut off"));
+        check_journal_recovery(&database, "build-1", false).unwrap_err();
+    }
+    let JournalRecoveryCheck::LeftUnfinished { folders } =
+        check_journal_recovery(&database, "build-1", false).unwrap()
+    else {
+        panic!("a third copy was made");
+    };
+    assert_eq!(folders.len(), 2);
+    assert_eq!(recovery_folder_count(temp.path()), 2);
+    // Unfinished copies are never taken for a good one.
+    assert!(journal_recoveries(&database).is_empty());
+    let receipt = ready(check_journal_recovery(&database, "build-1", true).unwrap());
+    assert!(!folders.contains(&receipt.recovery_dir));
+    assert!(folders.iter().all(|folder| folder.exists()));
+}
+
+#[test]
+fn copies_need_room_with_a_reserve_and_so_does_undo() {
+    const MIB: u64 = 1024 * 1024;
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    // Enough for the copies, not for what stays free beside them.
+    TEST_FREE_SPACE.set(Some(1024 * MIB));
+    let error = check_journal_recovery(&database, "build-1", false).unwrap_err();
+    assert!(error.to_string().contains(RECOVERY_NEEDS_ROOM), "{error}");
+    assert_eq!(recovery_folder_count(temp.path()), 0);
+    // A person who asks is not held to what an automatic check leaves free.
+    ready(check_journal_recovery(&database, "build-1", true).unwrap());
+    // A person's own command keeps the smaller reserve.
+    let receipt = prepare_journal_recovery(&database).unwrap();
+    apply_journal_recovery(&database, &receipt.recovery_dir).unwrap();
+    let repaired = library_files(temp.path());
+    TEST_FREE_SPACE.set(Some(MIB));
+    let error = undo_journal_recovery(&database, &receipt.recovery_dir).unwrap_err();
+    assert!(error.to_string().contains(UNDO_NEEDS_ROOM), "{error}");
+    TEST_FREE_SPACE.set(None);
+    assert_eq!(library_files(temp.path()), repaired);
+    assert_eq!(
+        read_journal_recovery_receipt(&receipt.recovery_dir)
+            .unwrap()
+            .state,
+        JournalRecoveryState::Applied
+    );
+    undo_journal_recovery(&database, &receipt.recovery_dir).unwrap();
+}
+
+/// The check holds the upgrade lock while it copies. A page that opens the
+/// library then is refused at once; it does not wait for the lock.
+#[test]
+fn opening_a_library_that_needs_repair_does_not_wait_for_the_check() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    let _held = super::backup_ownership::UpgradeLock::acquire(&database).unwrap();
+    let existing = |path: &Path| Database::open_existing(path).err();
+    let or_create = |path: &Path| Database::open_or_create(path).err();
+    for open in [&existing as &dyn Fn(&Path) -> _, &or_create] {
+        let started = std::time::Instant::now();
+        let error = open(&database).unwrap().to_string();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(error.contains("database-recover-journal"), "{error}");
+    }
+}
+
+/// A slow writer is told by its lock, not by its journal standing still.
+#[test]
+fn a_writer_at_work_is_never_taken_for_an_abandoned_journal() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("library.sqlite3");
+    let writer = cut_off_write(&database);
+    for _ in 0..3 {
+        assert_eq!(super::journal_state::abandoned_journal(&database), None);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    drop(writer);
+    let cut_off = interrupted_library(&temp.path().join("other"), true);
+    assert!(super::journal_state::abandoned_journal(&cut_off).is_some());
+}
+
+/// A repaired library, its interrupted original and the recovery folder.
+fn repaired(dir: &Path) -> (PathBuf, Vec<(String, Vec<u8>)>, PathBuf) {
+    let database = interrupted_library(dir, true);
+    let originals = library_files(dir);
+    let receipt = prepare_journal_recovery(&database).unwrap();
+    apply_journal_recovery(&database, &receipt.recovery_dir).unwrap();
+    (database, originals, receipt.recovery_dir)
+}
+
+/// Wherever an undo is cut off, the library is whole, or refused; never the
+/// half-saved one opened as if it were whole. Undoing again finishes.
+#[test]
+fn an_undo_cut_off_anywhere_never_leaves_a_half_saved_library_that_opens() {
+    for (stop, opens) in [
+        (UndoStop::Staged, true),
+        (UndoStop::Recorded, true),
+        (UndoStop::JournalBack, false),
+        (UndoStop::BothBack, false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (database, originals, folder) = repaired(temp.path());
+        let repaired_file = super::LibraryFile::at(&database).unwrap();
+        // What a kill during an earlier undo leaves is no obstacle.
+        fs::write(folder.join("undo-ready-database"), b"part").unwrap();
+        UNDO_STOP.set(Some(stop));
+        assert!(undo_journal_recovery(&database, &folder).is_err());
+        UNDO_STOP.set(None);
+        assert_eq!(
+            Database::open_read_only(&database).is_ok(),
+            opens,
+            "{stop:?}"
+        );
+        if opens {
+            assert_eq!(committed_rows(&database), ROWS as i64, "{stop:?}");
+        } else {
+            assert_eq!(
+                cut_off_journal_recovery(&database)
+                    .unwrap()
+                    .unwrap()
+                    .recovery_dir,
+                folder
+            );
+        }
+        let undone = undo_journal_recovery(&database, &folder).unwrap();
+        // Also after a cut-off, the receipt names the first and the last file.
+        let step = undone.undo.unwrap().replacement.unwrap();
+        assert_eq!(step.before, repaired_file, "{stop:?}");
+        assert_eq!(step.after, super::LibraryFile::at(&database).unwrap());
+        assert_ne!(step.before, step.after);
+        assert_eq!(library_files(temp.path()), originals, "{stop:?}");
+        assert!(!folder.join("undo-ready-database").exists());
+        assert!(!folder.join("undo-ready-journal").exists());
+    }
+}
+
+/// The interrupted database is back but its journal is gone: it looks whole
+/// to SQLite. EmuWiz refuses it in every way of opening and finishes the undo.
+#[test]
+fn the_interrupted_library_without_its_journal_is_refused_and_finished() {
+    let temp = tempfile::tempdir().unwrap();
+    let (database, originals, folder) = repaired(temp.path());
+    UNDO_STOP.set(Some(UndoStop::BothBack));
+    assert!(undo_journal_recovery(&database, &folder).is_err());
+    UNDO_STOP.set(None);
+    fs::remove_file(journal_of(&database)).unwrap();
+    for error in [
+        Database::open_read_only(&database).err().unwrap(),
+        Database::open_existing(&database).err().unwrap(),
+        Database::open_or_create(&database).err().unwrap(),
+    ] {
+        assert!(error.to_string().contains("undoing the repair"), "{error}");
+    }
+    let found = cut_off_journal_recovery(&database).unwrap().unwrap();
+    assert_eq!(found.recovery_dir, folder);
+    let undone = undo_journal_recovery(&database, &folder).unwrap();
+    assert_eq!(undone.state, JournalRecoveryState::Undone);
+    assert_eq!(library_files(temp.path()), originals);
+    // And it can be repaired again; the old note is in nobody's way.
+    let again = prepare_journal_recovery(&database).unwrap();
+    apply_journal_recovery(&database, &again.recovery_dir).unwrap();
+    assert_eq!(committed_rows(&database), ROWS as i64);
+}
+
+/// Another program opens the library between the two steps: SQLite rolls the
+/// journal back on the file that is about to go, and removes it.
+#[test]
+fn a_program_that_opens_the_library_during_the_undo_does_not_take_the_journal() {
+    fn open(database: &Path) {
+        let connection = Connection::open(database).unwrap();
+        connection
+            .query_row("SELECT COUNT(*) FROM archives", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        drop(connection);
+        assert!(!journal_of(database).exists(), "the journal was not taken");
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (database, originals, folder) = repaired(temp.path());
+    UNDO_OUTSIDER.set(Some((UndoStop::JournalBack, open)));
+    let undone = undo_journal_recovery(&database, &folder);
+    UNDO_OUTSIDER.set(None);
+    assert_eq!(undone.unwrap().state, JournalRecoveryState::Undone);
+    assert_eq!(library_files(temp.path()), originals);
+}
+
+/// Somebody changes the library while the files are made ready: the undo
+/// has not started, and nothing of it is left behind.
+#[test]
+fn a_library_changed_while_the_undo_is_made_ready_is_left_alone() {
+    fn change(database: &Path) {
+        let connection = Connection::open(database).unwrap();
+        connection
+            .execute_batch("UPDATE archives SET normalized_name = 'changed meanwhile'")
+            .unwrap();
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (database, _, folder) = repaired(temp.path());
+    UNDO_OUTSIDER.set(Some((UndoStop::Staged, change)));
+    let refused = undo_journal_recovery(&database, &folder);
+    UNDO_OUTSIDER.set(None);
+    let error = refused.unwrap_err().to_string();
+    assert!(error.contains("Nothing was changed"), "{error}");
+    assert_eq!(
+        read_journal_recovery_receipt(&folder).unwrap().state,
+        JournalRecoveryState::Applied
+    );
+    assert!(Database::open_read_only(&database).is_ok());
+    let left: Vec<_> = fs::read_dir(&folder)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("undo"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// Not only [`Database`] opens the library: folder moves, the collection
+/// counts and the health check do too, and none may take it for whole. The
+/// drive's number may be another one after a restart.
+#[test]
+fn every_way_to_the_half_undone_library_is_refused_also_after_a_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let (database, originals, folder) = repaired(temp.path());
+    assert!(super::open_connection_with(&database, false).is_ok());
+    UNDO_STOP.set(Some(UndoStop::BothBack));
+    assert!(undo_journal_recovery(&database, &folder).is_err());
+    UNDO_STOP.set(None);
+    fs::remove_file(journal_of(&database)).unwrap();
+    let receipt = folder.join("receipt.json");
+    let mut told: serde_json::Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    let placed = &mut told["undo"]["placed_database"];
+    assert!(placed.is_object() && placed.get("device").is_none());
+    placed["device"] = 999_999.into();
+    fs::write(&receipt, serde_json::to_vec(&told).unwrap()).unwrap();
+
+    let before = fs::read(&database).unwrap();
+    for refused in [
+        super::open_connection_with(&database, false).map(drop),
+        super::open_connection(&database).map(drop),
+        super::open_read_only_connection(&database).map(drop),
+    ] {
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("choose Finish undoing"), "{error}");
+    }
+    let report = super::diagnose_database(&database);
+    assert_eq!(report.open_outcome, super::DatabaseOpenOutcome::Failed);
+    assert!(
+        report.diagnostics.iter().any(|found| {
+            found.code == super::DatabaseDiagnosticCode::RollbackRecoveryRequired
+                && found.message.contains("choose Finish undoing")
+        }),
+        "{:?}",
+        report.diagnostics
+    );
+    assert_eq!(fs::read(&database).unwrap(), before);
+    undo_journal_recovery(&database, &folder).unwrap();
     assert_eq!(library_files(temp.path()), originals);
 }

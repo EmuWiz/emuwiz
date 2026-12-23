@@ -83,6 +83,7 @@ fn dat(
     name: &str,
 ) -> LibraryDatIdentitySummary {
     LibraryDatIdentitySummary {
+        person_choice: None,
         verification_state: state,
         source: DatSourceProvenance {
             source_id: "redump-ps2".into(),
@@ -380,6 +381,7 @@ fn row(
         disc_member_hashes: Vec::new(),
         audit_file: None,
         raw_disks_as_dim: false,
+        person_choice: None,
     }
 }
 
