@@ -1461,9 +1461,15 @@ fn a_check_that_settles_nothing_leaves_an_earlier_confirmed_result_standing() {
     assert_eq!(dat_rows(&f), saved, "the confirmed result is untouched");
 
     state.confirmed = game.dat_exact.is_some();
-    let painted = crate::shared_apply_warnings::test_support::render(|ui| {
-        let _ = show(ui, &mut state, game.archive.id);
+    // Drawn as in the program, whose card titles have a style of their own.
+    let context = egui::Context::default();
+    crate::ui::theme::apply(&context);
+    let output = context.run(egui::RawInput::default(), |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            let _ = show(ui, &mut state, game.archive.id);
+        });
     });
+    let painted = crate::transaction_outcome::test_support::rendered_text(&output);
     assert!(painted.contains(STILL_CONFIRMED), "{painted}");
     let game = listed();
     assert!(game.dat_exact.is_some());

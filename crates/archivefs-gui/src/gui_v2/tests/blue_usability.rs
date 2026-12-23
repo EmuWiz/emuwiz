@@ -506,13 +506,21 @@ fn a_system_chosen_far_down_is_confirmed_where_the_row_was() {
     };
     // Down until the row and its button are well inside the window.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let both = |output: &egui::FullOutput| {
+        let row = seen(output, ROW)?;
+        let button = below(output, row.min.y, "Use it for Nintendo Game Boy")?;
+        (button.max.y < DAT_WINDOW[1] - 120.0).then_some((row, button))
+    };
     let (row, button) = loop {
-        let output = settled(&context, &mut app);
-        if let Some(row) = seen(&output, ROW)
-            && let Some(button) = below(&output, row.min.y, "Use it for Nintendo Game Boy")
-            && button.max.y < DAT_WINDOW[1] - 120.0
+        // Enough pictures for one turn of the wheel to roll out.
+        for _ in 0..12 {
+            frame(&context, &mut app, DAT_WINDOW);
+        }
+        let output = frame(&context, &mut app, DAT_WINDOW);
+        if both(&output).is_some()
+            && let Some(found) = both(&settled(&context, &mut app))
         {
-            break (row, button);
+            break found;
         }
         assert!(std::time::Instant::now() < deadline, "{:#?}", text(&output));
         let middle = egui::pos2(DAT_WINDOW[0] / 2.0, DAT_WINDOW[1] / 2.0);
@@ -778,13 +786,25 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
 fn details_closed_on_the_way_ends_the_jump() {
     let context = egui::Context::default();
     let (_folder, mut app) = long_dat_page(&context);
-    press(&context, &mut app, "Details");
-    settled(&context, &mut app);
+    // High enough for what is inside Details to be in view, whatever the
+    // status above it says.
+    const TALL: [f32; 2] = [1280.0, 4000.0];
+    let settled = |app: &mut App| {
+        for _ in 0..90 {
+            frame(&context, app, TALL);
+        }
+        frame(&context, app, TALL)
+    };
+    let press_details = |app: &mut App| {
+        let details = seen(&settled(app), "Details").expect("in view");
+        click(&context, app, TALL, details.center());
+    };
+    press_details(&mut app);
     let open = |output: &egui::FullOutput| top_of(output, "Verify library games…").is_some();
-    assert!(open(&settled(&context, &mut app)));
+    assert!(open(&settled(&mut app)));
     // Sent to the list while Details slides shut.
-    press(&context, &mut app, "Details");
-    assert!(open(&frame(&context, &mut app, DAT_WINDOW)), "half open");
+    press_details(&mut app);
+    assert!(open(&frame(&context, &mut app, TALL)), "half open");
     *app.native_workflows.as_mut().unwrap().jump_to_catalogues() = true;
     let closed = |output: &egui::FullOutput, app: &mut App| {
         assert!(top_of(output, "Verify library games…").is_none(), "closed");
@@ -792,12 +812,12 @@ fn details_closed_on_the_way_ends_the_jump() {
         let wait = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         assert!(wait > std::time::Duration::ZERO, "draws on and on");
     };
-    let output = settled(&context, &mut app);
+    let output = settled(&mut app);
     closed(&output, &mut app);
 
     // Asked for without opening Details at all.
     *app.native_workflows.as_mut().unwrap().jump_to_catalogues() = true;
-    let output = settled(&context, &mut app);
+    let output = settled(&mut app);
     closed(&output, &mut app);
 }
 

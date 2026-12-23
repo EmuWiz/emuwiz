@@ -11141,6 +11141,9 @@ pub(crate) fn show_dat_sources_page(
     {
         action = Some(DatSourcesPageAction::UndoSuggestedSystems);
     }
+    // They are about the whole list, and would push the few that are asked
+    // about out of the window. "Show all" brings them back.
+    if !needs_system {
     ui.label(egui::RichText::new("User-added DAT files and folders. These stay local-only and are never updateable.").color(theme::muted(ui)).small());
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(format!("{} source(s)", view.rows.len())).strong());
@@ -11173,6 +11176,7 @@ pub(crate) fn show_dat_sources_page(
             }
         });
         ui.add_space(6.0);
+    }
     }
     if let Some(summary) = &view.last_validate_all_summary {
         show_validate_all_summary(ui, summary);
