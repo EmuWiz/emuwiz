@@ -1240,11 +1240,7 @@ impl App {
         let font = egui::TextStyle::Button.resolve(ui.style());
         let pad = 2.0 * ui.spacing().button_padding.x;
         let gap = ui.spacing().item_spacing.x;
-        // A button is never narrower than egui's minimum: counting less made
-        // the row think it had room and "Not checked" ran under Big Picture.
-        let min_button = ui.spacing().interact_size.x;
-        let measure =
-            |text: &str| (super::title_fit::text_width(ui, text, &font) + pad).max(min_button);
+        let measure = |text: &str| super::title_fit::text_width(ui, text, &font) + pad;
         // The artwork toggle is laid out at its narrowest labels; a longer
         // one is shown only where the row has room left for it.
         let toggle = measure("Done selecting").max(measure(SELECT_FOR_ARTWORK_SHORT));
@@ -1260,10 +1256,7 @@ impl App {
         let attention = if blue {
             ReadinessFilter::ALL
                 .iter()
-                .map(|filter| {
-                    (measure(filter.label()) - pad + 2.0 * READINESS_BUTTON_PAD).max(min_button)
-                        + 2.0
-                })
+                .map(|filter| measure(filter.label()) - pad + 2.0 * READINESS_BUTTON_PAD + 2.0)
                 .sum::<f32>()
                 + gap
         } else {

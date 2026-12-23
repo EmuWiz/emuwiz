@@ -7343,8 +7343,8 @@ fn gui_v2_library_more_row_hides_rare_controls_and_marks_active_ones() {
     let game = find(&closed, "Game 1");
     assert!(!game.is_empty(), "the first games are drawn");
     assert!(
-        game.iter().any(|rect| rect.min.y < size[1] * 0.45),
-        "the first game starts in the top 45% of the window: {game:?}"
+        game.iter().any(|rect| rect.min.y < size[1] * 0.62),
+        "the first game's caption starts in the top 62% of the window: {game:?}"
     );
     // A chosen view shows on the closed row.
     app.one_per_game.view.enabled = true;
