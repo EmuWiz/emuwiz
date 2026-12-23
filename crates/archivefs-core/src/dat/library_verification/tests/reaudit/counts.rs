@@ -212,6 +212,28 @@ fn only_exact_contents_under_several_titles_and_folders_without_a_system_need_a_
     assert_eq!(c.decisions.answers(), 2);
 }
 
+/// A game that lost its system keeps an old "in no catalogue": the folder
+/// still needs a system, and its number is every such game in it.
+#[test]
+fn a_game_without_a_system_is_asked_about_whatever_was_saved_for_it() {
+    let f = one_file_two_titles();
+    let before = counts(&f);
+    assert_eq!(before.decisions.games_to_ask(), 1);
+    let changed = rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "UPDATE platform_assignments SET is_current = 0 WHERE archive_id = 3",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!(c.waiting.get(&WaitingFor::SystemKnown), Some(&2), "{c:?}");
+    assert_eq!(c.decisions.games_to_ask(), 2);
+    assert_eq!(c.checked_no_match + 1, before.checked_no_match);
+}
+
 #[test]
 fn a_missing_file_is_never_a_decision() {
     use crate::dat::game_check::CheckWhy;

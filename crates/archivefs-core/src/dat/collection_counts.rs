@@ -408,6 +408,7 @@ fn count_gathered(
             plan,
             arcade: arcade_sets.contains(&archive.id),
             missing: archive.last_verified_missing_at.is_some(),
+            no_system: !platforms.contains_key(&archive.id),
             can_choose: named.titles.contains_key(&archive.id),
             reason: reasons.get(&archive.id).map(String::as_str),
             ext: archive
@@ -459,6 +460,8 @@ struct Facts<'a> {
     arcade: bool,
     /// A scan found the file gone from this place.
     missing: bool,
+    /// Nothing says which system it is for.
+    no_system: bool,
     /// Several titles fit its exact contents: a person can settle it.
     can_choose: bool,
     reason: Option<&'a str>,
@@ -581,6 +584,7 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         plan,
         arcade,
         missing,
+        no_system,
         can_choose,
         reason,
         ext,
@@ -607,6 +611,10 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         buckets.verified_unconfirmed += 1;
     } else if *can_choose {
         buckets.needs_choice += 1;
+    } else if *no_system && !*missing {
+        // An older "in no catalogue" says nothing while the system is unknown:
+        // the right catalogue was never asked.
+        *buckets.waiting.entry(WaitingFor::SystemKnown).or_insert(0) += 1;
     } else if !*missing && current(&names_entries) {
         // Choosing would prove nothing, so nobody is asked to.
         buckets.checked_unsettled += 1;
