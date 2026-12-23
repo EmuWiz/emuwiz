@@ -3392,7 +3392,13 @@ impl App {
                                     if panel.history_job == Some(id) {
                                         panel.history_job = None;
                                     }
-                                    if generation == self.saves_states.generation {
+                                    // A save change that ended while it was read
+                                    // (it runs beside the queue) cleared
+                                    // `loaded_for`: that answer may show restore
+                                    // points from before it, so it is read again.
+                                    if generation == self.saves_states.generation
+                                        && panel.loaded_for.is_some()
+                                    {
                                         panel.report = Some(report);
                                     } else {
                                         panel.loaded_for = None;
@@ -3411,6 +3417,16 @@ impl App {
                                     let (message, ok) =
                                         single_file_restore::receive(self, id, *outcome);
                                     self.settle_save_step(id, message, ok);
+                                }
+                                Payload::NotWanted => {
+                                    let untied = &mut self.saves_states.snapshots.untied;
+                                    if untied.job == Some(id) {
+                                        untied.job = None;
+                                    }
+                                    self.activity.supersede(
+                                        id,
+                                        "Not needed any more: another game was opened. Nothing was changed.".into(),
+                                    );
                                 }
                                 Payload::UntiedSaveCheck { checked, key } => {
                                     save_snapshots::untied_received(self, id, key, checked);

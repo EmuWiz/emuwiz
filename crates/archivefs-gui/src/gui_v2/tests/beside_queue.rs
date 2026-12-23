@@ -218,3 +218,175 @@ fn four_hanging_checks_hold_neither_the_queue_nor_more_than_four_places() {
     assert_eq!(finished_set(&backend, 5), vec![1, 2, 3, 4, 5]);
     assert_eq!(counts.1.load(Ordering::SeqCst), 4, "never more than four");
 }
+
+/// The save history runs beside the queue, so a restore or Undo can end
+/// while it is read. Its answer then may predate the change: it is never
+/// shown, and the history is read again.
+#[test]
+fn a_save_history_read_before_a_save_change_ended_is_read_again_not_shown() {
+    use super::backend::{Backend, Event, Payload};
+    use super::save_snapshots::SnapshotReport;
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    let generation = app.saves_states.generation;
+    app.saves_states.snapshots.loaded_for = Some((7, generation));
+    app.saves_states.snapshots.history_job = Some(4);
+    // A restore ended meanwhile: it asks for the history again.
+    app.saves_states.snapshots.loaded_for = None;
+    answers
+        .send(Event::Finished {
+            id: 4,
+            outcome: Ok(Payload::SaveSnapshotHistory {
+                report: SnapshotReport::default(),
+                generation,
+            }),
+        })
+        .unwrap();
+    app.poll(&context);
+    let panel = &app.saves_states.snapshots;
+    assert!(panel.report.is_none(), "the older answer is not shown");
+    assert_eq!(panel.loaded_for, None, "it is read again");
+    assert_eq!(panel.history_job, None);
+    // Without a change meanwhile the answer is shown as before.
+    app.saves_states.snapshots.loaded_for = Some((7, generation));
+    app.saves_states.snapshots.history_job = Some(5);
+    answers
+        .send(Event::Finished {
+            id: 5,
+            outcome: Ok(Payload::SaveSnapshotHistory {
+                report: SnapshotReport::default(),
+                generation,
+            }),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.saves_states.snapshots.report.is_some());
+}
+
+#[test]
+fn a_parked_check_sent_after_a_change_waits_for_the_change() {
+    let backend = super::backend::Backend::start(egui::Context::default());
+    let first = gate(false);
+    backend.send(1, beside(&first, "copy")).unwrap();
+    wait_started(&backend, 1);
+    let change = gate(false);
+    backend
+        .send(2, super::backend::Command::Block(Arc::clone(&change)))
+        .unwrap();
+    wait_started(&backend, 2);
+    // Parked behind the first of its kind, after the change was sent.
+    backend.send(3, beside(&gate(true), "copy")).unwrap();
+    release(&first);
+    assert_eq!(next_finished(&backend, Duration::from_secs(10)), Some(1));
+    assert_eq!(
+        next_finished(&backend, Duration::from_millis(400)),
+        None,
+        "it waits for the change"
+    );
+    release(&change);
+    assert_eq!(next_finished(&backend, Duration::from_secs(10)), Some(2));
+    assert_eq!(next_finished(&backend, Duration::from_secs(10)), Some(3));
+}
+
+#[test]
+fn a_check_waiting_for_an_earlier_command_never_begins_once_the_window_closes() {
+    let backend = super::backend::Backend::start(egui::Context::default());
+    let change = gate(false);
+    backend
+        .send(1, super::backend::Command::Block(Arc::clone(&change)))
+        .unwrap();
+    wait_started(&backend, 1);
+    let counts = running();
+    backend
+        .send(
+            2,
+            super::backend::Command::BesideBlock(gate(true), Arc::clone(&counts), "copy"),
+        )
+        .unwrap();
+    // The earlier command ends only after closing has begun.
+    let late = Arc::clone(&change);
+    let opener = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        release(&late);
+    });
+    drop(backend);
+    opener.join().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(counts.1.load(Ordering::SeqCst), 0, "it never ran");
+}
+
+/// Each game opened asks for its untied-save check. A newer one replaces
+/// one still parked, so the game on screen is not checked after every game
+/// opened before it; the replaced one keeps no result.
+#[test]
+fn a_newer_untied_save_check_replaces_one_still_parked() {
+    let backend = super::backend::Backend::start(egui::Context::default());
+    let hang = gate(false);
+    // Stands for a check of this kind still running on a slow drive.
+    backend.send(1, beside(&hang, "UntiedSaveCheck")).unwrap();
+    wait_started(&backend, 1);
+    let untied = |game: i64| super::backend::Command::UntiedSaveCheck {
+        saves: Vec::new(),
+        key: (game, 0),
+    };
+    backend.send(2, untied(2)).unwrap();
+    backend.send(3, untied(3)).unwrap();
+    match backend.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+        super::backend::Event::Finished {
+            id: 2,
+            outcome: Ok(super::backend::Payload::NotWanted),
+        } => {}
+        _ => panic!("the replaced check is answered as not wanted"),
+    }
+    release(&hang);
+    assert_eq!(next_finished(&backend, Duration::from_secs(10)), Some(1));
+    loop {
+        if let super::backend::Event::Finished { id, outcome } =
+            backend.rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        {
+            assert_eq!(id, 3);
+            assert!(matches!(
+                outcome,
+                Ok(super::backend::Payload::UntiedSaveCheck { key: (3, 0), .. })
+            ));
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_replaced_untied_check_keeps_no_result_and_closes_its_activity() {
+    use super::backend::{Backend, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    let id = app.activity.queue(
+        "Checking saves EmuWiz has not tied to this game",
+        Route::Section(Section::Saves),
+        false,
+    );
+    let before = app.activity.active();
+    app.saves_states.snapshots.untied.for_key = Some((3, 0));
+    app.saves_states.snapshots.untied.job = Some(id + 1);
+    answers
+        .send(Event::Finished {
+            id,
+            outcome: Ok(Payload::NotWanted),
+        })
+        .unwrap();
+    app.poll(&context);
+    let untied = &app.saves_states.snapshots.untied;
+    assert!(untied.checked.is_empty(), "nothing kept for it");
+    assert_eq!(untied.job, Some(id + 1), "the newer check is awaited");
+    assert_eq!(untied.for_key, Some((3, 0)));
+    assert_eq!(
+        app.activity.active(),
+        before - 1,
+        "its Activity entry is closed"
+    );
+}

@@ -545,10 +545,9 @@ impl Command {
         }
     }
 
-    /// Commands that run on their own thread beside the queue: each only
-    /// reads for a long time and needs nothing the queued commands change.
-    /// A library load: it only reads what a command beside the queue needs,
-    /// so such a command does not wait for it.
+    /// A library load or scan: it writes nothing a command beside the queue
+    /// reads (none opens the library database), so such a command does not
+    /// wait for it.
     fn is_library_load(&self) -> bool {
         #[cfg(test)]
         if matches!(self, Command::LoadBlock(..)) {
@@ -557,6 +556,18 @@ impl Command {
         matches!(self, Command::Load { .. })
     }
 
+    /// A check still parked beside the queue that a newer one of its kind
+    /// replaces: the untied-save check of a game no longer on screen (each
+    /// game opened asks for one; going back to a game asks again).
+    fn replaces_parked(&self) -> bool {
+        matches!(self, Command::UntiedSaveCheck { .. })
+    }
+
+    /// Commands that run on their own thread beside the queue (see
+    /// `BesideLane`): long reads, or a copy into a folder of their own, that
+    /// need nothing a load or scan writes. Each still waits for every other
+    /// command sent before it; one sent after it does not wait for it, so a
+    /// save change is guarded by the window (`Command::save_change`).
     pub(super) fn runs_beside_queue(&self) -> bool {
         #[cfg(test)]
         if matches!(self, Command::BesideBlock(..)) {
@@ -572,6 +583,12 @@ impl Command {
                     off_queue: true,
                     ..
                 }
+        ) || matches!(
+            self,
+            // Only reads snapshots, checked and working copies and receipts
+            // (receipts are replaced whole, so it sees old or new); the
+            // window asks again after every save change.
+            Command::SaveSnapshotHistory { .. }
         ) || matches!(
             self,
             // It only reads (settings, emulators, catalogues) and needs
@@ -751,6 +768,9 @@ pub(super) enum Payload {
         >,
         key: (i64, u64),
     },
+    /// A check waiting beside the queue that a newer one replaced before it
+    /// began: nothing was read or changed, and no result is kept for it.
+    NotWanted,
 }
 
 #[derive(Clone, Debug)]
@@ -831,6 +851,8 @@ struct Queues {
     beside: std::collections::HashSet<&'static str>,
     /// Commands beside the queue that have passed their wait and are running.
     executing: usize,
+    /// The window is closing: nothing beside the queue starts any more.
+    closed: bool,
     /// Commands beside the queue whose kind was busy when sent, oldest first,
     /// each with what it waits for. Never in the queue, so the worker never
     /// waits for one.
@@ -882,7 +904,7 @@ impl Queues {
     }
     /// The window is closing: nothing waits for anything any more.
     fn close_beside(&mut self) {
-        self.unfinished.clear();
+        self.closed = true;
         self.parked.clear();
     }
     fn waiting(&self) -> usize {
@@ -985,6 +1007,9 @@ impl BesideLane {
     fn offer(&self, id: u64, command: Command, wait_for_earlier: bool) {
         let label = command.label();
         let mut queues = self.lock();
+        if queues.closed {
+            return;
+        }
         let barrier = if wait_for_earlier {
             queues.barrier()
         } else {
@@ -997,7 +1022,27 @@ impl BesideLane {
             barrier,
         };
         if queues.beside.contains(label) {
+            // A newer check for another game replaces one still parked: its
+            // answer is no longer wanted.
+            let replaced = if beside.command.replaces_parked() {
+                let at = queues
+                    .parked
+                    .iter()
+                    .position(|parked| parked.command.replaces_parked());
+                at.and_then(|at| queues.parked.remove(at))
+            } else {
+                None
+            };
             queues.parked.push_back(beside);
+            drop(queues);
+            if let Some(replaced) = replaced {
+                let outcome = Ok(Payload::NotWanted);
+                let _ = self.answers.send(Event::Finished {
+                    id: replaced.id,
+                    outcome,
+                });
+                self.repaint.request_repaint();
+            }
             return;
         }
         queues.beside.insert(label);
@@ -1017,11 +1062,19 @@ impl BesideLane {
         let lane = self.clone();
         let started = std::thread::Builder::new().spawn_worker_thread(move || {
             let mut held = lane.lock();
-            while held.earlier_unfinished(barrier) || held.executing >= BESIDE_AT_ONCE {
+            while !held.closed
+                && (held.earlier_unfinished(barrier) || held.executing >= BESIDE_AT_ONCE)
+            {
                 held = lane
                     .settled
                     .wait(held)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            if held.closed {
+                // Closing while it waited: it never begins.
+                drop(held);
+                lane.release(label, false);
+                return;
             }
             held.executing += 1;
             drop(held);
@@ -1059,10 +1112,14 @@ impl BesideLane {
         if ran {
             queues.executing -= 1;
         }
-        let next = queues
-            .parked
-            .iter()
-            .position(|parked| parked.label == label)
+        let next = (!queues.closed)
+            .then(|| {
+                queues
+                    .parked
+                    .iter()
+                    .position(|parked| parked.label == label)
+            })
+            .flatten()
             .and_then(|at| queues.parked.remove(at));
         if next.is_none() {
             queues.beside.remove(label);
@@ -1299,13 +1356,15 @@ impl Backend {
                     "Background worker: {label} took {} ms ({behind} more waiting)",
                     began.elapsed().as_millis()
                 );
-                // Commands started beside the queue after this one may go now.
+                // Answered first: a command beside the queue that waited for
+                // this one never answers before it.
+                let window_gone = answers.send(Event::Finished { id, outcome }).is_err();
                 worker_queues
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .finished(seq);
                 worker_settled.notify_all();
-                if answers.send(Event::Finished { id, outcome }).is_err() {
+                if window_gone {
                     break;
                 }
                 context.request_repaint();
