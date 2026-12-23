@@ -617,6 +617,33 @@ fn page_after_check(
     page_frame(ctx, page, state, f, None, vec![])
 }
 
+/// Scrolls down until the button is in view and presses it there.
+fn scroll_to_and_press(
+    ctx: &egui::Context,
+    page: &DatSourcesPageState,
+    state: &mut DatSourcesPageUi,
+    f: &Fixture,
+    label: &str,
+) {
+    let pos = (1..60)
+        .find_map(|step| {
+            let offset = Some(step as f32 * 20.0);
+            page_frame(ctx, page, state, f, offset, vec![]);
+            let output = page_frame(ctx, page, state, f, None, vec![]);
+            in_view(&output, label)
+        })
+        .expect("scrolling reaches the button");
+    let press = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let down = vec![egui::Event::PointerMoved(pos), press(true)];
+    page_frame(ctx, page, state, f, None, down);
+    page_frame(ctx, page, state, f, None, vec![press(false)]);
+}
+
 /// After "Confirm verification" the page used to stand at its top again, with
 /// the result out of sight below.
 #[test]
@@ -630,23 +657,7 @@ fn the_page_shows_the_result_of_a_confirmed_check_and_then_stays_put() {
         in_view(&top, "Preview: ").is_none(),
         "the result's place must be below the first screen for this test"
     );
-    let pos = (1..60)
-        .find_map(|step| {
-            let offset = Some(step as f32 * 20.0);
-            page_frame(&ctx, &page, &mut state, &f, offset, vec![]);
-            let output = page_frame(&ctx, &page, &mut state, &f, None, vec![]);
-            in_view(&output, "Confirm verification")
-        })
-        .expect("scrolling reaches the button");
-    let press = |pressed| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: Default::default(),
-    };
-    let down = vec![egui::Event::PointerMoved(pos), press(true)];
-    page_frame(&ctx, &page, &mut state, &f, None, down);
-    page_frame(&ctx, &page, &mut state, &f, None, vec![press(false)]);
+    scroll_to_and_press(&ctx, &page, &mut state, &f, "Confirm verification");
     assert!(state.simple.verification.busy(), "the check was confirmed");
 
     let output = page_after_check(&ctx, &page, &mut state, &f);
@@ -666,6 +677,20 @@ fn the_page_shows_the_result_of_a_confirmed_check_and_then_stays_put() {
     }
     let output = page_frame(&ctx, &page, &mut state, &f, None, vec![]);
     assert!(in_view(&output, "Check My Games").is_some());
+}
+
+#[test]
+fn the_page_shows_a_finished_preview_with_its_confirm_button() {
+    let f = Fixture::new();
+    let (page, mut state) = previewed_page(&f);
+    state.simple.verification.preview = None;
+    let ctx = egui::Context::default();
+    page_frame(&ctx, &page, &mut state, &f, None, vec![]);
+    scroll_to_and_press(&ctx, &page, &mut state, &f, "Preview verification");
+    assert!(state.simple.verification.busy(), "the preview was started");
+    let output = page_after_check(&ctx, &page, &mut state, &f);
+    assert!(in_view(&output, "Preview: Game Boy").is_some());
+    assert!(in_view(&output, "Confirm verification").is_some());
 }
 
 #[test]

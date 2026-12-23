@@ -81,8 +81,8 @@ pub(super) struct Controller {
     /// After a check: look for its unmatched games in other systems'
     /// catalogues (on request only).
     pub(super) other_systems: other_systems::OtherSystems,
-    /// A confirmed check just ended: bring its result (or why there is none)
-    /// into view, once.
+    /// A preview or a confirmed check just ended: bring what it came to (or
+    /// why there is nothing) into view, once.
     show_result: bool,
     /// The database the last poll was given, for the corrections worker.
     database: Option<PathBuf>,
@@ -169,8 +169,8 @@ impl Controller {
         }
         if finished {
             self.receiver = None;
-            // Only a confirmed check can be cancelled; a preview cannot.
-            self.show_result = self.cancel.take().is_some();
+            self.cancel = None;
+            self.show_result = true;
         }
         if self.other_systems.poll(self.database.as_deref()) {
             // A correction or its Undo: hosts reload the library.
@@ -274,9 +274,10 @@ impl Controller {
                 .request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
-        // While a check runs the page shows only its progress, so it is short
-        // and stands at its top. The frame that sees the end is still that
-        // short page: the result is brought into view on the next, full one.
+        // While a preview or a check runs the page shows only its progress, so
+        // it is short and stands at its top. The frame that sees the end is
+        // still that short page: the result is brought into view on the next,
+        // full one.
         let mut show_result = false;
         if self.show_result {
             if was_busy {
@@ -294,7 +295,7 @@ impl Controller {
         }
         if let Some(t) = &self.totals {
             let shown = ui.strong(result_sentence(t));
-            if show_result {
+            if std::mem::take(&mut show_result) {
                 shown.scroll_to_me(Some(egui::Align::TOP));
             }
             ui.label(if t.errors > 0 || t.not_checked > t.remote_skipped {
@@ -362,10 +363,13 @@ impl Controller {
         let mut confirm = false;
         let mut include_remote = None;
         if let Some(p) = &self.preview {
-            ui.strong(format!(
+            let shown = ui.strong(format!(
                 "Preview: {} · {} eligible games · {} bytes",
                 p.platform, p.eligible_games, p.bytes
             ));
+            if show_result {
+                shown.scroll_to_me(Some(egui::Align::TOP));
+            }
             // Primary action precedes technical details and exclusion rows so it stays reachable at 1024×600.
             let remote = p.remote_included;
             let label = if remote.games > 0 {
