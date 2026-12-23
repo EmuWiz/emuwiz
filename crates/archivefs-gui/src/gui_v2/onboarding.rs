@@ -507,6 +507,7 @@ fn lifecycle_emulator_card(
                         | archivefs_core::emulator_lifecycle::LifecycleState::Broken
                 ) && button(ui, "Open Emulator Setup")
                 {
+                    super::setup_target::request(ui.ctx(), &emulator.emulator_id);
                     *action = Some(Action::Open(Section::Emulators));
                 }
                 ui.collapsing("Advanced details", |ui| {
