@@ -763,3 +763,29 @@ fn a_known_refusal_keeps_the_launch_buttons_off() {
     assert_eq!(workflows.launch_panel_enabled, Some(false));
     assert!(text_at(&output, "Not available right now").is_some());
 }
+
+#[test]
+fn what_the_card_showed_at_the_press_is_kept_for_every_attempt_and_ends_with_the_press() {
+    use archivefs_core::launch::Pcsx2ExpectedFirmware as Expected;
+    let dir = tempfile::tempdir().unwrap();
+    let path = stalling(dir.path());
+    let mut workflows = selected(&path, Duration::from_millis(600));
+    workflows.offer_play_for_test = Some(7);
+    let context = egui::Context::default();
+    let _ = workflows.readiness_action_route(&context, ReadinessAction::Play, 7);
+    // The press took the card's state once (here the fixture has drawn none).
+    workflows.play_shown_firmware = Some((7, Expected::Verified));
+    // Every later attempt reads the same kept state, however the card changes.
+    let outcome = loop {
+        let outcome = workflows.try_play(7);
+        if outcome == PlayOutcome::Waiting {
+            assert_eq!(workflows.play_shown_firmware, Some((7, Expected::Verified)));
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        break outcome;
+    };
+    // The press ended (refused here): the kept state ends with it.
+    assert_eq!(outcome, PlayOutcome::Blocked);
+    assert_eq!(workflows.play_shown_firmware, None);
+}
