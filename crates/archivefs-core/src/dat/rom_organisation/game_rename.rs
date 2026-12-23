@@ -2649,7 +2649,28 @@ pub fn earlier_paths_from_history(journal_dir: &Path, path: &Path) -> Result<Vec
 /// one of its saves not (recovery proved that save's rename never ran).
 /// Undo of that History entry puts the game and its saves back.
 pub fn is_unfinished_rename(transaction: &RenameTransaction) -> bool {
-    unfinished_rename_paths(transaction).is_some()
+    unfinished_rename_paths(transaction).is_some() || !names_an_undo_needs(transaction).is_empty()
+}
+
+/// After an Undo that did not finish: each file not yet back, as (its old
+/// name, where it is now). The old names stay reserved for that Undo: no
+/// other game may take one, though the game itself may be renamed back.
+pub fn names_an_undo_needs(transaction: &RenameTransaction) -> Vec<(PathBuf, PathBuf)> {
+    use crate::dat::rename_apply::model::{EntryState, TransactionState};
+    if transaction.state != TransactionState::RollbackFailed {
+        return Vec::new();
+    }
+    transaction
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.state,
+                EntryState::Applied | EntryState::RollbackFailed
+            )
+        })
+        .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
+        .collect()
 }
 
 /// The paths of what is unfinished in `transaction`, or `None` when it is
@@ -2747,6 +2768,23 @@ pub fn refuse_if_unfinished_rename(
             "An earlier rename of this game did not finish (History: {}). Open History and Undo it first; it puts the game and its saves back. Nothing was changed.",
             transaction.transaction_id
         ));
+    }
+    // A name an unfinished Undo still needs is never taken by another file;
+    // a file going back to its own old name is that Undo's own wish.
+    let mut moves = vec![(preview.source.as_path(), preview.destination.as_path())];
+    for save in &preview.saves {
+        moves.push((save.source.as_path(), save.destination.as_path()));
+    }
+    for transaction in journals.iter() {
+        for (old, now) in names_an_undo_needs(transaction) {
+            if moves.iter().any(|(from, to)| *to == old && *from != now) {
+                return Err(format!(
+                    "{} is the old name of a file that an earlier Undo could not put back yet (History: {}). Choose another name, or finish that Undo first in History. Nothing was changed.",
+                    file_name_of(&old),
+                    transaction.transaction_id
+                ));
+            }
+        }
     }
     if let Some(problem) = problems.first() {
         return Err(format!(
