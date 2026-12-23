@@ -501,15 +501,12 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mode = fs::symlink_metadata(path)
         .map(|m| m.permissions().mode() & 0o7777)
         .unwrap_or(0o600);
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let temp = dir.join(format!(
-        ".{name}.emuwiz-{}-{nanos}-{unique}",
-        std::process::id()
-    ));
+    // One name per file (every caller holds the settings lock): a copy a
+    // killed pass left is replaced, so none piles up.
+    let temp = dir.join(format!(".{name}.emuwiz-new"));
+    if fs::symlink_metadata(&temp).is_ok_and(|m| m.file_type().is_file()) {
+        let _ = fs::remove_file(&temp);
+    }
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)

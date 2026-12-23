@@ -676,7 +676,7 @@ fn nothing_changed_has_its_own_words_and_the_launch_copy_goes_once_settled() {
     let r = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
     assert_eq!(r[0].state, WaitingState::NothingChanged);
     assert!(
-        r[0].words().contains("changed no settings"),
+        r[0].words().contains("Nothing more needed saving"),
         "{}",
         r[0].words()
     );

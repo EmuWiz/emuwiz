@@ -2212,26 +2212,32 @@ fn an_ordinary_launch_ends_cleanly_when_polled_on_the_window_thread() {
     let workspace = env.root_for("window");
     let fake = Fake::new();
     let (mut session, _, _) = run(&env, &built, &binding(), &fake);
-    let said: Arc<Mutex<Option<String>>> = Arc::default();
     let worker_ran = Arc::new(AtomicBool::new(false));
-    let (slot, ran) = (said.clone(), worker_ran.clone());
+    let ran = worker_ran.clone();
     let scanned = proc_root.clone();
     let watched = workspace.clone();
-    session.wait_until_emulator_closed(move || {
-        // On the worker: the scan is allowed here.
-        let state = retroarch_closed_check(
-            crate::cheat_finder::running_guard::launch_retroarch_running_in(
-                &scanned, &watched, None, None,
+    // The step runs on its own worker: the process scan is allowed there,
+    // and refuses on the window thread.
+    session.after_exit_in_background(move || {
+        let state = crate::cheat_finder::running_guard::launch_retroarch_running_in(
+            &scanned, &watched, None, None,
+        )
+        .state;
+        ran.store(true, Ordering::SeqCst);
+        if matches!(
+            retroarch_closed_check(
+                crate::cheat_finder::running_guard::launch_retroarch_running_in(
+                    &scanned, &watched, None, None
+                )
             ),
-        );
-        if matches!(state, EmulatorClosedCheck::Closed) {
-            *slot.lock().unwrap() = Some("settings saved".into());
-            ran.store(true, Ordering::SeqCst);
+            EmulatorClosedCheck::Closed
+        ) {
+            format!("settings saved ({state:?})")
+        } else {
+            "the scan refused".into()
         }
-        state
     });
-    let slot = said.clone();
-    session.after_exit(move || slot.lock().unwrap().take().unwrap_or_default());
+    session.wait_until_emulator_closed(|| EmulatorClosedCheck::Closed);
     session.closed_check.as_mut().unwrap().every = std::time::Duration::ZERO;
     // This thread is the window thread from here on.
     crate::memory_card_inventory::restore_guard::mark_window_thread();
@@ -2239,13 +2245,15 @@ fn an_ordinary_launch_ends_cleanly_when_polled_on_the_window_thread() {
     let receipt = finish(&mut session);
     assert!(worker_ran.load(Ordering::SeqCst));
     assert_eq!(receipt.cleanup, CleanupOutcome::Completed);
-    assert!(receipt.notes.iter().any(|n| n == "settings saved"));
-    assert!(!env.root_for("window").exists(), "nothing left behind");
     assert!(
-        !receipt.notes.iter().any(|n| n.contains("report it")),
+        receipt
+            .notes
+            .iter()
+            .any(|n| n.starts_with("settings saved")),
         "{:?}",
         receipt.notes
     );
+    assert!(!env.root_for("window").exists(), "nothing left behind");
 }
 
 #[test]

@@ -1795,6 +1795,13 @@ pub struct CheatRuntimeSession<P: RuntimeProcess> {
     /// Runs once after the emulator exited, while the workspace still
     /// exists, before cleanup; its words go into the receipt's notes.
     after_exit: Option<Box<dyn FnOnce() -> String + Send>>,
+    /// Like `after_exit`, but run on its own worker (it may wait for a lock
+    /// or sync files); the launch is finished once it has answered.
+    after_exit_background: Option<Box<dyn FnOnce() -> String + Send>>,
+    after_exit_answer: Option<std::sync::mpsc::Receiver<String>>,
+    /// The comparisons of `run_checks(false)` were made (once, before any
+    /// step that changes files).
+    checks_done: bool,
     /// EmuWiz's data folder: a folder the game wrote to is copied there so
     /// it survives a restart. `None` keeps it in the temporary area only.
     durable_root: Option<PathBuf>,
@@ -2077,6 +2084,15 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
         self.after_exit = Some(Box::new(step));
     }
 
+    /// Like [`Self::after_exit`], on a worker: the window thread never waits
+    /// for it (it may take a lock and sync files, and the process scan
+    /// refuses to run on the window thread). The comparisons of the launch
+    /// are made first, before the step changes anything; the clean-up waits
+    /// for its answer.
+    pub fn after_exit_in_background(&mut self, step: impl FnOnce() -> String + Send + 'static) {
+        self.after_exit_background = Some(Box::new(step));
+    }
+
     #[must_use]
     pub fn receipt(&self) -> &CheatRuntimeReceipt {
         &self.receipt
@@ -2175,12 +2191,57 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
     /// Dropping the session (EmuWiz closing while it waits) never deletes
     /// anything: the workspace stays for the look at the next start.
     fn finalise_or_leave(&mut self) {
+        if !self.checks_done {
+            // Before any step that changes the files.
+            self.run_checks(false);
+            self.checks_done = true;
+        }
+        if let Some(step) = self.after_exit_background.take() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let started = std::thread::Builder::new()
+                .name("emuwiz-after-exit".into())
+                .spawn(move || {
+                    let _ = sender.send(step());
+                });
+            match started {
+                Ok(_) => self.after_exit_answer = Some(receiver),
+                Err(error) => self
+                    .receipt
+                    .note(format!("The last step could not be started: {error}")),
+            }
+        }
+        if let Some(receiver) = &self.after_exit_answer {
+            match receiver.try_recv() {
+                Ok(said) => {
+                    if !said.is_empty() {
+                        self.receipt.note(said);
+                    }
+                    self.after_exit_answer = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    // Still working: the files stay until it has answered.
+                    self.receipt.cleanup = CleanupOutcome::DeferredEmulatorRunning;
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.receipt.note(
+                        "The last step ended without an answer; the files are kept.".to_string(),
+                    );
+                    self.receipt.cleanup = CleanupOutcome::DeferredEmulatorRunning;
+                    self.after_exit_answer = None;
+                    return;
+                }
+            }
+        }
         self.finalise();
     }
 
     fn finalise(&mut self) {
         // Comparisons that must hold while the files still exist.
-        self.run_checks(false);
+        if !self.checks_done {
+            self.run_checks(false);
+            self.checks_done = true;
+        }
         if let Some(step) = self.after_exit.take() {
             let said = step();
             if !said.is_empty() {
@@ -2276,6 +2337,9 @@ pub fn execute_cheat_runtime<C, P: RuntimeProcess>(
         expectations: Vec::new(),
         finished: false,
         after_exit: None,
+        after_exit_background: None,
+        after_exit_answer: None,
+        checks_done: false,
         durable_root: None,
         kept_temp: None,
         durable_copy: None,

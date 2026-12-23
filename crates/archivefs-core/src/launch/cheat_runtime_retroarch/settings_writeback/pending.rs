@@ -428,10 +428,9 @@ impl WaitingItem {
                     .unwrap_or("EmuWiz saves them once RetroArch has closed")
             ),
             WaitingState::Saved => format!("Settings from {} were saved.", self.game),
-            WaitingState::NothingChanged => format!(
-                "You changed no settings while playing {}, so nothing needed saving.",
-                self.game
-            ),
+            WaitingState::NothingChanged => {
+                format!("Nothing more needed saving from {}.", self.game)
+            }
             WaitingState::KeptAside => format!(
                 "Settings from {} were saved where your RetroArch settings had not changed \
                  since. Where they had, your newer value stayed and the one from the game is kept \

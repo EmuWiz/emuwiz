@@ -51,6 +51,11 @@ fn idle_in(proc_root: &Path, cheat_root: &Path) -> Result<(), String> {
     }
 }
 
+/// Tests: settings files a RetroArch is pretended to be open on (a test
+/// names its own file, so parallel tests do not see each other's).
+#[cfg(test)]
+pub(crate) static PRETEND_OPEN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// What the person is told while a RetroArch on their own settings runs.
 pub const OWN_SETTINGS_IN_USE: &str = "RetroArch is open with your own settings, and it writes \
      them itself when it closes";
@@ -66,6 +71,13 @@ pub fn retroarch_on_own_settings(
     real_settings: &Path,
     launch_roots: &[PathBuf],
 ) -> Result<(), String> {
+    #[cfg(test)]
+    if PRETEND_OPEN
+        .lock()
+        .is_ok_and(|open| open.iter().any(|path| path == real_settings))
+    {
+        return Err(OWN_SETTINGS_IN_USE.into());
+    }
     own_settings_in(Path::new("/proc"), real_settings, launch_roots)
 }
 

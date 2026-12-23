@@ -1248,6 +1248,113 @@ fn snapshot_trainer_mode_overrides_auto_state_loading_only_in_scratch() {
     wait_finished(&mut launched);
 }
 
+/// The real start path: a successful start leaves the settings part of the
+/// journal waiting (a restart of EmuWiz during play recovers from it), and
+/// the ordinary end saves, compares the plan first, and leaves nothing.
+#[test]
+fn a_successful_start_keeps_the_settings_journal_and_the_end_leaves_nothing() {
+    let world = World::new("journal-kept", true);
+    let cheats = selection();
+    let mut command = preflight_retroarch_cheat_launch(
+        &world.request,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+    )
+    .unwrap();
+    command.executable = fs::canonicalize("/usr/bin/true").unwrap();
+    let id = unique("journal-kept");
+    let roots = CheatRuntimeRoots::default();
+    let mut launched = launch_prepared_command(
+        &world.request,
+        command,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+        &cheats,
+        &roots,
+        &id,
+        None,
+    )
+    .unwrap();
+    let root = workspace(&id);
+    let marker = crate::launch::cheat_runtime::read_journal(&roots.approved_root, &root).unwrap();
+    assert!(
+        marker
+            .settings_waiting
+            .as_ref()
+            .is_some_and(|part| part.waiting()),
+        "the journal must still hold the settings after a successful start"
+    );
+    wait_finished(&mut launched);
+    assert!(!root.exists(), "nothing is left behind");
+    let receipt = receipt_of(&launched).unwrap();
+    assert!(
+        !receipt
+            .notes
+            .iter()
+            .any(|n| n.contains("content hash changed") || n.contains("report it")),
+        "{:?}",
+        receipt.notes
+    );
+}
+
+/// The player's own RetroArch is open when the game ends: nothing is
+/// written, the launch folder and the copy stay, the settings part waits.
+#[test]
+fn the_players_own_retroarch_open_at_the_end_keeps_the_folder_and_the_settings() {
+    let world = World::new("own-open", true);
+    let cheats = selection();
+    let mut command = preflight_retroarch_cheat_launch(
+        &world.request,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+    )
+    .unwrap();
+    command.executable = fs::canonicalize("/usr/bin/true").unwrap();
+    let id = unique("own-open");
+    let roots = CheatRuntimeRoots::default();
+    let real = world.real_config();
+    crate::cheat_finder::running_guard::PRETEND_OPEN
+        .lock()
+        .unwrap()
+        .push(real.clone());
+    let before = fs::read_to_string(&real).unwrap();
+    let mut launched = launch_prepared_command(
+        &world.request,
+        command,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+        &cheats,
+        &roots,
+        &id,
+        None,
+    )
+    .unwrap();
+    let RetroArchCheatLaunch::WithCheats { session, .. } = &mut launched else {
+        panic!("no session")
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !session
+        .receipt()
+        .notes
+        .iter()
+        .any(|n| n.contains("not saved yet"))
+    {
+        session.poll();
+        assert!(Instant::now() < deadline, "the end was never reached");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let root = workspace(&id);
+    assert!(root.exists(), "the launch folder stays");
+    assert!(root.join("retroarch/profile/retroarch.cfg").exists());
+    assert_eq!(fs::read_to_string(&real).unwrap(), before);
+    let marker = crate::launch::cheat_runtime::read_journal(&roots.approved_root, &root).unwrap();
+    assert!(marker.settings_waiting.is_some_and(|part| part.waiting()));
+    crate::cheat_finder::running_guard::PRETEND_OPEN
+        .lock()
+        .unwrap()
+        .retain(|path| path != &real);
+}
+
 #[test]
 fn a_different_frontend_than_the_verified_one_refuses_before_materialising() {
     let world = World::new("frontend-path", true);
