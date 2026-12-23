@@ -486,7 +486,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/attention.rs", 6),
     ("database/authority.rs", 3),
     ("database/bounded_import.rs", 1),
-    ("database/catalogue_health.rs", 3),
+    // 4th: `games_found_in`, read-only: which listed games are in the folder as it is now;
+    // installed games excluded.
+    ("database/catalogue_health.rs", 4),
     ("database/collection_records.rs", 2),
     ("database/collections.rs", 6),
     ("database/confirmed_folders.rs", 1),

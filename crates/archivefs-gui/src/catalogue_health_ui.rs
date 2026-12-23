@@ -1376,8 +1376,8 @@ mod tests {
             archivefs_core::catalogue_health::REBIND_REVIEW_AGAIN
         );
         let shown = rebind_refusal_text(&stale);
-        assert!(shown.contains("changed after you reviewed it"));
-        assert!(shown.contains("nothing was recorded"));
+        assert!(shown.contains("changed after you checked it"));
+        assert!(shown.contains("nothing was accepted"));
         assert!(!shown.contains("database error"));
         assert_eq!(
             rebind_refusal_text(
