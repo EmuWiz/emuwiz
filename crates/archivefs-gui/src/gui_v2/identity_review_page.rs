@@ -807,7 +807,7 @@ fn show_state(
                 .and_then(|saved| Some((&saved.source.source_id, saved.person_choice.as_ref()?)))
             {
                 ui.label(format!(
-                    "You chose this title. The file's contents match {} entries exactly, so EmuWiz did not pick between them.",
+                    "The contents match exactly; you chose the title. The same contents are listed under {} entries, so EmuWiz did not pick between them.",
                     choice.offered.len()
                 ));
                 if ui

@@ -167,3 +167,11 @@ fn results_saved_before_this_existed_still_read_and_write_without_a_choice() {
     let written = serde_json::to_string(&identity).unwrap();
     assert!(!written.contains("person_choice"));
 }
+
+#[test]
+fn the_choice_stays_when_another_catalogue_lists_the_same_bytes_under_a_third_title() {
+    let chosen = same_bytes().with_title_chosen(DUAL, "now").unwrap();
+    let mut grown = same_bytes();
+    grown.ambiguous_candidates.push("Mid-Garts (Korea)".into());
+    assert!(chosen.keeps_choice_over(&grown));
+}

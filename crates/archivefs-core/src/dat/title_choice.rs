@@ -224,10 +224,7 @@ impl PersistedLibraryDatIdentity {
             DatVerificationState::AmbiguousMultipleCandidates { .. }
         ) && incoming.hash_evidence.matched_value == self.hash_evidence.matched_value
             && incoming.hash_evidence.matched_value.is_some()
-            && incoming
-                .ambiguous_candidates
-                .iter()
-                .any(|entry| *entry == choice.title)
+            && incoming.ambiguous_candidates.contains(&choice.title)
     }
 
     /// Whether this earlier result is the several-entries result a person's
@@ -238,10 +235,7 @@ impl PersistedLibraryDatIdentity {
                 self.verification_state,
                 DatVerificationState::AmbiguousMultipleCandidates { .. }
             )
-            && self
-                .ambiguous_candidates
-                .iter()
-                .any(|entry| *entry == choice.title)
+            && self.ambiguous_candidates.contains(&choice.title)
     }
 }
 
