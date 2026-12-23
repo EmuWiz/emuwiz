@@ -588,6 +588,11 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     ui.spinner();
                     ui.label("Looking for your saves…");
                 });
+            } else if !app.library_ready_for_saves() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Waiting for the library…");
+                });
             }
             // What this page does to your files, at the top where it is
             // seen: it only looks until you confirm an action.

@@ -984,7 +984,10 @@ impl App {
     fn saves_states(&mut self, ui: &mut egui::Ui, game_id: Option<i64>) {
         self.vmu_entry(ui);
         let library = std::sync::Arc::as_ptr(&self.library) as usize;
-        if !self.saves_states.loading
+        // Names need the game list: a check before it has loaded matched
+        // nothing and was done again at once (cold start, 2026-12-23).
+        if self.library_ready_for_saves()
+            && !self.saves_states.loading
             && (self.saves_states.inventory.is_none()
                 || self
                     .saves_states

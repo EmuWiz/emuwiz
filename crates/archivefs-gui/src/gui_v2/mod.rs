@@ -1618,8 +1618,13 @@ impl App {
                 .settle(id, message.clone(), activity::Settled::Failed(message));
         }
     }
+    /// The game list the Save Centre matches saves against is there: loaded,
+    /// or it failed to load (saves are still listed, without game names).
+    fn library_ready_for_saves(&self) -> bool {
+        self.loaded || self.library_failure.is_some()
+    }
     fn start_saves_inventory(&mut self) {
-        if self.saves_states.loading {
+        if self.saves_states.loading || !self.library_ready_for_saves() {
             return;
         }
         self.saves_states.generation = self.saves_states.generation.wrapping_add(1);
