@@ -481,7 +481,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // 39th: the MAME ZIP set audit lookup; read-only and `archive_kind = 'zip'`.
     // 40th: `reported_as_xbox`, read-only and by one archive id, deciding only
     // whether a scan reads an Xbox disc's title ID again.
-    ("database.rs", 40),
+    // 41st: a person's title choice keeps the result it was made from in
+    // history; the archive path sub-select is by that archive's own id.
+    ("database.rs", 41),
     ("database/amiga_adf_identity.rs", 1),
     ("database/attention.rs", 6),
     ("database/authority.rs", 3),
