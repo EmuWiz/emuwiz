@@ -23,8 +23,128 @@ pub(super) struct Card {
     pub limit: &'static str,
 }
 
-/// The cards, newest group first. Plain words: no internal names, no paths.
-pub(super) fn cards() -> Vec<Card> {
+/// One entry in front: the card, and where to find the feature.
+pub(super) struct Entry {
+    pub card: Card,
+    /// The page and button to look for, in the words on the screen.
+    pub find: &'static str,
+}
+
+/// What is new in dev.10.6, at most eight, newest first. Add an entry only
+/// when the feature is merged and was seen working in the window.
+pub(super) fn entries() -> Vec<Entry> {
+    vec![
+        Entry {
+            card: Card {
+                title: "Patch a Saturn game from a ZIP",
+                icon: NavIcon::Puzzle,
+                line: "Apply a patch to a Saturn game that is in a ZIP. EmuWiz patches a copy, you can Play it, and Undo puts things back.",
+                button: "Open Mods & Patches",
+                route: Route::Section(Section::Mods),
+                limit: "",
+            },
+            find: "Mods & Patches, then pick the Saturn game and the patch.",
+        },
+        Entry {
+            card: Card {
+                title: "Controller pages for PlayStation 1 and 2",
+                icon: NavIcon::Controller,
+                line: "See which controller PCSX2 or DuckStation is set up for and what each button does. Preview a known-good setup, apply it, and Undo it.",
+                button: "Open your games",
+                route: Route::Section(Section::Games),
+                limit: "The settings belong to the emulator and are shared by every game in it. EmuWiz cannot tell which physical pad is which number.",
+            },
+            find: "Game Library, open a PlayStation 1 or 2 game, then the Controller section.",
+        },
+        Entry {
+            card: Card {
+                title: "PCSX2 and its BIOS",
+                icon: NavIcon::Disk,
+                line: "EmuWiz uses the BIOS folder you chose in PCSX2, and says so when PCSX2 will pick a BIOS by itself.",
+                button: "Open your games",
+                route: Route::Section(Section::Games),
+                limit: "",
+            },
+            find: "Game Library, open a PlayStation 2 game, then Can I play it?",
+        },
+        Entry {
+            card: Card {
+                title: "Less repeated work at start-up and when identifying",
+                icon: NavIcon::Magnifier,
+                line: "EmuWiz now does less of the same work again when it starts and when it identifies your games.",
+                button: "Open Identify Games",
+                route: Route::Section(Section::Check),
+                limit: "The first games still take about eight seconds to appear.",
+            },
+            find: "Identify Games, and the first screen after you open EmuWiz.",
+        },
+        Entry {
+            card: Card {
+                title: "DOS games: Reset and Remove keep EmuWiz responding",
+                icon: NavIcon::Wrench,
+                line: "Pressing \"Reset this game's changes\" or \"Remove…\" on a DOS game no longer makes EmuWiz stop responding.",
+                button: "Open your games",
+                route: Route::Section(Section::Games),
+                limit: "",
+            },
+            find: "Game Library, open a DOS game, then Can I play it?",
+        },
+        Entry {
+            card: Card {
+                title: "Why a game waits or will not start",
+                icon: NavIcon::Sparkle,
+                line: "When a game is waiting or cannot start, EmuWiz says why in plain words and shows the button that fixes it.",
+                button: "Open your games",
+                route: Route::Section(Section::Games),
+                limit: "",
+            },
+            find: "Game Library, open a game, then Can I play it?",
+        },
+        Entry {
+            card: Card {
+                title: "Museum pictures and readable names",
+                icon: NavIcon::Book,
+                line: "The ROSETTA Museum shows pictures and names you can read for what it knows about a game.",
+                button: "Open ROSETTA Museum",
+                route: Route::Tool(ToolPage::RosettaMuseum),
+                limit: "",
+            },
+            find: "All Tools, then ROSETTA Museum.",
+        },
+        Entry {
+            card: Card {
+                title: "Emulator crashes explained",
+                icon: NavIcon::Box,
+                line: "If an emulator stops unexpectedly, EmuWiz tells you in words what happened instead of leaving you at an empty screen.",
+                button: "Open your games",
+                route: Route::Section(Section::Launch),
+                limit: "",
+            },
+            find: "Shown on the game's page right after the emulator closes.",
+        },
+    ]
+}
+
+/// One line each. Only changes a player can notice.
+pub(super) fn smaller_improvements() -> &'static [&'static str] {
+    &[
+        "A game whose file is missing is no longer counted as ready to play.",
+        "Snes9x cheat files can be imported, including older ones.",
+        "Game names with a release number are now recognised.",
+        "The Details of a game stay in view when you open them.",
+    ]
+}
+
+/// Limits, plainly.
+pub(super) fn what_to_know() -> &'static [&'static str] {
+    &[
+        "Nothing here changes your game files. Everything that changes a setting or a copy can be undone.",
+        "Starting EmuWiz and the first identification still take a while; this build does less repeated work but is not yet quick.",
+    ]
+}
+
+/// The dev.10.5 cards, kept under "Earlier" now that dev.10.6 is in front.
+pub(super) fn earlier_cards() -> Vec<Card> {
     vec![
         Card {
             title: "Research a game's hidden features",
@@ -171,8 +291,8 @@ pub(super) fn home_card(ui: &mut egui::Ui) -> bool {
                 );
                 ui.label(
                     RichText::new(format!(
-                        "{} new things to try, from researching a game to your own save editor.",
-                        cards().len()
+                        "{} new things to try, from patching a Saturn game to setting up a controller.",
+                        entries().len()
                     ))
                     .size(page_kit::BODY),
                 );
@@ -184,9 +304,73 @@ pub(super) fn home_card(ui: &mut egui::Ui) -> bool {
     open
 }
 
-/// The page. Returns the route of the card button that was pressed.
+/// The page: dev.10.6 in front, then smaller changes, what to know, and the
+/// earlier build. Returns the route of the button that was pressed.
 pub(super) fn show(ui: &mut egui::Ui) -> Option<Route> {
-    grid(ui, "whats-new-cards", &cards())
+    let mut open = None;
+    ui.label(RichText::new("New in dev.10.6").size(page_kit::H2).strong());
+    let items = entries();
+    page_kit::card_grid(ui, "whats-new-front", 380.0, items.len(), |ui, index| {
+        let item = &items[index];
+        if card_body(ui, &item.card, item.find) {
+            open = Some(item.card.route.clone());
+        }
+    });
+    ui.add_space(page_kit::GAP);
+    ui.label(
+        RichText::new("Smaller improvements")
+            .size(page_kit::H3)
+            .strong(),
+    );
+    for line in smaller_improvements() {
+        ui.label(RichText::new(format!("• {line}")).size(page_kit::BODY));
+    }
+    ui.add_space(page_kit::GAP);
+    ui.label(RichText::new("What to know").size(page_kit::H3).strong());
+    for line in what_to_know() {
+        ui.label(RichText::new(format!("• {line}")).size(page_kit::BODY));
+    }
+    ui.add_space(page_kit::GAP);
+    egui::CollapsingHeader::new(RichText::new("Earlier: dev.10.5").size(page_kit::H3))
+        .id_salt("whats-new-earlier")
+        .show(ui, |ui| {
+            if let Some(route) = grid(ui, "whats-new-cards", &earlier_cards()) {
+                open = Some(route);
+            }
+        });
+    open
+}
+
+/// One card: icon and title, the sentence, where to find it, its limit and
+/// its button. True when the button was pressed.
+fn card_body(ui: &mut egui::Ui, item: &Card, find: &str) -> bool {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+        paint_icon(
+            ui.painter(),
+            item.icon,
+            rect,
+            crate::ui::theme::blue::ACCENT,
+        );
+        ui.label(RichText::new(item.title).size(page_kit::H3).strong());
+    });
+    ui.label(RichText::new(item.line).size(page_kit::BODY));
+    if !find.is_empty() {
+        ui.label(
+            RichText::new(format!("Where: {find}"))
+                .size(page_kit::SMALL)
+                .color(crate::ui::theme::blue::SECONDARY_TEXT),
+        );
+    }
+    if !item.limit.is_empty() {
+        ui.label(
+            RichText::new(format!("Limit: {}", item.limit))
+                .size(page_kit::SMALL)
+                .color(crate::ui::theme::blue::SECONDARY_TEXT),
+        );
+    }
+    ui.add_space(8.0);
+    page_kit::secondary_button(ui, item.button).clicked()
 }
 
 /// Large cards in a grid, each with an icon, one sentence and a button.
@@ -195,26 +379,7 @@ pub(super) fn grid(ui: &mut egui::Ui, id: &str, cards: &[Card]) -> Option<Route>
     let mut open = None;
     page_kit::card_grid(ui, id, 380.0, cards.len(), |ui, index| {
         let item = &cards[index];
-        ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
-            paint_icon(
-                ui.painter(),
-                item.icon,
-                rect,
-                crate::ui::theme::blue::ACCENT,
-            );
-            ui.label(RichText::new(item.title).size(page_kit::H3).strong());
-        });
-        ui.label(RichText::new(item.line).size(page_kit::BODY));
-        if !item.limit.is_empty() {
-            ui.label(
-                RichText::new(format!("Limit: {}", item.limit))
-                    .size(page_kit::SMALL)
-                    .color(crate::ui::theme::blue::SECONDARY_TEXT),
-            );
-        }
-        ui.add_space(8.0);
-        if page_kit::secondary_button(ui, item.button).clicked() {
+        if card_body(ui, item, "") {
             open = Some(item.route.clone());
         }
     });
@@ -225,26 +390,73 @@ pub(super) fn grid(ui: &mut egui::Ui, id: &str, cards: &[Card]) -> Option<Route>
 mod tests {
     use super::*;
 
+    const JARGON: [&str; 8] = [
+        "CHD", "SHA", "journal", "schema", "hash", "PR #", "#1", "worker",
+    ];
+
+    fn plain(label: &str, text: &str) {
+        for jargon in JARGON {
+            assert!(
+                !text.contains(jargon),
+                "{label}: plain words only ({jargon})"
+            );
+        }
+    }
+
     #[test]
-    fn every_card_is_plain_and_distinct() {
-        let cards = cards();
+    fn the_front_is_short_plain_and_says_where_to_look() {
+        let items = entries();
+        assert!(items.len() <= 8, "at most eight in front");
+        for entry in &items {
+            let card = &entry.card;
+            assert!(!card.title.is_empty() && !card.button.is_empty());
+            assert!(card.line.ends_with('.'), "{}: one sentence", card.title);
+            assert!(card.line.len() <= 190, "{}: keep it short", card.title);
+            assert!(card.limit.len() <= 190, "{}: short limit", card.title);
+            assert!(
+                !entry.find.is_empty(),
+                "{}: says where to find it",
+                card.title
+            );
+            assert!(
+                entry.find.ends_with('.'),
+                "{}: find is a sentence",
+                card.title
+            );
+            for text in [card.title, card.line, card.limit, entry.find] {
+                plain(card.title, text);
+            }
+            assert!(
+                !card.line.to_lowercase().contains("fast")
+                    && !card.title.to_lowercase().contains("fast"),
+                "{}: no speed claim that was not measured",
+                card.title
+            );
+        }
+        let mut titles: Vec<_> = items.iter().map(|e| e.card.title).collect();
+        titles.sort_unstable();
+        titles.dedup();
+        assert_eq!(titles.len(), items.len(), "no two entries share a title");
+    }
+
+    #[test]
+    fn smaller_improvements_and_limits_are_one_plain_line_each() {
+        for line in smaller_improvements().iter().chain(what_to_know()) {
+            assert!(line.ends_with('.') && line.len() <= 200, "{line}");
+            plain("line", line);
+        }
+        assert!(!what_to_know().is_empty());
+    }
+
+    #[test]
+    fn every_earlier_card_is_still_plain_and_distinct() {
+        let cards = earlier_cards();
         for item in &cards {
             assert!(!item.title.is_empty() && !item.button.is_empty());
             assert!(item.line.ends_with('.'), "{}: one sentence", item.title);
             assert!(item.line.len() <= 170, "{}: keep it short", item.title);
-            assert!(
-                item.limit.len() <= 190,
-                "{}: keep the limit short",
-                item.title
-            );
-            for jargon in ["CHD", "SHA", "journal", "schema", "hash", "PR #"] {
-                assert!(
-                    !item.line.contains(jargon)
-                        && !item.title.contains(jargon)
-                        && !item.limit.contains(jargon),
-                    "{}: plain words only",
-                    item.title
-                );
+            for text in [item.title, item.line, item.limit] {
+                plain(item.title, text);
             }
         }
         let mut titles: Vec<_> = cards.iter().map(|c| c.title).collect();

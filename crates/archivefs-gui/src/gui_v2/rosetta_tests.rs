@@ -331,7 +331,7 @@ fn setup_from_the_research_centre_opens_providers_keeps_the_choices_and_offers_t
 
 #[test]
 fn whats_new_lists_the_research_centre_and_museum_with_their_limits_and_every_card_opens_a_page() {
-    let cards = super::whats_new::cards();
+    let cards = super::whats_new::earlier_cards();
     for title in ["Research a game's hidden features", "ROSETTA Museum"] {
         let card = cards.iter().find(|c| c.title == title).expect(title);
         assert!(!card.limit.is_empty(), "{title}: its limit stays visible");
@@ -347,7 +347,12 @@ fn whats_new_lists_the_research_centre_and_museum_with_their_limits_and_every_ca
 fn every_whats_new_button_opens_its_own_page() {
     let context = egui::Context::default();
     context.style_mut(|s| s.animation_time = 0.0);
-    for card in super::whats_new::cards() {
+    let mut every: Vec<_> = super::whats_new::entries()
+        .into_iter()
+        .map(|e| e.card)
+        .collect();
+    every.extend(super::whats_new::earlier_cards());
+    for card in every {
         let mut app = fixture(&context);
         app.go(card.route.clone());
         frame(&context, &mut app, [1280.0, 900.0]);
