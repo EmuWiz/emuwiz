@@ -13585,3 +13585,34 @@ fn the_cheats_centre_renders_at_every_size_and_scale_without_clipping_panics() {
         }
     }
 }
+
+/// At 1280x720 the readiness choices and Big Picture are two separate
+/// buttons: the text of "Not checked" ends before the text of "Big Picture"
+/// begins (the drawn text, not an estimate of it).
+#[test]
+fn gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.loaded = true;
+    app.library = Arc::new(Library::new(
+        (1..=10)
+            .map(|id| archive(id, &format!("Game {id}"), Some("SNES")))
+            .collect(),
+    ));
+    app.indices = (0..app.library.games.len()).collect();
+    app.artwork.index = Some(Arc::new(MediaIndex::default()));
+    app.router.current = Route::BrowsePlay;
+    let size = [1280.0, 720.0];
+    frame(&context, &mut app, size);
+    let output = frame(&context, &mut app, size);
+    let not_checked = text_bounds(&output, "Not checked");
+    let big_picture = text_bounds(&output, "Big Picture");
+    let (Some(left), Some(right)) = (not_checked.first(), big_picture.first()) else {
+        panic!("both labels are drawn: {not_checked:?} {big_picture:?}");
+    };
+    assert!(
+        right.min.x - left.max.x >= 8.0,
+        "Not checked {left:?} runs into Big Picture {right:?}"
+    );
+}

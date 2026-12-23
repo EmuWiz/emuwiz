@@ -114,6 +114,8 @@ const BIG_PICTURE: &str = "Big Picture";
 /// Narrowest the Library search field is allowed to become before the
 /// List/Grid switch moves to its own row.
 const SEARCH_MIN_WIDTH: f32 = 140.0;
+/// Width the search leaves free in the toolbar row for what the estimate misses.
+const TOOLBAR_RESERVE: f32 = 28.0;
 /// The button at the end of the systems row that opens the Surprise Me picker.
 pub(super) const SURPRISE_ME: &str = "Surprise me";
 /// The Library's way into the existing read-only Check Games workflow.
@@ -1282,11 +1284,12 @@ impl App {
             let menu = measure("View") + gap;
             (available - clear - menu - gap).clamp(SEARCH_MIN_WIDTH.min(available), 300.0)
         } else {
-            // Measured text runs a little narrower than the drawn buttons:
-            // the search gives up a few points so "Not checked" never runs
-            // under Big Picture (seen at 1280 wide). The labels above were
-            // chosen from the unreduced room, as before.
-            (search - 8.0).max(SEARCH_MIN_WIDTH.min(search))
+            // Measured text runs narrower than the drawn buttons (frames,
+            // rounding): the search gives up a reserve so "Not checked" never
+            // touches Big Picture (seen at 1280 wide: 8 points touched, none
+            // overlapped by about 8). The labels above were chosen from the
+            // unreduced room, as before.
+            (search - TOOLBAR_RESERVE).max(SEARCH_MIN_WIDTH.min(search))
         };
         let attention_filter = |this: &mut Self, ui: &mut egui::Ui| {
             if !blue {
