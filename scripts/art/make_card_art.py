@@ -115,18 +115,20 @@ def card_ps1(img):
 
 
 def card_ps2(img):
-    # the same family in matt black, slimmer: recessed label, a narrow connector lip
-    m = shape_mask(rrect=(270, 110, 754, 890), radius=96)
-    body(img, m, (66, 68, 80), (22, 24, 32), (120, 130, 170), (80, 110, 255))
-    inset(img, (338, 190, 686, 430), 28, (30, 34, 58))
-    rr(img, (380, 236, 600, 254), 9, (150, 176, 255))
-    rr(img, (380, 282, 540, 298), 8, (96, 116, 180))
-    ImageDraw.Draw(img).regular_polygon((628, 372, 28), 3, rotation=0, fill=(110, 150, 255))
-    for i in range(7):
-        rr(img, (348, 490 + i * 34, 676, 502 + i * 34), 6, (42, 46, 60))
-    lip = shape_mask(rrect=(386, 760, 638, 900), radius=30)
-    body(img, lip, (44, 46, 58), (12, 14, 20), (100, 110, 150), (80, 110, 255))
-    rr(img, (426, 808, 598, 828), 8, (24, 26, 34))
+    # the PS1's family in matt black, closer to square (about 45 : 55), corners less
+    # round; a recessed label over the full width at the top, and a WIDE stepped
+    # connector lip across about two thirds of the bottom, set off below the body
+    lip = shape_mask(rrect=(350, 660, 674, 810), radius=24)
+    body(img, lip, (62, 64, 80), (22, 24, 32), (96, 106, 146), (80, 110, 255))
+    lip2 = shape_mask(rrect=(398, 770, 626, 850), radius=18)
+    body(img, lip2, (50, 52, 66), (16, 18, 26), (80, 90, 130), (80, 110, 255))
+    m = shape_mask(rrect=(250, 130, 774, 730), radius=62)
+    body(img, m, (70, 72, 84), (24, 26, 34), (124, 134, 172), (80, 110, 255))
+    inset(img, (300, 180, 724, 430), 24, (30, 34, 58))
+    rr(img, (350, 236, 640, 256), 10, (150, 176, 255))
+    rr(img, (350, 290, 560, 308), 9, (96, 116, 180))
+    rr(img, (330, 600, 694, 624), 9, (46, 48, 62))
+    rr(img, (330, 600, 694, 608), 4, (96, 100, 124))
 
 
 def card_vmu(img):
@@ -213,7 +215,7 @@ def card_psp(img):
     rr(img, (386, 392, 638, 600), 22, (214, 222, 240))
     rr(img, (420, 440, 600, 458), 9, (120, 136, 190))
     rr(img, (420, 490, 560, 506), 8, (150, 164, 210))
-    contacts(img, 396, 760, 628, 860, 8, (96, 104, 132))
+    contacts(img, 410, 614, 780, 846, 6, (96, 104, 132))
 
 
 def card_vita(img):
