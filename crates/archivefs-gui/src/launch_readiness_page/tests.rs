@@ -4994,3 +4994,23 @@ fn a_verified_bios_the_card_showed_stays_verified_in_a_request_built_after_the_p
     };
     assert_eq!(request.expected_firmware, Expected::EmulatorChooses);
 }
+
+/// The card as a PS2 game shows it with a verified BIOS, and the same card
+/// after the BIOS is gone and PCSX2 would choose one itself.
+pub(crate) fn verified_and_choosing_inputs(
+    label: &str,
+) -> (LaunchReadinessInput, LaunchReadinessInput) {
+    let ready = build_ready_pcsx2_fixture(label);
+    let verified = pcsx2_candidate(&ready.profile_id, &ready.content_path);
+    let mut chooses = verified.clone();
+    chooses.firmware = FirmwareReadiness::EmulatorChooses;
+    chooses.readiness = LaunchReadiness::ReadyWithWarnings;
+    chooses.warnings = vec![LaunchWarning::new(
+        LaunchWarningKind::Pcsx2ChoosesBios,
+        "PCSX2 will choose a BIOS itself",
+    )];
+    (
+        pcsx2_plan_input(pcsx2_plan_with(vec![verified]), ready.context.clone()),
+        pcsx2_plan_input(pcsx2_plan_with(vec![chooses]), ready.context),
+    )
+}

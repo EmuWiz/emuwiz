@@ -107,6 +107,19 @@ impl LaunchInputMemo {
         self.frozen.set(Some(at));
     }
 
+    /// Tests only: remember `input` as what the card drew last.
+    #[cfg(test)]
+    pub(super) fn set_for_test(&self, input: LaunchReadinessInput) {
+        *self.entry.borrow_mut() = Some(Entry {
+            key: 0,
+            built_at: self.now(),
+            step: SETTLED_AGE,
+            allowed_age: SETTLED_AGE,
+            digest: 0,
+            input: Rc::new(input),
+        });
+    }
+
     /// What the card last drew for this game, without building anything.
     pub(super) fn last(&self) -> Option<Rc<LaunchReadinessInput>> {
         self.entry.borrow().as_ref().map(|e| Rc::clone(&e.input))

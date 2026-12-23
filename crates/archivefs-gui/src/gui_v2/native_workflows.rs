@@ -2101,12 +2101,11 @@ impl NativeWorkflows {
         // the card into "Checking" with Play off, and Play must not read that.
         // What the card showed about the BIOS, taken once here, before anything
         // is asked or rebuilt, and kept for every attempt of this press.
-        if action == ReadinessAction::Play {
-            self.play_shown_firmware = self
-                .launch_input_memo
-                .last()
-                .and_then(|shown| launch_readiness_page::pcsx2_firmware_shown(&shown))
-                .map(|shown| (game_id, shown));
+        if matches!(
+            action,
+            ReadinessAction::Play | ReadinessAction::PlayOnceInstead
+        ) {
+            self.take_shown_firmware(game_id);
         }
         let play_was_offered = action == ReadinessAction::Play && self.play_offered(game_id);
         self.rechecking_arcade =
@@ -2292,6 +2291,15 @@ impl NativeWorkflows {
 
     /// Starts the game through the planner's single safe request, exactly as
     /// Gamer View's Play does. Never picks between equally valid emulators.
+    /// What the card showed about PCSX2's BIOS, taken once at a press.
+    fn take_shown_firmware(&mut self, game_id: i64) {
+        self.play_shown_firmware = self
+            .launch_input_memo
+            .last()
+            .and_then(|shown| launch_readiness_page::pcsx2_firmware_shown(&shown))
+            .map(|shown| (game_id, shown));
+    }
+
     pub(super) fn try_play(&mut self, game_id: i64) -> PlayOutcome {
         use launch_readiness_page::GamerPlayAction;
         if self.selected_game != Some(game_id) {
@@ -6369,6 +6377,12 @@ mod saved_sources_tests;
 #[cfg(test)]
 #[path = "native_workflows/source_availability_tests.rs"]
 mod source_availability_tests;
+
+#[cfg(test)]
+#[path = "native_workflows/shown_firmware_tests.rs"]
+mod shown_firmware_tests;
+#[cfg(test)]
+mod shown_firmware_tests;
 
 #[cfg(test)]
 mod tests {
