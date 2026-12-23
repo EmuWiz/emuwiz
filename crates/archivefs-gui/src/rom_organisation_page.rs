@@ -1255,7 +1255,13 @@ impl RomOrganisationPageState {
                 Ok(transaction) => transaction,
                 Err(error) => {
                     self.stopped = error == archivefs_core::dat::rom_organisation::BUILD_CANCELLED;
-                    self.error = Some(error);
+                    // A batch holding only files that keep their name (found
+                    // by content here) says why, not "nothing approved".
+                    self.error = Some(if !self.stopped && !kept.is_empty() {
+                        format!("{} Nothing was renamed.", kept_names_line(&kept))
+                    } else {
+                        error
+                    });
                     return;
                 }
             };

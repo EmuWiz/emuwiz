@@ -543,12 +543,14 @@ pub fn prepare_organisation_catalogue_with_platforms(
     database: &crate::Database,
     corrections: &std::collections::BTreeMap<std::path::PathBuf, PlatformCorrection>,
 ) -> Result<(), String> {
-    // A 7z or RAR (found by content too) keeps its file name: the row says so
-    // instead of reaching Apply and finding nothing left to do.
+    // A 7z or RAR keeps its file name: the row says so instead of reaching
+    // Apply and finding nothing left to do.
     for entry in &mut plan.entries {
+        // By file name only: no file is opened while previewing (a library of
+        // many thousands). A 7z or RAR under a plain name is found at Apply.
         if entry.status == OrganisationStatus::Suggested
-            && entry_keeps_its_name(entry)
-            && let Some(why) = crate::dat::rename_policy::keeps_its_name(&entry.source_path)
+            && entry.destination_path.file_name() != entry.source_path.file_name()
+            && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name(&entry.source_path)
         {
             entry.status = OrganisationStatus::Unsupported;
             entry.reason = Some(format!(

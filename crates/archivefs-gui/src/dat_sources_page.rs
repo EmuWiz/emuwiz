@@ -3884,7 +3884,7 @@ pub(crate) struct DatSourcesPageState {
     apply_review: Option<archivefs_core::dat::rename_apply::RenameTransaction>,
     /// 7z and RAR archives among the approved rows: they keep their file name,
     /// so they are not in the review's transaction; shown as rows saying so.
-    apply_kept: Vec<std::path::PathBuf>,
+    apply_kept: Vec<(String, &'static str)>,
     /// The approved source paths the review was built from.
     apply_approved: std::collections::BTreeSet<String>,
     /// The last apply outcome (worker result).
@@ -5733,7 +5733,20 @@ impl DatSourcesPageState {
         ) {
             Ok((transaction, kept)) => {
                 self.apply_approved = approved;
-                self.apply_kept = kept;
+                // The reason per file is read here, once, with the build: the
+                // window never opens a file to say why while drawing.
+                self.apply_kept = kept
+                    .iter()
+                    .map(|path| {
+                        (
+                            path.file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                            archivefs_core::dat::rename_policy::keeps_its_name(path)
+                                .unwrap_or(archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY),
+                        )
+                    })
+                    .collect();
                 self.apply_review = Some(transaction);
                 self.apply_error = None;
                 self.subset_available = false;
@@ -9184,19 +9197,7 @@ impl DatSourcesPageState {
                         proposed_basename: entry.proposed_basename.clone(),
                     })
                     .collect(),
-                kept: self
-                    .apply_kept
-                    .iter()
-                    .map(|path| {
-                        (
-                            path.file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_default(),
-                            archivefs_core::dat::rename_policy::keeps_its_name(path)
-                                .unwrap_or(archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY),
-                        )
-                    })
-                    .collect(),
+                kept: self.apply_kept.clone(),
                 trusted_root: self
                     .trusted
                     .roots()

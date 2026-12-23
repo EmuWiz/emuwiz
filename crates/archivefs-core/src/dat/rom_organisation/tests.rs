@@ -2853,3 +2853,38 @@ fn a_7z_is_never_given_another_name_by_the_planner_or_the_builder() {
     assert!(tx.entries.is_empty(), "nothing is renamed");
     assert!(lies.source_path.exists());
 }
+
+#[test]
+fn the_catalogue_preparation_opens_no_file_and_marks_by_name_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("roms");
+    let source = dir.path().join("library");
+    std::fs::create_dir_all(&source).unwrap();
+    let mut db = crate::Database::open_or_create(dir.path().join("l.sqlite3")).unwrap();
+    let _ = &mut db;
+    let named = candidate_with_name(
+        &source,
+        "Old Name.7z",
+        "New Name (USA).7z",
+        resolved("PSP", PlatformIdentitySource::Romm),
+    );
+    let mut plan = plan_for(
+        &master,
+        OrganisationMode::RenameInPlace,
+        std::slice::from_ref(&named),
+        1,
+    );
+    // A saved-evidence preview of a file that cannot be read now: it is
+    // neither opened nor marked, by content.
+    let mut unreadable = plan.entries[0].clone();
+    unreadable.source_path = source.join("Cannot Read.zip");
+    unreadable.destination_path = source.join("Other (USA).zip");
+    unreadable.status = OrganisationStatus::Suggested;
+    unreadable.reason = None;
+    plan.entries.push(unreadable);
+    plan.entries[0].status = OrganisationStatus::Suggested;
+    plan.entries[0].destination_path = source.join("New Name (USA).7z");
+    let _ = prepare_organisation_catalogue_with_platforms(&mut plan, &db, &Default::default());
+    assert_eq!(plan.entries[0].status, OrganisationStatus::Unsupported);
+    assert_eq!(plan.entries[1].status, OrganisationStatus::Suggested);
+}

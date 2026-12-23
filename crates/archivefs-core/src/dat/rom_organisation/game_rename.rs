@@ -547,8 +547,8 @@ fn preview_game_rename_with(
         return Err("That is already the game's file name.".into());
     }
     // A 7z or RAR keeps the file name it has, typed names included (owner
-    // decision 26 Nov 2026). Preview: by name only, no file is opened.
-    if let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name(source) {
+    // decision 26 Nov 2026). One game: its name, and its first bytes too.
+    if let Some(why) = crate::dat::rename_policy::keeps_its_name(source) {
         return Err(format!(
             "{}: {why}. Nothing was changed.",
             crate::dat::rename_policy::KEEPS_ITS_NAME

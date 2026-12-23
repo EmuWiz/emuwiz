@@ -3600,15 +3600,14 @@ fn a_7z_or_rar_or_a_part_of_one_keeps_its_file_name_in_a_typed_rename() {
 }
 
 #[test]
-fn a_7z_under_another_name_is_refused_when_applying_and_nothing_moves() {
-    // The name says nothing (so the preview allows it); the content is a 7z.
+fn a_7z_under_another_name_is_refused_with_the_reason_and_nothing_moves() {
+    // The name says nothing; the content is a 7z: the one-game preview reads
+    // the first bytes and refuses with the real reason (Apply asks again).
     let lib = Lib::new("Lies.nes", Some("nes"));
     std::fs::write(&lib.game, [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 0]).unwrap();
-    let preview = preview_game_rename(&lib.db, &lib.game, "New Name (USA)", 1, &none()).unwrap();
-    let error = match apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()) {
-        Ok(_) => panic!("a 7z must keep its file name"),
-        Err(error) => error,
-    };
+    let error = preview_game_rename(&lib.db, &lib.game, "New Name (USA)", 1, &none())
+        .map(|_| ())
+        .unwrap_err();
     assert!(
         error.contains(crate::dat::rename_policy::KEEPS_ITS_NAME_WHY),
         "{error}"

@@ -26,6 +26,9 @@ pub const APPLY_CHUNK: usize = 250;
 const NOT_STARTED: &str = "Stopped before this batch; left as it was.";
 /// A 7z or RAR found at Apply (by name or content): never renamed.
 const KEPT_NAME: &str = "Kept its file name.";
+/// The result of a kept game carries its reason after this marker, read once
+/// in the worker: the window never opens a file to say why.
+const KEPT_MARK: &str = "\u{1f}kept:";
 
 /// The journalled transactions of `ids`, as they are now.
 fn journals_of(
@@ -66,15 +69,14 @@ fn follow_renamed(
     )
 }
 
-/// What the person is told when an Apply ends: files, games, saves and sheet
-/// texts counted truthfully; a deliberate stop reads as a stop (never as a
-/// failure); real failures are summarised, not listed in full.
-/// "N kept their file name: <why>", the reason read per file (a 7z or RAR, or
-/// a file that could not be read right now).
-fn kept_files_line(kept: &[std::path::PathBuf]) -> String {
-    let mut reasons: Vec<&'static str> = kept
+/// "N kept their file name: <why>": the reason was read once, in the worker,
+/// and travels with the result (a 7z or RAR, or a file that could not be read
+/// right now).
+fn kept_files_line(kept: &[(std::path::PathBuf, String)]) -> String {
+    let mut reasons: Vec<&str> = kept
         .iter()
-        .filter_map(|path| archivefs_core::dat::rename_policy::keeps_its_name(path))
+        .map(|(_, reason)| reason.as_str())
+        .filter(|reason| !reason.is_empty())
         .collect();
     reasons.sort_unstable();
     reasons.dedup();
@@ -89,7 +91,11 @@ fn kept_files_line(kept: &[std::path::PathBuf]) -> String {
 /// The result text with the "N kept their file name" line: appended, never
 /// replacing what was said about failures or games not started. Only when
 /// nothing else is to be said does it stand alone.
-fn with_kept_line(message: String, kept: &[std::path::PathBuf], nothing_else: bool) -> String {
+fn with_kept_line(
+    message: String,
+    kept: &[(std::path::PathBuf, String)],
+    nothing_else: bool,
+) -> String {
     let line = kept_files_line(kept);
     if nothing_else {
         format!("{line} Nothing was renamed.")
@@ -98,6 +104,9 @@ fn with_kept_line(message: String, kept: &[std::path::PathBuf], nothing_else: bo
     }
 }
 
+/// What the person is told when an Apply ends: files, games, saves and sheet
+/// texts counted truthfully; a deliberate stop reads as a stop (never as a
+/// failure); real failures are summarised, not listed in full.
 fn apply_message(
     done: &archivefs_core::dat::rom_organisation::game_rename::RenameCounts,
     not_started_games: usize,
@@ -568,7 +577,15 @@ impl RuleState {
                                 == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
                         });
                         for preview in &kept {
-                            done.push((preview.source.clone(), Err(KEPT_NAME.to_string())));
+                            let why =
+                                archivefs_core::dat::rename_policy::keeps_its_name(&preview.source)
+                                    .unwrap_or(
+                                        archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY,
+                                    );
+                            done.push((
+                                preview.source.clone(),
+                                Err(format!("{KEPT_NAME}{KEPT_MARK}{why}")),
+                            ));
                         }
                         if batch.is_empty() {
                             continue;
@@ -781,7 +798,7 @@ impl RuleState {
         self.last_paths = renamed.clone();
         let mut done_counts =
             archivefs_core::dat::rom_organisation::game_rename::RenameCounts::default();
-        let mut kept_paths: Vec<std::path::PathBuf> = Vec::new();
+        let mut kept_paths: Vec<(std::path::PathBuf, String)> = Vec::new();
         let mut not_started_files = 0usize;
         let mut not_started_games = 0usize;
         let mut failed: Vec<String> = Vec::new();
@@ -795,7 +812,10 @@ impl RuleState {
                     done_counts.sheets += counts.sheets;
                     done_counts.folders += counts.folders;
                 }
-                Err(why) if why == KEPT_NAME => kept_paths.push(path.clone()),
+                Err(why) if why.starts_with(KEPT_NAME) => {
+                    let reason = why.split_once(KEPT_MARK).map_or("", |(_, r)| r).to_string();
+                    kept_paths.push((path.clone(), reason));
+                }
                 Err(why) if why == NOT_STARTED => {
                     not_started_games += 1;
                     not_started_files += counts.files().max(1);
@@ -1306,7 +1326,10 @@ mod tests {
     /// never replacing them.
     #[test]
     fn the_kept_line_is_appended_and_never_swallows_failures() {
-        let kept = vec![std::path::PathBuf::from("/nonexistent/Game.7z")];
+        let kept = vec![(
+            std::path::PathBuf::from("/nonexistent/Game.7z"),
+            String::new(),
+        )];
         let said = with_kept_line(
             "Renamed 0 games (0 files). 1 could not be renamed.".into(),
             &kept,
