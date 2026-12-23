@@ -112,6 +112,8 @@ pub(super) struct ReviewUi {
     pub knowledge: Option<DatKnowledge>,
     pub knowledge_for: Option<i64>,
     pub knowledge_job: Option<u64>,
+    /// Reading it failed for this game: said, and read again when asked.
+    pub knowledge_failed: Option<i64>,
     pub choosing: Option<SystemChoice>,
     pub assign_job: Option<(u64, i64)>,
     /// The system choices History lists (its page state is taken while it draws).
@@ -130,6 +132,7 @@ impl ReviewUi {
         self.knowledge = None;
         self.knowledge_for = None;
         self.knowledge_job = None;
+        self.knowledge_failed = None;
     }
 }
 
@@ -338,7 +341,8 @@ impl App {
             }
             return;
         };
-        if self.review.knowledge_for != Some(id) && self.review.knowledge_job.is_none() {
+        let failed = self.review.knowledge_failed == Some(id);
+        if self.review.knowledge_for != Some(id) && self.review.knowledge_job.is_none() && !failed {
             let job = self.activity.queue_with(
                 "Reading what EmuWiz knows about this game",
                 Route::ReviewIdentity(id),
@@ -395,7 +399,12 @@ impl App {
                     route = Some(Route::Game(id));
                 }
                 ui.add_space(8.0);
-                if !loaded {
+                if failed && !loaded {
+                    ui.label("What EmuWiz has recorded for this game could not be read. Your game has not been changed.");
+                    if ui.button("Try again").clicked() {
+                        self.review.knowledge_failed = None;
+                    }
+                } else if !loaded {
                     ui.label("Checking what EmuWiz has recorded for this game…");
                 }
                 if loaded {
