@@ -57,6 +57,21 @@ pub struct ReadyPack {
     pub change: PackChange,
 }
 
+impl ReadyPack {
+    /// What the page says beside TOSEC. `installed`: how many of its
+    /// catalogues are in use.
+    pub fn line(&self, installed: usize) -> String {
+        match (installed, self.change.newer) {
+            (0, _) => format!(
+                "Your TOSEC pack is ready: {}.",
+                counted(self.catalogues, "catalogue", "catalogues")
+            ),
+            (_, 0) => "A TOSEC pack with more catalogues is ready.".into(),
+            _ => "A newer TOSEC pack is ready.".into(),
+        }
+    }
+}
+
 /// Work under way, with real numbers where the total is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Work {
@@ -194,12 +209,23 @@ pub struct GameCounts {
     pub verified_now: usize,
 }
 
+/// One of the parts the games of the library are in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GamePart {
+    pub what: &'static str,
+    pub games: String,
+    /// Why, in a word or two, where the number alone says too little.
+    pub short: Option<String>,
+    /// What the number means.
+    pub why: String,
+}
+
 /// See [`WorkflowStatus::game_parts`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameParts {
     /// "146,935 games".
     pub all: String,
-    pub parts: Vec<(&'static str, String)>,
+    pub parts: Vec<GamePart>,
     /// Empty when there is nothing to add.
     pub note: String,
 }
@@ -217,6 +243,25 @@ pub struct WhyWaiting {
     pub on_network: usize,
     /// The last try could not read them; tried again by itself.
     pub tried: usize,
+}
+
+impl WhyWaiting {
+    /// What most of them wait for. `None` when none waits.
+    fn in_a_word(&self) -> Option<String> {
+        let all = [
+            (self.no_catalogue, "for a catalogue"),
+            (self.system_unknown, "for their system"),
+            (self.file_away, "for their drive"),
+            (self.on_network, "on network storage"),
+            (self.tried, "for the next try"),
+        ];
+        let most = all.iter().max_by_key(|(games, _)| *games)?;
+        let others = all.iter().filter(|(games, _)| *games > 0).count() > 1;
+        (most.0 > 0).then(|| match others {
+            true => format!("mostly {}", most.1),
+            false => most.1.to_string(),
+        })
+    }
 }
 
 impl GameCounts {
@@ -404,7 +449,7 @@ impl Step {
         match self {
             Self::ReadAgain => "Read them again".into(),
             Self::ImportPack { label, .. } => (*label).into(),
-            Self::UseImported { .. } => "Use them now".into(),
+            Self::UseImported { .. } => "Use it".into(),
             Self::CheckForUpdates => "Check for updates".into(),
             Self::DownloadUpdates { count } => {
                 format!("Download {}", counted(*count, "update", "updates"))
@@ -503,7 +548,7 @@ impl WorkflowStatus {
         } else if !counted_all {
             (
                 Overall::Counting,
-                "Counting your catalogues and games\u{2026}".into(),
+                "Checking your catalogues and games\u{2026}".into(),
             )
         } else {
             let could = facts.systems_without_catalogue.len();
@@ -564,7 +609,7 @@ impl WorkflowStatus {
             None if self.catalogues_unreadable => {
                 "Your catalogue list could not be read.".to_string()
             }
-            None => "Counting your catalogues\u{2026}".into(),
+            None => "Checking your catalogues\u{2026}".into(),
             Some(c) => {
                 let mut line = if c.in_use == 0 {
                     "No catalogue checks your games yet.".to_string()
@@ -593,7 +638,7 @@ impl WorkflowStatus {
             None if self.games_unreadable => {
                 "Your games could not be counted: the library could not be read.".into()
             }
-            None => "Counting your games for the first time\u{2026}".into(),
+            None => "Checking your games for the first time\u{2026}".into(),
             Some(g) if g.games == 0 && !self.games_unreadable => {
                 "No games are scanned yet. They are checked by themselves once you add a game folder and scan it.".into()
             }
@@ -637,13 +682,44 @@ impl WorkflowStatus {
     pub fn game_parts(&self) -> Option<GameParts> {
         let g = self.games.as_ref().filter(|g| g.games > 0)?;
         let mut parts = vec![
-            ("Verified", g.verified),
-            ("In no catalogue", g.checked_without_match),
-            ("Still to check", g.to_check),
-            ("Waiting", g.waiting),
+            (
+                "Verified",
+                g.verified,
+                "A catalogue lists exactly this file.".to_string(),
+            ),
+            (
+                "In no catalogue",
+                g.checked_without_match,
+                "Checked: no catalogue in use settles what they are.".into(),
+            ),
+            (
+                "Still to check",
+                g.to_check,
+                "EmuWiz checks these by itself.".into(),
+            ),
+            (
+                "Waiting",
+                g.waiting,
+                self.waiting_line()
+                    .unwrap_or_else(|| "These cannot be checked now.".into()),
+            ),
         ];
         if g.need_choice > 0 {
-            parts.push(("For you to choose", g.need_choice));
+            parts.push((
+                "For you to choose",
+                g.need_choice,
+                "More than one catalogue entry fits.".into(),
+            ));
+        }
+        if g.installed > 0 {
+            parts.push((
+                "Installed",
+                g.installed,
+                format!(
+                    "{}. An emulator installed them.",
+                    installed_games(g.installed)
+                ),
+            ));
         }
         // The line ends its counts with a full stop; what follows is about them.
         let [_, line] = self.count_lines();
@@ -652,7 +728,14 @@ impl WorkflowStatus {
             all: counted(g.games, "game", "games"),
             parts: parts
                 .into_iter()
-                .map(|(what, games)| (what, number(games)))
+                .map(|(what, games, why)| GamePart {
+                    what,
+                    games: number(games),
+                    short: (what == "Waiting")
+                        .then(|| g.why_waiting.in_a_word())
+                        .flatten(),
+                    why,
+                })
                 .collect(),
             note: note.to_string(),
         })
@@ -869,7 +952,6 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             Step::ReadAgain,
         );
     }
-    // First of all: one press puts thousands of catalogues to work.
     if let Some(pack) = &facts.ready_pack {
         let PackChange {
             added, newer, same, ..
@@ -913,8 +995,9 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
                 format!("Your TOSEC pack is not in use yet. If you use it, {all}.")
             }
         };
+        // The games are checked without it as they were.
         add(
-            pack.prepared,
+            false,
             format!(
                 "{what} Your games are then checked again, and some results can change. You can undo this."
             ),
@@ -1005,7 +1088,7 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         let certain = for_waiting_games(&catalogues.certain, &facts.systems_without_catalogue);
         if !certain.is_empty() {
             add(
-                true,
+                false,
                 if certain.len() == 1 {
                     "1 catalogue names a system whose games wait for one, but is not set to it. Until then no game is checked with it.".into()
                 } else {
@@ -1022,7 +1105,7 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         let choices = for_waiting_games(&catalogues.choices, &facts.systems_without_catalogue);
         if !choices.is_empty() {
             add(
-                true,
+                false,
                 format!(
                     "{} not in use yet. {}",
                     counted(
@@ -1281,7 +1364,7 @@ mod tests {
         let status = WorkflowStatus::new(StatusFacts::default());
         assert_eq!(status.overall, Overall::Counting);
         for line in status.count_lines() {
-            assert!(line.starts_with("Counting your"), "{line}");
+            assert!(line.starts_with("Checking your"), "{line}");
         }
         let status = WorkflowStatus::new(counted_facts());
         assert_eq!(status.overall, Overall::Ready);
@@ -1337,7 +1420,7 @@ mod tests {
         assert_eq!(status.next_step(), Some(&Step::ReadAgain));
         let [catalogues, games] = status.count_lines();
         assert!(catalogues.contains("could not be read"), "{catalogues}");
-        assert!(games.starts_with("Counting"), "{games}");
+        assert!(games.starts_with("Checking"), "{games}");
     }
 
     #[test]
@@ -1403,8 +1486,11 @@ mod tests {
             games: 5,
         }];
         let status = WorkflowStatus::new(facts.clone());
-        assert_eq!(status.headline, "1 thing needs you.");
-        assert_eq!(status.next_step(), Some(&Step::ChooseSystems));
+        // Everything works without them: an offer.
+        assert_eq!(status.overall, Overall::Ready);
+        assert_eq!(status.next_step(), None);
+        assert_eq!(status.needs[0].step, Step::ChooseSystems);
+        assert!(!status.needs[0].in_details());
         assert!(status.needs.iter().any(|need| need.step == Step::ShowUnused
             && need.sentence.starts_with("279 catalogues are not needed")));
         assert_eq!(status.systems_to_choose().len(), 1);
@@ -1420,7 +1506,7 @@ mod tests {
         }
         let status = WorkflowStatus::new(facts);
         let ids = vec!["sure".into()];
-        assert_eq!(status.next_step(), Some(&Step::SetSystems { ids }));
+        assert_eq!(status.needs[0].step, Step::SetSystems { ids });
         assert_eq!(status.systems_to_choose().len(), 1);
         assert!(status.needs.iter().any(|need| need.step == Step::ShowUnused
             && need.sentence.starts_with("278 catalogues are not needed")));
@@ -1642,7 +1728,7 @@ mod tests {
     #[test]
     fn an_imported_pack_says_what_using_it_changes() {
         let mut facts = counted_facts();
-        facts.ready_pack = Some(ReadyPack {
+        let pack_of_2884 = || ReadyPack {
             pack_id: "pack".into(),
             catalogues: 2884,
             prepared: true,
@@ -1652,11 +1738,15 @@ mod tests {
                 same: 54,
                 ..Default::default()
             },
-        });
-        // It comes before anything else that needs the person.
+        };
+        facts.ready_pack = Some(pack_of_2884());
+        let status = WorkflowStatus::new(facts.clone());
+        assert_eq!(status.headline, "Everything is ready.", "an offer");
+        // What needs the person comes before it.
         facts.downloads.failed = 1;
         let status = WorkflowStatus::new(facts);
-        let said = &status.needs[0].sentence;
+        assert_eq!(status.next_step(), Some(&Step::RetryDownloads));
+        let said = &status.needs[1].sentence;
         for part in [
             "Your TOSEC pack is not in use yet. If you use it, up to 2,750 catalogues are added, 3 newer versions replace older ones \
              and 54 take the place of the same ones in your list.",
@@ -1665,7 +1755,10 @@ mod tests {
         ] {
             assert!(said.contains(part), "{said}");
         }
-        assert_eq!(status.next_step().unwrap().label(), "Use them now");
+        assert_eq!(status.needs[1].step.label(), "Use it");
+        let pack = pack_of_2884();
+        assert_eq!(pack.line(15), "A newer TOSEC pack is ready.");
+        assert_eq!(pack.line(0), "Your TOSEC pack is ready: 2,884 catalogues.");
         let used = PackUsed {
             added: 2789,
             off: 0,

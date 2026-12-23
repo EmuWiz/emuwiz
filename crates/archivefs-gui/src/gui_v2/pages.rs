@@ -937,6 +937,15 @@ impl App {
             Route::PlatformCheck(_) | Route::GameCheck(_) => GuidancePage::CheckGames,
             Route::LibraryFolders => GuidancePage::Sources,
             Route::LibraryFiles => GuidancePage::ProblemsRepair,
+            // It explains what a catalogue is: for a person who has none.
+            Route::Section(Section::Dat)
+                if !self
+                    .native_workflows
+                    .as_ref()
+                    .is_some_and(|workflows| workflows.has_no_catalogue()) =>
+            {
+                return None;
+            }
             Route::Section(Section::Dat) | Route::QuickRename => GuidancePage::DatManagement,
             Route::RenameGames => return None,
             Route::Section(Section::Firmware) => GuidancePage::BiosFirmware,
@@ -1543,6 +1552,8 @@ impl App {
             if !super::browse_play::library_compact(ui.ctx()) {
                 ui.label("Find a game, check that it is ready, then play.");
             }
+        } else if self.router.current == Route::Section(Section::Dat) {
+            // The status below says it, and this height is the catalogues'.
         } else if let Route::Tool(tool) = &self.router.current {
             ui.label(tool.purpose());
         } else if matches!(self.router.current, Route::GameCheck(_)) {
@@ -4699,7 +4710,8 @@ impl App {
             ))
         });
         let now = std::time::Instant::now();
-        match workflows.show_workflow_status(ui, part, details) {
+        let on_catalogue_page = self.router.current == Route::Section(Section::Dat);
+        match workflows.show_workflow_status(ui, part, details, on_catalogue_page) {
             Some(Ask::Pause) => self.auto_identify.stop_for_session(),
             Some(Ask::Step(Step::IdentifyAnyway)) => self.auto_identify.identify_anyway(now),
             Some(Ask::Step(Step::ResumeIdentification)) => self.auto_identify.resume(now),

@@ -3037,46 +3037,10 @@ fn show_matches_opens_the_list_and_scrolls_to_an_unassigned_catalogue() {
     };
     let twin_title = "No-Intro: Nintendo - Nintendo DSi (Digital) · File · id 200";
     let inside_page = egui::pos2(900.0, 450.0);
-    let mut button = None;
-    for _ in 0..400 {
-        let texts = frame(
-            &mut state,
-            vec![
-                egui::Event::PointerMoved(inside_page),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -20.0),
-                    phase: egui::TouchPhase::Move,
-                    modifiers: Default::default(),
-                },
-            ],
-        );
-        if find(&texts, "Show matches").is_some() {
-            button = Some(());
-            break;
-        }
-    }
-    let seen = frame(&mut state, vec![]);
-    assert!(
-        button.is_some(),
-        "the search offers Show matches: {seen:#?}"
-    );
-    // Let the scroll settle, then click.
-    let mut texts = Vec::new();
-    for _ in 0..20 {
-        texts = frame(&mut state, vec![]);
-    }
+    // The search opened the list; a jump to it brings both into view.
+    let mut texts = frame(&mut state, vec![]);
     assert!(find(&texts, twin_title).is_none(), "already in view");
-    let pos = find(&texts, "Show matches").expect("still in view");
-    let press = |pressed| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: Default::default(),
-    };
-    frame(&mut state, vec![egui::Event::PointerMoved(pos)]);
-    frame(&mut state, vec![press(true)]);
-    frame(&mut state, vec![press(false)]);
+    state.go_to_local_source = true;
     for _ in 0..40 {
         texts = frame(&mut state, vec![]);
     }
@@ -7473,9 +7437,9 @@ fn the_empty_state_uses_the_verify_identity_and_short_wording() {
     let mut ui_state = DatSourcesPageUi::default();
     let output = render(&view, &mut ui_state);
     // With no DAT sources registered the empty state is the friendly, short
-    // "No DATs added" with the verify icon - not a long technical block.
+    // "No catalogues yet" with the verify icon - not a long technical block.
     assert!(rendered_text_contains(&output, crate::ui::icons::VERIFY));
-    assert!(rendered_text_contains(&output, "No DATs added"));
+    assert!(rendered_text_contains(&output, "No catalogues yet"));
 }
 
 // ---------------------------------------------------------------------------

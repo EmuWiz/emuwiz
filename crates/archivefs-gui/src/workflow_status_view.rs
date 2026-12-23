@@ -57,6 +57,8 @@ pub(crate) enum Ask {
 /// Which list under the status is open.
 #[derive(Debug, Default)]
 pub(crate) struct StatusUi {
+    /// Drawn above the catalogues, where the line of TOSEC offers its pack.
+    pub(crate) on_catalogue_page: bool,
     open: Option<Step>,
     /// The old entries the person is asked about before they go.
     removing: Option<PathBuf>,
@@ -107,17 +109,42 @@ pub(crate) fn show(
         {
             ui.add(egui::ProgressBar::new(work.done as f32 / total as f32).desired_height(12.0));
         }
+        // Why identification waits is the headline already: its button only.
+        let said = |need: &&(usize, &Need)| status.headline.contains(&need.1.sentence);
+        let on_page = state.on_catalogue_page;
+        let needs: Vec<(usize, &Need)> = status
+            .needs
+            .iter()
+            .enumerate()
+            .filter(|(_, need)| !need.in_details())
+            .filter(|(_, need)| !on_page || !matches!(need.step, Step::UseImported { .. }))
+            .collect();
+        let next = status.next_step();
+        let mut draw = |ui: &mut egui::Ui, (index, need): &(usize, &Need), said: bool| {
+            ui.push_id(("status-need", *index), |ui| {
+                if let Some(asked) = show_need(ui, status, state, need, next, said) {
+                    ask = Some(asked);
+                }
+            });
+        };
+        for need in needs.iter().filter(said) {
+            draw(ui, need, true);
+        }
+        // What needs the person comes first, before any number.
+        for need in needs.iter().filter(|need| need.1.needed && !said(need)) {
+            draw(ui, need, false);
+        }
         ui.add_space(4.0);
         let [catalogues, games] = status.count_lines();
         if let Some(parts) = status.game_parts() {
             show_parts(ui, &parts);
+        } else if status.games.is_none() && !status.games_unreadable {
+            ui.label(egui::RichText::new("Checking\u{2026}").size(18.0).strong())
+                .on_hover_text(games);
         } else {
             ui.label(games);
         }
         ui.label(catalogues);
-        if let Some(line) = status.waiting_line() {
-            ui.label(line);
-        }
         if let Some(line) = status.change_line() {
             ui.label(line);
         }
@@ -127,21 +154,16 @@ pub(crate) fn show(
                 games.checked_now, games.verified_now
             ));
         }
-        let next = status.next_step();
-        for (index, need) in status.needs.iter().enumerate() {
-            if need.in_details() {
-                continue;
+        let offers: Vec<_> = needs
+            .iter()
+            .filter(|need| !need.1.needed && !said(need))
+            .collect();
+        if !offers.is_empty() {
+            ui.separator();
+            ui.weak("You can also");
+            for need in offers {
+                draw(ui, need, false);
             }
-            // Why identification waits is the headline already.
-            let said = status.headline.contains(&need.sentence);
-            ui.push_id(("status-need", index), |ui| {
-                if !said {
-                    ui.separator();
-                }
-                if let Some(asked) = show_need(ui, status, state, need, next, said) {
-                    ask = Some(asked);
-                }
-            });
         }
     });
     ask
@@ -157,8 +179,8 @@ fn show_parts(ui: &mut egui::Ui, parts: &GameParts) {
     });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-        for (what, games) in &parts.parts {
-            let tone = match *what {
+        for part in &parts.parts {
+            let tone = match part.what {
                 "Verified" => widgets::StatusTone::Success,
                 "For you to choose" => widgets::StatusTone::Warning,
                 _ => widgets::StatusTone::Pending,
@@ -169,10 +191,15 @@ fn show_parts(ui: &mut egui::Ui, parts: &GameParts) {
                 .inner_margin(egui::Margin::symmetric(14, 8))
                 .show(ui, |ui| {
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(games).size(20.0).strong());
-                        ui.label(*what);
+                        ui.label(egui::RichText::new(&part.games).size(20.0).strong());
+                        ui.label(part.what);
+                        if let Some(short) = &part.short {
+                            ui.weak(short);
+                        }
                     });
-                });
+                })
+                .response
+                .on_hover_text(&part.why);
         }
     });
     ui.add_space(4.0);

@@ -32,11 +32,9 @@ fn the_page_counts_on_a_worker_and_shows_no_zero_before_that() {
     let before = page.workflow_status(counted());
     assert_eq!(before.overall, Overall::Counting);
     let drawn = draw(&before);
-    assert!(rendered_text_contains(&drawn, "Counting your catalogues"));
-    assert!(rendered_text_contains(
-        &drawn,
-        "1,234 games: 1,000 verified"
-    ));
+    assert!(rendered_text_contains(&drawn, "Checking your catalogues"));
+    assert!(rendered_text_contains(&drawn, "1,234 games"));
+    assert!(rendered_text_contains(&drawn, "1,000"));
 
     let begun = Instant::now();
     while !page.poll_status_counts() {

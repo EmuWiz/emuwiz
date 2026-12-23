@@ -4,6 +4,7 @@
 use super::*;
 use archivefs_core::dat::catalogue_recognition::same_platform;
 use archivefs_core::dat::catalogue_status::{Family, FamilyAction, FamilyStatus, UpdateWay};
+use archivefs_core::dat::catalogue_support::CatalogueSupport;
 
 /// Which part of the page is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,11 +72,11 @@ fn show_buttons(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
     let idle = !view.background_busy && view.load_error.is_none();
     ui.horizontal_wrapped(|ui| {
         let file = widgets::action_button(ui, ADD, widgets::ActionStyle::Secondary, idle)
-            .on_hover_text("A pack you downloaded (ZIP) or a single DAT file, from any provider: No-Intro, TOSEC, Redump, MAME, FBNeo or the Amiga's WHDLoad list. EmuWiz finds out by itself what it is and sets the system. No game file is changed.")
+            .on_hover_text("A pack you downloaded (ZIP) or the file of one catalogue (DAT), from any provider: No-Intro, TOSEC, Redump, MAME, FBNeo or the Amiga's WHDLoad list. EmuWiz finds out by itself what it is and sets the system. No game file is changed.")
             .clicked();
         if let Some(path) = crate::ui::picker::Dialog::new()
             .of("add-catalogues")
-            .set_title("Choose a downloaded pack (ZIP) or a DAT file")
+            .set_title("Choose a downloaded pack (ZIP) or a catalogue file")
             .add_filter("Catalogues", &["zip", "dat", "xml"])
             .pick_file_if(ui.ctx(), file)
         {
@@ -83,7 +84,7 @@ fn show_buttons(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
         }
         let folder =
             widgets::action_button(ui, "Add a folder…", widgets::ActionStyle::Secondary, idle)
-                .on_hover_text("An unpacked TOSEC release, or a folder of DAT files.")
+                .on_hover_text("An unpacked TOSEC release, or a folder of catalogue files.")
                 .clicked();
         if let Some(path) = crate::ui::picker::Dialog::new()
             .of("add-catalogue-folder")
@@ -261,30 +262,38 @@ fn show_family(
     let mut action = None;
     let there = installed > 0;
     let checking = status.family == Family::NoIntro && view.no_intro_checking;
+    let ready = view
+        .ready_pack
+        .as_ref()
+        .filter(|_| status.family == Family::Tosec);
+    let ready_line = ready.map(|pack| pack.line(installed));
     let line = match status.way {
+        _ if ready_line.is_some() => ready_line.as_deref().unwrap_or_default(),
         _ if checking => no_intro_check::CHECKING,
         UpdateWay::Automatic if there => "Kept up to date by EmuWiz.",
         UpdateWay::Automatic => "Not downloaded yet: use Check for updates.",
-        UpdateWay::AutomaticNotSetUp => {
-            "Not in use. EmuWiz can download it and keep it up to date."
-        }
-        UpdateWay::ImportPack if there => {
-            "In use. For a newer pack: download it, then add it above."
-        }
-        UpdateWay::ImportPack => "Not there yet. Download the pack, then add it above.",
-        UpdateWay::SuppliedByYou if there => "In use. For a newer list, add its file above.",
-        UpdateWay::SuppliedByYou => "Not there yet. Add its file above when you have one.",
+        UpdateWay::AutomaticNotSetUp => "EmuWiz can download it and keep it up to date.",
+        UpdateWay::ImportPack if there => "For a newer pack: download it, then add it above.",
+        UpdateWay::ImportPack => "Download the pack, then add it above.",
+        UpdateWay::SuppliedByYou if there => "For a newer list, add its file above.",
+        UpdateWay::SuppliedByYou => "Add its file above when you have one.",
     };
     ui.horizontal(|ui| {
         ui.set_min_height(34.0);
         let (mark, tone) = if there || checking {
             ("In use", widgets::StatusTone::Success)
+        } else if ready.is_some() {
+            ("Not in use yet", widgets::StatusTone::Pending)
         } else {
             ("Not there", widgets::StatusTone::Pending)
         };
-        ui.add_sized(
-            [170.0, 20.0],
-            egui::Label::new(egui::RichText::new(status.name).strong()).halign(egui::Align::LEFT),
+        ui.allocate_ui_with_layout(
+            egui::vec2(180.0, 24.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(180.0);
+                ui.strong(status.name);
+            },
         );
         if !checking {
             widgets::status_badge(ui, mark, tone);
@@ -293,6 +302,20 @@ fn show_family(
         if let Some(note) = status.provider_note {
             label.on_hover_text(note);
         }
+        if let Some(pack) = ready
+            && widgets::action_button(
+                ui,
+                "Use it",
+                widgets::ActionStyle::Secondary,
+                !view.background_busy,
+            )
+            .on_hover_text("Your games are then checked again, and some results can change. You can undo this.")
+            .clicked()
+        {
+            action = Some(DatSourcesPageAction::UseImportedPack {
+                pack_id: pack.pack_id.clone(),
+            });
+        }
         let idle = !view.background_busy && view.managed_load_error.is_none();
         for next in &status.actions {
             match next {
@@ -300,7 +323,7 @@ fn show_family(
                     if widgets::action_button(
                         ui,
                         "Download and use",
-                        widgets::ActionStyle::Quiet,
+                        widgets::ActionStyle::Secondary,
                         idle,
                     )
                     .clicked()
@@ -314,7 +337,7 @@ fn show_family(
                     if widgets::action_button(
                         ui,
                         "Open its download page",
-                        widgets::ActionStyle::Quiet,
+                        widgets::ActionStyle::Secondary,
                         true,
                     )
                     .clicked()

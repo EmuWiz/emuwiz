@@ -1028,7 +1028,7 @@ impl DatSourcesPageState {
                         } else if from_import
                             && let Some(notice) = self.update_all.pack_notice.as_mut()
                         {
-                            notice.push_str(" Press \u{201c}Use them now\u{201d} in the status above to check your games against them.");
+                            notice.push_str(" Press \u{201c}Use it\u{201d} beside TOSEC to check your games against them.");
                         }
                         if use_it {
                             if self.ticks_changed || self.prepared_is_new() {

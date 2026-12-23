@@ -210,11 +210,10 @@ fn the_organise_hub_keeps_its_organisation_back_label() {
 
 // ------------------------------------------------------- D5 PageDown
 
-/// The DAT page's always-visible introduction, and a card that starts below
+/// The heading of the catalogues on their page, and a card that starts below
 /// the fold of a 600-pixel window. Text outside the viewport is not painted,
 /// so the card is only found once the page has scrolled.
-const DAT_PAGE_INTRO: &str =
-    "Manage the trusted game identification data EmuWiz uses to check releases.";
+const DAT_PAGE_INTRO: &str = "Your catalogues";
 const DAT_PAGE_BELOW_FOLD: &str = "Catalogues on this computer";
 
 /// A long page outside Check (DATs & Verification, the smoke's D5 page) pages

@@ -377,8 +377,14 @@ impl DatSourcesPageState {
         self.status_counts.pack_just_used && self.update_all.pack_undo_available && !self.is_busy()
     }
 
+    /// Counted, and there is none.
+    pub(crate) fn has_no_catalogue(&self) -> bool {
+        let overview = self.status_counts.overview.as_ref();
+        overview.is_some_and(|all| all.in_list == 0 && all.in_packs == 0)
+    }
+
     /// The newest imported pack, when its ticked catalogues are not in use.
-    fn ready_pack(&self) -> Option<ReadyPack> {
+    pub(super) fn ready_pack(&self) -> Option<ReadyPack> {
         if self.tosec_job.is_some() || self.tosec_managed_reading.is_some() {
             return None;
         }
@@ -758,10 +764,9 @@ impl DatSourcesPageState {
                 return true;
             }
             Step::UseImported { pack_id } => {
-                self.use_imported(pack_id);
-                if self.tosec_job.is_none() {
-                    self.status_counts.said = self.tosec_action_error.clone();
-                }
+                self.apply(DatSourcesPageAction::UseImportedPack {
+                    pack_id: pack_id.clone(),
+                });
                 return true;
             }
             Step::ImportPack { source, .. } => DatSourcesPageAction::TryImportAgain {

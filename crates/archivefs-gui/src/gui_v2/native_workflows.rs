@@ -3785,6 +3785,12 @@ impl NativeWorkflows {
         });
     }
 
+    /// The person has no catalogue at all, as far as that is known.
+    pub(super) fn has_no_catalogue(&self) -> bool {
+        let page = self.app.sources_ui.dat_sources_page.as_ref();
+        page.is_some_and(crate::dat_sources_page::DatSourcesPageState::has_no_catalogue)
+    }
+
     /// The one status, on the catalogue page and in Activity. Returns what
     /// is not done here: a step of identification, or a page to open.
     pub(super) fn show_workflow_status(
@@ -3792,6 +3798,7 @@ impl NativeWorkflows {
         ui: &mut egui::Ui,
         identification: crate::workflow_status_view::Identification,
         details: bool,
+        on_catalogue_page: bool,
     ) -> Option<crate::workflow_status_view::Ask> {
         use crate::workflow_status_view::Ask;
         use archivefs_core::dat::workflow_status::Step;
@@ -3807,6 +3814,7 @@ impl NativeWorkflows {
             list.needs_system = needs_system(&status).or(list.needs_system.take());
         }
         let ui_state = &mut self.status_ui;
+        ui_state.on_catalogue_page = on_catalogue_page;
         let ask = if details {
             crate::workflow_status_view::show_details(ui, &status, ui_state)
         } else {

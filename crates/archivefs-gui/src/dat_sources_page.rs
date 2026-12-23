@@ -1049,6 +1049,8 @@ pub(crate) struct DatSourcesPageView {
     /// Outcome of the last explicit platform assignment (`Ok` = saved).
     pub(crate) platform_assignment: Option<Result<String, String>>,
     pub(crate) suggested: suggested::SuggestedView,
+    /// An imported TOSEC pack that is not in use.
+    pub(crate) ready_pack: Option<archivefs_core::dat::workflow_status::ReadyPack>,
     /// How many of the changes that wait for Save remove a catalogue.
     pub(crate) removals_wait: usize,
     /// Which system each catalogue's header names, from its last check.
@@ -2707,6 +2709,10 @@ pub(crate) enum DatSourcesPageAction {
     /// name is validated by core; no remote endpoint is configurable here.
     AddManagedMameSoftwareList {
         authoritative_name: String,
+    },
+    /// Start using the ticked catalogues of an imported TOSEC pack.
+    UseImportedPack {
+        pack_id: String,
     },
     /// One click: sets up an automatic catalogue family (the default MAME
     /// software lists, or the Redump BIOS lists) as automatic sources.
@@ -5462,6 +5468,12 @@ impl DatSourcesPageState {
             | DatSourcesPageAction::OpenAdvancedIdentifyRename => {}
             DatSourcesPageAction::AddManagedMameSoftwareList { authoritative_name } => {
                 self.add_managed_mame_software_list(authoritative_name);
+            }
+            DatSourcesPageAction::UseImportedPack { pack_id } => {
+                self.use_imported(&pack_id);
+                if self.tosec_job.is_none() {
+                    self.status_counts.said = self.tosec_action_error.clone();
+                }
             }
             DatSourcesPageAction::SetUpCatalogueFamily { family } => {
                 self.set_up_catalogue_family(family);
@@ -8794,6 +8806,7 @@ impl DatSourcesPageState {
             save_state: self.save_state.clone(),
             platform_assignment: self.platform_assignment.clone(),
             suggested: self.suggested_view(),
+            ready_pack: self.ready_pack(),
             removals_wait,
             recognition,
             last_import: self.last_import.clone(),
@@ -10663,7 +10676,7 @@ pub(crate) struct DatSourcesPageUi {
 impl DatSourcesPageUi {
     /// Whether the list of installed catalogues shows `row` now.
     fn lists(&self, row: &DatSourceRowView) -> bool {
-        // "Hide unassigned" and "Show relevant DATs" would hide exactly those
+        // "Only those with a system" would hide exactly those
         // that need a system.
         let needs_system = self.local_source_status == LocalDatStatusFilter::NeedsSystem;
         local_dat_row_listed(
@@ -11110,95 +11123,15 @@ fn show_dat_details(
     action
 }
 
-/// The list of catalogues, with the search that opens it.
+/// The list of catalogues, with its search inside.
 fn show_catalogue_list(
     ui: &mut egui::Ui,
     view: &DatSourcesPageView,
     ui_state: &mut DatSourcesPageUi,
 ) -> Option<DatSourcesPageAction> {
     let mut action = None;
-    // Shared page-level visibility toggle: governs both the coverage
-    // section below and the "Local DAT Sources" list further down, so a
-    // library with a large local registry does not open on a wall of
-    // catalogues with no platform assigned - the same regression the
-    // physical screenshot in PHYSICAL RUNTIME UX REPAIR V2 reported.
-    ui.horizontal(|ui| {
-        if ui
-            .button(if ui_state.show_all_local_dat_sources {
-                "Show relevant DATs"
-            } else {
-                "Show all DATs"
-            })
-            .clicked()
-        {
-            ui_state.show_all_local_dat_sources = !ui_state.show_all_local_dat_sources;
-        }
-        if ui
-            .button(if ui_state.show_unassigned_local_dat_sources {
-                "Hide unassigned"
-            } else {
-                "Show unassigned"
-            })
-            .clicked()
-        {
-            ui_state.show_unassigned_local_dat_sources =
-                !ui_state.show_unassigned_local_dat_sources;
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Find a DAT");
-        ui.text_edit_singleline(&mut ui_state.local_source_query);
-        ui.label("Status");
-        egui::ComboBox::from_id_salt("local_dat_status_filter")
-            .selected_text(match ui_state.local_source_status {
-                LocalDatStatusFilter::All => "All",
-                LocalDatStatusFilter::Ready => "Ready",
-                LocalDatStatusFilter::NeedsAttention => "Needs attention",
-                LocalDatStatusFilter::Unassigned => "Not configured",
-                LocalDatStatusFilter::NeedsSystem => "Needs a system",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut ui_state.local_source_status,
-                    LocalDatStatusFilter::All,
-                    "All",
-                );
-                ui.selectable_value(
-                    &mut ui_state.local_source_status,
-                    LocalDatStatusFilter::Ready,
-                    "Ready",
-                );
-                ui.selectable_value(
-                    &mut ui_state.local_source_status,
-                    LocalDatStatusFilter::NeedsAttention,
-                    "Needs attention",
-                );
-                ui.selectable_value(
-                    &mut ui_state.local_source_status,
-                    LocalDatStatusFilter::Unassigned,
-                    "Not configured",
-                );
-                ui.selectable_value(
-                    &mut ui_state.local_source_status,
-                    LocalDatStatusFilter::NeedsSystem,
-                    "Needs a system",
-                );
-            });
-        ui.label("Searches name, path, platform and catalogue id.");
-    });
     let searching = !ui_state.local_source_query.trim().is_empty();
-    let mut show_matches = std::mem::take(&mut ui_state.go_to_local_source);
-    if searching {
-        let matches = view.rows.iter().filter(|row| ui_state.lists(row)).count();
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(if matches == 0 {
-                "No installed catalogue matches this search.".to_string()
-            } else {
-                format!("{matches} matching catalogue(s), including unassigned ones.")
-            });
-            show_matches |= matches > 0 && ui.button("Show matches").clicked();
-        });
-    }
+    let show_matches = std::mem::take(&mut ui_state.go_to_local_source);
     keep_jump(ui, &mut ui_state.jumped_at, show_matches);
     ui.add_space(6.0);
 
@@ -11220,6 +11153,57 @@ fn show_catalogue_list(
             show_matches,
         ))
         .show(ui, |ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Find a catalogue");
+        ui.text_edit_singleline(&mut ui_state.local_source_query)
+            .on_hover_text("Searches the name, the place, the system and the catalogue's id.");
+        ui.label("Show");
+        egui::ComboBox::from_id_salt("local_dat_status_filter")
+            .selected_text(match ui_state.local_source_status {
+                LocalDatStatusFilter::All => "All",
+                LocalDatStatusFilter::Ready => "Ready",
+                LocalDatStatusFilter::NeedsAttention => "Needs attention",
+                LocalDatStatusFilter::Unassigned => "Without a system",
+                LocalDatStatusFilter::NeedsSystem => "Needs a system",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut ui_state.local_source_status,
+                    LocalDatStatusFilter::All,
+                    "All",
+                );
+                ui.selectable_value(
+                    &mut ui_state.local_source_status,
+                    LocalDatStatusFilter::Ready,
+                    "Ready",
+                );
+                ui.selectable_value(
+                    &mut ui_state.local_source_status,
+                    LocalDatStatusFilter::NeedsAttention,
+                    "Needs attention",
+                );
+                ui.selectable_value(
+                    &mut ui_state.local_source_status,
+                    LocalDatStatusFilter::Unassigned,
+                    "Without a system",
+                );
+                ui.selectable_value(
+                    &mut ui_state.local_source_status,
+                    LocalDatStatusFilter::NeedsSystem,
+                    "Needs a system",
+                );
+            });
+    });
+    if searching {
+        let matches = view.rows.iter().filter(|row| ui_state.lists(row)).count();
+        if matches > 0 {
+            ui.strong(if matches == 1 {
+                "1 catalogue matches, with or without a system.".to_string()
+            } else {
+                format!("{matches} catalogues match, with or without a system.")
+            });
+        }
+    }
     let needs_system = ui_state.local_source_status == LocalDatStatusFilter::NeedsSystem;
     // Moves on only after the parts are drawn, so it is taken out meanwhile.
     let mut in_place = std::mem::take(&mut ui_state.in_place);
@@ -11247,14 +11231,32 @@ fn show_catalogue_list(
     // They are about the whole list, and would push the few that are asked
     // about out of the window. "Show all" brings them back.
     if !needs_system {
-    ui.label(egui::RichText::new("User-added DAT files and folders. These stay local-only and are never updateable.").color(theme::muted(ui)).small());
+    ui.label(egui::RichText::new("Catalogues you added. They stay on this computer, and EmuWiz does not update them by itself.").color(theme::muted(ui)).small());
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(format!("{} source(s)", view.rows.len())).strong());
-        // "Show all DATs"/"Show unassigned" live once, near the top of the
-        // page (above "Collection coverage"), and this list reads the same
-        // shared flags - a second identical button pair here would collide
-        // in the widget ID space and diverge visually from the coverage
-        // section it must stay consistent with.
+        ui.label(egui::RichText::new(if view.rows.len() == 1 { "1 catalogue".to_string() } else { format!("{} catalogues", view.rows.len()) }).strong());
+        // A long list opens without the catalogues that have no system. These
+        // two also decide what the ownership part of Details lists.
+        if ui
+            .button(if ui_state.show_all_local_dat_sources {
+                "Only those with a system"
+            } else {
+                "Show all catalogues"
+            })
+            .clicked()
+        {
+            ui_state.show_all_local_dat_sources = !ui_state.show_all_local_dat_sources;
+        }
+        if ui
+            .button(if ui_state.show_unassigned_local_dat_sources {
+                "Hide those without a system"
+            } else {
+                "Show those without a system"
+            })
+            .clicked()
+        {
+            ui_state.show_unassigned_local_dat_sources =
+                !ui_state.show_unassigned_local_dat_sources;
+        }
         if ui.button("Expand all").clicked() {
             ui_state.local_sources_expanded = Some(true);
             ui_state.local_sources_all_changed += 1;
@@ -11288,8 +11290,8 @@ fn show_catalogue_list(
     if view.is_empty() {
         widgets::empty_state(
             ui,
-            &crate::ui::icons::with_icon(crate::ui::icons::VERIFY, "No DATs added"),
-            "Add a DAT catalogue to verify your games. Nothing is downloaded and nothing is \
+            &crate::ui::icons::with_icon(crate::ui::icons::VERIFY, "No catalogues yet"),
+            "Add a catalogue to verify your games. Nothing is downloaded and nothing is \
              changed.",
             None,
         );
@@ -11305,7 +11307,7 @@ fn show_catalogue_list(
                 egui::RichText::new(if searching {
                     "No installed catalogue matches this search."
                 } else {
-                    "No assigned DATs are in the main view. Use Show unassigned or Show all DATs to browse the rest."
+                    "No catalogue here has a system. Press Show all catalogues to see the rest."
                 })
                 .color(theme::muted(ui))
                 .small(),

@@ -18,6 +18,7 @@ type RunResult = Result<
     String,
 >;
 
+use archivefs_core::dat::catalogue_recognition::same_platform;
 use archivefs_core::dat::catalogue_support::{
     CatalogueSupport, PlatformCatalogueSupport, platform_catalogue_support,
 };
@@ -708,7 +709,7 @@ impl DatSourcesPageState {
             let staged = !dirty && self.tosec_action_error.is_none();
             if let Some(notice) = self.update_all.pack_notice.as_mut() {
                 notice.push_str(if staged {
-                    " Press \u{201c}Use them now\u{201d} in the status above to check your games against them."
+                    " Press \u{201c}Use it\u{201d} beside TOSEC to check your games against them."
                 } else {
                     " Not staged yet: save or discard your local DAT edits (or see the message above), then press Stage."
                 });
