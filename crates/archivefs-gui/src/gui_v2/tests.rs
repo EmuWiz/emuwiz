@@ -12580,6 +12580,7 @@ mod ready_filter_consistency;
 mod simple_shell_ui;
 mod slice2b_layout;
 mod spectrum_preservation;
+mod undo_close_guard;
 mod verify_games_entry;
 
 mod duckstation_profile_resolution {

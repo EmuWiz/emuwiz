@@ -1,0 +1,90 @@
+//! Closing the window while an Undo of an organisation runs on its worker:
+//! the close is held and the person is asked; with nothing running a close
+//! goes through untouched. Nothing here touches a file or the journal.
+use super::*;
+
+const SIZE: [f32; 2] = [1280.0, 720.0];
+
+fn frame_asking_to_close(context: &egui::Context, app: &mut App) -> egui::FullOutput {
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(SIZE[0], SIZE[1]),
+        )),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    context.run(input, |context| app.show(context))
+}
+
+fn commands(output: &egui::FullOutput) -> Vec<&egui::ViewportCommand> {
+    output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|viewport| viewport.commands.iter().collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn closing_during_an_undo_is_held_and_the_person_is_asked() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    frame(&context, &mut app, SIZE);
+    app.folder_check.organise.undoing = true;
+    let output = frame_asking_to_close(&context, &mut app);
+    assert!(
+        commands(&output)
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
+        "the close is held while an Undo runs"
+    );
+    let shown = frame(&context, &mut app, SIZE);
+    assert!(
+        !text_bounds(&shown, "Keep waiting").is_empty()
+            && !text_bounds(&shown, "Stop after this move, then close").is_empty(),
+        "the person can keep waiting or stop after this move"
+    );
+}
+
+#[test]
+fn closing_with_no_undo_running_is_not_held() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    frame(&context, &mut app, SIZE);
+    let output = frame_asking_to_close(&context, &mut app);
+    assert!(
+        !commands(&output)
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
+        "no Undo is running, so nothing holds the close"
+    );
+}
+
+#[test]
+fn stopping_then_closing_closes_once_the_undo_has_ended() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    frame(&context, &mut app, SIZE);
+    app.folder_check.organise.undoing = true;
+    app.folder_check.organise.close_when_undo_done = true;
+    let output = frame(&context, &mut app, SIZE);
+    assert!(
+        !commands(&output)
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::Close)),
+        "still running: the window stays open"
+    );
+    app.folder_check.organise.undoing = false;
+    let output = frame(&context, &mut app, SIZE);
+    assert!(
+        commands(&output)
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::Close)),
+        "the Undo ended: the window closes as asked"
+    );
+}

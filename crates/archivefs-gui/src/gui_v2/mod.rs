@@ -1556,6 +1556,51 @@ impl App {
             .as_ref()
             .is_some_and(|workflows| !workflows.app.native_writers_idle())
     }
+    /// While an Undo of an organisation runs on its worker, closing the window
+    /// asks first: it can keep waiting, or stop after the record in progress
+    /// and close when that has finished. Either way the journal stays clean
+    /// (every record is journalled; one not reached is undone by pressing
+    /// Undo again). Logging out or shutting down is never blocked by this.
+    fn hold_exit_during_undo(&mut self, context: &egui::Context) {
+        let organise = &mut self.folder_check.organise;
+        let held = egui::Id::new("undo_exit_held_notice");
+        if !organise.undoing {
+            context.data_mut(|d| d.remove::<bool>(held));
+            if std::mem::take(&mut organise.close_when_undo_done) {
+                context.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+        if context.input(|i| i.viewport().close_requested()) {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            context.data_mut(|d| d.insert_temp(held, true));
+        }
+        if context.data(|d| d.get_temp::<bool>(held)).unwrap_or(false) {
+            egui::Window::new("EmuWiz is putting your games back")
+                .collapsible(false)
+                .resizable(false)
+                .show(context, |ui| {
+                    ui.label(
+                        "An Undo is still running. Everything it has put back is journalled, and what is not reached yet stays undoable: press Undo again later to finish it.",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Keep waiting").clicked() {
+                            context.data_mut(|d| d.remove::<bool>(held));
+                        }
+                        if ui.button("Stop after this move, then close").clicked() {
+                            organise.progress.cancel.store(
+                                true,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            organise.close_when_undo_done = true;
+                            context.data_mut(|d| d.remove::<bool>(held));
+                        }
+                    });
+                });
+        }
+        context.request_repaint_after(std::time::Duration::from_millis(500));
+    }
+
     /// Every frame, whatever page is showing: runs the saved maintenance
     /// schedule on a worker, waiting while a game or library work is running.
     /// While a package change waits for the system password prompt, nothing
@@ -4186,6 +4231,7 @@ impl eframe::App for App {
             self.go(Route::Section(Section::Emulators));
         }
         self.hold_exit_during_apt(ui.ctx());
+        self.hold_exit_during_undo(ui.ctx());
         // A frame that stalls says where it was (never in tests).
         if !cfg!(test) {
             let action = ui.input(|input| {

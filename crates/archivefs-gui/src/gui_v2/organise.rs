@@ -344,6 +344,8 @@ pub(super) struct State {
     pub moving: bool,
     /// The working phase is an Undo (its own words; the page stays locked).
     pub undoing: bool,
+    /// The person asked to close during an Undo: close once it has stopped.
+    pub close_when_undo_done: bool,
 }
 
 impl State {
