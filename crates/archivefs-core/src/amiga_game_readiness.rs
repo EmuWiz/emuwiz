@@ -305,7 +305,7 @@ fn chosen_trouble() -> Vec<String> {
                 String::new()
             };
             out.push(format!(
-                "{title} ({name}: {}): {why}. {kept}{} Fix it, or choose another {name} in Emulator Setup. If a game here is a WHDLoad game or has a saved choice, \"Play once\" on the game's launch card plays it with another emulator this one time.",
+                "{title} ({name}: {}): {why}. {kept}{} Fix it, or choose another {name} in Emulator Setup. If the game's launch card offers Play once, that uses another emulator this one time.",
                 path.display(),
                 choice::CHOSEN_COPY_WHY
             ));
@@ -758,7 +758,7 @@ pub fn assess_amiga_game(
         (_, Some(Ok(entry))) => (
             Ready,
             format!(
-                "Verified by its DAT hash as {entry}. Play (FS-UAE) is offered in the launch card once its own checks pass."
+                "Verified by its DAT hash as {entry}. Play is offered in the launch card, which names the emulator, once its own checks pass."
             ),
         ),
         _ => (

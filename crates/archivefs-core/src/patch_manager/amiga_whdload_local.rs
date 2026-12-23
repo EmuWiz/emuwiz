@@ -785,11 +785,13 @@ pub fn chosen_program_problem(path: &Path) -> Option<&'static str> {
         match fs::canonicalize(path) {
             Ok(real) => real,
             Err(_) => {
-                return Some(match fs::read_link(path) {
-                    Ok(target) if away(&path.parent().unwrap_or(Path::new("/")).join(target)) => {
-                        PLACE_UNAVAILABLE
-                    }
-                    _ => "the link it is leads nowhere",
+                let target_away = fs::read_link(path)
+                    .map(|target| away(&path.parent().unwrap_or(Path::new("/")).join(target)))
+                    .unwrap_or(false);
+                return Some(if target_away {
+                    PLACE_UNAVAILABLE
+                } else {
+                    "the link it is leads nowhere"
                 });
             }
         }
