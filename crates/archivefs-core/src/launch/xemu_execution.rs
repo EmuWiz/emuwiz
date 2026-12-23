@@ -694,8 +694,6 @@ pub fn xemu_for_disc(
             Some(Startable {
                 profile_id: profile.profile_id.clone(),
                 executable: binding.executable,
-                flatpak: profile.installation_type
-                    == crate::patch_manager::XemuInstallationType::FlatpakUser,
             })
         })
         .collect();
@@ -705,7 +703,6 @@ pub fn xemu_for_disc(
 struct Startable {
     profile_id: String,
     executable: PathBuf,
-    flatpak: bool,
 }
 
 /// Why a chosen xemu is not started: never another one in its place.
@@ -768,10 +765,9 @@ mod disc_choice_tests {
             ("native", "/a/xemu-kvm", false),
             ("flatpak", "/usr/bin/flatpak", true),
         ]
-        .map(|(id, executable, flatpak)| Startable {
+        .map(|(id, executable, _flatpak)| Startable {
             profile_id: id.into(),
             executable: executable.into(),
-            flatpak,
         })
         .into()
     }
@@ -787,9 +783,15 @@ mod disc_choice_tests {
         let asked = pick_xemu(two(), None, &[]).unwrap_err();
         assert!(asked.contains("more than one xemu"), "{asked}");
         // Exactly one: that one, Flatpak or not.
-        let only_flatpak = two().into_iter().filter(|one| one.flatpak).collect();
+        let only_flatpak = two()
+            .into_iter()
+            .filter(|one| one.profile_id == "flatpak")
+            .collect();
         assert_eq!(pick_xemu(only_flatpak, None, &[]).unwrap().0, "flatpak");
-        let only_native = two().into_iter().filter(|one| !one.flatpak).collect();
+        let only_native = two()
+            .into_iter()
+            .filter(|one| one.profile_id != "flatpak")
+            .collect();
         assert_eq!(pick_xemu(only_native, None, &[]).unwrap().0, "native");
         // A remembered one is kept; a remembered one that is gone is a refusal.
         assert_eq!(pick_xemu(two(), Some("native"), &[]).unwrap().0, "native");
@@ -801,7 +803,10 @@ mod disc_choice_tests {
         let missing = [PathBuf::from("/gone/xemu-kvm")];
         let refused = pick_xemu(two(), None, &missing).unwrap_err();
         assert!(refused.contains("did not start another one"), "{refused}");
-        let only_flatpak = two().into_iter().filter(|one| one.flatpak).collect();
+        let only_flatpak = two()
+            .into_iter()
+            .filter(|one| one.profile_id == "flatpak")
+            .collect();
         assert!(pick_xemu(only_flatpak, None, &missing).is_err());
         // Nothing found at all.
         assert!(pick_xemu(Vec::new(), None, &[]).is_err());
@@ -819,7 +824,10 @@ mod disc_choice_tests {
             }),
         );
         // The finder has kept only the Flatpak, so it is the one.
-        let only_flatpak = two().into_iter().filter(|one| one.flatpak).collect();
+        let only_flatpak = two()
+            .into_iter()
+            .filter(|one| one.profile_id == "flatpak")
+            .collect();
         let picked = pick_xemu(only_flatpak, None, &[]);
         let nothing = pick_xemu(Vec::new(), None, &[]);
         set_in_memory_for_test("xemu", None);
