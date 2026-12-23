@@ -530,8 +530,9 @@ fn blue_shows_the_repair_in_place_of_the_load_failure_and_holds_loads_while_it_r
 /// Done, also when the load after it failed; Home says that in one line.
 #[test]
 fn a_finished_repair_leaves_the_games_in_reach_on_a_small_window() {
+    use super::super::Route;
     use super::super::library_failure::NOT_REFRESHED_ON_HOME;
-    use super::super::tests::text_bounds;
+    use super::super::tests::{fixture, frame, text_bounds};
     let temp = tempfile::tempdir().unwrap();
     let database = killed_mid_write(temp.path());
     let context = egui::Context::default();
