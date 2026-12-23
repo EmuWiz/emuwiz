@@ -66,7 +66,7 @@ fn checking_moves_games_out_of_ready_and_the_parts_still_add_up() {
 }
 
 /// 286 such games were "verified" on Home and "checked without a match" on the
-/// catalogue page: the arcade tools had audited their folder as well.
+/// catalogue page: an audit by sets of an ordinary list had them as well.
 #[test]
 fn a_verified_game_stays_verified_when_its_set_was_audited_too() {
     let f = library();
@@ -82,20 +82,30 @@ fn a_verified_game_stays_verified_when_its_set_was_audited_too() {
     )
     .unwrap();
     let db = rusqlite::Connection::open(&f.db).unwrap();
-    for game in [1, 3] {
+    // Game 1 is in both kinds of list; game 2 was audited by sets of an
+    // ordinary one; 3 and 4 are arcade files.
+    for (game, list, state) in [
+        (1, "m_a_m_e_arcade", "incomplete"),
+        (2, "no_intro", "complete"),
+        (3, "m_a_m_e_arcade", "complete"),
+        (4, "m_a_m_e_arcade", "incomplete"),
+        (5, "no_intro", "complete"),
+    ] {
         db.execute(
-            "INSERT INTO dat_set_audit_results(archive_id,archive_path,source_id,game_name,platform,set_state_json,dependency_state_json,audited_at) \
-             VALUES(?1,CAST(?1 AS BLOB),'arcade','A','Arcade','\"complete\"','\"not_applicable\"','now')",
-            [game],
+            "INSERT INTO dat_set_audit_results(archive_id,archive_path,source_id,game_name,ecosystem,set_state_json,dependency_state_json,audited_at) \
+             VALUES(?1,CAST(?1 AS BLOB),'arcade','A',?2,?3,'\"not_applicable\"','now')",
+            rusqlite::params![game, format!("\"{list}\""), format!("\"{state}\"")],
         )
         .unwrap();
     }
     drop(db);
     let c = counts(&f);
     assert!(c.is_consistent(), "{c:?}");
-    assert_eq!((c.verified, c.arcade_sets_checked), (2, 1));
+    assert_eq!((c.verified, c.arcade_sets_checked), (2, 2));
+    assert_eq!(c.arcade_sets_complete, 1);
+    assert_eq!(c.waiting.get(&WaitingFor::SystemKnown), Some(&1), "game 5");
     let shown = crate::dat::workflow_status::GameCounts::from_collection(&c);
-    assert_eq!((shown.verified, shown.arcade_sets), (2, 1));
+    assert_eq!((shown.verified, shown.arcade_sets), (2, 2));
     assert_eq!(shown.checked_without_match, 0, "a set in an arcade list");
 }
 

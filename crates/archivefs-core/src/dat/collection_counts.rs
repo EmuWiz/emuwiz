@@ -59,9 +59,11 @@ pub struct Buckets {
     /// Of `verified`: matched earlier, on storage (an archive mount) that
     /// cannot confirm the file is unchanged. Never shown as fully verified.
     pub verified_unconfirmed: usize,
-    /// Audited as whole sets by the MAME collection tools. A game a catalogue
-    /// also lists exactly is `verified`, as on every other page.
+    /// Checked as whole sets against an arcade list. A game a catalogue also
+    /// lists exactly is `verified`, as on every other page.
     pub arcade_sets_checked: usize,
+    /// Of `arcade_sets_checked`: complete, with all the sets they need.
+    pub arcade_sets_complete: usize,
     /// Checked against the installed catalogues and listed in none.
     pub checked_no_match: usize,
     /// Read, but the catalogues could not settle it (several entries fit,
@@ -300,7 +302,7 @@ struct Gathered {
     /// Games with an earlier result whose next try waits.
     later: HashSet<i64>,
     installed_games: usize,
-    arcade_sets: HashSet<i64>,
+    arcade_sets: HashMap<i64, bool>,
     plan: super::reaudit::FirstMatchPlan,
 }
 
@@ -417,7 +419,7 @@ fn count_gathered(
             rows,
             ready: &ready,
             plan,
-            arcade: arcade_sets.contains(&archive.id),
+            arcade: arcade_sets.get(&archive.id).copied(),
             missing: archive.last_verified_missing_at.is_some() && {
                 let found = finding_at(&archive.absolute_path, storage);
                 missing_is_known(found.map(|(_, state)| state))
@@ -449,7 +451,8 @@ struct Facts<'a> {
     rows: &'a [SavedDatEvidenceRow],
     ready: &'a HashSet<i64>,
     plan: &'a super::reaudit::FirstMatchPlan,
-    arcade: bool,
+    /// Checked as an arcade set, and whether that set is complete.
+    arcade: Option<bool>,
     /// A scan found the file gone from this place, and its storage is there.
     missing: bool,
     reason: Option<&'a str>,
@@ -478,24 +481,43 @@ fn current_platforms(database_path: &Path) -> Result<HashMap<i64, String>, Strin
     Ok(rows)
 }
 
-fn audited_sets(database_path: &Path) -> Result<HashSet<i64>, String> {
+/// The files checked as whole sets against an arcade list, and whether the set
+/// is complete. Ordinary lists were once audited by sets too: those say nothing
+/// that the saved result of the file does not say.
+fn audited_sets(database_path: &Path) -> Result<HashMap<i64, bool>, String> {
+    use super::model::DatEcosystem as E;
     let conn = rusqlite::Connection::open_with_flags(
         database_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .map_err(|e| e.to_string())?;
-    let mut statement = match conn.prepare("SELECT DISTINCT archive_id FROM dat_set_audit_results")
-    {
+    let mut statement = match conn.prepare(
+        "SELECT archive_id, ecosystem, stale = 0 AND set_state_json = '\"complete\"' \
+                AND dependency_state_json IN ('\"satisfied\"', '\"not_applicable\"') \
+         FROM dat_set_audit_results WHERE archive_id IS NOT NULL",
+    ) {
         Ok(statement) => statement,
         // A library from before set audits has none.
-        Err(_) => return Ok(HashSet::new()),
+        Err(_) => return Ok(HashMap::new()),
     };
-    let ids = statement
-        .query_map([], |row| row.get::<_, i64>(0))
-        .map_err(|e| e.to_string())?
-        .filter_map(Result::ok)
-        .collect();
-    Ok(ids)
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut sets = HashMap::new();
+    for (id, list, complete) in rows.filter_map(Result::ok) {
+        // An audit from before the kind of list was noted was an arcade one.
+        let list = list.and_then(|list| serde_json::from_str::<E>(&list).ok());
+        if list.is_none_or(|list| matches!(list, E::MAMEArcade | E::MAMESoftwareList | E::FBNeo)) {
+            *sets.entry(id).or_insert(false) |= complete;
+        }
+    }
+    Ok(sets)
 }
 
 /// What an undecided check said, in a few plain words per kind.
@@ -567,8 +589,9 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
     }) {
         buckets.verified += 1;
         buckets.verified_unconfirmed += 1;
-    } else if arcade {
+    } else if let Some(complete) = arcade {
         buckets.arcade_sets_checked += 1;
+        buckets.arcade_sets_complete += usize::from(complete);
     } else if current(&|v| matches!(v, "conflicting" | "ambiguous_multiple_candidates")) {
         buckets.needs_choice += 1;
     } else if (current(&|v| v == "no_match") && !another_list_waits)

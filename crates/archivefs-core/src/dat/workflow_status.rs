@@ -205,6 +205,8 @@ pub struct GameCounts {
     pub matched_before: usize,
     /// Checked as whole sets against an arcade list.
     pub arcade_sets: usize,
+    /// Of those: complete sets.
+    pub arcade_complete: usize,
     /// Checked, and no catalogue settles them.
     pub checked_without_match: usize,
     pub need_choice: usize,
@@ -232,6 +234,8 @@ pub struct GamePart {
     /// What the number means.
     pub why: String,
 }
+
+const ARCADE_FILES: &str = "Arcade files";
 
 /// See [`WorkflowStatus::game_parts`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,6 +293,7 @@ impl GameCounts {
             verified: all.verified.saturating_sub(all.verified_unconfirmed),
             matched_before: all.verified_unconfirmed,
             arcade_sets: all.arcade_sets_checked,
+            arcade_complete: all.arcade_sets_complete,
             checked_without_match: all.checked_no_match + all.checked_unsettled,
             need_choice: all.needs_choice,
             to_check: all.ready_to_check + all.needs_checking_again,
@@ -678,7 +683,7 @@ impl WorkflowStatus {
                 );
                 if g.arcade_sets > 0 {
                     line.push_str(&format!(
-                        ", {} checked as arcade sets",
+                        ", {} arcade files checked as whole sets",
                         number(g.arcade_sets)
                     ));
                 }
@@ -772,9 +777,13 @@ impl WorkflowStatus {
         ];
         if g.arcade_sets > 0 {
             parts.push((
-                "Arcade sets",
+                ARCADE_FILES,
                 g.arcade_sets,
-                "Checked as whole sets against an arcade list.".into(),
+                format!(
+                    "Arcade files are checked as whole sets. {} complete; for the other {}, files or another set they need are missing, or their check is out of date.",
+                    counted(g.arcade_complete, "set is", "sets are"),
+                    number(g.arcade_sets.saturating_sub(g.arcade_complete))
+                ),
             ));
         }
         if g.matched_before > 0 {
@@ -811,9 +820,13 @@ impl WorkflowStatus {
                 .map(|(what, games, why)| GamePart {
                     what,
                     games: number(games),
-                    short: (what == "Waiting")
-                        .then(|| g.why_waiting.in_a_word())
-                        .flatten(),
+                    short: match what {
+                        "Waiting" => g.why_waiting.in_a_word(),
+                        ARCADE_FILES => {
+                            Some(format!("{} complete sets", number(g.arcade_complete)))
+                        }
+                        _ => None,
+                    },
                     why,
                 })
                 .collect(),

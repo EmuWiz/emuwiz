@@ -55,6 +55,60 @@ fn inputs(f: &VerifiedGame) -> Inputs {
     }
 }
 
+/// A file a catalogue lists exactly, that was checked as an arcade set as well:
+/// no page may look at the arcade answer first.
+#[test]
+fn a_verified_file_that_is_also_an_arcade_set_is_verified_on_every_page() {
+    let f = VerifiedGame::new();
+    let id = game(&f).archive.id;
+    let catalogues = archivefs_core::dat::configured_catalogues::load_configured_catalogues(
+        &f.profile.join("dat_sources.toml"),
+    );
+    let name = || {
+        let database = Database::open_read_only(&f.database).unwrap();
+        database.dat_name_decision(id, &catalogues).unwrap()
+    };
+    let alone = name();
+    for state in ["complete", "incomplete"] {
+        let database = rusqlite::Connection::open(&f.database).unwrap();
+        database
+            .execute(
+                "INSERT OR REPLACE INTO dat_set_audit_results(archive_id,archive_path,source_id,game_name,ecosystem,set_state_json,dependency_state_json,audited_at) \
+                 VALUES(?1,x'01','arcade','A','\"m_a_m_e_arcade\"',?2,'\"not_applicable\"','now')",
+                rusqlite::params![id, format!("\"{state}\"")],
+            )
+            .unwrap();
+        drop(database);
+        let library = f.library();
+        assert!(library.identity_context.matched.contains(&id), "both");
+        let game = library.game(id).unwrap();
+        // Game Details and the library's lists.
+        assert_eq!(game.dat_identity_summary(), "Verified");
+        assert_eq!(Outcome::of(panel(&f, game).reason), Outcome::Verified);
+        // Identify Games.
+        let cards =
+            super::super::identity_review_page::summarize_platform(&library, &game.platform);
+        assert_eq!((cards.verified, cards.matched), (1, 0));
+        // Home, the catalogue page and Mr Wizzy.
+        assert_eq!(library.verification.verified, 1);
+        let facts = super::super::ask_wizzy_state::collection_summary(&library);
+        assert_eq!(facts.verified_games, Some(1));
+        let loaded = inputs(&f);
+        let counts = archivefs_core::dat::collection_counts::collection_counts(
+            &f.database,
+            loaded.inventory.inputs(),
+        )
+        .unwrap();
+        assert_eq!((counts.verified, counts.arcade_sets_checked), (1, 0));
+        assert_eq!(counts.by_game.get(&id), None, "nothing to explain");
+        // Problems & Repair.
+        let problems = super::super::problems::ProblemSummary::from_library(&library, None);
+        assert_eq!(problems.attention_count(), 0);
+        // Rename Games.
+        assert_eq!(name(), alone, "{state}");
+    }
+}
+
 /// The verification panel's decision exactly as its worker makes it.
 fn panel(f: &VerifiedGame, game: &Game) -> Guidance {
     let database = Database::open_read_only(&f.database).unwrap();
