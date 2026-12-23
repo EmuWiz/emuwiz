@@ -71,7 +71,7 @@ pub use plan::{
     layout_folder_in, layout_folder_with,
 };
 pub use transaction::{
-    BUILD_CANCELLED, OrganisationRollbackOutcome, PlatformCorrection,
+    BUILD_CANCELLED, NO_APPROVED_ENTRIES, OrganisationRollbackOutcome, PlatformCorrection,
     apply_organisation_transaction, bind_organisation_transaction, build_organisation_transaction,
     build_organisation_transaction_cancellable, disc_sets_not_ready_to_undo,
     is_organisation_transaction, kept_file_names, open_history_transaction_for_undo,

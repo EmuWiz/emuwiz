@@ -1255,13 +1255,7 @@ impl RomOrganisationPageState {
                 Ok(transaction) => transaction,
                 Err(error) => {
                     self.stopped = error == archivefs_core::dat::rom_organisation::BUILD_CANCELLED;
-                    // A batch holding only files that keep their name (found
-                    // by content here) says why, not "nothing approved".
-                    self.error = Some(if !self.stopped && !kept.is_empty() {
-                        format!("{} Nothing was renamed.", kept_names_line(&kept))
-                    } else {
-                        error
-                    });
+                    self.error = Some(bulk_build_error(error, &kept, self.stopped));
                     return;
                 }
             };
@@ -2615,6 +2609,55 @@ pub(crate) fn undo_availability(status: OrganisationStatus) -> &'static str {
         OrganisationStatus::Conflict
         | OrganisationStatus::Blocked
         | OrganisationStatus::Unsupported => "Undo: not needed, this file will not be changed",
+    }
+}
+
+/// What the person reads when building the batch failed: the real error first;
+/// the kept-files line only replaces "nothing approved left" (a batch of only
+/// files that keep their name), and is appended to any other error.
+fn bulk_build_error(error: String, kept: &[std::path::PathBuf], stopped: bool) -> String {
+    if stopped || kept.is_empty() {
+        return error;
+    }
+    let line = kept_names_line(kept);
+    if error == archivefs_core::dat::rom_organisation::NO_APPROVED_ENTRIES {
+        format!("{line} Nothing was renamed.")
+    } else {
+        format!("{error}. {line}")
+    }
+}
+
+#[cfg(test)]
+mod bulk_build_error_tests {
+    use super::bulk_build_error;
+
+    fn kept() -> Vec<std::path::PathBuf> {
+        vec![std::path::PathBuf::from("/nonexistent/Game.7z")]
+    }
+
+    /// Only files that keep their name: the kept reason, not "nothing approved".
+    #[test]
+    fn only_kept_files_say_why_nothing_was_renamed() {
+        let said = bulk_build_error(
+            archivefs_core::dat::rom_organisation::NO_APPROVED_ENTRIES.to_string(),
+            &kept(),
+            false,
+        );
+        assert!(said.contains("1 kept their file name"), "{said}");
+        assert!(said.contains("Nothing was renamed."), "{said}");
+        assert!(!said.contains("no approved"), "{said}");
+    }
+
+    /// Any other build error stays first: a changed ZIP is named, the kept
+    /// line only follows it.
+    #[test]
+    fn a_changed_zip_in_a_mixed_batch_is_still_named() {
+        let error = "source identity changed since preview: /roms/Changed.zip; regenerate the plan";
+        let said = bulk_build_error(error.to_string(), &kept(), false);
+        assert!(said.starts_with(error), "{said}");
+        assert!(said.contains("regenerate the plan"), "{said}");
+        assert!(said.contains("1 kept their file name"), "{said}");
+        assert_eq!(bulk_build_error(error.to_string(), &[], false), error);
     }
 }
 

@@ -314,6 +314,9 @@ pub fn build_organisation_transaction(
 
 /// The refusal when Apply is cancelled while it is still reading files:
 /// nothing has been changed or journalled at that point.
+/// What the builder says when nothing approved is left to rename.
+pub const NO_APPROVED_ENTRIES: &str = "no approved Suggested entries in the plan";
+
 pub const BUILD_CANCELLED: &str = "the apply was cancelled before any file was changed";
 
 /// Whether this plan entry would give a 7z or RAR (by name or by content) another
@@ -468,7 +471,7 @@ pub fn build_organisation_transaction_cancellable(
         });
     }
     if entries.is_empty() {
-        return Err("no approved Suggested entries in the plan".to_string());
+        return Err(NO_APPROVED_ENTRIES.to_string());
     }
     // `created_directories` is deliberately left empty here. Directories are
     // only ever recorded as EmuWiz-owned *after* `create_dir` succeeds (see
