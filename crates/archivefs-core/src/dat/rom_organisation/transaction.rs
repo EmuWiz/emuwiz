@@ -35,7 +35,9 @@ use crate::dat::rename_apply::model::{
 use crate::dat::rename_apply::preflight::DirectoryPolicy;
 use crate::dat::rename_apply::rollback::{RollbackOutcome, rollback_transaction};
 
-use crate::dat::rom_organisation::model::{OrganisationMode, OrganisationPlan, OrganisationStatus};
+use crate::dat::rom_organisation::model::{
+    OrganisationMode, OrganisationPlan, OrganisationPlanEntry, OrganisationStatus,
+};
 
 /// Whether `transaction` was produced by the ROM Organisation page's rename or
 /// move workflow: the plain rename workflow, every entry a `RenameMove`, and
