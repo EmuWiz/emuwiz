@@ -1799,6 +1799,8 @@ impl App {
     }
 
     fn home(&mut self, ui: &mut egui::Ui) {
+        // A choice for RetroArch settings from a game, when one is open.
+        self.waiting_settings.show(ui);
         if self.simple.simple_navigation() {
             self.home_blue(ui);
             return;
