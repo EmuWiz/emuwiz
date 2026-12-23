@@ -79,6 +79,9 @@ pub struct Buckets {
     pub needs_checking_again: usize,
     /// No result yet; accessible, with a catalogue that can check it now.
     pub ready_to_check: usize,
+    /// No result yet: the last try could not read the file. Tried again by
+    /// itself after a day, or a week when it keeps taking too long.
+    pub tried_again_later: usize,
     /// No result yet and not checkable now, with the reason.
     pub waiting: BTreeMap<WaitingFor, usize>,
     /// Games none of the above could place. Always 0 unless a new state
@@ -93,7 +96,10 @@ impl Buckets {
 
     /// Games that still need a result: nothing saved yet, or no longer current.
     pub fn unchecked(&self) -> usize {
-        self.ready_to_check + self.waiting_total() + self.needs_checking_again
+        self.ready_to_check
+            + self.tried_again_later
+            + self.waiting_total()
+            + self.needs_checking_again
     }
 
     fn parts(&self) -> usize {
@@ -105,6 +111,7 @@ impl Buckets {
             + self.file_moved
             + self.needs_checking_again
             + self.ready_to_check
+            + self.tried_again_later
             + self.waiting_total()
             + self.unplaced
     }
@@ -549,6 +556,8 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
             .unsettled_reasons
             .entry(unsettled_text(reason.unwrap_or(""), ext))
             .or_insert(0) += 1;
+    } else if plan.retry_later.contains(&id) {
+        buckets.tried_again_later += 1;
     } else if ready.contains(&id) {
         buckets.ready_to_check += 1;
     } else if let Some((_, wait)) = plan.waiting_games.get(&id) {

@@ -1179,6 +1179,12 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
             count(a.ready_to_check)
         ));
     }
+    if a.tried_again_later > 0 {
+        parts.push(format!(
+            "{} tried, will be tried again",
+            count(a.tried_again_later)
+        ));
+    }
     for (why, n) in &a.waiting {
         let why = match why {
             WaitingFor::SystemKnown => "system not known yet",
@@ -1232,6 +1238,12 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
             why.push(format!(
                 "{} queued for automatic checking",
                 count(b.ready_to_check)
+            ));
+        }
+        if b.tried_again_later > 0 {
+            why.push(format!(
+                "{} tried, will be tried again by itself",
+                count(b.tried_again_later)
             ));
         }
         if let Some(n) = b.waiting.get(&WaitingFor::Catalogue) {

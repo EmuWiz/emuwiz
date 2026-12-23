@@ -65,6 +65,24 @@ fn checking_moves_games_out_of_ready_and_the_parts_still_add_up() {
     assert_eq!(c.unchecked(), 2, "the NES game and the unknown system wait");
 }
 
+/// Tried today and not readable: not "ready to be checked", which would promise
+/// a check that waits for a day.
+#[test]
+fn a_game_that_could_not_be_read_today_has_a_place_of_its_own() {
+    use crate::dat::game_check::CheckWhy;
+    let f = library();
+    let before = counts(&f);
+    let reason = "Could not read content: opening it took too long";
+    f.tried_before_because(3, &f.spectrum_sha(), reason);
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!((c.ready_to_check, c.tried_again_later), (2, 1));
+    assert_eq!(c.unchecked(), before.unchecked(), "it still needs a check");
+    assert_eq!(c.by_game[&3].why, CheckWhy::TriedAgainLater);
+    let status = crate::dat::workflow_status::GameCounts::from_collection(&c);
+    assert_eq!((status.to_check, status.why_waiting.tried), (2, 1));
+}
+
 #[test]
 fn a_game_whose_file_left_its_place_is_an_old_location_not_an_unchecked_game() {
     // Game 3 was marked missing by a scan (its file moved on): it has no

@@ -148,7 +148,9 @@ impl Compare {
         match (before.contains(&id), now.verified > 0) {
             (true, true) | (false, false) => {}
             (false, true) => tally.newly_verified += 1,
-            (true, false) if now.needs_checking_again + now.ready_to_check > 0 => {
+            (true, false)
+                if now.needs_checking_again + now.ready_to_check + now.tried_again_later > 0 =>
+            {
                 tally.to_recheck += 1;
                 self.waiting.push(id);
             }

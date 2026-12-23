@@ -13,6 +13,8 @@ use super::collection_counts::{Buckets, REASON_DIFFERENT_NAMES, REASON_LISTED_TW
 pub enum CheckWhy {
     /// A catalogue is ready and can check it now.
     Ready,
+    /// The last try could not read it; tried again by itself.
+    TriedAgainLater,
     /// Checked against the installed catalogues; none lists it.
     NoMatch,
     /// Checked, but the catalogues could not settle it; the reason in words.
@@ -58,6 +60,10 @@ impl GameCheck {
             CheckWhy::Ready => {
                 "Not checked yet. A catalogue is ready, so it can be checked now.".into()
             }
+            CheckWhy::TriedAgainLater => {
+                "Not checked yet: the last try could not read it. EmuWiz tries it again by itself."
+                    .into()
+            }
             CheckWhy::NoMatch => {
                 "Checked against your catalogues: none of them lists this file.".into()
             }
@@ -95,6 +101,7 @@ impl GameCheck {
     pub fn fix(&self) -> Option<CheckFix> {
         match &self.why {
             CheckWhy::Ready
+            | CheckWhy::TriedAgainLater
             | CheckWhy::NeedsCheckingAgain
             | CheckWhy::Waiting(WaitingFor::NetworkStorage) => Some(CheckFix::CheckNow),
             CheckWhy::NeedsChoice => Some(CheckFix::ChooseMatch),
@@ -135,6 +142,8 @@ pub fn check_of(one: &Buckets) -> Option<GameCheck> {
         CheckWhy::FileMoved
     } else if one.needs_checking_again > 0 {
         CheckWhy::NeedsCheckingAgain
+    } else if one.tried_again_later > 0 {
+        CheckWhy::TriedAgainLater
     } else if one.ready_to_check > 0 {
         CheckWhy::Ready
     } else {

@@ -1382,7 +1382,7 @@ impl VerificationPreview {
 // game is tried again.
 const STORAGE_FAILED: &str = "Could not read content: its drive or folder stopped answering";
 const NOT_ALLOWED: &str = "Could not read content: EmuWiz is not allowed to read this file";
-const TOOK_TOO_LONG: &str = "Could not read content: opening it took too long";
+pub(super) const TOOK_TOO_LONG: &str = "Could not read content: opening it took too long";
 const CHANGED_OR_GONE: &str =
     "Could not read content: the file changed, or its drive stopped answering, during the read";
 
@@ -1396,7 +1396,6 @@ fn read_failed(
     cancel: &AtomicBool,
 ) -> Option<&'static str> {
     use super::archive::{ArchiveMemberStatus, ArchivePassCompletion, ArchivePassStopReason};
-    use super::archive::{lha::LhaError, rar::RarError};
     let mut causes = Vec::new();
     match &archive.completion {
         ArchivePassCompletion::Incomplete {
@@ -1432,13 +1431,7 @@ fn read_failed(
         return None;
     }
     let says = |one: &dyn Fn(&str) -> bool| causes.iter().any(|detail| one(detail.as_str()));
-    let timeouts = [RarError::Timeout.to_string(), LhaError::Timeout.to_string()];
-    // As the error of a file in the archive, or of opening the archive.
-    if says(&|detail| {
-        timeouts
-            .iter()
-            .any(|out| detail == out || detail == format!("Open {{ detail: {out:?} }}"))
-    }) {
+    if says(&super::sources::archive_reads::timed_out) {
         return Some(TOOK_TOO_LONG);
     }
     // How an error of the operating system reads, shown and in debug form.
@@ -1448,9 +1441,11 @@ fn read_failed(
     if says(&|detail| detail.contains("(os error ") || detail.contains("Os { code")) {
         return Some(STORAGE_FAILED);
     }
-    super::sources::archive_reads::read_through(&archive.archive_path, || {
-        reads_through(&archive.archive_path, cancel)
-    })
+    super::sources::archive_reads::read_through(
+        &archive.archive_path,
+        archive.outer_identity.as_ref(),
+        || reads_through(&archive.archive_path, cancel),
+    )
 }
 
 /// Reads the whole file: `Ok(None)` when that works, `Ok(Some(why))` when it

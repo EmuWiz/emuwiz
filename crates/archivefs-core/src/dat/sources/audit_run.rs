@@ -57,7 +57,7 @@ use crate::dat::archive::sevenz::SevenZArchiveSource;
 use crate::dat::archive::zip::ZipArchiveSource;
 use crate::dat::archive::{
     ArchiveMemberEvidence, ArchiveMemberSource, ArchiveMemberSourceError, ArchiveMemberStatus,
-    ArchivePassCompletion, ArchivePassStopReason, ArchiveRunBudget,
+    ArchivePassCompletion, ArchivePassOutcome, ArchivePassStopReason, ArchiveRunBudget,
 };
 use crate::dat::audit::{
     AuditEntry, AuditReport, AuditSummary, AuditVerdict, KnownFileEvidence, audit_files, audit_one,
@@ -2495,6 +2495,7 @@ fn audit_combined_archives(
                     ArchiveLimits::default(),
                     RAR_OPEN_TIMEOUT,
                     RAR_MEMBER_TIMEOUT,
+                    cancel,
                 )
                 .map(|source| Box::new(source) as Box<dyn ArchiveMemberSource>),
                 Some(Err(error)) => Err(ArchiveMemberSourceError::Unsupported {
@@ -2940,8 +2941,15 @@ fn open_archive_source(
                 });
             }
         };
-        RarArchiveSource::open(path, provider, limits, RAR_OPEN_TIMEOUT, RAR_MEMBER_TIMEOUT)
-            .map(|source| Box::new(source) as Box<dyn ArchiveMemberSource>)
+        RarArchiveSource::open(
+            path,
+            provider,
+            limits,
+            RAR_OPEN_TIMEOUT,
+            RAR_MEMBER_TIMEOUT,
+            cancel,
+        )
+        .map(|source| Box::new(source) as Box<dyn ArchiveMemberSource>)
     } else if is_lha_path(path) {
         let provider = match lha_provider {
             Some(Ok(provider)) => provider,
@@ -3021,20 +3029,55 @@ fn audit_archives(
             .and_then(|identity| super::archive_reads::recall(path, identity));
         let unpacked = match recalled {
             Some(kept) => Ok((kept, true)),
-            None => open_archive_source(
-                path,
-                trusted,
-                ArchiveLimits::default(),
-                cancel,
-                rar_provider.as_ref(),
-                lha_provider.as_ref(),
-            )
-            .map(|mut source| {
-                #[cfg(test)]
-                super::archive_reads::UNPACKED.with(|count| count.set(count.get() + 1));
-                let pass = source.verify_all(cancel, &mut run_budget);
-                ((source.archive_format(), pass), false)
-            }),
+            None => {
+                type Unpacked =
+                    Result<(&'static str, ArchivePassOutcome), ArchiveMemberSourceError>;
+                let mut unpack = || -> Unpacked {
+                    #[cfg(test)]
+                    if let Some(pretended) = super::archive_reads::PRETEND
+                        .with_borrow(|pretend| pretend.as_ref().and_then(|as_if| as_if(path)))
+                    {
+                        super::archive_reads::UNPACKED.with(|count| count.set(count.get() + 1));
+                        return pretended.map(|pass| (format_guess, pass));
+                    }
+                    let mut source = open_archive_source(
+                        path,
+                        trusted,
+                        ArchiveLimits::default(),
+                        cancel,
+                        rar_provider.as_ref(),
+                        lha_provider.as_ref(),
+                    )?;
+                    #[cfg(test)]
+                    super::archive_reads::UNPACKED.with(|count| count.set(count.get() + 1));
+                    let pass = source.verify_all(cancel, &mut run_budget);
+                    Ok((source.archive_format(), pass))
+                };
+                // Only these two are unpacked by a program that is given up
+                // on when it takes too long.
+                let unpacked = if is_rar_path(path) || is_lha_path(path) {
+                    super::archive_reads::noted_when_long(path, unpack)
+                } else {
+                    unpack()
+                };
+                unpacked
+                    .or_else(|error| {
+                        // Kept for the other lists like any other timeout.
+                        let detail = open_failure(&error);
+                        if !super::archive_reads::timed_out(&detail) {
+                            return Err(error);
+                        }
+                        let nothing = ArchivePassOutcome {
+                            members: Vec::new(),
+                            total_members: 0,
+                            completion: ArchivePassCompletion::Incomplete {
+                                reason: ArchivePassStopReason::SourceError { detail },
+                            },
+                        };
+                        Ok((format_guess, nothing))
+                    })
+                    .map(|unpacked| (unpacked, false))
+            }
         };
         let ((format, mut pass), was_recalled) = match unpacked {
             Ok(unpacked) => unpacked,

@@ -202,6 +202,8 @@ pub struct WhyWaiting {
     pub file_away: usize,
     /// Read only when the person allows it.
     pub on_network: usize,
+    /// The last try could not read them; tried again by itself.
+    pub tried: usize,
 }
 
 impl GameCounts {
@@ -218,12 +220,13 @@ impl GameCounts {
                 + all.checked_unsettled,
             need_choice: all.needs_choice,
             to_check: all.ready_to_check + all.needs_checking_again,
-            waiting: all.waiting_total() + all.unplaced,
+            waiting: all.waiting_total() + all.tried_again_later + all.unplaced,
             why_waiting: WhyWaiting {
                 no_catalogue: wait(WaitingFor::Catalogue),
                 system_unknown: wait(WaitingFor::SystemKnown),
                 file_away: wait(WaitingFor::FileAccess),
                 on_network: wait(WaitingFor::NetworkStorage),
+                tried: all.tried_again_later,
             },
             moved: all.file_moved,
             checked_now: 0,
@@ -639,6 +642,10 @@ impl WorkflowStatus {
                         "they are"
                     }
                 ),
+            ),
+            (
+                why.tried,
+                "the last try could not read them (tried, will be tried again)".to_string(),
             ),
         ];
         parts.sort_by_key(|(games, _)| std::cmp::Reverse(*games));

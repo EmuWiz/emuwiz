@@ -351,6 +351,16 @@ impl ArchiveMemberSource for LhaArchiveSource {
                 Err(LhaError::RefusedLimits { reason }) => {
                     (ArchiveMemberStatus::RefusedLimits { reason }, None)
                 }
+                // The others would each wait as long, for an archive that
+                // counts as not read either way.
+                Err(LhaError::Timeout) => {
+                    completion = ArchivePassCompletion::Incomplete {
+                        reason: ArchivePassStopReason::SourceError {
+                            detail: LhaError::Timeout.to_string(),
+                        },
+                    };
+                    return false;
+                }
                 Err(error) => (
                     ArchiveMemberStatus::Corrupt {
                         detail: error.to_string(),

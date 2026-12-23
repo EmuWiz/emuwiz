@@ -1509,6 +1509,17 @@ impl Database {
             )
             .map_err(|error| db_error("failed to clear a catalogue-set result", error))?;
         }
+        // An answer replaces what was noted about an earlier try with the set.
+        let answered = |id: i64| {
+            tx.execute(
+                "DELETE FROM dat_recheck_attempts WHERE archive_id = ?1 AND dat_source_id = ?2",
+                params![id, crate::dat::reaudit::catalogue_set_key(&set.platform)],
+            )
+            .map_err(|error| db_error("failed to clear a finished DAT re-check note", error))
+        };
+        for id in matched {
+            answered(*id)?;
+        }
         let mut written = Vec::new();
         if !no_match.is_empty() {
             tx.execute(
@@ -1565,6 +1576,7 @@ impl Database {
                 )
                 .map_err(|error| db_error("failed to record a catalogue-set result", error))?;
             if inserted == 1 {
+                answered(*archive_id)?;
                 written.push(*archive_id);
             }
         }

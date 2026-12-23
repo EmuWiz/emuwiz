@@ -529,6 +529,30 @@ fn the_collection_line_counts_current_games_and_leaves_old_locations_out() {
 }
 
 #[test]
+fn games_that_could_not_be_read_have_a_line_of_their_own() {
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+    let all = Buckets {
+        current_games: 10,
+        verified: 9,
+        tried_again_later: 1,
+        ..Default::default()
+    };
+    let counts = CollectionCounts {
+        all: all.clone(),
+        by_system: [("Amiga".to_string(), all)].into(),
+        ..Default::default()
+    };
+    let line = counts_text(&counts);
+    assert!(line.contains("1 tried, will be tried again"), "{line}");
+    assert!(!line.contains("ready"), "{line}");
+    let lines = system_lines(&counts);
+    assert!(
+        lines[0].contains("1 tried, will be tried again"),
+        "{lines:?}"
+    );
+}
+
+#[test]
 fn the_collection_line_names_old_locations_whose_file_moved_and_points_to_clean_up() {
     use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
     let counts = CollectionCounts {
@@ -583,6 +607,7 @@ fn primary_category(b: &archivefs_core::dat::collection_counts::Buckets) -> &'st
         (waiting(WaitingFor::Catalogue), "no_catalogue"),
         (b.checked_unsettled > 0, "unsettled"),
         (b.ready_to_check > 0, "ready"),
+        (b.tried_again_later > 0, "tried_again_later"),
         (waiting(WaitingFor::SystemKnown), "waiting_system_unknown"),
         (
             waiting(WaitingFor::NetworkStorage),
