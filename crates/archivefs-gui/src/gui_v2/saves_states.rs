@@ -334,7 +334,7 @@ pub(super) fn name_suggestions(
     out
 }
 
-fn matched_by_name(record: &PersistentStateRecord) -> bool {
+pub(super) fn matched_by_name(record: &PersistentStateRecord) -> bool {
     record.emulator == StateEmulator::RetroArch
         && record.game_identity.is_empty()
         && match record.state_type {

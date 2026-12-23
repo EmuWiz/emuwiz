@@ -4,7 +4,7 @@
 
 use super::{CardFormat, MAX_CARD_BYTES, PS2_MAGIC, vmu};
 use crate::persistent_state_inventory::{PersistentStateRoot, PersistentStateType, StateEmulator};
-use crate::save_state_orchestration::inventory_configured_state;
+use crate::save_state_orchestration::inventory_configured_save_locations;
 use serde::Serialize;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -408,7 +408,8 @@ pub(crate) fn find_cards_in_standard_folders_where(
 /// (the same read-only inventory the Saves page uses): PCSX2 and DuckStation
 /// memory-card folders, RetroArch saves, RPCS3 PS1 Classics.
 pub fn find_configured_cards() -> CardSearch {
-    let configured = inventory_configured_state();
+    // Only the save locations: no emulator version probes (Save Centre).
+    let configured = inventory_configured_save_locations();
     let mut cards: Vec<FoundCard> = configured
         .inventory
         .records
