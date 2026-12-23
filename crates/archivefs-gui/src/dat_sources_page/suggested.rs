@@ -154,7 +154,7 @@ fn damaged(config_path: &Path, text: &[u8]) -> String {
         None => String::new(),
     };
     format!(
-        "The systems that were set in one step can no longer be taken back in one step, because the note about them is damaged. The catalogues keep their systems, and each can be changed by itself.{kept}"
+        "The systems that were set in one step can no longer be taken back in one step, because the note about them is damaged. The catalogues keep their systems, and each can be changed by itself. If some were taken back shortly before, some games may still be shown as verified; check them again.{kept}"
     )
 }
 
