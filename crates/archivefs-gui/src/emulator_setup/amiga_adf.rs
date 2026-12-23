@@ -133,8 +133,11 @@ pub(crate) fn launch_inputs(focused: &Path, platform: Option<&str>) -> Option<Ad
         return None;
     }
     #[cfg(test)]
-    if let Some((roots, database)) = UNKNOWN_TO_CATALOGUES.with_borrow(Clone::clone) {
+    if let Some((roots, database, known)) = TEST_COMPUTER.with_borrow(Clone::clone) {
         let config = database.with_extension("toml");
+        if let Some(identity) = known {
+            return Some(inputs_for(&identity, focused, &roots, database, config));
+        }
         let media = archivefs_core::launch::local_adf_media(focused).ok()?;
         return Some(local_inputs_for(
             &media, platform?, &roots, database, config,
@@ -155,11 +158,18 @@ pub(crate) fn launch_inputs(focused: &Path, platform: Option<&str>) -> Option<Ad
 }
 
 #[cfg(test)]
+pub(crate) type TestComputer = (
+    AmigaProfileDiscoveryRoots,
+    PathBuf,
+    Option<AmigaAdfLaunchIdentity>,
+);
+
+#[cfg(test)]
 thread_local! {
-    /// A test's own made-up computer whose catalogues know no disk, for the thread
-    /// of that test.
-    pub(crate) static UNKNOWN_TO_CATALOGUES: RefCell<Option<(AmigaProfileDiscoveryRoots, PathBuf)>> =
-        const { RefCell::new(None) };
+    /// A test's own made-up computer, for the thread of that test: its
+    /// emulators, its library file and what its catalogues say of every disk
+    /// (`None`: they know no disk).
+    pub(crate) static TEST_COMPUTER: RefCell<Option<TestComputer>> = const { RefCell::new(None) };
 }
 
 /// Whether this identity is only the disk's own bytes: no catalogue game.
@@ -273,11 +283,15 @@ pub(crate) fn warn_unidentified_tries(
         };
         // After `chosen_copy::explain`: the player's chosen copy's sentence
         // (and its fix) stays on an option it stops.
-        if let Some(refused) = refusals.iter().find(|r| &r.profile_id == profile_id)
-            && !crate::emulator_setup::chosen_copy::stopped_by_chosen_copy(candidate)
-        {
+        if let Some(refused) = refusals.iter().find(|r| &r.profile_id == profile_id) {
+            let stopped = crate::emulator_setup::chosen_copy::stopped_by_chosen_copy(candidate);
             for blocker in &mut candidate.blockers {
-                if blocker.kind == LaunchBlockerKind::ProfileIneligible {
+                if stopped {
+                    crate::emulator_setup::chosen_copy::say_why_not_used(
+                        &mut blocker.detail,
+                        &refused.reason,
+                    );
+                } else if blocker.kind == LaunchBlockerKind::ProfileIneligible {
                     blocker.detail = refused.reason.clone();
                     // A refused game file is not an emulator that needs
                     // setting up (#753: "Emulator needed" on a multi-disk ADF).
