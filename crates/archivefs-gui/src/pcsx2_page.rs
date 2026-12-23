@@ -303,6 +303,9 @@ fn bios_label(status: Pcsx2BiosVerification) -> (&'static str, widgets::StatusTo
         }
         Pcsx2BiosVerification::Missing => ("Missing", widgets::StatusTone::Warning),
         Pcsx2BiosVerification::Unreadable => ("Unreadable", widgets::StatusTone::Warning),
+        Pcsx2BiosVerification::EmulatorChooses => {
+            ("PCSX2 chooses one itself", widgets::StatusTone::Pending)
+        }
     }
 }
 

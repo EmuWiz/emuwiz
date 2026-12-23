@@ -1109,6 +1109,7 @@ fn history_shows_recorded_playlist_changes_read_only() {
         planned: false,
         identities: Vec::new(),
         moved_entries: Vec::new(),
+        tag_steps: Vec::new(),
         romm: Vec::new(),
     };
     let record = Ok(PlaylistRecord {
@@ -1164,6 +1165,7 @@ fn history_names_es_de_gamelist_changes_and_counts_backups() {
         planned: false,
         identities: Vec::new(),
         moved_entries: Vec::new(),
+        tag_steps: Vec::new(),
         romm: Vec::new(),
     };
     let kept = |name: &str| (PathBuf::from(name), PathBuf::from(format!("{name}.b")));
@@ -1279,6 +1281,7 @@ fn history_tells_rom_m_predictions_from_confirmed_results() {
             planned: false,
             identities: Vec::new(),
             moved_entries: Vec::new(),
+            tag_steps: Vec::new(),
             romm: vec![prediction],
         }],
     });
