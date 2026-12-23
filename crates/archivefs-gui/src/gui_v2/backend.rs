@@ -1473,11 +1473,20 @@ pub(super) fn execute(
             let stamp = Database::open_read_only(&path)
                 .ok()
                 .and_then(|database| super::start_page::stamp(&path, &database));
-            if stamp.is_some()
-                && let Some(page) = super::start_page::for_start(&path)
-            {
+            // Otherwise the first cards of the title view, read straight
+            // from the database. Either way the whole list follows.
+            let remembered = stamp
+                .is_some()
+                .then(|| super::start_page::for_start(&path))
+                .flatten();
+            let kind = if remembered.is_some() {
+                "remembered"
+            } else {
+                "live"
+            };
+            if let Some(page) = remembered.or_else(|| super::start_page::live(&path)) {
                 log::debug!(
-                    "gui_v2 library: remembered start page, {} of {} games, {} ms",
+                    "gui_v2 library: {kind} start page, {} cards (total {:?}), {} ms",
                     page.indices.len(),
                     page.total,
                     looked.elapsed().as_millis()
@@ -1488,7 +1497,7 @@ pub(super) fn execute(
                 });
             } else {
                 log::debug!(
-                    "gui_v2 library: no remembered start page for this library ({} ms)",
+                    "gui_v2 library: no start page for this library ({} ms)",
                     looked.elapsed().as_millis()
                 );
             }
@@ -2354,7 +2363,6 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
     if !path.exists() {
         return Ok((Library::default(), None));
     }
-    use archivefs_core::catalogue_health::{FolderFinding, FolderState};
     // A library from the version before is read as it is; the app asks
     // before upgrading it.
     parts.begin("upgrade check and open");
@@ -2427,18 +2435,10 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
         });
     // Unknown is never treated as missing: every mark then counts as unconfirmed.
     parts.mark("rows built and sorted");
-    parts.begin("storage");
-    library.set_storage(
-        &archivefs_core::catalogue_health::storage_findings(&database, &gate).unwrap_or_else(
-            |_| {
-                vec![FolderFinding {
-                    folder: "/".into(),
-                    state: FolderState::NotConfirmed,
-                }]
-            },
-        ),
-    );
-    parts.mark("storage");
+    // Storage is looked at in the second part: a drive or mount that is slow
+    // to answer never holds back the rows. Until then every row says
+    // "Checking storage…" and nothing about its file is decided.
+    library.mark_storage_pending();
     parts.begin("reference inventory");
     for game in &mut library.games {
         game.installed_unchecked = installed
@@ -2488,6 +2488,22 @@ pub(super) fn library_add_the_rest(
         gate,
         start,
     } = rest;
+    // First, and whatever follows: a later failure still knows its storage.
+    let looked = Instant::now();
+    library.set_storage(
+        &archivefs_core::catalogue_health::storage_findings(&database, &gate).unwrap_or_else(
+            |_| {
+                vec![archivefs_core::catalogue_health::FolderFinding {
+                    folder: "/".into(),
+                    state: archivefs_core::catalogue_health::FolderState::NotConfirmed,
+                }]
+            },
+        ),
+    );
+    log::debug!(
+        "gui_v2 library: storage looked at after the first rows, {} ms",
+        looked.elapsed().as_millis()
+    );
     // Every row the first part read (shown, older location, retired).
     let archives: Vec<archivefs_core::PersistedArchive> = library
         .games

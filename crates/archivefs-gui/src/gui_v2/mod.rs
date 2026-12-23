@@ -1196,7 +1196,10 @@ impl App {
             if let Some(seeded) = seeded {
                 self.browse_play.indices = Arc::new(seeded);
                 self.browse_play.keep_list_until_answer = true;
-                self.browse_play.start_total = Some(page.total);
+                self.browse_play.start_shown = Some(browse_play::StartShown {
+                    total: page.total,
+                    ids: page.ids(),
+                });
             }
         }
         self.review.verification_guidance.invalidate();

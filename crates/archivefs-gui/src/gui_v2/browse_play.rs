@@ -125,6 +125,8 @@ pub(super) fn remembered_play_step(
     }
 }
 
+/// In place of the number of games while a live first page is shown.
+pub(super) const COUNTING_GAMES: &str = "Counting your games…";
 /// Under the remembered cards, until the whole list is read.
 pub(super) const START_PAGE_NOTE: &str = "Showing your first games while the rest of your list loads. Search, letters and systems are ready in a moment.";
 
@@ -294,6 +296,15 @@ pub(super) fn focused_card_control_id() -> egui::Id {
     egui::Id::new("browse_play_focused_card_control")
 }
 
+/// The cards shown before the whole list was read (remembered or a live
+/// first page), until the first filter answer replaces them.
+pub(super) struct StartShown {
+    /// The total to show, when it is known (a live page has none yet).
+    pub total: Option<usize>,
+    /// The cards, in their order: compared with the answer that replaces them.
+    pub ids: Arc<Vec<i64>>,
+}
+
 /// Cached filter result so typing or scrolling never rescans the catalogue.
 #[derive(Default)]
 pub(super) struct BrowsePlayState {
@@ -327,7 +338,7 @@ pub(super) struct BrowsePlayState {
     pub(super) start_page: Option<Arc<super::start_page::StartPage>>,
     /// The remembered total, shown while the list drawn is still the
     /// remembered cards (until the first filter answer).
-    pub(super) start_total: Option<usize>,
+    pub(super) start_shown: Option<StartShown>,
     /// The last view remembered for the next start, so it is written once.
     pub(super) remembered_for: Option<(super::start_page::Stamp, super::start_page::View, usize)>,
     /// Play pressed on this game while its catalogue results were still being
@@ -693,7 +704,10 @@ impl App {
             self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
         }
         let indices = if let Some(page) = &preview {
-            self.browse_play.start_total = Some(page.total);
+            self.browse_play.start_shown = Some(StartShown {
+                total: page.total,
+                ids: page.ids(),
+            });
             page.indices.clone()
         } else {
             let indices = self.browse_play_indices();
@@ -1165,7 +1179,7 @@ impl App {
                 self.browse_play.place = None;
             }
             // The remembered cards handed over: the same games, same place.
-            let from_start_page = self.browse_play.start_total.is_some();
+            let from_start_page = self.browse_play.start_shown.is_some();
             self.browse_play.reset_scroll |=
                 !only_members_changed && !only_library_changed && !from_start_page;
             if self
@@ -1194,7 +1208,7 @@ impl App {
                 }
             } else if self.library.games.len() <= IMMEDIATE_FILTER_LIMIT {
                 self.browse_play.keep_list_until_answer = false;
-                self.browse_play.start_total = None;
+                self.browse_play.start_shown = None;
                 self.browse_play.indices = Arc::new(self.library.filter(&self.filter));
                 self.browse_play_check_place();
             } else if (only_library_changed || from_start_page)
@@ -1207,7 +1221,7 @@ impl App {
                 self.change_filter();
             } else {
                 self.browse_play.keep_list_until_answer = false;
-                self.browse_play.start_total = None;
+                self.browse_play.start_shown = None;
                 self.browse_play.indices = Arc::default();
                 self.browse_play.applied_generation = None;
                 self.change_filter();
@@ -1222,7 +1236,27 @@ impl App {
             self.browse_play.indices = Arc::new(self.indices.clone());
             self.browse_play.applied_generation = Some(self.filter_generation);
             self.browse_play.keep_list_until_answer = false;
-            self.browse_play.start_total = None;
+            if let Some(shown) = self.browse_play.start_shown.take() {
+                // How the first cards compared with the whole list.
+                let answer: Vec<i64> = (self.browse_play.indices.iter())
+                    .take(shown.ids.len())
+                    .filter_map(|&i| self.library.games.get(i))
+                    .map(|game| game.archive.id)
+                    .collect();
+                let differ = (answer.iter().zip(shown.ids.iter()))
+                    .filter(|(a, b)| a != b)
+                    .count()
+                    + shown.ids.len().abs_diff(answer.len());
+                log::debug!(
+                    "gui_v2 library: first cards {} the whole list ({differ} of {} places differ)",
+                    if differ == 0 {
+                        "matched"
+                    } else {
+                        "did not match"
+                    },
+                    shown.ids.len()
+                );
+            }
             self.browse_play_check_place();
         }
         let base = self.browse_play.indices.clone();
@@ -1931,9 +1965,19 @@ impl App {
         }
         // Until the first answer, the remembered total: the list drawn is
         // the first of the remembered cards.
-        let shown = self.browse_play.start_total.unwrap_or(indices.len());
-        self.browse_play_summary(ui, shown);
-        if self.browse_play.start_total.is_some() {
+        match self
+            .browse_play
+            .start_shown
+            .as_ref()
+            .map(|shown| shown.total)
+        {
+            Some(None) => {
+                ui.label(RichText::new(COUNTING_GAMES).strong());
+            }
+            Some(Some(total)) => self.browse_play_summary(ui, total),
+            None => self.browse_play_summary(ui, indices.len()),
+        }
+        if self.browse_play.start_shown.is_some() {
             ui.label(
                 RichText::new(START_PAGE_NOTE)
                     .size(theme::METADATA_SIZE)
@@ -1949,7 +1993,7 @@ impl App {
         }
 
         // Letters need the whole list.
-        if self.browse_play.start_total.is_none() {
+        if self.browse_play.start_shown.is_none() {
             self.browse_play_alpha_strip(ui, library, indices);
         }
         let reset = std::mem::take(&mut self.browse_play.reset_scroll);
@@ -2811,7 +2855,7 @@ impl App {
         let Some(stamp) = library.start_stamp.clone() else {
             return;
         };
-        let answered = self.browse_play.start_total.is_none()
+        let answered = self.browse_play.start_shown.is_none()
             && !self.browse_play.keep_list_until_answer
             && (library.games.len() <= IMMEDIATE_FILTER_LIMIT
                 || (self.filter_dirty.is_none()

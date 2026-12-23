@@ -886,8 +886,22 @@ impl Library {
         }
     }
 
+    /// Storage not looked at yet (see [`Game::storage_pending`]).
+    pub(super) fn mark_storage_pending(&mut self) {
+        for game in &mut self.games {
+            game.storage_pending = true;
+        }
+    }
+
     /// The rest of the read failed: nothing is verified, nothing waits.
+    /// Storage never looked at counts as not confirmed.
     pub(super) fn checks_failed(&mut self) {
+        if self.games.iter().any(|game| game.storage_pending) {
+            self.set_storage(&[FolderFinding {
+                folder: "/".into(),
+                state: FolderState::NotConfirmed,
+            }]);
+        }
         self.checks_done();
         self.results_failed = true;
         self.verification = VerificationCounts::of(&self.games);
@@ -1054,6 +1068,9 @@ impl Library {
     pub fn set_storage(&mut self, findings: &[FolderFinding]) {
         self.known_missing.clear();
         self.unavailable.clear();
+        for game in &mut self.games {
+            game.storage_pending = false;
+        }
         let mut affected = vec![0; findings.len()];
         for game in &mut self.games {
             let path = &game.archive.absolute_path;

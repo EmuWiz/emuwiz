@@ -30,7 +30,7 @@ fn a_remembered_page_is_used_only_for_the_library_it_was_written_for() {
         .map(|&i| page.library.games[i].archive.id)
         .collect();
     assert_eq!(shown, ids, "the same cards in the same order");
-    assert_eq!(page.total, whole.games.len());
+    assert_eq!(page.total, Some(whole.games.len()));
     for game in &page.library.games {
         assert!(
             game.checks_pending && game.dat_exact.is_none(),
@@ -176,4 +176,75 @@ fn cards_for_another_view_or_an_older_start_are_never_shown() {
         .unwrap();
     app.poll(&context);
     assert!(app.browse_play.start_page.is_none());
+}
+
+#[test]
+fn a_half_written_or_unreadable_file_is_ignored_without_a_word() {
+    let _scope = archivefs_core::test_environment::isolate_test_data();
+    let temp = dat_fixture(&names(3));
+    let whole = load_library(&temp.db).unwrap();
+    remember(
+        &temp.db,
+        whole.games.iter().map(|g| g.archive.id).collect(),
+        whole.games.len(),
+    );
+    let file = start_page::file().unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+    assert!(start_page::for_start(&temp.db).is_none());
+    std::fs::write(&file, b"\xff\xfe not json").unwrap();
+    assert!(start_page::for_start(&temp.db).is_none());
+}
+
+#[test]
+fn without_a_remembered_page_the_first_cards_come_live_in_title_order_never_verified() {
+    let _scope = archivefs_core::test_environment::isolate_test_data();
+    let temp = dat_fixture(&names(5));
+    audit_and_save(&temp);
+    let whole = load_library(&temp.db).unwrap();
+    let page = start_page::live(&temp.db).expect("a live first page");
+    assert_eq!(page.total, None, "not counted yet: no number is shown");
+    let ids = page.ids();
+    let first: Vec<i64> = (whole.games.iter())
+        .take(ids.len())
+        .map(|g| g.archive.id)
+        .collect();
+    assert_eq!(*ids, first, "the whole list's first games, in its order");
+    for game in &page.library.games {
+        assert!(game.checks_pending && game.dat_exact.is_none());
+        assert_eq!(
+            game.not_here(),
+            Some(crate::gui_v2::library::CHECKING_STORAGE)
+        );
+    }
+    assert!(
+        start_page::view_of(&Filter::default(), false, false).as_ref() == Some(&page.view),
+        "for the title view a start opens with"
+    );
+}
+
+#[test]
+fn storage_never_holds_back_the_first_rows_and_unanswered_storage_is_never_missing() {
+    let temp = dat_fixture(&names(3));
+    let (first, _rest) = super::backend::library_first_rows(&temp.db).unwrap();
+    // The first rows looked at no storage at all: every row waits for it.
+    for game in &first.games {
+        assert!(game.storage_pending);
+        assert_eq!(
+            game.not_here(),
+            Some(crate::gui_v2::library::CHECKING_STORAGE)
+        );
+        assert!(!game.known_missing());
+    }
+    // A load that ends before storage answered: not confirmed, never missing.
+    let mut failed = first.clone();
+    for game in &mut failed.games {
+        game.archive.last_verified_missing_at = Some("2026-12-01T00:00:00Z".into());
+    }
+    failed.checks_failed();
+    for game in &failed.games {
+        assert!(!game.storage_pending);
+        assert!(!game.known_missing(), "a Missing mark nobody could confirm");
+        assert_ne!(game.not_here(), Some("Missing file"));
+    }
 }

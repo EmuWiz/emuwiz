@@ -178,6 +178,34 @@ impl Database {
             .map_err(|error| db_error("failed to read the Library rows by id", error))
     }
 
+    /// The ids of the first `limit` rows the Library would list, in display
+    /// name order (case folded for ASCII, then id): the same listing rule as
+    /// [`Self::load_library_archives`], only rows of a source the library
+    /// still has, and no row marked missing. A start shows these first; the
+    /// whole list decides the final order.
+    pub fn library_first_page_ids(&self, limit: usize) -> Result<Vec<i64>> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "SELECT a.id FROM archives a \
+                 WHERE a.last_verified_missing_at IS NULL \
+                 AND a.source_folder_id IN (SELECT id FROM source_folders) \
+                 AND (a.archive_kind <> '{INSTALLED_GAME_ARCHIVE_KIND}' \
+                 OR EXISTS (SELECT 1 FROM installed_games g WHERE g.archive_id = a.id \
+                   AND g.last_check <> 'not_installed' \
+                   AND NOT EXISTS (SELECT 1 FROM installed_game_hidden h \
+                     WHERE h.installer = g.installer AND h.platform = g.platform \
+                       AND h.stable_id = g.stable_id))) \
+                 ORDER BY a.display_name COLLATE NOCASE, a.id LIMIT ?1"
+            ))
+            .map_err(|error| db_error("failed to prepare the first page", error))?;
+        let rows = statement
+            .query_map([limit as i64], |row| row.get(0))
+            .map_err(|error| db_error("failed to query the first page", error))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| db_error("failed to read the first page", error))
+    }
+
     /// A number that changes whenever a row the Library lists, its system,
     /// its source or its scan record changes (kept by the database's own
     /// triggers). `None` when this database does not keep one.

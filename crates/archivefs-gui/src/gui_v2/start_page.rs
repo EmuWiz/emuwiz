@@ -58,8 +58,20 @@ pub(super) struct StartPage {
     pub library: super::library::SharedLibrary,
     /// Positions in `library.games`, in the remembered order.
     pub indices: Arc<Vec<usize>>,
-    pub total: usize,
+    /// The number of games the shelf will list; a live page does not know it.
+    pub total: Option<usize>,
     pub view: View,
+}
+
+impl StartPage {
+    /// The cards' ids, in their order.
+    pub fn ids(&self) -> Arc<Vec<i64>> {
+        Arc::new(
+            (self.indices.iter())
+                .map(|&index| self.library.games[index].archive.id)
+                .collect(),
+        )
+    }
 }
 
 /// The view `filter` shows, if it is one that can be remembered: no search,
@@ -83,7 +95,7 @@ pub(super) fn view_of(filter: &Filter, one_per_game: bool, scoped: bool) -> Opti
         })
 }
 
-fn file() -> Option<PathBuf> {
+pub(super) fn file() -> Option<PathBuf> {
     archivefs_core::app_dirs::data_path(FILE).ok()
 }
 
@@ -193,16 +205,57 @@ pub(super) fn for_start(path: &Path) -> Option<StartPage> {
     }
     let mut library = Library::new(archives);
     library.mark_checks_pending();
-    for game in &mut library.games {
-        game.storage_pending = true;
-    }
+    library.mark_storage_pending();
     let indices = (remembered.ids.iter())
         .map(|id| library.by_id.get(id).copied())
         .collect::<Option<Vec<_>>>()?;
     Some(StartPage {
         library: Arc::new(library),
         indices: Arc::new(indices),
-        total: remembered.total,
+        total: Some(remembered.total),
         view: remembered.view,
+    })
+}
+
+/// Rows read for a live first page: more than a page, so the program's own
+/// title order (which differs from the database's for a few names) still
+/// finds the first ones.
+const LIVE_READ: usize = 400;
+
+/// The first cards of the title view read straight from the database, for a
+/// start with no remembered page: in the Library's own title order, without
+/// the total (not counted yet), every card checking its catalogue results
+/// and storage. The whole list then takes over; where it differs, it wins.
+pub(super) fn live(path: &Path) -> Option<StartPage> {
+    let database = Database::open_read_only(path).ok()?;
+    let ids = database.library_first_page_ids(LIVE_READ).ok()?;
+    let mut archives = database.load_library_archives_by_ids(&ids).ok()?;
+    // The old side of an applied rename is listed under its new name.
+    let renamed: std::collections::HashSet<PathBuf> = path
+        .parent()
+        .map(|dir| {
+            archivefs_core::catalogue_supersession::applied_renames_from_journals(
+                &dir.join(archivefs_core::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
+            )
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(old, _)| old)
+        .collect();
+    archives.retain(|archive| !renamed.contains(&archive.absolute_path));
+    // Sorted by the Library's own key (title, then id).
+    let mut library = Library::new(archives);
+    library.mark_checks_pending();
+    library.mark_storage_pending();
+    let indices = (0..library.games.len().min(PAGE)).collect::<Vec<_>>();
+    (!indices.is_empty()).then(|| StartPage {
+        library: Arc::new(library),
+        indices: Arc::new(indices),
+        total: None,
+        view: View {
+            platform: String::new(),
+            sort: SortOrder::TitleAsc,
+            one_per_game: false,
+        },
     })
 }
