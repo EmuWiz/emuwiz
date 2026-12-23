@@ -883,8 +883,10 @@ pub(crate) fn workflow_header(ui: &mut egui::Ui, title: &str, purpose: &str) {
 }
 
 /// Picking changes only the draft text. Inspection, persistence and apply
-/// remain separate, explicit actions in the caller.
-pub(crate) fn folder_picker(ui: &mut egui::Ui, label: &str, value: &mut String) {
+/// remain separate, explicit actions in the caller. Returns whether a folder
+/// was chosen with the button just now; typing is not a choice.
+pub(crate) fn folder_picker(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
+    let mut picked = false;
     ui.push_id(label, |ui| {
         ui.label(label);
         ui.horizontal(|ui| {
@@ -899,9 +901,11 @@ pub(crate) fn folder_picker(ui: &mut egui::Ui, label: &str, value: &mut String) 
                 .pick_folder_if(ui.ctx(), pick_clicked)
             {
                 *value = path.display().to_string();
+                picked = true;
             }
         });
     });
+    picked
 }
 
 /// The selected-content surface used by Gamer View. It provides elevation and

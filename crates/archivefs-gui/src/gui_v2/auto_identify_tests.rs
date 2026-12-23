@@ -823,7 +823,7 @@ fn the_first_pass_waits_for_the_first_count() {
     for fails in [false, true] {
         let begun = Instant::now();
         let mut state = State::default();
-        state.tick(begun, ready());
+        assert!(state.count_due(begun, ready()).is_some());
         let later = begun + FIRST_DELAY;
         let (release, held) = mpsc::channel::<()>();
         state.start_counts(move |_| {
@@ -859,7 +859,7 @@ fn a_first_count_that_is_stuck_does_not_hold_the_first_pass_back() {
     for paused in [false, true] {
         let begun = Instant::now();
         let mut state = State::default();
-        state.tick(begun, ready());
+        assert!(state.count_due(begun, ready()).is_some());
         let (_never_sent, held) = mpsc::channel::<()>();
         state.start_counts(move |_| {
             let _ = held.recv();
@@ -961,6 +961,108 @@ fn a_reload_before_the_first_count_does_not_make_its_plan_too_old() {
     assert!(state.plans.lock().unwrap().counted.is_some());
     assert!(!state.counts_stale);
     assert_eq!(begun.load(Ordering::Relaxed), 1);
+}
+
+/// Identification is off when the first count begins, so that count makes no
+/// plan: switched on meanwhile, the pass has nothing to wait for.
+#[test]
+fn a_count_that_makes_no_plan_is_not_waited_for() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.set_enabled(false, now);
+    let hand_over = state.count_due(now, ready());
+    assert!(matches!(hand_over, Some(None)));
+    let (_never_sent, held) = mpsc::channel::<()>();
+    state.start_counts(move |_| {
+        let _ = held.recv();
+        Ok(CollectionCounts::default())
+    });
+    assert!(!state.tick(now, ready()));
+    state.set_enabled(true, now);
+    assert!(state.tick(now, ready()));
+    assert!(state.counts_receiver.is_some(), "still counting");
+}
+
+/// The library is read again during the first count: its plan does not hold,
+/// and the pass waits for the count which follows. Once: a library that is
+/// read again and again does not hold it back for good.
+#[test]
+fn a_reload_during_the_first_count_makes_the_pass_wait_for_the_next_one() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    let later = t0 + FIRST_DELAY * 2;
+    let reload = Frame {
+        loading: true,
+        ..ready()
+    };
+    let count = |state: &mut State, now: Instant| {
+        let hand_over = state.count_due(now, ready()).expect("a count is due");
+        let (release, held) = mpsc::channel::<()>();
+        let plans = hand_over.is_some();
+        state.start_counts(move |_| {
+            let _ = held.recv();
+            if let Some((plans, generation)) = hand_over {
+                plans
+                    .lock()
+                    .unwrap()
+                    .offer(Some(PlannedGames::default()), generation);
+            }
+            Ok(CollectionCounts::default())
+        });
+        (release, plans)
+    };
+    let end = |state: &mut State, release: mpsc::Sender<()>| {
+        release.send(()).unwrap();
+        while state.counts_receiver.is_some() {
+            assert!(t0.elapsed() < Duration::from_secs(30), "never counted");
+            std::thread::sleep(Duration::from_millis(5));
+            state.poll_counts();
+        }
+    };
+    let (release, plans) = count(&mut state, t0);
+    assert!(plans);
+    state.tick(t0, reload);
+    assert!(!state.tick(later, ready()), "the count goes on");
+    end(&mut state, release);
+    assert!(state.plans.lock().unwrap().counted.is_none(), "too old");
+    assert!(state.counts_stale);
+
+    let (release, plans) = count(&mut state, later);
+    assert!(plans);
+    let due = later + FIRST_DELAY;
+    assert!(!state.tick(due, ready()), "its plan is waited for");
+    state.tick(due, reload);
+    state.tick(due, ready());
+    end(&mut state, release);
+
+    let (_never_sent, plans) = count(&mut state, due);
+    assert!(!plans, "not a third time");
+    assert!(state.tick(due + FIRST_DELAY, ready()));
+}
+
+/// The plan of the second count does reach the pass when nothing else is read
+/// again, and the pass does not run beside that count.
+#[test]
+fn the_plan_of_the_second_count_reaches_the_first_pass() {
+    let begun = Arc::new(AtomicU64::new(0));
+    let mut state = State::default();
+    let t0 = Instant::now();
+    assert!(!frame_with_count(&mut state, t0, ready(), &begun));
+    let reload = Frame {
+        loading: true,
+        ..ready()
+    };
+    state.tick(t0, reload);
+    state.tick(t0, ready());
+    let later = t0 + FIRST_DELAY;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !frame_with_count(&mut state, later, ready(), &begun) {
+        assert!(Instant::now() < deadline, "no pass");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(begun.load(Ordering::Relaxed), 2);
+    assert!(state.counts_receiver.is_none(), "not beside a count");
+    assert!(state.plans.lock().unwrap().counted.is_some());
 }
 
 /// A plan that was made with other settings, or that no pass will use, is

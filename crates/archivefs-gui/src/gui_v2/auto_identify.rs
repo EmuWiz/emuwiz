@@ -33,6 +33,9 @@ pub(super) const FIRST_DELAY: Duration = Duration::from_secs(20);
 /// A first count that has looked at nothing new for this long (its storage does
 /// not answer, say) does not hold the first pass back any more.
 pub(super) const COUNT_STANDS_STILL: Duration = Duration::from_secs(120);
+/// Counts the first pass waits for: the first, and one more when the library
+/// was read again meanwhile and the first plan does not hold.
+const PLANNING_COUNTS: u8 = 2;
 /// How often the window looks again by itself while a pass runs or waits.
 pub(super) const WHILE_RUNNING: Duration = Duration::from_millis(500);
 /// Between passes while games are left for later.
@@ -165,6 +168,12 @@ pub(super) struct State {
     own_reload: bool,
     was_loading: bool,
     seen_first_load: bool,
+    /// Counts begun for the first pass to use their plan.
+    planning_counts: u8,
+    /// The count under way hands its plan to the first pass.
+    count_plans: bool,
+    /// A pass has begun: later ones plan for themselves.
+    pass_began: bool,
     /// The game or emulator that is running: nothing is read meanwhile.
     pub gaming: Option<String>,
     /// The person chose to identify beside this one, until it ends.
@@ -223,6 +232,9 @@ impl Default for State {
             own_reload: false,
             was_loading: false,
             seen_first_load: false,
+            planning_counts: 0,
+            count_plans: false,
+            pass_began: false,
             gaming: None,
             beside: None,
             gaming_checked: None,
@@ -312,7 +324,7 @@ impl State {
             && !self.stopped_for_session
             && !frame.others_busy
             && !frame.loading
-            && !self.waits_for_first_count()
+            && !self.waits_for_the_plan()
             && self.due.is_some_and(|due| now >= due)
     }
 
@@ -335,27 +347,33 @@ impl State {
     }
 
     /// Whether a count should start in this frame, and where it puts its plan:
-    /// only the first count is followed by a pass that has no plan yet. A
-    /// library that was just read again is noticed before the plans' generation
-    /// is read, or the count's plan would count as made before it.
+    /// only a count before the first pass is followed by one that has no plan
+    /// yet. A library that was just read again is noticed before the plans'
+    /// generation is read, or the count's plan would count as made before it.
     pub(super) fn count_due(&mut self, now: Instant, frame: Frame) -> Option<Option<HandOver>> {
         self.note_library(now, frame);
-        self.counts_wanted(frame).then(|| {
-            (self.enabled && self.counts.is_none()).then(|| {
-                let plans = self.plans();
-                let generation = plans.lock().map_or(0, |plans| plans.generation);
-                (plans, generation)
-            })
-        })
+        if !self.counts_wanted(frame) {
+            return None;
+        }
+        self.count_plans =
+            self.enabled && !self.pass_began && self.planning_counts < PLANNING_COUNTS;
+        Some(self.count_plans.then(|| {
+            self.planning_counts += 1;
+            let plans = self.plans();
+            let generation = plans.lock().map_or(0, |plans| plans.generation);
+            (plans, generation)
+        }))
     }
 
     /// The first count of a run looks at every game, and so does planning a
     /// pass: the pass waits those minutes and uses what the count planned.
+    /// Only for a count that plans: not for one that began while
+    /// identification was off.
     /// A count does not plan for the games `include_remote` adds. One that
     /// failed or was given up is waited for no longer, nor is one that stands
     /// still; its plan is not used if it does arrive after the pass began.
-    fn waits_for_first_count(&self) -> bool {
-        self.counts.is_none()
+    fn waits_for_the_plan(&self) -> bool {
+        self.count_plans
             && self.counts_receiver.is_some()
             && !self.include_remote
             && !self.counts_stand_still
@@ -419,6 +437,7 @@ impl State {
         self.receiver = Some(receiver);
         self.cancel = Some(cancel.clone());
         self.due = None;
+        self.pass_began = true;
         self.running = Some(Running::default());
         crate::gui_v2::backend::spawn_worker(move || {
             let progress = sender.clone();
@@ -939,7 +958,7 @@ impl State {
                 totals(&self.totals)
             );
         }
-        if self.due.is_some() && self.waits_for_first_count() {
+        if self.due.is_some() && self.waits_for_the_plan() {
             return "Counting your games first. Starts by itself right after that.".into();
         }
         "Starts shortly after the library loads.".into()
