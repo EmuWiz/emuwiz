@@ -511,7 +511,7 @@ fn copy_in_words(
     profile: &str,
     saved: Option<&archivefs_core::emulator_install_choice::Choice>,
     shown: Option<ShownCopy>,
-) -> String {
+) -> Option<String> {
     use archivefs_core::emulator_install_choice::Choice;
     let id = profile.to_ascii_lowercase();
     let flatpak = id.contains("flatpak");
@@ -531,14 +531,22 @@ fn copy_in_words(
         (Some(Choice::Path { .. }), None) if flatpak => Some("not your saved choice"),
         (Some(_), None) => None,
     };
-    let named = match kind {
-        Some(kind) => format!("{name} ({kind})"),
-        None => name.to_owned(),
-    };
-    match who {
-        Some(who) => format!("{named} · {who}"),
-        None => named,
+    // The value above the note already names the emulator; the note adds the
+    // kind of copy and who chose it, and never repeats the bare name.
+    match (kind, who) {
+        (Some(kind), Some(who)) => Some(format!("{name} ({kind}) · {who}")),
+        (Some(kind), None) => Some(format!("{name} ({kind})")),
+        (None, Some(who)) => Some(capitalised(who)),
+        (None, None) => None,
     }
+}
+
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+        .unwrap_or_default()
 }
 
 /// The saved choice for the emulator whose copy is shown (an in-memory
@@ -575,12 +583,12 @@ fn emulator(sources: Sources<'_>) -> Fact {
         return plain(
             "Emulator",
             emulator.name.clone(),
-            Some(copy_in_words(
+            copy_in_words(
                 &emulator.name,
                 &emulator.profile,
                 saved_choice_for(&emulator.name, &emulator.profile).as_ref(),
                 sources.shown_copy,
-            )),
+            ),
         );
     }
     if summary.status == ReadinessPresentationState::Checking {
@@ -707,15 +715,15 @@ mod copy_words_tests {
     #[test]
     fn the_copy_is_named_in_words_and_never_by_its_id() {
         let line = copy_in_words("PCSX2", "pcsx2-flatpak-user-3cbb80dc77e52892", None, None);
-        assert_eq!(line, "PCSX2 (Flatpak) · chosen automatically");
-        assert!(!line.contains("3cbb"), "{line}");
+        assert_eq!(line, Some("PCSX2 (Flatpak) · chosen automatically".into()));
+        assert!(!line.as_deref().unwrap_or("").contains("3cbb"), "{line:?}");
         assert_eq!(
             copy_in_words("PCSX2", "pcsx2-native-1a2b", None, None),
-            "PCSX2 · chosen automatically"
+            Some("Chosen automatically".into())
         );
         assert_eq!(
             copy_in_words("PCSX2", "", None, None),
-            "PCSX2 · chosen automatically"
+            Some("Chosen automatically".into())
         );
     }
 
@@ -729,7 +737,7 @@ mod copy_words_tests {
                 Some(&saved),
                 Some(ShownCopy::Saved)
             ),
-            "PCSX2 (Flatpak) · your choice"
+            Some("PCSX2 (Flatpak) · your choice".into())
         );
         assert_eq!(
             copy_in_words(
@@ -738,7 +746,7 @@ mod copy_words_tests {
                 Some(&saved),
                 Some(ShownCopy::NotSaved)
             ),
-            "PCSX2 · not your saved choice"
+            Some("Not your saved choice".into())
         );
     }
 
@@ -752,7 +760,7 @@ mod copy_words_tests {
         assert_eq!(shown, Some(ShownCopy::NotSaved));
         assert_eq!(
             copy_in_words("PCSX2", "pcsx2-native-1", Some(&program(&a)), shown),
-            "PCSX2 · not your saved choice"
+            Some("Not your saved choice".into())
         );
     }
 
@@ -767,7 +775,7 @@ mod copy_words_tests {
         assert_eq!(shown, Some(ShownCopy::Saved));
         assert_eq!(
             copy_in_words("PCSX2", "pcsx2-native-1", Some(&program(&link)), shown),
-            "PCSX2 · your choice"
+            Some("Your choice".into())
         );
     }
 
@@ -812,16 +820,16 @@ mod copy_words_tests {
                 Some(&program(std::path::Path::new("/a"))),
                 None
             ),
-            "PCSX2"
+            None
         );
         assert_eq!(
             copy_in_words("PCSX2", "pcsx2-flatpak-user-1", Some(&flatpak()), None),
-            "PCSX2 (Flatpak)"
+            Some("PCSX2 (Flatpak)".into())
         );
         // The kind alone can still say it is another copy.
         assert_eq!(
             copy_in_words("PCSX2", "pcsx2-native-1a2b", Some(&flatpak()), None),
-            "PCSX2 · not your saved choice"
+            Some("Not your saved choice".into())
         );
         let gone = PlayInstallation::Gone {
             emulator: "pcsx2".into(),
