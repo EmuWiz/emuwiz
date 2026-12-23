@@ -19,13 +19,18 @@ pub(super) enum CardLook {
     N64Pak,
     Saturn,
     Xbox,
+    /// 3DS game cards.
     Handheld,
+    Psp,
+    Vita,
+    /// Amiga / Atari save disks.
+    Floppy,
 }
 
 impl CardLook {
     /// Every look, for tests.
     #[cfg(test)]
-    pub(super) const ALL: [CardLook; 9] = [
+    pub(super) const ALL: [CardLook; 12] = [
         Self::Ps1,
         Self::Ps2,
         Self::Vmu,
@@ -35,6 +40,9 @@ impl CardLook {
         Self::Saturn,
         Self::Xbox,
         Self::Handheld,
+        Self::Psp,
+        Self::Vita,
+        Self::Floppy,
     ];
 
     /// The look for a console named the way the Save Centre names it
@@ -44,6 +52,12 @@ impl CardLook {
         let has = |word: &str| name.contains(word);
         Some(if has("playstation 2") || has("ps2") {
             Self::Ps2
+        } else if has("playstation portable") || has("psp") {
+            Self::Psp
+        } else if has("vita") {
+            Self::Vita
+        } else if has("amiga") || has("atari") {
+            Self::Floppy
         } else if has("playstation") || has("ps1") || has("psx") {
             Self::Ps1
         } else if has("dreamcast") {
@@ -56,7 +70,7 @@ impl CardLook {
             Self::Saturn
         } else if has("xbox") {
             Self::Xbox
-        } else if has("3ds") || has("vita") {
+        } else if has("3ds") {
             Self::Handheld
         } else {
             return None;
@@ -88,7 +102,10 @@ impl CardLook {
             Self::N64Pak => "Nintendo 64 Controller Pak",
             Self::Saturn => "Saturn backup cartridge",
             Self::Xbox => "Xbox memory unit",
-            Self::Handheld => "3DS / Vita game card",
+            Self::Handheld => "3DS game card",
+            Self::Psp => "PSP memory card",
+            Self::Vita => "PS Vita memory card",
+            Self::Floppy => "Save disk",
         }
     }
 }
@@ -142,6 +159,9 @@ fn artwork_bytes(look: CardLook) -> &'static [u8] {
         CardLook::Saturn => include_bytes!("../../assets/cards/card_saturn@2x.png"),
         CardLook::Xbox => include_bytes!("../../assets/cards/card_xbox@2x.png"),
         CardLook::Handheld => include_bytes!("../../assets/cards/card_handheld@2x.png"),
+        CardLook::Psp => include_bytes!("../../assets/cards/card_psp@2x.png"),
+        CardLook::Vita => include_bytes!("../../assets/cards/card_vita@2x.png"),
+        CardLook::Floppy => include_bytes!("../../assets/cards/card_floppy@2x.png"),
         CardLook::Other => include_bytes!("../../assets/cards/card_neutral@2x.png"),
     }
 }
@@ -325,7 +345,7 @@ fn paint_shapes(painter: &Painter, rect: Rect, look: CardLook) {
             painter.line_segment([inset.left_top(), inset.right_bottom()], green);
             painter.line_segment([inset.right_top(), inset.left_bottom()], green);
         }
-        CardLook::Handheld => {
+        CardLook::Handheld | CardLook::Psp | CardLook::Vita | CardLook::Floppy => {
             // A tiny game card: dark, one cut corner, a label dot.
             let body = fit(rect, 0.8);
             cut_corner_body(
@@ -496,6 +516,19 @@ mod tests {
             CardLook::for_system("Nintendo 3DS"),
             Some(CardLook::Handheld)
         );
+        assert_eq!(
+            CardLook::for_system("Sony PlayStation Portable"),
+            Some(CardLook::Psp)
+        );
+        assert_eq!(
+            CardLook::for_system("PlayStation Vita"),
+            Some(CardLook::Vita)
+        );
+        assert_eq!(
+            CardLook::for_system("Commodore Amiga"),
+            Some(CardLook::Floppy)
+        );
+        assert_eq!(CardLook::for_system("Atari ST"), Some(CardLook::Floppy));
         assert_eq!(CardLook::for_system("ZX Spectrum"), None);
     }
 }

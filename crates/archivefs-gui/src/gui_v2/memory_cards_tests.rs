@@ -208,15 +208,14 @@ fn page_shows_the_card_its_saves_and_the_actions() {
     }
     for expected in [
         "Memory Cards",
-        "EmuWiz never changes a card shown here",
+        "See what is on your memory cards, and back them up.",
         "Cards found (2)",
-        "PS1 card (plain 128 KB image)",
-        "Readable: two readers agree",
+        "Readable",
+        "Details",
         "14 of 15 blocks free",
         "Test Save",
         "SLUS-00067",
         "America",
-        "BASLUS-00067SAVE",
         "Back up this card",
         "Export .mcs",
         "Add a save to a copy of this card",
@@ -230,6 +229,10 @@ fn page_shows_the_card_its_saves_and_the_actions() {
         );
     }
     assert!(!visible.contains("gba.srm"));
+    // The technical items are one click away, not on the page.
+    for hidden in ["BASLUS-00067SAVE", "two independent readers", "game.mcd"] {
+        assert!(!visible.contains(hidden), "{hidden:?} is shown:\n{visible}");
+    }
 }
 
 /// Where the tile headings land when the page is `width` wide.
@@ -278,7 +281,7 @@ fn tiles_wrap_into_rows_and_say_what_is_on_each_card() {
     let row_of = |found: &[(String, egui::Pos2)], name: &str| {
         found
             .iter()
-            .find(|(text, _)| text == name)
+            .find(|(text, _)| text.starts_with(name))
             .unwrap_or_else(|| panic!("no tile named {name}"))
             .1
     };
@@ -287,14 +290,14 @@ fn tiles_wrap_into_rows_and_say_what_is_on_each_card() {
     assert!(text.contains("1 save · 128 KB"), "{text}");
     assert!(text.contains("Empty · 128 KB"), "{text}");
     assert_eq!(
-        row_of(&wide, "empty").y,
+        row_of(&wide, "PlayStation card").y,
         row_of(&wide, "Test Save").y,
         "two tiles fit side by side on a wide page"
     );
     let (narrow, _) = tile_positions(&mut scene, 330.0);
     // Cards with saves come first, so the empty card is the one that wraps.
     assert!(
-        row_of(&narrow, "empty").y > row_of(&narrow, "Test Save").y,
+        row_of(&narrow, "PlayStation card").y > row_of(&narrow, "Test Save").y,
         "a narrow page wraps the second tile onto its own row, the empty card last"
     );
 }
@@ -317,9 +320,15 @@ fn the_empty_card_is_drawn_quieter_and_after_the_card_with_saves() {
     assert_eq!(scene.state.gists[&scene.empty].saves, Some(0));
     assert_eq!(scene.state.gists[&scene.game].saves, Some(1));
     let (found, _) = tile_positions(&mut scene, 1400.0);
-    let at = |name: &str| found.iter().find(|(text, _)| text == name).unwrap().1;
+    let at = |name: &str| {
+        found
+            .iter()
+            .find(|(text, _)| text.starts_with(name))
+            .unwrap()
+            .1
+    };
     assert!(
-        at("Test Save").x < at("empty").x,
+        at("Test Save").x < at("PlayStation card").x,
         "the card with a save comes first"
     );
 }
@@ -343,4 +352,40 @@ fn the_picture_memory_of_save_icons_is_limited() {
             assert!(pictures.held() > 0);
         });
     });
+}
+
+#[test]
+fn a_card_is_named_in_the_players_words_never_by_its_file() {
+    use super::super::card_art::Match;
+    use super::super::card_picture::CardLook;
+    let verified = Match {
+        game: 1,
+        title: "Resident Evil 4".into(),
+        by_name: false,
+    };
+    let by_name = Match {
+        by_name: true,
+        ..verified.clone()
+    };
+    // The library's own name for a game whose code it verified.
+    assert_eq!(
+        card_name(CardLook::Ps2, Some("SYSTEM DATA"), &[verified.clone()], 1),
+        "Resident Evil 4"
+    );
+    // A picture chosen only by name does not name the card.
+    assert_eq!(
+        card_name(CardLook::Ps2, Some("SYSTEM DATA"), &[by_name], 1),
+        "SYSTEM DATA"
+    );
+    // No game: the console and the place among its cards, not the file.
+    assert_eq!(
+        card_name(CardLook::Ps2, None, &[], 2),
+        "PlayStation 2 card 2"
+    );
+    assert_eq!(card_name(CardLook::Vmu, None, &[], 1), "Dreamcast card 1");
+    assert_eq!(card_name(CardLook::Other, None, &[], 3), "Memory card 3");
+    assert_eq!(
+        card_name(CardLook::Ps1, Some("  "), &[], 1),
+        "PlayStation card 1"
+    );
 }

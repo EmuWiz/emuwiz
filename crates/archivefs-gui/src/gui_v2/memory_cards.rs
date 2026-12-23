@@ -19,7 +19,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-const INTRO: &str = "Look inside PS1 and PS2 memory cards and Dreamcast VMUs and back them up. \
+const INTRO: &str = "See what is on your memory cards, and back them up.";
+
+/// The rest of what this page says, kept one click away.
+const MORE: &str = "Look inside PS1 and PS2 memory cards and Dreamcast VMUs and back them up. \
 Single saves can be copied in and out of PS1, PS2 and Dreamcast cards. EmuWiz never changes a card shown \
 here: backups, exported saves and new cards are always separate files.";
 
@@ -479,6 +482,9 @@ pub(super) fn show(
     let idle = state.job.is_none();
     use crate::ui::page_kit;
     page_kit::page_header(ui, "Memory Cards", INTRO, None);
+    ui.collapsing("About this page", |ui| {
+        ui.label(MORE);
+    });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
         if page_kit::secondary_button(ui, "Look again").clicked() && idle {
@@ -571,26 +577,61 @@ pub(super) fn show(
         .iter()
         .filter(|card| filter.is_none_or(|look| seen_look(card) == look))
         .collect();
+    // "Card 1", "Card 2": a card with no game of its own is named by its
+    // console and its place among that console's cards.
+    let mut ordinals: HashMap<PathBuf, usize> = HashMap::new();
+    let mut per_console: HashMap<super::card_picture::CardLook, usize> = HashMap::new();
+    for found in &state.cards {
+        let next = per_console
+            .entry(super::card_picture::CardLook::of(found.format))
+            .or_insert(0);
+        *next += 1;
+        ordinals.insert(found.path.clone(), *next);
+    }
+    for card in &state.seen {
+        let next = per_console.entry(seen_look(card)).or_insert(0);
+        *next += 1;
+        ordinals.insert(card.path.clone(), *next);
+    }
     if !state.list_view {
         let selected_path = state.selected.clone();
         let (gists, art, pictures) = (&state.gists, &state.art, &mut state.pictures);
         let count = shown.len() + seen.len();
-        page_kit::card_grid(ui, "memory-card-tiles", 220.0, count, |ui, index| {
-            if let Some(found) = shown.get(index) {
-                let selected = selected_path.as_ref() == Some(&found.path);
-                let gist = gists.get(&found.path);
-                let covers = gist.map_or_else(Vec::new, |gist| {
-                    art.find(super::card_picture::CardLook::of(found.format), &gist.games)
-                });
-                let artwork = artwork.as_deref_mut();
-                if card_tile(ui, found, gist, selected, &covers, artwork, pictures) && idle {
-                    open = Some(found.path.clone());
+        // The grid is given a little less than the page: a tile must never be
+        // cut by the edge of the window or the scroll bar.
+        let width = (ui.available_width() - 20.0).max(240.0);
+        ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
+            page_kit::card_grid(ui, "memory-card-tiles", 220.0, count, |ui, index| {
+                if let Some(found) = shown.get(index) {
+                    let selected = selected_path.as_ref() == Some(&found.path);
+                    let gist = gists.get(&found.path);
+                    let covers = gist.map_or_else(Vec::new, |gist| {
+                        art.find(super::card_picture::CardLook::of(found.format), &gist.games)
+                    });
+                    let artwork = artwork.as_deref_mut();
+                    let ordinal = ordinals.get(&found.path).copied().unwrap_or(1);
+                    if card_tile(
+                        ui,
+                        found,
+                        &TileState {
+                            gist,
+                            selected,
+                            covers: &covers,
+                            ordinal,
+                        },
+                        artwork,
+                        pictures,
+                    ) && idle
+                    {
+                        open = Some(found.path.clone());
+                    }
+                } else {
+                    let card = seen[index - shown.len()];
+                    let covers = art.find(seen_look(card), &super::card_art::for_seen(card));
+                    let ordinal = ordinals.get(&card.path).copied().unwrap_or(1);
+                    seen_tile(ui, card, &covers, ordinal, artwork.as_deref_mut(), pictures);
                 }
-            } else {
-                let card = seen[index - shown.len()];
-                let covers = art.find(seen_look(card), &super::card_art::for_seen(card));
-                seen_tile(ui, card, &covers, artwork.as_deref_mut(), pictures);
-            }
+            });
         });
     }
     let listed: &[&FoundCard] = if state.list_view { &shown } else { &[] };
@@ -711,26 +752,35 @@ pub(super) fn show(
                     super::card_picture::CardLook::of(report.format),
                     56.0,
                 );
-                ui.heading(
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                );
-                ui.label(egui::RichText::new(path.display().to_string()).small());
+                let look = super::card_picture::CardLook::of(report.format);
+                let gist = state.gists.get(path);
+                let covers = gist.map_or_else(Vec::new, |gist| state.art.find(look, &gist.games));
+                let ordinal = ordinals.get(path).copied().unwrap_or(1);
+                ui.heading(card_heading(look, gist, &covers, ordinal))
+                    .on_hover_text(
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    );
                 ui.horizontal(|ui| {
                     let (label, tone) = match report.health {
-                        CardHealth::Healthy if report.readers_agree.is_none() => {
-                            ("Readable", StatusTone::Success)
-                        }
-                        CardHealth::Healthy => ("Readable: two readers agree", StatusTone::Success),
+                        CardHealth::Healthy => ("Readable", StatusTone::Success),
                         CardHealth::Warnings => ("Read with warnings", StatusTone::Warning),
                         CardHealth::Unreadable => ("Not readable", StatusTone::Blocked),
                     };
                     status_badge(ui, label, tone);
-                    ui.label(report.format.label());
                     ui.label(size_text(report.size_bytes));
                     if let Some(free) = &report.free_space {
                         ui.label(free);
+                    }
+                });
+                // Where the file is, what kind it is and how it was read:
+                // for the curious, one click away.
+                ui.collapsing("Details", |ui| {
+                    ui.label(path.display().to_string());
+                    ui.label(report.format.label());
+                    if report.readers_agree.is_some() {
+                        ui.label("Two independent readers agree on what is on this card.");
                     }
                 });
                 for note in &report.notes {
@@ -958,7 +1008,13 @@ fn console_name(look: super::card_picture::CardLook) -> &'static str {
         CardLook::Vmu => "Dreamcast",
         CardLook::GameCube => "GameCube",
         CardLook::N64Pak => "Nintendo 64",
-        _ => "Other",
+        CardLook::Saturn => "Saturn",
+        CardLook::Xbox => "Xbox",
+        CardLook::Handheld => "3DS",
+        CardLook::Psp => "PSP",
+        CardLook::Vita => "PS Vita",
+        CardLook::Floppy => "Save disk",
+        CardLook::Other => "Other",
     }
 }
 
@@ -992,8 +1048,8 @@ fn tile_art(
     icon_pictures: &mut super::save_icon::SaveIcons,
 ) {
     use super::artwork::Picture;
-    const CARD: f32 = 96.0;
-    const COVER: egui::Vec2 = egui::vec2(54.0, 76.0);
+    const CARD: f32 = 72.0;
+    const COVER: egui::Vec2 = egui::vec2(48.0, 66.0);
     const GAP: f32 = 6.0;
     /// Pictures beside the card: the saves' own first, then covers.
     const BESIDE: usize = 2;
@@ -1069,20 +1125,110 @@ fn tile_art(
     }
 }
 
+/// The name a card goes by: the game it is for when it is for one game (the
+/// library's own name for it when the code is verified, else the title its
+/// save carries), otherwise its console and its place among that console's
+/// cards. The file name is never the title; it is on hover.
+fn card_name(
+    look: super::card_picture::CardLook,
+    by_game_title: Option<&str>,
+    covers: &[super::card_art::Match],
+    ordinal: usize,
+) -> String {
+    if let [only] = covers
+        && !only.by_name
+    {
+        return only.title.clone();
+    }
+    if let Some(title) = by_game_title.filter(|title| !title.trim().is_empty()) {
+        return title.to_string();
+    }
+    match console_name(look) {
+        "Other" => format!("Memory card {ordinal}"),
+        name => format!("{name} card {ordinal}"),
+    }
+}
+
+/// The name of a card found in a save folder, from what was read from it.
+fn card_heading(
+    look: super::card_picture::CardLook,
+    gist: Option<&Gist>,
+    covers: &[super::card_art::Match],
+    ordinal: usize,
+) -> String {
+    // One game's card (or a VMU, whose files are per game) is named after
+    // the game; a card holding several saves has no one game to name.
+    let count = gist.and_then(|gist| gist.saves).unwrap_or(0);
+    let by_game = count == 1 || (look == super::card_picture::CardLook::Vmu && count > 0);
+    card_name(
+        look,
+        gist.and_then(|gist| gist.title.as_deref())
+            .filter(|_| by_game),
+        if by_game { covers } else { &[] },
+        ordinal,
+    )
+}
+
+/// How a tile is wrapped: what it needs besides the card itself.
+struct TileState<'a> {
+    gist: Option<&'a Gist>,
+    selected: bool,
+    covers: &'a [super::card_art::Match],
+    ordinal: usize,
+}
+
+/// Makes the whole tile one button: hover or keyboard focus outlines it and
+/// says "Open"; a click opens the card. Returns true on a click.
+fn tile_button(ui: &mut egui::Ui, name: &str, selected: bool) -> bool {
+    // The whole width of the tile, from its top to the end of its content.
+    let (content, full) = (ui.min_rect(), ui.max_rect());
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(full.left(), content.top()),
+        egui::pos2(full.right(), content.bottom()),
+    )
+    .expand(12.0);
+    let response = ui.interact(rect, ui.id().with("tile-button"), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Open {name}"))
+    });
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            12.0,
+            egui::Stroke::new(1.5, crate::ui::theme::blue::SELECTED_OUTLINE),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let label = if selected {
+        Some("Showing")
+    } else if response.hovered() || response.has_focus() {
+        Some("Open")
+    } else {
+        None
+    };
+    if let Some(label) = label {
+        ui.painter().text(
+            rect.center_bottom() - egui::vec2(0.0, 10.0),
+            egui::Align2::CENTER_BOTTOM,
+            label,
+            egui::FontId::proportional(13.0),
+            crate::ui::theme::blue::ACCENT,
+        );
+    }
+    response.clicked()
+}
+
 /// A card EmuWiz can list but not open yet, as a tile like the others.
 fn seen_tile(
     ui: &mut egui::Ui,
     card: &archivefs_core::memory_card_manager::seen_cards::SeenCard,
     covers: &[super::card_art::Match],
+    ordinal: usize,
     artwork: Option<&mut super::artwork::Artwork>,
     pictures: &mut super::save_icon::SaveIcons,
 ) {
     let look = seen_look(card);
-    let name = card
-        .path
-        .file_stem()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let name = card_name(look, None, covers, ordinal);
     ui.vertical_centered(|ui| {
         let facts = TileFacts {
             look,
@@ -1092,18 +1238,33 @@ fn seen_tile(
             quiet: card.lines.is_empty(),
         };
         tile_art(ui, &facts, artwork, pictures);
-        super::title_fit::title_label(ui, &name, crate::ui::theme::TextRole::CardTitle, 2)
-            .on_hover_text(card.path.display().to_string());
-        ui.weak(format!("{} · {}", console_name(look), card.emulator));
+        super::title_fit::title_label(ui, &name, crate::ui::theme::TextRole::CardTitle, 2);
         let saves = match card.lines.len() {
             1 => "1 save".to_string(),
             count => format!("{count} saves"),
         };
-        ui.weak(format!("{saves} · {}", size_text(card.size_bytes)));
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!(
+                    "{} · {saves} · {}",
+                    console_name(look),
+                    size_text(card.size_bytes)
+                ))
+                .small()
+                .weak(),
+            )
+            .truncate(),
+        )
+        .on_hover_text(format!(
+            "{}\n{} · {}\nCannot be opened yet: {}",
+            card.path.display(),
+            card.emulator,
+            card.device.label(),
+            card.device.plan()
+        ));
         ui.add(egui::Label::new(
             egui::RichText::new("Cannot be opened yet").small().weak(),
-        ))
-        .on_hover_text(card.device.plan());
+        ));
         if !card.lines.is_empty() {
             ui.push_id(&card.path, |ui| {
                 ui.collapsing("Saves on it", |ui| {
@@ -1117,31 +1278,30 @@ fn seen_tile(
 }
 
 /// One card as a tile (inside a [`page_kit::card_grid`] cell): its picture,
-/// the game it holds, the console and what is on it, and an Open button.
-/// Returns true when Open was clicked.
+/// its name, what is on it in one line. The whole tile opens the card.
+/// Returns true when it was clicked.
 fn card_tile(
     ui: &mut egui::Ui,
     found: &FoundCard,
-    gist: Option<&Gist>,
-    selected: bool,
-    covers: &[super::card_art::Match],
+    state: &TileState,
     artwork: Option<&mut super::artwork::Artwork>,
     pictures: &mut super::save_icon::SaveIcons,
 ) -> bool {
+    let (gist, covers) = (state.gist, state.covers);
     let file = found
         .path
         .file_stem()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let look = super::card_picture::CardLook::of(found.format);
-    // One game's card (or a VMU, whose files are per game) is named after
-    // the game; a card holding several saves keeps its own name.
     let count = gist.and_then(|gist| gist.saves).unwrap_or(0);
     let title = gist.and_then(|gist| gist.title.clone());
-    let by_game = count == 1 || (look == super::card_picture::CardLook::Vmu && count > 0);
-    let heading = match (&title, by_game) {
-        (Some(title), true) => title.clone(),
-        _ => file.clone(),
+    let heading = card_heading(look, gist, covers, state.ordinal);
+    let saves = match gist.and_then(|gist| gist.saves) {
+        Some(0) => "Empty".to_string(),
+        Some(1) => "1 save".to_string(),
+        Some(count) => format!("{count} saves"),
+        None => "Contents not read".to_string(),
     };
     let mut open = false;
     ui.vertical_centered(|ui| {
@@ -1154,37 +1314,34 @@ fn card_tile(
             quiet: count == 0 && gist.is_some_and(|gist| gist.saves == Some(0)),
         };
         tile_art(ui, &facts, artwork, pictures);
-        // The whole name on two lines; the rest, and the file, on hover.
+        // The whole name on two lines; the file it comes from is on hover.
         super::title_fit::title_label(ui, &heading, crate::ui::theme::TextRole::CardTitle, 2);
-        ui.weak(format!(
-            "{} · {}",
+        let line = format!(
+            "{} · {saves} · {}",
             console_name(look),
+            size_text(found.size_bytes)
+        );
+        let mut hover = format!(
+            "{file}\n{}\n{}",
+            found.path.display(),
             found.emulator.as_deref().unwrap_or("Folder")
-        ))
-        .on_hover_text(found.path.display().to_string());
-        if heading != file {
-            ui.add(egui::Label::new(egui::RichText::new(&file).small().weak()).truncate());
-        } else if let (Some(title), true) = (&title, count > 1) {
-            let line = format!("{title} + {} more", count - 1);
-            ui.add(egui::Label::new(egui::RichText::new(line).small().weak()).truncate());
-        }
-        let saves = match gist.and_then(|gist| gist.saves) {
-            Some(0) => "Empty".to_string(),
-            Some(1) => "1 save".to_string(),
-            Some(count) => format!("{count} saves"),
-            None => "Contents not read".to_string(),
-        };
-        ui.weak(format!("{saves} · {}", size_text(found.size_bytes)));
+        );
         if let Some(free) = gist.and_then(|gist| gist.free.as_deref()) {
-            ui.add(egui::Label::new(egui::RichText::new(free).small().weak()).truncate());
+            hover.push_str(&format!("\n{free}"));
         }
         if let Some(changed) = gist.and_then(|gist| gist.changed.as_deref()) {
-            ui.weak(format!("Changed {changed}"));
+            hover.push_str(&format!("\nChanged {changed}"));
         }
-        if ui
-            .button(if selected { "Showing" } else { "Open" })
-            .clicked()
-        {
+        ui.add(egui::Label::new(egui::RichText::new(line).small().weak()).truncate())
+            .on_hover_text(hover);
+        // Under a one-save heading the console line says all; for several
+        // saves the first game is named beneath.
+        if let (Some(first), true) = (&title, count > 1) {
+            let more = format!("{first} + {} more", count - 1);
+            ui.add(egui::Label::new(egui::RichText::new(more).small().weak()).truncate());
+        }
+        ui.add_space(14.0);
+        if tile_button(ui, &heading, state.selected) {
             open = true;
         }
     });
