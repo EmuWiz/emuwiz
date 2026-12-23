@@ -121,6 +121,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         catalogue_verdicts_seen: 0,
         environment_shown: 0,
         quiet_reload: false,
+        first_rows_of: None,
+        duplicates_after_checks: false,
         big_picture: None,
         pad_shell: None,
         filter_dirty: None,
@@ -12422,7 +12424,6 @@ mod hasheous_check;
 mod history_records;
 mod installed_games_retry;
 mod organisation_outcomes;
-mod progressive_load;
 mod progressive_load;
 mod ready_filter_consistency;
 mod simple_shell_ui;
