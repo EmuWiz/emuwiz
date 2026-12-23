@@ -546,6 +546,8 @@ pub struct WorkflowStatus {
     pub systems_without_catalogue: Vec<SystemWithoutCatalogue>,
     pub change: Option<ChangeTally>,
     pub downloads: Downloads,
+    /// An imported pack that waits, and the systems it has more catalogues for.
+    ready_pack: Option<(String, Vec<&'static str>)>,
     /// What is needed first, then the offers.
     pub needs: Vec<Need>,
 }
@@ -619,8 +621,20 @@ impl WorkflowStatus {
             systems_without_catalogue: facts.systems_without_catalogue,
             change: facts.change,
             downloads: facts.downloads,
+            ready_pack: facts
+                .ready_pack
+                .map(|pack| (pack.pack_id, pack.change.systems)),
             needs,
         }
+    }
+
+    /// Using the pack that waits, when it has catalogues for this system.
+    pub fn pack_for(&self, system: &str) -> Option<Step> {
+        let (pack_id, systems) = self.ready_pack.as_ref()?;
+        let has = systems.iter().any(|one| same_system(one, system));
+        has.then(|| Step::UseImported {
+            pack_id: pack_id.clone(),
+        })
     }
 
     /// The catalogues [`Step::ChooseSystems`] is about, for the list it opens.
@@ -1463,7 +1477,7 @@ fn counted(n: usize, one: &str, many: &str) -> String {
 }
 
 /// `146935` as `146,935`.
-fn number(n: usize) -> String {
+pub fn number(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (at, digit) in digits.chars().enumerate() {
@@ -1905,6 +1919,7 @@ mod tests {
                 added: 2750,
                 newer: 3,
                 same: 54,
+                systems: vec!["Sharp X68000"],
                 ..Default::default()
             },
         };
@@ -1915,6 +1930,13 @@ mod tests {
         facts.downloads.failed = 1;
         let status = WorkflowStatus::new(facts);
         assert_eq!(status.next_step(), Some(&Step::RetryDownloads));
+        assert_eq!(
+            status.pack_for("Sharp X68000"),
+            Some(Step::UseImported {
+                pack_id: "pack".into()
+            })
+        );
+        assert_eq!(status.pack_for("ScummVM"), None);
         let said = &status.needs[1].sentence;
         for part in [
             "Your TOSEC pack is not in use yet. If you use it, up to 2,750 catalogues are added, 3 newer versions replace older ones \

@@ -6,7 +6,7 @@ use archivefs_core::dat::catalogue_change::ChangeTally;
 use archivefs_core::dat::catalogue_overview::ProblemKind;
 use archivefs_core::dat::workflow_status::{
     CountAt, GameCounts, GamePart, GameParts, HoldReason, Need, Step, SystemWithoutCatalogue, Work,
-    WorkKind, WorkflowStatus,
+    WorkKind, WorkflowStatus, number,
 };
 use eframe::egui;
 
@@ -64,12 +64,12 @@ pub(crate) enum Ask {
 /// Which list under the status is open.
 #[derive(Debug, Default)]
 pub(crate) struct StatusUi {
-    open: Option<Step>,
+    pub(crate) open: Option<Step>,
     /// The list has changes that wait for Save: a button that saves the list
     /// itself cannot be pressed.
     pub(crate) unsaved: bool,
     /// The old entries the person is asked about before they go.
-    removing: Option<PathBuf>,
+    pub(crate) removing: Option<PathBuf>,
 }
 
 /// These open a list right here instead of leading elsewhere.
@@ -533,15 +533,37 @@ fn show_list(ui: &mut egui::Ui, status: &WorkflowStatus, step: &Step) -> Option<
                 }
             }
             Step::GetCatalogues => {
-                for system in &status.systems_without_catalogue {
+                let mut others = 0;
+                for (index, system) in status.systems_without_catalogue.iter().enumerate() {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(&system.system);
                         ui.label(if system.games == 1 {
                             "1 game".to_string()
                         } else {
-                            format!("{} games", system.games)
+                            format!("{} games", number(system.games))
                         });
+                        let Some(step) = status.pack_for(&system.system) else {
+                            others += 1;
+                            return;
+                        };
+                        ui.label("The TOSEC pack that is ready has more catalogues for it.");
+                        let used = ui
+                            .push_id(("pack-for", index), |ui| ui.button(step.label()))
+                            .inner;
+                        if used.clicked() {
+                            ask = Some(Ask::Step(step));
+                        }
                     });
+                }
+                if others > 0 {
+                    ui.label(format!(
+                        "EmuWiz has no catalogue here that names {}. If you have one, \u{201c}Add catalogues\u{2026}\u{201d} on the DAT Catalogues page takes it. The games can be played without it; they are only not verified.",
+                        if others < status.systems_without_catalogue.len() {
+                            "the other games"
+                        } else {
+                            "these games"
+                        }
+                    ));
                 }
             }
             _ => {}

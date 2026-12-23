@@ -1093,3 +1093,54 @@ fn using_them_all_says_when_their_games_are_checked() {
     assert_eq!(said(Some(HoldReason::SwitchedOff)), [false, true, false]);
     assert_eq!(said(Some(HoldReason::PausedByYou)), [false, false, true]);
 }
+
+/// The list of systems without a catalogue is no dead end: a pack that waits
+/// is offered where it has catalogues for the system, and the rest is told
+/// what can be done.
+#[test]
+fn a_system_without_a_catalogue_has_a_way_on() {
+    use archivefs_core::dat::tosec_release_pack::change::PackChange;
+    use archivefs_core::dat::workflow_status::{ReadyPack, StatusFacts, SystemWithoutCatalogue};
+    let waits = |system: &str, games| SystemWithoutCatalogue {
+        system: system.into(),
+        games,
+    };
+    let status = WorkflowStatus::new(StatusFacts {
+        catalogues: Some(Default::default()),
+        games: Some(Default::default()),
+        systems_without_catalogue: vec![waits("Sharp X68000", 5892), waits("ScummVM", 155)],
+        ready_pack: Some(ReadyPack {
+            pack_id: "pack".into(),
+            catalogues: 1,
+            change: PackChange {
+                added: 1,
+                systems: vec!["Sharp X68000"],
+                ..Default::default()
+            },
+        }),
+        ..Default::default()
+    });
+    let mut state = StatusUi {
+        open: Some(Step::GetCatalogues),
+        ..Default::default()
+    };
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 2000.0),
+        )),
+        ..Default::default()
+    };
+    let drawn = egui::Context::default().run(input, |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            show(ui, &status, &mut state, StatusPart::Whole, None);
+        });
+    });
+    for words in [
+        "5,892 games",
+        "The TOSEC pack that is ready has more catalogues for it.",
+        "no catalogue here that names the other games",
+    ] {
+        assert!(rendered_text_contains(&drawn, words), "{words}");
+    }
+}
