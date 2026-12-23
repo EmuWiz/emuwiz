@@ -115,7 +115,7 @@ const BIG_PICTURE: &str = "Big Picture";
 /// List/Grid switch moves to its own row.
 const SEARCH_MIN_WIDTH: f32 = 140.0;
 /// Width the search leaves free in the toolbar row for what the estimate misses.
-const TOOLBAR_RESERVE: f32 = 12.0;
+const TOOLBAR_RESERVE: f32 = 28.0;
 /// The search width the artwork label may not take away.
 const SEARCH_COMFORT_WIDTH: f32 = 200.0;
 /// The button at the end of the systems row that opens the Surprise Me picker.
