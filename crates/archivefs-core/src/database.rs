@@ -22473,6 +22473,72 @@ echo "$out"
         let _ = fs::remove_dir_all(root);
     }
 
+    /// What the core stores after a second Apply of one game: the earlier
+    /// fields are still there, read back from a real scratch database, and the
+    /// second write goes through the prior-row check with the stored receipt.
+    #[test]
+    fn screenscraper_second_apply_keeps_the_stored_fields_in_the_database() {
+        use crate::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
+        };
+        let (root, mut database, archive_id) = unknown_archive_database("screenscraper-second");
+        let expected = database.load_archives().unwrap().remove(0);
+        let receipt_for =
+            |id: &str, values: &AcceptedScreenScraperMetadata| ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: id.into(),
+                retrieved_at_unix_seconds: 10,
+                match_basis: "search".into(),
+                before: Default::default(),
+                accepted: values.clone(),
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            };
+        let first = AcceptedScreenScraperMetadata {
+            developer: Some("Earlier Dev".into()),
+            genre: Some("Puzzle".into()),
+            synopsis: Some("Earlier text".into()),
+            ..Default::default()
+        };
+        database
+            .apply_screenscraper_enrichment_if_current(
+                &expected,
+                None,
+                None,
+                &first,
+                &receipt_for("1", &first),
+            )
+            .unwrap();
+        let stored = database.load_screenscraper_enrichments().unwrap().remove(0);
+        // The second lookup adds players; the earlier three are merged in.
+        let added = AcceptedScreenScraperMetadata {
+            players: Some("2".into()),
+            ..Default::default()
+        };
+        let mut merged = stored.values.clone();
+        merged.players = added.players.clone();
+        database
+            .apply_screenscraper_enrichment_if_current(
+                &expected,
+                Some(&stored.values),
+                Some(&stored.receipt),
+                &merged,
+                &receipt_for("2", &added),
+            )
+            .unwrap();
+        let after = database.load_screenscraper_enrichments().unwrap().remove(0);
+        assert_eq!(after.values.developer.as_deref(), Some("Earlier Dev"));
+        assert_eq!(after.values.genre.as_deref(), Some("Puzzle"));
+        assert_eq!(after.values.synopsis.as_deref(), Some("Earlier text"));
+        assert_eq!(after.values.players.as_deref(), Some("2"));
+        // And Undo returns to exactly the first row's values.
+        database.undo_screenscraper_enrichment(archive_id).unwrap();
+        let undone = database.load_screenscraper_enrichments().unwrap().remove(0);
+        assert_eq!(undone.values, first);
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn screenscraper_batch_write_rejects_stale_game_and_prior_metadata() {
         use crate::screenscraper_enrichment::{

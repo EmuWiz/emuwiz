@@ -473,10 +473,18 @@ pub(crate) fn show(
                 WorkflowView::Idle | WorkflowView::Applied | WorkflowView::Error(_)
             );
         if can_undo
-            && widgets::action_button(ui, "Undo last Apply", widgets::ActionStyle::Secondary, true)
-                .clicked()
+            && widgets::action_button(
+                ui,
+                "Undo the last change",
+                widgets::ActionStyle::Secondary,
+                true,
+            )
+            .clicked()
         {
             action = Some(ScreenScraperEnrichmentAction::Undo { archive_id });
+        }
+        if can_undo {
+            ui.weak("Undoes the last Apply only, one step.");
         }
     }
     action
