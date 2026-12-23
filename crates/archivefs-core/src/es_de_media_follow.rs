@@ -191,7 +191,8 @@ pub fn plan(
                 .or_default() += 1;
         }
     }
-    let mut gamelist_text: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut gamelist_text: BTreeMap<String, (String, Option<crate::es_de_media_tags::TagIndex>)> =
+        BTreeMap::new();
     let mut taken: BTreeSet<PathBuf> = BTreeSet::new();
     for (old, new) in moves {
         let files = artwork_of(media_root, roots, old);
@@ -286,13 +287,18 @@ pub fn plan(
         }
         // The gamelist as written and with its character references read
         // (`&amp;` is `&`), so a tag naming a file is always seen.
-        let (raw_gamelist, gamelist) = gamelist_text.entry(system.clone()).or_insert_with(|| {
+        // Read and parsed once per gamelist, however many pictures follow.
+        let (combined, index) = gamelist_text.entry(system.clone()).or_insert_with(|| {
             let raw = read_bounded_gamelist(&gamelists.join(&system).join("gamelist.xml"))
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 .unwrap_or_default();
             let decoded = crate::es_de_gamelist_relink::decode(&raw).unwrap_or_default();
-            let combined = format!("{raw}\n{decoded}");
-            (raw, combined)
+            let index = if raw.is_empty() {
+                None
+            } else {
+                crate::es_de_media_tags::TagIndex::new(raw.clone())
+            };
+            (format!("{raw}\n{decoded}"), index)
         });
         let bases = tag_bases(media_root, gamelists, roots, &system);
         for file in files {
@@ -317,9 +323,8 @@ pub fn plan(
             let file_name = file.file_name().unwrap_or_default().to_string_lossy();
             let why = if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file()) {
                 Some("not a regular file, so it was left as it was".to_string())
-            } else if !file_name.is_empty()
-                && gamelist.contains(&*file_name)
-                && let Err(why) = crate::es_de_media_tags::followable(raw_gamelist, &bases, &file)
+            } else if let crate::es_de_media_tags::Decision::Refuse(why) =
+                crate::es_de_media_tags::decide(index.as_ref(), combined, &bases, &file, &to)
             {
                 Some(why)
             } else if std::fs::symlink_metadata(&to).is_ok() || taken.contains(&to) {
@@ -415,7 +420,7 @@ pub fn prepare_following_tags(
     gamelists: &Path,
     roots: &[PathBuf],
 ) -> TagPrep {
-    use crate::es_de_media_tags::{TagStep, prepare_retag};
+    use crate::es_de_media_tags::{Decision, TagStep, decide, open_gamelist, prepare_opened};
     let mut prep = TagPrep::default();
     let mut kept: Vec<usize> = Vec::new();
     let mut refused = plan.refused.clone();
@@ -429,54 +434,28 @@ pub fn prepare_following_tags(
     for (system, indices) in systems {
         let file = gamelists.join(&system).join("gamelist.xml");
         let bases = tag_bases(media_root, gamelists, roots, &system);
-        let pairs: Vec<(PathBuf, PathBuf)> =
-            indices.iter().map(|&at| plan.renames[at].clone()).collect();
-        match prepare_retag(&file, &bases, &pairs) {
-            Ok(Some(prepared)) => {
-                prep.notes.extend(prepared.left.iter().cloned());
-                if !prepared.changes.is_empty() {
-                    prep.steps.push(TagStep {
-                        gamelist: file.clone(),
-                        before_sha: prepared.before_sha.clone(),
-                        after_sha: prepared.after_sha.clone(),
-                        tags: prepared
-                            .changes
-                            .iter()
-                            .map(|(_, old, new)| (old.clone(), new.clone()))
-                            .collect(),
-                        // Only the pictures a tag names.
-                        pictures: prepared
-                            .changes
-                            .iter()
-                            .map(|(index, _, _)| {
-                                let at = indices[*index];
-                                let (from, to) = plan.renames[at].clone();
-                                (
-                                    from,
-                                    to,
-                                    plan.identities.get(at).copied().unwrap_or_default(),
-                                )
-                            })
-                            .collect(),
-                    });
-                    prep.systems.push((system.clone(), file.clone(), prepared));
-                }
+        let opened = match open_gamelist(&file) {
+            Ok(Some(opened)) => opened,
+            Ok(None) => {
                 kept.extend(indices);
+                continue;
             }
-            Ok(None) => kept.extend(indices),
             Err(why) => {
-                // The gamelist could not be changed: a file it names stays
-                // as it is. A file it does not name can still follow.
-                let text = std::fs::read(&file)
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                    .unwrap_or_default();
+                // Not readable: a picture it might name stays as it is, the
+                // others still follow.
                 for at in indices {
                     let (from, _) = &plan.renames[at];
                     let name = from
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    if !name.is_empty() && text.contains(&name) {
+                    let named = std::fs::read(&file).ok().is_some_and(|bytes| {
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        text.contains(&name)
+                            || crate::es_de_gamelist_relink::decode(&text)
+                                .is_some_and(|decoded| decoded.contains(&name))
+                    });
+                    if !name.is_empty() && named {
                         refused.push((
                             from.clone(),
                             format!("its ES-DE gamelist tag could not be changed ({why}), so it was left as it was"),
@@ -484,6 +463,95 @@ pub fn prepare_following_tags(
                     } else {
                         kept.push(at);
                     }
+                }
+                continue;
+            }
+        };
+        // Each picture is decided on its own: no tag, one tag that can
+        // follow, or left as it is (this also guards an Undo, whose renames
+        // were planned from the journal and never saw the gamelist).
+        let mut following: Vec<usize> = Vec::new();
+        for &at in &indices {
+            let (from, to) = &plan.renames[at];
+            match decide(opened.index.as_ref(), &opened.combined, &bases, from, to) {
+                Decision::NoTag => kept.push(at),
+                Decision::Follow => following.push(at),
+                Decision::Refuse(why) => refused.push((from.clone(), why)),
+            }
+        }
+        if following.is_empty() {
+            continue;
+        }
+        let pairs: Vec<(PathBuf, PathBuf)> = following
+            .iter()
+            .map(|&at| plan.renames[at].clone())
+            .collect();
+        match prepare_opened(opened, &bases, &pairs) {
+            Ok(Some(prepared)) => {
+                prep.notes.extend(prepared.left.iter().cloned());
+                if prepared.changes.is_empty() {
+                    kept.extend(following);
+                    continue;
+                }
+                prep.steps.push(TagStep {
+                    gamelist: file.clone(),
+                    before_sha: prepared.before_sha.clone(),
+                    after_sha: prepared.after_sha.clone(),
+                    tags: prepared
+                        .changes
+                        .iter()
+                        .map(|(_, old, new)| (old.clone(), new.clone()))
+                        .collect(),
+                    // Only the pictures a tag names.
+                    pictures: prepared
+                        .changes
+                        .iter()
+                        .map(|(position, _, _)| {
+                            let at = following[*position];
+                            let (from, to) = plan.renames[at].clone();
+                            (
+                                from,
+                                to,
+                                plan.identities.get(at).copied().unwrap_or_default(),
+                            )
+                        })
+                        .collect(),
+                });
+                // A picture decided as following but with no tag changed
+                // (its tag text could not be read) is left as it is.
+                let changed: BTreeSet<usize> = prepared
+                    .changes
+                    .iter()
+                    .map(|(position, _, _)| *position)
+                    .collect();
+                for (position, &at) in following.iter().enumerate() {
+                    if changed.contains(&position) {
+                        kept.push(at);
+                    } else {
+                        refused.push((
+                            plan.renames[at].0.clone(),
+                            "its ES-DE gamelist tag could not be changed, so it was left as it was"
+                                .into(),
+                        ));
+                    }
+                }
+                prep.systems.push((system.clone(), file.clone(), prepared));
+            }
+            Ok(None) => {
+                for at in following {
+                    refused.push((
+                        plan.renames[at].0.clone(),
+                        "its ES-DE gamelist tag could not be changed, so it was left as it was"
+                            .into(),
+                    ));
+                }
+            }
+            Err(why) => {
+                for at in following {
+                    refused.push((
+                        plan.renames[at].0.clone(),
+                        format!("its ES-DE gamelist tag could not be changed ({why}), so it was left as it was"),
+                    ));
                 }
             }
         }

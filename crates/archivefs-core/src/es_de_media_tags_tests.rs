@@ -168,3 +168,141 @@ fn undo_gives_back_both_the_picture_and_the_tag() {
     assert!(s.media.join("snes/covers/Old.png").exists());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
 }
+
+fn tag_of(s: &Scratch, group: &str, name: &str) -> String {
+    s.media
+        .join(format!("snes/{group}/{name}"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// B1: a picture that also changes folder cannot be followed by its tag, so
+/// it stays where it is and so does the tag (subfolder, then another system).
+#[test]
+fn a_picture_that_changes_folder_is_left_with_its_tag() {
+    let s = scratch();
+    put(&s.media.join("snes/covers/Old/Old.png"), b"c");
+    let file = s.gamelists.join("snes/gamelist.xml");
+    put(
+        &file,
+        format!(
+            "<gameList><game><path>./Old/Old.sfc</path><image>{}</image></game></gameList>",
+            tag_of(&s, "covers", "Old/Old.png")
+        )
+        .as_bytes(),
+    );
+    let before = std::fs::read(&file).unwrap();
+    let roots = vec![s.roms.clone()];
+    let moves = BTreeMap::from([(
+        s.roms.join("snes/Old/Old.sfc"),
+        s.roms.join("snes/New/New.sfc"),
+    )]);
+    let planned = plan(&s.media, &s.gamelists, &roots, &moves);
+    let (report, _) = apply_following_tags(&planned, &s.media, &s.gamelists, &roots, 1);
+    assert_eq!(report.items, 0, "{report:?}");
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|(_, why)| why.contains("another folder")),
+        "{report:?}"
+    );
+    assert!(s.media.join("snes/covers/Old/Old.png").exists());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    // Another system: the picture would go to nes/covers, the tag cannot.
+    let moves = BTreeMap::from([(s.roms.join("snes/Old/Old.sfc"), s.roms.join("nes/Old.nes"))]);
+    put(&s.roms.join("nes/Old.nes"), b"rom");
+    let planned = plan(&s.media, &s.gamelists, &roots, &moves);
+    let (report, _) = apply_following_tags(&planned, &s.media, &s.gamelists, &roots, 2);
+    assert_eq!(report.items, 0, "{report:?}");
+    assert!(s.media.join("snes/covers/Old/Old.png").exists());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+/// B2: an Undo never asks `plan`, so the gamelist is checked again: a second
+/// tag added after the rename keeps the picture (and both tags) as they are.
+#[test]
+fn an_undo_leaves_a_picture_that_a_second_tag_now_names() {
+    let s = scratch();
+    put(&s.media.join("snes/covers/Old.png"), b"c");
+    let file = gamelist(&s, "./covers/Old.png");
+    let (report, _) = run(&s);
+    assert_eq!(report.items, 1);
+    // The person (or ES-DE) adds another game using the same picture.
+    let added = std::fs::read_to_string(&file).unwrap().replace(
+        "</gameList>",
+        "<game><path>./Other.sfc</path><image>./covers/New.png</image></game></gameList>",
+    );
+    std::fs::write(&file, &added).unwrap();
+    let roots = vec![s.roms.clone()];
+    let back = BTreeMap::from([(s.roms.join("snes/New.sfc"), s.roms.join("snes/Old.sfc"))]);
+    let undo = plan(&s.media, &s.gamelists, &roots, &back);
+    let (report, _) = apply_following_tags(&undo, &s.media, &s.gamelists, &roots, 2);
+    assert_eq!(report.items, 0, "{report:?}");
+    assert!(s.media.join("snes/covers/New.png").exists());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), added);
+}
+
+/// C1: ES-DE uses the same file name for the cover and the marquee. That is
+/// the usual case and must follow, each tag with its own picture.
+#[test]
+fn the_same_name_in_two_media_folders_follows_each_tag() {
+    let s = scratch();
+    put(&s.media.join("snes/covers/Old.png"), b"c");
+    put(&s.media.join("snes/marquees/Old.png"), b"m");
+    let file = s.gamelists.join("snes/gamelist.xml");
+    put(
+        &file,
+        format!(
+            "<gameList><game><path>./Old.sfc</path><image>{}</image><marquee>{}</marquee></game></gameList>",
+            tag_of(&s, "covers", "Old.png"),
+            tag_of(&s, "marquees", "Old.png")
+        )
+        .as_bytes(),
+    );
+    let (report, _) = run(&s);
+    assert_eq!(report.items, 2, "{report:?}");
+    assert!(s.media.join("snes/covers/New.png").exists());
+    assert!(s.media.join("snes/marquees/New.png").exists());
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains("covers/New.png") && text.contains("marquees/New.png"),
+        "{text}"
+    );
+}
+
+/// B3: one parse per gamelist, one look-up per picture.
+#[test]
+fn a_thousand_renames_in_a_five_thousand_game_gamelist_take_seconds_not_minutes() {
+    let s = scratch();
+    let mut xml = String::from("<gameList>");
+    let mut moves = BTreeMap::new();
+    for n in 0..5000 {
+        xml.push_str(&format!(
+            "<game><path>./G{n}.sfc</path><image>./covers/G{n}.png</image></game>"
+        ));
+        if n < 1000 {
+            put(&s.media.join(format!("snes/covers/G{n}.png")), b"c");
+            moves.insert(
+                s.roms.join(format!("snes/G{n}.sfc")),
+                s.roms.join(format!("snes/H{n}.sfc")),
+            );
+        }
+    }
+    xml.push_str("</gameList>");
+    put(&s.gamelists.join("snes/gamelist.xml"), xml.as_bytes());
+    let roots = vec![s.roms.clone()];
+    let started = std::time::Instant::now();
+    let planned = plan(&s.media, &s.gamelists, &roots, &moves);
+    let prep =
+        crate::es_de_media_follow::prepare_following_tags(&planned, &s.media, &s.gamelists, &roots);
+    let took = started.elapsed();
+    assert_eq!(
+        prep.plan.renames.len(),
+        1000,
+        "{:?}",
+        prep.plan.refused.first()
+    );
+    assert_eq!(prep.steps.len(), 1);
+    assert!(took.as_secs_f64() < 3.0, "planning took {took:?}");
+}

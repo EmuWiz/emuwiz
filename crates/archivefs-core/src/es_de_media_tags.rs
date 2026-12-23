@@ -13,7 +13,7 @@
 //! cannot be resolved, or a gamelist that is not well-formed is left alone and
 //! the picture keeps its name.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use crate::es_de_gamelist_relink::{Seal, decode, encode, replace_checked, seal};
@@ -99,42 +99,137 @@ fn resolve(value: &str, bases: &[PathBuf]) -> Vec<PathBuf> {
     bases.iter().map(|base| clean(&base.join(path))).collect()
 }
 
-/// The spans of the tags in `xml` whose text names `file`.
-fn naming(
-    xml: &str,
-    spans: &[(usize, usize)],
-    bases: &[PathBuf],
-    file: &Path,
-) -> Vec<(usize, usize)> {
-    spans
-        .iter()
-        .copied()
-        .filter(|&(start, end)| {
-            decode(&xml[start..end])
-                .is_some_and(|text| resolve(&text, bases).iter().any(|found| found == file))
-        })
-        .collect()
+/// A gamelist's tags, parsed once: their text spans, their decoded text and
+/// an index from the last name in each tag to the tags that end with it, so
+/// a thousand pictures cost a thousand look-ups, not a thousand passes.
+#[derive(Debug, Clone)]
+pub struct TagIndex {
+    xml: String,
+    spans: Vec<(usize, usize)>,
+    texts: Vec<String>,
+    by_name: BTreeMap<String, Vec<usize>>,
 }
 
-/// Whether the gamelist `xml` names `file` in a way this module can follow:
-/// exactly one tag resolves to it and the name occurs nowhere else in the
-/// text. `Err` carries the plain reason it cannot be followed.
-pub fn followable(xml: &str, bases: &[PathBuf], file: &Path) -> Result<(), String> {
-    let name = file
+/// The last name in a tag's text.
+fn last_name(text: &str) -> &str {
+    text.trim().rsplit('/').next().unwrap_or("")
+}
+
+impl TagIndex {
+    /// `None` when `xml` is not well-formed XML.
+    pub fn new(xml: String) -> Option<TagIndex> {
+        let spans = tag_spans(&xml)?;
+        let texts: Vec<String> = spans
+            .iter()
+            .map(|&(start, end)| decode(&xml[start..end]).unwrap_or_default())
+            .collect();
+        let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (at, text) in texts.iter().enumerate() {
+            by_name
+                .entry(last_name(text).to_string())
+                .or_default()
+                .push(at);
+        }
+        Some(TagIndex {
+            xml,
+            spans,
+            texts,
+            by_name,
+        })
+    }
+
+    /// Whether any tag's last name is `name`.
+    pub fn mentions(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
+    fn same_name(&self, file: &Path) -> &[usize] {
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned());
+        name.and_then(|name| self.by_name.get(&name))
+            .map_or(&[], |found| found.as_slice())
+    }
+
+    /// The tags whose text resolves to `file`.
+    fn resolving_to(&self, bases: &[PathBuf], file: &Path) -> Vec<usize> {
+        self.same_name(file)
+            .iter()
+            .copied()
+            .filter(|&at| resolve(&self.texts[at], bases).iter().any(|f| f == file))
+            .collect()
+    }
+
+    /// Tags with `file`'s name that resolve to nothing known (no existing
+    /// file under any base): they could still be meant for this file.
+    fn unknown_same_name(&self, bases: &[PathBuf], file: &Path) -> usize {
+        self.same_name(file)
+            .iter()
+            .filter(|&&at| {
+                let found = resolve(&self.texts[at], bases);
+                !found.iter().any(|f| f == file)
+                    && found.iter().all(|f| std::fs::symlink_metadata(f).is_err())
+            })
+            .count()
+    }
+}
+
+/// What to do with a renamed picture and the gamelist that may name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// No tag names the picture: it is renamed as before.
+    NoTag,
+    /// Exactly one tag names it and can follow: both change together.
+    Follow,
+    /// Left as it is, with the plain reason.
+    Refuse(String),
+}
+
+/// Decides for the picture `from` renamed to `to`. `combined` is the
+/// gamelist text as written and decoded, used only when `index` is `None`
+/// (the gamelist is not well-formed XML).
+pub fn decide(
+    index: Option<&TagIndex>,
+    combined: &str,
+    bases: &[PathBuf],
+    from: &Path,
+    to: &Path,
+) -> Decision {
+    let name = from
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let spans = tag_spans(xml).ok_or_else(|| {
-        "the ES-DE gamelist is not well-formed XML, so the picture was left as it was".to_string()
-    })?;
-    let tags = naming(xml, &spans, bases, file);
-    let decoded = decode(xml).unwrap_or_else(|| xml.to_string());
-    let seen = decoded.matches(&name).count();
-    match tags.len() {
-        0 => Err("the ES-DE gamelist names this file in a way EmuWiz cannot follow, so it was left as it was".into()),
-        1 if seen == 1 => Ok(()),
-        1 => Err("the ES-DE gamelist mentions this file name more than once, so it was left as it was".into()),
-        _ => Err("several games in the ES-DE gamelist use this picture, so it was left as it was".into()),
+    if name.is_empty() {
+        return Decision::NoTag;
+    }
+    let Some(index) = index else {
+        return if combined.contains(&name) {
+            Decision::Refuse(
+                "the ES-DE gamelist is not well-formed XML, so the picture was left as it was"
+                    .into(),
+            )
+        } else {
+            Decision::NoTag
+        };
+    };
+    if !index.mentions(&name) {
+        return Decision::NoTag;
+    }
+    let here = index.resolving_to(bases, from);
+    let unknown = index.unknown_same_name(bases, from);
+    match here.len() {
+        0 if unknown == 0 => Decision::NoTag,
+        0 => Decision::Refuse(
+            "the ES-DE gamelist names this file in a way EmuWiz cannot follow, so it was left as it was".into(),
+        ),
+        1 if unknown > 0 => Decision::Refuse(
+            "another tag in the ES-DE gamelist with this file name could not be matched, so it was left as it was".into(),
+        ),
+        1 if from.parent() != to.parent() => Decision::Refuse(
+            "the picture would move to another folder, which its ES-DE gamelist tag cannot follow, so it was left as it was".into(),
+        ),
+        1 => Decision::Follow,
+        _ => Decision::Refuse(
+            "several games in the ES-DE gamelist use this picture, so it was left as it was".into(),
+        ),
     }
 }
 
@@ -161,13 +256,24 @@ pub fn retag_text_with(
     bases: &[PathBuf],
     renames: &[(PathBuf, PathBuf)],
 ) -> Result<Option<Retext>, String> {
-    let spans = tag_spans(xml).ok_or("not well-formed XML, so it was not changed")?;
+    let index =
+        TagIndex::new(xml.to_string()).ok_or("not well-formed XML, so it was not changed")?;
+    retag_index(&index, bases, renames)
+}
+
+/// [`retag_text_with`] on a gamelist already indexed.
+pub fn retag_index(
+    index: &TagIndex,
+    bases: &[PathBuf],
+    renames: &[(PathBuf, PathBuf)],
+) -> Result<Option<Retext>, String> {
+    let xml = index.xml.as_str();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut changes: Vec<(usize, String, String)> = Vec::new();
     let mut left = Vec::new();
     let mut used = BTreeSet::new();
-    for (index, (old, new)) in renames.iter().enumerate() {
-        let tags = naming(xml, &spans, bases, old);
+    for (position, (old, new)) in renames.iter().enumerate() {
+        let tags = index.resolving_to(bases, old);
         match tags.len() {
             0 => continue,
             1 => {}
@@ -179,13 +285,12 @@ pub fn retag_text_with(
                 continue;
             }
         }
-        let (start, end) = tags[0];
+        let at = tags[0];
+        let (start, end) = index.spans[at];
         if !used.insert((start, end)) {
             continue;
         }
-        let Some(text) = decode(&xml[start..end]) else {
-            continue;
-        };
+        let text = index.texts[at].clone();
         let Some(new_name) = new
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -195,19 +300,11 @@ pub fn retag_text_with(
         let leading = text.len() - text.trim_start().len();
         let trailing = text.len() - text.trim_end().len();
         let core = &text[leading..text.len() - trailing];
-        let Some(cut) = core.rfind('/') else {
-            // A bare name: the whole text is the file name.
-            let mut changed = text[..leading].to_string();
-            changed.push_str(&new_name);
-            changed.push_str(&text[text.len() - trailing..]);
-            changes.push((index, text.clone(), changed.clone()));
-            edits.push((start, end, encode(&changed)));
-            continue;
-        };
-        let mut changed = text[..leading + cut + 1].to_string();
+        let cut = core.rfind('/').map_or(0, |cut| cut + 1);
+        let mut changed = text[..leading + cut].to_string();
         changed.push_str(&new_name);
         changed.push_str(&text[text.len() - trailing..]);
-        changes.push((index, text.clone(), changed.clone()));
+        changes.push((position, text.clone(), changed.clone()));
         edits.push((start, end, encode(&changed)));
     }
     if edits.is_empty() {
@@ -300,6 +397,56 @@ pub struct Prepared {
     pub after_sha: String,
 }
 
+/// A gamelist read and indexed, ready to be changed.
+pub struct Opened {
+    first: Seal,
+    pub index: Option<TagIndex>,
+    pub combined: String,
+}
+
+/// Reads and indexes the gamelist `file` once. `Ok(None)` when there is none.
+pub fn open_gamelist(file: &Path) -> Result<Option<Opened>, String> {
+    if std::fs::symlink_metadata(file).is_err() {
+        return Ok(None);
+    }
+    let first = seal(file)?;
+    let raw = String::from_utf8_lossy(&first.bytes).into_owned();
+    let decoded = decode(&raw).unwrap_or_default();
+    let combined = format!("{raw}\n{decoded}");
+    let index = std::str::from_utf8(&first.bytes)
+        .ok()
+        .and_then(|text| TagIndex::new(text.to_string()));
+    Ok(Some(Opened {
+        first,
+        index,
+        combined,
+    }))
+}
+
+/// Works out the tag changes for `renames` in an opened gamelist without
+/// writing anything. `Ok(None)` when no tag names any of them.
+pub fn prepare_opened(
+    opened: Opened,
+    bases: &[PathBuf],
+    renames: &[(PathBuf, PathBuf)],
+) -> Result<Option<Prepared>, String> {
+    let index = opened
+        .index
+        .as_ref()
+        .ok_or("not well-formed XML, so it was not changed")?;
+    let Some((new_text, changes, left)) = retag_index(index, bases, renames)? else {
+        return Ok(None);
+    };
+    Ok(Some(Prepared {
+        before_sha: fingerprint(&opened.first.bytes),
+        after_sha: fingerprint(new_text.as_bytes()),
+        first: opened.first,
+        new_text,
+        changes,
+        left,
+    }))
+}
+
 /// Works out the tag changes for `renames` in the gamelist `file` without
 /// writing anything. `Ok(None)` when no tag names any of them.
 pub fn prepare_retag(
@@ -307,22 +454,10 @@ pub fn prepare_retag(
     bases: &[PathBuf],
     renames: &[(PathBuf, PathBuf)],
 ) -> Result<Option<Prepared>, String> {
-    if std::fs::symlink_metadata(file).is_err() {
-        return Ok(None);
+    match open_gamelist(file)? {
+        Some(opened) => prepare_opened(opened, bases, renames),
+        None => Ok(None),
     }
-    let first = seal(file)?;
-    let text = std::str::from_utf8(&first.bytes).map_err(|_| "not UTF-8 text".to_string())?;
-    let Some((new_text, changes, left)) = retag_text_with(text, bases, renames)? else {
-        return Ok(None);
-    };
-    Ok(Some(Prepared {
-        before_sha: fingerprint(&first.bytes),
-        after_sha: fingerprint(new_text.as_bytes()),
-        first,
-        new_text,
-        changes,
-        left,
-    }))
 }
 
 /// Writes a [`Prepared`] change: the user's own file, a backup kept first,
