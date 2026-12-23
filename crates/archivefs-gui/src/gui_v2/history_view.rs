@@ -302,7 +302,11 @@ fn outcome_of(transaction: &RenameTransaction, source: Source) -> Outcome {
                 };
                 Outcome::UndoUnfinished {
                     back: count(&[EntryState::RolledBack]),
-                    still: count(&[EntryState::Applied, EntryState::RollbackFailed]),
+                    still: count(&[
+                        EntryState::Applied,
+                        EntryState::RollbackFailed,
+                        EntryState::RollingBack,
+                    ]),
                 }
             })
         }

@@ -4360,6 +4360,150 @@ fn a_changed_game_without_saves_does_not_hold_back_one_with_saves() {
     );
     let said = said.unwrap_err();
     assert!(!said.contains("separate the game from its saves"), "{said}");
+    // Reviewer C N1: after this Undo that did not finish, each game can still
+    // be renamed by hand: Hero back to its old name, Quest to a new one.
+    let found = crate::dat::rename_apply::read_journal(
+        &crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        super::game_rename::unfinished_rename_paths(&found),
+        None,
+        "each game is in one place: {:?}",
+        found.entries.iter().map(|e| e.state).collect::<Vec<_>>()
+    );
+    let folder = lib.db.list_source_folders().unwrap()[0].id;
+    let archive = crate::Archive::from_path_in_root(nes.join("Hero.nes"), &lib.root).unwrap();
+    lib.db.upsert_archive(folder, &lib.root, &archive).unwrap();
+    let hero = preview_game_rename(&lib.db, &nes.join("Hero.nes"), "Hero_X", 1, &none()).unwrap();
+    super::game_rename::refuse_if_unfinished_rename(&hero, &lib.journal()).unwrap();
+    apply_game_rename(&hero, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    assert_eq!(
+        std::fs::read(nes.join("Hero_X.nes")).unwrap(),
+        b"patched since, longer"
+    );
+    let quest = preview_game_rename(&lib.db, &lib.game, "Quest Two", 1, &none()).unwrap();
+    super::game_rename::refuse_if_unfinished_rename(&quest, &lib.journal()).unwrap();
+    apply_game_rename(&quest, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    assert_eq!(
+        std::fs::read(nes.join("Quest Two.srm")).unwrap(),
+        b"own save"
+    );
+}
+
+/// Reviewer C N2: a set moved by Folder platform check (a cue and three
+/// bins, each bin a companion of the cue, no disc-set mark) is ONE game.
+#[test]
+fn a_cue_with_three_bins_moved_together_counts_as_one_game() {
+    use crate::dat::rename_apply::model::{EntryState, RenameTransaction};
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        path
+    };
+    let cue = file("Game.cue");
+    let mut entries = vec![serde_json::json!({
+        "source_path": cue,
+        "destination_path": dir.path().join("psx").join("Game.cue"),
+        "original_basename": "Game.cue",
+        "proposed_basename": "Game.cue",
+        "identity": crate::dat::rename_apply::identity::capture_identity(&cue).unwrap(),
+        "state": "applied",
+    })];
+    for track in 1..=3 {
+        let bin = file(&format!("Game (Track {track}).bin"));
+        entries.push(serde_json::json!({
+            "source_path": bin,
+            "destination_path": dir.path().join("psx").join(format!("Game (Track {track}).bin")),
+            "original_basename": format!("Game (Track {track}).bin"),
+            "proposed_basename": format!("Game (Track {track}).bin"),
+            "identity": crate::dat::rename_apply::identity::capture_identity(&bin).unwrap(),
+            "state": "applied",
+            crate::database::organisation_paths::COMPANION_KEY: {"lead": cue},
+        }));
+    }
+    let mut transaction: RenameTransaction = serde_json::from_value(serde_json::json!({
+        "transaction_id": "folder-check",
+        "plan_generation": 0,
+        "created_at_unix": 0,
+        "source_scan_root": dir.path(),
+        "state": "applied",
+        "entries": entries,
+    }))
+    .unwrap();
+    assert_eq!(super::game_rename::games_back(&transaction), (0, 1));
+    for entry in &mut transaction.entries {
+        entry.state = EntryState::RolledBack;
+    }
+    assert_eq!(super::game_rename::games_back(&transaction), (1, 1));
+}
+
+/// Owner/ORACLE: a journal written by dev.10.5 (f858b014). The journal model
+/// and the single-game Apply path are unchanged since then (read: model.rs
+/// has no diff; the executor only gained Bulk Rename's hold-back gate, which
+/// a single rename never enters), so this Apply writes exactly that form;
+/// every key is checked against the fields f858b014 writes. Undo from it,
+/// with the save played since, brings the game and that save back.
+#[test]
+fn a_journal_in_the_dev_10_5_form_undoes_with_its_played_save() {
+    const DEV_10_5_KEYS: &[&str] = &[
+        // RenameTransaction at f858b014
+        "transaction_id",
+        "plan_generation",
+        "classifier_version",
+        "created_at_unix",
+        "source_scan_root",
+        "state",
+        "entries",
+        "created_directories",
+        "mode",
+        "seal",
+        // TransactionEntry at f858b014
+        "source_path",
+        "destination_path",
+        "original_basename",
+        "proposed_basename",
+        "identity",
+        "operation",
+        "preflight_passed",
+        "preflight_failures",
+        "failure_reason",
+        "applied_at_unix",
+        "rolled_back_at_unix",
+        // keys f858b014 puts in an entry's open map
+        "organisation_catalogue_v1",
+        "organisation_retroarch_save_v1",
+        // APPROVAL_SURFACE_KEY at f858b014 (game_rename.rs:119)
+        "emuwiz_rename_approved_by_v1",
+    ];
+    let (lib, id) = quest_with_its_own_save();
+    let path = crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut keys: Vec<String> = json.as_object().unwrap().keys().cloned().collect();
+    for entry in json["entries"].as_array().unwrap() {
+        keys.extend(entry.as_object().unwrap().keys().cloned());
+    }
+    keys.sort();
+    keys.dedup();
+    let newer: Vec<&String> = keys
+        .iter()
+        .filter(|key| !DEV_10_5_KEYS.contains(&key.as_str()))
+        .collect();
+    assert!(
+        newer.is_empty(),
+        "keys dev.10.5 does not write: {newer:?} (all: {keys:?})"
+    );
+    let nes = lib.root.join("nes");
+    std::fs::write(nes.join("Quest (USA).srm"), b"played since").unwrap();
+    super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap();
+    assert_eq!(
+        files_of(&[&nes]),
+        vec![
+            (nes.join("Quest.nes"), b"NES\x1a synthetic rom".to_vec()),
+            (nes.join("Quest.srm"), b"played since".to_vec()),
+        ]
+    );
 }
 
 /// Reviewer C on 618cbec1, B4: a game an Undo keeps holding is never a dead

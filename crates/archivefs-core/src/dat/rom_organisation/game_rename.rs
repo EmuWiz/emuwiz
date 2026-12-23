@@ -616,8 +616,7 @@ pub struct UndoSaveOutlook {
 pub fn undo_save_outlook(
     transaction: &crate::dat::rename_apply::RenameTransaction,
 ) -> Result<UndoSaveOutlook, String> {
-    use crate::dat::rename_apply::model::{EntryState, TransactionOperation};
-    use crate::database::organisation_paths::disc_set_of;
+    use crate::dat::rename_apply::model::EntryState;
     // Each file's identity is read once for this preview, as for Undo.
     let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
     let found = first_save_on_undo(transaction, &live_save_locations())?;
@@ -642,10 +641,7 @@ pub fn undo_save_outlook(
             matches!(
                 entry.state,
                 EntryState::Applied | EntryState::RollbackFailed
-            ) && matches!(entry.operation, TransactionOperation::RenameMove)
-                && !entry.unknown.contains_key(SAVE_ENTRY_KEY)
-                && disc_set_of(entry)
-                    .is_none_or(|lead| Path::new(&lead) == entry.source_path.as_path())
+            ) && is_game_entry(entry)
                 && !found.keep.contains(&entry.destination_path)
         })
         .map(|entry| {
@@ -713,7 +709,10 @@ pub(crate) fn first_save_on_undo(
     // playlist and each disc (with or without a library row), never a track
     // that shares its sheet's name.
     for entry in applied.iter().filter(|entry| {
-        !entry.unknown.contains_key(SAVE_KEY) && can_own_saves(&transaction.entries, entry)
+        !entry.unknown.contains_key(SAVE_KEY)
+            && can_own_saves(&transaction.entries, entry)
+            && (crate::database::organisation_paths::disc_set_of(entry).is_some()
+                || is_game_entry(entry))
     }) {
         // Already held with its group (another disc of the same set).
         if out.keep.contains(&entry.destination_path) {
@@ -739,7 +738,14 @@ pub(crate) fn first_save_on_undo(
             .as_ref()
             .and_then(|path| libraries.get(path)?.as_ref());
         match changed_saves(&transaction.entries, entry, locations, library) {
-            Ok(changed) => out.refresh.extend(changed),
+            // Each changed save once, however many discs share it.
+            Ok(changed) => {
+                for save in changed {
+                    if !out.refresh.iter().any(|known| known.0 == save.0) {
+                        out.refresh.push(save);
+                    }
+                }
+            }
             Err(why) => {
                 hold(&mut out, &transaction.entries, entry, why);
                 continue;
@@ -782,7 +788,15 @@ pub(crate) fn first_save_on_undo(
                 .and_then(|path| libraries.get(path)?.as_ref());
             match carry_newer_saves(entry, &since, locations, library) {
                 Ok(entries) => {
-                    out.carry.extend(entries);
+                    for save in entries {
+                        if !out
+                            .carry
+                            .iter()
+                            .any(|known| known.destination_path == save.destination_path)
+                        {
+                            out.carry.push(save);
+                        }
+                    }
                     None
                 }
                 Err(why) => Some(why),
@@ -792,6 +806,26 @@ pub(crate) fn first_save_on_undo(
         hold(&mut out, &transaction.entries, entry, reason);
     }
     Ok(out)
+}
+
+/// Whether `entry` is a game of its rename (counted once): not a save, not a
+/// file of a disc set other than its lead, and not a companion (a track, a
+/// set member moved by Folder platform check) of another file.
+pub(crate) fn is_game_entry(entry: &crate::dat::rename_apply::model::TransactionEntry) -> bool {
+    use crate::dat::rename_apply::model::TransactionOperation;
+    use crate::database::organisation_paths::disc_set_of;
+    let own = |lead: &str| Path::new(lead) == entry.source_path.as_path();
+    matches!(entry.operation, TransactionOperation::RenameMove)
+        && !entry.unknown.contains_key(SAVE_ENTRY_KEY)
+        && match disc_set_of(entry) {
+            Some(lead) => own(&lead),
+            None => entry
+                .unknown
+                .get(crate::database::organisation_paths::COMPANION_KEY)
+                .and_then(|value| value.get("lead"))
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(own),
+        }
 }
 
 /// Whether saves can be named after `entry`'s file: a sheet (playlist, cue,
@@ -2114,13 +2148,11 @@ fn undo_one(
 /// Games in `transaction` (a disc set counts once, its saves not at all):
 /// how many are back under their old names, and how many there are.
 pub fn games_back(transaction: &RenameTransaction) -> (usize, usize) {
-    use crate::dat::rename_apply::model::{EntryState, TransactionOperation};
-    use crate::database::organisation_paths::disc_set_of;
-    let games = transaction.entries.iter().filter(|entry| {
-        matches!(entry.operation, TransactionOperation::RenameMove)
-            && !entry.unknown.contains_key(SAVE_ENTRY_KEY)
-            && disc_set_of(entry).is_none_or(|lead| Path::new(&lead) == entry.source_path.as_path())
-    });
+    use crate::dat::rename_apply::model::EntryState;
+    let games = transaction
+        .entries
+        .iter()
+        .filter(|entry| is_game_entry(entry));
     let back = games
         .clone()
         .filter(|entry| entry.state == EntryState::RolledBack)
@@ -2302,12 +2334,8 @@ fn partly_undone_message(journal_dir: &Path, group: &str, failures: &[String]) -
         .iter()
         .filter(|journal| rename_group_of(journal).is_some_and(|g| g.id == group))
         .flat_map(|journal| &journal.entries)
-        // Games, not their saves or the other files of a disc set.
-        .filter(|entry| {
-            !entry.unknown.contains_key(SAVE_ENTRY_KEY)
-                && crate::database::organisation_paths::disc_set_of(entry)
-                    .is_none_or(|lead| Path::new(&lead) == entry.source_path.as_path())
-        })
+        // Games, not their saves or the other files of a set.
+        .filter(|entry| is_game_entry(entry))
     {
         match entry.state {
             EntryState::RolledBack => back += 1,
@@ -2528,9 +2556,36 @@ pub fn earlier_paths_from_history(journal_dir: &Path, path: &Path) -> Result<Vec
 /// one of its saves not (recovery proved that save's rename never ran).
 /// Undo of that History entry puts the game and its saves back.
 pub fn is_unfinished_rename(transaction: &RenameTransaction) -> bool {
-    use crate::dat::rename_apply::model::EntryState;
-    if transaction.state.needs_recovery() {
-        return true;
+    unfinished_rename_paths(transaction).is_some()
+}
+
+/// The paths of what is unfinished in `transaction`, or `None` when it is
+/// finished. Interrupted (an entry renaming or being put back, or a state
+/// recovery must settle), or sheets not rewritten: every path of it. After
+/// an Undo that did not finish, judged per game: a game whose files are not
+/// all in one place (a failed Undo leaves its file under the new name) is
+/// unfinished, with its own paths only; a game wholly back or wholly still
+/// renamed is finished, so it can be renamed again by hand.
+pub fn unfinished_rename_paths(transaction: &RenameTransaction) -> Option<Vec<PathBuf>> {
+    use crate::dat::rename_apply::model::{EntryState, TransactionState};
+    let every = || {
+        Some(
+            transaction
+                .entries
+                .iter()
+                .flat_map(|entry| [entry.source_path.clone(), entry.destination_path.clone()])
+                .collect::<Vec<_>>(),
+        )
+    };
+    if transaction.state != TransactionState::RollbackFailed && transaction.state.needs_recovery() {
+        return every();
+    }
+    if transaction
+        .entries
+        .iter()
+        .any(|entry| matches!(entry.state, EntryState::Applying | EntryState::RollingBack))
+    {
+        return every();
     }
     // Renamed, but a disc sheet still has the old text: the rename was cut
     // short before the sheets were rewritten (Undo puts everything back).
@@ -2547,26 +2602,28 @@ pub fn is_unfinished_rename(transaction: &RenameTransaction) -> bool {
                 })
     });
     if sheet_pending {
-        return true;
+        return every();
     }
-    // A game split from its saves: some files of one game still renamed and
-    // others not. Judged per game, so a batch an Undo put partly back (each
-    // game whole, under one name or the other) is not unfinished.
-    transaction.entries.iter().any(|entry| {
-        if entry.unknown.contains_key(SAVE_ENTRY_KEY) {
-            return false;
-        }
+    // A game split: some of its files still under the new name (renamed, or
+    // an Undo that failed for them) and others not.
+    let at_new =
+        |state: EntryState| matches!(state, EntryState::Applied | EntryState::RollbackFailed);
+    let mut paths = Vec::new();
+    for entry in transaction
+        .entries
+        .iter()
+        .filter(|entry| !entry.unknown.contains_key(SAVE_ENTRY_KEY))
+    {
         let group = game_group(&transaction.entries, entry);
-        let applied = group
-            .iter()
-            .filter(|member| member.state == EntryState::Applied)
-            .count();
-        group
-            .iter()
-            .any(|member| member.unknown.contains_key(SAVE_ENTRY_KEY))
-            && applied > 0
-            && applied < group.len()
-    })
+        let new = group.iter().filter(|member| at_new(member.state)).count();
+        if new > 0 && new < group.len() {
+            for member in group {
+                paths.push(member.source_path.clone());
+                paths.push(member.destination_path.clone());
+            }
+        }
+    }
+    (!paths.is_empty()).then_some(paths)
 }
 
 /// Refuses while an earlier rename of this game (or of one of its saves)
@@ -2585,12 +2642,13 @@ pub fn refuse_if_unfinished_rename(
     }
     let listed = super::run_cache::journals(journal_dir);
     let (journals, problems) = (&listed.0, &listed.1);
+    // Only the game that is unfinished refuses, not every game of its batch.
     if let Some(transaction) = journals.iter().find(|transaction| {
-        is_unfinished_rename(transaction)
-            && transaction.entries.iter().any(|entry| {
-                paths.contains(&entry.source_path.as_path())
-                    || paths.contains(&entry.destination_path.as_path())
-            })
+        unfinished_rename_paths(transaction).is_some_and(|unfinished| {
+            unfinished
+                .iter()
+                .any(|path| paths.contains(&path.as_path()))
+        })
     }) {
         return Err(format!(
             "An earlier rename of this game did not finish (History: {}). Open History and Undo it first; it puts the game and its saves back. Nothing was changed.",
