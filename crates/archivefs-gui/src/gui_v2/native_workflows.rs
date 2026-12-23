@@ -3887,6 +3887,7 @@ impl NativeWorkflows {
             list.needs_system = needs_system(&status).or(list.needs_system.take());
         }
         let ui_state = &mut self.status_ui;
+        ui_state.unsaved = page.is_dirty();
         let ask = if part == StatusPart::Details {
             crate::workflow_status_view::show_details(ui, &status, ui_state)
         } else if part == StatusPart::Offers {

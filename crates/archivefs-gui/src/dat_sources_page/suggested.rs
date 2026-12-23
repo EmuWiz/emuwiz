@@ -7,6 +7,9 @@ use archivefs_core::dat::workflow_status::why_asked;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// A pack that is being taken into use writes the same list.
+pub(super) const BUSY: &str = "Wait for the running catalogue work to finish first.";
+
 const FILE: &str = "suggested_systems.json";
 
 /// One catalogue as the button set it.
@@ -129,6 +132,10 @@ impl Suggested {
         let _ = self.write(config_path, &self.record);
     }
 
+    pub(super) fn answer(&self) -> Option<&Result<String, String>> {
+        self.said.as_ref()
+    }
+
     pub(super) fn forget_said(&mut self) {
         self.said = None;
     }
@@ -237,6 +244,9 @@ impl DatSourcesPageState {
         if self.load_error.is_some() {
             return Err("Not saved: the existing catalogue list could not be read.".into());
         }
+        if self.is_busy() {
+            return Err(BUSY.into());
+        }
         if self.is_dirty() {
             return Err("Not saved: save or discard the other changes first.".into());
         }
@@ -326,6 +336,9 @@ impl DatSourcesPageState {
             .partition(|one| one.still_so(self.saved.get(&one.id)));
         if back.is_empty() {
             return Err("There is nothing to undo.".into());
+        }
+        if self.is_busy() {
+            return Err(BUSY.into());
         }
         let restore = |list: &mut DatSourceRegistry| {
             for one in back

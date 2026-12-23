@@ -755,8 +755,10 @@ impl DatSourcesPageState {
         let action = match step {
             Step::UseForNamedSystems { choices, .. } => {
                 self.use_suggested_systems(choices);
+                // Undo stands there only for what this press did.
+                self.status_counts.named_systems_just_used =
+                    matches!(self.suggested.answer(), Some(Ok(_)));
                 self.status_counts.said = self.take_suggested_answer();
-                self.status_counts.named_systems_just_used = true;
                 return true;
             }
             Step::RemoveOldEntries { folder, .. } => {

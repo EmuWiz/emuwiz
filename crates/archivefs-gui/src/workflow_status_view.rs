@@ -65,6 +65,9 @@ pub(crate) enum Ask {
 #[derive(Debug, Default)]
 pub(crate) struct StatusUi {
     open: Option<Step>,
+    /// The list has changes that wait for Save: a button that saves the list
+    /// itself cannot be pressed.
+    pub(crate) unsaved: bool,
     /// The old entries the person is asked about before they go.
     removing: Option<PathBuf>,
 }
@@ -317,6 +320,25 @@ pub(crate) fn show_details(
     ask
 }
 
+/// What follows when catalogues are taken into use, as identification is now.
+fn then_checked(hold: Option<&HoldReason>) -> &'static str {
+    match hold {
+        Some(HoldReason::SwitchedOff) => {
+            "The games of these systems are checked with them when you ask, because automatic identification is switched off."
+        }
+        Some(HoldReason::PausedByYou) => {
+            "The games of these systems are checked with them once you resume identification."
+        }
+        // It carries on by itself.
+        Some(
+            HoldReason::GameRunning { .. }
+            | HoldReason::OtherLibraryWork
+            | HoldReason::TriesAgain { .. },
+        )
+        | None => "EmuWiz then checks the games of these systems with them by itself.",
+    }
+}
+
 /// One need with its buttons, and its list while that is open.
 fn show_need(
     ui: &mut egui::Ui,
@@ -344,7 +366,10 @@ fn show_need(
             } else {
                 step.label()
             };
-            let clicked = widgets::action_button(ui, label, style, true).clicked();
+            let can = !(state.unsaved && matches!(step, Step::UseForNamedSystems { .. }));
+            let clicked = widgets::action_button(ui, label, style, can)
+                .on_disabled_hover_text("Save or discard the other changes first.")
+                .clicked();
             match step {
                 Step::FindFile { id, name } => {
                     if let Some(path) = crate::ui::picker::Dialog::new()
@@ -382,9 +407,10 @@ fn show_need(
         }
     });
     if matches!(need.step, Step::UseForNamedSystems { .. }) {
-        ui.weak(
-            "Each is used for the system it names; \u{201c}Review these lists\u{201d} shows which. No game is moved, renamed or changed, and Undo takes it back.",
-        );
+        ui.weak(format!(
+            "Each is used for the system it names; \u{201c}Review these lists\u{201d} shows which. {} No game is moved, renamed or changed, and Undo takes it back.",
+            then_checked(status.hold.as_ref())
+        ));
     }
     if let Step::RemoveOldEntries { folder, .. } = &need.step
         && state.removing.as_ref() == Some(folder)

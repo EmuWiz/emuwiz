@@ -3,7 +3,7 @@ use super::super::*;
 use super::{Fixture, rendered_text_contains};
 use crate::workflow_status_view::{Identification, StatusPart, StatusUi, show, show_details};
 use archivefs_core::dat::workflow_status::{
-    GameCounts, HoldReason, Overall, Step, Work, WorkKind, WorkflowStatus,
+    GameCounts, HoldReason, Need, Overall, Step, Work, WorkKind, WorkflowStatus,
 };
 
 fn draw(status: &WorkflowStatus) -> egui::FullOutput {
@@ -1059,4 +1059,37 @@ fn a_switched_off_catalogue_is_switched_on_and_an_unsaved_edit_stays() {
         ids: vec!["gone".into()],
     }));
     assert_eq!(page.status_said(), Some("It is not in your list any more."));
+}
+
+/// What follows the press is said as identification is now.
+#[test]
+fn using_them_all_says_when_their_games_are_checked() {
+    let page = Fixture::new().page();
+    let said = |hold: Option<HoldReason>| {
+        let mut status = page.workflow_status(counted());
+        status.hold = hold;
+        status.needs = vec![Need {
+            sentence: "2 catalogues wait.".into(),
+            step: Step::UseForNamedSystems {
+                choices: vec![
+                    ("a".into(), "GameBoy".into()),
+                    ("b".into(), "GameBoy".into()),
+                ],
+                others: false,
+            },
+            or: Some(Step::ChooseSystems),
+            needed: false,
+        }];
+        let drawn = draw(&status);
+        assert!(rendered_text_contains(&drawn, "Use all 2"));
+        ["by itself", "when you ask", "once you resume"]
+            .map(|words| rendered_text_contains(&drawn, words))
+    };
+    assert_eq!(said(None), [true, false, false]);
+    assert_eq!(
+        said(Some(HoldReason::OtherLibraryWork)),
+        [true, false, false]
+    );
+    assert_eq!(said(Some(HoldReason::SwitchedOff)), [false, true, false]);
+    assert_eq!(said(Some(HoldReason::PausedByYou)), [false, false, true]);
 }

@@ -1670,6 +1670,49 @@ fn using_and_undoing_all_never_write_over_a_list_changed_elsewhere() {
     }
 }
 
+/// A press in the status that saved nothing has no Undo beside it: that would
+/// take back what an earlier press did.
+#[test]
+fn a_press_that_saved_nothing_offers_no_undo_of_an_earlier_one() {
+    use archivefs_core::dat::workflow_status::Step;
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat"]);
+    let step = |ids: &[&str]| Step::UseForNamedSystems {
+        choices: ids
+            .iter()
+            .map(|id| (id.to_string(), "Game Boy".to_string()))
+            .collect(),
+        others: false,
+    };
+    assert!(page.take_status_step(&step(&["one", "two"])));
+    assert!(page.named_systems_just_used());
+    // Pressed again before the new count.
+    page.take_status_step(&step(&["one", "two"]));
+    let said = page.status_said().unwrap();
+    assert!(said.starts_with("Nothing was changed"), "{said}");
+    assert!(!page.named_systems_just_used());
+    // The way back of the first is where it always is.
+    let view = page.view().suggested;
+    assert_eq!((view.undo, view.said_above), (2, false));
+
+    // While other catalogue work runs, neither button does anything.
+    page.native_verification_busy = true;
+    page.take_status_step(&step(&["three"]));
+    assert_eq!(page.status_said(), Some(suggested::BUSY));
+    assert!(!page.named_systems_just_used());
+    page.undo_named_systems();
+    assert_eq!(page.status_said(), Some(suggested::BUSY));
+    assert_eq!(page.view().suggested.undo, 2);
+    page.native_verification_busy = false;
+
+    page.take_status_step(&step(&["three"]));
+    assert!(page.named_systems_just_used());
+    page.undo_named_systems();
+    assert!(!page.named_systems_just_used());
+    let saved = fixture.page().saved.clone();
+    assert!(saved.entries().iter().all(|entry| entry.platform.is_none()));
+}
+
 #[test]
 fn a_damaged_note_is_kept_and_said_once() {
     let fixture = Fixture::new();
