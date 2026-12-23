@@ -3238,6 +3238,12 @@ const NAMED_GAMES: usize = 5;
 /// game left as it is, with why. Held games are never in the first part.
 pub(super) fn undo_outlook_lines(found: &UndoSaveOutlook, will_change: &[String]) -> Vec<String> {
     let mut lines = Vec::new();
+    if found.in_flight > 0 {
+        lines.push(format!(
+            "EmuWiz was interrupted while it moved {}. Undo finishes that first.",
+            plural(found.in_flight, "file", "files")
+        ));
+    }
     for (game, saves) in found.games.iter().take(NAMED_GAMES) {
         lines.push(match saves {
             0 => format!("{game} gets its old name back."),
@@ -3260,9 +3266,11 @@ pub(super) fn undo_outlook_lines(found: &UndoSaveOutlook, will_change: &[String]
 }
 
 /// The confirm box's button: "Undo now", "Undo 4 of 5 games" when some are
-/// held back, or `None` when every game is (then only Check again).
+/// held back, or `None` when every game is (then only Check again). "Finish
+/// Undo" while a file is still in flight: that is settled whatever is held.
 pub(super) fn confirm_button(outlook: Option<&Result<UndoSaveOutlook, String>>) -> Option<String> {
     match outlook {
+        Some(Ok(found)) if found.in_flight > 0 => Some("Finish Undo".to_string()),
         Some(Ok(found)) if !found.held.is_empty() => {
             let total = found.games.len() + found.held.len();
             (!found.games.is_empty())

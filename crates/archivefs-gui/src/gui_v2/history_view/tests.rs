@@ -1531,6 +1531,20 @@ fn an_undo_preview_counts_only_the_games_that_go_back() {
         confirm_button(Some(&Ok(outlook(&[], &["Quest (USA).nes"])))),
         None
     );
+    // A file still in flight from an interrupted Undo: it can be finished,
+    // although every other game is held.
+    let started = UndoSaveOutlook {
+        in_flight: 1,
+        ..outlook(&[], &["Quest (USA).nes"])
+    };
+    assert_eq!(
+        confirm_button(Some(&Ok(started.clone()))).as_deref(),
+        Some("Finish Undo")
+    );
+    assert_eq!(
+        undo_outlook_lines(&started, &[])[0],
+        "EmuWiz was interrupted while it moved 1 file. Undo finishes that first."
+    );
     // Nothing held: the ordinary button.
     assert_eq!(
         confirm_button(Some(&Ok(outlook(&[("A.nes", 0)], &[])))).as_deref(),
