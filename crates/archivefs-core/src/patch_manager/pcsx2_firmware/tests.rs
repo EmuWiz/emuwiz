@@ -1433,7 +1433,8 @@ fn a_custom_folder_without_write_access_says_so_in_one_line() {
     let selection = selected(&profile, &evidence);
     let note = selection.read_only_note.clone().expect("a note");
     assert!(selection.explain().contains(&note), "the details carry it");
-    assert!(note.contains("cannot save console settings"), "{note}");
+    assert_eq!(note, super::PCSX2_READ_ONLY_FOLDER_WORDS);
+    assert!(note.contains("MEC or NVRAM") && note.contains("language and clock are not saved"));
     assert!(!note.contains('\n'));
     fs::remove_dir_all(root).unwrap();
 }
@@ -1845,4 +1846,92 @@ fn dot_dot_cannot_hide_a_share_from_the_gate() {
         Path::new("/mnt/nas/bios"),
         "the folded path starts at the share, so the gate treats it as remote"
     );
+}
+
+#[test]
+fn the_read_only_words_are_the_same_when_pcsx2_chooses_and_absent_with_write_access() {
+    let root = fixture_root("chooses-note");
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    let folder = root.join("shared-bios");
+    let (a, b) = (big_bios(5), big_bios(6));
+    write_bios(&folder, "a.bin", &a);
+    write_bios(&folder, "b.bin", &b);
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&profile_root);
+    let selection = selected(&profile, &[record_for("a", &a), record_for("b", &b)]);
+    assert!(selection.picks_itself, "{selection:?}");
+    let (_, details) = selection.choice_words().unwrap();
+    assert!(
+        details.contains(super::PCSX2_READ_ONLY_FOLDER_WORDS),
+        "{details}"
+    );
+    assert_eq!(details.matches("MEC or NVRAM").count(), 1);
+    // PCSX2's own folder is writable: no note.
+    let own_root = root.join("own/.var/app/net.pcsx2.PCSX2/config/PCSX2");
+    write_bios(&own_root.join("bios"), "a.bin", &a);
+    write_bios(&own_root.join("bios"), "b.bin", &b);
+    write_ini(&own_root, "[Filenames]\nBIOS = gone.bin\n");
+    let own = selected(
+        &profile_at(&own_root),
+        &[record_for("a", &a), record_for("b", &b)],
+    );
+    assert!(own.picks_itself && own.read_only_note.is_none());
+    let (_, own_details) = own.choice_words().unwrap();
+    assert!(!own_details.contains("MEC or NVRAM"), "{own_details}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn existing_read_write_access_never_becomes_a_read_only_argument() {
+    let root = fixture_root("rw-never-ro");
+    let (a, b) = (big_bios(5), big_bios(6));
+    let real = root.join("bios");
+    write_bios(&real, "a.bin", &a);
+    write_bios(&real, "b.bin", &b);
+    let folder = real.join("ps2");
+    fs::create_dir_all(&folder).unwrap();
+    symlink(real.join("a.bin"), folder.join("a.bin")).unwrap();
+    symlink(real.join("b.bin"), folder.join("b.bin")).unwrap();
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &[record_for("a", &a), record_for("b", &b)]);
+    // A writable PARENT of everything (the user-wide override, or a bigger
+    // grant) covers the folder and the files the links lead to.
+    let root_rw = fs::canonicalize(&root).unwrap();
+    let rw = move |path: &std::path::Path| {
+        if path.starts_with(&root_rw) || path.starts_with(&root) {
+            FlatpakAccess::ReadWrite
+        } else {
+            FlatpakAccess::None
+        }
+    };
+    assert_eq!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &rw),
+        Ok(Vec::new())
+    );
+    // Only what is NOT writable is granted, and only read-only: a link to a
+    // file outside the writable parent gives exactly that file.
+    let outside = fixture_root("rw-never-ro-outside");
+    write_bios(&outside, "c.bin", &big_bios(7));
+    symlink(outside.join("c.bin"), folder.join("c.bin")).unwrap();
+    let selection = answer(&profile, &[record_for("a", &a), record_for("b", &b)]);
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &rw).unwrap();
+    assert_eq!(
+        grants,
+        vec![fs::canonicalize(outside.join("c.bin")).unwrap()]
+    );
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(outside).unwrap();
 }

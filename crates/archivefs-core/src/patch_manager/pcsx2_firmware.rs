@@ -661,6 +661,9 @@ impl Pcsx2BiosSelection {
                 if self.link_folders == 1 { "" } else { "s" }
             ));
         }
+        if let Some(note) = &self.read_only_note {
+            details.push(note.clone());
+        }
         details.push("EmuWiz has not verified which BIOS PCSX2 will use.".to_string());
         Some((note, details.join(" ")))
     }
@@ -1353,6 +1356,10 @@ pub fn lexical_normal(path: &Path) -> PathBuf {
     out
 }
 
+/// What the player will see when PCSX2 may not write to its BIOS folder (the
+/// same words for a verified BIOS and for one PCSX2 chooses itself).
+pub const PCSX2_READ_ONLY_FOLDER_WORDS: &str = "PCSX2 can read this BIOS folder but not write to it. It may show an error about a MEC or NVRAM file when it starts; the game still runs, but language and clock are not saved.";
+
 /// One line for the details when the BIOS folder is outside PCSX2's own
 /// folder and the sandbox has no write access to it: PCSX2 can read the BIOS
 /// but cannot save its console settings (the `.nvm` and `.mec` files) there.
@@ -1376,11 +1383,7 @@ pub fn pcsx2_bios_read_only_note(
     {
         return None;
     }
-    Some(
-        "PCSX2 reads this BIOS folder but cannot write to it, so it cannot save console settings \
-         (language, clock) there; EmuWiz never changes your BIOS folder."
-            .to_string(),
-    )
+    Some(PCSX2_READ_ONLY_FOLDER_WORDS.to_string())
 }
 
 /// The files [`pcsx2_profile_bios_verification`] reads its answer from: the
