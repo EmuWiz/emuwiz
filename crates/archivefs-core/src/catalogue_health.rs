@@ -56,7 +56,8 @@ pub enum SavedChecks {
     NoSpace,
     /// The safety copy could not be made.
     NotCopied,
-    /// The library could not read or change them; they are as they were.
+    /// The library could not read or change all of them; the others are as they
+    /// were.
     NotUpdated,
 }
 
@@ -253,6 +254,11 @@ impl SourceRebindReview {
 
 /// Prefix of every refusal caused by a source that changed after review.
 pub const REBIND_REVIEW_AGAIN: &str = "the source changed since it was reviewed; review it again";
+
+/// Ends an error of a confirmation that had already carried saved checks over
+/// to the drive's new number; the number of games follows.
+pub const CHECKS_CARRIED_OVER: &str =
+    "Games whose saved checks were already carried over to the drive's new number: ";
 
 /// A nested mount root exactly as the scan walker saw it. Recording it as the
 /// accepted boundary requires the same mount to still be there.

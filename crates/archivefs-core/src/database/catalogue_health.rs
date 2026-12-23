@@ -1,5 +1,5 @@
 //! Coverage proofs and explicit presence-only reconciliation. No cleanup or relink.
-use super::checks_follow_drive::DriveRenumbered;
+use super::checks_follow_drive::Carried;
 use super::*;
 use crate::catalogue_health::{
     BoundRoot, CatalogueHealthReport, NestedBoundaryObservation, NestedState, REBIND_REVIEW_AGAIN,
@@ -689,32 +689,34 @@ impl Database {
         Ok((looked, found))
     }
 
+    /// Before the confirmation: see [`super::checks_follow_drive`].
+    pub(crate) fn carry_saved_checks(&mut self, review: &SourceRebindReview) -> Carried {
+        super::checks_follow_drive::carry(self, review)
+    }
+
+    /// After it.
+    pub(crate) fn finish_saved_checks(&self, source: i64, checks: SavedChecks) {
+        super::checks_follow_drive::finish(&self.path, source, checks);
+    }
+
     /// Commits a reviewed rebind. Every part of the review is checked again
     /// inside one immediate transaction: the source is still configured at the
     /// same path, its accepted generation and recorded binding are exactly what
     /// was reviewed, and the folder is still on the reviewed storage. Anything
     /// else refuses with [`REBIND_REVIEW_AGAIN`].
     ///
-    /// Writes only `source_scan_bindings`, and in the saved checks of a proven
-    /// drive its new number. It never edits archives, observations, coverage or
-    /// Missing evidence, and it records no scan: a new complete scan is still required before anything can be marked Missing.
+    /// Writes only `source_scan_bindings`. It never edits archives, identity,
+    /// observations, coverage or Missing evidence, and it records no scan: a new
+    /// complete scan is still required before anything can be marked Missing.
+    ///
+    /// [`crate::rebind_source_after_review_at`] also keeps the saved checks of a
+    /// proven drive.
     pub fn confirm_source_rebind(&mut self, review: &SourceRebindReview) -> Result<()> {
-        self.confirm_reviewed_storage(review).map(|_| ())
-    }
-
-    /// [`Self::confirm_source_rebind`], and what became of the saved checks of
-    /// the folder's games when its drive has another number (see
-    /// [`super::checks_follow_drive`]). Never fails for the checks' sake.
-    pub(crate) fn confirm_reviewed_storage(
-        &mut self,
-        review: &SourceRebindReview,
-    ) -> Result<SavedChecks> {
         let stale = || ArchiveFsError::Database(REBIND_REVIEW_AGAIN.into());
         if SourceRootBinding::inspect(&review.path).as_ref() != Some(&review.current) {
             return Err(stale());
         }
-        let library = self.path.clone();
-        let mut tx = self
+        let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| db_error("begin reviewed source rebind", e))?;
@@ -775,34 +777,8 @@ impl Database {
         {
             return Err(stale());
         }
-        let checks = {
-            let checks = tx
-                .savepoint()
-                .map_err(|e| db_error("begin keeping the saved checks", e))?;
-            let kept = DriveRenumbered::find(
-                &checks,
-                review.source_id,
-                &review.path,
-                review.recorded.as_ref(),
-                &review.current,
-            )
-            .and_then(|drive| {
-                drive.map_or(Ok(SavedChecks::None), |drive| drive.keep(&checks, &library))
-            });
-            match kept {
-                Ok(kept) => {
-                    checks
-                        .commit()
-                        .map_err(|e| db_error("keep the saved checks", e))?;
-                    kept
-                }
-                // Dropping the savepoint takes back what was changed in it.
-                Err(_) => SavedChecks::NotUpdated,
-            }
-        };
         tx.commit()
-            .map_err(|e| db_error("commit reviewed source rebind", e))?;
-        Ok(checks)
+            .map_err(|e| db_error("commit reviewed source rebind", e))
     }
 
     /// Source-level catalogue state for every configured, active source, from

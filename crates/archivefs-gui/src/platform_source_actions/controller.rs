@@ -636,6 +636,8 @@ impl ArchiveFsApp {
                     succeeded: false,
                     message: if gamer_add_failed {
                         GAMER_ADD_GAMES_FAILURE_MESSAGE.to_string()
+                    } else if matches!(action, SourceAction::Rebind { .. }) && busy.is_none() {
+                        crate::catalogue_health_ui::rebind_refusal_text(&message)
                     } else {
                         busy.clone().unwrap_or_else(|| message.clone())
                     },
@@ -1177,8 +1179,8 @@ fn saved_checks_text(checks: archivefs_core::catalogue_health::SavedChecks) -> S
         SavedChecks::NotCopied => "EmuWiz could not make a safety copy of the saved checks, so \
                                    its games are checked again. "
             .into(),
-        SavedChecks::NotUpdated => "EmuWiz could not update the saved checks, so its games are \
-                                    checked again. "
+        SavedChecks::NotUpdated => "EmuWiz could not update all of the saved checks, so some \
+                                    of its games are checked again. "
             .into(),
     }
 }
