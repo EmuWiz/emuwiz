@@ -47,7 +47,7 @@ use super::pcsx2_local::{
 };
 use bounded::BoundedGate;
 
-mod bounded;
+pub(crate) mod bounded;
 mod flatpak_access;
 pub use flatpak_access::{
     FlatpakAccess, flatpak_access_checker, flatpak_app_id_of, flatpak_existing_access,
@@ -273,8 +273,16 @@ const MARKER_LOOK_LIMIT: usize = 16;
 /// BIOS folder 77 of 79 BIOS-sized files have it within the first 32 KiB, none
 /// only further in. A real BIOS is found at once; only a file that is not a BIOS
 /// is read to the end.
-fn has_ps2_bios_marker(path: &Path) -> bool {
-    use std::io::{BufReader, Read};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BiosMarker {
+    Found,
+    Absent,
+    /// The file could not be opened or read: nothing is known about it.
+    Unreadable,
+}
+
+fn has_ps2_bios_marker(path: &Path) -> BiosMarker {
+    use std::io::{BufReader, ErrorKind, Read};
     use std::os::unix::fs::OpenOptionsExt;
     const RESET: &[u8; 10] = b"RESET\0\0\0\0\0";
     const ROMVER: &[u8; 10] = b"ROMVER\0\0\0\0";
@@ -283,14 +291,20 @@ fn has_ps2_bios_marker(path: &Path) -> bool {
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
     else {
-        return false;
+        return BiosMarker::Unreadable;
     };
     let mut reader = BufReader::with_capacity(64 * 1024, file.take(PCSX2_MAX_BIOS_BYTES));
     let mut entry = [0u8; 16];
+    // A file that ends is simply not a BIOS; any other failure is unknown.
+    let mut next = |entry: &mut [u8; 16]| match reader.read_exact(entry) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Err(BiosMarker::Absent),
+        Err(_) => Err(BiosMarker::Unreadable),
+    };
     let mut found_reset = false;
     for _ in 0..512 * 1024 {
-        if reader.read_exact(&mut entry).is_err() {
-            return false;
+        if let Err(result) = next(&mut entry) {
+            return result;
         }
         if &entry[..10] == RESET {
             found_reset = true;
@@ -298,18 +312,18 @@ fn has_ps2_bios_marker(path: &Path) -> bool {
         }
     }
     if !found_reset {
-        return false;
+        return BiosMarker::Absent;
     }
     // The entries from RESET on, until one with an empty name.
     loop {
         if entry[0] == 0 {
-            return false;
+            return BiosMarker::Absent;
         }
         if &entry[..10] == ROMVER {
-            return true;
+            return BiosMarker::Found;
         }
-        if reader.read_exact(&mut entry).is_err() {
-            return false;
+        if let Err(result) = next(&mut entry) {
+            return result;
         }
     }
 }
@@ -383,9 +397,17 @@ fn fallback_choice_inner(
     // Right size, but is it a BIOS? The first few are looked at; the first with
     // the PS2 BIOS marker is enough to say PCSX2 can pick one.
     let looked_at = candidates.len().min(MARKER_LOOK_LIMIT);
-    let confirmed = candidates[..looked_at]
+    let marks: Vec<BiosMarker> = candidates[..looked_at]
         .iter()
-        .any(|candidate| has_ps2_bios_marker(candidate));
+        .map(|candidate| has_ps2_bios_marker(candidate))
+        .collect();
+    let confirmed = marks.contains(&BiosMarker::Found);
+    if !confirmed && marks.contains(&BiosMarker::Unreadable) {
+        // Not "no BIOS": a file that could not be read says nothing.
+        return Pcsx2BiosVerificationOutcome::Unreadable {
+            detail: "a file in the BIOS folder could not be read, so EmuWiz could not check whether it is a BIOS".into(),
+        };
+    }
     if !confirmed && !candidates.is_empty() {
         if candidates.len() <= MARKER_LOOK_LIMIT {
             // Every one of them was looked at: none is a BIOS.

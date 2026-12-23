@@ -1265,20 +1265,11 @@ fn a_bios_folder_that_does_not_answer_gives_up_instead_of_waiting() {
     // A FIFO as the folder's file would block a plain open; the folder itself
     // is local here, so this checks the contract the gate gives: a look that
     // returns `None` becomes `Unreadable`, never a hang.
-    use crate::bounded_paths::PathGate;
-    use crate::repair::duplicate_storage::StorageMap;
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
-    let table =
-        "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /net-bios-hang-test rw - nfs4 server:/x rw\n";
     let gate = super::bounded::BoundedGate::with_limits(
-        PathGate::with(
-            StorageMap::from_mountinfo(table),
-            Duration::from_millis(100),
-            Duration::from_secs(5),
-        ),
-        Duration::from_secs(5),
-        Duration::from_secs(10),
+        Duration::from_millis(300),
+        Duration::from_secs(1),
     );
     let (_keep, held) = channel::<()>();
     let started = Instant::now();
@@ -2297,7 +2288,6 @@ fn a_healthy_bios_is_answered_and_offered_while_three_permission_places_hang() {
     // Every permission-rule question goes to three places that never answer.
     let dead = BoundedGate::with_limits_for(
         Class::Probe,
-        crate::bounded_paths::PathGate::new(),
         std::time::Duration::from_millis(100),
         std::time::Duration::from_millis(400),
     );
@@ -2366,7 +2356,7 @@ fn the_bios_marker_follows_pcsx2s_own_table_walk() {
     };
     let check = |name: &str, bytes: Vec<u8>| {
         let path = write_bios(&root, name, &bytes);
-        super::has_ps2_bios_marker(&path)
+        super::has_ps2_bios_marker(&path) == super::BiosMarker::Found
     };
     // RESET far in (the owner's real files have it at 10112 at most) still counts.
     assert!(check(
@@ -2384,5 +2374,33 @@ fn the_bios_marker_follows_pcsx2s_own_table_walk() {
     text[5..11].copy_from_slice(b"ROMDIR");
     text[40..46].copy_from_slice(b"ROMVER");
     assert!(!check("text.bin", text));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_unknown_not_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = fixture_root("marker-unreadable");
+    let path = write_bios(&root, "locked.bin", &big_bios(1));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    // (A superuser can read it anyway; then it is simply found.)
+    let readable = fs::File::open(&path).is_ok();
+    let marker = super::has_ps2_bios_marker(&path);
+    if readable {
+        assert_eq!(marker, super::BiosMarker::Found);
+    } else {
+        assert_eq!(marker, super::BiosMarker::Unreadable);
+        let selection =
+            select_in_folder_with(&super::bounded::BoundedGate::new(), &root, None, &[]);
+        assert!(
+            matches!(
+                selection.outcome,
+                Pcsx2BiosVerificationOutcome::Unreadable { .. }
+            ),
+            "{:?}",
+            selection.outcome
+        );
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     fs::remove_dir_all(root).unwrap();
 }

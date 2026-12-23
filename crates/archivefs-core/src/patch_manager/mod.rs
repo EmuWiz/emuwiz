@@ -902,11 +902,11 @@ pub use pcsx2::{
 pub use pcsx2_firmware::{
     FlatpakAccess, PCSX2_CHOOSES_WORDS, Pcsx2BiosAnswer, Pcsx2BiosFinding, Pcsx2BiosSelection,
     Pcsx2BiosVerificationOutcome, Pcsx2GameInspectionWithFirmware, Pcsx2VerifiedBios,
-    flatpak_app_id_of, flatpak_existing_access, flatpak_own_folder,
-    inspect_pcsx2_game_with_firmware_evidence, lexical_normal, pcsx2_bios_read_grants,
-    pcsx2_bios_read_only_note, pcsx2_profile_bios_answer, pcsx2_profile_bios_inputs,
-    pcsx2_profile_bios_selection, pcsx2_profile_bios_verification, resolve_pcsx2_bios,
-    select_pcsx2_bios,
+    bounded::BoundedGate as BoundedPathGate, flatpak_app_id_of, flatpak_existing_access,
+    flatpak_own_folder, inspect_pcsx2_game_with_firmware_evidence, lexical_normal,
+    pcsx2_bios_read_grants, pcsx2_bios_read_only_note, pcsx2_profile_bios_answer,
+    pcsx2_profile_bios_inputs, pcsx2_profile_bios_selection, pcsx2_profile_bios_verification,
+    resolve_pcsx2_bios, select_pcsx2_bios,
 };
 pub use pcsx2_identity::{
     Pcsx2GameIdentity, Pcsx2IdentityState, Pcsx2ProfileChoiceError, confirmed_pcsx2_profile,

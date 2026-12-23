@@ -107,6 +107,11 @@ impl LaunchInputMemo {
         self.frozen.set(Some(at));
     }
 
+    /// What the card last drew for this game, without building anything.
+    pub(super) fn last(&self) -> Option<Rc<LaunchReadinessInput>> {
+        self.entry.borrow().as_ref().map(|e| Rc::clone(&e.input))
+    }
+
     /// The input to draw. `key` is `None` when nothing may be reused (the
     /// evidence or an emulator scan is unfinished); `build` then runs every
     /// time, exactly as before this memo existed.

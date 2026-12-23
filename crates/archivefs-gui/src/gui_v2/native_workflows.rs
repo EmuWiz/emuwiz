@@ -2296,6 +2296,11 @@ impl NativeWorkflows {
         if let Some(outcome) = self.source_gate(asked) {
             return outcome;
         }
+        // What the card showed about the BIOS at the press, before the fresh answer.
+        let shown_firmware = self
+            .launch_input_memo
+            .last()
+            .and_then(|shown| launch_readiness_page::pcsx2_firmware_shown(&shown));
         let (input, firmware) = self.play_input(asked);
         self.waiting_for_bios = false;
         self.waiting_for_arcade_check = false;
@@ -2323,7 +2328,8 @@ impl NativeWorkflows {
                 self.play_asked = None;
                 PlayOutcome::Blocked
             }
-            GamerPlayAction::Launch(request) => {
+            GamerPlayAction::Launch(mut request) => {
+                launch_readiness_page::keep_shown_firmware(&mut request, shown_firmware);
                 // The save beside the game moved on: the person chooses first.
                 let context = self.context.clone();
                 if !self.save_choice_clear(&context, game_id, asked, &request) {

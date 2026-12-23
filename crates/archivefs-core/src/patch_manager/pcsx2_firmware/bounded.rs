@@ -1,7 +1,8 @@
 //! A path gate whose every look has a time limit, local or remote.
 //!
-//! [`PathGate`] judges a path by its WRITTEN text: a local-looking path that is
-//! a link to a hung mount would be looked at inline, without any limit. Every
+//! A path's text cannot say whether it leads to a hung mount (a local-looking
+//! link may), and a share that needs time to wake would be given up on too soon
+//! by a shorter wait. Every
 //! look made here runs on its own thread and is waited for only so long; the
 //! whole answer has one budget, so a dead place costs its wait once, never once
 //! per file. A look that does not answer gives `None` (it says nothing about
@@ -13,8 +14,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-use crate::bounded_paths::PathGate;
 
 /// What a look is about. The BIOS itself and the places only the permission
 /// rules mention (a folder named in an override, a linked Documents) have their
@@ -53,31 +52,45 @@ fn stuck<R>(f: impl FnOnce(&mut HashSet<(Class, PathBuf)>) -> R) -> R {
 
 pub struct BoundedGate {
     class: Class,
-    gate: PathGate,
     look: Duration,
     budget: Duration,
     spent: Mutex<Duration>,
 }
 
+/// Ends a look's stuck listing however the look ends: by its answer, by
+/// returning, or by a panic.
+struct LookEnded {
+    key: (Class, PathBuf),
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for LookEnded {
+    fn drop(&mut self) {
+        stuck(|places| {
+            self.done.store(true, Ordering::SeqCst);
+            places.remove(&self.key);
+        });
+    }
+}
+
 impl BoundedGate {
     /// For the BIOS folder and what its links lead to.
     pub fn new() -> Self {
-        Self::with_limits(PathGate::new(), BIOS_LOOK_LIMIT, BIOS_TOTAL_BUDGET)
+        Self::with_limits_for(Class::Bios, BIOS_LOOK_LIMIT, BIOS_TOTAL_BUDGET)
     }
 
     /// For places only the permission rules mention.
     pub fn for_entries() -> Self {
-        Self::with_limits_for(Class::Entries, PathGate::new(), LOOK_LIMIT, TOTAL_BUDGET)
+        Self::with_limits_for(Class::Entries, LOOK_LIMIT, TOTAL_BUDGET)
     }
 
-    pub fn with_limits(gate: PathGate, look: Duration, budget: Duration) -> Self {
-        Self::with_limits_for(Class::Bios, gate, look, budget)
+    pub fn with_limits(look: Duration, budget: Duration) -> Self {
+        Self::with_limits_for(Class::Bios, look, budget)
     }
 
-    pub fn with_limits_for(class: Class, gate: PathGate, look: Duration, budget: Duration) -> Self {
+    pub fn with_limits_for(class: Class, look: Duration, budget: Duration) -> Self {
         Self {
             class,
-            gate,
             look,
             budget,
             spent: Mutex::new(Duration::ZERO),
@@ -86,6 +99,8 @@ impl BoundedGate {
 
     /// The answer of `look`, or `None` when it did not answer in time (or the
     /// budget of this answer is used up, in which case it is not even started).
+    /// The wait is this gate's own, local or remote alike: a share that needs
+    /// time to wake is given the same time as a local disk.
     pub fn ask<T: Send + 'static>(
         &self,
         path: &Path,
@@ -93,8 +108,12 @@ impl BoundedGate {
     ) -> Option<T> {
         let key = (self.class, path.to_path_buf());
         let class = self.class;
+        // The BIOS folder itself is never refused because other places are
+        // stuck; the cap of stuck looks protects against the other classes.
         if stuck(|places| {
-            places.contains(&key) || places.iter().filter(|(c, _)| *c == class).count() >= MAX_STUCK
+            places.contains(&key)
+                || (class != Class::Bios
+                    && places.iter().filter(|(c, _)| *c == class).count() >= MAX_STUCK)
         }) {
             return None;
         }
@@ -108,23 +127,19 @@ impl BoundedGate {
         };
         let started = Instant::now();
         let done = Arc::new(AtomicBool::new(false));
-        let (thread_done, thread_key) = (done.clone(), key.clone());
-        let answer = self
-            .gate
-            .ask(path, move || {
-                let (sender, receiver) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let _ = sender.send(look());
-                    stuck(|places| {
-                        thread_done.store(true, Ordering::SeqCst);
-                        places.remove(&thread_key);
-                    });
-                });
-                receiver.recv_timeout(allowed).ok()
-            })
-            .flatten();
+        let ended = LookEnded {
+            key: key.clone(),
+            done: done.clone(),
+        };
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ended = ended;
+            let _ = sender.send(look());
+        });
+        let answer = receiver.recv_timeout(allowed).ok();
         if answer.is_none() {
-            // Remembered as stuck, unless the look ended in the meantime.
+            // Listed as stuck only when its look really was started and has
+            // not ended; the look's own guard removes it, even after a panic.
             stuck(|places| {
                 if !done.load(Ordering::SeqCst) {
                     places.insert(key);
@@ -145,15 +160,11 @@ mod tests {
 
     #[test]
     fn a_look_that_never_answers_is_given_up_and_the_budget_is_shared() {
-        let gate = BoundedGate::with_limits(
-            PathGate::new(),
-            Duration::from_millis(150),
-            Duration::from_millis(300),
-        );
+        let gate = BoundedGate::with_limits(Duration::from_millis(150), Duration::from_millis(300));
         let started = Instant::now();
         // A local-looking path whose look hangs (as a link to a dead mount would).
-        for _ in 0..2 {
-            let answer = gate.ask(Path::new("/mnt/t/hung"), || {
+        for place in ["/mnt/t/hung-one", "/mnt/t/hung-two"] {
+            let answer = gate.ask(Path::new(place), || {
                 std::thread::sleep(Duration::from_secs(5));
                 1u8
             });
@@ -181,11 +192,7 @@ mod tests {
         let place = Path::new("/mnt/t/hung-place-for-the-200-answers");
         let begun = Instant::now();
         for _ in 0..200 {
-            let gate = BoundedGate::with_limits(
-                PathGate::new(),
-                Duration::from_millis(50),
-                Duration::from_secs(1),
-            );
+            let gate = BoundedGate::with_limits(Duration::from_millis(50), Duration::from_secs(1));
             let count = started.clone();
             let answer = gate.ask(place, move || {
                 count.fetch_add(1, Ordering::SeqCst);
@@ -207,7 +214,6 @@ mod tests {
         // Fill the stuck list of another class to its limit.
         let other = BoundedGate::with_limits_for(
             Class::Probe,
-            PathGate::new(),
             Duration::from_millis(20),
             Duration::from_secs(5),
         );
@@ -226,11 +232,7 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_millis(15));
         // ...but a healthy BIOS folder is still looked at and answers.
-        let bios = BoundedGate::with_limits(
-            PathGate::new(),
-            Duration::from_secs(1),
-            Duration::from_secs(2),
-        );
+        let bios = BoundedGate::with_limits(Duration::from_secs(1), Duration::from_secs(2));
         assert_eq!(bios.ask(Path::new("/mnt/t/healthy-bios"), || 7u8), Some(7));
     }
 
@@ -238,11 +240,7 @@ mod tests {
     fn a_slow_but_healthy_drive_still_gives_its_answer() {
         // A drive that needs a moment to wake up: the look takes longer than a
         // quick one but ends inside the limit, and its answer is the answer.
-        let gate = BoundedGate::with_limits(
-            PathGate::new(),
-            Duration::from_secs(3),
-            Duration::from_secs(6),
-        );
+        let gate = BoundedGate::with_limits(Duration::from_secs(3), Duration::from_secs(6));
         let answer = gate.ask(Path::new("/mnt/t/waking-drive"), || {
             std::thread::sleep(Duration::from_millis(400));
             9u8
@@ -251,12 +249,62 @@ mod tests {
     }
 
     #[test]
-    fn a_look_that_answers_gives_its_answer_and_costs_no_budget() {
-        let gate = BoundedGate::with_limits(
-            PathGate::new(),
-            Duration::from_millis(200),
-            Duration::from_millis(200),
+    fn a_remote_looking_place_that_needs_a_while_is_waited_for_not_given_up_at_3_seconds() {
+        let gate = BoundedGate::with_limits(Duration::from_secs(10), Duration::from_secs(20));
+        let answer = gate.ask(Path::new("/net-nas/bios-wake"), || {
+            std::thread::sleep(Duration::from_millis(3300));
+            5u8
+        });
+        assert_eq!(answer, Some(5));
+        // And asked again, it answers again: it was never listed as stuck.
+        assert_eq!(gate.ask(Path::new("/net-nas/bios-wake"), || 6u8), Some(6));
+    }
+
+    #[test]
+    fn a_place_that_answers_late_is_not_refused_afterwards() {
+        let gate = BoundedGate::with_limits(Duration::from_millis(100), Duration::from_secs(5));
+        assert_eq!(
+            gate.ask(Path::new("/mnt/t/late-answer"), || {
+                std::thread::sleep(Duration::from_millis(400));
+                1u8
+            }),
+            None
         );
+        // Listed while its look runs, refused at once...
+        assert_eq!(gate.ask(Path::new("/mnt/t/late-answer"), || 2u8), None);
+        std::thread::sleep(Duration::from_millis(600));
+        // ...and answered again once the look has ended.
+        assert_eq!(gate.ask(Path::new("/mnt/t/late-answer"), || 3u8), Some(3));
+    }
+
+    #[test]
+    fn a_look_that_panics_is_not_listed_as_stuck() {
+        let gate = BoundedGate::with_limits(Duration::from_secs(2), Duration::from_secs(5));
+        let place = Path::new("/mnt/t/panicking-look");
+        assert_eq!(
+            gate.ask(place, || -> u8 { panic!("a look that fails") }),
+            None
+        );
+        assert_eq!(gate.ask(place, || 4u8), Some(4));
+    }
+
+    #[test]
+    fn the_bios_folder_is_looked_at_even_when_eight_other_looks_are_stuck() {
+        let gate = BoundedGate::with_limits(Duration::from_millis(10), Duration::from_secs(5));
+        for n in 0..MAX_STUCK + 2 {
+            let place = PathBuf::from(format!("/mnt/t/bios-class-stuck-{n}"));
+            let _ = gate.ask(&place, || std::thread::sleep(Duration::from_secs(3)));
+        }
+        let fresh = BoundedGate::with_limits(Duration::from_secs(1), Duration::from_secs(2));
+        assert_eq!(
+            fresh.ask(Path::new("/mnt/t/the-bios-folder"), || 8u8),
+            Some(8)
+        );
+    }
+
+    #[test]
+    fn a_look_that_answers_gives_its_answer_and_costs_no_budget() {
+        let gate = BoundedGate::with_limits(Duration::from_millis(200), Duration::from_millis(200));
         for n in 0..5u8 {
             assert_eq!(gate.ask(Path::new("/mnt/t/ok"), move || n), Some(n));
         }

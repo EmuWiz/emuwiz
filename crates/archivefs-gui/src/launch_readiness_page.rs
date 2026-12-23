@@ -1166,6 +1166,31 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
     action
 }
 
+/// What the PS2 card showed about the BIOS when Play was pressed: `Some` only
+/// when it offered a PCSX2 start. A start built after the press must not turn
+/// a verified BIOS into "PCSX2 chooses" without the person being asked.
+pub(crate) fn pcsx2_firmware_shown(input: &LaunchReadinessInput) -> Option<Pcsx2ExpectedFirmware> {
+    match gamer_play_action(input) {
+        GamerPlayAction::Launch(request) => match &*request {
+            TypedLaunchRequest::Pcsx2(request, _) => Some(request.expected_firmware),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Keeps what the card showed: a verified BIOS stays "verified" in the request.
+pub(crate) fn keep_shown_firmware(
+    request: &mut TypedLaunchRequest,
+    shown: Option<Pcsx2ExpectedFirmware>,
+) {
+    if let (TypedLaunchRequest::Pcsx2(request, _), Some(Pcsx2ExpectedFirmware::Verified)) =
+        (request, shown)
+    {
+        request.expected_firmware = Pcsx2ExpectedFirmware::Verified;
+    }
+}
+
 fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
     // Atari ST: a single, fully preflighted Hatari profile launches through
     // the isolated disposable session (see `hatari`).
