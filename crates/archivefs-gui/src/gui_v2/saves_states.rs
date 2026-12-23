@@ -1524,7 +1524,7 @@ fn icon_button(ui: &mut egui::Ui, icon: NavIcon, label: &str, primary: bool) -> 
 
 /// A small square icon button; the name is its hover text.
 fn icon_only_button(ui: &mut egui::Ui, icon: NavIcon, hover: &str) -> egui::Response {
-    use crate::ui::{page_kit, theme::blue};
+    use crate::ui::theme::blue;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
     let fill = if response.hovered() {
         blue::BORDER_STRONG
