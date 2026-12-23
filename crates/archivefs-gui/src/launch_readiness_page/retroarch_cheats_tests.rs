@@ -1116,16 +1116,6 @@ fn a_plain_play_uses_exactly_the_cheats_switched_on_in_the_file_emuwiz_wrote() {
         }
         other => panic!("{other:?}"),
     }
-    // Nothing switched on: an ordinary Play with nothing to say.
-    let off = world.cheat_file(CHT);
-    assert!(matches!(
-        offer_from(&world.request, WrittenCht::Ours(off.clone())),
-        Offer::Nothing
-    ));
-    assert!(matches!(
-        offer_from(&world.request, WrittenCht::None),
-        Offer::Nothing
-    ));
     // A changed file with a cheat on is not used, and says so; with none on it is silent.
     let changed = |file: &Path| {
         WrittenCht::Unusable {
@@ -1137,6 +1127,16 @@ fn a_plain_play_uses_exactly_the_cheats_switched_on_in_the_file_emuwiz_wrote() {
         Offer::Ordinary(why) => assert!(why.contains("changed since EmuWiz wrote it"), "{why}"),
         other => panic!("{other:?}"),
     }
+    // Nothing switched on: an ordinary Play with nothing to say.
+    let off = world.cheat_file(CHT);
+    assert!(matches!(
+        offer_from(&world.request, WrittenCht::Ours(off.clone())),
+        Offer::Nothing
+    ));
+    assert!(matches!(
+        offer_from(&world.request, WrittenCht::None),
+        Offer::Nothing
+    ));
     assert!(matches!(
         offer_from(&world.request, changed(&off)),
         Offer::Nothing
