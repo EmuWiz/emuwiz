@@ -83,7 +83,7 @@ pub(crate) struct EmulatorReadinessState {
     /// reused while its files are unchanged and verified again off the
     /// interface thread; see `firmware_answers::FirmwareAnswerCache`.
     pub(crate) pcsx2_bios_cache: crate::emulator_setup::firmware_answers::FirmwareAnswerCache<
-        archivefs_core::patch_manager::Pcsx2BiosVerification,
+        archivefs_core::patch_manager::Pcsx2BiosAnswer,
     >,
     pub(crate) flycast_bios_cache: crate::emulator_setup::firmware_answers::FirmwareAnswerCache<
         archivefs_core::patch_manager::FlycastSystemFileState,

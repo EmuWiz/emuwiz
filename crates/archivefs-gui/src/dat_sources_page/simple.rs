@@ -233,7 +233,8 @@ pub(crate) fn arcade_setup_state(view: &DatSourcesPageView) -> ArcadeSetupState 
     let verified: Vec<_> = view
         .rows
         .iter()
-        .filter(|row| row.arcade_verification.is_some() && row_ready(row))
+        // The label is only given to a file that is there as it was checked.
+        .filter(|row| row.arcade_verification.is_some() && row_metadata_ready(row))
         .collect();
     if verified
         .iter()

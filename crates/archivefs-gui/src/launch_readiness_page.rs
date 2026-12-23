@@ -1762,6 +1762,32 @@ pub(crate) struct XeniaLaunchContext {
     pub(crate) verified_xex_media_id: Option<String>,
 }
 
+/// FS-UAE plays a WHDLoad game from a private copy that is deleted when it
+/// closes, and everything the game saved with it. Said before the start.
+pub(crate) const WHDLOAD_SAVES_NOT_KEPT: &str =
+    "Saves made inside this game aren't kept after you close it yet.";
+
+impl AmigaWHDLoadLaunchContext {
+    /// Whether `target` starts a WHDLoad game that way. Disk games have
+    /// starts of their own and are not meant.
+    pub(crate) fn loses_saves(&self, target: &LaunchTarget) -> bool {
+        let LaunchTarget::Standalone {
+            adapter_id,
+            profile_id,
+            ..
+        } = target
+        else {
+            return false;
+        };
+        self.requests.iter().any(|(adapter, profile, request)| {
+            adapter == adapter_id
+                && profile == profile_id
+                && request.profile.emulator
+                    == archivefs_core::patch_manager::AmigaEmulatorKind::FsUae
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AmigaWHDLoadLaunchContext {
     pub(crate) requests: Vec<(String, String, WHDLoadLaunchInput)>,
@@ -1893,7 +1919,7 @@ impl AmigaWHDLoadLaunchState {
             };
             let result = preflight_and_launch_amiga_whdload(&plan)
                 .map(AmigaWHDLoadProcess::Running)
-                .map_err(|error: AmigaWHDLoadLaunchError| format!("{error:?}"));
+                .map_err(|error: AmigaWHDLoadLaunchError| error.detail);
             let _ = sender.send(result);
         });
         self.tracked = Some((path, adapter, AmigaWHDLoadStage::Starting(receiver)));
@@ -2955,6 +2981,9 @@ pub(crate) struct Pcsx2LaunchContext {
     /// executable CRC when no serial was verified) - see
     /// [`pcsx2_launch_request`].
     pub(crate) verified_ps2_serial: Option<String>,
+    /// Per profile id, when PCSX2 will choose a BIOS itself: the short note
+    /// for Game Details and the details behind "Readiness details".
+    pub(crate) choice_notes: std::collections::HashMap<String, (String, String)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -4847,13 +4876,27 @@ fn pcsx2_launch_request(
         return None;
     }
     let verified_ps2_serial = context.verified_ps2_serial.clone()?;
-    if candidate.readiness != LaunchReadiness::Ready {
-        return None;
+    // Verified BIOS and a clean candidate, or PCSX2 choosing a BIOS itself:
+    // then the one note is exactly that, never a verified BIOS.
+    let chooses = candidate.readiness == LaunchReadiness::ReadyWithWarnings
+        && candidate.firmware == FirmwareReadiness::EmulatorChooses
+        && !candidate.warnings.is_empty()
+        && candidate
+            .warnings
+            .iter()
+            .all(|warning| warning.kind == LaunchWarningKind::Pcsx2ChoosesBios);
+    if !chooses {
+        if candidate.readiness != LaunchReadiness::Ready {
+            return None;
+        }
+        if candidate.firmware != FirmwareReadiness::Verified {
+            return None;
+        }
+        if !candidate.warnings.is_empty() {
+            return None;
+        }
     }
-    if candidate.firmware != FirmwareReadiness::Verified {
-        return None;
-    }
-    if !candidate.blockers.is_empty() || !candidate.warnings.is_empty() {
+    if !candidate.blockers.is_empty() {
         return None;
     }
     if candidate.content.requires_mount {
@@ -6457,6 +6500,12 @@ fn firmware_summary(firmware: FirmwareReadiness, blockers: &[LaunchBlocker]) -> 
             status: "Firmware state unknown",
             description: "EmuWiz could not determine whether the required firmware is ready.",
             tone: widgets::StatusTone::Pending,
+            show_doctor_action: true,
+        },
+        FirmwareReadiness::EmulatorChooses => FirmwareSummary {
+            status: "PCSX2 chooses the BIOS",
+            description: "PCSX2 will choose a BIOS itself. EmuWiz has not verified which.",
+            tone: widgets::StatusTone::Warning,
             show_doctor_action: true,
         },
         FirmwareReadiness::NotRequired => FirmwareSummary {
@@ -8884,7 +8933,7 @@ fn show_amiga_whdload_launch_action(
         Some(request.profile.emulator),
     );
     if request.profile.emulator == archivefs_core::patch_manager::AmigaEmulatorKind::FsUae {
-        ui.small("Disposable WHDLoad session: new saves are discarded after exit.");
+        ui.small(WHDLOAD_SAVES_NOT_KEPT);
     }
     let same_request = state.tracked.as_ref().is_some_and(|(path, adapter, _)| {
         let request_path = request

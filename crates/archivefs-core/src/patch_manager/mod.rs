@@ -900,9 +900,13 @@ pub use pcsx2::{
     Pcsx2InstallationCandidate, ReadOnlyFilesystem, ReadOnlyPcsx2Adapter,
 };
 pub use pcsx2_firmware::{
+    FlatpakAccess, PCSX2_CHOOSES_WORDS, Pcsx2BiosAnswer, Pcsx2BiosFinding, Pcsx2BiosSelection,
     Pcsx2BiosVerificationOutcome, Pcsx2GameInspectionWithFirmware, Pcsx2VerifiedBios,
-    inspect_pcsx2_game_with_firmware_evidence, pcsx2_profile_bios_inputs,
-    pcsx2_profile_bios_verification, resolve_pcsx2_bios,
+    flatpak_app_id_of, flatpak_existing_access, flatpak_own_folder,
+    inspect_pcsx2_game_with_firmware_evidence, lexical_normal, pcsx2_bios_read_grants,
+    pcsx2_bios_read_only_note, pcsx2_profile_bios_answer, pcsx2_profile_bios_inputs,
+    pcsx2_profile_bios_selection, pcsx2_profile_bios_verification, resolve_pcsx2_bios,
+    select_pcsx2_bios,
 };
 pub use pcsx2_identity::{
     Pcsx2GameIdentity, Pcsx2IdentityState, Pcsx2ProfileChoiceError, confirmed_pcsx2_profile,
@@ -932,7 +936,8 @@ pub use pcsx2_local::{
     Pcsx2SerialMapping, Pcsx2Settings, Pcsx2TextureInventory, Pcsx2UserDirectoryMode,
     discover_pcsx2_profiles, inspect_pcsx2_game, inspect_pcsx2_profile,
     inspect_pcsx2_profile_with_activation, match_pcsx2_inventory, parse_pcsx2_version,
-    pcsx2_old_portable_id_names, resolve_pcsx2_memcard_slots, resolve_pcsx2_native_launch_binding,
+    pcsx2_bios_folder, pcsx2_configured_folder, pcsx2_old_portable_id_names, pcsx2_profile_folder,
+    resolve_pcsx2_memcard_slots, resolve_pcsx2_native_launch_binding,
 };
 pub use pcsx2_pnach::{
     MAX_MANAGED_PNACH_BLOCKS, MAX_MANAGED_PNACH_BYTES, ManagedPnachCheat, PnachDocument,

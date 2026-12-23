@@ -256,6 +256,24 @@ pub fn catalogue_candidates(
     out
 }
 
+/// The one name the catalogues agree on, when they do: the same rule as
+/// [`crate::database::decide_verified_dat_name`]. Names that differ only by a
+/// release number in front agree on the plain one. A name proved against the
+/// file as it is now goes before those that still need a recheck.
+pub fn agreed_candidate(candidates: &[CandidateName]) -> Option<&CandidateName> {
+    let proved: Vec<&CandidateName> = candidates
+        .iter()
+        .filter(|one| one.status == CandidateStatus::Applicable)
+        .collect();
+    let of: Vec<&CandidateName> = if proved.is_empty() {
+        candidates.iter().collect()
+    } else {
+        proved
+    };
+    let stems: Vec<&str> = of.iter().map(|one| one.stem.as_str()).collect();
+    crate::dat::release_names::plain_name(&stems).map(|index| of[index])
+}
+
 /// Reads the file again (on a worker) and, when it is still what the
 /// catalogue matched, returns the candidate as applicable. Otherwise says in
 /// words why it is withdrawn. Never changes anything.
@@ -570,22 +588,25 @@ fn preview_by_rule_streaming_inner(
         let mut catalogue_problem: Option<String> = None;
         let source = match overrides.get(&game.path) {
             Some(chosen) => chosen,
-            None if matches!(source, NameSource::Catalogue) => match candidates.as_slice() {
-                [one] => {
-                    resolved = NameSource::Candidate(one.clone());
-                    &resolved
+            None if matches!(source, NameSource::Catalogue) => {
+                match agreed_candidate(&candidates) {
+                    Some(one) => {
+                        resolved = NameSource::Candidate(one.clone());
+                        &resolved
+                    }
+                    None if candidates.is_empty() => {
+                        catalogue_problem = Some(NO_VERIFIED_NAME.into());
+                        source
+                    }
+                    None => {
+                        catalogue_problem = Some(
+                            "Several catalogues name this game differently. Choose one below."
+                                .into(),
+                        );
+                        source
+                    }
                 }
-                [] => {
-                    catalogue_problem = Some(NO_VERIFIED_NAME.into());
-                    source
-                }
-                _ => {
-                    catalogue_problem = Some(
-                        "Several catalogues name this game differently. Choose one below.".into(),
-                    );
-                    source
-                }
-            },
+            }
             None => source,
         };
         let proposed = match catalogue_problem {
@@ -856,6 +877,42 @@ mod tests {
     /// A catalogue name on storage that cannot prove the file unchanged is
     /// shown but never applied; the recheck reads the file again and only a
     /// match makes it applicable, a different file withdraws it in words.
+    #[test]
+    fn catalogues_that_differ_by_a_release_number_agree_on_the_plain_name() {
+        let candidate = |stem: &str, status| CandidateName {
+            stem: stem.into(),
+            label: "catalogue".into(),
+            status,
+            audited: None,
+            disc_tracks: Vec::new(),
+        };
+        let agreed = |all: &[(&str, CandidateStatus)]| {
+            let all: Vec<_> = all
+                .iter()
+                .map(|(s, status)| candidate(s, *status))
+                .collect();
+            agreed_candidate(&all).map(|one| (one.stem.clone(), one.status))
+        };
+        use CandidateStatus::{Applicable, RecheckRequired};
+        let is = |stem: &str, status| Some((stem.to_string(), status));
+        for number in ["2921 - Game", "z002 - Game"] {
+            let (one, two) = ((number, Applicable), ("Game", Applicable));
+            assert_eq!(agreed(&[one, two]), is("Game", Applicable));
+            assert_eq!(agreed(&[two, one]), is("Game", Applicable));
+            // Only the numbered one is proved for the file as it is now.
+            let two = ("Game", RecheckRequired);
+            assert_eq!(agreed(&[one, two]), is(number, Applicable));
+        }
+        let (one, two) = (("Game", Applicable), ("Other", Applicable));
+        assert_eq!(agreed(&[one, two]), None);
+        assert_eq!(agreed(&[one, one]), is("Game", Applicable));
+        assert_eq!(
+            agreed(&[("Game", RecheckRequired)]),
+            is("Game", RecheckRequired)
+        );
+        assert_eq!(agreed(&[]), None);
+    }
+
     #[test]
     fn a_recheck_required_name_applies_only_after_the_file_matches_again() {
         let dir = tempfile::tempdir().unwrap();

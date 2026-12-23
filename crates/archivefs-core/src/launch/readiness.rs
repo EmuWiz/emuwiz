@@ -39,6 +39,10 @@ pub enum FirmwareReadiness {
     PresentUnverified,
     /// Firmware is required and confirmed absent.
     Missing,
+    /// The emulator is set to a firmware file that is not there, but other
+    /// firmware-sized files are, and it will choose one itself. Nothing is
+    /// verified: Play stays available with a visible note (PCSX2 BIOS only).
+    EmulatorChooses,
     /// Genuinely unknown - unreadable location, not configured, or the
     /// adapter's own state carries no evidence either way. Never treated as
     /// a proven failure and never treated as proven success.
@@ -611,6 +615,10 @@ pub enum LaunchWarningKind {
     /// [`FirmwareReadiness::PresentUnverified`] for a target that requires
     /// firmware.
     FirmwarePresentUnverified,
+    /// PCSX2 is set to a BIOS file that is not in its folder and will choose
+    /// one of the BIOS files there itself. Never a verified BIOS; Play stays
+    /// available for PCSX2's own start only.
+    Pcsx2ChoosesBios,
     /// More than one eligible profile/core exists for this platform and
     /// none is remembered/preferred - still launchable, just ambiguous
     /// which one is "the" one.
@@ -717,6 +725,7 @@ pub fn pcsx2_firmware_readiness(state: Pcsx2BiosVerification) -> FirmwareReadine
         Pcsx2BiosVerification::PresentUnverified => FirmwareReadiness::PresentUnverified,
         Pcsx2BiosVerification::Missing => FirmwareReadiness::Missing,
         Pcsx2BiosVerification::Unreadable => FirmwareReadiness::Unknown,
+        Pcsx2BiosVerification::EmulatorChooses => FirmwareReadiness::EmulatorChooses,
     }
 }
 
