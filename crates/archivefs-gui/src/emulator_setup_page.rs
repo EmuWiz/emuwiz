@@ -743,15 +743,12 @@ pub(crate) fn show(
             .fold(96.0, f32::max);
         ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
             // Rows start at the left, including a short last row. The gap
-            // between cards is exactly `CANDIDATE_CARD_GAP`: the theme's own
-            // item spacing is switched off here, because it was added on top
-            // of the gap the width sum assumed and pushed the last column
-            // past the right edge.
+            // between cards is exactly `CANDIDATE_CARD_GAP` (added after each
+            // card below): the theme's own item spacing is switched off here,
+            // because it was added on top of that gap and pushed the last
+            // column past the right edge.
             ui.spacing_mut().item_spacing.x = 0.0;
             for (index, candidate) in row.iter().enumerate() {
-                if index > 0 {
-                    ui.add_space(CANDIDATE_CARD_GAP);
-                }
                 ui.allocate_ui_with_layout(
                     egui::vec2(grid.card_width, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
