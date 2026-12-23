@@ -1878,8 +1878,9 @@ impl ReadinessSources<'_> {
             }));
         }
         // The program chosen in Emulator Setup decides which xemu Play uses.
-        // With no choice, the owner-approved default (2026-11-08) is the
-        // configured Flatpak. Nothing is written to any configuration.
+        // With nothing chosen, the one xemu there is is used; with more than
+        // one Play asks (owner rule 2026-12-22: no preference for the
+        // Flatpak). Nothing is written to any configuration.
         let mut xemu_default_profile: Option<String> = None;
         let chosen_xemu = self
             .readiness
@@ -3884,15 +3885,19 @@ mod xemu_choice_tests {
         archivefs_core::patch_manager::set_xemu_flatpak_launcher_for_test(None);
         assert!(eligible >= 2, "{inputs:?}");
         assert_eq!(default, None, "no default between two xemus");
-        // One startable copy only: take it, say nothing else.
+        // A program that is set is the default, and it is the program's own
+        // settings folder (this check always runs).
         let mut one = roots.clone();
         one.explicit_executables = vec![kvm];
         one.path_override = Some(Vec::new());
         let (inputs, default) = xemu_profile_inputs(&one, None);
-        let startable: Vec<_> = inputs.iter().filter(|input| input.eligible).collect();
-        if startable.len() == 1 {
-            assert_eq!(default.as_deref(), Some(startable[0].profile_id.as_str()));
-        }
+        let default = default.expect("the set program is the default");
+        assert!(
+            inputs
+                .iter()
+                .any(|input| input.profile_id == default && input.eligible),
+            "{inputs:?}"
+        );
     }
 
     /// Owner rule: "Play once" with another xemu starts that one for this

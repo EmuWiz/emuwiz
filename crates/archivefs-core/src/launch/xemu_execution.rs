@@ -716,13 +716,46 @@ pub fn xemu_for_disc(
         && crate::emulator_install_choice::get("xemu").is_none()
         && crate::emulator_install_choice::choices_unreadable().is_none();
     if nothing_chosen && eligible > 1 && found.len() <= 1 && !found.is_empty() {
-        return Err(
-            "there is more than one xemu here, each with its own virtual hard \
-                    drive and saves; choose one in Emulator Setup"
-                .into(),
-        );
+        return Err(which_xemu_question(&found));
     }
     pick_xemu(found, remembered, &roots.explicit_executables)
+}
+
+/// The question when there is more than one xemu and none is chosen: every
+/// one by its name and place, xemu-kvm first and marked "Recommended"
+/// (owner's preference); nothing is chosen or saved by this.
+fn which_xemu_question(found: &[Startable]) -> String {
+    let mut names: Vec<(bool, String)> = found
+        .iter()
+        .map(|one| {
+            let name = if one.executable.file_name().is_some_and(|n| n == "flatpak") {
+                "the xemu Flatpak (app.xemu.xemu)".to_string()
+            } else {
+                one.executable.display().to_string()
+            };
+            let kvm = one
+                .executable
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().contains("xemu-kvm"));
+            (kvm, name)
+        })
+        .collect();
+    names.sort_by_key(|(kvm, name)| (!*kvm, name.clone()));
+    let list: Vec<String> = names
+        .into_iter()
+        .map(|(kvm, name)| {
+            if kvm {
+                format!("{name} (Recommended)")
+            } else {
+                name
+            }
+        })
+        .collect();
+    format!(
+        "there is more than one xemu here, each with its own virtual hard drive and saves: {}. \
+         Choose one in Emulator Setup; nothing is chosen for you",
+        list.join(", ")
+    )
 }
 
 struct Startable {
@@ -768,13 +801,7 @@ fn pick_xemu(
                 );
             }
             None if found.len() == 1 => 0,
-            None => {
-                return Err(
-                    "there is more than one xemu here, each with its own virtual hard \
-                     drive and saves; choose one in Emulator Setup"
-                        .into(),
-                );
-            }
+            None => return Err(which_xemu_question(&found)),
         },
     };
     let one = found.swap_remove(index);
@@ -868,6 +895,24 @@ mod disc_choice_tests {
         // Nothing chosen and two xemus: ask, do not take the Flatpak.
         let asked = pick_xemu(two(), None, &[]).unwrap_err();
         assert!(asked.contains("more than one xemu"), "{asked}");
+        // Every xemu by name and place, xemu-kvm first and "Recommended",
+        // nothing chosen by the question itself.
+        let kvm_first = which_xemu_question(&[
+            Startable {
+                profile_id: "flatpak".into(),
+                executable: "/usr/bin/flatpak".into(),
+            },
+            Startable {
+                profile_id: "native".into(),
+                executable: "/home/p/Applications/xemu-kvm".into(),
+            },
+        ]);
+        let kvm_at = kvm_first
+            .find("/home/p/Applications/xemu-kvm (Recommended)")
+            .unwrap();
+        let flatpak_at = kvm_first.find("the xemu Flatpak (app.xemu.xemu)").unwrap();
+        assert!(kvm_at < flatpak_at, "{kvm_first}");
+        assert!(!kvm_first.contains("xemu Flatpak (app.xemu.xemu) (Recommended)"));
         // Exactly one: that one, Flatpak or not.
         let only_flatpak = two()
             .into_iter()
