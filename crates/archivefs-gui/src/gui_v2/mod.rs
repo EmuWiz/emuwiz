@@ -71,6 +71,7 @@ mod guidance;
 mod hackhash;
 mod hasheous_check;
 mod hdf_contents;
+mod hero_panel;
 mod hex_view;
 mod hex_workshop;
 mod hex_workshop_large;
