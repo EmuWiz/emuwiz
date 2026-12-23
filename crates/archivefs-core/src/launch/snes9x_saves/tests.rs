@@ -2063,3 +2063,55 @@ fn a_failure_on_a_later_file_says_how_many_were_exported() {
     assert!(!why.contains("Nothing was changed"), "{why}");
     assert!(chosen.join("sram/Game (USA).srm").is_file());
 }
+
+#[test]
+fn two_differing_saves_can_be_answered_one_after_the_other() {
+    let f = Fixture::new();
+    let (beside, inside) = seeded(&f);
+    // A second save of the same name, in the folder the person's own Snes9x uses.
+    let own = f.root.join("their-sram");
+    fs::create_dir_all(&own).unwrap();
+    fs::write(
+        f.root.join("user-config/snes9x/snes9x.conf"),
+        format!("[Files]\nSRAMDirectory = {}\n", own.display()),
+    )
+    .unwrap();
+    let second = own.join(beside.file_name().unwrap());
+    fs::write(&beside, b"beside the game").unwrap();
+    fs::write(&second, b"in their snes9x folder").unwrap();
+    fs::write(&inside, b"emuwiz own").unwrap();
+    let rows = beside_game_items(&f.rom, "snes:abc", &f.roots);
+    let first = rows
+        .iter()
+        .find(|r| r.outside == beside)
+        .expect("first row")
+        .clone();
+    let other = rows
+        .iter()
+        .find(|r| r.outside == second)
+        .expect("second row")
+        .clone();
+    let used = |item: &BesideItem| {
+        use_beside_item_with(
+            &f.rom,
+            "snes:abc",
+            &f.roots,
+            &item.outside,
+            &closed(&f),
+            Some(item),
+        )
+    };
+    used(&first).expect("the first answer is carried out");
+    assert_eq!(fs::read(&inside).unwrap(), b"beside the game");
+    // The second row, as it was shown before the first answer, is stale: refused.
+    let why = used(&other).expect_err("refused");
+    assert!(why.contains("changed since you were asked"), "{why}");
+    // After every answer the waiting saves are read again: the fresh row is
+    // answerable, in the same window.
+    let fresh = beside_game_items(&f.rom, "snes:abc", &f.roots)
+        .into_iter()
+        .find(|r| r.outside == second)
+        .expect("still waiting, with the new fingerprints");
+    used(&fresh).expect("the fresh row is carried out");
+    assert_eq!(fs::read(&inside).unwrap(), b"in their snes9x folder");
+}

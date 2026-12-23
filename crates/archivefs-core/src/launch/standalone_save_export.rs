@@ -121,6 +121,13 @@ fn read_steady(path: &Path) -> Result<Vec<u8>, ExportStopped> {
     for _ in 0..2 {
         let before = stamp(path);
         let bytes = read_bounded(path)?;
+        if bytes.is_empty() {
+            // An emulator that has emptied its file and not yet written it.
+            return Err(refused(format!(
+                "{} is empty right now (the game may be writing it). It was not exported; close the game and try again.",
+                path.display()
+            )));
+        }
         if stamp(path) == before && bytes.len() as u64 == before.map_or(u64::MAX, |(len, _)| len) {
             return Ok(bytes);
         }

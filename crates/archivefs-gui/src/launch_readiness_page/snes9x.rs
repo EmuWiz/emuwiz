@@ -472,10 +472,35 @@ pub(crate) fn start_answer(
     answer: BesideAnswer,
 ) -> Option<u64> {
     let (rom, key) = (rom.to_path_buf(), key.to_string());
+    let context = ctx.clone();
     export_job::start(ctx, &rom.clone(), export_job::Kind::Choice, move |_| {
         let result = answer_beside(&rom, &key, &answer);
         forget_check(&rom);
+        // Whatever the outcome (done, refused or failed), what is waiting now
+        // is read again here, on the worker: the next row's fingerprints are
+        // the new ones, and nothing left means Play can go on.
+        let fresh = Snes9xSaveRoots::from_environment()
+            .map(|roots| beside_game_items(&rom, &key, &roots))
+            .ok();
+        context.data_mut(|data| match fresh {
+            Some(items) => data.insert_temp(fresh_id(&rom), items),
+            None => data.remove::<Vec<BesideItem>>(fresh_id(&rom)),
+        });
         Outcome::Said(result)
+    })
+}
+
+fn fresh_id(rom: &Path) -> egui::Id {
+    egui::Id::new(("snes9x-choice-fresh", rom))
+}
+
+/// The saves waiting for a choice as the worker last read them (after an
+/// answer), handed over once; `None` if it could not read them.
+pub(crate) fn take_fresh_items(ctx: &egui::Context, rom: &Path) -> Option<Vec<BesideItem>> {
+    ctx.data_mut(|data| {
+        let items = data.get_temp::<Vec<BesideItem>>(fresh_id(rom));
+        data.remove::<Vec<BesideItem>>(fresh_id(rom));
+        items
     })
 }
 

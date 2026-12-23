@@ -14,6 +14,7 @@
 use super::*;
 use crate::launch_readiness_page::snes9x::{
     Answered, BesideAnswer, CHOICE_NOT_STARTED, show_beside_items, start_answer, take_answer,
+    take_fresh_items,
 };
 use archivefs_core::launch::snes9x_saves::{BesideItem, Snes9xSaveRoots, beside_game_items};
 
@@ -119,33 +120,39 @@ impl NativeWorkflows {
         // makes a snapshot first, which can wait on storage). Nothing starts
         // until it is done; the question below says so meanwhile.
         if let Some((answer, job)) = choice.answering.clone() {
-            match take_answer(context, &choice.rom, job) {
-                Answered::Working => {}
-                Answered::Done(Ok(_)) => {
-                    choice.answering = None;
-                    let (BesideAnswer::Use(item) | BesideAnswer::Keep(item)) = &answer;
-                    choice.items.retain(|other| other.outside != item.outside);
-                    choice.failure = None;
-                    choice.focused = false;
-                    if choice.items.is_empty() {
-                        // Every save answered: the waiting Play goes on and starts.
-                        let (game, asked) = (choice.game_id, choice.asked);
-                        self.save_choice = None;
-                        self.save_check = Some(SaveCheck::Clear(game, asked));
-                        context.request_repaint();
-                        return;
+            let finished = match take_answer(context, &choice.rom, job) {
+                Answered::Working => None,
+                Answered::Done(result) => Some(result),
+                Answered::Lost => Some(Err(
+                    "That choice could not be carried out. Nothing was started; answer again."
+                        .to_string(),
+                )),
+            };
+            if let Some(result) = finished {
+                choice.answering = None;
+                choice.focused = false;
+                // After every answer, done, refused or lost, the saves waiting
+                // are read again by the worker: the rows shown are the current
+                // ones, and none left means the waiting Play goes on.
+                match take_fresh_items(context, &choice.rom) {
+                    Some(fresh) => choice.items = fresh,
+                    None if result.is_ok() => {
+                        let (BesideAnswer::Use(item) | BesideAnswer::Keep(item)) = &answer;
+                        choice.items.retain(|other| other.outside != item.outside);
                     }
+                    None => {}
                 }
-                Answered::Done(Err(failure)) => {
-                    choice.answering = None;
-                    choice.failure = Some(format!("{failure} Nothing was started."));
-                }
-                Answered::Lost => {
-                    choice.answering = None;
-                    choice.failure = Some(
-                        "That choice could not be carried out. Nothing was started; answer again."
-                            .into(),
-                    );
+                choice.failure = match result {
+                    Ok(_) => None,
+                    Err(failure) => Some(format!("{failure} Nothing was started.")),
+                };
+                if choice.items.is_empty() {
+                    // Every save answered: the waiting Play goes on and starts.
+                    let (game, asked) = (choice.game_id, choice.asked);
+                    self.save_choice = None;
+                    self.save_check = Some(SaveCheck::Clear(game, asked));
+                    context.request_repaint();
+                    return;
                 }
             }
         }
@@ -164,7 +171,11 @@ impl NativeWorkflows {
                     if working {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Saving your choice… the earlier save is kept first. The game starts when this is done.");
+                            ui.label(if choice.items.len() <= 1 {
+                                "Saving your choice… the earlier save is kept first. The game starts when this is done."
+                            } else {
+                                "Saving your choice… the earlier save is kept first. The next save needs your answer after this."
+                            });
                         });
                         return;
                     }
