@@ -662,45 +662,33 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 ui.add_space(8.0);
             }
             if main_page {
-                // One line of small icon buttons; refresh is the small one at the right.
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-                    if icon_button(ui, NavIcon::Pencil, "Save Editor", !nothing_listed).clicked() {
-                        app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
-                    }
-                    if icon_button(ui, NavIcon::Card, "Memory Cards", false).clicked() {
-                        app.go(Route::Tool(super::routes::ToolPage::MemoryCards));
-                    }
-                    if icon_button(ui, NavIcon::Disk, "PS2 Save Vault", false)
-                        .on_hover_text(SAVE_VAULT_PURPOSE)
-                        .clicked()
-                    {
-                        app.saves_states.vault_open = true;
-                    }
-                    if icon_button(ui, NavIcon::Folder, "Save Manager", false)
-                        .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
-                        .clicked()
-                    {
-                        app.go(Route::Tool(super::routes::ToolPage::SaveManager));
-                    }
-                    if icon_button(ui, NavIcon::Gear, "Emulator Setup", false).clicked() {
-                        app.go(Route::Section(Section::Emulators));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Nothing listed yet: a bright button with words, so
-                        // there is something to press. Afterwards the small
-                        // refresh icon is enough.
-                        let clicked = if !nothing_listed {
-                            icon_only_button(ui, NavIcon::Refresh, "Refresh save locations")
-                                .clicked()
-                        } else {
-                            icon_button(ui, NavIcon::Refresh, "Find my saves", true).clicked()
-                        };
-                        if clicked && !loading {
+                if nothing_listed {
+                    // Nothing listed: a bright button with words comes first, so
+                    // there is something to press; the row wraps if it must.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                        if icon_button(ui, NavIcon::Refresh, "Find my saves", true).clicked()
+                            && !loading
+                        {
                             refresh = true;
                         }
+                        centre_buttons(ui, app, false);
                     });
-                });
+                } else {
+                    // One line of small icon buttons; refresh is the small one at the right.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                        centre_buttons(ui, app, true);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_only_button(ui, NavIcon::Refresh, "Refresh save locations")
+                                .clicked()
+                                && !loading
+                            {
+                                refresh = true;
+                            }
+                        });
+                    });
+                }
             } else {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
@@ -1531,6 +1519,31 @@ fn serial_match_note(ui: &mut egui::Ui) {
 }
 
 /// A small button with its icon at the left (the page's one-line action row).
+/// The Save Centre's one row of tool buttons.
+fn centre_buttons(ui: &mut egui::Ui, app: &mut App, save_editor_primary: bool) {
+    if icon_button(ui, NavIcon::Pencil, "Save Editor", save_editor_primary).clicked() {
+        app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
+    }
+    if icon_button(ui, NavIcon::Card, "Memory Cards", false).clicked() {
+        app.go(Route::Tool(super::routes::ToolPage::MemoryCards));
+    }
+    if icon_button(ui, NavIcon::Disk, "PS2 Save Vault", false)
+        .on_hover_text(SAVE_VAULT_PURPOSE)
+        .clicked()
+    {
+        app.saves_states.vault_open = true;
+    }
+    if icon_button(ui, NavIcon::Folder, "Save Manager", false)
+        .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
+        .clicked()
+    {
+        app.go(Route::Tool(super::routes::ToolPage::SaveManager));
+    }
+    if icon_button(ui, NavIcon::Gear, "Emulator Setup", false).clicked() {
+        app.go(Route::Section(Section::Emulators));
+    }
+}
+
 fn icon_button(ui: &mut egui::Ui, icon: NavIcon, label: &str, primary: bool) -> egui::Response {
     use crate::ui::{page_kit, theme::blue};
     let fill = if primary {
