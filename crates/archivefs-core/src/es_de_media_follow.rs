@@ -320,7 +320,6 @@ pub fn plan(
             let to = type_folder
                 .join(new_inside.parent().unwrap_or(Path::new("")))
                 .join(name);
-            let file_name = file.file_name().unwrap_or_default().to_string_lossy();
             let why = if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file()) {
                 Some("not a regular file, so it was left as it was".to_string())
             } else if let crate::es_de_media_tags::Decision::Refuse(why) =
