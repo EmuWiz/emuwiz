@@ -8921,7 +8921,9 @@ pub(super) fn drain(
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap()
         {
-            super::backend::Event::Started(_) | super::backend::Event::FirstRows { .. } => {}
+            super::backend::Event::Started(_)
+            | super::backend::Event::FirstRows { .. }
+            | super::backend::Event::RestFailed { .. } => {}
             super::backend::Event::Progress {
                 id: seen,
                 progress: p,

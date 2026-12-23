@@ -210,6 +210,87 @@ fn folder_pages_read_again_once_at_completion_not_for_the_first_rows() {
     );
 }
 
+#[test]
+fn when_the_rest_fails_the_shown_rows_stop_waiting_unverified_and_the_banner_says_part_loaded() {
+    let context = egui::Context::default();
+    let temp = dat_fixture(&names(3));
+    audit_and_save(&temp);
+    let (first, _rest) = super::backend::library_first_rows(&temp.db).unwrap();
+    let mut failed = first.clone();
+    failed.checks_failed();
+    let mut app = fixture(&context);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.backend.rx = receiver;
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    app.load_job = Some(id);
+    sender
+        .send(super::backend::Event::FirstRows {
+            id,
+            library: Arc::new(first),
+        })
+        .unwrap();
+    app.poll(&context);
+    let pressed = app.library.games[0].archive.id;
+    crate::gui_v2::browse_play::remember_play(
+        &mut app.browse_play.play_after_checks,
+        pressed,
+        std::time::Instant::now(),
+        1,
+    );
+    sender
+        .send(super::backend::Event::RestFailed {
+            id,
+            library: Arc::new(failed),
+        })
+        .unwrap();
+    sender
+        .send(super::backend::Event::Finished {
+            id,
+            outcome: Err("database is locked".into()),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.loaded && app.library_failure.is_some());
+    assert!(app.library.results_failed() && app.library.settled());
+    for game in &app.library.games {
+        assert!(!game.checks_pending, "no longer Checking…");
+        assert!(game.dat_exact.is_none(), "verified by nothing");
+        assert_ne!(game.dat_identity_summary(), "Verified");
+        assert_ne!(game.dat_identity_summary(), CHECKING);
+    }
+    assert_eq!(
+        app.library.verification.text(),
+        crate::gui_v2::library::MATCHES_NOT_READ
+    );
+    assert!(
+        app.browse_play.play_after_checks.is_none(),
+        "nothing starts"
+    );
+    assert_eq!(
+        app.browse_play.play_checked_note,
+        Some((pressed, crate::gui_v2::browse_play::PLAY_NOT_CHECKED))
+    );
+    // The banner names the partial load, with Retry.
+    app.router.current = Route::BrowsePlay;
+    frame(&context, &mut app, [1400.0, 900.0]);
+    let shown = text(&frame(&context, &mut app, [1400.0, 900.0]));
+    assert!(
+        shown
+            .iter()
+            .any(|line| line == crate::gui_v2::library::PART_LOADED)
+    );
+    assert!(shown.iter().any(|line| line == "Retry"));
+    assert!(
+        !shown
+            .iter()
+            .any(|line| line.starts_with("Showing the last game list"))
+    );
+}
+
 mod remembered_play {
     use crate::gui_v2::browse_play::{
         PLAY_AFTER_CHECKS_AT_MOST, RememberedStep as Step, remember_play, remembered_play_step,

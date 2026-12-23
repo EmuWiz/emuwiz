@@ -739,6 +739,12 @@ pub(super) enum Event {
         id: u64,
         library: SharedLibrary,
     },
+    /// The rest of that load failed: the same rows, no longer waiting and
+    /// verified by nothing. The load then finishes with its error.
+    RestFailed {
+        id: u64,
+        library: SharedLibrary,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1446,7 +1452,16 @@ pub(super) fn execute(
                     // The window holds the first part: this read goes on with
                     // its own copy, in the same order.
                     let mut library = Arc::unwrap_or_clone(shown);
-                    library_add_the_rest(&mut library, rest, &path, &catalogues)?;
+                    if let Err(error) = library_add_the_rest(&mut library, rest, &path, &catalogues)
+                    {
+                        // The rows shown stay; they stop waiting, unverified.
+                        library.checks_failed();
+                        let _ = answers.send(Event::RestFailed {
+                            id,
+                            library: Arc::new(library),
+                        });
+                        return Err(error);
+                    }
                     library
                 }
             };

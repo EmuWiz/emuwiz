@@ -1190,6 +1190,19 @@ impl App {
         self.index_job = None;
     }
 
+    /// The rest of the load failed: the rows stay where they are, no longer
+    /// "Checking…" and verified by nothing; the banner says only part loaded.
+    fn first_rows_failed(&mut self, library: SharedLibrary) {
+        self.first_rows_of = None;
+        self.browse_play_remember_place();
+        free_later::free_shared_large(std::mem::replace(&mut self.library, library));
+        self.duplicates_after_checks = false;
+        self.browse_play_drop_remembered_play();
+        self.review.invalidate();
+        self.refilter();
+        self.review.verification_guidance.invalidate();
+    }
+
     /// The same load finished: its catalogue results complete the rows already
     /// shown. Same games, same order: the place in the list, the selection and
     /// open Details stay, and the library number does not rise again.
@@ -3140,6 +3153,11 @@ impl App {
                 Event::FirstRows { id, library } => {
                     if self.load_job == Some(id) && !self.loaded {
                         self.first_rows_arrived(id, library);
+                    }
+                }
+                Event::RestFailed { id, library } => {
+                    if self.load_job == Some(id) && self.first_rows_of == Some(id) {
+                        self.first_rows_failed(library);
                     }
                 }
                 Event::Finished { id, outcome } => {

@@ -131,6 +131,9 @@ fn card_in_front(ui: &egui::Ui) -> bool {
         && ui.ctx().layer_id_at(point).is_none_or(|top| top == layer)
 }
 
+/// A remembered Play whose catalogue check could not be read.
+pub(super) const PLAY_NOT_CHECKED: &str =
+    "Not started: this game's catalogue match could not be read. Press Play to try it anyway.";
 /// How long a remembered Play may wait and still start by itself.
 pub(super) const PLAY_AFTER_CHECKS_AT_MOST: std::time::Duration =
     std::time::Duration::from_secs(10);
@@ -297,7 +300,7 @@ pub(super) struct BrowsePlayState {
     pub(super) play_after_checks: Option<RememberedPlay>,
     /// A remembered Play that was not started by itself: "Checked. Press
     /// Play…" stays under this game's card until another is selected.
-    play_checked_note: Option<i64>,
+    pub(super) play_checked_note: Option<(i64, &'static str)>,
     /// Plain-language reason some covers are missing, taken from the covers
     /// drawn last frame, so it is said once instead of on every card.
     cover_note: Option<String>,
@@ -1116,6 +1119,14 @@ impl App {
     }
 
     /// Before a reload nobody asked for: which games the shelf shows now.
+    /// The catalogue check that a remembered Play waited for will not come:
+    /// nothing starts, and the card says why.
+    pub(super) fn browse_play_drop_remembered_play(&mut self) {
+        if let Some(held) = self.browse_play.play_after_checks.take() {
+            self.browse_play.play_checked_note = Some((held.game, PLAY_NOT_CHECKED));
+        }
+    }
+
     pub(super) fn browse_play_remember_place(&mut self) {
         let shown = &self.browse_play.indices;
         let games = &self.library.games;
@@ -2820,16 +2831,12 @@ impl App {
                 card_in_front(ui),
             );
             if step == RememberedStep::Ask {
-                this.browse_play.play_checked_note = Some(id);
-            } else if this
-                .browse_play
-                .play_checked_note
-                .is_some_and(|game| game != id)
-            {
+                this.browse_play.play_checked_note = Some((id, PLAY_AFTER_LONG_CHECK));
+            } else if (this.browse_play.play_checked_note).is_some_and(|(game, _)| game != id) {
                 this.browse_play.play_checked_note = None;
             }
-            if this.browse_play.play_checked_note == Some(id) {
-                ui.label(RichText::new(PLAY_AFTER_LONG_CHECK).strong());
+            if let Some((_, note)) = this.browse_play.play_checked_note {
+                ui.label(RichText::new(note).strong());
             }
             if step == RememberedStep::Start
                 && let Some(route) =

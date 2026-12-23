@@ -394,12 +394,18 @@ pub(super) struct VerificationCounts {
     pub previously_matched: usize,
     /// Catalogue results are still being read: no figure is final.
     pub pending: bool,
+    /// Catalogue results could not be read: there is no figure.
+    pub unavailable: bool,
 }
 
 /// A game whose saved catalogue results are still being read.
 pub(super) const CHECKING: &str = "Checking…";
 pub(super) const CHECKING_CATALOGUE: &str = "Checking catalogue…";
 pub(super) const CHECKING_MATCHES: &str = "Checking catalogue matches…";
+pub(super) const MATCHES_NOT_READ: &str = "Catalogue matches could not be read";
+/// The banner when the games loaded but their catalogue results did not.
+pub(super) const PART_LOADED: &str = "Only part of your library could be loaded.";
+pub(super) const PART_LOADED_DETAIL: &str = "Your games are listed, but their catalogue matches could not be read, so none is shown as verified. Your game files were not changed.";
 pub(super) const DUPLICATES_AFTER_CHECKS: &str =
     "Comparing starts as soon as the catalogue matches are checked.";
 
@@ -422,6 +428,9 @@ impl VerificationCounts {
     pub fn text(self) -> String {
         if self.pending {
             return CHECKING_MATCHES.into();
+        }
+        if self.unavailable {
+            return MATCHES_NOT_READ.into();
         }
         let mut text = format!("{} verified", self.verified);
         if self.this_session > 0 {
@@ -754,6 +763,9 @@ pub(super) struct Library {
     pub arriving: bool,
     /// Saved catalogue results still being read (see [`Game::checks_pending`]).
     pub pending_checks: bool,
+    /// The catalogue results could not be read for this list: no game is
+    /// verified by it, and none waits for it any longer.
+    pub results_failed: bool,
     pub scan_warning: Option<String>,
     pub verification: VerificationCounts,
     /// Informational scan detail (archive mounts read), not a warning.
@@ -825,6 +837,19 @@ impl Library {
         for game in &mut self.games {
             game.checks_pending = true;
         }
+    }
+
+    /// The rest of the read failed: nothing is verified, nothing waits.
+    pub(super) fn checks_failed(&mut self) {
+        self.checks_done();
+        self.results_failed = true;
+        self.verification = VerificationCounts::of(&self.games);
+        self.verification.unavailable = true;
+    }
+
+    /// Only part of the library loaded: catalogue results were not read.
+    pub fn results_failed(&self) -> bool {
+        self.results_failed
     }
 
     /// The catalogue results are in (applied by the rest of the read).

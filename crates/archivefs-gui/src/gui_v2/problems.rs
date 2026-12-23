@@ -274,7 +274,7 @@ impl ProblemSummary {
                 problems.push(file_problem(game));
             } else if game.dat_exact.is_some() {
                 // An exact authoritative DAT match is verified automatically.
-            } else if game.checks_pending {
+            } else if game.checks_pending || library.results_failed() {
                 // Its catalogue results are still being read: not a problem
                 // until they say so (the summary is made again when they are in).
             } else {
