@@ -2260,7 +2260,7 @@ pub(crate) fn show(
             }
             if !tucked
                 && ui
-                    .small_button(action_label(ReadinessAction::LookUpOnline))
+                    .button(action_label(ReadinessAction::LookUpOnline))
                     .on_hover_text(super::hasheous_check::SHORTCUT_HINT)
                     .clicked()
             {
@@ -2345,7 +2345,7 @@ pub(crate) fn show(
         ui.collapsing("Readiness details", |ui| {
             if tucked
                 && ui
-                    .small_button(action_label(ReadinessAction::LookUpOnline))
+                    .button(action_label(ReadinessAction::LookUpOnline))
                     .on_hover_text(super::hasheous_check::SHORTCUT_HINT)
                     .clicked()
             {

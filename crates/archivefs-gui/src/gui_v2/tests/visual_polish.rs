@@ -316,6 +316,7 @@ fn identity_variant(app: &mut App, route: &Route) {
         reason,
         explanation: String::new(),
         action,
+        checked: None,
     };
     match route {
         Route::Game(3) => {

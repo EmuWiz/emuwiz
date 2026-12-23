@@ -542,6 +542,7 @@ fn the_collection_line_names_old_locations_whose_file_moved_and_points_to_clean_
         ..Default::default()
     };
     let line = counts_text(&counts);
+    assert!(line.contains("6 current games: 6 verified."), "{line}");
     assert!(line.contains("4 old locations, file moved"), "{line}");
     assert!(line.contains("Clean Up Library"), "{line}");
     assert!(!line.contains("waiting"), "{line}");

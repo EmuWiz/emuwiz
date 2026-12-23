@@ -9513,6 +9513,7 @@ fn panel_answered(app: &mut App, game: i64, reason: &'static str) {
             reason,
             explanation: String::new(),
             action: super::game_verification_guidance::Action::Review,
+            checked: None,
         }),
     );
 }
@@ -10313,6 +10314,7 @@ fn a_panel_answer_never_crosses_games_or_outlives_its_check() {
         reason: "Verified",
         explanation: String::new(),
         action: super::game_verification_guidance::Action::Review,
+        checked: None,
     };
     assert!(
         late.send(answer.clone()).is_err(),
