@@ -326,6 +326,7 @@ impl XemuStandalone {
             config: self.chosen_config(),
             program_setting: None,
             managed: Vec::new(),
+            remembered: None,
         }
     }
 }

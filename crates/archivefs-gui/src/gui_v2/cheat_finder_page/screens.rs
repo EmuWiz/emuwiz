@@ -222,6 +222,15 @@ impl App {
                 &archivefs_core::diagnostics::profiles::discover_managed_appimage_installations(),
                 "xemu",
             );
+            options.remembered = self.native_workflows.as_ref().and_then(|workflows| {
+                workflows
+                    .app
+                    .emulator_readiness
+                    .remembered_emulator_profiles
+                    .iter()
+                    .find(|profile| profile.adapter == "xemu")
+                    .map(|profile| profile.profile_id.clone())
+            });
             let repaint = ctx.clone();
             self.mods.finder_act_standalone(action, move |session| {
                 FinderLane::start_with(

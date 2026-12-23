@@ -104,76 +104,6 @@ pub(crate) fn disc_zip_roots(
     None
 }
 
-/// The question when nothing is chosen and more than one xemu exists: every
-/// one found by name and place, xemu-kvm first. `None` when one is chosen,
-/// remembered, or there is only one.
-fn xemu_question(
-    roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
-    older_setting: bool,
-    remembered: bool,
-) -> Option<String> {
-    use archivefs_core::emulator_install_choice::{choices_unreadable, get};
-    if older_setting || remembered || get("xemu").is_some() || choices_unreadable().is_some() {
-        return None;
-    }
-    let programs = archivefs_core::patch_manager::xemu_programs_found(roots);
-    let mut flatpak_roots = roots.clone();
-    flatpak_roots.once = Some(archivefs_core::patch_manager::XemuOnce::Flatpak);
-    let flatpak = xemu_once_startable(&flatpak_roots);
-    (programs.len() + usize::from(flatpak) > 1)
-        .then(|| archivefs_core::launch::which_xemu_question_for(&programs, flatpak))
-}
-
-/// Whether `roots`, with their one-time xemu, can start something.
-fn xemu_once_startable(roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots) -> bool {
-    archivefs_core::patch_manager::discover_xemu_profiles(roots)
-        .profiles
-        .iter()
-        .any(|profile| {
-            profile.eligible
-                && archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
-                    .is_ok()
-        })
-}
-
-/// The xemus other than the chosen one that can start a game once, each
-/// proved by a discovery with that one alone. Programs first, the Flatpak
-/// last; it only ever starts on a press of "Play once".
-fn xemu_other_startables(
-    base: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
-    chosen_program: Option<&std::path::Path>,
-    chosen_flatpak: bool,
-) -> Vec<archivefs_core::patch_manager::XemuOnce> {
-    use archivefs_core::patch_manager::XemuOnce;
-    let mut roots = base.clone();
-    roots.explicit_executables.clear();
-    roots.once = None;
-    let programs = archivefs_core::emulator_install_choice::without_choice(|| {
-        archivefs_core::patch_manager::xemu_programs_found(&roots)
-    });
-    let mut found = Vec::new();
-    for program in programs {
-        if chosen_program.is_some_and(|chosen| {
-            archivefs_core::emulator_install_choice::same_program(chosen, &program)
-        }) {
-            continue;
-        }
-        let mut once = roots.clone();
-        once.once = Some(XemuOnce::Program(program.clone()));
-        if xemu_once_startable(&once) {
-            found.push(XemuOnce::Program(program));
-        }
-    }
-    if !chosen_flatpak {
-        let mut once = roots.clone();
-        once.once = Some(XemuOnce::Flatpak);
-        if xemu_once_startable(&once) {
-            found.push(XemuOnce::Flatpak);
-        }
-    }
-    found
-}
-
 /// With a remembered xemu setup that is no longer there, no other one is
 /// offered or taken in its place.
 fn xemu_gone_remembered_holds(
@@ -203,6 +133,23 @@ fn xemu_gone_remembered_holds(
 fn xemu_profile_inputs(
     roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
     chosen: Option<&std::path::Path>,
+) -> (
+    Vec<archivefs_core::launch::StandaloneProfileInput>,
+    Option<String>,
+) {
+    xemu_profile_inputs_for(
+        roots,
+        chosen,
+        &archivefs_core::launch::decide_xemu(roots, Default::default()),
+    )
+}
+
+/// [`xemu_profile_inputs`] from the one decision (`decide_xemu`): Play, the
+/// card and the other routes all read that answer.
+fn xemu_profile_inputs_for(
+    roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+    chosen: Option<&std::path::Path>,
+    decision: &archivefs_core::launch::XemuDecision,
 ) -> (
     Vec<archivefs_core::launch::StandaloneProfileInput>,
     Option<String>,
@@ -249,25 +196,13 @@ fn xemu_profile_inputs(
                 .is_ok_and(|binding| pinned.contains(&binding.executable))
         })
         .map(|profile| profile.profile_id.clone());
-    // Nothing chosen: exactly one xemu that can start is simply used, and
-    // with more than one there is no default and no preference for the
-    // Flatpak (owner rule 2026-12-22): Play asks which, because each has its
-    // own virtual hard drive and saves.
-    if pinned.is_empty() && xemu_question(roots, false, false).is_none() {
-        let mut startable = discovery.profiles.iter().filter(|profile| {
-            profile.eligible
-                && archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
-                    .is_ok()
-        });
-        // "The only one" only when no other xemu setup exists that could be
-        // meant (one whose program cannot be bound, or an AppImage known by
-        // its name only): then Play asks.
-        let others_exist = discovery.profiles.iter().filter(|p| p.eligible).count() > 1;
-        if let (Some(only), None) = (startable.next(), startable.next())
-            && !others_exist
-        {
-            default_profile = Some(only.profile_id.clone());
-        }
+    // Nothing pinned here: the one decision says which setup starts (a saved
+    // Flatpak choice, a game or system choice, the remembered setup, or the
+    // only xemu there is); with more than one it asks, with no default.
+    if pinned.is_empty()
+        && let archivefs_core::launch::XemuDecision::Start { profile_id, .. } = decision
+    {
+        default_profile = Some(profile_id.clone());
     }
     // With a copy chosen in Emulator Setup (or choices that can't be read),
     // a settings folder no chosen copy starts is not offered, so a gone or
@@ -1958,54 +1893,72 @@ impl ReadinessSources<'_> {
         // Flatpak). Nothing is written to any configuration.
         let mut xemu_default_profile: Option<String> = None;
         let mut xemu_remembered_gone: Option<String> = None;
-        let mut xemu_roots_seen: Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> =
-            None;
         let mut xemu_asks: Option<String> = None;
+        let mut xemu_others: Vec<archivefs_core::patch_manager::XemuOnce> = Vec::new();
         let chosen_xemu = self
             .readiness
             .emulator_setup_overrides
             .executable(crate::emulator_setup_overrides::OverridableEmulator::Xemu);
         if let Some(mut roots) = xemu_launch_roots(chosen_xemu, managed_xemu_appimages.clone()) {
             roots.once = self.readiness.xemu_once.clone();
-            let (mut inputs, default_profile) =
-                xemu_profile_inputs(&roots, xemu_play_program(chosen_xemu).as_deref());
+            let remembered_xemu = self
+                .readiness
+                .remembered_emulator_profiles
+                .iter()
+                .find(|profile| profile.adapter == "xemu")
+                .map(|profile| profile.profile_id.as_str())
+                // A one-time choice for this start is not held back by it.
+                .filter(|_| roots.once.is_none());
+            // The emulator choice for this game or its system, when it names
+            // an xemu setup.
+            let choice_profile = match &identity_status {
+                archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity) => {
+                    archivefs_core::launch::launch_choice::effective_choice(
+                        &identity.platform_id,
+                        Some(&identity.game_key),
+                        self.readiness.launch_choices.inputs(),
+                    )
+                    .ok()
+                    .flatten()
+                    .and_then(|(_, option)| {
+                        option.strip_prefix("standalone/xemu/").map(str::to_owned)
+                    })
+                }
+                _ => None,
+            };
+            // ONE decision for every route: Play, the card, ZIP, saves,
+            // Cheat Finder and Mr Wizzy all read this answer.
+            let decision = archivefs_core::launch::decide_xemu(
+                &roots,
+                archivefs_core::launch::XemuDecisionInputs {
+                    choice_profile: choice_profile.as_deref(),
+                    remembered: remembered_xemu,
+                },
+            );
+            let (mut inputs, default_profile) = xemu_profile_inputs_for(
+                &roots,
+                xemu_play_program(chosen_xemu).as_deref(),
+                &decision,
+            );
             xemu_default_profile = default_profile;
             // A remembered xemu whose settings folder is gone is never
             // replaced by another one in ordinary Play (Play from a ZIP
             // refuses the same way): reviewer A R4.
-            xemu_remembered_gone = xemu_gone_remembered_holds(
-                &mut inputs,
-                &mut xemu_default_profile,
-                // A one-time choice for this start is not held back by it.
-                self.readiness
-                    .remembered_emulator_profiles
-                    .iter()
-                    .find(|profile| profile.adapter == "xemu")
-                    .map(|profile| profile.profile_id.as_str())
-                    .filter(|_| roots.once.is_none()),
-            );
-            // Nothing chosen and more than one xemu (programs counted, not
-            // only settings folders, and the Flatpak): the person is asked,
-            // never a silent pick of the one that happens to have settings.
-            if roots.once.is_none()
-                && xemu_default_profile.is_none()
-                && xemu_remembered_gone.is_none()
-                && inputs.iter().filter(|input| input.eligible).count() <= 1
-                && let Some(question) = xemu_question(
-                    &roots,
-                    xemu_play_program(chosen_xemu).is_some(),
-                    self.readiness
-                        .remembered_emulator_profiles
-                        .iter()
-                        .any(|profile| profile.adapter == "xemu"),
-                )
-            {
-                for input in inputs.iter_mut() {
-                    input.eligible = false;
+            xemu_remembered_gone =
+                xemu_gone_remembered_holds(&mut inputs, &mut xemu_default_profile, remembered_xemu);
+            match &decision {
+                archivefs_core::launch::XemuDecision::Ask(question) if roots.once.is_none() => {
+                    for input in inputs.iter_mut() {
+                        input.eligible = false;
+                    }
+                    xemu_default_profile = None;
+                    xemu_asks = Some(question.clone());
                 }
-                xemu_asks = Some(question);
+                archivefs_core::launch::XemuDecision::CannotStart { others, .. } => {
+                    xemu_others = others.clone();
+                }
+                _ => {}
             }
-            xemu_roots_seen = Some(roots.clone());
             standalone_profiles.extend(inputs);
         }
         if let Some(inspection) = self.readiness.cemu.inspection_for(focused) {
@@ -2496,19 +2449,18 @@ impl ReadinessSources<'_> {
                 chosen: None,
             });
         }
-        if let Some(roots) = &xemu_roots_seen
-            && let Some(entry) = chosen_unusable
-                .iter_mut()
-                .find(|entry| entry.adapter_id == "xemu" && entry.problem.is_some())
+        if let Some(entry) = chosen_unusable
+            .iter_mut()
+            .find(|entry| entry.adapter_id == "xemu" && entry.problem.is_some())
         {
-            use archivefs_core::emulator_install_choice::{Choice, get};
-            let chosen_flatpak = matches!(get("xemu"), Some(Choice::Flatpak { .. }));
-            let chosen_program = xemu_play_program(chosen_xemu);
-            let others = xemu_other_startables(roots, chosen_program.as_deref(), chosen_flatpak);
+            let chosen_flatpak = matches!(
+                archivefs_core::emulator_install_choice::get("xemu"),
+                Some(archivefs_core::emulator_install_choice::Choice::Flatpak { .. })
+            );
             entry
                 .sentence
                 .push_str(&crate::emulator_setup::chosen_copy::xemu_once_sentence(
-                    &others,
+                    &xemu_others,
                     chosen_flatpak,
                 ));
         }
@@ -4224,7 +4176,8 @@ mod xemu_choice_tests {
             Some(archivefs_core::emulator_install_choice::Choice::Path { path: gone.clone() }),
         );
         let before = format!("{:?}", archivefs_core::emulator_install_choice::get("xemu"));
-        let others = super::xemu_other_startables(&roots, Some(gone.as_path()), false);
+        let others =
+            archivefs_core::launch::xemu_other_startables(&roots, Some(gone.as_path()), false);
         assert!(
             others.contains(&archivefs_core::patch_manager::XemuOnce::Program(
                 kvm.clone()

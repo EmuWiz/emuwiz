@@ -427,17 +427,15 @@ pub(crate) fn held_choice_gated(
         // The saved choices can't be read, so the player may never have
         // chosen this emulator: say that, never that a chosen copy is gone.
         detail.to_owned()
-    } else {
-        if detail.starts_with(chosen_copy::XEMU_ASK_START) {
-            // Nothing is chosen and several are there: the question itself.
-            let mut question = detail.to_owned();
-            if let Some(first) = question.get_mut(..1) {
-                first.make_ascii_uppercase();
-            }
-            format!("{}.", question.trim_end_matches('.'))
-        } else {
-            chosen_copy::held_sentence(display_name, detail)
+    } else if detail.starts_with(chosen_copy::XEMU_ASK_START) {
+        // Nothing is chosen and several are there: the question itself.
+        let mut question = detail.to_owned();
+        if let Some(first) = question.get_mut(..1) {
+            first.make_ascii_uppercase();
         }
+        format!("{}.", question.trim_end_matches('.'))
+    } else {
+        chosen_copy::held_sentence(display_name, detail)
     };
     if let Some(own) = own {
         line.push_str(&format!(" {display_name}'s own check: {own}."));

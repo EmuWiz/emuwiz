@@ -571,6 +571,7 @@ pub fn run(args: Vec<String>) -> Outcome {
                 config: standalone.xemu_config.clone(),
                 program_setting: None,
                 managed: Vec::new(),
+                remembered: None,
             },
         );
         return match run {

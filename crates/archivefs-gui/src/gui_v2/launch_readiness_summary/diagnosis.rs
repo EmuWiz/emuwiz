@@ -449,6 +449,14 @@ const CHOSEN_COPY_GONE: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+/// More than one xemu and none chosen: a question, not a lost copy.
+const CHOOSE_WHICH_XEMU: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "Choose which xemu to use",
+    why: "Each xemu keeps its own virtual hard drive and saves, so EmuWiz will not pick one for you. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::ChooseEmulator),
+};
+
 const CHOSEN_COPY_NOT_READY: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "The emulator copy you chose isn't ready to play yet",
@@ -469,6 +477,7 @@ impl Finding {
     fn is_chosen_copy_refusal(&self) -> bool {
         [
             CHOSEN_COPY_GONE,
+            CHOOSE_WHICH_XEMU,
             CHOSEN_COPY_AWAY,
             CHOSEN_COPY_NOT_READY,
             CHOSEN_FLATPAK_NOT_STARTABLE,
@@ -557,7 +566,13 @@ fn own_refusal(blocker: &LaunchBlocker, adapter: Option<&str>) -> Option<(Wordin
         LaunchBlockerKind::ProfileIneligible
             if crate::emulator_setup::chosen_copy::is_refusal(&blocker.detail) =>
         {
-            if crate::emulator_setup::chosen_copy::flatpak_not_startable(&blocker.detail).is_some()
+            if blocker
+                .detail
+                .starts_with(crate::emulator_setup::chosen_copy::XEMU_ASK_START)
+            {
+                CHOOSE_WHICH_XEMU
+            } else if crate::emulator_setup::chosen_copy::flatpak_not_startable(&blocker.detail)
+                .is_some()
             {
                 CHOSEN_FLATPAK_NOT_STARTABLE
             } else if crate::emulator_setup::chosen_copy::is_place_unavailable(&blocker.detail) {

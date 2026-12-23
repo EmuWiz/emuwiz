@@ -42,6 +42,8 @@ pub struct XemuStart {
     pub program_setting: Option<PathBuf>,
     /// EmuWiz-managed xemu programs: candidates, never a choice.
     pub managed: Vec<PathBuf>,
+    /// The xemu setup Play remembers.
+    pub remembered: Option<String>,
 }
 
 fn refusal(reason: impl Into<String>) -> StartFailure {
@@ -133,6 +135,7 @@ fn session_copy(
 /// The program for the player's own xemu: the one chosen in EmuWiz, else the
 /// only one there is. Two that share one settings file are never told apart
 /// by a guess (`xemu-kvm` beside the ordinary `xemu`).
+#[cfg(test)]
 fn program(profile: &XemuProfile) -> Result<PathBuf, String> {
     let chosen = |e: &&XemuExecutable| e.installation_type == XemuInstallationType::Explicit;
     let all = &profile.executable_candidates;
@@ -198,12 +201,36 @@ pub fn start_for_player(
             None => roots.candidate_executables = options.managed.clone(),
         }
     }
-    let chosen = session_copy(
-        crate::launch::play_installation::xemu_chosen_copy(&roots),
-        || discover_xemu_profiles(&roots).profiles,
-        options.config.as_ref(),
-    )
-    .map_err(refusal)?;
+    // ONE decision for Play and this session (`decide_xemu`): the xemu Play
+    // would start, or nothing starts and the reason is said.
+    let (play_profile, play_program) = match crate::launch::decide_xemu(
+        &roots,
+        crate::launch::XemuDecisionInputs {
+            choice_profile: None,
+            remembered: options.remembered.as_deref(),
+        },
+    ) {
+        crate::launch::XemuDecision::Start {
+            profile_id,
+            program,
+        } => (profile_id, program),
+        crate::launch::XemuDecision::Ask(words) => {
+            return Err(refusal(format!("{words}. Nothing was started")));
+        }
+        crate::launch::XemuDecision::CannotStart { reason, .. } => {
+            return Err(refusal(format!(
+                "Play can't use an xemu now: {reason}. Nothing was started, and EmuWiz did \
+                 not switch to another xemu, because its saves would be different"
+            )));
+        }
+    };
+    let play_copy = discover_xemu_profiles(&roots)
+        .profiles
+        .into_iter()
+        .find(|profile| profile.profile_id == play_profile)
+        .ok_or_else(|| refusal("the xemu Play would start can't be found now"))?;
+    let chosen =
+        session_copy(Some(Ok(play_copy)), Vec::new, options.config.as_ref()).map_err(refusal)?;
     let chosen = &chosen;
     let inspected = inspect_xemu_game(chosen, &XemuGameRequest::default());
     let file = |kind: XemuSystemFileKind| {
@@ -231,21 +258,7 @@ pub fn start_for_player(
         // The Flatpak is started through `flatpak`, set below.
         PathBuf::from("/usr/bin/xemu")
     } else {
-        let program = program(chosen).map_err(refusal)?;
-        // The program Play would start for this game: the same one, or
-        // nothing starts (reviewer A: never another xemu than Play's).
-        if let Ok((play_profile, play_program)) = crate::launch::xemu_for_disc(&roots, None)
-            && play_profile == chosen.profile_id
-            && play_program != program
-        {
-            return Err(refusal(format!(
-                "Play would start the xemu at {}, not the one at {}. Nothing was started; \
-                 choose the one you play with in Emulator Setup",
-                play_program.display(),
-                program.display()
-            )));
-        }
-        program
+        play_program
     };
     let mut emulator = XemuEmulator::new(executable, files, RETAIL_RAM, title_id);
     if chosen.installation_type == XemuInstallationType::FlatpakUser {
