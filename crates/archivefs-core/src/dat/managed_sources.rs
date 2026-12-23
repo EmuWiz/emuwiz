@@ -35,6 +35,18 @@ pub const DEFAULT_MAME_SOFTWARE_LISTS: &[&str] = &[
     "nes", "snes", "megadriv", "sms", "gameboy", "gbcolor", "gba", "n64",
 ];
 
+/// MAME software lists that are per system and fit files the one-click set
+/// does not cover: `(system id, list name)`. A list here is added by itself,
+/// as an automatic source, when the library holds games of that system (see
+/// [`add_lists_for_owned_systems`]). Amstrad GX4000: MAME lists the raw `.bin`
+/// cartridge dumps exactly, where TOSEC lists only `.cpr` files.
+pub const MAME_LISTS_BY_SYSTEM: &[(&str, &str)] = &[("AmstradGX4000", "gx4000")];
+
+/// Names of the lists [`add_lists_for_owned_systems`] has already added once.
+/// Kept apart from `managed_dat_sources.toml`, which an older version reads
+/// strictly: a list the person removed or turned off is never added again.
+pub const OFFERED_LISTS_FILE: &str = "managed_mame_lists_offered.json";
+
 /// The complete managed-DAT configuration.  A named table is used rather than
 /// a provider discriminator: MAME software lists, Redump's fixed datasets,
 /// and the single local FBNeo source are the only supported entry types, so
@@ -259,6 +271,11 @@ impl ManagedDatSources {
             }
         }
         Ok(added)
+    }
+
+    /// Whether a list of this name is configured, in any policy.
+    pub fn has_mame_software_list(&self, name: &str) -> bool {
+        self.entries.iter().any(|e| e.authoritative_name == name)
     }
 
     /// Removes configuration only.  Existing downloaded snapshots and state
@@ -714,6 +731,79 @@ pub fn resolve_fbneo_source(
         .map(|snapshot| resolve_managed_dat_snapshot_source(managed_root, &state, snapshot))
         .transpose()?;
     Ok(Some((config, descriptor, Some(state), current, previous)))
+}
+
+/// The canonical system id of a stored platform value (an id, an alias or a
+/// display name), if EmuWiz knows it.
+fn canonical_system_id(value: &str) -> Option<&'static str> {
+    crate::canonical_platform_for_alias(value).or_else(|| {
+        crate::platform::PLATFORMS
+            .iter()
+            .find(|p| p.display_name.eq_ignore_ascii_case(value))
+            .map(|p| p.id)
+    })
+}
+
+/// Adds the per-system MAME list ([`MAME_LISTS_BY_SYSTEM`]) for every system
+/// in `owned_systems` whose list has not been offered before. Returns the
+/// names added. A list already configured (whatever its policy) is only
+/// recorded as offered; a list recorded as offered but no longer configured
+/// was removed by the person and stays removed; a list turned off stays off.
+pub fn add_lists_for_owned_systems(
+    sources: &mut ManagedDatSources,
+    owned_systems: &std::collections::BTreeSet<String>,
+    offered: &mut std::collections::BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let owned: std::collections::BTreeSet<&'static str> = owned_systems
+        .iter()
+        .filter_map(|value| canonical_system_id(value))
+        .collect();
+    let mut added = Vec::new();
+    for (system, list) in MAME_LISTS_BY_SYSTEM {
+        if !owned.contains(system) || offered.contains(*list) {
+            continue;
+        }
+        if !sources.has_mame_software_list(list) {
+            sources.add_mame_software_list(*list, ManagedDatUpdatePolicy::Automatic)?;
+            added.push((*list).to_string());
+        }
+        offered.insert((*list).to_string());
+    }
+    Ok(added)
+}
+
+/// [`add_lists_for_owned_systems`] on the two files: reads both, saves only
+/// when something was added or recorded. An unreadable offered-file is
+/// treated as "nothing offered yet" only when it is missing; a damaged one
+/// stops the step, so a removed list is never added again by mistake.
+pub fn top_up_lists_for_owned_systems(
+    config_path: &Path,
+    offered_path: &Path,
+    owned_systems: &std::collections::BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let mut sources = load_managed_dat_sources_from(config_path)?;
+    let mut offered: std::collections::BTreeSet<String> = match fs::read_to_string(offered_path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| {
+            ArchiveFsError::Config(format!(
+                "the list of offered MAME lists {} cannot be read: {error}",
+                offered_path.display()
+            ))
+        })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(error) => return Err(ArchiveFsError::io(offered_path.to_path_buf(), error)),
+    };
+    let before = offered.len();
+    let added = add_lists_for_owned_systems(&mut sources, owned_systems, &mut offered)?;
+    if !added.is_empty() {
+        save_managed_dat_sources_to(config_path, &sources)?;
+    }
+    if offered.len() != before {
+        let text = serde_json::to_string_pretty(&offered).map_err(|error| {
+            ArchiveFsError::Config(format!("cannot write the offered MAME lists: {error}"))
+        })?;
+        crate::atomic_write_text(offered_path, &text)?;
+    }
+    Ok(added)
 }
 
 #[cfg(test)]
@@ -1365,5 +1455,114 @@ mod tests {
             sources.fbneo_entry().unwrap().update_policy,
             ManagedDatUpdatePolicy::Manual
         );
+    }
+
+    fn owned(names: &[&str]) -> std::collections::BTreeSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn an_install_with_the_default_eight_gets_the_gx4000_list_when_it_owns_gx4000_games() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("managed.toml");
+        let offered = dir.path().join("offered.json");
+        let mut sources = ManagedDatSources::new();
+        sources.add_default_mame_software_lists().unwrap();
+        save_managed_dat_sources_to(&config, &sources).unwrap();
+        // A library without GX4000 games changes nothing.
+        let none = top_up_lists_for_owned_systems(&config, &offered, &owned(&["NES"])).unwrap();
+        assert!(none.is_empty() && !offered.exists());
+        // Stored platform values may be an id or a display name.
+        for spelling in ["AmstradGX4000", "Amstrad GX4000"] {
+            let _ = fs::remove_file(&offered);
+            save_managed_dat_sources_to(&config, &sources).unwrap();
+            let added =
+                top_up_lists_for_owned_systems(&config, &offered, &owned(&[spelling])).unwrap();
+            assert_eq!(added, vec!["gx4000".to_string()], "{spelling}");
+        }
+        let loaded = load_managed_dat_sources_from(&config).unwrap();
+        assert!(loaded.has_mame_software_list("gx4000"));
+        assert_eq!(
+            loaded.entries().len(),
+            DEFAULT_MAME_SOFTWARE_LISTS.len() + 1
+        );
+        // Done once: a second run adds nothing.
+        let again =
+            top_up_lists_for_owned_systems(&config, &offered, &owned(&["AmstradGX4000"])).unwrap();
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn a_gx4000_list_the_person_removed_or_turned_off_is_never_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("managed.toml");
+        let offered = dir.path().join("offered.json");
+        let mut sources = ManagedDatSources::new();
+        sources.add_default_mame_software_lists().unwrap();
+        save_managed_dat_sources_to(&config, &sources).unwrap();
+        let systems = owned(&["AmstradGX4000"]);
+        top_up_lists_for_owned_systems(&config, &offered, &systems).unwrap();
+        // Removed by the person.
+        let mut loaded = load_managed_dat_sources_from(&config).unwrap();
+        loaded.remove_mame_software_list("gx4000").unwrap();
+        save_managed_dat_sources_to(&config, &loaded).unwrap();
+        assert!(
+            top_up_lists_for_owned_systems(&config, &offered, &systems)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !load_managed_dat_sources_from(&config)
+                .unwrap()
+                .has_mame_software_list("gx4000")
+        );
+        // Already configured and switched off before it was ever offered: kept as it is.
+        let _ = fs::remove_file(&offered);
+        let mut off = load_managed_dat_sources_from(&config).unwrap();
+        off.add_mame_software_list("gx4000", ManagedDatUpdatePolicy::Disabled)
+            .unwrap();
+        save_managed_dat_sources_to(&config, &off).unwrap();
+        assert!(
+            top_up_lists_for_owned_systems(&config, &offered, &systems)
+                .unwrap()
+                .is_empty()
+        );
+        let kept = load_managed_dat_sources_from(&config).unwrap();
+        let entry = kept
+            .entries()
+            .iter()
+            .find(|e| e.authoritative_name == "gx4000")
+            .unwrap();
+        assert_eq!(entry.update_policy, ManagedDatUpdatePolicy::Disabled);
+    }
+
+    #[test]
+    fn a_damaged_offered_file_stops_the_step_instead_of_adding_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("managed.toml");
+        let offered = dir.path().join("offered.json");
+        fs::write(&offered, "not json").unwrap();
+        let result = top_up_lists_for_owned_systems(&config, &offered, &owned(&["AmstradGX4000"]));
+        assert!(result.is_err());
+        assert!(!config.exists());
+    }
+
+    #[test]
+    fn a_config_holding_the_gx4000_entry_stays_readable_by_the_older_strict_reader() {
+        // The older version reads the file with the same typed fields and
+        // refuses unknown ones. The new version adds only an ordinary entry.
+        let text = "policies_explicit = true\n\n[[mame_software_lists]]\nauthoritative_name = \"gx4000\"\nupdate_policy = \"automatic\"\n";
+        let config: ManagedDatSourcesConfig = toml::from_str(text).unwrap();
+        assert_eq!(config.mame_software_lists[0].authoritative_name, "gx4000");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("managed.toml");
+        let mut sources = ManagedDatSources::new();
+        sources
+            .add_mame_software_list("gx4000", ManagedDatUpdatePolicy::Automatic)
+            .unwrap();
+        save_managed_dat_sources_to(&path, &sources).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        let reread: ManagedDatSourcesConfig = toml::from_str(&written).unwrap();
+        assert_eq!(reread.mame_software_lists.len(), 1);
     }
 }

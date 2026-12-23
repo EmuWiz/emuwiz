@@ -465,6 +465,33 @@ pub(super) fn summary(outcomes: &Outcomes) -> (String, Option<String>, bool) {
     (text, technical, updated > 0)
 }
 
+/// Puts the per-system MAME lists (such as the one for Amstrad GX4000) among
+/// the managed sources when the library holds games of that system. Done once
+/// per list: a list the person removed or turned off is never put back. A
+/// library or file that cannot be read leaves the sources as they are.
+fn add_lists_for_the_library() {
+    use archivefs_core::dat::managed_sources as managed;
+    let Some(owned) = archivefs_core::default_database_path()
+        .ok()
+        .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
+        .and_then(|database| database.library_platform_counts().ok())
+        .map(|counts| {
+            counts
+                .into_keys()
+                .collect::<std::collections::BTreeSet<String>>()
+        })
+    else {
+        return;
+    };
+    let (Ok(config), Ok(offered)) = (
+        managed::default_managed_dat_sources_config_path(),
+        archivefs_core::app_dirs::config_path(managed::OFFERED_LISTS_FILE),
+    ) else {
+        return;
+    };
+    let _ = managed::top_up_lists_for_owned_systems(&config, &offered, &owned);
+}
+
 /// The real run: the person's managed sources and catalogue store, over
 /// HTTPS, at low priority.
 fn production_run() -> Outcomes {
@@ -473,6 +500,7 @@ fn production_run() -> Outcomes {
         run_due_automatic_updates,
     };
     archivefs_core::dat::auto_identify::lower_this_thread_priority();
+    add_lists_for_the_library();
     let sources = archivefs_core::dat::managed_sources::load_managed_dat_sources_default()
         .map_err(|e| e.to_string())?;
     let now = std::time::SystemTime::now()
