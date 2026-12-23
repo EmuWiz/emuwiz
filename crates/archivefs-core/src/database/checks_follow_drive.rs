@@ -190,7 +190,11 @@ fn carry_locked(
         match file.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => {
-                return Err(try_again(&"another EmuWiz window is confirming a folder"));
+                return Err(Failure::TryAgain(ArchiveFsError::Database(
+                    "another EmuWiz window is confirming a folder right now, so this one was not \
+                     confirmed. Try again when it is done"
+                        .into(),
+                )));
             }
             Err(fs::TryLockError::Error(_)) => *lock = None,
         }
