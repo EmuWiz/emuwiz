@@ -16,6 +16,7 @@ use super::{
         family_children, family_for_route, family_home,
     },
 };
+use crate::dat_sources_page::front::DatPagePart;
 use crate::ui::{
     components::{StatusTone, page_hero},
     theme,
@@ -753,18 +754,11 @@ impl App {
                         Route::Section(Section::Romm) => self.romm_library_page(ui),
                         Route::Section(Section::Dat) => {
                             self.show_workflow_status(ui, false);
-                            // The status is the page; the rest is for those
-                            // who look for it, or come to set up one game.
-                            let open = self
-                                .native_workflows
-                                .as_mut()
-                                .is_some_and(|workflows| workflows.take_open_dat_details())
-                                || self.review.dat_context.is_some();
-                            let jumps = self
-                                .native_workflows
-                                .as_mut()
-                                .is_some_and(|workflows| *workflows.jump_to_catalogues());
-                            let details = egui::CollapsingHeader::new("Details")
+                            ui.add_space(8.0);
+                            self.dat_page_part(ui, DatPagePart::Front);
+                            // Setting up one game goes on in there.
+                            let open = self.review.dat_context.is_some();
+                            egui::CollapsingHeader::new("Details")
                                 .id_salt("dat-page-details")
                                 // Page tests look at what is inside.
                                 .default_open(cfg!(test))
@@ -776,19 +770,6 @@ impl App {
                                         self.go(Route::TosecInventory);
                                     }
                                 });
-                            // While it slides open only a strip of it counts as
-                            // page, and a jump ends there: jump until all of it
-                            // is there. Closed again there is nothing to jump to.
-                            if jumps
-                                && !details.fully_open()
-                                && let Some(workflows) = self.native_workflows.as_mut()
-                            {
-                                let slides = open || details.body_response.is_some();
-                                *workflows.jump_to_catalogues() = slides;
-                                if slides {
-                                    ui.ctx().request_repaint();
-                                }
-                            }
                         }
                         Route::Section(Section::Artwork) => self.artwork_metadata(ui, None),
                         Route::Section(Section::Mods) => self.mods_page(ui, None),
@@ -4308,12 +4289,16 @@ impl App {
                 self.go(Route::Section(Section::History));
             }
         });
+        self.dat_page_part(ui, DatPagePart::Details);
+    }
+
+    fn dat_page_part(&mut self, ui: &mut egui::Ui, part: DatPagePart) {
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),
             ))
         });
-        if let Some(route) = workflows.show_dat_sources(ui, &mut self.activity) {
+        if let Some(route) = workflows.show_dat_sources(ui, &mut self.activity, part) {
             self.go(route);
         }
     }

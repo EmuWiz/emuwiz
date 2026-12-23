@@ -234,8 +234,6 @@ pub(super) struct NativeWorkflows {
     /// The explicit CUE disc re-check running for one game, if any.
     disc_recheck_job: Option<(PathBuf, std::sync::mpsc::Receiver<String>)>,
     status_ui: crate::workflow_status_view::StatusUi,
-    /// Open Details at the next drawing of the catalogue page.
-    open_dat_details: bool,
     /// The last re-check's result, for the game it was run on.
     disc_recheck_message: Option<(PathBuf, String)>,
     /// The platform the Check My Games page was last aimed at from a route.
@@ -934,7 +932,6 @@ impl NativeWorkflows {
             dat_verification_seen: 0,
             disc_recheck_job: None,
             status_ui: Default::default(),
-            open_dat_details: false,
             disc_recheck_message: None,
             platform_check_applied: None,
             cheat_job: None,
@@ -3833,7 +3830,6 @@ impl NativeWorkflows {
                     let list = &mut self.app.sources_ui.dat_sources_ui;
                     list.needs_system = needs_system(&status);
                     list.show_needs_system();
-                    self.open_dat_details = true;
                 }
                 if *step == Step::ShowUnused {
                     let list = &mut self.app.sources_ui.dat_sources_ui;
@@ -3842,14 +3838,12 @@ impl NativeWorkflows {
                         crate::dat_sources_page::LocalDatStatusFilter::Unassigned;
                     list.show_unassigned_local_dat_sources = true;
                     list.go_to_local_source = true;
-                    self.open_dat_details = true;
                 }
                 // Reading again also counts the library again.
                 (!done || *step == Step::ReadAgain).then_some(ask)
             }
             Ask::FindCatalogue(id) => {
                 self.app.sources_ui.dat_sources_ui.show_entry(id);
-                self.open_dat_details = true;
                 Some(ask)
             }
             Ask::Pause => Some(ask),
@@ -3878,12 +3872,8 @@ impl NativeWorkflows {
         self.app.sources_ui.dat_sources_page.as_mut()
     }
 
-    /// Whether a button of the status led into the details.
-    pub(super) fn take_open_dat_details(&mut self) -> bool {
-        std::mem::take(&mut self.open_dat_details)
-    }
-
     /// Whether the catalogue page goes to its list when it is drawn next.
+    #[cfg(test)]
     pub(super) fn jump_to_catalogues(&mut self) -> &mut bool {
         &mut self.app.sources_ui.dat_sources_ui.go_to_local_source
     }
@@ -3892,42 +3882,17 @@ impl NativeWorkflows {
         &mut self,
         ui: &mut egui::Ui,
         activity: &mut Activity,
+        part: crate::dat_sources_page::front::DatPagePart,
     ) -> Option<Route> {
+        use crate::dat_sources_page::front::DatPagePart;
         self.app
             .navigate_to_sources_tab(crate::navigation::SourcesTab::Dats);
         app_polling::start_view_gated_work(&mut self.app, ui.ctx());
-        // Inventory enumeration and managed snapshot checks already run on
-        // the picker worker. Do not construct the entire DAT page a second
-        // time here just to show counts; its own renderer builds it once.
-        let picker = &mut self.app.sources_ui.dat_sources_ui.catalogue_picker;
-        picker.ensure_loaded();
-        if picker.poll() {
-            ui.ctx().request_repaint();
-        } else if picker.loading {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(50));
+        if part == DatPagePart::Details {
+            self.app.sources_ui.dat_duel.show_section(ui);
         }
-        let inventory = if picker.loading {
-            "Counting your catalogues…".to_owned()
-        } else if let Some(error) = &picker.error {
-            format!("Your catalogues could not be counted: {error}")
-        } else {
-            crate::dat_catalogue_picker::in_plain_words(picker.summaries())
-        };
-        self.app.show_dat_sources_with_duel(ui);
+        self.app.show_dat_sources_page_mode(ui, false, part);
         self.observe_dat_activity(activity);
-        crate::ui::components::card(ui, |ui| {
-            ui.strong("Catalogues on this computer");
-            ui.label(inventory);
-            ui.label("This counts catalogues, not games. EmuWiz checks your games against them in the background while automatic identification is on. To check one system yourself, open Identify Games.");
-        });
-        ui.heading("Import a catalogue");
-        crate::ui::components::card(ui, |ui| {
-            ui.strong("No-Intro pack import");
-            // The working chooser lives in the No-Intro card further down; this
-            // card only points at it, so it must not look like a control.
-            ui.label(format!("Download the pack from No-Intro's website in your browser, then press \u{201c}{}\u{201d} in the No-Intro card above. EmuWiz checks the pack before any game check can use it.", crate::dat_sources_page::NO_INTRO_CHOOSER));
-        });
         (self.app.view == crate::navigation::MainView::CheckGames).then(|| {
             self.app
                 .sources_ui

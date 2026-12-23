@@ -60,6 +60,11 @@ pub(super) enum TosecJobResult {
     Activated(Box<Result<Activated, String>>),
     /// An earlier release is in use again, and what that did to the list.
     RolledBack(Box<Result<tosec::TosecRegistrationOutcome, String>>),
+    /// What the person chose to add is this.
+    Recognised {
+        path: PathBuf,
+        what: Result<super::add_any::Added, String>,
+    },
     NoIntroInspected(Box<Result<NoIntroPackInspection, String>>),
     NoIntroStaged(Box<NoIntroStagedParts>),
     NoIntroActivated(Box<Result<NoIntroPackActivationReport, String>>),
@@ -858,7 +863,11 @@ impl DatSourcesPageState {
                 Ok(inspection) => self.no_intro_inspection = Some(inspection),
                 Err(error) => self.no_intro_action_error = Some(error),
             },
-            TosecJobResult::NoIntroStaged(result) => self.finish_no_intro_stage(*result),
+            TosecJobResult::Recognised { path, what } => self.add_recognised(path, what),
+            TosecJobResult::NoIntroStaged(result) => {
+                self.finish_no_intro_stage(*result);
+                self.no_intro_pack_read();
+            }
             TosecJobResult::NoIntroActivated(result) => self.finish_no_intro_activation(*result),
             TosecJobResult::Refreshed(done) => self.finish_tosec_refresh(done),
             TosecJobResult::AlreadyHave {

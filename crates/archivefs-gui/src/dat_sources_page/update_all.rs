@@ -920,20 +920,8 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
     // Redump game lists are added by hand, so they are not part of the
     // "EmuWiz downloads for you" figures.
     let counts = count_catalogues(rows().filter(|row| !is_manual_redump_games(row)));
-    let fetchable: Vec<_> = rows()
-        .filter(|row| {
-            row.configured
-                && row.update_policy != ManagedDatUpdatePolicy::Disabled
-                && ManagedDatUpdatePolicy::automatic_possible(row.provider)
-                && !is_manual_redump_games(row)
-        })
-        .collect();
-    let automatic = fetchable
-        .iter()
-        .filter(|row| row.update_policy == ManagedDatUpdatePolicy::Automatic)
-        .count();
     widgets::full_width_card(ui, |ui| {
-        ui.strong("Catalogues EmuWiz downloads for you");
+        ui.strong("The catalogues EmuWiz downloads for you, counted");
         ui.weak("Only the lists EmuWiz can fetch itself are counted here. Lists you imported by hand are counted below.");
         ui.horizontal_wrapped(|ui| {
             for (label, value) in [
@@ -951,71 +939,6 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         if counts.unchecked > 0 {
             ui.weak("\"Confirmed up to date\" appears only after a check against the provider. Until you check, a catalogue is installed, but whether it is the newest is not known.");
         }
-        ui.horizontal_wrapped(|ui| {
-            let can_run = !view.background_busy
-                && view.managed_load_error.is_none()
-                && !fetchable.is_empty();
-            if widgets::action_button(ui, "Update All", widgets::ActionStyle::Primary, can_run)
-                .on_hover_text("Checks every catalogue EmuWiz can download and installs newer versions. Your games are never touched, and the previous version is kept so you can roll back.")
-                .clicked()
-            {
-                action = Some(DatSourcesPageAction::UpdateAllManagedDats);
-            }
-            let mut weekly = !fetchable.is_empty() && automatic == fetchable.len();
-            if ui
-                .add_enabled(
-                    can_run,
-                    egui::Checkbox::new(&mut weekly, "Update all automatically every week (catalogues you add later join the weekly run; Redump lists are added by hand)"),
-                )
-                .changed()
-            {
-                action = Some(DatSourcesPageAction::SetAllManagedUpdatePolicy { automatic: weekly });
-            }
-            ui.weak(format!(
-                "{automatic} of {} sources automatic. Each source also has its own switch below.",
-                fetchable.len()
-            ));
-        });
-        if view.update_all_running {
-            ui.label("Updating catalogues…");
-        }
-        for line in &view.update_all_report {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(&line.label);
-                ui.label(&line.text);
-                if line.failed
-                    && widgets::action_button(
-                        ui,
-                        "Retry",
-                        widgets::ActionStyle::Secondary,
-                        !view.background_busy,
-                    )
-                    .clicked()
-                {
-                    action = Some(DatSourcesPageAction::RetryManagedDat {
-                        source_id: line.source_id.clone(),
-                    });
-                }
-            });
-        }
-        if view.update_all_report.iter().any(|line| line.failed) {
-            ui.weak("Other catalogues were not affected. No Internet route? Download the catalogue from the provider's site and use Import below.");
-        }
-        ui.horizontal_wrapped(|ui| {
-            let can_import = !view.background_busy && view.tosec_load_error.is_none();
-            let clicked = widgets::action_button(ui, "Import TOSEC pack (ZIP)…", widgets::ActionStyle::Secondary, can_import)
-                .on_hover_text("Choose the TOSEC release ZIP you downloaded. EmuWiz unpacks only its DAT files and ticks the catalogues for the systems you own.")
-                .clicked();
-            if let Some(path) = crate::ui::picker::Dialog::new().set_title("Choose the TOSEC release pack ZIP").add_filter("ZIP", &["zip"]).pick_file_if(ui.ctx(), clicked)
-            {
-                action = Some(DatSourcesPageAction::ImportTosecPackOneStep { path });
-            }
-            let clicked = widgets::action_button(ui, "Import TOSEC pack (folder)…", widgets::ActionStyle::Secondary, can_import).clicked();
-            if let Some(path) = crate::ui::picker::Dialog::new().set_title("Choose an extracted TOSEC release pack").pick_folder_if(ui.ctx(), clicked)
-            {
-                action = Some(DatSourcesPageAction::ImportTosecPackOneStep { path });
-            }
-        });
         let recommended: Vec<&CoverageRow> = view
             .catalogue_coverage
             .iter()
@@ -1073,27 +996,114 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         {
             action = Some(DatSourcesPageAction::RefreshCatalogues);
         }
-        if let Some(notice) = &view.pack_notice {
-            ui.label(notice);
-        }
-        if let Some(asked) = show_unfinished_imports(ui, view) {
-            action = Some(asked);
-        }
-        if view.pack_undo_available
-            && widgets::action_button(
-                ui,
-                "Undo the last catalogue update",
-                widgets::ActionStyle::Secondary,
-                !view.background_busy,
-            )
-            .on_hover_text("Puts back the catalogues the last update replaced, with their on/off, priority and system choices. Catalogues you added since are kept.")
-            .clicked()
-        {
-            action = Some(DatSourcesPageAction::UndoTosecPackUpdate);
-        }
         show_validation_summary(ui, view);
         show_coverage(ui, view);
     });
+    action
+}
+
+/// The one button that brings every catalogue up to date, and whether that
+/// happens by itself.
+pub(super) fn show_updates(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+) -> Option<DatSourcesPageAction> {
+    let mut action = None;
+    let rows = || {
+        view.managed_rows
+            .iter()
+            .chain(&view.redump_bios_rows)
+            .chain(&view.redump_game_rows)
+            .chain(&view.fbneo_rows)
+    };
+    let fetchable: Vec<_> = rows()
+        .filter(|row| {
+            row.configured
+                && row.update_policy != ManagedDatUpdatePolicy::Disabled
+                && ManagedDatUpdatePolicy::automatic_possible(row.provider)
+                && !is_manual_redump_games(row)
+        })
+        .collect();
+    let automatic = fetchable
+        .iter()
+        .filter(|row| row.update_policy == ManagedDatUpdatePolicy::Automatic)
+        .count();
+    let can_run =
+        !view.background_busy && view.managed_load_error.is_none() && !fetchable.is_empty();
+    if widgets::action_button(
+        ui,
+        "Check for updates",
+        widgets::ActionStyle::Secondary,
+        can_run,
+    )
+    .on_hover_text("Looks for a newer version of every catalogue EmuWiz may download, and installs it. The version before is kept so you can go back. No game file is touched.")
+    .clicked()
+    {
+        action = Some(DatSourcesPageAction::UpdateAllManagedDats);
+    }
+    let mut weekly = !fetchable.is_empty() && automatic == fetchable.len();
+    if ui
+        .add_enabled(
+            can_run,
+            egui::Checkbox::new(&mut weekly, "Every week by itself"),
+        )
+        .on_hover_text("Catalogues you add later join in. Lists a provider lets nobody download by program stay yours to add.")
+        .changed()
+    {
+        action = Some(DatSourcesPageAction::SetAllManagedUpdatePolicy { automatic: weekly });
+    }
+    action
+}
+
+/// What the last update or import did, with what can be done about it.
+pub(super) fn show_outcome(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+) -> Option<DatSourcesPageAction> {
+    let mut action = None;
+    if view.update_all_running {
+        ui.label("Updating catalogues…");
+    }
+    for line in &view.update_all_report {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(&line.label);
+            ui.label(&line.text);
+            if line.failed
+                && widgets::action_button(
+                    ui,
+                    "Retry",
+                    widgets::ActionStyle::Secondary,
+                    !view.background_busy,
+                )
+                .clicked()
+            {
+                action = Some(DatSourcesPageAction::RetryManagedDat {
+                    source_id: line.source_id.clone(),
+                });
+            }
+        });
+    }
+    if view.update_all_report.iter().any(|line| line.failed) {
+        ui.weak("Other catalogues were not affected. No Internet route? Download the catalogue from the provider's site and add it here.");
+    }
+    if let Some(notice) = &view.pack_notice {
+        ui.label(notice);
+    }
+    if let Some(asked) = show_unfinished_imports(ui, view) {
+        action = Some(asked);
+    }
+    if view.pack_undo_available
+        && widgets::action_button(
+            ui,
+            "Undo the last catalogue update",
+            widgets::ActionStyle::Secondary,
+            !view.background_busy,
+        )
+        .on_hover_text("Puts back the catalogues the last update replaced, with their on/off, priority and system choices. Catalogues you added since are kept.")
+        .clicked()
+    {
+        action = Some(DatSourcesPageAction::UndoTosecPackUpdate);
+    }
     action
 }
 

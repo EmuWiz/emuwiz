@@ -183,7 +183,7 @@ mod tests {
         for _ in 0..2 {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    family_status_panel::show(ui, &view);
+                    front::show(ui, &view, &mut DatSourcesPageUi::default());
                     show_no_intro_lifecycle_status(ui, &view);
                 });
             });
@@ -200,7 +200,7 @@ mod tests {
         assert!(
             !texts
                 .iter()
-                .any(|text| text.starts_with("Updated by importing a pack."))
+                .any(|text| text.starts_with("Not there yet. Download the pack"))
         );
         // The window goes on without waiting for it.
         assert!(!page.poll_no_intro_check());

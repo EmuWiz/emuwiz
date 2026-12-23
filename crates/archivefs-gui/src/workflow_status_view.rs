@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use archivefs_core::dat::catalogue_change::ChangeTally;
 use archivefs_core::dat::catalogue_overview::ProblemKind;
 use archivefs_core::dat::workflow_status::{
-    GameCounts, HoldReason, Need, Step, SystemWithoutCatalogue, Work, WorkKind, WorkflowStatus,
+    GameCounts, GameParts, HoldReason, Need, Step, SystemWithoutCatalogue, Work, WorkKind,
+    WorkflowStatus,
 };
 use eframe::egui;
 
@@ -107,9 +108,13 @@ pub(crate) fn show(
             ui.add(egui::ProgressBar::new(work.done as f32 / total as f32).desired_height(12.0));
         }
         ui.add_space(4.0);
-        for line in status.count_lines() {
-            ui.label(line);
+        let [catalogues, games] = status.count_lines();
+        if let Some(parts) = status.game_parts() {
+            show_parts(ui, &parts);
+        } else {
+            ui.label(games);
         }
+        ui.label(catalogues);
         if let Some(line) = status.waiting_line() {
             ui.label(line);
         }
@@ -140,6 +145,37 @@ pub(crate) fn show(
         }
     });
     ask
+}
+
+/// All games, and next to it the parts they are made of.
+fn show_parts(ui: &mut egui::Ui, parts: &GameParts) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(&parts.all).size(18.0).strong());
+        if !parts.note.is_empty() {
+            ui.weak(&parts.note);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+        for (what, games) in &parts.parts {
+            let tone = match *what {
+                "Verified" => widgets::StatusTone::Success,
+                "For you to choose" => widgets::StatusTone::Warning,
+                _ => widgets::StatusTone::Pending,
+            };
+            egui::Frame::new()
+                .stroke(egui::Stroke::new(1.0_f32, tone.color(ui)))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(games).size(20.0).strong());
+                        ui.label(*what);
+                    });
+                });
+        }
+    });
+    ui.add_space(4.0);
 }
 
 /// What nobody has to do anything about, at the top of Details.

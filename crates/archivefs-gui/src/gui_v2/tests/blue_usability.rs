@@ -797,46 +797,6 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
     assert!(ui.local_source_status == crate::dat_sources_page::LocalDatStatusFilter::All);
 }
 
-/// Nothing keeps the window drawing for a list that is not going to be shown.
-#[test]
-fn details_closed_on_the_way_ends_the_jump() {
-    let context = egui::Context::default();
-    let (_folder, mut app) = long_dat_page(&context);
-    // High enough for what is inside Details to be in view, whatever the
-    // status above it says.
-    const TALL: [f32; 2] = [1280.0, 4000.0];
-    let settled = |app: &mut App| {
-        for _ in 0..90 {
-            frame(&context, app, TALL);
-        }
-        frame(&context, app, TALL)
-    };
-    let press_details = |app: &mut App| {
-        let details = seen(&settled(app), "Details").expect("in view");
-        click(&context, app, TALL, details.center());
-    };
-    press_details(&mut app);
-    let open = |output: &egui::FullOutput| top_of(output, "Verify library games…").is_some();
-    assert!(open(&settled(&mut app)));
-    // Sent to the list while Details slides shut.
-    press_details(&mut app);
-    assert!(open(&frame(&context, &mut app, TALL)), "half open");
-    *app.native_workflows.as_mut().unwrap().jump_to_catalogues() = true;
-    let closed = |output: &egui::FullOutput, app: &mut App| {
-        assert!(top_of(output, "Verify library games…").is_none(), "closed");
-        assert!(!still_jumps(app));
-        let wait = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-        assert!(wait > std::time::Duration::ZERO, "draws on and on");
-    };
-    let output = settled(&mut app);
-    closed(&output, &mut app);
-
-    // Asked for without opening Details at all.
-    *app.native_workflows.as_mut().unwrap().jump_to_catalogues() = true;
-    let output = settled(&mut app);
-    closed(&output, &mut app);
-}
-
 // ------------------------------------------------- D3 Review identity
 
 /// Play on an unverified game leads on to the existing Review identity route

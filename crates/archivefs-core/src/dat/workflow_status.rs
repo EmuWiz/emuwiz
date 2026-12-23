@@ -194,6 +194,16 @@ pub struct GameCounts {
     pub verified_now: usize,
 }
 
+/// See [`WorkflowStatus::game_parts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameParts {
+    /// "146,935 games".
+    pub all: String,
+    pub parts: Vec<(&'static str, String)>,
+    /// Empty when there is nothing to add.
+    pub note: String,
+}
+
 /// Why games cannot be checked now. All zero in a count that was kept by a
 /// version that did not note it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -615,6 +625,33 @@ impl WorkflowStatus {
             }
         };
         [catalogues, games]
+    }
+
+    /// The games in parts that add up to all of them, for number tiles, and
+    /// what has to be said about their age. `None` while there is no count to
+    /// show or no game.
+    pub fn game_parts(&self) -> Option<GameParts> {
+        let g = self.games.as_ref().filter(|g| g.games > 0)?;
+        let mut parts = vec![
+            ("Verified", g.verified),
+            ("In no catalogue", g.checked_without_match),
+            ("Still to check", g.to_check),
+            ("Waiting", g.waiting),
+        ];
+        if g.need_choice > 0 {
+            parts.push(("For you to choose", g.need_choice));
+        }
+        // The line ends its counts with a full stop; what follows is about them.
+        let [_, line] = self.count_lines();
+        let note = line.split_once(". ").map_or("", |(_, note)| note);
+        Some(GameParts {
+            all: counted(g.games, "game", "games"),
+            parts: parts
+                .into_iter()
+                .map(|(what, games)| (what, number(games)))
+                .collect(),
+            note: note.to_string(),
+        })
     }
 
     /// Why games wait, most first. `None` when none waits.

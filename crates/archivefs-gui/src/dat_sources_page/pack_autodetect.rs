@@ -350,7 +350,7 @@ impl DatSourcesPageState {
                         self.no_intro_selected_pack = Some(pack.path.clone());
                     }
                     self.update_all.pack_notice = Some(format!(
-                        "Found a No-Intro catalogue pack in Downloads ({} catalogues). It is selected under No-Intro below; press Inspect to compare it with the one you have.",
+                        "Found a No-Intro catalogue pack in Downloads ({} catalogues). Press Add it, and it is used when it is newer than yours.",
                         pack.dat_count
                     ));
                 }

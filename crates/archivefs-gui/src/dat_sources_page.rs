@@ -131,11 +131,13 @@ use crate::{
     database_state_path,
 };
 
+mod add_any;
 mod auto_adopt;
 mod auto_card;
 mod custom;
 mod family_status_panel;
 mod file_looks;
+pub(crate) mod front;
 pub(crate) mod in_place;
 mod kept;
 mod libretro_card;
@@ -1013,6 +1015,8 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) tosec_last_apply: Option<TosecApplyView>,
     pub(crate) tosec_managed: TosecManagedLifecycleView,
     pub(crate) no_intro_selected_pack: Option<(String, u64)>,
+    /// Why the pack just read is not used without asking.
+    pub(crate) no_intro_question: Option<&'static str>,
     pub(crate) no_intro_inspection: Option<NoIntroPackInspection>,
     pub(crate) no_intro_staged: Option<NoIntroPackInspection>,
     pub(crate) no_intro_staged_comparison: Option<NoIntroPackComparison>,
@@ -2593,6 +2597,15 @@ pub(crate) enum DatSourcesPageAction {
     ImportCatalogueFile {
         path: PathBuf,
     },
+    /// A pack, a file or a folder of any provider: what it is, EmuWiz finds
+    /// out itself.
+    AddCatalogues {
+        path: PathBuf,
+    },
+    /// Reads the chosen No-Intro pack and uses it when it is the newer one.
+    UseChosenNoIntroPack,
+    /// Leaves the No-Intro pack in use that is.
+    KeepNoIntroPack,
     /// Starts a bounded, read-only inspection of a possible replacement for
     /// an existing local MAME source. No registry state changes here.
     ChooseMameReplacement {
@@ -3793,6 +3806,9 @@ pub(crate) struct DatSourcesPageState {
     /// The view above is being read again.
     tosec_managed_reading: Option<Receiver<TosecManagedLifecycleView>>,
     no_intro_selected_pack: Option<PathBuf>,
+    /// The pack being read is used straight away when that is certain.
+    no_intro_one_press: bool,
+    no_intro_question: Option<&'static str>,
     no_intro_inspection: Option<NoIntroPackInspection>,
     no_intro_staged: Option<NoIntroPackInspection>,
     no_intro_staged_comparison: Option<NoIntroPackComparison>,
@@ -4218,6 +4234,8 @@ impl DatSourcesPageState {
             tosec_managed_view: TosecManagedLifecycleView::empty(),
             tosec_managed_reading: None,
             no_intro_selected_pack: None,
+            no_intro_one_press: false,
+            no_intro_question: None,
             no_intro_inspection: None,
             no_intro_staged: None,
             no_intro_staged_comparison: None,
@@ -5373,6 +5391,9 @@ impl DatSourcesPageState {
                 self.no_intro_action_error = None;
                 self.no_intro_import_status = None;
             }
+            DatSourcesPageAction::AddCatalogues { path } => self.add_catalogues(path),
+            DatSourcesPageAction::UseChosenNoIntroPack => self.use_chosen_no_intro_pack(),
+            DatSourcesPageAction::KeepNoIntroPack => self.no_intro_question = None,
             DatSourcesPageAction::InspectNoIntroPack => self.inspect_no_intro_pack(),
             DatSourcesPageAction::StageNoIntroPack => self.stage_no_intro_pack(),
             DatSourcesPageAction::ActivateNoIntroPack => self.activate_no_intro_pack(),
@@ -6332,6 +6353,7 @@ impl DatSourcesPageState {
 
     fn activate_no_intro_pack(&mut self) {
         self.no_intro_action_error = None;
+        self.no_intro_question = None;
         let root = match archivefs_core::app_dirs::data_path("no_intro_pack") {
             Ok(root) => root,
             Err(error) => {
@@ -8770,6 +8792,7 @@ impl DatSourcesPageState {
                 being_read: self.tosec_managed_reading.is_some(),
                 ..self.tosec_managed_view.clone()
             },
+            no_intro_question: self.no_intro_question,
             no_intro_selected_pack: self.no_intro_selected_pack.as_ref().and_then(|path| {
                 self.storage
                     .stat(path, true)
@@ -10904,8 +10927,18 @@ const OWNED_AND_MISSING: &str = "What you have and what is missing, by system";
 /// The one working No-Intro pack chooser; other pages point at it by name.
 pub(crate) const NO_INTRO_CHOOSER: &str = "Choose downloaded ZIP…";
 
-/// Draws the page and returns at most one requested action.
+/// Draws the whole page and returns at most one requested action.
 pub(crate) fn show_dat_sources_page(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    ui_state: &mut DatSourcesPageUi,
+) -> Option<DatSourcesPageAction> {
+    let front = front::show(ui, view, ui_state);
+    front.or(show_dat_details(ui, view, ui_state))
+}
+
+/// What few people need: behind Details.
+fn show_dat_details(
     ui: &mut egui::Ui,
     view: &DatSourcesPageView,
     ui_state: &mut DatSourcesPageUi,
@@ -10915,9 +10948,6 @@ pub(crate) fn show_dat_sources_page(
     if let Some(all_action) = update_all::show(ui, view) {
         action = Some(all_action);
     }
-    if let Some(family_action) = family_status_panel::show(ui, view) {
-        action = Some(family_action);
-    }
     if let Some(health_action) = update_health::show(ui, view) {
         action = Some(health_action);
     }
@@ -10925,23 +10955,6 @@ pub(crate) fn show_dat_sources_page(
         action = Some(verify_action);
     }
     ui.add_space(theme::SPACE_MD);
-    if let Some(import_action) = show_toolbar(ui, view, ui_state) {
-        action = Some(import_action);
-    }
-
-    if let Some(error) = &view.load_error {
-        widgets::banner(
-            ui,
-            "Catalogue list could not be loaded",
-            &format!(
-                "{error}\nShowing an empty list. Saving is disabled so the existing file is not \
-                 overwritten."
-            ),
-            widgets::StatusTone::Blocked,
-        );
-        ui.add_space(8.0);
-    }
-
     ui.label("Checking a catalogue only reads your games. Changes always require a separate preview and approval.");
     ui.add_space(10.0);
 
@@ -10974,6 +10987,166 @@ pub(crate) fn show_dat_sources_page(
         }
     });
 
+    if action.is_none()
+        && let Some(coverage_action) = show_dat_coverage_section(ui, view, ui_state)
+    {
+        action = Some(coverage_action);
+    }
+    ui.add_space(12.0);
+
+    egui::CollapsingHeader::new("Catalogue setup and verification")
+        .default_open(view.rows.is_empty())
+        .show(ui, |ui| {
+            if let Some(acquisition_action) = show_evidence_acquisition_section(ui, view) {
+                action = Some(acquisition_action);
+            }
+            ui.add_space(10.0);
+        });
+    if action.is_some() {
+        ui.ctx().request_repaint();
+    }
+    ui.add_space(10.0);
+
+    if let Some(running) = view.running.as_ref().or(view.catalogue_work.as_ref())
+        && let Some(job_action) = show_running_job(ui, running)
+    {
+        action = Some(job_action);
+    }
+
+    ui.add_space(12.0);
+    // Everyday use is the Catalogues card above; per-source management, TOSEC
+    // pack groups and policy are detail, kept one click away. (Page tests
+    // render it open unless they say otherwise.)
+    egui::CollapsingHeader::new("Advanced catalogue management")
+        .id_salt("advanced-catalogue-management")
+        .default_open(ui_state.advanced_open.unwrap_or(cfg!(test)))
+        .show(ui, |ui| {
+            ui.add_space(12.0);
+            if action.is_none()
+                && let Some(managed_action) = show_managed_dat_sources_section(ui, view, ui_state)
+            {
+                action = Some(managed_action);
+            }
+
+            ui.add_space(12.0);
+            if action.is_none()
+                && let Some(tosec_action) = show_tosec_release_packs_section(ui, view, ui_state)
+            {
+                action = Some(tosec_action);
+            }
+
+            // The policy section is always shown: its preferences and the Effective
+            // Policy Summary are meaningful even before any source is registered.
+            if action.is_none()
+                && let Some(policy_action) = show_dat_policy_section(ui, &view.policy)
+            {
+                action = Some(policy_action);
+            }
+        });
+
+    if let Some(offer) = show_remote_offer(ui, view)
+        && action.is_none()
+    {
+        action = Some(offer);
+    }
+    if let Some(error) = &view.audit_error {
+        ui.add_space(8.0);
+        widgets::banner(
+            ui,
+            "Audit could not run",
+            error,
+            widgets::StatusTone::Blocked,
+        );
+    }
+    if action.is_none()
+        && let Some(corrections) = &view.platform_corrections
+        && let Some(corrections_action) = platform_corrections_panel::show(ui, corrections)
+    {
+        action = Some(DatSourcesPageAction::PlatformCorrections(
+            corrections_action,
+        ));
+    }
+    if let Some(enrichment) = &view.identity_enrichment {
+        ui.add_space(8.0);
+        if enrichment.conflicts > 0 {
+            let mut detail = String::new();
+            for conflict in enrichment.conflict_details.iter().take(3) {
+                if !detail.is_empty() {
+                    detail.push('\n');
+                }
+                let evidence = conflict
+                    .evidence
+                    .iter()
+                    .map(|item| {
+                        format!(
+                            "{}: {}",
+                            item.source.label(),
+                            archivefs_core::platform::display_name_for(&item.platform)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                detail.push_str(&format!("{evidence} — Review required"));
+            }
+            if enrichment.conflict_details.len() > 3 {
+                detail.push_str(&format!(
+                    "\n…and {} more conflict(s)",
+                    enrichment.conflict_details.len() - 3
+                ));
+            }
+            widgets::banner(
+                ui,
+                "Platform conflict",
+                &detail,
+                widgets::StatusTone::Warning,
+            );
+        } else if enrichment.applied > 0 {
+            widgets::banner(
+                ui,
+                "Platform identity enriched",
+                &format!(
+                    "{} library item(s) received verified DAT platform provenance. No ROM files or links were changed.",
+                    enrichment.applied
+                ),
+                widgets::StatusTone::Success,
+            );
+        }
+    }
+    if let Some(audit) = &view.audit {
+        ui.add_space(10.0);
+        show_audit_result(ui, audit);
+    }
+
+    // The read-only rename-planning section, shown when the latest audit
+    // produced a plan. It only ever displays and records review decisions.
+    if let Some(plan) = &view.rename_plan
+        && action.is_none()
+        && let Some(plan_action) = show_rename_plan_section(ui, plan, ui_state)
+    {
+        action = Some(plan_action);
+    }
+
+    // Rename planning and journal/recovery history belong to Identify & Rename
+    // and History & Logs. DAT Sources remains a catalogue-management surface;
+    // keeping settled rename transactions out of this page prevents unrelated
+    // old smoke-test records from looking like DAT health warnings. The data is
+    // retained and the task-oriented Identify & Rename page still renders it.
+
+    if !view.load_problems.is_empty() || !view.unresolved.is_empty() {
+        ui.add_space(10.0);
+        show_kept_but_not_understood(ui, view);
+    }
+
+    action
+}
+
+/// The list of catalogues, with the search that opens it.
+fn show_catalogue_list(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    ui_state: &mut DatSourcesPageUi,
+) -> Option<DatSourcesPageAction> {
+    let mut action = None;
     // Shared page-level visibility toggle: governs both the coverage
     // section below and the "Local DAT Sources" list further down, so a
     // library with a large local registry does not open on a wall of
@@ -11059,49 +11232,11 @@ pub(crate) fn show_dat_sources_page(
     keep_jump(ui, &mut ui_state.jumped_at, show_matches);
     ui.add_space(6.0);
 
-    if action.is_none()
-        && let Some(coverage_action) = show_dat_coverage_section(ui, view, ui_state)
-    {
-        action = Some(coverage_action);
-    }
-    ui.add_space(12.0);
-
-    egui::CollapsingHeader::new("Catalogue setup and verification")
-        .default_open(view.rows.is_empty())
-        .show(ui, |ui| {
-            if let Some(acquisition_action) = show_evidence_acquisition_section(ui, view) {
-                action = Some(acquisition_action);
-            }
-            ui.add_space(10.0);
-        });
-    if action.is_some() {
-        ui.ctx().request_repaint();
-    }
-    ui.add_space(10.0);
-
-    save_result::show(ui, &view.save_results);
-
-    if let Some(running) = view.running.as_ref().or(view.catalogue_work.as_ref())
-        && let Some(job_action) = show_running_job(ui, running)
-    {
-        action = Some(job_action);
-    }
-
-    if let Some(error) = &view.action_error {
-        widgets::banner(
-            ui,
-            "That could not be done",
-            error,
-            widgets::StatusTone::Blocked,
-        );
-        ui.add_space(8.0);
-    }
-
     let has_mame_recovery = view
         .rows
         .iter()
         .any(|row| row.mame_replacement_available && row.current_file_missing_or_invalid);
-    let installed = egui::CollapsingHeader::new("Installed DATs — local files")
+    let installed = egui::CollapsingHeader::new("The list of catalogues")
         // Keep the established small-source workflow expanded; the wall of
         // rows is the large-registry case this wrapper is meant to contain.
         // A broken MAME source is different: its recovery action must be
@@ -11307,130 +11442,6 @@ pub(crate) fn show_dat_sources_page(
         installed
             .header_response
             .scroll_to_me(Some(egui::Align::TOP));
-    }
-
-    ui.add_space(12.0);
-    // Everyday use is the Catalogues card above; per-source management, TOSEC
-    // pack groups and policy are detail, kept one click away. (Page tests
-    // render it open unless they say otherwise.)
-    egui::CollapsingHeader::new("Advanced catalogue management")
-        .id_salt("advanced-catalogue-management")
-        .default_open(ui_state.advanced_open.unwrap_or(cfg!(test)))
-        .show(ui, |ui| {
-            ui.add_space(12.0);
-            if action.is_none()
-                && let Some(managed_action) = show_managed_dat_sources_section(ui, view, ui_state)
-            {
-                action = Some(managed_action);
-            }
-
-            ui.add_space(12.0);
-            if action.is_none()
-                && let Some(tosec_action) = show_tosec_release_packs_section(ui, view, ui_state)
-            {
-                action = Some(tosec_action);
-            }
-
-            // The policy section is always shown: its preferences and the Effective
-            // Policy Summary are meaningful even before any source is registered.
-            if action.is_none()
-                && let Some(policy_action) = show_dat_policy_section(ui, &view.policy)
-            {
-                action = Some(policy_action);
-            }
-        });
-
-    if let Some(offer) = show_remote_offer(ui, view)
-        && action.is_none()
-    {
-        action = Some(offer);
-    }
-    if let Some(error) = &view.audit_error {
-        ui.add_space(8.0);
-        widgets::banner(
-            ui,
-            "Audit could not run",
-            error,
-            widgets::StatusTone::Blocked,
-        );
-    }
-    if action.is_none()
-        && let Some(corrections) = &view.platform_corrections
-        && let Some(corrections_action) = platform_corrections_panel::show(ui, corrections)
-    {
-        action = Some(DatSourcesPageAction::PlatformCorrections(
-            corrections_action,
-        ));
-    }
-    if let Some(enrichment) = &view.identity_enrichment {
-        ui.add_space(8.0);
-        if enrichment.conflicts > 0 {
-            let mut detail = String::new();
-            for conflict in enrichment.conflict_details.iter().take(3) {
-                if !detail.is_empty() {
-                    detail.push('\n');
-                }
-                let evidence = conflict
-                    .evidence
-                    .iter()
-                    .map(|item| {
-                        format!(
-                            "{}: {}",
-                            item.source.label(),
-                            archivefs_core::platform::display_name_for(&item.platform)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                detail.push_str(&format!("{evidence} — Review required"));
-            }
-            if enrichment.conflict_details.len() > 3 {
-                detail.push_str(&format!(
-                    "\n…and {} more conflict(s)",
-                    enrichment.conflict_details.len() - 3
-                ));
-            }
-            widgets::banner(
-                ui,
-                "Platform conflict",
-                &detail,
-                widgets::StatusTone::Warning,
-            );
-        } else if enrichment.applied > 0 {
-            widgets::banner(
-                ui,
-                "Platform identity enriched",
-                &format!(
-                    "{} library item(s) received verified DAT platform provenance. No ROM files or links were changed.",
-                    enrichment.applied
-                ),
-                widgets::StatusTone::Success,
-            );
-        }
-    }
-    if let Some(audit) = &view.audit {
-        ui.add_space(10.0);
-        show_audit_result(ui, audit);
-    }
-
-    // The read-only rename-planning section, shown when the latest audit
-    // produced a plan. It only ever displays and records review decisions.
-    if let Some(plan) = &view.rename_plan
-        && action.is_none()
-        && let Some(plan_action) = show_rename_plan_section(ui, plan, ui_state)
-    {
-        action = Some(plan_action);
-    }
-
-    // Rename planning and journal/recovery history belong to Identify & Rename
-    // and History & Logs. DAT Sources remains a catalogue-management surface;
-    // keeping settled rename transactions out of this page prevents unrelated
-    // old smoke-test records from looking like DAT health warnings. The data is
-    // retained and the task-oriented Identify & Rename page still renders it.
-
-    if !view.load_problems.is_empty() || !view.unresolved.is_empty() {
-        ui.add_space(10.0);
-        show_kept_but_not_understood(ui, view);
     }
 
     action
@@ -14176,96 +14187,6 @@ fn managed_dat_status_presentation(status: &ManagedDatStatusView) -> (&str, widg
         ),
         ManagedDatStatusView::Failed { .. } => ("Update failed", widgets::StatusTone::Blocked),
     }
-}
-
-fn show_toolbar(
-    ui: &mut egui::Ui,
-    view: &DatSourcesPageView,
-    ui_state: &mut DatSourcesPageUi,
-) -> Option<DatSourcesPageAction> {
-    let mut action = None;
-    let busy = view.background_busy;
-    widgets::full_width_card(ui, |ui| {
-        ui.horizontal(|ui| {
-            let clicked =
-                widgets::action_button(ui, "Import DAT…", widgets::ActionStyle::Secondary, !busy)
-                    .clicked();
-            if let Some(path) = choose_local_dat_file(ui.ctx(), clicked, "Choose a DAT file") {
-                action = Some(DatSourcesPageAction::ImportCatalogueFile { path });
-            }
-            let clicked = widgets::action_button(
-                ui,
-                "Add DAT folder…",
-                widgets::ActionStyle::Secondary,
-                !busy,
-            )
-            .clicked();
-            if let Some(path) = crate::ui::picker::Dialog::new()
-                .set_title("Choose a folder of DAT files")
-                .pick_folder_if(ui.ctx(), clicked)
-            {
-                action = Some(DatSourcesPageAction::AddFolder { path });
-            }
-        });
-
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if view.dirty {
-                widgets::status_badge(ui, "Unsaved changes", widgets::StatusTone::Warning);
-            } else {
-                widgets::status_badge(ui, "No unsaved changes", widgets::StatusTone::Success);
-            }
-            ui.add_space(8.0);
-            let savable = view.dirty && view.load_error.is_none();
-            if widgets::action_button(ui, "Save", widgets::ActionStyle::Primary, savable).clicked()
-            {
-                action = Some(DatSourcesPageAction::Save);
-            }
-            if widgets::action_button(
-                ui,
-                "Discard changes",
-                widgets::ActionStyle::Secondary,
-                view.dirty,
-            )
-            .clicked()
-            {
-                action = Some(DatSourcesPageAction::Revert);
-            }
-        });
-
-        if view.dirty {
-            ui.add_space(6.0);
-            ui.label("Saving will:");
-            for line in &view.pending_consequences {
-                ui.label(format!("  • {line}"));
-            }
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("Nothing is written until you save.").color(theme::muted(ui)),
-            );
-        }
-
-        match &view.save_state {
-            DatSaveState::Idle => {}
-            DatSaveState::Saved => {
-                ui.add_space(6.0);
-                widgets::status_badge(ui, "Catalogue sources saved", widgets::StatusTone::Success);
-            }
-            DatSaveState::Failed(message) => {
-                ui.add_space(6.0);
-                widgets::banner(ui, "Save failed", message, widgets::StatusTone::Blocked);
-            }
-        }
-
-        if let Some(chosen) = show_last_import(ui, view, ui_state) {
-            action = Some(chosen);
-        }
-
-        if let Some(chosen) = put_back::show_put_back(ui, view) {
-            action = Some(chosen);
-        }
-    });
-    action
 }
 
 /// What became of the catalogue just imported: in use for its system, or the
@@ -18056,7 +17977,7 @@ impl ArchiveFsApp {
     /// no folders are offered and no symlink may be followed, which are the
     /// safe answers rather than an error the user cannot act on from this page.
     pub(crate) fn show_dat_sources_page(&mut self, ui: &mut egui::Ui) {
-        self.show_dat_sources_page_mode(ui, false);
+        self.show_dat_sources_page_mode(ui, false, front::DatPagePart::All);
     }
 
     /// Land in the platform-first Check My Games flow already on `platform`.
@@ -18074,7 +17995,7 @@ impl ArchiveFsApp {
     /// Identify & Rename workflow. The two views deliberately use the same
     /// state and core actions; neither gets a private rename implementation.
     pub(crate) fn show_identify_rename_page(&mut self, ui: &mut egui::Ui) {
-        self.show_dat_sources_page_mode(ui, true);
+        self.show_dat_sources_page_mode(ui, true, front::DatPagePart::All);
     }
 
     /// Loads the DAT sources page state from the saved registry if it is not
@@ -18120,7 +18041,13 @@ impl ArchiveFsApp {
             })
     }
 
-    pub(crate) fn show_dat_sources_page_mode(&mut self, ui: &mut egui::Ui, identify_rename: bool) {
+    pub(crate) fn show_dat_sources_page_mode(
+        &mut self,
+        ui: &mut egui::Ui,
+        identify_rename: bool,
+        part: front::DatPagePart,
+    ) {
+        let with_details = part != front::DatPagePart::Front;
         let simple_check = self.view == MainView::CheckGames;
         if self.sources_ui.dat_sources_page.is_none() {
             let path = match archivefs_core::dat::sources::default_dat_sources_config_path() {
@@ -18191,6 +18118,7 @@ impl ArchiveFsApp {
         }
         if !simple_check
             && !identify_rename
+            && with_details
             && let Some(path) = page.custom.show(
                 ui,
                 page.config_path.with_file_name("custom_dat_sources.json"),
@@ -18199,7 +18127,7 @@ impl ArchiveFsApp {
         {
             page.apply(DatSourcesPageAction::AddFile { path });
         }
-        if !simple_check && !identify_rename {
+        if !simple_check && !identify_rename && with_details {
             let registry = page.config_path.with_file_name("custom_dat_sources.json");
             for path in page
                 .libretro
@@ -18212,7 +18140,7 @@ impl ArchiveFsApp {
             }
         }
         let view = page.lend_view(self.romm_ui.verify_summary);
-        let assignment_action = if simple_check {
+        let assignment_action = if simple_check || part == front::DatPagePart::Details {
             None
         } else {
             simple::assignment_prompt(ui, &view, &mut self.sources_ui.dat_sources_ui.simple)
@@ -18240,9 +18168,14 @@ impl ArchiveFsApp {
                 )
             }
         } else {
-            dat_sources_page::show_dat_sources_page(ui, &view, &mut self.sources_ui.dat_sources_ui)
+            let ui_state = &mut self.sources_ui.dat_sources_ui;
+            match part {
+                front::DatPagePart::All => show_dat_sources_page(ui, &view, ui_state),
+                front::DatPagePart::Front => front::show(ui, &view, ui_state),
+                front::DatPagePart::Details => show_dat_details(ui, &view, ui_state),
+            }
         };
-        if !identify_rename && !simple_check {
+        if !identify_rename && !simple_check && with_details {
             // One entry for everything technical, each part under its own name.
             widgets::technical_details(ui, "dat-page-technical", |ui| {
                 show_authority_projection_section(ui, &view.authority_rows, view.no_intro_checking);
