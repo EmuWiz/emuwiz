@@ -362,3 +362,33 @@ fn unknown_process_visibility_is_labelled_differently_from_a_running_emulator() 
         label(QuiescenceEvidence::Running)
     );
 }
+
+#[test]
+fn the_records_are_read_on_a_worker_not_by_the_drawing_thread() {
+    let root = tempfile::tempdir().unwrap();
+    let mut page = EmulatorInventoryPageState::default();
+    // Production path: the read is started, and nothing is read yet.
+    page.start_records_read(EmulatorInventory::default(), vec![root.path().into()]);
+    assert!(page.records_checking());
+    assert!(page.records.is_empty() && page.undo_targets.is_empty());
+    // Undo and Recover are not offered while it runs, and the answer is
+    // taken once it is in.
+    page.wait_for_records();
+    assert!(!page.records_checking());
+    // An older read never replaces a newer one.
+    let (tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_seq = 5;
+    tx.send(blue::RecordsRead {
+        number: 4,
+        records: Vec::new(),
+        assessment: archivefs_core::emulator_update::RecordAssessment {
+            attention: vec![true],
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    page.blue.records_job = Some(rx);
+    page.poll_records();
+    assert!(!page.records_checking());
+    assert!(page.attention.is_empty(), "the older answer was taken");
+}

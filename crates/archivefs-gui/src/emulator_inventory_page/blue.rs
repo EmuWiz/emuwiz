@@ -19,7 +19,7 @@ use archivefs_core::emulator_inventory::EmulatorInstallation;
 use archivefs_core::emulator_update::{
     self, HttpsUpdateDownloader, OfficialMetadataProvider, QuiescenceEvidence, UpdateArtifact,
     UpdateDownloader, UpdateExecutionEligibility, UpdateExecutionError, UpdateJournal,
-    UpdateReport, UpdateResult, UpdateStatus, actionable_undo, execute_staged_update,
+    UpdateRecordEntry, UpdateReport, UpdateResult, UpdateStatus, execute_staged_update,
     plan_staged_update, probe_executable_quiescence, probe_update_quiescence, recover_update,
     rollback_staged_update,
 };
@@ -182,6 +182,10 @@ pub(super) struct BlueUpdateState {
     /// runs, so a launch started during a long download is still seen.
     tracked: Arc<AtomicBool>,
     backend: Option<Arc<dyn UpdateBackend>>,
+    /// The read of the saved records now under way on a worker, and the
+    /// number of the newest read asked for.
+    records_job: Option<mpsc::Receiver<RecordsRead>>,
+    records_seq: u64,
     /// Saved update records have been read once for this page.
     records_loaded: bool,
     /// The review's file facts, read once per review (never per frame):
@@ -208,6 +212,13 @@ pub(super) struct BlueUpdateState {
     apt_accept_no_rollback: bool,
 }
 
+/// One finished read of the saved update records.
+pub(super) struct RecordsRead {
+    pub(super) number: u64,
+    pub(super) records: Vec<UpdateRecordEntry>,
+    pub(super) assessment: archivefs_core::emulator_update::RecordAssessment,
+}
+
 /// What the user asked for during one frame; applied after drawing.
 enum Intent {
     Check,
@@ -232,6 +243,7 @@ impl EmulatorInventoryPageState {
     /// collects any finished operation even when the page is not on screen.
     pub(crate) fn sync_blue(&mut self, emulator_running: bool) {
         self.set_tracked(emulator_running);
+        self.poll_records();
         self.poll_blue();
     }
 
@@ -353,8 +365,9 @@ impl EmulatorInventoryPageState {
         match roots {
             Ok(roots) => {
                 let inventory = emulator_inventory::discover_installed_emulators_read_only();
-                let records = discover_records(&inventory, &roots);
-                self.set_records(records);
+                self.start_records_read(inventory, roots);
+                #[cfg(test)]
+                self.wait_for_records();
             }
             Err(e) => {
                 self.error = Some(format!("Update recovery discovery needs review: {e}"));
@@ -541,6 +554,7 @@ impl EmulatorInventoryPageState {
     /// the shared state and the background worker.
     pub(crate) fn show_blue(&mut self, ui: &mut egui::Ui, emulator_running: bool) {
         self.set_tracked(emulator_running);
+        self.poll_records();
         self.ensure_records_loaded();
         let busy = self.poll_blue();
         let ctx = ui.ctx().clone();
@@ -603,6 +617,14 @@ impl EmulatorInventoryPageState {
             Some(Intent::CloseReview) => {
                 self.review = None;
                 self.confirmation.clear();
+            }
+            Some(Intent::Apply | Intent::Undo | Intent::Recover(..) | Intent::ReviewUndo(_))
+                if self.records_checking() =>
+            {
+                // An earlier unfinished update may be among the records still
+                // being read: nothing that changes a program starts until the
+                // answer is in.
+                self.error = Some("Still checking earlier updates. Try again in a moment.".into());
             }
             Some(Intent::Apply) => self.start_apply(&ctx),
             Some(Intent::ReviewUndo(target)) => self.review_undo_for(&target),
@@ -837,6 +859,9 @@ impl EmulatorInventoryPageState {
     }
 
     fn blue_undo(&mut self, ui: &mut egui::Ui, busy: bool, intent: &mut Option<Intent>) {
+        if self.records_checking() {
+            return;
+        }
         let mut targets: Vec<PathBuf> = self
             .records
             .iter()
@@ -894,6 +919,13 @@ impl EmulatorInventoryPageState {
     }
 
     fn blue_recovery(&self, ui: &mut egui::Ui, busy: bool, intent: &mut Option<Intent>) {
+        if self.records_checking() {
+            ui.separator();
+            ui.label("Checking earlier updates…");
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
         let attention: Vec<_> = self
             .records
             .iter()

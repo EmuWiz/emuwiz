@@ -582,8 +582,14 @@ fn hash_reader(file: &mut File) -> Result<String, UpdateExecutionError> {
         .map(|b| format!("{b:02x}"))
         .collect())
 }
+#[cfg(test)]
+thread_local! {
+    static HASHES_ON_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn hash_file(path: &Path) -> Result<String, UpdateExecutionError> {
     use std::os::unix::fs::MetadataExt;
+    #[cfg(test)]
+    HASHES_ON_THIS_THREAD.with(|n| n.set(n.get() + 1));
     let slot = safety::Slot::open(path)?;
     let mut file = slot.read()?;
     let before = file.metadata().map_err(io_err)?;
@@ -630,7 +636,27 @@ enum Observed {
     Hash(String),
 }
 
+thread_local! {
+    /// Set only while `assess_records` runs (read-only, on a worker): each
+    /// file is hashed once per read, not once per question asked about it.
+    static READ_CACHE: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, Observed>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn observe(path: &Path) -> Result<Observed, UpdateExecutionError> {
+    if let Some(hit) = READ_CACHE.with(|c| c.borrow().as_ref().and_then(|m| m.get(path).cloned())) {
+        return Ok(hit);
+    }
+    let seen = observe_uncached(path)?;
+    READ_CACHE.with(|c| {
+        if let Some(map) = c.borrow_mut().as_mut() {
+            map.insert(path.to_path_buf(), seen.clone());
+        }
+    });
+    Ok(seen)
+}
+
+fn observe_uncached(path: &Path) -> Result<Observed, UpdateExecutionError> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Observed::Missing),
         Err(error) => Err(io_err(error)),
@@ -1784,6 +1810,48 @@ fn latest_record(records: &[UpdateRecordEntry], target: &Path) -> Option<UpdateJ
     };
     Some(selected.clone())
 }
+/// What the page draws from, worked out ONCE per read of the records (it hashes
+/// whole programs): the targets whose latest update can be undone, and which
+/// records need attention (same order as `records`). Call it on a worker.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecordAssessment {
+    pub undo_targets: std::collections::BTreeSet<PathBuf>,
+    pub attention: Vec<bool>,
+}
+
+#[must_use]
+pub fn assess_records(records: &[UpdateRecordEntry]) -> RecordAssessment {
+    READ_CACHE.with(|c| *c.borrow_mut() = Some(std::collections::HashMap::new()));
+    let assessment = RecordAssessment {
+        undo_targets: records
+            .iter()
+            .filter_map(|e| e.journal.as_ref().ok())
+            .map(|j| j.target_path.clone())
+            .filter(|target| actionable_undo(records, target).is_some())
+            .collect(),
+        attention: records
+            .iter()
+            .map(UpdateRecordEntry::needs_attention)
+            .collect(),
+    };
+    READ_CACHE.with(|c| *c.borrow_mut() = None);
+    assessment
+}
+
+/// The record Undo would act on, using an assessment already made (no disk
+/// read): `None` unless that read found it can actually be undone.
+#[must_use]
+pub fn assessed_undo(
+    records: &[UpdateRecordEntry],
+    undo_targets: &std::collections::BTreeSet<PathBuf>,
+    target: &Path,
+) -> Option<UpdateJournal> {
+    undo_targets
+        .contains(target)
+        .then(|| latest_record(records, target))
+        .flatten()
+}
+
 pub fn actionable_undo(records: &[UpdateRecordEntry], target: &Path) -> Option<UpdateJournal> {
     // A control is offered only when Undo can actually run: the latest record,
     // Published, consistent with disk, and carrying the ownership receipts Undo

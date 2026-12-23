@@ -8,10 +8,12 @@ use archivefs_core::emulator_download::{
 use archivefs_core::emulator_inventory::{
     self, EmulatorInstallation, EmulatorInventory, InstallationType, InventoryEmulator,
 };
+#[cfg(test)]
+use archivefs_core::emulator_update::actionable_undo;
 use archivefs_core::emulator_update::{
     self, HttpsUpdateDownloader, OfficialMetadataProvider, QuiescenceEvidence, UpdateArtifact,
     UpdateExecutionEligibility, UpdateExecutionError, UpdateExecutionPlan, UpdateJournal,
-    UpdateRecordEntry, UpdateReport, UpdateResult, UpdateStatus, actionable_undo,
+    UpdateRecordEntry, UpdateReport, UpdateResult, UpdateStatus, assessed_undo,
     discover_update_records, execute_staged_update, plan_staged_update,
     probe_executable_quiescence, probe_update_quiescence, recover_update,
     remembered_installation_roots, rollback_staged_update,
@@ -68,17 +70,63 @@ impl EmulatorInventoryPageState {
         self.refresh_with_inventory(inventory, remembered);
     }
 
-    /// The one place `records` is replaced: the answers the page draws from
-    /// are worked out here, once, not on every frame.
-    fn set_records(&mut self, records: Vec<UpdateRecordEntry>) {
-        self.undo_targets = records
-            .iter()
-            .filter_map(|e| e.journal.as_ref().ok())
-            .map(|j| j.target_path.clone())
-            .filter(|target| actionable_undo(&records, target).is_some())
-            .collect();
-        self.attention = records.iter().map(|e| e.needs_attention()).collect();
-        self.records = records;
+    /// Reads the records and works out what the page draws from them, on a
+    /// worker (it hashes whole programs). Each read has a number; an older
+    /// answer never replaces a newer one. Until the answer is in the page says
+    /// "Checking earlier updates…" and offers neither Undo nor Recover.
+    fn start_records_read(&mut self, inventory: EmulatorInventory, roots: Vec<std::path::PathBuf>) {
+        self.blue.records_seq += 1;
+        let number = self.blue.records_seq;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let records = discover_records(&inventory, &roots);
+            let assessment = archivefs_core::emulator_update::assess_records(&records);
+            let _ = tx.send(blue::RecordsRead {
+                number,
+                records,
+                assessment,
+            });
+        });
+        self.blue.records_job = Some(rx);
+    }
+
+    /// Takes a finished read, if it is the newest one asked for.
+    pub(crate) fn poll_records(&mut self) {
+        let Some(rx) = &self.blue.records_job else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(read) => {
+                self.blue.records_job = None;
+                if read.number == self.blue.records_seq {
+                    self.undo_targets = read.assessment.undo_targets;
+                    self.attention = read.assessment.attention;
+                    self.records = read.records;
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.blue.records_job = None;
+                self.error = Some(
+                    "Reading the earlier updates stopped unexpectedly. Open this page again."
+                        .into(),
+                );
+            }
+        }
+    }
+
+    /// Whether the earlier updates are still being read.
+    pub(crate) fn records_checking(&self) -> bool {
+        self.blue.records_job.is_some()
+    }
+
+    /// Tests wait for the read; the page never does.
+    #[cfg(test)]
+    fn wait_for_records(&mut self) {
+        while self.records_checking() {
+            self.poll_records();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     fn refresh_with_inventory(
@@ -86,7 +134,9 @@ impl EmulatorInventoryPageState {
         inventory: EmulatorInventory,
         roots: Vec<std::path::PathBuf>,
     ) {
-        self.set_records(discover_records(&inventory, &roots));
+        self.start_records_read(inventory.clone(), roots);
+        #[cfg(test)]
+        self.wait_for_records();
         // Undo is selected explicitly for an installation, never globally by
         // whichever random transaction filename happens to sort last.
         self.review_journal = None;
@@ -190,7 +240,8 @@ impl EmulatorInventoryPageState {
                 self.rollback_confirmation.clear();
                 self.refresh();
                 self.update_report = None;
-                self.review_journal = actionable_undo(&self.records, &journal.target_path);
+                self.review_journal =
+                    assessed_undo(&self.records, &self.undo_targets, &journal.target_path);
             }
             Err(error) => {
                 // A failure may have followed a real change on disk: reload the
@@ -432,7 +483,7 @@ impl EmulatorInventoryPageState {
     }
 
     fn review_undo_for(&mut self, target: &std::path::Path) {
-        self.review_journal = actionable_undo(&self.records, target);
+        self.review_journal = assessed_undo(&self.records, &self.undo_targets, target);
         self.rollback_confirmation.clear();
     }
 
@@ -446,7 +497,7 @@ impl EmulatorInventoryPageState {
         targets.sort();
         targets.dedup();
         for target in targets {
-            if actionable_undo(&self.records, &target).is_some() {
+            if self.undo_targets.contains(&target) {
                 ui.horizontal(|ui| {
                     ui.label(format!("Undo for {}", target.display()));
                     if ui.button("Review Undo").clicked() {
@@ -474,8 +525,9 @@ impl EmulatorInventoryPageState {
         let attention: Vec<UpdateRecordEntry> = self
             .records
             .iter()
-            .filter(|entry| entry.needs_attention())
-            .cloned()
+            .zip(self.attention.iter())
+            .filter(|(_, needs)| **needs)
+            .map(|(entry, _)| entry.clone())
             .collect();
         if attention.is_empty() {
             return;

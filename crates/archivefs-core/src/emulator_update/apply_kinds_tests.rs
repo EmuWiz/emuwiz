@@ -192,3 +192,17 @@ fn a_different_folder_is_never_accepted_by_the_device_remap() {
     let records = discover_update_records(root);
     assert!(records[0].needs_attention());
 }
+
+#[test]
+fn assessing_the_records_hashes_each_file_once() {
+    let f = fixture();
+    let _ = with_faults(&[Fault::UseExchange], || run(&f, stopped).unwrap());
+    let records = discover_update_records(&f.installation.installation_root);
+    let before = HASHES_ON_THIS_THREAD.with(std::cell::Cell::get);
+    let assessment = assess_records(&records);
+    let hashed = HASHES_ON_THIS_THREAD.with(std::cell::Cell::get) - before;
+    // The program and its kept copy: two files, however many questions.
+    assert_eq!(hashed, 2, "hashes: {hashed}");
+    assert_eq!(assessment.attention, vec![false]);
+    assert_eq!(assessment.undo_targets.len(), 1);
+}
