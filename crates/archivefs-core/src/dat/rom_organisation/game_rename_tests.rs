@@ -3580,3 +3580,36 @@ fn a_case_only_collision_between_two_windowed_renames_is_caught() {
     let dir = games[0].0.parent().unwrap();
     assert!(!dir.join("Same.nes").exists() && !dir.join("SAME.nes").exists());
 }
+
+#[test]
+fn a_7z_or_rar_or_a_part_of_one_keeps_its_file_name_in_a_typed_rename() {
+    for file in [
+        "Old.7z",
+        "Old.RAR",
+        "Old.part1.rar",
+        "Old.r00",
+        "Old.7z.001",
+    ] {
+        let lib = Lib::new(file, Some("nes"));
+        let error = preview_game_rename(&lib.db, &lib.game, "New Name (USA)", 1, &none())
+            .map(|_| ())
+            .unwrap_err();
+        assert!(error.contains("the file keeps its name"), "{file}: {error}");
+        assert!(lib.game.exists(), "{file}");
+    }
+}
+
+#[test]
+fn a_7z_under_another_name_is_refused_when_applying_and_nothing_moves() {
+    // The name says nothing (so the preview allows it); the content is a 7z.
+    let lib = Lib::new("Lies.nes", Some("nes"));
+    std::fs::write(&lib.game, [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 0]).unwrap();
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name (USA)", 1, &none()).unwrap();
+    let error = match apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()) {
+        Ok(_) => panic!("a 7z must keep its file name"),
+        Err(error) => error,
+    };
+    assert!(error.contains("7z or RAR"), "{error}");
+    assert!(lib.game.exists());
+    assert!(!lib.root.join("nes").join("New Name (USA).nes").exists());
+}

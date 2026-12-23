@@ -5201,3 +5201,52 @@ fn a_batch_of_only_7z_and_rar_renames_nothing_and_says_why() {
     assert_eq!(error, ApplyError::NameKept(vec![seven.clone()]));
     assert!(seven.exists());
 }
+
+#[test]
+fn a_journal_that_renamed_a_7z_in_an_earlier_version_still_rolls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let roms = dir.path().join("roms");
+    std::fs::create_dir_all(&roms).unwrap();
+    let source = roms.join("bad_old_name.zip");
+    write_real_zip(&source);
+    let journal = dir.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let plan = plan(
+        vec![outer_archive_proposal(
+            source.to_str().unwrap(),
+            "bad_old_name.zip",
+            "Golden Axe (Europe).zip",
+        )],
+        1,
+        &roms,
+    );
+    let cancel = no_cancel();
+    let mut tx = apply(
+        &plan,
+        approved_of(&[&source]),
+        TrustedRoots::from_paths([&roms]),
+        &journal,
+        HardConflictMode::AbortAll,
+        &cancel,
+    )
+    .unwrap()
+    .transaction;
+    // Make it what an earlier version left behind for a 7z: the same journal,
+    // with 7z names (renaming a file keeps its identity).
+    let renamed = roms.join("Golden Axe (Europe).zip");
+    let seven = roms.join("Golden Axe (Europe).7z");
+    std::fs::rename(&renamed, &seven).unwrap();
+    for entry in &mut tx.entries {
+        entry.source_path = roms.join("bad_old_name.7z");
+        entry.destination_path = seven.clone();
+        entry.original_basename = "bad_old_name.7z".into();
+        entry.proposed_basename = "Golden Axe (Europe).7z".into();
+    }
+    let rollback = rollback_transaction(&mut tx, &journal, &cancel).unwrap();
+    assert_eq!(rollback.result, RollbackResult::FullyRolledBack);
+    assert!(
+        roms.join("bad_old_name.7z").exists(),
+        "undo is never refused"
+    );
+    assert!(!seven.exists());
+}
