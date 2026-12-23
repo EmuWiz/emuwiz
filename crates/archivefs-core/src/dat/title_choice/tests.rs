@@ -223,3 +223,49 @@ fn results_saved_by_dev_10_5_are_recognised_and_nodump_gets_its_own_sentence() {
         Some(NoChoiceKind::PartOfDisc)
     );
 }
+
+#[test]
+fn the_catalogues_own_file_name_is_found_for_the_chosen_title_only_in_the_same_catalogue() {
+    let dir = tempfile::tempdir().unwrap();
+    let dat = dir.path().join("nes.dat");
+    let hash = "a".repeat(40);
+    std::fs::write(
+        &dat,
+        format!(
+            r#"<?xml version="1.0"?><datafile><header><name>Nintendo - Nintendo Entertainment System</name><version>1</version></header><game name="Zelda (USA)"><rom name="Zelda (USA).nes" size="4" sha1="{hash}"/></game><game name="Zelda (USA) (Rev 1)"><rom name="Zelda (USA) (Rev 1).nes" size="4" sha1="{hash}"/></game></datafile>"#
+        ),
+    )
+    .unwrap();
+    let (_, digest) =
+        crate::dat::parsers::parse_dat_file_bound(&dat, crate::dat::limits::DatLimits::default())
+            .unwrap();
+    let mut saved = same_bytes();
+    saved.source.dat_path = dat.to_string_lossy().into_owned();
+    saved.source.catalogue_sha256 = Some(digest);
+    saved.hash_evidence.matched_algorithm = Some("SHA-1".into());
+    saved.hash_evidence.matched_value = Some(hash);
+    assert_eq!(
+        catalogue_rom_name_for(&saved, "Zelda (USA) (Rev 1)").as_deref(),
+        Some("Zelda (USA) (Rev 1).nes")
+    );
+    // A title the catalogue does not list gets no name, never a guess.
+    assert_eq!(catalogue_rom_name_for(&saved, "Zelda (Europe)"), None);
+    // A catalogue that is no longer the one the result was made from is not read.
+    saved.source.catalogue_sha256 = Some("0".repeat(64));
+    assert_eq!(catalogue_rom_name_for(&saved, "Zelda (USA) (Rev 1)"), None);
+}
+
+#[test]
+fn the_same_title_more_than_once_is_said_only_for_exactly_one_distinct_title() {
+    let mut once = same_bytes();
+    once.ambiguous_candidates = vec!["Mid-Garts".into(), "Mid-Garts".into()];
+    assert!(is_one_title_listed_again(&once));
+    assert!(match_case(&once, "x.dsk").is_none());
+    // Two titles are a choice, not "the same title".
+    assert!(!is_one_title_listed_again(&same_bytes()));
+    // Probable matches under different names from several catalogues: untrue.
+    assert!(!is_one_title_listed_again(&only_resembling()));
+    // Not an ambiguous result at all.
+    let bad = conflicting("sizes differ");
+    assert!(!is_one_title_listed_again(&bad));
+}

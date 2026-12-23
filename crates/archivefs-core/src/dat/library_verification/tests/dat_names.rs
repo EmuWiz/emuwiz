@@ -99,7 +99,7 @@ fn a_rename_says_so_when_the_title_is_the_persons_choice() {
         panic!("a chosen title has no catalogue file name to rename by");
     };
     assert!(why.contains("you chose this title yourself"), "{why}");
-    assert!(why.contains("Rename by rule can"), "{why}");
+    assert!(why.contains("choose again"), "{why}");
 }
 
 #[test]
