@@ -56,6 +56,9 @@ pub(super) struct Sources<'a> {
     /// That match still holds against the current catalogue.
     pub dat_current: bool,
     pub discs: Option<&'a str>,
+    /// The copy the launch check names, when known exactly (else the row
+    /// names the copy and says nothing about who chose it).
+    pub shown_copy: Option<ShownCopy>,
 }
 
 /// The disc set of one entry, worked out away from the UI thread.
@@ -461,6 +464,113 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
     }
 }
 
+/// Whether the copy the launch check really names (worked out on a worker
+/// from the shared answer, `installation_for_play`) is the player's saved
+/// choice. Absent where it could not be compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShownCopy {
+    /// The copy shown is the saved choice.
+    Saved,
+    /// A choice is saved, but another copy is the one shown.
+    NotSaved,
+}
+
+/// Compares the installation Play starts with the saved choice: the program
+/// path (both sides resolved, so a link to the same file counts) or the
+/// Flatpak app id. Reads the file system: call it on a worker.
+pub(super) fn compare_with_saved(
+    saved: &archivefs_core::emulator_install_choice::Choice,
+    play: &archivefs_core::launch::play_installation::PlayInstallation,
+) -> Option<ShownCopy> {
+    use archivefs_core::emulator_install_choice::Choice;
+    use archivefs_core::launch::play_installation::{InstallKind, PlayInstallation};
+    let PlayInstallation::Exact(facts) = play else {
+        return None;
+    };
+    let same = match (saved, &facts.kind) {
+        (Choice::Flatpak { app_id }, InstallKind::Flatpak { app_id: shown, .. }) => app_id == shown,
+        (Choice::Flatpak { .. }, _) | (Choice::Path { .. }, InstallKind::Flatpak { .. }) => false,
+        (Choice::Path { path }, _) => {
+            path == &facts.program
+                || matches!(
+                    (path.canonicalize(), facts.program.canonicalize()),
+                    (Ok(a), Ok(b)) if a == b
+                )
+        }
+    };
+    Some(if same {
+        ShownCopy::Saved
+    } else {
+        ShownCopy::NotSaved
+    })
+}
+
+/// Which copy of the emulator this is and who picked it, in words the
+/// player knows; the internal profile id stays in the technical details.
+/// "Your choice" only when the copy shown is compared with, and is, the saved
+/// one; where it can't be compared the copy is named and nothing is said
+/// about who chose it.
+fn copy_in_words(
+    name: &str,
+    profile: &str,
+    saved: Option<&archivefs_core::emulator_install_choice::Choice>,
+    shown: Option<ShownCopy>,
+) -> Option<String> {
+    use archivefs_core::emulator_install_choice::Choice;
+    let id = profile.to_ascii_lowercase();
+    let flatpak = id.contains("flatpak");
+    let kind = if flatpak {
+        Some("Flatpak")
+    } else if id.contains("portable") {
+        Some("portable copy")
+    } else {
+        None
+    };
+    let who = match (saved, shown) {
+        (None, _) => Some("chosen automatically"),
+        (Some(_), Some(ShownCopy::Saved)) => Some("your choice"),
+        (Some(_), Some(ShownCopy::NotSaved)) => Some("not your saved choice"),
+        // Not compared: only the kind can speak, and only against it.
+        (Some(Choice::Flatpak { .. }), None) if !flatpak => Some("not your saved choice"),
+        (Some(Choice::Path { .. }), None) if flatpak => Some("not your saved choice"),
+        (Some(_), None) => None,
+    };
+    // The value above the note already names the emulator; the note adds the
+    // kind of copy and who chose it, and never repeats the bare name.
+    match (kind, who) {
+        (Some(kind), Some(who)) => Some(format!("{name} ({kind}) · {who}")),
+        (Some(kind), None) => Some(format!("{name} ({kind})")),
+        (None, Some(who)) => Some(capitalised(who)),
+        (None, None) => None,
+    }
+}
+
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+        .unwrap_or_default()
+}
+
+/// The saved choice for the emulator whose copy is shown (an in-memory
+/// answer after the first read; no file is read per frame).
+fn saved_choice_for(
+    name: &str,
+    profile: &str,
+) -> Option<archivefs_core::emulator_install_choice::Choice> {
+    #[cfg(test)]
+    {
+        let _ = (name, profile);
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let id = crate::emulator_setup::chosen_copy::choice_id_for(name, profile)?;
+        archivefs_core::emulator_install_choice::get(id)
+    }
+}
+
 fn emulator(sources: Sources<'_>) -> Fact {
     let Some(summary) = sources.readiness else {
         return plain("Emulator", CHECKING.into(), None);
@@ -477,11 +587,12 @@ fn emulator(sources: Sources<'_>) -> Fact {
         return plain(
             "Emulator",
             emulator.name.clone(),
-            Some(if emulator.profile.trim().is_empty() {
-                "Chosen by the launch check".into()
-            } else {
-                format!("{} · chosen by the launch check", emulator.profile)
-            }),
+            copy_in_words(
+                &emulator.name,
+                &emulator.profile,
+                saved_choice_for(&emulator.name, &emulator.profile).as_ref(),
+                sources.shown_copy,
+            ),
         );
     }
     if summary.status == ReadinessPresentationState::Checking {
@@ -568,3 +679,177 @@ pub(super) fn show_disc_links(ui: &mut egui::Ui, links: &[(String, i64)]) -> Opt
 #[cfg(test)]
 #[path = "game_detail_facts/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod copy_words_tests {
+    use super::{ShownCopy, compare_with_saved, copy_in_words};
+    use archivefs_core::emulator_install_choice::Choice;
+    use archivefs_core::launch::installation::LaunchInstallation;
+    use archivefs_core::launch::play_installation::{
+        FlatpakScope, InstallKind, PlayInstallation, PlayInstallationFacts, SaveFoldersState,
+    };
+
+    fn flatpak() -> Choice {
+        Choice::Flatpak {
+            app_id: "net.pcsx2.PCSX2".into(),
+        }
+    }
+    fn program(path: &std::path::Path) -> Choice {
+        Choice::Path { path: path.into() }
+    }
+    fn playing(kind: InstallKind, program: &std::path::Path) -> PlayInstallation {
+        PlayInstallation::Exact(Box::new(PlayInstallationFacts {
+            emulator: "pcsx2".into(),
+            profile_id: "pcsx2-test".into(),
+            display_name: "PCSX2".into(),
+            kind,
+            program: program.to_path_buf(),
+            launch: LaunchInstallation::Native,
+            settings_folder: "/settings".into(),
+            config_file: None,
+            overrides: vec![],
+            save_folders: vec![],
+            save_folders_state: SaveFoldersState::Known,
+            core: None,
+            core_library: None,
+            shared_with: vec![],
+        }))
+    }
+
+    #[test]
+    fn the_copy_is_named_in_words_and_never_by_its_id() {
+        let line = copy_in_words("PCSX2", "pcsx2-flatpak-user-3cbb80dc77e52892", None, None);
+        assert_eq!(line, Some("PCSX2 (Flatpak) · chosen automatically".into()));
+        assert!(!line.as_deref().unwrap_or("").contains("3cbb"), "{line:?}");
+        assert_eq!(
+            copy_in_words("PCSX2", "pcsx2-native-1a2b", None, None),
+            Some("Chosen automatically".into())
+        );
+        assert_eq!(
+            copy_in_words("PCSX2", "", None, None),
+            Some("Chosen automatically".into())
+        );
+    }
+
+    #[test]
+    fn the_comparison_decides_the_words() {
+        let saved = flatpak();
+        assert_eq!(
+            copy_in_words(
+                "PCSX2",
+                "pcsx2-flatpak-user-1",
+                Some(&saved),
+                Some(ShownCopy::Saved)
+            ),
+            Some("PCSX2 (Flatpak) · your choice".into())
+        );
+        assert_eq!(
+            copy_in_words(
+                "PCSX2",
+                "pcsx2-native-1",
+                Some(&saved),
+                Some(ShownCopy::NotSaved)
+            ),
+            Some("Not your saved choice".into())
+        );
+    }
+
+    #[test]
+    fn two_programs_a_saved_b_shown_is_not_your_saved_choice_by_the_real_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("A.AppImage"), dir.path().join("B.AppImage"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let shown = compare_with_saved(&program(&a), &playing(InstallKind::AppImage, &b));
+        assert_eq!(shown, Some(ShownCopy::NotSaved));
+        assert_eq!(
+            copy_in_words("PCSX2", "pcsx2-native-1", Some(&program(&a)), shown),
+            Some("Not your saved choice".into())
+        );
+    }
+
+    #[test]
+    fn the_saved_program_shown_even_through_a_link_is_your_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A.AppImage");
+        std::fs::write(&a, b"a").unwrap();
+        let link = dir.path().join("PCSX2");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let shown = compare_with_saved(&program(&link), &playing(InstallKind::AppImage, &a));
+        assert_eq!(shown, Some(ShownCopy::Saved));
+        assert_eq!(
+            copy_in_words("PCSX2", "pcsx2-native-1", Some(&program(&link)), shown),
+            Some("Your choice".into())
+        );
+    }
+
+    #[test]
+    fn a_flatpak_is_compared_by_its_app_id_and_the_kind_must_match() {
+        let on = |id: &str| {
+            playing(
+                InstallKind::Flatpak {
+                    app_id: id.into(),
+                    scope: FlatpakScope::User,
+                },
+                std::path::Path::new("/usr/bin/flatpak"),
+            )
+        };
+        assert_eq!(
+            compare_with_saved(&flatpak(), &on("net.pcsx2.PCSX2")),
+            Some(ShownCopy::Saved)
+        );
+        assert_eq!(
+            compare_with_saved(&flatpak(), &on("org.other.PCSX2")),
+            Some(ShownCopy::NotSaved)
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A.AppImage");
+        std::fs::write(&a, b"a").unwrap();
+        assert_eq!(
+            compare_with_saved(&program(&a), &on("net.pcsx2.PCSX2")),
+            Some(ShownCopy::NotSaved)
+        );
+        assert_eq!(
+            compare_with_saved(&flatpak(), &playing(InstallKind::AppImage, &a)),
+            Some(ShownCopy::NotSaved)
+        );
+    }
+
+    #[test]
+    fn where_the_copy_cannot_be_compared_it_is_named_and_nothing_is_said_about_who_chose_it() {
+        assert_eq!(
+            copy_in_words(
+                "PCSX2",
+                "pcsx2-native-1a2b",
+                Some(&program(std::path::Path::new("/a"))),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            copy_in_words("PCSX2", "pcsx2-flatpak-user-1", Some(&flatpak()), None),
+            Some("PCSX2 (Flatpak)".into())
+        );
+        // The kind alone can still say it is another copy.
+        assert_eq!(
+            copy_in_words("PCSX2", "pcsx2-native-1a2b", Some(&flatpak()), None),
+            Some("Not your saved choice".into())
+        );
+        let gone = PlayInstallation::Gone {
+            emulator: "pcsx2".into(),
+            what: "x".into(),
+        };
+        assert_eq!(compare_with_saved(&flatpak(), &gone), None);
+    }
+
+    #[test]
+    fn the_saved_id_comes_from_the_profile_when_the_name_differs() {
+        use crate::emulator_setup::chosen_copy::choice_id_for;
+        assert_eq!(
+            choice_id_for("PCSX2 emulator", "pcsx2-flatpak-user-1"),
+            Some("PCSX2")
+        );
+        assert_eq!(choice_id_for("DuckStation", ""), Some("DuckStation"));
+        assert_eq!(choice_id_for("Something else", "unknown-1"), None);
+    }
+}
