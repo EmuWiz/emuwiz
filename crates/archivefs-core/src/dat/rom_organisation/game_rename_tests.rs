@@ -4387,7 +4387,7 @@ fn a_held_game_can_still_be_renamed_back() {
     );
     // The library notices the patched file (as a refresh does).
     let folder = lib.db.list_source_folders().unwrap()[0].id;
-    let archive = crate::Archive::from_path_in_root(&nes.join("Quest.nes"), &lib.root).unwrap();
+    let archive = crate::Archive::from_path_in_root(nes.join("Quest.nes"), &lib.root).unwrap();
     lib.db.upsert_archive(folder, &lib.root, &archive).unwrap();
     let preview =
         preview_game_rename(&lib.db, &nes.join("Quest.nes"), "Quest_X", 1, &none()).unwrap();
