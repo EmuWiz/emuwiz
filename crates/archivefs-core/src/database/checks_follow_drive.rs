@@ -49,7 +49,9 @@
 use super::*;
 use crate::catalogue_health::{SavedChecks, SourceRebindReview, SourceRootBinding};
 use crate::identity_source::hashing::FileFingerprint;
+use rusqlite::types::ValueRef;
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -114,7 +116,8 @@ fn review_again() -> Failure {
 fn try_again(error: &dyn std::fmt::Display) -> Failure {
     Failure::TryAgain(ArchiveFsError::Database(format!(
         "The saved checks of this folder could not be carried over just now, so it was not \
-         confirmed. Try again in a moment ({error})"
+         confirmed. Try again in a moment. If this stays, restart EmuWiz: it offers a repair \
+         when a change to the library was cut off ({error})"
     )))
 }
 
@@ -139,8 +142,14 @@ pub(crate) fn carry(database: &mut Database, review: &SourceRebindReview) -> Car
     };
     let mut games = BTreeSet::new();
     match carry_locked(database, review, &mut carried.lock, &mut games) {
-        Ok(()) if games.is_empty() => {}
-        Ok(()) => carried.checks = SavedChecks::Kept(games.len()),
+        Ok(0) if games.is_empty() => {}
+        Ok(0) => carried.checks = SavedChecks::Kept(games.len()),
+        Ok(unreadable) => {
+            carried.checks = SavedChecks::KeptReadable {
+                games: games.len(),
+                unreadable,
+            }
+        }
         Err(Failure::Answer(checks)) => carried.checks = checks,
         Err(Failure::TryAgain(error)) => carried.not_now = Some(error),
     }
@@ -148,22 +157,23 @@ pub(crate) fn carry(database: &mut Database, review: &SourceRebindReview) -> Car
     carried
 }
 
+/// How many records could not be read. They stay as they are.
 fn carry_locked(
     database: &mut Database,
     review: &SourceRebindReview,
     lock: &mut Option<fs::File>,
     games: &mut BTreeSet<i64>,
-) -> std::result::Result<(), Failure> {
+) -> std::result::Result<usize, Failure> {
     let Some(recorded) = review
         .recorded
         .as_ref()
         .filter(|known| known.device != review.current.device)
     else {
-        return Ok(());
+        return Ok(0);
     };
     // Before that there were no such records.
     if schema_version(&database.connection).map_err(|error| try_again(&error))? < 29 {
-        return Ok(());
+        return Ok(0);
     }
     let library = database.path.clone();
     // A file of its own that is never renamed. Where it cannot be made, the
@@ -197,15 +207,17 @@ fn carry_locked(
         Drive::of(&database.connection, review, recorded).map_err(|error| try_again(&error))?;
     if !recorded.same_storage(&review.current) {
         // One is enough to know.
-        return drive.read(&database.connection, |_, _| {
+        drive.read(&database.connection, |_, _| {
             Err(SavedChecks::DriveNotProven.into())
-        });
+        })?;
+        return Ok(0);
     }
     if lock.is_none() {
         return Err(SavedChecks::NotCopied.into());
     }
     let found = drive.copy_beside(&database.connection, &library)?;
-    drive.change(&mut database.connection, &found, games)
+    drive.change(&mut database.connection, &found, games)?;
+    Ok(drive.unreadable.get())
 }
 
 /// Step 3, after the folder was confirmed: the copy is complete and has its
@@ -233,6 +245,8 @@ struct Drive<'a> {
     /// The number on record, and those an interrupted change gave since.
     old: Vec<u64>,
     now: u64,
+    /// Records that [`Self::read`] could not make sense of.
+    unreadable: Cell<usize>,
 }
 
 impl<'a> Drive<'a> {
@@ -261,6 +275,7 @@ impl<'a> Drive<'a> {
             nested,
             old: vec![recorded.device],
             now: review.current.device,
+            unreadable: Cell::new(0),
         })
     }
 
@@ -281,12 +296,12 @@ impl<'a> Drive<'a> {
             );
             let mut last = i64::MIN;
             loop {
-                let rows: Vec<(i64, i64, Vec<u8>)> = connection
+                let rows: Vec<(i64, i64, Option<Vec<u8>>)> = connection
                     .prepare(&sql)
                     .and_then(|mut statement| {
                         statement
                             .query_map(params![self.source, last, READ_RECORDS], |r| {
-                                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                                Ok((r.get(0)?, r.get(1)?, blob(r, 2)?))
                             })?
                             .collect()
                     })
@@ -294,13 +309,17 @@ impl<'a> Drive<'a> {
                 let Some(row) = rows.last() else { break };
                 last = row.0;
                 for (key, archive, stored) in rows {
-                    if self.renumbered(&stored).is_none() {
-                        continue;
-                    }
-                    let hash = Sha256::digest(&stored).into();
-                    let Ok(old) = String::from_utf8(stored) else {
+                    let old = match stored.as_deref().map(|stored| self.renumbered(stored)) {
+                        Some(Ok(None)) => continue,
+                        Some(Ok(Some(_))) => stored.and_then(|old| String::from_utf8(old).ok()),
+                        // One bad record is no reason to stop for.
+                        None | Some(Err(Unreadable)) => None,
+                    };
+                    let Some(old) = old else {
+                        self.unreadable.set(self.unreadable.get() + 1);
                         continue;
                     };
+                    let hash = hash_of(old.as_bytes());
                     let line = serde_json::json!({
                         "table": name, "key": key, "archive_id": archive, "facts_json": old
                     });
@@ -318,7 +337,7 @@ impl<'a> Drive<'a> {
         for &old in &self.old {
             let mut last = i64::MIN;
             loop {
-                let rows: Vec<(i64, i64, Vec<u8>)> = connection
+                let rows: Vec<(i64, i64, Option<Vec<u8>>)> = connection
                     .prepare(
                         "SELECT f.id,f.archive_id,a.absolute_path_cached \
                      FROM verified_identity_facts f CROSS JOIN archives a ON a.id=f.archive_id \
@@ -328,7 +347,7 @@ impl<'a> Drive<'a> {
                     .and_then(|mut statement| {
                         statement
                             .query_map(params![self.source, old as i64, last, READ_RECORDS], |r| {
-                                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                                Ok((r.get(0)?, r.get(1)?, blob(r, 2)?))
                             })?
                             .collect()
                     })
@@ -336,6 +355,10 @@ impl<'a> Drive<'a> {
                 let Some(row) = rows.last() else { break };
                 last = row.0;
                 for (key, archive, path) in rows {
+                    let Some(path) = path else {
+                        self.unreadable.set(self.unreadable.get() + 1);
+                        continue;
+                    };
                     if !self.holds(Path::new(OsStr::from_bytes(&path))) {
                         continue;
                     }
@@ -583,12 +606,13 @@ impl<'a> Drive<'a> {
                 return Ok(changed == 1);
             }
         };
-        let stored: Option<Vec<u8>> = on.read[table]
-            .query_row(params![record.key, record.archive], |r| r.get(0))
-            .optional()?;
+        let stored = on.read[table]
+            .query_row(params![record.key, record.archive], |r| blob(r, 0))
+            .optional()?
+            .flatten();
         let Some(new) = stored
             .filter(|stored| hash_of(stored) == *hash)
-            .and_then(|stored| self.renumbered(&stored))
+            .and_then(|stored| self.renumbered(&stored).ok().flatten())
         else {
             return Ok(false);
         };
@@ -601,21 +625,22 @@ impl<'a> Drive<'a> {
     }
 
     /// `stored` with the new number for every recorded file under the folder
-    /// that has the old one. `None` when there is none, or when the record
-    /// cannot be read: it proves nothing and stays as it is.
-    fn renumbered(&self, stored: &[u8]) -> Option<Vec<u8>> {
-        let mut facts: serde_json::Value = serde_json::from_slice(stored).ok()?;
-        let mut changed = false;
+    /// that has an old one; `None` when there is none.
+    fn renumbered(&self, stored: &[u8]) -> std::result::Result<Option<Vec<u8>>, Unreadable> {
+        let mut facts: serde_json::Value =
+            serde_json::from_slice(stored).map_err(|_| Unreadable)?;
+        let (mut changed, mut unreadable) = (false, false);
         let mut files: Vec<&mut serde_json::Value> = Vec::new();
-        for (name, value) in facts.as_object_mut()? {
+        for (name, value) in facts.as_object_mut().ok_or(Unreadable)? {
             match name.as_str() {
                 "audit_file" => files.push(value),
                 "disc_members" => files.extend(value.as_array_mut().into_iter().flatten()),
                 _ => {}
             }
         }
-        for file in files {
+        for file in files.into_iter().filter(|file| !file.is_null()) {
             let Ok(known) = serde_json::from_value::<FileFingerprint>(file.clone()) else {
+                unreadable = true;
                 continue;
             };
             let old = known
@@ -626,8 +651,23 @@ impl<'a> Drive<'a> {
                 changed = true;
             }
         }
-        changed.then(|| serde_json::to_vec(&facts).ok()).flatten()
+        match (changed, unreadable) {
+            (_, true) => Err(Unreadable),
+            (false, false) => Ok(None),
+            (true, false) => serde_json::to_vec(&facts).map(Some).map_err(|_| Unreadable),
+        }
     }
+}
+
+/// A record that is not what EmuWiz writes. It proves nothing and stays as it is.
+struct Unreadable;
+
+/// The value of a column that holds bytes; `None` when it holds something else.
+fn blob(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<Vec<u8>>> {
+    Ok(match row.get_ref(column)? {
+        ValueRef::Blob(bytes) => Some(bytes.to_vec()),
+        _ => None,
+    })
 }
 
 /// What one transaction reads and writes, by the index in [`FACTS`].

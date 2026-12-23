@@ -51,6 +51,8 @@ pub enum SavedChecks {
     /// So many games keep theirs through this confirmation (not those an
     /// interrupted one had done): it is proven to be the same drive.
     Kept(usize),
+    /// The same, but some records could not be read and stay as they are.
+    KeptReadable { games: usize, unreadable: usize },
     /// Nothing proves that it is the same drive.
     DriveNotProven,
     /// No space for the safety copy.

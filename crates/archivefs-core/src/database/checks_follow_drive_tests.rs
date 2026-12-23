@@ -415,6 +415,46 @@ fn a_check_that_cannot_be_changed_now_holds_the_confirmation_back() {
     assert_eq!(carried(&f, &games), 2);
 }
 
+/// One bad record blocks nothing: it stays as it is and is counted.
+#[test]
+fn a_record_that_cannot_be_read_does_not_hold_the_folder_back() {
+    let (mut f, games, _) = one_game_a_batch(1);
+    let bad = [
+        ("cut.zip", "CAST('{\"audit_file\":{\"pa' AS BLOB)"),
+        ("text.zip", "'{}'"),
+        ("odd.zip", "CAST('{\"audit_file\":{\"path\":5}}' AS BLOB)"),
+    ];
+    for (name, value) in bad {
+        let former = f.former;
+        let (game, _) = f.game(name, former);
+        f.check(game, json!({}));
+        f.db.connection
+            .execute(
+                &format!("UPDATE {CHECKS} SET facts_json={value} WHERE archive_id=?1"),
+                [game],
+            )
+            .unwrap();
+    }
+    let stored = |f: &Fixture| -> Vec<String> {
+        let sql = format!("SELECT quote(facts_json) FROM {CHECKS} WHERE archive_id<>?1");
+        let mut statement = f.db.connection.prepare(&sql).unwrap();
+        let rows = statement.query_map([games[0]], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let before = stored(&f);
+    assert_eq!(before.len(), 3);
+    let review = f.db.review_source_rebind(f.source).unwrap();
+    assert_eq!(
+        f.confirm(&review).unwrap(),
+        SavedChecks::KeptReadable {
+            games: 1,
+            unreadable: 3
+        }
+    );
+    assert_eq!(stored(&f), before);
+    assert!(f.db.source_binding_current(f.source, &f.root).unwrap());
+}
+
 /// Another program keeps the library to itself for longer than EmuWiz waits.
 #[test]
 fn a_busy_library_holds_the_confirmation_back() {

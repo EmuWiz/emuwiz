@@ -1171,6 +1171,13 @@ fn saved_checks_text(checks: &archivefs_core::catalogue_health::SavedChecks) -> 
         SavedChecks::Kept(games) => format!(
             "It is the same drive as before, so the saved checks of {games} games were kept this time. "
         ),
+        SavedChecks::KeptReadable { games, unreadable } => format!(
+            "{}{unreadable} saved check(s) could not be read; those games are checked again. ",
+            match games {
+                0 => String::new(),
+                games => saved_checks_text(&SavedChecks::Kept(*games)),
+            }
+        ),
         SavedChecks::DriveNotProven => "EmuWiz could not prove that this is the same drive, so \
                                         its games are checked again. "
             .into(),
