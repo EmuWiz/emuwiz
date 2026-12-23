@@ -414,6 +414,7 @@ pub(crate) fn show_selected_archive(
             screenscraper_settings,
             &crate::screenscraper_enrichment_page::EnrichmentSubject::from_record(record),
             persisted.map_or(0, |item| item.id),
+            None,
             screenscraper_existing,
         ) {
             metadata_enrichment_request = Some(action);

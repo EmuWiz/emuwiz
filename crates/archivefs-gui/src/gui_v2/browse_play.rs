@@ -880,11 +880,11 @@ impl App {
                                 .map_err(|error| error.to_string())
                         });
                     match result {
-                        Ok(()) => {
+                        Ok(stored) => {
                             self.batch_state.mark_applied(archive_id);
                             self.cache_applied_batch_enrichment(
                                 archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment {
-                                    archive_id, values, receipt,
+                                    archive_id, values, receipt: stored,
                                 },
                             );
                         }

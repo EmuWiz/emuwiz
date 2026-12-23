@@ -4521,7 +4521,7 @@ impl App {
                 });
                 metadata_changed = workflows.show_metadata_tools(
                     ui,
-                    Some((game_id, &game.archive, &game.title)),
+                    Some((game_id, &game.archive, &game.title, game.screenscraper.as_ref())),
                     &mut self.activity,
                 );
             });

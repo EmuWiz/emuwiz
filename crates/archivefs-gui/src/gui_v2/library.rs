@@ -1693,6 +1693,7 @@ mod tests {
                         },
                     receipt:
                         archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                            undo: None,
                             provider: "ScreenScraper".into(),
                             provider_record_id: "fixture".into(),
                             retrieved_at_unix_seconds: 1,

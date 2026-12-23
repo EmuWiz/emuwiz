@@ -21,7 +21,7 @@ fn page_text(workflows: &mut NativeWorkflows) -> String {
             egui::CentralPanel::default().show(ctx, |ui| {
                 workflows.show_metadata_tools(
                     ui,
-                    Some((7, &archive, "Super Example")),
+                    Some((7, &archive, "Super Example", None)),
                     &mut activity,
                 );
             });

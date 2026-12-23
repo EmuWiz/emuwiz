@@ -736,6 +736,7 @@ pub(crate) fn show(
                         );
                         field_sources.extend(accepted_field_sources(&candidate, &accepted));
                         let receipt = ScreenScraperEnrichmentReceipt {
+ undo: None,
                             provider: "ScreenScraper".into(),
                             provider_record_id: candidate.provider_game_id.clone(),
                             retrieved_at_unix_seconds: provenance.retrieved_at_unix_seconds,
@@ -792,7 +793,7 @@ pub(crate) fn show(
     action
 }
 
-fn merge_accepted(
+pub(crate) fn merge_accepted(
     prior: Option<&AcceptedScreenScraperMetadata>,
     accepted: &AcceptedScreenScraperMetadata,
 ) -> AcceptedScreenScraperMetadata {
@@ -804,7 +805,7 @@ fn merge_accepted(
     AcceptedScreenScraperMetadata::from_existing(&metadata)
 }
 
-fn accepted_field_sources(
+pub(crate) fn accepted_field_sources(
     candidate: &ScreenScraperEnrichment,
     accepted: &AcceptedScreenScraperMetadata,
 ) -> BTreeMap<EnrichmentField, archivefs_core::screenscraper_enrichment::ScreenScraperFieldSource> {

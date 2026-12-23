@@ -9090,6 +9090,7 @@ impl Database {
         receipt: &crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
     ) -> Result<()> {
         self.apply_screenscraper_enrichment_checked(archive_id, None, None, values, receipt)
+            .map(|_| ())
     }
 
     /// Blue batch writes must still target the same saved game and the same
@@ -9117,7 +9118,7 @@ impl Database {
         prior_receipt: Option<&crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt>,
         values: &crate::screenscraper_enrichment::AcceptedScreenScraperMetadata,
         receipt: &crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
-    ) -> Result<()> {
+    ) -> Result<crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt> {
         self.apply_screenscraper_enrichment_checked(
             expected.id,
             Some(expected),
@@ -9137,7 +9138,7 @@ impl Database {
         )>,
         values: &crate::screenscraper_enrichment::AcceptedScreenScraperMetadata,
         receipt: &crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
-    ) -> Result<()> {
+    ) -> Result<crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt> {
         if receipt.provider != "ScreenScraper" {
             return Err(ArchiveFsError::Database(
                 "metadata enrichment receipt has an unexpected provider".to_string(),
@@ -9145,9 +9146,6 @@ impl Database {
         }
         let values_json = serde_json::to_vec(values).map_err(|error| {
             ArchiveFsError::Database(format!("failed to encode ScreenScraper metadata: {error}"))
-        })?;
-        let receipt_json = serde_json::to_vec(receipt).map_err(|error| {
-            ArchiveFsError::Database(format!("failed to encode ScreenScraper receipt: {error}"))
         })?;
         let now = now_utc_string();
         let transaction = self.connection.savepoint().map_err(|error| {
@@ -9193,15 +9191,15 @@ impl Database {
                 ));
             }
         }
+        let current: Option<(Vec<u8>, Vec<u8>)> = transaction
+            .query_row(
+                "SELECT values_json, receipt_json FROM screenscraper_enrichments WHERE archive_id = ?1",
+                [archive_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to validate previous enrichment", error))?;
         if let Some((prior_values, prior_receipt)) = prior {
-            let current: Option<(Vec<u8>, Vec<u8>)> = transaction
-                .query_row(
-                    "SELECT values_json, receipt_json FROM screenscraper_enrichments WHERE archive_id = ?1",
-                    [archive_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|error| db_error("failed to validate previous enrichment", error))?;
             let expected = prior_values
                 .zip(prior_receipt)
                 .map(|(values, receipt)| {
@@ -9227,6 +9225,33 @@ impl Database {
                 ));
             }
         }
+        // The row this apply replaces, kept inside the new receipt so Undo can
+        // put it back exactly (one step: its own earlier undo is not nested).
+        let previous = current.as_ref().and_then(|(values, receipt)| {
+            let values = serde_json::from_slice::<
+                crate::screenscraper_enrichment::AcceptedScreenScraperMetadata,
+            >(values)
+            .ok()?;
+            let mut receipt = serde_json::from_slice::<
+                crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+            >(receipt)
+            .ok()?;
+            receipt.undo = None;
+            Some((values, Box::new(receipt)))
+        });
+        // An unreadable earlier row cannot be restored, so then this apply
+        // offers no Undo rather than a wrong one.
+        let mut stored = receipt.clone();
+        stored.undo = (current.is_none() || previous.is_some()).then(|| {
+            Box::new(crate::screenscraper_enrichment::EnrichmentUndo {
+                applied_values: values.clone(),
+                previous_values: previous.as_ref().map(|(values, _)| values.clone()),
+                previous_receipt: previous.map(|(_, receipt)| receipt),
+            })
+        });
+        let receipt_json = serde_json::to_vec(&stored).map_err(|error| {
+            ArchiveFsError::Database(format!("failed to encode ScreenScraper receipt: {error}"))
+        })?;
         transaction
             .execute(
                 "INSERT INTO screenscraper_enrichments \
@@ -9239,6 +9264,76 @@ impl Database {
         transaction
             .commit()
             .map_err(|error| db_error("failed to commit ScreenScraper enrichment", error))?;
+        Ok(stored)
+    }
+
+    /// Puts back, exactly, what the last Apply for this game replaced. Refused
+    /// with a plain sentence when that Apply cannot be undone or the stored
+    /// metadata is no longer what it wrote. Works after a restart: it reads
+    /// only the stored row.
+    pub fn undo_screenscraper_enrichment(&mut self, archive_id: i64) -> Result<()> {
+        use crate::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
+        };
+        let transaction = self
+            .connection
+            .savepoint()
+            .map_err(|error| db_error("failed to start ScreenScraper undo transaction", error))?;
+        let current: Option<(Vec<u8>, Vec<u8>)> = transaction
+            .query_row(
+                "SELECT values_json, receipt_json FROM screenscraper_enrichments WHERE archive_id = ?1",
+                [archive_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to read the stored metadata for undo", error))?;
+        let refuse = |text: &str| ArchiveFsError::Database(text.to_string());
+        let Some((values_json, receipt_json)) = current else {
+            return Err(refuse(
+                "There is no applied metadata to undo for this game.",
+            ));
+        };
+        let values: AcceptedScreenScraperMetadata = serde_json::from_slice(&values_json)
+            .map_err(|_| refuse("The stored metadata could not be read, so nothing was undone."))?;
+        let receipt: ScreenScraperEnrichmentReceipt = serde_json::from_slice(&receipt_json)
+            .map_err(|_| refuse("The stored metadata could not be read, so nothing was undone."))?;
+        let Some(undo) = receipt.undo else {
+            return Err(refuse(
+                "This metadata was applied before Undo existed, so it cannot be undone here.",
+            ));
+        };
+        if undo.applied_values != values {
+            return Err(refuse(
+                "The metadata has changed since that Apply, so nothing was undone.",
+            ));
+        }
+        match (undo.previous_values, undo.previous_receipt) {
+            (Some(previous_values), Some(previous_receipt)) => {
+                let values_json = serde_json::to_vec(&previous_values).map_err(|error| {
+                    ArchiveFsError::Database(format!("failed to encode metadata: {error}"))
+                })?;
+                let receipt_json = serde_json::to_vec(&*previous_receipt).map_err(|error| {
+                    ArchiveFsError::Database(format!("failed to encode receipt: {error}"))
+                })?;
+                transaction
+                    .execute(
+                        "UPDATE screenscraper_enrichments SET values_json = ?2, receipt_json = ?3, updated_at = ?4 WHERE archive_id = ?1",
+                        params![archive_id, values_json, receipt_json, now_utc_string()],
+                    )
+                    .map_err(|error| db_error("failed to restore the earlier metadata", error))?;
+            }
+            _ => {
+                transaction
+                    .execute(
+                        "DELETE FROM screenscraper_enrichments WHERE archive_id = ?1",
+                        [archive_id],
+                    )
+                    .map_err(|error| db_error("failed to remove the applied metadata", error))?;
+            }
+        }
+        transaction
+            .commit()
+            .map_err(|error| db_error("failed to commit the undo", error))?;
         Ok(())
     }
 
@@ -22253,6 +22348,7 @@ echo "$out"
             ..Default::default()
         };
         let receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider: "ScreenScraper".into(),
             provider_record_id: "123".into(),
             retrieved_at_unix_seconds: 10,
@@ -22275,6 +22371,109 @@ echo "$out"
     }
 
     #[test]
+    fn screenscraper_undo_puts_the_earlier_row_back_exactly_and_refuses_when_changed() {
+        use crate::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
+        };
+        let (root, mut database, archive_id) = unknown_archive_database("screenscraper-undo");
+        let receipt_for =
+            |id: &str, values: &AcceptedScreenScraperMetadata| ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: id.into(),
+                retrieved_at_unix_seconds: 10,
+                match_basis: "search".into(),
+                before: Default::default(),
+                accepted: values.clone(),
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            };
+        let first = AcceptedScreenScraperMetadata {
+            developer: Some("First Studio".into()),
+            genre: Some("Puzzle".into()),
+            ..Default::default()
+        };
+        database
+            .apply_screenscraper_enrichment(archive_id, &first, &receipt_for("1", &first))
+            .unwrap();
+        // The first apply had no row before it: Undo removes the row again.
+        database.undo_screenscraper_enrichment(archive_id).unwrap();
+        assert!(
+            database
+                .load_screenscraper_enrichments()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(database.undo_screenscraper_enrichment(archive_id).is_err());
+
+        database
+            .apply_screenscraper_enrichment(archive_id, &first, &receipt_for("1", &first))
+            .unwrap();
+        let second = AcceptedScreenScraperMetadata {
+            developer: Some("First Studio".into()),
+            genre: Some("Puzzle".into()),
+            players: Some("2".into()),
+            ..Default::default()
+        };
+        database
+            .apply_screenscraper_enrichment(archive_id, &second, &receipt_for("2", &second))
+            .unwrap();
+        assert_eq!(
+            database.load_screenscraper_enrichments().unwrap()[0].values,
+            second
+        );
+        // Undo restores the first row's values and its provider record.
+        database.undo_screenscraper_enrichment(archive_id).unwrap();
+        let restored = database.load_screenscraper_enrichments().unwrap();
+        assert_eq!(restored[0].values, first);
+        assert_eq!(restored[0].receipt.provider_record_id, "1");
+
+        // After a later change of the stored values, Undo is refused and
+        // the row is left alone.
+        database
+            .apply_screenscraper_enrichment(archive_id, &second, &receipt_for("2", &second))
+            .unwrap();
+        let tampered = serde_json::to_vec(&AcceptedScreenScraperMetadata {
+            genre: Some("Changed elsewhere".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        database
+            .connection
+            .execute(
+                "UPDATE screenscraper_enrichments SET values_json = ?2 WHERE archive_id = ?1",
+                params![archive_id, tampered],
+            )
+            .unwrap();
+        let refusal = database
+            .undo_screenscraper_enrichment(archive_id)
+            .unwrap_err()
+            .to_string();
+        assert!(refusal.contains("changed since"), "{refusal}");
+        let after = database.load_screenscraper_enrichments().unwrap();
+        assert_eq!(after[0].values.genre.as_deref(), Some("Changed elsewhere"));
+
+        // A row written before Undo existed says so and stays as it is.
+        let mut old = receipt_for("3", &second);
+        old.undo = None;
+        let old_json = serde_json::to_vec(&old).unwrap();
+        let second_json = serde_json::to_vec(&second).unwrap();
+        database
+            .connection
+            .execute(
+                "UPDATE screenscraper_enrichments SET values_json = ?2, receipt_json = ?3 WHERE archive_id = ?1",
+                params![archive_id, second_json, old_json],
+            )
+            .unwrap();
+        let refusal = database
+            .undo_screenscraper_enrichment(archive_id)
+            .unwrap_err()
+            .to_string();
+        assert!(refusal.contains("before Undo existed"), "{refusal}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn screenscraper_batch_write_rejects_stale_game_and_prior_metadata() {
         use crate::screenscraper_enrichment::{
             AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
@@ -22290,6 +22489,7 @@ echo "$out"
             ..Default::default()
         };
         let receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider: "ScreenScraper".into(),
             provider_record_id: "42".into(),
             retrieved_at_unix_seconds: 10,
@@ -22401,6 +22601,7 @@ echo "$out"
             ..Default::default()
         };
         let receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider: "ScreenScraper".into(),
             provider_record_id: "42".into(),
             retrieved_at_unix_seconds: 10,
@@ -22500,6 +22701,7 @@ echo "$out"
             ..Default::default()
         };
         let receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider: "ScreenScraper".into(),
             provider_record_id: "42".into(),
             retrieved_at_unix_seconds: 10,
@@ -22536,6 +22738,7 @@ echo "$out"
         );
 
         let changed_receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider_record_id: "new-provider-id".into(),
             ..receipt.clone()
         };

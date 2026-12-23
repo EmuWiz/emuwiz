@@ -777,6 +777,7 @@ fn with_saved_record(
             archive_id: id,
             values,
             receipt: archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                undo: None,
                 provider: "ScreenScraper".into(),
                 provider_record_id: "ss-7".into(),
                 retrieved_at_unix_seconds: 1,
