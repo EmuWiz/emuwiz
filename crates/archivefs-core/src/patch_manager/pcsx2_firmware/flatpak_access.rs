@@ -197,7 +197,33 @@ pub type Resolver<'a> = &'a dyn Fn(&Path) -> Option<PathBuf>;
 /// entry takes access away, `!host:reset` takes all of it away.
 #[cfg(test)]
 pub fn access_from_entries(entries: &[String], path: &Path, home: Option<&Path>) -> FlatpakAccess {
-    access_from_entries_resolving(entries, path, home, &Default::default(), &|_| None)
+    access_from_entries_resolving(
+        std::slice::from_ref(&entries.to_vec()),
+        path,
+        home,
+        &Default::default(),
+        &|_| None,
+    )
+}
+
+/// One `filesystems=` entry applied to the settled list: the same spec is
+/// replaced; any `!x:reset` (only `host:reset` exists) is ignored here.
+fn apply_entry(settled: &mut Vec<(String, bool, FlatpakAccess)>, entry: &str) {
+    let (negated, entry) = match entry.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, entry),
+    };
+    if entry.ends_with(":reset") {
+        return;
+    }
+    let (spec, mode) = match entry.rsplit_once(':') {
+        Some((spec, "ro")) => (spec, FlatpakAccess::ReadOnly),
+        Some((spec, "rw" | "create")) => (spec, FlatpakAccess::ReadWrite),
+        _ => (entry, FlatpakAccess::ReadWrite),
+    };
+    let spec = spec.trim_end_matches('/');
+    settled.retain(|(seen, _, _)| seen != spec);
+    settled.push((spec.to_string(), negated, mode));
 }
 
 /// [`access_from_entries`] that compares everything BOTH as written and as it
@@ -206,12 +232,13 @@ pub fn access_from_entries(entries: &[String], path: &Path, home: Option<&Path>)
 /// reported as only readable.
 ///
 /// Flatpak's rules (flatpak-run, `--nofilesystem`): a later file replaces the
-/// SAME entry of an earlier one; `!host:reset` clears everything before it;
+/// SAME entry of an earlier one; `!host:reset` drops what EARLIER files gave
+/// (not the entries of its own file, in any order);
 /// then the most specific (longest) matching folder decides, `host` being the
 /// least specific, because a refusal "does not prevent access to a more
 /// narrowly-scoped --filesystem".
 pub fn access_from_entries_resolving(
-    entries: &[String],
+    layers: &[Vec<String>],
     path: &Path,
     home: Option<&Path>,
     user_dirs: &std::collections::HashMap<String, PathBuf>,
@@ -230,25 +257,17 @@ pub fn access_from_entries_resolving(
     if paths.iter().any(|p| reserved_by_flatpak(p)) {
         return FlatpakAccess::None;
     }
-    // The settled entries: (spec, refused, mode), one per spec.
+    // The settled entries: (spec, refused, mode), one per spec. Each file is a
+    // layer; `!host:reset` in a layer drops what the layers BEFORE it gave (what
+    // is inherited), never the entries of its own file, whatever their order.
     let mut settled: Vec<(String, bool, FlatpakAccess)> = Vec::new();
-    for entry in entries {
-        let (negated, entry) = match entry.strip_prefix('!') {
-            Some(rest) => (true, rest),
-            None => (false, entry.as_str()),
-        };
-        if negated && entry.ends_with(":reset") {
+    for layer in layers {
+        if layer.iter().any(|entry| entry == "!host:reset") {
             settled.clear();
-            continue;
         }
-        let (spec, mode) = match entry.rsplit_once(':') {
-            Some((spec, "ro")) => (spec, FlatpakAccess::ReadOnly),
-            Some((spec, "rw" | "create")) => (spec, FlatpakAccess::ReadWrite),
-            _ => (entry, FlatpakAccess::ReadWrite),
-        };
-        let spec = spec.trim_end_matches('/');
-        settled.retain(|(seen, _, _)| seen != spec);
-        settled.push((spec.to_string(), negated, mode));
+        for entry in layer {
+            apply_entry(&mut settled, entry);
+        }
     }
     let homes: Vec<PathBuf> = home.map(both).unwrap_or_default();
     // (specificity, access) of the best match so far; a later one wins a tie.
@@ -303,12 +322,11 @@ pub fn flatpak_existing_access(app_id: &str, path: &Path) -> FlatpakAccess {
 pub fn flatpak_access_checker(app_id: &str) -> impl Fn(&Path) -> FlatpakAccess {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let user_dirs = home.as_deref().map(real_user_dirs).unwrap_or_default();
-    let mut entries = Vec::new();
-    for file in permission_files(app_id) {
-        if let Ok(text) = fs::read_to_string(&file) {
-            entries.extend(filesystem_entries(&text));
-        }
-    }
+    let layers: Vec<Vec<String>> = permission_files(app_id)
+        .iter()
+        .filter_map(|file| fs::read_to_string(file).ok())
+        .map(|text| filesystem_entries(&text))
+        .collect();
     let gate = crate::bounded_paths::PathGate::new();
     let seen: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<PathBuf>>> =
         Default::default();
@@ -322,19 +340,18 @@ pub fn flatpak_access_checker(app_id: &str) -> impl Fn(&Path) -> FlatpakAccess {
             seen.borrow_mut().insert(p.to_path_buf(), real.clone());
             real
         };
-        access_from_entries_resolving(&entries, path, home.as_deref(), &user_dirs, &resolve)
+        access_from_entries_resolving(&layers, path, home.as_deref(), &user_dirs, &resolve)
     }
 }
 
 #[cfg(test)]
 fn access_from_files(files: Vec<PathBuf>, path: &Path, home: Option<&Path>) -> FlatpakAccess {
-    let mut entries = Vec::new();
-    for file in files {
-        if let Ok(text) = fs::read_to_string(&file) {
-            entries.extend(filesystem_entries(&text));
-        }
-    }
-    access_from_entries(&entries, path, home)
+    let layers: Vec<Vec<String>> = files
+        .iter()
+        .filter_map(|file| fs::read_to_string(file).ok())
+        .map(|text| filesystem_entries(&text))
+        .collect();
+    access_from_entries_resolving(&layers, path, home, &Default::default(), &|_| None)
 }
 
 #[cfg(test)]
@@ -419,7 +436,7 @@ mod link_tests {
 
     fn at(list: &[&str], path: &str, home: Option<&str>) -> FlatpakAccess {
         access_from_entries_resolving(
-            &entries(list),
+            &[entries(list)],
             Path::new(path),
             home.map(Path::new),
             &HashMap::new(),
@@ -430,7 +447,7 @@ mod link_tests {
     #[test]
     fn an_override_written_through_a_link_covers_the_real_folder() {
         let resolve = follow(&[("/mnt/t/shortcut", "/mnt/t/games")]);
-        let list = entries(&["/mnt/t/shortcut:rw"]);
+        let list = vec![entries(&["/mnt/t/shortcut:rw"])];
         let none = HashMap::new();
         let seen = access_from_entries_resolving(
             &list,
@@ -455,7 +472,7 @@ mod link_tests {
         let bios = Path::new("/mnt/t/data/u/bios");
         for list in [&["home"][..], &["~/bios"][..], &["home/bios"][..]] {
             let seen =
-                access_from_entries_resolving(&entries(list), bios, Some(home), &none, &resolve);
+                access_from_entries_resolving(&[entries(list)], bios, Some(home), &none, &resolve);
             assert_eq!(seen, FlatpakAccess::ReadWrite, "{list:?}");
         }
         assert_eq!(
@@ -470,7 +487,7 @@ mod link_tests {
         let docs = Path::new("/home/u/Documents/bios");
         let none: HashMap<String, PathBuf> = HashMap::new();
         let seen = |list: &[&str], dirs: &HashMap<String, PathBuf>| {
-            access_from_entries_resolving(&entries(list), docs, Some(home), dirs, &|_| None)
+            access_from_entries_resolving(&[entries(list)], docs, Some(home), dirs, &|_| None)
         };
         assert_eq!(seen(&["xdg-documents"], &none), FlatpakAccess::ReadWrite);
         assert_eq!(
@@ -486,7 +503,7 @@ mod link_tests {
         let german = Path::new("/home/u/Dokumente/b");
         assert_eq!(
             access_from_entries_resolving(
-                &entries(&["xdg-documents"]),
+                &[entries(&["xdg-documents"])],
                 german,
                 Some(home),
                 &translated,
@@ -499,7 +516,7 @@ mod link_tests {
         let silly = user_dirs_from("XDG_DOCUMENTS_DIR=\"$HOME/\"\n", home);
         assert_eq!(
             access_from_entries_resolving(
-                &entries(&["xdg-documents"]),
+                &[entries(&["xdg-documents"])],
                 Path::new("/home/u/other"),
                 Some(home),
                 &silly,
@@ -547,26 +564,56 @@ mod link_tests {
         }
     }
 
+    fn layered(layers: &[&[&str]], path: &str) -> FlatpakAccess {
+        let layers: Vec<Vec<String>> = layers.iter().map(|l| entries(l)).collect();
+        access_from_entries_resolving(&layers, Path::new(path), None, &HashMap::new(), &|_| None)
+    }
+
     #[test]
-    fn a_later_file_replaces_the_same_entry_and_a_reset_clears_the_earlier_ones() {
+    fn a_later_file_replaces_the_same_entry() {
+        let one = |layers: &[&[&str]]| layered(layers, "/mnt/a/x");
+        assert_eq!(one(&[&["/mnt/a"], &["/mnt/a:ro"]]), FlatpakAccess::ReadOnly);
         assert_eq!(
-            at(&["/mnt/a", "/mnt/a:ro"], "/mnt/a/x", None),
-            FlatpakAccess::ReadOnly
+            one(&[&["/mnt/a:ro"], &["/mnt/a"]]),
+            FlatpakAccess::ReadWrite
         );
+        assert_eq!(one(&[&["/mnt/a"], &["!/mnt/a"]]), FlatpakAccess::None);
+    }
+
+    #[test]
+    fn a_reset_drops_what_earlier_files_gave_never_its_own_files_entries() {
+        let one = |layers: &[&[&str]]| layered(layers, "/mnt/usb/bios/x");
+        // The same file, in both orders: the bios folder stays writable.
         assert_eq!(
-            at(&["/mnt/a:ro", "/mnt/a"], "/mnt/a/x", None),
+            one(&[&["/mnt/usb/bios", "!host:reset"]]),
             FlatpakAccess::ReadWrite
         );
         assert_eq!(
-            at(&["/mnt/a", "!/mnt/a"], "/mnt/a/x", None),
+            one(&[&["!host:reset", "/mnt/usb/bios"]]),
+            FlatpakAccess::ReadWrite
+        );
+        // Manifest, then a later file with the reset: the manifest's entry is dropped...
+        assert_eq!(
+            one(&[&["/mnt/usb/bios"], &["!host:reset"]]),
             FlatpakAccess::None
         );
+        // ...unless the later file names it again itself (either order).
         assert_eq!(
-            at(&["/mnt/a", "!host:reset"], "/mnt/a/x", None),
-            FlatpakAccess::None
+            one(&[&["/mnt/usb/bios"], &["!host:reset", "/mnt/usb/bios:ro"]]),
+            FlatpakAccess::ReadOnly
         );
         assert_eq!(
-            at(&["!host:reset", "/mnt/a"], "/mnt/a/x", None),
+            one(&[&["/mnt/usb/bios"], &["/mnt/usb/bios:ro", "!host:reset"]]),
+            FlatpakAccess::ReadOnly
+        );
+        // A reset in an earlier file does not touch a later file.
+        assert_eq!(
+            one(&[&["!host:reset"], &["/mnt/usb/bios"]]),
+            FlatpakAccess::ReadWrite
+        );
+        // Only host:reset clears; any other reset form is not a clear-all.
+        assert_eq!(
+            one(&[&["/mnt/usb/bios"], &["!home:reset"]]),
             FlatpakAccess::ReadWrite
         );
     }

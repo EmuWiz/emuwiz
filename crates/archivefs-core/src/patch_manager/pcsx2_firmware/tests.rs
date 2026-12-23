@@ -2122,7 +2122,13 @@ fn assert_writable_folder_is_left_alone(
             .or_else(|_| path.strip_prefix(&plain))
             .map(|rest| std::path::Path::new("/mnt/t").join(rest))
             .unwrap_or_else(|_| path.to_path_buf());
-        access_from_entries_resolving(&entries, &moved, Some(&home), &no_dirs, &resolve)
+        access_from_entries_resolving(
+            std::slice::from_ref(&entries),
+            &moved,
+            Some(&home),
+            &no_dirs,
+            &resolve,
+        )
     };
     let grants = pcsx2_bios_read_grants_with(&profile, &selection, &access).unwrap();
     assert!(
