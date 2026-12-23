@@ -369,7 +369,12 @@ fn a_card_is_named_in_the_players_words_never_by_its_file() {
     };
     // The library's own name for a game whose code it verified.
     assert_eq!(
-        card_name(CardLook::Ps2, Some("SYSTEM DATA"), &[verified.clone()], 1),
+        card_name(
+            CardLook::Ps2,
+            Some("SYSTEM DATA"),
+            std::slice::from_ref(&verified),
+            1
+        ),
         "Resident Evil 4"
     );
     // A picture chosen only by name does not name the card.

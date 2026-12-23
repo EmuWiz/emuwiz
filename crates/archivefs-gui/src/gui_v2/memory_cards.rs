@@ -1195,7 +1195,7 @@ fn tile_button(ui: &mut egui::Ui, name: &str, selected: bool) -> bool {
         ui.painter().rect_stroke(
             rect,
             12.0,
-            egui::Stroke::new(1.5, crate::ui::theme::blue::SELECTED_OUTLINE),
+            egui::Stroke::new(1.5_f32, crate::ui::theme::blue::SELECTED_OUTLINE),
             egui::StrokeKind::Inside,
         );
     }

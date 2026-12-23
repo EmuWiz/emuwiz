@@ -453,7 +453,12 @@ mod tests {
         }
         // Each look draws something, and no two looks draw the same thing.
         let mut drawn = Vec::new();
-        for look in CardLook::ALL {
+        // PSP, Vita and the save disk share the plain fallback shape (their own
+        // pictures are told apart in the test below); the rest each draw their own.
+        for look in CardLook::ALL
+            .into_iter()
+            .filter(|look| !matches!(look, CardLook::Psp | CardLook::Vita | CardLook::Floppy))
+        {
             let ctx = egui::Context::default();
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
