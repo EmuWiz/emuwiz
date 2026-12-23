@@ -945,7 +945,9 @@ fn exactly_one_file_not_in_the_catalogue_with_the_set_file_absent_is_chosen_by_p
     );
     let words = selection.explain();
     assert!(
-        words.contains("gone.bin") && words.contains("is not verified") && words.contains("a.bin"),
+        words.contains("gone.bin")
+            && words.contains("not in the catalogue")
+            && words.contains("a.bin"),
         "{words}"
     );
     // In the catalogue it stays the verified fallback, as before.
