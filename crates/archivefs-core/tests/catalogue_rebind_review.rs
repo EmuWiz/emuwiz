@@ -580,6 +580,13 @@ fn a_rebound_source_is_not_healthy_until_a_new_scan_covers_the_new_generation() 
     };
     assert_eq!(listed(&f), Some(changed));
     let review = f.db.review_source_rebind(f.source_id(0)).unwrap();
+    // The new folder is empty: that is known before anyone says yes.
+    assert_eq!((review.games_looked_for, review.games_found), (1, 0));
+    assert!(review.most_games_absent());
+    fs::write(f.roots[0].join("game.zip"), b"game").unwrap();
+    let full = f.db.review_source_rebind(f.source_id(0)).unwrap();
+    assert_eq!((full.games_looked_for, full.games_found), (1, 1));
+    assert!(!full.most_games_absent());
     f.db.confirm_source_rebind(&review).unwrap();
     assert_eq!(f.health(0).state, SourceHealthState::NeedsScan);
     assert_eq!(listed(&f), None);

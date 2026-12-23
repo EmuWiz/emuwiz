@@ -33,8 +33,9 @@ pub(super) struct State {
     pub error: Option<String>,
     /// A search of all folders ran: read the list again when it ends.
     stale: bool,
-    /// The folder whose drive check is open here; searched once accepted.
-    checking: Option<PathBuf>,
+    /// The folder whose drive check is open here, and whether to search it
+    /// once accepted: not when most of its games are not there.
+    checking: Option<(PathBuf, bool)>,
 }
 
 /// What the background job does.
@@ -51,8 +52,9 @@ pub(super) enum FolderAction {
 /// Where the check of one folder's drive stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FolderCheck {
-    /// On screen, or its answer is still being saved.
-    Open,
+    /// On screen, or its answer is still being saved. Once the folder has been
+    /// looked at: whether its games are there, so a search may follow a yes.
+    Open(Option<bool>),
     /// Closed without a yes.
     Closed,
     /// The folder was accepted and saved.
@@ -103,6 +105,16 @@ pub(super) fn run(action: &FolderAction) -> Result<LibraryFolders, String> {
     )
     .map_err(|error| error.to_string())?;
     Ok(LibraryFolders { folders, report })
+}
+
+/// What follows an accepted folder: only that folder is searched, and only
+/// when its games are there.
+fn accepted_action(folder: PathBuf, search: bool) -> FolderAction {
+    if search {
+        FolderAction::Rescan(vec![folder])
+    } else {
+        FolderAction::Load
+    }
 }
 
 fn named(folders: &[PathBuf]) -> String {
@@ -242,11 +254,13 @@ impl App {
             ))
         });
         native.start_folder_check(context, folder.clone());
-        self.library_folders.checking = Some(folder);
+        self.library_folders.checking = Some((folder, false));
     }
 
     /// Shows that check. A yes searches the folder, which is what the check
-    /// had stopped; anything else leaves everything as it was.
+    /// had stopped, unless most of its games are not there: then nothing is
+    /// marked missing until the player searches it. Anything else leaves
+    /// everything as it was.
     fn show_folder_check(&mut self, context: &egui::Context) {
         if self.library_folders.checking.is_none() {
             return;
@@ -256,13 +270,18 @@ impl App {
             return;
         };
         match native.show_folder_check(context) {
-            FolderCheck::Open => {}
+            FolderCheck::Open(None) => {}
+            FolderCheck::Open(Some(search)) => {
+                if let Some(checking) = self.library_folders.checking.as_mut() {
+                    checking.1 = search;
+                }
+            }
             FolderCheck::Closed => self.library_folders.checking = None,
             FolderCheck::Accepted => {
                 if !self.library_scan_running()
-                    && let Some(folder) = self.library_folders.checking.take()
+                    && let Some((folder, search)) = self.library_folders.checking.take()
                 {
-                    self.start_library_folders(FolderAction::Rescan(vec![folder]));
+                    self.start_library_folders(accepted_action(folder, search));
                 }
             }
         }
@@ -441,6 +460,16 @@ mod tests {
         }));
         assert!(app.library_folders.add_next.is_none());
         assert!(app.library_folders.job.is_some_and(|job| job != u64::MAX));
+    }
+
+    #[test]
+    fn only_the_accepted_folder_is_searched_and_never_an_empty_drive() {
+        let folder = PathBuf::from("/nowhere/games");
+        assert!(matches!(
+            accepted_action(folder.clone(), true),
+            FolderAction::Rescan(folders) if folders == [folder.clone()]
+        ));
+        assert!(matches!(accepted_action(folder, false), FolderAction::Load));
     }
 
     #[test]

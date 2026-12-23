@@ -561,6 +561,19 @@ pub(crate) fn show_rebind_dialog(
     action
 }
 
+/// Said before the yes: the folder is empty, or not where the games are.
+fn absent_text(review: &SourceRebindReview) -> String {
+    let found = match review.games_found {
+        0 => "none of them".to_string(),
+        found => format!("only {found}"),
+    };
+    format!(
+        "EmuWiz looked for {} of these games here and found {found}. This looks like an empty or \
+         a wrong drive.",
+        review.games_looked_for
+    )
+}
+
 fn review_text(ui: &mut egui::Ui, review: &SourceRebindReview, searches_after: bool) {
     ui.label(rebind_reason_text(review.reason));
     ui.add_space(6.0);
@@ -569,9 +582,17 @@ fn review_text(ui: &mut egui::Ui, review: &SourceRebindReview, searches_after: b
         games => format!("{games} games from this folder are in your library."),
     });
     ui.add_space(6.0);
+    if review.most_games_absent() {
+        ui.add_space(6.0);
+        ui.colored_label(ui.visuals().warn_fg_color, absent_text(review));
+    }
+    ui.add_space(6.0);
     ui.label(WHAT_STAYS);
     ui.add_space(6.0);
-    ui.label(if searches_after {
+    ui.label(if review.most_games_absent() {
+        "If you say yes, EmuWiz does not search the folder by itself. When you search it, games \
+         that are not there are shown as missing, not removed."
+    } else if searches_after {
         "If you say yes, EmuWiz searches the folder again. Games it does not find there are shown \
          as missing, not removed."
     } else {
@@ -1143,6 +1164,8 @@ mod tests {
             current: binding,
             reason: RebindReason::NeverBound,
             archive_count: 3,
+            games_looked_for: 3,
+            games_found: 3,
             last_successful_scan_at: None,
             epoch: 0,
         }
@@ -1245,6 +1268,28 @@ mod tests {
         let (action, _) = dialog_frame(&context, &mut dialog, vec![escape]);
         assert!(matches!(action, Some(DialogAction::Close)));
         assert!(dialog.confirmable().is_none());
+    }
+
+    #[test]
+    fn an_empty_drive_is_named_before_the_yes() {
+        for (found, warns) in [(3, false), (2, false), (1, true), (0, true)] {
+            let context = egui::Context::default();
+            let (tx, rx) = mpsc::channel();
+            let mut dialog = SourcesRebindDialogState::loading(PathBuf::from("/games"), rx);
+            dialog.searches_after = true;
+            let review = SourceRebindReview {
+                games_found: found,
+                ..review()
+            };
+            let warning = absent_text(&review);
+            tx.send(Ok(review)).unwrap();
+            assert!(dialog.poll());
+            for _ in 0..3 {
+                dialog_frame(&context, &mut dialog, Vec::new());
+            }
+            let (_, output) = dialog_frame(&context, &mut dialog, Vec::new());
+            assert_eq!(painted(&output, &warning).is_some(), warns, "{warning}");
+        }
     }
 
     #[test]

@@ -185,11 +185,24 @@ pub struct SourceRebindReview {
     pub current: SourceRootBinding,
     pub reason: RebindReason,
     pub archive_count: i64,
+    /// How many of the games listed as present were looked for in the folder
+    /// as it is now (a spread sample of a large folder), and how many were
+    /// there. Tells an empty or wrong drive before it is accepted.
+    pub games_looked_for: usize,
+    pub games_found: usize,
     pub last_successful_scan_at: Option<String>,
     /// The catalogue epoch the review was made at. Confirming re-reads it: any
     /// authority-relevant write since (a source removed and re-added, a role
     /// change, another rebind, a scan) means the review is out of date.
     pub epoch: i64,
+}
+
+impl SourceRebindReview {
+    /// Most of the known games are not in the folder as it is now: a search
+    /// would list them as missing, so the player is told before saying yes.
+    pub fn most_games_absent(&self) -> bool {
+        self.games_looked_for > 0 && self.games_found * 2 < self.games_looked_for
+    }
 }
 
 /// Prefix of every refusal caused by a source that changed after review.

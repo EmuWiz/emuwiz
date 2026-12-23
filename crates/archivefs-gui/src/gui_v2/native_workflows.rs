@@ -3214,10 +3214,17 @@ impl NativeWorkflows {
             return FolderCheck::Closed;
         }
         // Saving the answer closes the dialog; a refusal keeps it open.
-        if self.app.sources_ui.sources_rebind_dialog.is_some() || !self.source_action_available() {
-            FolderCheck::Open
-        } else {
+        if let Some(dialog) = &self.app.sources_ui.sources_rebind_dialog {
+            FolderCheck::Open(match &dialog.stage {
+                crate::catalogue_health_ui::RebindStage::Review { review, .. } => {
+                    Some(!review.most_games_absent())
+                }
+                _ => None,
+            })
+        } else if self.source_action_available() {
             FolderCheck::Accepted
+        } else {
+            FolderCheck::Open(None)
         }
     }
 
