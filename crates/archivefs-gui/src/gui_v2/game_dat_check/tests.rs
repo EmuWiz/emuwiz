@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 /// system as a person does when registering it.
 fn inputs(f: &VerifiedGame) -> Inputs {
     let mut config = load_dat_sources_config_from(f.profile.join("dat_sources.toml")).unwrap();
-    let platform = f
-        .game()
+    // In a ZIP it is not at the fixture's own path.
+    let game = f.game().or_else(|| f.library().games.first().cloned());
+    let platform = game
         .and_then(|game| archivefs_core::canonical_platform_for_alias(&game.platform))
         .expect("fixture game has a known system")
         .to_string();
