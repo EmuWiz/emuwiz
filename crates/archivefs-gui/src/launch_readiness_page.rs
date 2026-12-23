@@ -3007,6 +3007,9 @@ pub(crate) struct Pcsx2LaunchContext {
     /// executable CRC when no serial was verified) - see
     /// [`pcsx2_launch_request`].
     pub(crate) verified_ps2_serial: Option<String>,
+    /// Per profile id, when PCSX2 will choose a BIOS itself: the short note
+    /// for Game Details and the details behind "Readiness details".
+    pub(crate) choice_notes: std::collections::HashMap<String, (String, String)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -4899,13 +4902,27 @@ fn pcsx2_launch_request(
         return None;
     }
     let verified_ps2_serial = context.verified_ps2_serial.clone()?;
-    if candidate.readiness != LaunchReadiness::Ready {
-        return None;
+    // Verified BIOS and a clean candidate, or PCSX2 choosing a BIOS itself:
+    // then the one note is exactly that, never a verified BIOS.
+    let chooses = candidate.readiness == LaunchReadiness::ReadyWithWarnings
+        && candidate.firmware == FirmwareReadiness::EmulatorChooses
+        && !candidate.warnings.is_empty()
+        && candidate
+            .warnings
+            .iter()
+            .all(|warning| warning.kind == LaunchWarningKind::Pcsx2ChoosesBios);
+    if !chooses {
+        if candidate.readiness != LaunchReadiness::Ready {
+            return None;
+        }
+        if candidate.firmware != FirmwareReadiness::Verified {
+            return None;
+        }
+        if !candidate.warnings.is_empty() {
+            return None;
+        }
     }
-    if candidate.firmware != FirmwareReadiness::Verified {
-        return None;
-    }
-    if !candidate.blockers.is_empty() || !candidate.warnings.is_empty() {
+    if !candidate.blockers.is_empty() {
         return None;
     }
     if candidate.content.requires_mount {
@@ -6106,8 +6123,17 @@ fn sega_pico_first_candidate(plan: &LaunchPlan) -> Option<usize> {
         })
 }
 
-fn readiness_label_and_tone(readiness: LaunchReadiness) -> (&'static str, widgets::StatusTone) {
-    match readiness {
+fn readiness_label_and_tone(candidate: &LaunchCandidate) -> (&'static str, widgets::StatusTone) {
+    // What could not be looked at is never called ready.
+    if candidate.blockers.is_empty()
+        && candidate
+            .warnings
+            .iter()
+            .any(|warning| warning.kind == LaunchWarningKind::WhdloadHelperNotChecked)
+    {
+        return ("Not checked", widgets::StatusTone::Warning);
+    }
+    match candidate.readiness {
         LaunchReadiness::Ready => ("Ready", widgets::StatusTone::Success),
         LaunchReadiness::ReadyWithWarnings => ("Ready with warnings", widgets::StatusTone::Warning),
         LaunchReadiness::Blocked => ("Blocked", widgets::StatusTone::Blocked),
@@ -6161,8 +6187,7 @@ fn show_launch_recipe(
         xenia,
         melonds,
     );
-    let readiness =
-        readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate.readiness));
+    let readiness = readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate));
 
     widgets::card(ui, |ui| {
         ui.label(egui::RichText::new("Launch recipe").strong());
@@ -6509,6 +6534,12 @@ fn firmware_summary(firmware: FirmwareReadiness, blockers: &[LaunchBlocker]) -> 
             status: "Firmware state unknown",
             description: "EmuWiz could not determine whether the required firmware is ready.",
             tone: widgets::StatusTone::Pending,
+            show_doctor_action: true,
+        },
+        FirmwareReadiness::EmulatorChooses => FirmwareSummary {
+            status: "PCSX2 chooses the BIOS",
+            description: "PCSX2 will choose a BIOS itself. EmuWiz has not verified which.",
+            tone: widgets::StatusTone::Warning,
             show_doctor_action: true,
         },
         FirmwareReadiness::NotRequired => FirmwareSummary {
@@ -7321,9 +7352,7 @@ fn typed_launch_request(
                 .find(|(candidate_adapter, candidate_profile, _)| {
                     candidate_adapter == adapter_id && candidate_profile == profile_id
                 })
-        && candidate.readiness == LaunchReadiness::Ready
-        && candidate.blockers.is_empty()
-        && candidate.warnings.is_empty()
+        && amiga_boot::whdload_status_allows_request(candidate)
     {
         let _ = (candidate_adapter, candidate_profile);
         return Some(TypedLaunchRequest::AmigaWHDLoad(request.clone()));
@@ -8029,7 +8058,7 @@ fn show_candidate(
             || rmg_blocked)
             .then_some(("Needs attention", widgets::StatusTone::Blocked));
         let (readiness_label, readiness_tone) =
-            readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate.readiness));
+            readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate));
 
         let recommended = recommended_gba_candidate(plan, |c| {
             retroarch_launch_request_checked(plan, c, retroarch).is_ok()

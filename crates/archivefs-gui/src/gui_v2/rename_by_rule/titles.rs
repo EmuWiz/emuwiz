@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use archivefs_core::dat::archive_mounts::ArchiveMounts;
 use archivefs_core::dat::rom_organisation::name_sources::{
     CandidateName, CandidateStatus, IN_COLLECTION_ARCHIVE, NO_VERIFIED_NAME, RuleRow,
+    agreed_candidate,
 };
 use archivefs_core::library_titles::{
     TitleApplied, TitleOrigin, TitleReceipt, TitleRequest, TitleState, clean_new_title,
@@ -62,14 +63,7 @@ fn verified_name(row: &RuleRow) -> Option<&CandidateName> {
     {
         return Some(rechecked);
     }
-    let mut proved = row
-        .candidates
-        .iter()
-        .filter(|c| c.status == CandidateStatus::Applicable);
-    let first = proved.next()?;
-    proved
-        .all(|other| other.stem == first.stem)
-        .then_some(first)
+    agreed_candidate(&row.candidates).filter(|c| c.status == CandidateStatus::Applicable)
 }
 
 #[derive(Clone, Debug)]
@@ -107,12 +101,7 @@ pub(super) fn suggestion(row: &RuleRow) -> Option<&CandidateName> {
     if verified_name(row).is_some() {
         return None;
     }
-    let first = row.candidates.first()?;
-    row.candidates
-        .iter()
-        .all(|other| other.stem == first.stem)
-        .then_some(first)
-        .filter(|c| c.stem != row.title)
+    agreed_candidate(&row.candidates).filter(|c| c.stem != row.title)
 }
 
 /// What would change for one row, if anything. A typed title wins, then the

@@ -229,7 +229,9 @@ pub fn preflight_hatari_launch(
     let readiness = match firmware {
         FirmwareReadiness::Verified => LaunchReadiness::Ready,
         FirmwareReadiness::PresentUnverified => LaunchReadiness::ReadyWithWarnings,
-        FirmwareReadiness::Missing | FirmwareReadiness::Unknown => LaunchReadiness::Blocked,
+        FirmwareReadiness::Missing
+        | FirmwareReadiness::Unknown
+        | FirmwareReadiness::EmulatorChooses => LaunchReadiness::Blocked,
         FirmwareReadiness::NotRequired => LaunchReadiness::Ready,
     };
     let candidate = LaunchCandidate {

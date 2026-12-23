@@ -2232,7 +2232,10 @@ fn merge_combined_evidence_over(
             content: None,
         };
     }
-    let Some((first_source, first_game, first_rom, first_algorithm)) = exact.first() else {
+    let named = named_by(&exact);
+    let Some((first_source, first_game, first_rom, first_algorithm)) =
+        named.and_then(|index| exact.get(index)).or(exact.first())
+    else {
         // Keep useful non-exact diagnostics, but never allow a filename-only
         // result from one catalogue to eclipse hash evidence from another.
         // S03-06: catalogues that each reach a *different* Probable identity
@@ -2304,9 +2307,7 @@ fn merge_combined_evidence_over(
             content: None,
         };
     };
-    let same_identity = exact
-        .iter()
-        .all(|(_, game, rom, _)| game == first_game && rom == first_rom);
+    let same_identity = named.is_some();
     let known_platform = exact
         .iter()
         .filter_map(|(source, _, _, _)| source.source.platform.as_deref())
@@ -2349,6 +2350,28 @@ fn merge_combined_evidence_over(
         evidence,
         content,
     }
+}
+
+/// Which of the catalogues that matched the same bytes names them: the first
+/// when all agree. Names that differ only by a release number in front agree
+/// too, when each was matched by SHA-1 or SHA-256; then it is the plain one.
+/// `None` when they disagree.
+fn named_by<T>(exact: &[(T, String, String, &'static str)]) -> Option<usize> {
+    use crate::dat::release_names::plain_name;
+    let (_, first_game, first_rom, _) = exact.first()?;
+    if exact
+        .iter()
+        .all(|(_, game, rom, _)| game == first_game && rom == first_rom)
+    {
+        return Some(0);
+    }
+    if !exact.iter().all(|(.., by)| by.starts_with("SHA-")) {
+        return None;
+    }
+    let games: Vec<&str> = exact.iter().map(|(_, game, ..)| game.as_str()).collect();
+    let roms: Vec<&str> = exact.iter().map(|(_, _, rom, _)| rom.as_str()).collect();
+    let (game, rom) = (games[plain_name(&games)?], roms[plain_name(&roms)?]);
+    (0..exact.len()).find(|&index| games[index] == game && roms[index] == rom)
 }
 
 fn evidence_source(
@@ -4205,6 +4228,26 @@ game (
             assert!(outcome.evidence_sources.is_empty());
         }
         assert_eq!(forward.report, reverse.report);
+    }
+
+    /// The release number in front of a name is no disagreement; anything
+    /// else, or a match by MD5 alone, is.
+    #[test]
+    fn a_release_number_in_one_catalogue_leaves_the_plain_name() {
+        let row = |game: &str, by: &'static str| ((), game.to_string(), format!("{game}.nds"), by);
+        for number in ["2921", "x476", "z002", "xB14"] {
+            let (plain, numbered) = ("Game (USA)", format!("{number} - Game (USA)"));
+            let sha = |game: &str| row(game, "SHA-1");
+            assert_eq!(named_by(&[sha(plain), sha(&numbered)]), Some(0));
+            assert_eq!(named_by(&[sha(&numbered), sha(plain)]), Some(1));
+            assert_eq!(named_by(&[sha(&numbered), sha("Game (Europe)")]), None);
+            assert_eq!(named_by(&[row(&numbered, "MD5"), sha(plain)]), None);
+        }
+        assert_eq!(
+            named_by(&[row("Game", "MD5"), row("Game", "SHA-1")]),
+            Some(0)
+        );
+        assert_eq!(named_by::<()>(&[]), None);
     }
 
     /// S03-03 across catalogues: a good record in one DAT and a `baddump`

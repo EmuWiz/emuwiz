@@ -9,7 +9,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::flatpak_access::access_from_entries;
+use super::flatpak_access::{access_from_entries, access_from_entries_resolving};
 use super::*;
 use crate::dat::firmware_evidence::FirmwareSystem;
 use crate::dat::model::DatEcosystem;
@@ -739,7 +739,7 @@ fn answer(profile: &Pcsx2Profile, evidence: &[FirmwareIdentityRecord]) -> Pcsx2B
     // The BIOS-only answer the planner uses must say the same.
     assert_eq!(
         pcsx2_profile_bios_verification(profile, evidence),
-        inspected.bios_selection.outcome.as_legacy_state()
+        inspected.bios_selection.legacy_state()
     );
     inspected.bios_selection
 }
@@ -856,11 +856,344 @@ fn a_missing_configured_file_with_several_candidates_is_not_ready() {
         selection.outcome.as_legacy_state(),
         Pcsx2BiosVerification::Verified
     );
+    // The owner's shape: PCSX2 will choose one itself. Never verified, and no
+    // longer a refusal.
+    assert!(selection.picks_itself, "{selection:?}");
+    assert_eq!(
+        selection.legacy_state(),
+        Pcsx2BiosVerification::EmulatorChooses
+    );
     let words = selection.explain();
     assert!(
-        words.contains("gone.bin") && words.contains("cannot say which"),
+        words.contains("gone.bin")
+            && words.contains("pick another one itself")
+            && words.contains("has not verified")
+            && words.contains("another region")
+            && !words.contains("predict"),
         "{words}"
     );
+    // Said once: the card line, the note and the details never repeat.
+    let (note, details) = selection.choice_words().unwrap();
+    assert_eq!(note.matches("gone.bin").count(), 1, "{note}");
+    assert!(!details.contains("is set to"), "{details}");
+    assert_eq!(words.matches("another region").count(), 1, "{words}");
+    assert_eq!(words.matches("has not verified").count(), 1, "{words}");
+    assert_eq!(selection.summary(), "PCSX2 will choose a BIOS itself.");
+    assert!(note.chars().count() < 260 && !note.contains("77"), "{note}");
+    assert!(
+        selection
+            .summary()
+            .starts_with("PCSX2 will choose a BIOS itself"),
+        "{}",
+        selection.summary()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn exactly_one_file_not_in_the_catalogue_with_the_set_file_absent_is_chosen_by_pcsx2() {
+    let root = fixture_root("fallback-one-unknown");
+    let a = big_bios(5);
+    write_bios(&root.join("bios"), "a.bin", &a);
+    write_ini(&root, "[Filenames]\nBIOS = gone.bin\n");
+    // Not in the catalogue: PCSX2 starts with it; EmuWiz does not call it verified.
+    let selection = answer(&profile_at(&root), &[]);
+    assert!(
+        selection.fallback && selection.picks_itself,
+        "{selection:?}"
+    );
+    assert_eq!(
+        selection.legacy_state(),
+        Pcsx2BiosVerification::EmulatorChooses
+    );
+    let words = selection.explain();
+    assert!(
+        words.contains("gone.bin")
+            && words.contains("not in the catalogue")
+            && words.contains("a.bin"),
+        "{words}"
+    );
+    // In the catalogue it stays the verified fallback, as before.
+    let verified = answer(&profile_at(&root), &[record_for("a", &a)]);
+    assert!(!verified.picks_itself);
+    assert_eq!(verified.legacy_state(), Pcsx2BiosVerification::Verified);
+    // A file that IS set and present but not in the catalogue is still not this case.
+    write_ini(&root, "[Filenames]\nBIOS = a.bin\n");
+    let present = answer(&profile_at(&root), &[]);
+    assert!(!present.picks_itself);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn nothing_in_the_folder_is_not_pcsx2_choosing_for_itself() {
+    let root = fixture_root("fallback-none");
+    fs::create_dir_all(root.join("bios")).unwrap();
+    write_ini(&root, "[Filenames]\nBIOS = gone.bin\n");
+    let selection = answer(&profile_at(&root), &[]);
+    assert!(!selection.picks_itself);
+    assert_eq!(selection.legacy_state(), Pcsx2BiosVerification::Missing);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_folder_for_pcsx2_to_choose_from_is_opened_read_only_only_when_not_visible() {
+    let root = fixture_root("fallback-grant");
+    let (a, b) = (big_bios(5), big_bios(6));
+    write_bios(&root.join("bios"), "a.bin", &a);
+    write_bios(&root.join("bios"), "b.bin", &b);
+    write_ini(&root, "[Filenames]\nBIOS = gone.bin\n");
+    let evidence = vec![record_for("a", &a), record_for("b", &b)];
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &evidence);
+    assert!(selection.picks_itself);
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let folder = fs::canonicalize(root.join("bios")).unwrap();
+    assert_eq!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &none),
+        Ok(vec![lexical_normal(&selection.folder)]),
+        "folder {folder:?}"
+    );
+    // Already visible (the user-wide `host` override, for one): nothing added.
+    let seen = |_: &std::path::Path| FlatpakAccess::ReadWrite;
+    assert_eq!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &seen),
+        Ok(Vec::new())
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn start_arguments(game: &std::path::Path, grants: &[PathBuf]) -> Vec<std::ffi::OsString> {
+    let mut visibility = crate::launch::installation::VisibilityPlan::new();
+    visibility.content(game);
+    for grant in grants {
+        visibility.read_only(grant, "the selected PCSX2 BIOS (read-only)");
+    }
+    crate::launch::installation::LaunchInstallation::flatpak("net.pcsx2.PCSX2")
+        .unwrap()
+        .wrap_arguments(&visibility, vec![game.as_os_str().to_owned()])
+        .unwrap()
+}
+
+#[test]
+fn links_in_the_folder_are_opened_as_files_when_few_and_as_folders_when_many() {
+    // The owner's layout: the folder holds links to files in its parent.
+    let root = fixture_root("fallback-links");
+    let (a, b) = (big_bios(5), big_bios(6));
+    let real = root.join("bios");
+    write_bios(&real, "a.bin", &a);
+    write_bios(&real, "b.bin", &b);
+    let folder = real.join("ps2");
+    fs::create_dir_all(&folder).unwrap();
+    symlink(real.join("a.bin"), folder.join("a.bin")).unwrap();
+    symlink(real.join("b.bin"), folder.join("b.bin")).unwrap();
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let evidence = [record_for("a", &a), record_for("b", &b)];
+    let mut selection = answer(&profile, &evidence);
+    assert!(selection.picks_itself, "{selection:?}");
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    let canonical = fs::canonicalize(&real).unwrap();
+    // The folder, then the two real FILES: not the folder behind the links.
+    assert!(
+        grants.contains(&lexical_normal(&selection.folder)),
+        "{grants:?}"
+    );
+    assert!(grants.contains(&canonical.join("a.bin")), "{grants:?}");
+    assert!(grants.contains(&canonical.join("b.bin")), "{grants:?}");
+    assert!(!grants.contains(&canonical), "{grants:?}");
+    let game = root.join("games/ps2/game.iso");
+    let arguments = start_arguments(&game, &grants);
+    for file in ["a.bin", "b.bin"] {
+        let wanted: std::ffi::OsString =
+            format!("--filesystem={}:ro", canonical.join(file).display()).into();
+        assert!(arguments.contains(&wanted), "{arguments:?}");
+    }
+    // The details say how many links and which way it goes.
+    selection.count_links();
+    let (_, details) = selection.choice_words().unwrap();
+    assert!(
+        details.contains("2 of the BIOS files there are links to files in 1 other folder")
+            && details.contains(
+                "EmuWiz opens some of those files or their folders read-only for this start"
+            ),
+        "{details}"
+    );
+    // Many links: the folders holding most are opened (at most three), and the
+    // BIOS still starts with those that are readable.
+    for i in 0..4 {
+        let other = root.join(format!("store{i}"));
+        for n in 0..3u8 {
+            write_bios(&other, &format!("x{n}.bin"), &big_bios(20 + i * 3 + n));
+            symlink(
+                other.join(format!("x{n}.bin")),
+                folder.join(format!("l{i}{n}.bin")),
+            )
+            .unwrap();
+        }
+    }
+    let selection = answer(&profile, &evidence);
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    // 14 links in five places: three stores are opened as folders, the rest
+    // (the fourth store's three and the two in `bios`) are given singly.
+    let store_dir = |i: usize| fs::canonicalize(root.join(format!("store{i}"))).unwrap();
+    let opened: Vec<usize> = (0..4).filter(|i| grants.contains(&store_dir(*i))).collect();
+    assert_eq!(opened.len(), 3, "{grants:?}");
+    let single_files: Vec<&PathBuf> = grants
+        .iter()
+        .filter(|g| g.extension().is_some_and(|e| e == "bin"))
+        .collect();
+    for i in &opened {
+        assert!(
+            !single_files.iter().any(|g| g.starts_with(store_dir(*i))),
+            "an opened store has no single files: {grants:?}"
+        );
+    }
+    let closed = (0..4).find(|i| !opened.contains(i)).unwrap();
+    assert_eq!(
+        single_files
+            .iter()
+            .filter(|g| g.starts_with(store_dir(closed)))
+            .count(),
+        3,
+        "the store left as a folder gives its 3 files singly: {grants:?}"
+    );
+    assert!(single_files.len() <= LINK_FILE_GRANT_LIMIT, "{grants:?}");
+    // One folder that can never be opened (too close to the top of the disk)
+    // is left out and named; the others still are given.
+    let loose = PathBuf::from(format!("/tmp/pcsx2-loose-{}.bin", std::process::id()));
+    fs::write(&loose, big_bios(90)).unwrap();
+    symlink(&loose, folder.join("loose.bin")).unwrap();
+    let selection = answer(&profile, &evidence);
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    fs::remove_file(&loose).unwrap();
+    assert!(
+        !grants
+            .iter()
+            .any(|g| g.as_path() == std::path::Path::new("/tmp")),
+        "{grants:?}"
+    );
+    assert!(grants.len() >= 4, "{grants:?}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn links_are_followed_even_when_the_sandbox_already_sees_the_folder() {
+    // R1: the folder is PCSX2's own (nothing granted for it, never read-only),
+    // but a link in it leads to a drive the sandbox cannot see.
+    let root = fixture_root("fallback-own-links");
+    let (a, b) = (big_bios(5), big_bios(6));
+    let own_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    write_bios(&own_root.join("bios"), "a.bin", &a);
+    let store = root.join("elsewhere");
+    write_bios(&store, "b.bin", &b);
+    symlink(store.join("b.bin"), own_root.join("bios/b.bin")).unwrap();
+    write_ini(&own_root, "[Filenames]\nBIOS = gone.bin\n");
+    let profile = profile_at(&own_root);
+    let selection = answer(&profile, &[record_for("a", &a), record_for("b", &b)]);
+    assert!(selection.picks_itself, "{selection:?}");
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    assert_eq!(
+        grants,
+        vec![fs::canonicalize(store.join("b.bin")).unwrap()],
+        "only the file the link leads to; never PCSX2's own folder"
+    );
+    // A sandbox that already sees the folder AND the target needs nothing.
+    let seen = |_: &std::path::Path| FlatpakAccess::ReadOnly;
+    assert_eq!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &seen),
+        Ok(Vec::new())
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn too_many_entries_is_its_own_state_not_a_wording_check() {
+    let root = fixture_root("fallback-too-many");
+    let folder = root.join("bios");
+    fs::create_dir_all(&folder).unwrap();
+    for n in 0..(super::MAX_FALLBACK_ENTRIES + 5) {
+        fs::write(folder.join(format!("f{n}.txt")), b"x").unwrap();
+    }
+    write_ini(&root, "[Filenames]\nBIOS = gone.bin\n");
+    let selection = answer(&profile_at(&root), &[]);
+    assert!(!selection.picks_itself, "{selection:?}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_start_arguments_for_a_folder_pcsx2_chooses_from_are_exactly_these() {
+    // From the settings the code finds the grants, and from the grants the
+    // arguments of the start (the same VisibilityPlan the command builder uses).
+    let root = fixture_root("fallback-args");
+    let (a, b) = (big_bios(5), big_bios(6));
+    let folder = root.join("bios/ps2");
+    write_bios(&folder, "a.bin", &a);
+    write_bios(&folder, "b.bin", &b);
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &[record_for("a", &a), record_for("b", &b)]);
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    let game = root.join("games/ps2/game.iso");
+    let mut visibility = crate::launch::installation::VisibilityPlan::new();
+    visibility.content(&game);
+    for grant in &grants {
+        visibility.read_only(grant, "the selected PCSX2 BIOS (read-only)");
+    }
+    let arguments = crate::launch::installation::LaunchInstallation::flatpak("net.pcsx2.PCSX2")
+        .unwrap()
+        .wrap_arguments(&visibility, vec![game.clone().into_os_string()])
+        .unwrap();
+    let canonical = fs::canonicalize(&folder).unwrap();
+    let mut expected: Vec<std::ffi::OsString> = vec![
+        "run".into(),
+        format!("--filesystem={}:ro", game.parent().unwrap().display()).into(),
+        format!(
+            "--filesystem={}:ro",
+            lexical_normal(&selection.folder).display()
+        )
+        .into(),
+    ];
+    if canonical != lexical_normal(&selection.folder) {
+        expected.push(format!("--filesystem={}:ro", canonical.display()).into());
+    }
+    expected.push("net.pcsx2.PCSX2".into());
+    expected.push(game.into_os_string());
+    assert_eq!(arguments, expected);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_folder_grant_is_never_a_drive_root_the_home_folder_or_a_parent_of_it() {
+    use super::bios_folder_grant_is_safe;
+    assert!(bios_folder_grant_is_safe(std::path::Path::new("/")).is_err());
+    assert!(bios_folder_grant_is_safe(std::path::Path::new("/mnt")).is_err());
+    assert!(bios_folder_grant_is_safe(std::path::Path::new("relative/bios")).is_err());
+    assert!(bios_folder_grant_is_safe(std::path::Path::new("/mnt/a/../b")).is_err());
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        assert!(bios_folder_grant_is_safe(&home).is_err());
+        if let Some(parent) = home.parent() {
+            assert!(bios_folder_grant_is_safe(parent).is_err());
+        }
+    }
+    let root = fixture_root("grant-plain");
+    fs::create_dir_all(root.join("bios/ps2")).unwrap();
+    assert!(bios_folder_grant_is_safe(&root.join("bios/ps2")).is_ok());
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1038,7 +1371,8 @@ fn a_custom_folder_without_write_access_says_so_in_one_line() {
     let selection = selected(&profile, &evidence);
     let note = selection.read_only_note.clone().expect("a note");
     assert!(selection.explain().contains(&note), "the details carry it");
-    assert!(note.contains("cannot save console settings"), "{note}");
+    assert_eq!(note, super::PCSX2_READ_ONLY_FOLDER_WORDS);
+    assert!(note.contains("MEC or NVRAM") && note.contains("language and clock are not saved"));
     assert!(!note.contains('\n'));
     fs::remove_dir_all(root).unwrap();
 }
@@ -1178,8 +1512,31 @@ fn an_unready_bios_never_starts_play_in_a_sandbox_that_cannot_see_the_folder() {
         selection.outcome,
         Pcsx2BiosVerificationOutcome::Ambiguous { .. }
     ));
-    let error = pcsx2_bios_read_grants(&profile, &selection, Some("net.pcsx2.PCSX2")).unwrap_err();
-    assert_eq!(error, selection.summary());
+    // PCSX2 chooses a BIOS itself: the sandbox is given the folder, read-only.
+    assert!(selection.picks_itself);
+    let grants = pcsx2_bios_read_grants(&profile, &selection, Some("net.pcsx2.PCSX2")).unwrap();
+    assert!(
+        grants.contains(&lexical_normal(&selection.folder)),
+        "{grants:?}"
+    );
+    // Nothing BIOS-sized in the folder and the set file absent: still refused.
+    let empty = fixture_root("grants-nothing");
+    let empty_profile_root = empty.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    write_bios(&empty.join("shared-bios"), "small.bin", BIOS_BYTES);
+    write_ini(
+        &empty_profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = missing.bin\n",
+            empty.join("shared-bios").display()
+        ),
+    );
+    let empty_profile = profile_at(&empty_profile_root);
+    let empty_selection = selected(&empty_profile, &[]);
+    assert!(!empty_selection.picks_itself);
+    let error = pcsx2_bios_read_grants(&empty_profile, &empty_selection, Some("net.pcsx2.PCSX2"))
+        .unwrap_err();
+    assert_eq!(error, empty_selection.summary());
+    fs::remove_dir_all(empty).unwrap();
     // Through the launch binding, as Play asks.
     let binding = Ok(crate::patch_manager::Pcsx2NativeLaunchBinding {
         executable: PathBuf::from("/usr/bin/flatpak"),
@@ -1188,8 +1545,7 @@ fn an_unready_bios_never_starts_play_in_a_sandbox_that_cannot_see_the_folder() {
             .unwrap(),
     });
     assert!(
-        crate::launch::pcsx2_command::pcsx2_bios_grants_for(&binding, &profile, &selection)
-            .is_err()
+        crate::launch::pcsx2_command::pcsx2_bios_grants_for(&binding, &profile, &selection).is_ok()
     );
     // A folder that is the app's own needs no grant, whatever the answer.
     let own = fixture_root("grants-ambiguous-own");
@@ -1233,16 +1589,16 @@ fn existing_sandbox_access_is_judged_in_flatpaks_own_order() {
     let entries = |list: &[&str]| list.iter().map(|e| e.to_string()).collect::<Vec<_>>();
     let home = Some(std::path::Path::new("/home/u"));
     let path = std::path::Path::new("/mnt/usbdrive/bios/a.bin");
+    // `host` and the reset stand in different files: the reset drops what the
+    // earlier file gave.
+    let no_dirs: std::collections::HashMap<String, PathBuf> = Default::default();
+    let layered = |layers: &[&[&str]]| {
+        let layers: Vec<Vec<String>> = layers.iter().map(|l| entries(l)).collect();
+        access_from_entries_resolving(&layers, path, home, &no_dirs, &|_| None)
+    };
+    assert_eq!(layered(&[&["host"], &["!host:reset"]]), FlatpakAccess::None);
     assert_eq!(
-        access_from_entries(&entries(&["host", "!host:reset"]), path, home),
-        FlatpakAccess::None
-    );
-    assert_eq!(
-        access_from_entries(
-            &entries(&["host", "!host:reset", "/mnt/usbdrive:ro"]),
-            path,
-            home
-        ),
+        layered(&[&["host"], &["!host:reset", "/mnt/usbdrive:ro"]]),
         FlatpakAccess::ReadOnly
     );
     for reserved in [
@@ -1348,9 +1704,11 @@ fn an_uncertain_bios_is_not_refused_when_the_sandbox_already_sees_the_folder_rea
         Ok(Vec::new())
     );
     let none = |_: &std::path::Path| FlatpakAccess::None;
-    assert_eq!(
-        pcsx2_bios_read_grants_with(&profile, &selection, &none),
-        Err(selection.summary())
+    // Not visible: the folder is opened read-only for this start (PCSX2 lists it itself).
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    assert!(
+        grants.contains(&lexical_normal(&selection.folder)),
+        "{grants:?}"
     );
     fs::remove_dir_all(root).unwrap();
 }
@@ -1426,4 +1784,448 @@ fn dot_dot_cannot_hide_a_share_from_the_gate() {
         Path::new("/mnt/nas/bios"),
         "the folded path starts at the share, so the gate treats it as remote"
     );
+}
+
+#[test]
+fn the_read_only_words_are_the_same_when_pcsx2_chooses_and_absent_with_write_access() {
+    let root = fixture_root("chooses-note");
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    let folder = root.join("shared-bios");
+    let (a, b) = (big_bios(5), big_bios(6));
+    write_bios(&folder, "a.bin", &a);
+    write_bios(&folder, "b.bin", &b);
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&profile_root);
+    let selection = selected(&profile, &[record_for("a", &a), record_for("b", &b)]);
+    assert!(selection.picks_itself, "{selection:?}");
+    let (_, details) = selection.choice_words().unwrap();
+    assert!(
+        details.contains(super::PCSX2_READ_ONLY_FOLDER_WORDS),
+        "{details}"
+    );
+    assert_eq!(details.matches("MEC or NVRAM").count(), 1);
+    // PCSX2's own folder is writable: no note.
+    let own_root = root.join("own/.var/app/net.pcsx2.PCSX2/config/PCSX2");
+    write_bios(&own_root.join("bios"), "a.bin", &a);
+    write_bios(&own_root.join("bios"), "b.bin", &b);
+    write_ini(&own_root, "[Filenames]\nBIOS = gone.bin\n");
+    let own = selected(
+        &profile_at(&own_root),
+        &[record_for("a", &a), record_for("b", &b)],
+    );
+    assert!(own.picks_itself && own.read_only_note.is_none());
+    let (_, own_details) = own.choice_words().unwrap();
+    assert!(!own_details.contains("MEC or NVRAM"), "{own_details}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn existing_read_write_access_never_becomes_a_read_only_argument() {
+    let root = fixture_root("rw-never-ro");
+    let (a, b) = (big_bios(5), big_bios(6));
+    let real = root.join("bios");
+    write_bios(&real, "a.bin", &a);
+    write_bios(&real, "b.bin", &b);
+    let folder = real.join("ps2");
+    fs::create_dir_all(&folder).unwrap();
+    symlink(real.join("a.bin"), folder.join("a.bin")).unwrap();
+    symlink(real.join("b.bin"), folder.join("b.bin")).unwrap();
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &[record_for("a", &a), record_for("b", &b)]);
+    // A writable PARENT of everything (the user-wide override, or a bigger
+    // grant) covers the folder and the files the links lead to.
+    let root_rw = fs::canonicalize(&root).unwrap();
+    let root_plain = root.clone();
+    let rw = move |path: &std::path::Path| {
+        if path.starts_with(&root_rw) || path.starts_with(&root_plain) {
+            FlatpakAccess::ReadWrite
+        } else {
+            FlatpakAccess::None
+        }
+    };
+    assert_eq!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &rw),
+        Ok(Vec::new())
+    );
+    // Only what is NOT writable is granted, and only read-only: a link to a
+    // file outside the writable parent gives exactly that file.
+    let outside = fixture_root("rw-never-ro-outside");
+    write_bios(&outside, "c.bin", &big_bios(7));
+    symlink(outside.join("c.bin"), folder.join("c.bin")).unwrap();
+    let selection = answer(&profile, &[record_for("a", &a), record_for("b", &b)]);
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &rw).unwrap();
+    assert_eq!(
+        grants,
+        vec![fs::canonicalize(outside.join("c.bin")).unwrap()]
+    );
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(outside).unwrap();
+}
+
+#[test]
+fn many_links_into_two_folders_each_file_goes_with_its_own_folder() {
+    let root = fixture_root("links-two-folders");
+    let (a, b) = (big_bios(5), big_bios(6));
+    let folder = root.join("bios/ps2");
+    fs::create_dir_all(&folder).unwrap();
+    for store in ["s0", "s1"] {
+        for n in 0..5u8 {
+            let path = write_bios(&root.join(store), &format!("x{n}.bin"), &big_bios(30 + n));
+            symlink(&path, folder.join(format!("{store}{n}.bin"))).unwrap();
+        }
+    }
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let mut selection = answer(&profile, &[record_for("a", &a), record_for("b", &b)]);
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    for store in ["s0", "s1"] {
+        assert!(
+            grants.contains(&fs::canonicalize(root.join(store)).unwrap()),
+            "{grants:?}"
+        );
+    }
+    // The details count the same links the start looked at.
+    selection.count_links();
+    assert_eq!((selection.link_files, selection.link_folders), (10, 2));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_link_target_a_grant_cannot_carry_is_left_out_itself() {
+    let root = fixture_root("links-odd-name");
+    let a = big_bios(5);
+    let folder = root.join("bios/ps2");
+    fs::create_dir_all(&folder).unwrap();
+    let odd = write_bios(&root.join("store"), "odd:name.bin", &big_bios(8));
+    let fine = write_bios(&root.join("store"), "fine.bin", &big_bios(9));
+    symlink(&odd, folder.join("odd.bin")).unwrap();
+    symlink(&fine, folder.join("fine.bin")).unwrap();
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &[record_for("a", &a)]);
+    assert!(selection.picks_itself, "{selection:?}");
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    assert!(
+        grants.contains(&fs::canonicalize(&fine).unwrap()),
+        "{grants:?}"
+    );
+    assert!(
+        !grants
+            .iter()
+            .any(|g| g.to_string_lossy().contains("odd:name")),
+        "{grants:?}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_private_home_folder_is_never_opened_as_a_folder_for_a_bios() {
+    use super::home_private_folder;
+    let home = std::path::Path::new("/home/someone");
+    for private in [
+        "/home/someone/.config/x",
+        "/home/someone/.ssh",
+        "/home/someone/.local/share/y",
+        "/home/someone/.gnupg",
+        "/home/someone/Documents",
+        "/home/someone/Desktop/bios",
+        "/home/someone/Downloads",
+    ] {
+        assert!(
+            home_private_folder(
+                std::path::Path::new(private),
+                home,
+                &Default::default(),
+                &|_| None
+            ),
+            "{private}"
+        );
+    }
+    for fine in [
+        "/home/someone/games/bios",
+        "/home/someone",
+        "/mnt/usbdrive/bios",
+        "/home/other/.config",
+    ] {
+        assert!(
+            !home_private_folder(
+                std::path::Path::new(fine),
+                home,
+                &Default::default(),
+                &|_| None
+            ),
+            "{fine}"
+        );
+    }
+}
+
+/// The two real isolated starts, rebuilt in a fixture: the arguments the code
+/// makes must be exactly what those starts were given (run-args.txt of the
+/// cases `ownerchoose` and `linkfiles`).
+#[test]
+fn the_arguments_equal_those_of_the_two_real_starts() {
+    let game = |root: &std::path::Path| root.join("games/ps2/Shadow/Shadow.iso");
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let render = |game: &std::path::Path, grants: &[PathBuf]| -> Vec<String> {
+        start_arguments(game, grants)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    };
+
+    // Case ownerchoose: 80 BIOS files in ps2/, every one a relative link to `..`.
+    let root = fixture_root("real-start-owner");
+    let bios = root.join("[BIOS]/bios");
+    let ps2 = bios.join("ps2");
+    fs::create_dir_all(&ps2).unwrap();
+    let mut records = Vec::new();
+    for n in 0..80u8 {
+        let bytes = big_bios(n);
+        write_bios(&bios, &format!("b{n}.bin"), &bytes);
+        symlink(format!("../b{n}.bin"), ps2.join(format!("b{n}.bin"))).unwrap();
+        if n < 2 {
+            records.push(record_for("x", &bytes));
+        }
+    }
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = ps2-0200ed-20040614.bin\n",
+            ps2.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &records);
+    assert!(selection.picks_itself, "{selection:?}");
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    let iso = game(&root);
+    let canonical = |p: &std::path::Path| fs::canonicalize(p).unwrap().display().to_string();
+    assert_eq!(
+        render(&iso, &grants),
+        vec![
+            "run".to_string(),
+            format!("--filesystem={}:ro", iso.parent().unwrap().display()),
+            format!("--filesystem={}:ro", lexical_normal(&ps2).display()),
+            format!("--filesystem={}:ro", canonical(&bios)),
+            "net.pcsx2.PCSX2".to_string(),
+            iso.display().to_string(),
+        ],
+        "ownerchoose: game folder, the ps2 folder, the folder the links lead to"
+    );
+    fs::remove_dir_all(&root).unwrap();
+
+    // Case linkfiles: three absolute links to files in one other folder.
+    let root = fixture_root("real-start-linkfiles");
+    let store = root.join("[BIOS]/bios");
+    let dir = root.join("biosdir");
+    fs::create_dir_all(&dir).unwrap();
+    let names = [
+        "ps2_scph50008.bin",
+        "ps2_scph75000.bin",
+        "ps2_scph90005_0220.bin",
+    ];
+    for (n, name) in names.iter().enumerate() {
+        write_bios(&store, name, &big_bios(100 + n as u8));
+        symlink(store.join(name), dir.join(name)).unwrap();
+    }
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = ps2-0200ed-20040614.bin\n",
+            dir.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &[]);
+    assert!(selection.picks_itself, "{selection:?}");
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    let iso = game(&root);
+    let mut expected = vec![
+        "run".to_string(),
+        format!("--filesystem={}:ro", iso.parent().unwrap().display()),
+        format!("--filesystem={}:ro", lexical_normal(&dir).display()),
+    ];
+    for name in names {
+        expected.push(format!("--filesystem={}:ro", canonical(&store.join(name))));
+    }
+    expected.push("net.pcsx2.PCSX2".to_string());
+    expected.push(iso.display().to_string());
+    assert_eq!(
+        render(&iso, &grants),
+        expected,
+        "linkfiles: game folder, the folder, then the three real files"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// A folder PCSX2 can already write, said in a way the plain text comparison
+/// misses: never a `:ro` grant and no read-only note. The fixture lives under a
+/// temporary folder (which Flatpak never shows an app), so the access closure
+/// moves the fixture root to the invented `/mnt/t` before it judges a path;
+/// `resolve` pretends to follow links there.
+fn assert_writable_folder_is_left_alone(
+    root: &std::path::Path,
+    folder: &std::path::Path,
+    home: &str,
+    entries: &[&str],
+    resolve: fn(&std::path::Path) -> Option<PathBuf>,
+) {
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    write_bios(folder, "x.bin", BIOS_BYTES);
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = x.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&profile_root);
+    let selection = selected(&profile, &[record_for("synthetic", BIOS_BYTES)]);
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Verified(_)
+    ));
+    let (plain, real) = (root.to_path_buf(), fs::canonicalize(root).unwrap());
+    let home = PathBuf::from(home);
+    let entries: Vec<String> = entries.iter().map(|e| e.to_string()).collect();
+    let no_dirs: std::collections::HashMap<String, PathBuf> = Default::default();
+    let access = move |path: &std::path::Path| {
+        let moved = path
+            .strip_prefix(&real)
+            .or_else(|_| path.strip_prefix(&plain))
+            .map(|rest| std::path::Path::new("/mnt/t").join(rest))
+            .unwrap_or_else(|_| path.to_path_buf());
+        access_from_entries_resolving(
+            std::slice::from_ref(&entries),
+            &moved,
+            Some(&home),
+            &no_dirs,
+            &resolve,
+        )
+    };
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &access).unwrap();
+    assert!(
+        grants.is_empty(),
+        "never a read-only grant for a writable folder: {grants:?}"
+    );
+    assert!(pcsx2_bios_read_only_note_with(&profile, &selection, &access).is_none());
+}
+
+fn pretend_link(p: &std::path::Path) -> Option<PathBuf> {
+    p.strip_prefix("/mnt/t/shortcut")
+        .ok()
+        .map(|rest| std::path::Path::new("/mnt/t/shared-bios").join(rest))
+}
+
+fn pretend_home_link(p: &std::path::Path) -> Option<PathBuf> {
+    p.strip_prefix("/mnt/t/homelink")
+        .ok()
+        .map(|rest| std::path::Path::new("/mnt/t/data").join(rest))
+}
+
+fn no_links(_: &std::path::Path) -> Option<PathBuf> {
+    None
+}
+
+#[test]
+fn a_permission_written_through_a_link_never_turns_a_writable_folder_read_only() {
+    let root = fixture_root("w1-link");
+    let folder = root.join("shared-bios");
+    assert_writable_folder_is_left_alone(
+        &root,
+        &folder,
+        "/mnt/t/nohome",
+        &["/mnt/t/shortcut:rw"],
+        pretend_link,
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_linked_home_folder_never_turns_a_writable_folder_read_only() {
+    let root = fixture_root("w1-home");
+    let folder = root.join("data/u/bios");
+    assert_writable_folder_is_left_alone(
+        &root,
+        &folder,
+        "/mnt/t/homelink/u",
+        &["home"],
+        pretend_home_link,
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_xdg_documents_name_never_turns_a_writable_folder_read_only() {
+    let root = fixture_root("w1-xdg");
+    let folder = root.join("home/Documents/bios");
+    assert_writable_folder_is_left_alone(
+        &root,
+        &folder,
+        "/mnt/t/home",
+        &["xdg-documents"],
+        no_links,
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn details_name_how_many_odd_links_are_not_opened_one_by_one() {
+    let root = fixture_root("f9-odd");
+    let a = big_bios(5);
+    let folder = root.join("bios/ps2");
+    fs::create_dir_all(&folder).unwrap();
+    let odd = write_bios(&root.join("store"), "odd:name.bin", &big_bios(8));
+    let fine = write_bios(&root.join("store"), "fine.bin", &big_bios(9));
+    symlink(&odd, folder.join("odd.bin")).unwrap();
+    symlink(&fine, folder.join("fine.bin")).unwrap();
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let mut selection = answer(&profile, &[record_for("a", &a)]);
+    selection.count_links();
+    let (_, details) = selection.choice_words().unwrap();
+    assert!(
+        details.contains(
+            "EmuWiz opens some of those files or their folders read-only for this start."
+        ),
+        "{details}"
+    );
+    assert!(
+        details.contains("1 of them has a name a sandbox grant cannot carry"),
+        "{details}"
+    );
+    fs::remove_dir_all(root).unwrap();
 }

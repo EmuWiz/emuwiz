@@ -289,6 +289,31 @@ fn the_most_decisive_source_wins_among_several() {
     assert!(matches!(best.state, State::VerifiedSingleMatch { .. }));
 }
 
+#[test]
+fn the_name_without_a_release_number_is_shown_in_any_order() {
+    for (first, second, shown) in [
+        ("z017 - MySims (World)", "MySims (World)", "MySims (World)"),
+        ("MySims (World)", "z017 - MySims (World)", "MySims (World)"),
+        ("2921 - Game (USA)", "Game (USA)", "Game (USA)"),
+        ("Game (USA)", "2921 - Game (USA)", "Game (USA)"),
+        // Any other difference: as before.
+        ("Game (USA)", "Game (Europe)", "Game (Europe)"),
+    ] {
+        let best = DatKnowledge::best(vec![exact(first), exact(second)]).unwrap();
+        assert_eq!(best.title.as_deref(), Some(shown));
+    }
+    // Of a list that is trusted less the plain name is not taken.
+    let mut less = exact("Game (USA)");
+    less.trusted_source = false;
+    let best = DatKnowledge::best(vec![less, exact("2921 - Game (USA)")]).unwrap();
+    assert!(best.trusted_source);
+    // Nor a plain name whose check is out of date.
+    let mut old = exact("Game (USA)");
+    old.stale = true;
+    let best = DatKnowledge::best(vec![exact("2921 - Game (USA)"), old]).unwrap();
+    assert_eq!(best.title.as_deref(), Some("2921 - Game (USA)"));
+}
+
 fn summary(state: State) -> LibraryDatIdentitySummary {
     use archivefs_core::dat::library_identity_summary::*;
     use archivefs_core::dat::model::DatEcosystem;

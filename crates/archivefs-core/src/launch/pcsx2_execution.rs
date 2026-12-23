@@ -401,7 +401,16 @@ pub fn preflight_pcsx2_launch(
         })?;
 
     // --- strict readiness + content-shape gate ---
-    if candidate.readiness != LaunchReadiness::Ready {
+    // Ready, or (PCSX2 choosing a BIOS itself, never verified) Ready with that
+    // one note and nothing else.
+    let pcsx2_chooses_bios = candidate.readiness == LaunchReadiness::ReadyWithWarnings
+        && candidate.firmware == crate::launch::readiness::FirmwareReadiness::EmulatorChooses
+        && candidate.blockers.is_empty()
+        && !candidate.warnings.is_empty()
+        && candidate.warnings.iter().all(|warning| {
+            warning.kind == crate::launch::readiness::LaunchWarningKind::Pcsx2ChoosesBios
+        });
+    if candidate.readiness != LaunchReadiness::Ready && !pcsx2_chooses_bios {
         return Err(preflight_error(
             Pcsx2LaunchPreflightErrorKind::CandidateNotReady,
             format!(

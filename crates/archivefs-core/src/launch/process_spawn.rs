@@ -1100,6 +1100,9 @@ fn spawn_watched_process_inner(
                 (stderr, _) => stderr.map(read_bounded_stderr).unwrap_or_default(),
             },
         };
+        let cut = stderr_bytes.len() >= PROCESS_STDERR_CAPTURE_LIMIT;
+        let stderr_bytes =
+            super::amiberry_kickstarts::without_paths(stderr_bytes, &spawned_arguments, cut);
         let status = child.wait();
         super::process_log::record_exit(log_sequence, &status);
         let report = ProcessExitReport {
