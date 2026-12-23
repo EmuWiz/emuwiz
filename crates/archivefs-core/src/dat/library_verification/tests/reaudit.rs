@@ -2772,6 +2772,48 @@ mod first_matching {
             );
         }
 
+        /// Whether a drive or the zip is at fault is found out by reading the
+        /// file once for all lists, and only for a zip that looks damaged:
+        /// never for a locked one or one a list knows.
+        #[test]
+        fn only_a_damaged_archive_is_read_through_and_once_for_all_catalogues() {
+            use crate::dat::sources::archive_reads::{READ_THROUGH, let_files_settle};
+            let c = c64();
+            let zip = |name: &str| {
+                crate::synthetic_media::stored_zip(&[("game.tap", tape(name).as_slice())])
+            };
+            let mut damaged = zip("Damaged");
+            let body = tape("Damaged");
+            let at = damaged
+                .windows(body.len())
+                .position(|part| part == body)
+                .unwrap();
+            damaged[at] ^= 1;
+            let mut locked = zip("Locked");
+            for (header, flags) in [(b"PK\x03\x04", 6), (b"PK\x01\x02", 8)] {
+                let at = locked.windows(4).position(|part| part == header).unwrap();
+                locked[at + flags] |= 1;
+            }
+            c.f.add(51, "damaged.zip", Some(&damaged), Some(C64));
+            c.f.add(52, "locked.zip", Some(&locked), Some(C64));
+            c.f.add(53, "listed.zip", Some(&zip("Arcade Only")), Some(C64));
+            let_files_settle();
+            let read_through = |id: i64| {
+                let mut plan = c.plan().plan;
+                for group in &mut plan.groups {
+                    group.items.retain(|item| item.archive_id == id);
+                }
+                plan.groups.retain(|group| !group.items.is_empty());
+                assert_eq!(plan.games(), 1);
+                let before = READ_THROUGH.with(std::cell::Cell::get);
+                c.run(&plan, &AtomicBool::new(false), &|_| {});
+                READ_THROUGH.with(std::cell::Cell::get) - before
+            };
+            assert_eq!(read_through(51), 1, "four lists, one read");
+            assert_eq!(read_through(52), 0, "locked");
+            assert_eq!(read_through(53), 0, "listed");
+        }
+
         /// A zip replaced after the first list was asked, by another of the
         /// same size and with its modified time put back: nothing is saved for
         /// what it held before.
@@ -3986,3 +4028,46 @@ mod bulk;
 mod counts;
 #[path = "reaudit/remote.rs"]
 mod remote;
+
+/// A person chose a title for bytes that fit two entries. A later re-check that
+/// finds the same bytes under the same entries again is not a contradiction of
+/// the saved match, and the game does not "need a choice": the choice stands.
+#[test]
+fn a_kept_title_choice_is_neither_a_contradiction_nor_a_game_needing_a_choice() {
+    let f = Fixture::legacy_library(2);
+    // The same bytes as game 0 are now also listed under a second title.
+    let dat = std::fs::read_to_string(&f.dat).unwrap();
+    let sha1: String = Sha1::digest(body(0))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let second = format!(
+        "<game name=\"Game 0000 (Rev 1)\"><rom name=\"Game 0000 (Rev 1).tap\" size=\"{}\" sha1=\"{sha1}\"/></game></datafile>",
+        body(0).len()
+    );
+    std::fs::write(&f.dat, dat.replace("</datafile>", &second)).unwrap();
+    // The saved match for game 0 is the person's choice of the first title.
+    let choice = r#"{"title":"Game 0000","offered":["Game 0000","Game 0000 (Rev 1)"],"chosen_at":"2026-12-23"}"#;
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE library_dat_identities \
+             SET facts_json = CAST(json_set(CAST(facts_json AS TEXT), '$.person_choice', json(?1)) AS BLOB) \
+             WHERE archive_id = 1",
+            [choice],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(conn);
+
+    let report = f.reaudit(2);
+    assert_eq!(
+        report.contradictions.len(),
+        0,
+        "{:?}",
+        report.contradictions
+    );
+    assert_eq!(report.ambiguous, 0);
+    // And the choice is still what is saved for that game.
+    assert_eq!(f.facts(1)["person_choice"]["title"], "Game 0000");
+}

@@ -88,6 +88,7 @@ pub mod model;
 /// over the existing `set`/`dependency` engine plus MAME ROM-region role
 /// evidence. See that module's own doc for the reuse contract.
 pub mod neogeo_set;
+pub mod other_version;
 pub mod pack_detect;
 pub mod parser;
 pub mod parsers;
@@ -99,9 +100,11 @@ mod regression;
 pub mod release_names;
 pub mod rename_apply;
 pub mod rename_plan;
+pub mod rename_policy;
 pub mod rom_organisation;
 pub mod set;
 pub mod sources;
+pub mod title_choice;
 pub mod tosec_disk_identity;
 pub mod tosec_release_pack;
 pub mod tosec_system_projection;

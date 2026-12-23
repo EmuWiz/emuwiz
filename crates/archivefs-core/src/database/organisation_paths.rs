@@ -1,12 +1,12 @@
 //! Exact, journal-bound catalogue moves. No scans, registration or migrations.
 //! The SQLite writer lock spans the filesystem syscall. Commit failure leaves
 //! the sealed entry in flight; reconciliation retries only this bound identity.
+use super::library_file::{LibraryFile, LibraryFilesystem, put_there_by_emuwiz};
 use super::*;
 use crate::catalogue_health::SourceRootBinding;
 use crate::dat::rename_apply::model::{RenameTransaction, TransactionEntry, TransactionOperation};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
-use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
 
 #[path = "organisation_leftover.rs"]
@@ -88,11 +88,33 @@ struct Association {
     relative: Vec<u8>,
     absolute: Vec<u8>,
 }
+impl Association {
+    /// Whether the source folder is still the recorded one. A restart may
+    /// give its drive another number.
+    fn root_unchanged(&self) -> bool {
+        SourceRootBinding::inspect(&self.root)
+            .is_some_and(|now| now.same_storage(&self.root_identity))
+    }
+}
+
+const OTHER_LIBRARY_FILE: &str = "this change was recorded in a different library file (its \
+    identity changed), and EmuWiz has no record of putting the present one there, so it does not \
+    touch it. If you replaced the library file yourself, put the earlier one back and try again. \
+    Your games stay where they are";
+
+fn live_library(path: &Path) -> std::result::Result<LibraryFile, String> {
+    LibraryFile::at(path)
+        .map_err(|e| format!("catalogue database unavailable; recovery required: {e}"))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Binding {
     database: PathBuf,
     device: u64,
     inode: u64,
+    /// Absent in older journals and where the filesystem has no identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filesystem: Option<LibraryFilesystem>,
     archive: i64,
     old: Association,
     new: Association,
@@ -447,6 +469,7 @@ fn disc_bindings(transaction: &RenameTransaction) -> Vec<Binding> {
         .filter_map(|entry| entry.unknown.get(KEY))
         .filter_map(|value| serde_json::from_value::<Binding>(value.clone()).ok())
         .filter(|binding| !binding.disc_sets.is_empty())
+        .filter_map(|binding| binding.adopt().ok())
         .collect()
 }
 
@@ -457,9 +480,6 @@ pub(crate) fn current_disc_set_checks(transaction: &RenameTransaction, reverse: 
     use crate::dat::library_identity_summary::DiscFileState;
     let mut current = Vec::new();
     for binding in disc_bindings(transaction) {
-        if binding.verify_storage().is_err() {
-            continue;
-        }
         let Ok(c) = open_read_only_connection(&binding.database) else {
             continue;
         };
@@ -609,14 +629,35 @@ fn carry_disc_set(
 }
 
 impl Binding {
+    fn library(&self) -> LibraryFile {
+        LibraryFile {
+            device: self.device,
+            inode: self.inode,
+            filesystem: self.filesystem.clone(),
+        }
+    }
+    /// A sealed binding, made ready for one operation: the library must be
+    /// the file it was sealed in, or one EmuWiz itself put there since. From
+    /// here on it means exactly the file that is there now, so that one put
+    /// there during the operation is noticed ([`Self::verify_storage`]).
+    fn adopt(mut self) -> std::result::Result<Self, String> {
+        let live = live_library(&self.database)?;
+        let sealed = self.library();
+        if !sealed.is(&live) && !put_there_by_emuwiz(&self.database, &sealed, &live) {
+            return Err(OTHER_LIBRARY_FILE.into());
+        }
+        self.device = live.device;
+        self.inode = live.inode;
+        self.filesystem = live.filesystem;
+        self.verify_storage()?;
+        Ok(self)
+    }
     fn verify_storage(&self) -> std::result::Result<(), String> {
-        let m = fs::symlink_metadata(&self.database)
-            .map_err(|e| format!("catalogue database unavailable; recovery required: {e}"))?;
-        if !m.is_file() || m.dev() != self.device || m.ino() != self.inode {
+        if !self.library().is(&live_library(&self.database)?) {
             return Err("catalogue database identity changed; recovery required".into());
         }
         for a in [&self.old, &self.new] {
-            if SourceRootBinding::inspect(&a.root).as_ref() != Some(&a.root_identity) {
+            if !a.root_unchanged() {
                 return Err("catalogue source root identity changed; recovery required".into());
             }
         }
@@ -783,7 +824,7 @@ pub(crate) fn bind(
     database: &Database,
 ) -> std::result::Result<(), String> {
     let path = fs::canonicalize(database.path()).map_err(|e| e.to_string())?;
-    let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    let library = live_library(&path)?;
     let c = &database.connection;
     let mut bindings = Vec::new();
     for entry in &transaction.entries {
@@ -876,8 +917,9 @@ pub(crate) fn bind(
         };
         let binding = Binding {
             database: path.clone(),
-            device: meta.dev(),
-            inode: meta.ino(),
+            device: library.device,
+            inode: library.inode,
+            filesystem: library.filesystem.clone(),
             archive: ids[0],
             fingerprint: fingerprint(c, &old)?,
             proofs: carried_proofs(c, ids[0], entry)?,
@@ -959,7 +1001,7 @@ impl CatalogueMove {
         {
             return Err("catalogue binding does not match the sealed move".into());
         }
-        b.verify_storage()?;
+        let b = b.adopt()?;
         let c = if let Some(hold) = hold {
             hold.connection_for(&b)?
         } else {
@@ -976,7 +1018,7 @@ impl CatalogueMove {
         for a in [&b.old, &b.new] {
             let path: Vec<u8> = c.query_row("SELECT path FROM source_folders WHERE id=?1 AND removed_from_config_at IS NULL AND NOT EXISTS(SELECT 1 FROM source_enablement e WHERE e.source_folder_id=source_folders.id AND e.enabled=0)",[a.folder],|r|r.get(0)).map_err(|e|e.to_string())?;
             if path != a.root.as_os_str().as_bytes()
-                || SourceRootBinding::inspect(&a.root).as_ref() != Some(&a.root_identity)
+                || !a.root_unchanged()
                 || a.root
                     .join(OsString::from_vec(a.relative.clone()))
                     .as_os_str()
@@ -1407,6 +1449,8 @@ pub(crate) fn begin_undo(
 pub(crate) struct UndoHold {
     connection: Rc<Connection>,
     database: PathBuf,
+    /// The very file `connection` has open.
+    library: LibraryFile,
 }
 impl Drop for UndoHold {
     fn drop(&mut self) {
@@ -1426,23 +1470,32 @@ impl UndoHold {
             let binding: Binding = serde_json::from_value(value.clone())
                 .map_err(|e| format!("invalid catalogue binding: {e}"))?;
             if let Some(hold) = &hold {
-                hold.connection_for(&binding)?;
+                hold.connection_to(&binding.database)?;
                 continue;
             }
-            binding.verify_storage()?;
+            let binding = binding.adopt()?;
             let connection = open_durable_connection(&binding.database)?;
             connection
                 .execute_batch("BEGIN IMMEDIATE; SAVEPOINT undo_group")
                 .map_err(|e| e.to_string())?;
+            // Not a file that was replaced while it was being opened.
+            binding.verify_storage()?;
             hold = Some(Self {
                 connection: Rc::new(connection),
+                library: binding.library(),
                 database: binding.database,
             });
         }
         Ok(hold)
     }
     fn connection_for(&self, binding: &Binding) -> std::result::Result<Rc<Connection>, String> {
-        if binding.database != self.database {
+        if !binding.library().is(&self.library) {
+            return Err("catalogue database identity changed; recovery required".into());
+        }
+        self.connection_to(&binding.database)
+    }
+    fn connection_to(&self, database: &Path) -> std::result::Result<Rc<Connection>, String> {
+        if database != self.database {
             return Err("the files of one group are in different libraries".into());
         }
         // SQLite ends a transaction by itself after some failures.
@@ -1581,9 +1634,9 @@ pub(crate) fn current_protected_checks(entry: &TransactionEntry, reverse: bool) 
     let Ok(binding) = serde_json::from_value::<Binding>(value.clone()) else {
         return Vec::new();
     };
-    if binding.verify_storage().is_err() {
+    let Ok(binding) = binding.adopt() else {
         return Vec::new();
-    }
+    };
     let Ok(c) = open_read_only_connection(&binding.database) else {
         return Vec::new();
     };
@@ -1617,14 +1670,7 @@ pub(crate) fn begin_protected(
 /// A read-only catalogue connection for validation (no write lock, no
 /// journal).
 fn open_read_only_connection(path: &Path) -> std::result::Result<Connection, String> {
-    use rusqlite::OpenFlags;
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let c = Connection::open_with_flags(path, flags).map_err(|e| e.to_string())?;
-    c.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
-    Ok(c)
+    super::open_read_only_connection(path).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1741,7 +1787,7 @@ pub(crate) fn bound_row_place(
     use std::os::unix::ffi::OsStringExt;
     let b: Binding = serde_json::from_value(value.clone())
         .map_err(|e| format!("invalid catalogue binding: {e}"))?;
-    b.verify_storage()?;
+    let b = b.adopt()?;
     let c = open_connection_with(&b.database, false).map_err(|e| e.to_string())?;
     let path: Option<Vec<u8>> = c
         .query_row(
@@ -1777,7 +1823,7 @@ pub(crate) fn bound_row_at(
     {
         return Err("catalogue binding does not match the sealed move".into());
     }
-    b.verify_storage()?;
+    let b = b.adopt()?;
     let c = open_connection_with(&b.database, false).map_err(|e| e.to_string())?;
     let current: (i64, Vec<u8>, Vec<u8>) = c
         .query_row(

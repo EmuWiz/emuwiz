@@ -120,7 +120,9 @@ impl Database {
             let strong = matches!(&summary.verification_state,
                 DatVerificationState::VerifiedSingleMatch { algorithm }
                     if STRONG_HASHES.contains(&algorithm.as_str()));
-            if !strong || persisted.archive_member.is_some() {
+            // A title a person chose among entries for the same bytes is theirs,
+            // not the catalogue's: it is never launch identity.
+            if !strong || persisted.archive_member.is_some() || persisted.person_choice.is_some() {
                 continue;
             }
             if persisted.file_state_for_path(path) != DiscFileState::Unchanged {

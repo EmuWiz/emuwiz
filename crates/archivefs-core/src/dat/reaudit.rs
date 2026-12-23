@@ -1798,7 +1798,7 @@ pub enum PriorAttempt {
 /// Whether a saved reason is a definitive answer for unchanged inputs.
 /// Anything not named here counts as a failure that can pass, so a new
 /// reason is retried (at most daily), never given up on.
-fn reason_is_definitive(reason: &str) -> bool {
+pub(super) fn reason_is_definitive(reason: &str) -> bool {
     use super::library_verification::{
         EXACT_NOT_WHOLE, MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
     };
@@ -1854,6 +1854,40 @@ pub fn prior_attempt(
     } else {
         PriorAttempt::RetryDue
     })
+}
+
+/// The last check of a game that saved no result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedWithoutResult {
+    pub source_id: String,
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    /// Whether that was an answer; otherwise the check could not finish.
+    pub settled: bool,
+    /// The saved words, for the technical details.
+    pub reason: String,
+}
+
+/// The last check of the game at `path` that saved no result, while the file
+/// is still the one it read. Its catalogue may have been replaced since: what
+/// was found then stays true, and carries its date.
+pub fn checked_without_result(
+    database: &Database,
+    archive_id: i64,
+    path: &Path,
+) -> crate::Result<Option<CheckedWithoutResult>> {
+    Ok(database
+        .dat_recheck_attempts()?
+        .into_iter()
+        .filter(|note| note.archive_id == archive_id && note.path == path)
+        .max_by(|a, b| a.attempted_at.cmp(&b.attempted_at))
+        .filter(|note| !changed_since(path, &note.attempted_at))
+        .map(|note| CheckedWithoutResult {
+            date: note.attempted_at.chars().take(10).collect(),
+            settled: reason_is_definitive(&note.reason),
+            source_id: note.dat_source_id,
+            reason: note.reason,
+        }))
 }
 
 /// How one game of a set is settled from what every catalogue of its
@@ -2672,6 +2706,18 @@ pub fn run_reaudit_in_background(
     )
 }
 
+/// Whether the saved result for this game and catalogue is one the person
+/// chose a title for (kept by the save when the same bytes are found again).
+fn holds_a_persons_choice(database_path: &Path, archive_id: i64, source_id: &str) -> bool {
+    Database::open_read_only(database_path)
+        .and_then(|db| db.library_dat_identities_for_item(archive_id))
+        .map(|rows| {
+            rows.iter()
+                .any(|row| row.source.source_id == source_id && row.person_choice.is_some())
+        })
+        .unwrap_or(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_locked(
     database_path: &Path,
@@ -2752,6 +2798,19 @@ fn run_locked(
                         && item.saved_verdict == "verified_single_match"
                         && finding.kind != VerificationFindingKind::Verified
                     {
+                        // Same bytes under the entries the person chose from:
+                        // their choice still holds, so this is neither a
+                        // contradiction nor a game that needs a choice.
+                        if finding.kind == VerificationFindingKind::Ambiguous
+                            && holds_a_persons_choice(
+                                database_path,
+                                item.archive_id,
+                                &group.source_id,
+                            )
+                        {
+                            report.ambiguous = report.ambiguous.saturating_sub(1);
+                            continue;
+                        }
                         report.contradictions.push(ReauditContradiction {
                             archive_id: item.archive_id,
                             source_id: group.source_id.clone(),

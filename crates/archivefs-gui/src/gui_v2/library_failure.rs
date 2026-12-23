@@ -117,6 +117,9 @@ pub(super) fn needs_library(route: &super::Route) -> bool {
     )
 }
 
+pub(super) const NOT_REFRESHED_ON_HOME: &str =
+    "The game list could not be refreshed. This is the last one that loaded.";
+
 enum Choice {
     Retry,
     OpenUpgradeTools,
@@ -149,6 +152,43 @@ impl App {
         self.load(false);
     }
 
+    /// Home stays as it is when the list could not be read: one quiet line
+    /// says so, with the way to try again.
+    pub(super) fn show_library_failure_on_home(&mut self, ui: &mut egui::Ui) {
+        // Before a repair its own card says what is wrong and what to do.
+        let explained = self.library_repair.takes_over_failure()
+            && !self.library_repair.holds_automatic_changes();
+        let Some(failure) = self.library_failure.as_ref().filter(|_| !explained) else {
+            return;
+        };
+        let said = if !self.loaded {
+            failure.heading()
+        } else if self.library.results_failed() {
+            super::library::PART_LOADED
+        } else {
+            NOT_REFRESHED_ON_HOME
+        };
+        // Another library format does not go away by trying again; the
+        // Library page says what does.
+        let format = matches!(
+            failure.kind,
+            LibraryLoadFailureKind::UpgradeRequired { .. }
+                | LibraryLoadFailureKind::NewerThanThisBuild { .. }
+        );
+        let enabled = format || self.load_job.is_none();
+        let label = if format { "Show details" } else { "Retry" };
+        let mut pressed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(said);
+            pressed = ui.add_enabled(enabled, egui::Button::new(label)).clicked();
+        });
+        if pressed && format {
+            self.go(super::Route::BrowsePlay);
+        } else if pressed {
+            self.retry_library_load();
+        }
+    }
+
     /// Draws the failure panel in place of the page when no library has ever
     /// loaded (returns `true`: the caller must not draw the page), or a slim
     /// banner above the page when a last-known-good library is still shown.
@@ -158,12 +198,18 @@ impl App {
         };
         let retained = self.loaded;
         if self.library_repair.takes_over_failure() {
-            self.show_library_repair(ui);
-            return !retained;
+            self.show_library_repair(ui, true);
+            // A finished repair does not explain a load that failed after it.
+            if !self.library_repair.holds_automatic_changes() {
+                return !retained;
+            }
         }
         let mut choice = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            if retained {
+            if retained && self.library.results_failed() {
+                ui.strong(super::library::PART_LOADED);
+                ui.label(super::library::PART_LOADED_DETAIL);
+            } else if retained {
                 ui.strong("The game list could not be refreshed");
                 ui.label(
                     "Showing the last game list that loaded. Your game files were not changed.",
