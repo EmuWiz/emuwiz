@@ -459,6 +459,16 @@ mod tests {
         is_send::<XemuEmulator>();
     }
 
+    fn program_at_path(base: &std::path::Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = base.join("pathdir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("xemu");
+        std::fs::write(&program, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
     /// Owner's setup: one xemu settings folder, two programs (xemu-kvm beside
     /// another xemu), only the older program setting. Cheat Finder and Play
     /// name the same program (reviewer A, L1).
@@ -499,9 +509,12 @@ mod tests {
             .find(|p| p.eligible)
             .unwrap();
         assert!(program(&profile).is_err(), "two programs, nothing set");
-        // The older setting names xemu-kvm: the session's program.
+        // The older setting names xemu-kvm: the session's program, also with
+        // another xemu on PATH (the owner's setup): it STARTS, it does not refuse.
         let kvm = programs[0].clone();
-        let set = roots(Some(kvm.clone()));
+        let on_path = program_at_path(temp.path());
+        let mut set = roots(Some(kvm.clone()));
+        set.path_override = Some(vec![on_path]);
         let chosen = crate::launch::play_installation::xemu_chosen_copy(&set)
             .expect("a set program is a choice")
             .unwrap();

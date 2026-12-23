@@ -4211,4 +4211,35 @@ mod xemu_choice_tests {
         assert_eq!(default, zip, "{default:?} {zip:?}");
         assert_eq!(copy, None);
     }
+
+    /// The card's button has something behind it: with the chosen program gone
+    /// and one other xemu that can start, the other one is found by name and
+    /// its words round-trip into the one-time choice; nothing is saved.
+    #[test]
+    fn the_button_names_the_one_other_xemu_that_can_start() {
+        let (temp, roots, kvm) = machine();
+        let gone = temp.path().join("gone/xemu-kvm");
+        set_in_memory_for_test(
+            "xemu",
+            Some(archivefs_core::emulator_install_choice::Choice::Path { path: gone.clone() }),
+        );
+        let before = format!("{:?}", archivefs_core::emulator_install_choice::get("xemu"));
+        let others = super::xemu_other_startables(&roots, Some(gone.as_path()), false);
+        assert!(
+            others.contains(&archivefs_core::patch_manager::XemuOnce::Program(
+                kvm.clone()
+            )),
+            "{others:?}"
+        );
+        let said = crate::emulator_setup::chosen_copy::xemu_once_sentence(&others[..1], false);
+        let (once, label) = crate::emulator_setup::chosen_copy::xemu_once_from(&said).unwrap();
+        assert_eq!(others[0], once);
+        assert!(label.starts_with("Play once using"), "{label}");
+        assert_eq!(
+            before,
+            format!("{:?}", archivefs_core::emulator_install_choice::get("xemu")),
+            "the choice is unchanged"
+        );
+        set_in_memory_for_test("xemu", None);
+    }
 }
