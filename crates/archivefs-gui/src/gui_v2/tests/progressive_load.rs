@@ -499,3 +499,69 @@ fn a_load_that_stops_without_its_rest_still_stops_waiting_and_finds_no_duplicate
     app.start_duplicate_scan();
     assert!(app.duplicate_job.is_none());
 }
+
+#[test]
+fn a_game_installed_between_the_first_rows_and_completion_never_shows_or_starts_another_game() {
+    let context = egui::Context::default();
+    let mut first = Library::new(
+        (1..=50)
+            .map(|id| archive(id, &format!("Game {id:02}"), Some("SNES")))
+            .collect(),
+    );
+    first.mark_checks_pending();
+    // One more game listed (RPCS3 installed it): it sorts first, so every
+    // index the window holds would now name the game before it.
+    let mut games: Vec<_> = (1..=50)
+        .map(|id| archive(id, &format!("Game {id:02}"), Some("SNES")))
+        .collect();
+    games.insert(0, archive(100, "Game 00", Some("PS3")));
+    let mut whole = Library::new(games);
+    whole.checks_done();
+    assert!(!first.same_games_as(&whole));
+
+    let mut app = fixture(&context);
+    app.router.current = Route::BrowsePlay;
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    let number = app.library_number;
+    app.first_rows_arrived(id, Arc::new(first));
+    app.browse_play_indices();
+    app.indices = (0..app.library.games.len()).collect();
+    app.filter_dirty = None;
+    app.filter_inflight = false;
+    let selected = app.library.games[10].archive.id;
+    app.browse_play.focused_card = Some((egui::Id::new("card"), selected));
+    app.router.current = Route::Game(selected);
+
+    app.library_loaded(id, Arc::new(whole));
+    assert_eq!(
+        app.library_number,
+        number + 2,
+        "an ordinary reload, not in place"
+    );
+    assert!(
+        !app.browse_play.keep_list_until_answer,
+        "no old indices kept"
+    );
+    assert_eq!(
+        app.router.current,
+        Route::Game(selected),
+        "the same game stays open"
+    );
+    assert!(app.library.game(selected).is_some());
+    assert_eq!(
+        app.browse_play.focused_card.map(|(_, game)| game),
+        Some(selected)
+    );
+    // Whatever the shelf draws now indexes the new list; never the 50 old
+    // positions, which would name the game before each one.
+    let shown = app.browse_play_indices();
+    assert!(
+        shown.is_empty() || shown.len() == 51,
+        "shown {}",
+        shown.len()
+    );
+}

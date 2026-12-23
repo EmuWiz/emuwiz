@@ -2419,10 +2419,16 @@ pub(super) fn library_add_the_rest(
     let dat_evidence = database
         .current_library_dat_evidence_within(sources, &gate)
         .map_err(|error| error.to_string())?;
-    // Read before anything is applied: a failure leaves no row marked.
-    let enrichments = database
-        .load_screenscraper_enrichments()
-        .map_err(|error| error.to_string())?;
+    // Descriptions and pictures only: a table that cannot be read leaves
+    // them out and never holds back verification.
+    let enrichments = match database.load_screenscraper_enrichments() {
+        Ok(enrichments) => enrichments,
+        Err(error) => {
+            log::warn!("gui_v2 library: ScreenScraper details were not read: {error}");
+            library.details_unavailable = true;
+            Vec::new()
+        }
+    };
     // Current source and content evidence is shared with Game Details.
     for (archive_id, ecosystem) in dat_evidence.exact {
         if let Some(index) = library.by_id.get(&archive_id).copied() {

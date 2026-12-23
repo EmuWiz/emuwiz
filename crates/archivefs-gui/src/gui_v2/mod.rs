@@ -1250,14 +1250,26 @@ impl App {
         // unreadable folders is "Needs attention",
         // never a plain success (Night Watch S06-06).
         let loaded = format!(
-            "{} games available to browse. Original game files were not changed.{}",
+            "{} games available to browse. Original game files were not changed.{}{}",
             browse_play::thousands(library.games.len()),
             library
                 .scan_note
                 .as_deref()
                 .map(|note| format!(" {note}"))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            if library.details_unavailable {
+                format!(" {}", library::DETAILS_UNAVAILABLE)
+            } else {
+                String::new()
+            }
         );
+        if library.details_unavailable && library.scan_warning.is_none() {
+            self.notice = Some(Notice {
+                message: library::DETAILS_UNAVAILABLE.into(),
+                done: false,
+                technical: String::new(),
+            });
+        }
         match &library.scan_warning {
             Some(warning) => {
                 self.activity
@@ -1273,12 +1285,19 @@ impl App {
         // Verdicts this library was read with need no second load.
         self.catalogue_verdicts_seen = self.catalogue_verdicts_seen.max(library.catalogue_verdicts);
         if self.first_rows_of.take() == Some(id) {
-            // Its rows are shown already: completed in place, and only now
-            // has the load really opened the library.
-            self.quiet_reload = false;
-            self.first_rows_completed(library);
-            self.library_repair.library_loaded();
-            return;
+            // Its rows are shown already. Completed in place only when it
+            // lists the same games in the same order: every index the window
+            // holds then still names the same game.
+            if self.library.same_games_as(&library) {
+                // Only now has the load really opened the library.
+                self.quiet_reload = false;
+                self.first_rows_completed(library);
+                self.library_repair.library_loaded();
+                return;
+            }
+            // Different games (one was installed meanwhile): an ordinary
+            // reload, which keeps the person's place by game, not by index.
+            self.quiet_reload = true;
         }
         // A reload nobody asked for keeps the list where the person left it.
         if std::mem::take(&mut self.quiet_reload) {
