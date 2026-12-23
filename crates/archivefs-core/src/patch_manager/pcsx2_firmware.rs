@@ -397,10 +397,15 @@ fn fallback_choice_inner(
     // Right size, but is it a BIOS? The first few are looked at; the first with
     // the PS2 BIOS marker is enough to say PCSX2 can pick one.
     let looked_at = candidates.len().min(MARKER_LOOK_LIMIT);
-    let marks: Vec<BiosMarker> = candidates[..looked_at]
-        .iter()
-        .map(|candidate| has_ps2_bios_marker(candidate))
-        .collect();
+    // Stops at the first file that has the marker; the rest are not read.
+    let mut marks = Vec::new();
+    for candidate in &candidates[..looked_at] {
+        let mark = has_ps2_bios_marker(candidate);
+        marks.push(mark);
+        if mark == BiosMarker::Found {
+            break;
+        }
+    }
     let confirmed = marks.contains(&BiosMarker::Found);
     if !confirmed && marks.contains(&BiosMarker::Unreadable) {
         // Not "no BIOS": a file that could not be read says nothing.
