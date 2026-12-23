@@ -63,7 +63,6 @@ pub const SYSTEM_IDENTITIES: &[SystemIdentity] = &[
     s("Amstrad CPC", "Amstrad", 1984, Pc),
     s("AmstradGX4000", "Amstrad", 1990, Co),
     s("Apple II", "Apple", 1977, Pc),
-    s("Apple IIGS", "Apple", 1986, Pc),
     s("Macintosh", "Apple", 1984, Pc),
     s("Arcade", "Various", 0, Ar),
     s("Atari2600", "Atari", 1977, Co),
