@@ -76,6 +76,7 @@ impl EmulatorInventoryPageState {
     /// "Checking earlier updates…" and offers neither Undo nor Recover.
     fn start_records_read(&mut self, inventory: EmulatorInventory, roots: Vec<std::path::PathBuf>) {
         self.blue.records_seq += 1;
+        self.blue.records_failed = false;
         let number = self.blue.records_seq;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -119,12 +120,14 @@ impl EmulatorInventoryPageState {
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.blue.records_job = None;
-                // Read again the next time the page is drawn.
-                self.blue.records_loaded = false;
-                self.error = Some(
-                    "Reading the earlier updates stopped unexpectedly. It is tried again when this page is next shown."
-                        .into(),
-                );
+                // Tried again by itself once; after that only on "Try again".
+                if self.blue.records_retries == 0 {
+                    self.blue.records_retries = 1;
+                    self.blue.records_loaded = false;
+                } else {
+                    self.blue.records_failed = true;
+                }
+                self.error = Some("Reading the earlier updates stopped unexpectedly.".into());
             }
         }
     }
@@ -985,31 +988,46 @@ fn record_folders(
     roots
 }
 
-/// One folder's records and what the page draws from them. A folder that does
-/// not answer a bounded question is not read at all.
-fn read_one_folder(
-    folder: &std::path::Path,
-) -> Option<(
-    Vec<UpdateRecordEntry>,
-    archivefs_core::emulator_update::RecordAssessment,
-)> {
-    archivefs_core::source_availability::SourceProber::live()
-        .stat_bounded(folder, true)
-        .answered()?;
-    let records = discover_update_records(folder);
-    let assessment = archivefs_core::emulator_update::assess_records(&records);
-    Some((records, assessment))
+/// Why a folder's records were not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Held {
+    /// The storage did not answer in time (or was not asked: earlier
+    /// questions of it have not ended).
+    NoAnswer,
+    /// The storage answered with an error, or the read stopped.
+    CannotRead,
 }
 
-type FolderReader = std::sync::Arc<
-    dyn Fn(
-            &std::path::Path,
-        ) -> Option<(
-            Vec<UpdateRecordEntry>,
-            archivefs_core::emulator_update::RecordAssessment,
-        )> + Send
-        + Sync,
->;
+/// One folder's read.
+enum FolderRead {
+    Found(
+        Vec<UpdateRecordEntry>,
+        archivefs_core::emulator_update::RecordAssessment,
+    ),
+    /// The folder is not there (a deleted one, a PATH entry that does not
+    /// exist, a drive that is not mounted): no records, nothing to update.
+    Nothing,
+    Held(Held),
+}
+
+/// One folder's records and what the page draws from them. A folder that does
+/// not answer a bounded question is not read at all.
+fn read_one_folder(folder: &std::path::Path) -> FolderRead {
+    use archivefs_core::source_availability::{Bounded, SourceProber};
+    match SourceProber::live().stat_bounded(folder, true) {
+        Bounded::Answered(_) => {}
+        Bounded::Absent => return FolderRead::Nothing,
+        Bounded::Unreadable(_) => return FolderRead::Held(Held::CannotRead),
+        Bounded::Stalled | Bounded::BudgetSpent | Bounded::NotStarted => {
+            return FolderRead::Held(Held::NoAnswer);
+        }
+    }
+    let records = discover_update_records(folder);
+    let assessment = archivefs_core::emulator_update::assess_records(&records);
+    FolderRead::Found(records, assessment)
+}
+
+type FolderReader = std::sync::Arc<dyn Fn(&std::path::Path) -> FolderRead + Send + Sync>;
 
 /// Reads every folder on a thread of its own, all at once, and gives each the
 /// same `deadline`. A folder that does not answer in time (or whose bounded
@@ -1022,7 +1040,7 @@ fn read_folders(
 ) -> (
     Vec<UpdateRecordEntry>,
     archivefs_core::emulator_update::RecordAssessment,
-    Vec<std::path::PathBuf>,
+    Vec<(std::path::PathBuf, Held)>,
 ) {
     let started = std::time::Instant::now();
     let jobs: Vec<_> = folders
@@ -1043,12 +1061,20 @@ fn read_folders(
     for (folder, rx) in jobs {
         let left = deadline.saturating_sub(started.elapsed());
         match rx.recv_timeout(left) {
-            Ok(Some((found, part))) => {
+            Ok(FolderRead::Found(found, part)) => {
                 records.extend(found);
                 assessment.undo_targets.extend(part.undo_targets);
                 assessment.attention.extend(part.attention);
             }
-            _ => silent.push(folder),
+            Ok(FolderRead::Nothing) => {}
+            Ok(FolderRead::Held(why)) => silent.push((folder, why)),
+            // The read stopped (a panic): held back like an unreadable folder.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                silent.push((folder, Held::CannotRead));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                silent.push((folder, Held::NoAnswer));
+            }
         }
     }
     (records, assessment, silent)

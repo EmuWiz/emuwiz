@@ -394,34 +394,64 @@ fn the_records_are_read_on_a_worker_not_by_the_drawing_thread() {
 }
 
 #[test]
-fn a_folder_that_never_answers_holds_back_only_its_own_programs() {
+fn folders_are_told_apart_missing_silent_and_unreadable() {
     use std::sync::Arc;
     let fast = tempfile::tempdir().unwrap();
-    let silent = std::path::PathBuf::from("/nonexistent-drive-for-test/emulators");
-    let folders = vec![fast.path().to_path_buf(), silent.clone()];
-    let silent_for_reader = silent.clone();
+    let missing = std::path::PathBuf::from("/nonexistent-drive-for-test/gone");
+    let silent = std::path::PathBuf::from("/nonexistent-drive-for-test/silent");
+    let broken = std::path::PathBuf::from("/nonexistent-drive-for-test/broken");
+    let panicking = std::path::PathBuf::from("/nonexistent-drive-for-test/panics");
+    let folders = vec![
+        fast.path().to_path_buf(),
+        missing.clone(),
+        silent.clone(),
+        broken.clone(),
+        panicking.clone(),
+    ];
+    let (s, b, p, m) = (silent.clone(), broken.clone(), panicking.clone(), missing);
     let reader: super::FolderReader = Arc::new(move |folder| {
-        if folder == silent_for_reader {
+        if folder == s {
             // A reader the drive never lets go of.
             std::thread::sleep(std::time::Duration::from_secs(30));
-            return None;
+            super::FolderRead::Nothing
+        } else if folder == b {
+            super::FolderRead::Held(super::Held::CannotRead)
+        } else if folder == p {
+            panic!("a reader that stops");
+        } else if folder == m {
+            super::FolderRead::Nothing
+        } else {
+            super::FolderRead::Found(Vec::new(), Default::default())
         }
-        Some((Vec::new(), Default::default()))
     });
     let started = std::time::Instant::now();
-    let (_, _, quiet) = super::read_folders(folders, std::time::Duration::from_millis(300), reader);
+    let (_, _, held) = super::read_folders(folders, std::time::Duration::from_millis(300), reader);
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
-    assert_eq!(quiet, vec![silent]);
+    // A missing folder is no message; the others are named, each its own way.
+    assert_eq!(
+        held,
+        vec![
+            (silent, super::Held::NoAnswer),
+            (broken, super::Held::CannotRead),
+            (panicking, super::Held::CannotRead),
+        ]
+    );
 }
 
 #[test]
-fn after_a_stopped_read_the_page_reads_again() {
+fn a_stopped_read_is_tried_again_once_by_itself_then_offered_as_a_button() {
     let mut page = EmulatorInventoryPageState::default();
-    let (tx, rx) = std::sync::mpsc::channel::<blue::RecordsRead>();
-    drop(tx);
-    page.blue.records_job = Some(rx);
-    page.blue.records_loaded = true;
-    page.poll_records();
-    assert!(!page.blue.records_loaded, "nothing would read again");
-    assert!(page.error.is_some());
+    for round in 1..=2 {
+        let (tx, rx) = std::sync::mpsc::channel::<blue::RecordsRead>();
+        drop(tx);
+        page.blue.records_job = Some(rx);
+        page.blue.records_loaded = true;
+        page.poll_records();
+        if round == 1 {
+            assert!(!page.blue.records_loaded, "nothing would read again");
+        } else {
+            // The page's own start-up read stays done: no third read by itself.
+            assert!(page.blue.records_loaded && page.blue.records_failed);
+        }
+    }
 }

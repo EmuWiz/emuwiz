@@ -187,7 +187,11 @@ pub(super) struct BlueUpdateState {
     records_job: Option<mpsc::Receiver<RecordsRead>>,
     records_seq: u64,
     /// Folders that did not answer when the records were last read.
-    pub(super) silent_folders: Vec<PathBuf>,
+    pub(super) silent_folders: Vec<(PathBuf, super::Held)>,
+    /// Stopped reads tried again by themselves, and whether the last one ended
+    /// for good ("Try again" is then offered).
+    pub(super) records_retries: u8,
+    pub(super) records_failed: bool,
     /// After an update finished: the Undo review to take from the next read.
     pub(super) undo_review_wanted: Option<PathBuf>,
     /// Saved update records have been read once for this page.
@@ -222,7 +226,7 @@ pub(super) struct RecordsRead {
     pub(super) records: Vec<UpdateRecordEntry>,
     pub(super) assessment: archivefs_core::emulator_update::RecordAssessment,
     /// Folders that did not answer in time: their records are not known.
-    pub(super) silent: Vec<PathBuf>,
+    pub(super) silent: Vec<(PathBuf, super::Held)>,
 }
 
 /// What the user asked for during one frame; applied after drawing.
@@ -235,6 +239,7 @@ enum Intent {
     Undo,
     Recover(PathBuf, Box<UpdateJournal>),
     Maint(maintenance::MaintIntent),
+    ReadAgain,
 }
 
 impl EmulatorInventoryPageState {
@@ -624,9 +629,14 @@ impl EmulatorInventoryPageState {
                 self.review = None;
                 self.confirmation.clear();
             }
+            Some(Intent::ReadAgain) => {
+                self.blue.records_failed = false;
+                self.blue.records_retries = 0;
+                self.blue.records_loaded = false;
+            }
             Some(Intent::Apply)
                 if self.review.as_ref().is_some_and(|review| {
-                    self.blue.silent_folders.iter().any(|folder| {
+                    self.blue.silent_folders.iter().any(|(folder, _)| {
                         review.plan.target_path.starts_with(folder)
                             || review.installation.installation_root.starts_with(folder)
                     })
@@ -947,12 +957,24 @@ impl EmulatorInventoryPageState {
                 .request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
-        for folder in &self.blue.silent_folders {
+        for (folder, why) in &self.blue.silent_folders {
             ui.separator();
+            let words = match why {
+                super::Held::NoAnswer => "does not answer",
+                super::Held::CannotRead => "cannot be read",
+            };
             ui.label(format!(
-                "The folder {} does not answer, so earlier updates there could not be checked. Emulators in it cannot be updated until it does.",
+                "The folder {} {words}, so earlier updates there could not be checked. Emulators in it cannot be updated until that is put right.",
                 folder.display()
             ));
+        }
+        if self.blue.records_failed {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Reading the earlier updates stopped twice.");
+                if ui.button("Try again").clicked() {
+                    *intent = Some(Intent::ReadAgain);
+                }
+            });
         }
         let attention: Vec<_> = self
             .records
