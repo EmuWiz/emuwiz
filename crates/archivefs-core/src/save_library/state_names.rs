@@ -162,6 +162,101 @@ pub struct Associations {
     pub states: BTreeMap<PathBuf, i64>,
 }
 
+/// The library's games looked up by name, built once per library instead
+/// of walking every game for every save (owner's library: 146,952 games;
+/// Save Centre 2026-12-23). [`CandidateIndex::match_state`] gives exactly
+/// what [`match_state`] gives over the same games.
+#[derive(Clone, Debug, Default)]
+pub struct CandidateIndex {
+    games: Vec<Candidate>,
+    /// File stem (the game's own or a member's) -> positions in `games`.
+    by_stem: std::collections::HashMap<String, Vec<usize>>,
+    /// Game id -> positions in `games` (an id may appear more than once).
+    by_id: std::collections::HashMap<i64, Vec<usize>>,
+}
+
+impl CandidateIndex {
+    pub fn new(games: Vec<Candidate>) -> Self {
+        let mut by_stem: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut by_id: std::collections::HashMap<i64, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (at, game) in games.iter().enumerate() {
+            by_id.entry(game.id).or_default().push(at);
+            let own = game.content.file_stem().and_then(|s| s.to_str());
+            let members = game
+                .members
+                .iter()
+                .filter_map(|member| Path::new(member).file_stem().and_then(|s| s.to_str()));
+            for stem in own.into_iter().chain(members) {
+                let list = by_stem.entry(stem.to_owned()).or_default();
+                if list.last() != Some(&at) {
+                    list.push(at);
+                }
+            }
+        }
+        Self {
+            games,
+            by_stem,
+            by_id,
+        }
+    }
+
+    pub fn games(&self) -> &[Candidate] {
+        &self.games
+    }
+
+    pub fn contains(&self, id: i64) -> bool {
+        self.by_id.contains_key(&id)
+    }
+
+    /// As [`match_state`] over [`Self::games`].
+    pub fn match_state(&self, state: &Path) -> FilenameMatch {
+        let Some(stem) = state
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|name| retroarch_state_stem(name).or_else(|| retroarch_save_stem(name)))
+        else {
+            return FilenameMatch::Unmatched;
+        };
+        let mut ids: Vec<i64> = self
+            .by_stem
+            .get(stem)
+            .map(|at| at.iter().map(|&at| self.games[at].id).collect())
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids.dedup();
+        let folder = state
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str());
+        // Every game carrying a matched id, as match_state checks them all.
+        let mut in_folder: Vec<i64> = ids
+            .iter()
+            .flat_map(|id| self.by_id.get(id).into_iter().flatten())
+            .map(|&at| &self.games[at])
+            .filter(|g| {
+                g.content
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|n| n.to_str())
+                    == folder
+            })
+            .map(|g| g.id)
+            .collect();
+        if !in_folder.is_empty() {
+            in_folder.sort_unstable();
+            in_folder.dedup();
+            ids = in_folder;
+        }
+        match ids.as_slice() {
+            [] => FilenameMatch::Unmatched,
+            [id] => FilenameMatch::Unique(*id),
+            _ => FilenameMatch::Ambiguous(ids),
+        }
+    }
+}
+
 /// Where the choices are kept.
 pub fn default_path() -> crate::Result<PathBuf> {
     Ok(crate::app_dirs::data_dir()?.join("state-associations.json"))
@@ -219,6 +314,15 @@ impl Associations {
             return FilenameMatch::Unique(*id);
         }
         match_state(state, games)
+    }
+    /// As [`Self::game_for_listed`] over an index of the same games.
+    pub fn game_for_listed_in(&self, state: &Path, index: &CandidateIndex) -> FilenameMatch {
+        if let Some(id) = self.states.get(state)
+            && index.contains(*id)
+        {
+            return FilenameMatch::Unique(*id);
+        }
+        index.match_state(state)
     }
     pub fn game_for(&self, state: &Path, games: &[Candidate]) -> FilenameMatch {
         if let Some(id) = self.states.get(state)

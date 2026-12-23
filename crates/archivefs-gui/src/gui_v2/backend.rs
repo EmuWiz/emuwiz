@@ -1513,8 +1513,12 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 );
             }
             stage("recorded games attached", inventory.records.len());
+            // Built once for this check: each save is then a lookup, not a
+            // walk over every game in the library.
+            let index =
+                archivefs_core::save_library::state_names::CandidateIndex::new(games.clone());
             let name_matches =
-                super::saves_states::name_matches(&inventory.records, &state_names, &games);
+                super::saves_states::name_matches(&inventory.records, &state_names, &index);
             stage("file-name matches", name_matches.len());
             let suggestions =
                 super::saves_states::name_suggestions(&inventory.records, &games, &titles);

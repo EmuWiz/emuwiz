@@ -353,7 +353,7 @@ fn matched_by_name(record: &PersistentStateRecord) -> bool {
 pub(super) fn name_matches(
     records: &[PersistentStateRecord],
     names: &archivefs_core::save_library::state_names::Associations,
-    games: &[archivefs_core::save_library::state_names::Candidate],
+    games: &archivefs_core::save_library::state_names::CandidateIndex,
 ) -> NameMatches {
     records
         .iter()
@@ -361,7 +361,7 @@ pub(super) fn name_matches(
         .map(|record| {
             (
                 record.path.clone(),
-                names.game_for_listed(&record.path, games),
+                names.game_for_listed_in(&record.path, games),
             )
         })
         .collect()

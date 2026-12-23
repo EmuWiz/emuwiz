@@ -182,3 +182,84 @@ fn likely_matches_ignore_tags_and_punctuation_but_never_guess_across_games() {
     assert!(likely_games(Path::new("/saves/(U).srm"), &games).is_empty());
     assert_eq!(plain_name("Yoshi's Story (U) [!]"), "yoshisstory");
 }
+
+/// The name index gives exactly what walking every game gives, ambiguous and
+/// folder-narrowed matches included (Save Centre speed, 2026-12-23).
+#[test]
+fn the_name_index_matches_exactly_what_walking_every_game_matches() {
+    let mut zipped = game(4, "/roms/zip/Sonic Collection.zip");
+    zipped.members = vec!["Sonic The Hedgehog (USA).md".into(), "Sonic 2.md".into()];
+    let mut twice = game(9, "/roms/zip/Two.zip");
+    twice.members = vec!["Two.gb".into(), "Two.gbc".into()];
+    let games = vec![
+        game(1, "/roms/gb/Tetris.gb"),
+        game(2, "/roms/gbc/Tetris.gb"),
+        game(3, "/roms/gb/Zelda.gb"),
+        zipped,
+        game(5, "/roms/md/Sonic The Hedgehog (USA).md"),
+        game(6, "/roms/gb/Zelda.gb"),
+        // The same id twice, in another folder: the folder check sees both.
+        game(3, "/roms/gbc/Zelda Copy.gbc"),
+        twice,
+        game(10, "/roms/gb/Mario.gb"),
+        game(11, "/roms/none/.gb"),
+    ];
+    let index = CandidateIndex::new(games.clone());
+    let names = [
+        "Tetris",
+        "Zelda",
+        "Sonic The Hedgehog (USA)",
+        "Sonic 2",
+        "Two",
+        "Mario",
+        "Missing",
+        "",
+        ".gb",
+    ];
+    let folders = ["gb", "gbc", "md", "zip", "states", "none"];
+    let endings = [
+        ".state",
+        ".state1",
+        ".state12",
+        ".state.auto",
+        ".srm",
+        ".SRM",
+        ".txt",
+        ".state1234",
+    ];
+    let mut checked = 0;
+    for name in names {
+        for folder in folders {
+            for ending in endings {
+                let state = PathBuf::from(format!("/saves/{folder}/{name}{ending}"));
+                assert_eq!(
+                    index.match_state(&state),
+                    match_state(&state, &games),
+                    "{}",
+                    state.display()
+                );
+                checked += 1;
+            }
+        }
+        let bare = PathBuf::from(format!("{name}.state"));
+        assert_eq!(index.match_state(&bare), match_state(&bare, &games));
+    }
+    assert!(checked > 400);
+    // A remembered choice wins in both, and only while the game is listed.
+    let mut chosen = Associations::default();
+    let state = Path::new("/saves/gb/Tetris.state");
+    chosen.choose(state, 6);
+    assert_eq!(
+        chosen.game_for_listed_in(state, &index),
+        chosen.game_for_listed(state, &games)
+    );
+    chosen.choose(state, 77);
+    assert_eq!(
+        chosen.game_for_listed_in(state, &index),
+        chosen.game_for_listed(state, &games)
+    );
+    assert!(matches!(
+        index.match_state(Path::new("/saves/x/Tetris.state")),
+        FilenameMatch::Ambiguous(_)
+    ));
+}
