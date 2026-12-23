@@ -5155,9 +5155,13 @@ fn persist_library_dat_identity_row_as(
         if nothing_new {
             return Ok(LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult);
         }
-        let Ok(chosen) = persisted.with_title_chosen(&choice.title, &choice.chosen_at) else {
+        let Ok(mut chosen) = persisted.with_title_chosen(&choice.title, &choice.chosen_at) else {
             return Ok(LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult);
         };
+        // The file name found when the person chose stays with their choice.
+        if chosen.canonical.canonical_rom_name.is_none() {
+            chosen.canonical.canonical_rom_name = prior.canonical.canonical_rom_name.clone();
+        }
         let ambiguous_facts = serde_json::to_vec(persisted).map_err(|error| {
             ArchiveFsError::Database(format!("failed to serialize library DAT identity: {error}"))
         })?;
@@ -9406,6 +9410,11 @@ impl Database {
         title: &str,
     ) -> Result<()> {
         let now = now_utc_string();
+        // The catalogue's own file name for this title is read before the
+        // write lock is taken (it parses the catalogue file).
+        let rom_name =
+            library_dat_identity_for_item_conn(&self.connection, archive_id, dat_source_id)?
+                .and_then(|saved| crate::dat::title_choice::catalogue_rom_name_for(&saved, title));
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -9414,9 +9423,12 @@ impl Database {
             .ok_or_else(|| {
                 ArchiveFsError::Database("This game has no saved check to choose from.".into())
             })?;
-        let chosen = existing
+        let mut chosen = existing
             .with_title_chosen(title, &now)
             .map_err(|refusal| ArchiveFsError::Database(refusal.message().to_string()))?;
+        if chosen.canonical.canonical_rom_name.is_none() {
+            chosen.canonical.canonical_rom_name = rom_name;
+        }
         if let LibraryDatIdentityPersistOutcome::RefusedPlatform(reason) =
             persist_library_dat_identity_row_as(&tx, archive_id, &chosen, &now, true)?
         {
