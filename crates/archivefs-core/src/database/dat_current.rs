@@ -1002,6 +1002,15 @@ pub struct SavedDatNameRow {
     pub through_archive_member: bool,
     /// The title is a person's choice among entries for the same bytes.
     pub person_choice: bool,
+    /// The file is a disc's sheet: the disc is named, not one of its files.
+    pub loose_disc: bool,
+    /// How authoritative the catalogue's names are
+    /// ([`crate::dat::release_names::naming_rank`]).
+    pub rank: u8,
+    /// Matched by SHA-1 or SHA-256.
+    pub exact: bool,
+    /// The catalogue lists a file of the same kind (extension) as this one.
+    pub same_kind: bool,
 }
 
 /// Whether a library item has one verified catalogue name that a rename may
@@ -1044,99 +1053,162 @@ fn status_reason(status: SavedDatEvidenceStatus) -> &'static str {
     }
 }
 
-/// The single rule for a verified rename name, on already-judged rows.
-/// Catalogues whose names differ only by a release number in front of one of
-/// them agree: the plain name is used.
-pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
-    use crate::dat::release_names::plain_name;
+/// The catalogues' one name for a library item, and how sure it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatName {
+    /// The new file name without its extension.
+    pub stem: String,
+    pub rom_name: String,
+    pub game_name: String,
+    pub dat_source_id: String,
+    pub through_archive_member: bool,
+}
+
+/// What the saved checks say about one item's name: the single rule for every
+/// place that offers a rename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DatNameDecision {
+    /// No saved check names this item.
+    None,
+    Proved(DatName),
+    /// Its storage cannot show that the file is unchanged since the check.
+    Recheck(DatName),
+    /// The person has to choose; the text says why.
+    Open(String),
+    /// Saved evidence exists but is not current; the text says why.
+    NotUsable(String),
+}
+
+/// The single rule for a verified rename name, on already-judged rows. Every
+/// catalogue whose check still counts has a say, also when only the storage
+/// keeps it from being proved; [`crate::dat::release_names::one_name`] says
+/// which of their names is used.
+pub fn decide_dat_name(rows: &[SavedDatNameRow]) -> DatNameDecision {
+    use crate::dat::release_names::{NoOneName, VerifiedAs, file_stem_for, one_name};
+    use DatNameDecision as D;
     use SavedDatEvidenceStatus as S;
-    let current: Vec<&SavedDatNameRow> = rows.iter().filter(|r| r.status == S::Current).collect();
-    if current.iter().any(|r| {
+    let counts = |row: &&SavedDatNameRow| matches!(row.status, S::Current | S::ContentUnconfirmed);
+    if rows.iter().filter(counts).any(|row| {
         matches!(
-            r.saved_verdict.as_str(),
+            row.saved_verdict.as_str(),
             "conflicting" | "ambiguous_multiple_candidates"
         )
     }) {
-        return VerifiedDatName::NotUsable(
-            "a catalogue check found more than one possible match".into(),
-        );
+        return D::Open("a catalogue check found more than one possible match".into());
     }
-    let verified: Vec<&&SavedDatNameRow> = current
+    let matches = |row: &&SavedDatNameRow| row.saved_verdict == "verified_single_match";
+    let proved = rows
         .iter()
-        .filter(|r| r.saved_verdict == "verified_single_match")
-        .collect();
-    if verified.is_empty() {
-        return match rows
-            .iter()
-            .find(|r| r.saved_verdict == "verified_single_match")
-        {
-            Some(stale) => VerifiedDatName::NotUsable(status_reason(stale.status).into()),
-            None => VerifiedDatName::None,
+        .any(|row| matches(&row) && row.status == S::Current);
+    let mut named = Vec::new();
+    for row in rows.iter().filter(counts).filter(matches) {
+        let text = |name: &Option<String>| {
+            let name = name.as_deref().map(str::trim);
+            name.filter(|name| !name.is_empty()).map(str::to_string)
         };
-    }
-    let mut names: Vec<(&str, &str, &str, bool)> = Vec::new();
-    for row in &verified {
-        let (Some(rom), Some(game)) = (
-            row.canonical_rom_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|n| !n.is_empty()),
-            row.canonical_dat_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|n| !n.is_empty()),
-        ) else {
+        let (Some(rom), Some(game)) =
+            (text(&row.canonical_rom_name), text(&row.canonical_dat_name))
+        else {
             if row.person_choice {
-                return VerifiedDatName::NotUsable(
+                return D::NotUsable(
                     "you chose this title yourself, and EmuWiz cannot name the file after it yet (Rename by rule can)"
                         .into(),
                 );
             }
-            return VerifiedDatName::NotUsable(
+            return D::NotUsable(
                 "the saved match does not record a single catalogue file name".into(),
             );
         };
-        match names.iter_mut().find(|(r, ..)| *r == rom) {
-            Some(existing) => {
-                existing.3 |= row.through_archive_member;
-                // One file name, but one list numbers the game: a ZIP is named
-                // after the game, so the plain one here too.
-                if plain_name(&[existing.1, game]) == Some(1) {
-                    (existing.1, existing.2) = (game, row.dat_source_id.as_str());
-                }
+        let whole = row.through_archive_member || row.loose_disc;
+        let stem = file_stem_for(&game, (!whole).then_some(rom.as_str()));
+        named.push((row, rom, game, stem));
+    }
+    named.sort_by(|a, b| a.0.dat_source_id.cmp(&b.0.dat_source_id));
+    let choose = |only_proved: bool| {
+        let counted = named.iter().enumerate();
+        let of: Vec<usize> = counted
+            .filter(|(_, (row, ..))| !only_proved || row.status == S::Current)
+            .map(|(index, _)| index)
+            .collect();
+        let as_named = |index: &usize| {
+            let (row, _, _, stem) = &named[*index];
+            let (rank, exact) = (row.rank, row.exact);
+            VerifiedAs {
+                name: stem,
+                rank,
+                exact,
             }
-            None => names.push((
-                rom,
-                game,
-                row.dat_source_id.as_str(),
-                row.through_archive_member,
-            )),
+        };
+        one_name(&of.iter().map(as_named).collect::<Vec<_>>()).map(|index| of[index])
+    };
+    if named.is_empty() {
+        return match rows.iter().find(matches) {
+            Some(stale) => D::NotUsable(status_reason(stale.status).into()),
+            None => D::None,
+        };
+    }
+    // All of them have to agree; then a proved one names the file.
+    let chosen = match choose(false).and_then(|_| choose(proved)) {
+        Ok(chosen) => chosen,
+        Err(why) => {
+            let why = match why {
+                NoOneName::Differ => "catalogues disagree on the name",
+                NoOneName::EqualRank => {
+                    "catalogues name this game in different ways, and neither goes first"
+                }
+            };
+            let names = named.iter().map(|(row, _, _, stem)| {
+                let source = &row.dat_source_id;
+                format!("'{stem}' ({source})")
+            });
+            return D::Open(format!("{why}: {}", names.collect::<Vec<_>>().join(", ")));
         }
+    };
+    let (row, rom, game, stem) = &named[chosen];
+    // The file keeps its own extension: any catalogue that lists this kind of
+    // file will do for that.
+    let kind = |name: &str| {
+        let kind = Path::new(name).extension()?;
+        Some(kind.to_string_lossy().into_owned())
+    };
+    let own = named
+        .iter()
+        .find(|(row, ..)| row.same_kind)
+        .filter(|_| !row.same_kind);
+    let rom_name = match kind(own.map_or(rom, |(_, rom, ..)| rom)) {
+        Some(kind) if !row.through_archive_member => format!("{stem}.{kind}"),
+        _ => rom.clone(),
+    };
+    let name = DatName {
+        stem: stem.clone(),
+        rom_name,
+        game_name: game.clone(),
+        dat_source_id: row.dat_source_id.clone(),
+        through_archive_member: named.iter().any(|(row, ..)| row.through_archive_member),
+    };
+    if proved {
+        D::Proved(name)
+    } else {
+        D::Recheck(name)
     }
-    let roms: Vec<&str> = names.iter().map(|(rom, ..)| *rom).collect();
-    let games: Vec<&str> = names.iter().map(|(_, game, ..)| *game).collect();
-    if names.len() > 1
-        && let (Some(rom), Some(game)) = (plain_name(&roms), plain_name(&games))
-    {
-        let member = names.iter().any(|(.., member)| *member);
-        names = vec![(roms[rom], games[game], names[rom].2, member)];
-    }
-    if names.len() > 1 {
-        return VerifiedDatName::NotUsable(format!(
-            "catalogues disagree on the name: {}",
-            names
-                .iter()
-                .map(|(rom, _, source, _)| format!("'{rom}' ({source})"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    let (rom, game, source, member) = names[0];
-    VerifiedDatName::Usable {
-        rom_name: rom.to_string(),
-        game_name: game.to_string(),
-        dat_source_id: source.to_string(),
-        through_archive_member: member,
+}
+
+/// [`decide_dat_name`] for a rename that needs a proved name.
+pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
+    match decide_dat_name(rows) {
+        DatNameDecision::None => VerifiedDatName::None,
+        DatNameDecision::Proved(name) => VerifiedDatName::Usable {
+            rom_name: name.rom_name,
+            game_name: name.game_name,
+            dat_source_id: name.dat_source_id,
+            through_archive_member: name.through_archive_member,
+        },
+        DatNameDecision::Recheck(_) => VerifiedDatName::NotUsable(
+            status_reason(SavedDatEvidenceStatus::ContentUnconfirmed).into(),
+        ),
+        DatNameDecision::Open(why) | DatNameDecision::NotUsable(why) => {
+            VerifiedDatName::NotUsable(why)
+        }
     }
 }
 
@@ -1149,6 +1221,32 @@ impl Database {
         archive_id: i64,
         catalogues: &HashMap<String, ConfiguredCatalogue>,
     ) -> Result<VerifiedDatName> {
+        let rows = self.judged_name_rows(archive_id, catalogues)?;
+        Ok(rows.map_or_else(
+            || VerifiedDatName::NotUsable(UNREADABLE_SAVED_CHECK.into()),
+            |rows| decide_verified_dat_name(&rows),
+        ))
+    }
+
+    /// [`decide_dat_name`] for one library item. Read-only.
+    pub fn dat_name_decision(
+        &self,
+        archive_id: i64,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+    ) -> Result<DatNameDecision> {
+        let rows = self.judged_name_rows(archive_id, catalogues)?;
+        Ok(rows.map_or_else(
+            || DatNameDecision::NotUsable(UNREADABLE_SAVED_CHECK.into()),
+            |rows| decide_dat_name(&rows),
+        ))
+    }
+
+    /// The item's saved rows judged now. `None`: one of them is unreadable.
+    fn judged_name_rows(
+        &self,
+        archive_id: i64,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+    ) -> Result<Option<Vec<SavedDatNameRow>>> {
         let mut statement = self.connection.prepare(
             "SELECT d.dat_source_id, d.facts_json, a.size_bytes, p.platform, a.absolute_path_cached, \
                     d.revision_marked_stale, a.last_verified_missing_at IS NOT NULL, d.verification_state \
@@ -1166,11 +1264,11 @@ impl Database {
         {
             // Unreadable saved evidence is never a name; it is reported.
             let Some((name_row, _)) = judge_name_row(row, catalogues)? else {
-                return Ok(VerifiedDatName::NotUsable(UNREADABLE_SAVED_CHECK.into()));
+                return Ok(None);
             };
             judged.push(name_row);
         }
-        Ok(decide_verified_dat_name(&judged))
+        Ok(Some(judged))
     }
 }
 
@@ -1217,15 +1315,31 @@ fn judge_name_row(
         || Some(look_at(&saved, &path)),
     );
     let raw_sha1 = saved.audited_hashes.sha1.clone();
+    let rom_name = saved.canonical.canonical_rom_name.clone();
+    let same_kind = rom_name.as_deref().is_some_and(|name| {
+        let kind = |path: &Path| path.extension().map(|kind| kind.to_ascii_lowercase());
+        kind(Path::new(name)) == kind(&path)
+    });
+    let list = catalogues.get(&dat_source_id);
+    let list = list.map_or(saved.source.source_name.as_str(), |list| &list.display_name);
+    // A saved row without a provider names like the unranked ones.
+    let provider = saved.source.ecosystem;
+    let provider = provider.unwrap_or(crate::dat::model::DatEcosystem::GenericLogiqx);
+    let rank = crate::dat::release_names::naming_rank(provider, list);
+    let exact = saved.verification_state.exact_match();
     Ok(Some((
         SavedDatNameRow {
             dat_source_id,
             status,
             saved_verdict,
-            canonical_rom_name: saved.canonical.canonical_rom_name.clone(),
+            canonical_rom_name: rom_name,
             canonical_dat_name: saved.canonical.canonical_dat_name.clone(),
             through_archive_member: saved.archive_member.is_some(),
             person_choice: saved.person_choice.is_some(),
+            loose_disc: !saved.disc_members.is_empty(),
+            rank,
+            exact,
+            same_kind,
         },
         raw_sha1,
     )))

@@ -16,9 +16,29 @@ use unicode_normalization::UnicodeNormalization;
 
 /// Whether `a` and `b` name the same release; see the module documentation.
 pub fn compatible_release_names(a: &str, b: &str) -> bool {
-    if a == b || numbered_form_of(a, b) || numbered_form_of(b, a) {
+    if a == b || only_a_number_apart(a, b) {
         return true;
     }
+    // A release number in front is said about the list, not the game. On one
+    // side only: two different numbers are two entries.
+    match (without_number(a), without_number(b)) {
+        (Some(plain), None) => same_release(plain, b) || same_release(a, b),
+        (None, Some(plain)) => same_release(a, plain) || same_release(a, b),
+        _ => same_release(a, b),
+    }
+}
+
+/// Whether one of the names is the other with a release number in front.
+pub fn only_a_number_apart(a: &str, b: &str) -> bool {
+    numbered_form_of(a, b) || numbered_form_of(b, a)
+}
+
+fn without_number(name: &str) -> Option<&str> {
+    let (_, plain) = name.split_once(" - ")?;
+    numbered_form_of(name, plain).then_some(plain)
+}
+
+fn same_release(a: &str, b: &str) -> bool {
     let (Some(a), Some(b)) = (Release::parse(a), Release::parse(b)) else {
         return false;
     };
@@ -49,6 +69,96 @@ pub fn plain_name(names: &[&str]) -> Option<usize> {
             .iter()
             .all(|name| name == plain || numbered_form_of(name, plain))
     })
+}
+
+/// How authoritative a list's names are: 0 for the primary providers
+/// (No-Intro, Redump), 1 for the others, 2 added when the list is a variant
+/// (Flux, Bitstream, ...). The lower one names the game.
+pub fn naming_rank(ecosystem: super::model::DatEcosystem, list: &str) -> u8 {
+    use super::model::DatEcosystem as E;
+    let base = u8::from(!matches!(ecosystem, E::NoIntro | E::Redump));
+    base + 2 * u8::from(list.contains('('))
+}
+
+/// A name under which one catalogue verified a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedAs<'a> {
+    pub name: &'a str,
+    /// See [`naming_rank`].
+    pub rank: u8,
+    /// By SHA-1 or SHA-256.
+    pub exact: bool,
+}
+
+/// Why no name is chosen from several.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoOneName {
+    /// The names contradict each other, or not every match is exact.
+    Differ,
+    /// They name one release, but no list's names go before the others'.
+    EqualRank,
+}
+
+/// The one name for a file that several catalogues verified: the only rule
+/// for it, wherever a name is shown or offered. Names that differ by a
+/// release number in front give the plain one; other names of one release
+/// give the best-ranked list's. The order of `names` never matters.
+pub fn one_name(names: &[VerifiedAs<'_>]) -> Result<usize, NoOneName> {
+    let best = names.iter().map(|one| one.rank).min();
+    let best = best.ok_or(NoOneName::Differ)?;
+    let first = |name: &str| {
+        let same = |one: &(usize, &VerifiedAs<'_>)| one.1.name == name;
+        let all = names.iter().enumerate().filter(same);
+        all.min_by_key(|(_, one)| one.rank).map(|(index, _)| index)
+    };
+    if names.iter().all(|one| one.name == names[0].name) {
+        return first(names[0].name).ok_or(NoOneName::Differ);
+    }
+    let compatible = names.iter().enumerate().all(|(index, one)| {
+        let rest = &names[index + 1..];
+        one.exact
+            && rest
+                .iter()
+                .all(|b| compatible_release_names(one.name, b.name))
+    });
+    let texts: Vec<&str> = names.iter().map(|one| one.name).collect();
+    if let Some(plain) = plain_name(&texts).filter(|_| names.iter().all(|one| one.exact)) {
+        return first(texts[plain]).ok_or(NoOneName::Differ);
+    }
+    if !compatible {
+        return Err(NoOneName::Differ);
+    }
+    let leading = names.iter().filter(|one| one.rank == best);
+    let leading: Vec<&str> = leading.map(|one| one.name).collect();
+    let chosen = plain_name(&leading).ok_or(NoOneName::EqualRank)?;
+    // A lower list may have the same name without its number.
+    let plain = texts
+        .iter()
+        .find(|name| numbered_form_of(leading[chosen], name));
+    first(plain.unwrap_or(&leading[chosen])).ok_or(NoOneName::Differ)
+}
+
+/// The name a file verified as `rom` of the entry `game` gets, without its
+/// extension: the listed file name where it is the game's name, with whatever
+/// else it says (a side, a track); else the game's name, as for an archive.
+pub(crate) fn file_stem_for(game: &str, rom: Option<&str>) -> String {
+    let Some(rom) = rom.filter(|rom| !rom.contains(['/', '\\'])) else {
+        return game.to_string();
+    };
+    let stem = match rom.rsplit_once('.') {
+        Some((stem, kind))
+            if !stem.is_empty() && kind.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            stem
+        }
+        _ => rom,
+    };
+    let names_the_game = stem.to_lowercase().starts_with(&game.to_lowercase());
+    if names_the_game || numbered_form_of(game, stem) {
+        stem.to_string()
+    } else {
+        game.to_string()
+    }
 }
 
 /// `numbered` is exactly `plain` with a release number in front, as some
@@ -600,6 +710,10 @@ mod tests {
         assert_eq!(plain_name(&["z002 - Game", "2921 - Game"]), None);
         assert_eq!(plain_name(&["Game"]), Some(0));
         assert_eq!(plain_name(&[]), None);
+        // The number does not hide that two conventions name one release.
+        assert!(same("2921 - Racer (USA)", "Racer (1991)(Pub)(US)"));
+        assert!(!same("2921 - Racer (USA)", "Racer (1991)(Pub)(JP)"));
+        assert!(!same("2921 - Racer", "z002 - Racer"));
     }
 
     #[test]

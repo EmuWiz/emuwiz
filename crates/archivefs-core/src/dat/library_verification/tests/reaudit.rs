@@ -3855,7 +3855,7 @@ mod first_matching {
                     &[(
                         5,
                         c.f.root.join("unlisted.tap"),
-                        "Not settled by c64-arcade: no usable content evidence".into(),
+                        "Not settled by c64-arcade: it gave nothing to compare with".into(),
                     )],
                 )
                 .unwrap();

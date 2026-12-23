@@ -127,6 +127,14 @@ pub enum DatVerificationState {
 }
 
 impl DatVerificationState {
+    /// One entry, matched by SHA-1 or SHA-256: the file is that exact dump.
+    pub fn exact_match(&self) -> bool {
+        matches!(self, Self::VerifiedSingleMatch { algorithm }
+            if ["SHA-1", "SHA-256"].contains(&algorithm.as_str()))
+    }
+}
+
+impl DatVerificationState {
     fn from_verdict(verdict: &AuditVerdict) -> Self {
         match verdict {
             AuditVerdict::Exact { algorithm, .. } => Self::VerifiedSingleMatch {

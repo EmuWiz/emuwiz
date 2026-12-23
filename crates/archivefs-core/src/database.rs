@@ -149,12 +149,12 @@ mod disc_order;
 #[cfg(test)]
 pub(crate) use dat_current::verified_content_sha256;
 pub use dat_current::{
-    CatalogueSet, CurrentLibraryDatEvidence, DatRecheckAttempt, SavedDatEvidenceRow,
-    SavedDatEvidenceStatus, VerifiedDatEvidence, VerifiedDatName, VerifiedSystem, WeakStorageMatch,
-    WeakStorageOutcome,
+    CatalogueSet, CurrentLibraryDatEvidence, DatName, DatNameDecision, DatRecheckAttempt,
+    SavedDatEvidenceRow, SavedDatEvidenceStatus, VerifiedDatEvidence, VerifiedDatName,
+    VerifiedSystem, WeakStorageMatch, WeakStorageOutcome,
 };
 #[cfg(test)]
-pub(crate) use dat_current::{SavedDatNameRow, decide_verified_dat_name};
+pub(crate) use dat_current::{SavedDatNameRow, decide_dat_name, decide_verified_dat_name};
 pub use disc_order::DatDiscOrderOutcome;
 #[cfg(test)]
 #[path = "database/catalogue_health_tests.rs"]

@@ -2,7 +2,8 @@
 //! current, unique and a single match.
 use super::*;
 use crate::database::{
-    SavedDatEvidenceStatus as Status, SavedDatNameRow, VerifiedDatName, decide_verified_dat_name,
+    DatNameDecision, SavedDatEvidenceStatus as Status, SavedDatNameRow, VerifiedDatName,
+    decide_dat_name, decide_verified_dat_name,
 };
 
 const MATCHING: &[u8] = b"matching synthetic tape";
@@ -87,7 +88,168 @@ fn row(source: &str, status: Status, verdict: &str, rom: Option<&str>) -> SavedD
         canonical_dat_name: rom.map(|r| r.trim_end_matches(".gba").into()),
         through_archive_member: false,
         person_choice: false,
+        loose_disc: false,
+        rank: 1,
+        exact: true,
+        same_kind: true,
     }
+}
+
+/// `game (listed file)` of a list of this rank.
+fn ranked(source: &str, rank: u8, name: &str) -> SavedDatNameRow {
+    let mut row = row(source, Status::Current, "verified_single_match", Some(name));
+    row.rank = rank;
+    row
+}
+
+fn unproved(mut row: SavedDatNameRow) -> SavedDatNameRow {
+    row.status = Status::ContentUnconfirmed;
+    row
+}
+
+/// What a rename does with these rows, whatever order they come in.
+fn decided(rows: &[SavedDatNameRow]) -> DatNameDecision {
+    let answer = decide_dat_name(rows);
+    let mut turned = rows.to_vec();
+    for _ in 0..rows.len() {
+        turned.rotate_left(1);
+        assert_eq!(decide_dat_name(&turned), answer);
+    }
+    turned.reverse();
+    assert_eq!(decide_dat_name(&turned), answer);
+    answer
+}
+
+fn proved(rows: &[SavedDatNameRow]) -> String {
+    match decided(rows) {
+        DatNameDecision::Proved(name) => name.rom_name,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn names_of_one_release_give_the_primary_lists_name() {
+    let no_intro = ranked("a", 0, "Racer (USA).gba");
+    let tosec = ranked("b", 1, "Racer (1991)(Pub)(US).gba");
+    assert_eq!(
+        proved(&[no_intro.clone(), tosec.clone()]),
+        "Racer (USA).gba"
+    );
+    // The number of a third list, or of the primary one itself, stays out.
+    let numbered = ranked("c", 0, "2921 - Racer (USA).gba");
+    let all = [no_intro.clone(), tosec.clone(), numbered.clone()];
+    assert_eq!(proved(&all), "Racer (USA).gba");
+    let plain = ranked("d", 1, "Racer (USA).gba");
+    let all = [tosec.clone(), numbered, plain];
+    assert_eq!(proved(&all), "Racer (USA).gba");
+
+    // Lists of equal rank: the choice stays open, and says so.
+    let mut other = no_intro.clone();
+    other.rank = 1;
+    let open = |rows: &[SavedDatNameRow], why: &str| {
+        let answer = decided(rows);
+        assert!(
+            matches!(&answer, DatNameDecision::Open(text) if text.contains(why)),
+            "{answer:?}"
+        );
+    };
+    open(&[other, tosec.clone()], "neither goes first");
+    // Whatever the rank: another release, region, side, date or state.
+    for name in [
+        "Racer 2 (1991)(Pub)(US).gba",
+        "Racer (1991)(Pub)(JP).gba",
+        "Racer (1991)(Pub)(US)(Side B).gba",
+        "Racer (1991)(Pub)(US)(beta).gba",
+        "Racer (1991)(Pub)(US)[h].gba",
+        "Racer Rev 1 (1991)(Pub)(US).gba",
+        "Racer (1991)(Pub)(US)(Disk 1 of 2).gba",
+    ] {
+        open(&[no_intro.clone(), ranked("b", 1, name)], "disagree");
+    }
+    // Not proved by SHA-1 or SHA-256 in both: only equal names agree.
+    let mut weaker = tosec.clone();
+    weaker.exact = false;
+    open(&[no_intro.clone(), weaker], "disagree");
+    let mut numbered = ranked("b", 1, "2921 - Racer (USA).gba");
+    numbered.exact = false;
+    open(&[no_intro.clone(), numbered], "disagree");
+    let mut same = ranked("b", 1, "Racer (USA).gba");
+    same.exact = false;
+    assert_eq!(proved(&[no_intro, same]), "Racer (USA).gba");
+}
+
+#[test]
+fn a_proved_name_does_not_outvote_a_really_different_one() {
+    let game = ranked("a", 1, "Game.gba");
+    let other = unproved(ranked("b", 1, "Other.gba"));
+    assert!(matches!(
+        decided(&[game.clone(), other]),
+        DatNameDecision::Open(_)
+    ));
+    // Only a number apart: the proved one, as it is.
+    let numbered = ranked("a", 1, "2921 - Game.gba");
+    assert_eq!(
+        proved(&[numbered, unproved(game.clone())]),
+        "2921 - Game.gba"
+    );
+    // Nothing proved: the name waits for the file to be read again.
+    assert!(matches!(
+        decided(&[unproved(game.clone())]),
+        DatNameDecision::Recheck(name) if name.stem == "Game"
+    ));
+    // An unproved "several" counts as well.
+    let several = unproved(row(
+        "b",
+        Status::Current,
+        "ambiguous_multiple_candidates",
+        None,
+    ));
+    assert!(matches!(
+        decided(&[game, several]),
+        DatNameDecision::Open(_)
+    ));
+}
+
+#[test]
+fn one_file_name_under_two_games_names_neither() {
+    let game = |source: &str, title: &str, member| {
+        let mut row = ranked(source, 1, "rom.gba");
+        row.canonical_dat_name = Some(title.into());
+        row.through_archive_member = member;
+        row
+    };
+    for member in [false, true] {
+        let answer = decided(&[game("a", "Game", member), game("b", "Other", member)]);
+        assert!(matches!(answer, DatNameDecision::Open(_)), "{answer:?}");
+    }
+}
+
+#[test]
+fn a_file_keeps_what_its_listed_name_says_and_its_own_kind() {
+    // The side stands in the file's name, not in the game's.
+    let side = |source: &str| {
+        let mut row = ranked(source, 1, "Game (USA) (Side A).gba");
+        row.canonical_dat_name = Some("Game (USA)".into());
+        row
+    };
+    assert_eq!(proved(&[side("a"), side("b")]), "Game (USA) (Side A).gba");
+    // An archive and a disc are the whole game.
+    let mut archive = side("a");
+    archive.through_archive_member = true;
+    let mut disc = side("a");
+    disc.loose_disc = true;
+    for whole in [archive, disc] {
+        assert!(matches!(
+            decided(&[whole]),
+            DatNameDecision::Proved(name) if name.stem == "Game (USA)"
+        ));
+    }
+    // The primary list calls the same bytes another kind of file.
+    let mut primary = ranked("a", 0, "Racer (USA).a26");
+    primary.canonical_dat_name = Some("Racer (USA)".into());
+    primary.same_kind = false;
+    let tosec = ranked("b", 1, "Racer (1991)(Pub)(US).gba");
+    assert_eq!(proved(&[primary, tosec]), "Racer (USA).gba");
 }
 
 #[test]
@@ -572,4 +734,128 @@ fn the_verified_name_and_the_rename_candidates_agree_in_every_state() {
         matches!(verified, VerifiedDatName::NotUsable(_)) && stems.is_empty(),
         "{stems:?}"
     );
+}
+
+/// The single rename (`verified_dat_name_for_archive`), Quick Rename's batch
+/// and Rename by rule answer alike for one file in every case.
+#[test]
+fn every_rename_gives_the_same_answer_for_one_file() {
+    use crate::dat::library_identity_summary::DatVerificationState as State;
+    use crate::dat::model::DatEcosystem as Provider;
+    use crate::dat::rom_organisation::name_sources::{
+        NAME_OPEN, NameSource, RuleGame, preview_by_rule,
+    };
+    let sha1 = || State::VerifiedSingleMatch {
+        algorithm: "SHA-1".into(),
+    };
+    let md5 = State::VerifiedSingleMatch {
+        algorithm: "MD5".into(),
+    };
+    let several = State::AmbiguousMultipleCandidates {
+        algorithm: "SHA-1".into(),
+        candidate_count: 2,
+    };
+    let (no_intro, tosec) = (Provider::NoIntro, Provider::Tosec);
+    // First list's name, second list's provider, name and answer; the result.
+    let cases = [
+        (
+            "Game (USA)",
+            tosec,
+            "Game (USA)",
+            sha1(),
+            Some("Game (USA)"),
+        ),
+        (
+            "Game (USA)",
+            tosec,
+            "2921 - Game (USA)",
+            sha1(),
+            Some("Game (USA)"),
+        ),
+        (
+            "2921 - Game (USA)",
+            tosec,
+            "Game (USA)",
+            sha1(),
+            Some("Game (USA)"),
+        ),
+        (
+            "Game (USA)",
+            tosec,
+            "Game (1991)(Pub)(US)",
+            sha1(),
+            Some("Game (USA)"),
+        ),
+        (
+            "Game (1991)(Pub)(US)",
+            no_intro,
+            "Game (1991)(Other)(US)",
+            sha1(),
+            None,
+        ),
+        ("Game (USA)", no_intro, "Game (USA) (En)", sha1(), None),
+        ("Game (USA)", tosec, "Other (1991)(Pub)(US)", sha1(), None),
+        ("Game (USA)", tosec, "2921 - Game (USA)", md5, None),
+        ("Game (USA)", tosec, "Game (USA)", several, None),
+    ];
+    for (first, provider, second, state, expected) in cases {
+        for id in ["a-second", "z-second"] {
+            let f = verified_fixture();
+            let mut configured = f.configured();
+            let mut list = configured["synthetic"].clone();
+            list.source_id = id.into();
+            configured.insert(id.into(), list);
+            let mut db = Database::open_or_create(&f.db).unwrap();
+            let mut row = db
+                .library_dat_identity_for_item(1, "synthetic")
+                .unwrap()
+                .unwrap();
+            let mut save = |id: &str, provider, name: &str, state: &State| {
+                row.source.source_id = id.into();
+                row.source.ecosystem = Some(provider);
+                row.canonical.canonical_dat_name = Some(name.into());
+                row.canonical.canonical_rom_name = Some(format!("{name}.tap"));
+                row.verification_state = state.clone();
+                db.persist_library_dat_identity(1, &row).unwrap();
+            };
+            save("synthetic", no_intro, first, &sha1());
+            save(id, provider, second, &state);
+            f.sized();
+            let say = format!("{first} / {second} / {id}");
+            let named = |answer: VerifiedDatName| match answer {
+                VerifiedDatName::Usable { rom_name, .. } => {
+                    Some(rom_name.trim_end_matches(".tap").to_string())
+                }
+                _ => None,
+            };
+            let single = db.verified_dat_name_for_archive(1, &configured).unwrap();
+            assert_eq!(named(single).as_deref(), expected, "single: {say}");
+            let mut batch = db
+                .verified_dat_names_for_archives(&[1], &configured)
+                .unwrap();
+            let batch = batch.remove(&1).unwrap().name;
+            assert_eq!(named(batch).as_deref(), expected, "batch: {say}");
+            let rows = preview_by_rule(
+                &db,
+                &[RuleGame {
+                    path: f.root.join("a.tap"),
+                    title: "a".into(),
+                    platform: "ZX Spectrum".into(),
+                }],
+                &NameSource::Catalogue,
+                &Default::default(),
+                &configured,
+                0,
+                &Default::default(),
+                false,
+            );
+            let by_rule = rows[0].proposed.as_ref().map(|one| one.stem.as_str());
+            assert_eq!(by_rule, expected, "by rule: {say}");
+            if expected.is_none() {
+                let why = rows[0].preview.as_ref().unwrap_err();
+                assert!(why.starts_with(NAME_OPEN), "{say}: {why}");
+                assert!(!rows[0].candidates.is_empty(), "{say}");
+            }
+        }
+    }
 }

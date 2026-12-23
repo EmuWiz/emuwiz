@@ -107,10 +107,13 @@ pub enum CandidateSource {
 /// have changed or gone never does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateName {
-    /// The catalogue entry's own game name.
+    /// The new name without its extension, as
+    /// [`crate::database::DatName::stem`].
     pub name: String,
     /// The catalogue that said so, as the person knows it.
     pub source_label: String,
+    /// Who publishes that catalogue, when known (No-Intro, TOSEC, ...).
+    pub provider: Option<super::model::DatEcosystem>,
     pub status: CandidateNameStatus,
     pub source: CandidateSource,
     /// The hashes the audit compared: what a recheck must find again.
@@ -136,6 +139,7 @@ impl CandidateName {
         Self {
             name: name.into(),
             source_label: "Hasheous".to_string(),
+            provider: None,
             status: CandidateNameStatus::SuggestionOnly,
             source: CandidateSource::Hasheous,
             audited: LibraryItemHashes {
@@ -188,6 +192,9 @@ pub fn current_dat_names_for_items(
             // must read each of them, so a disc saved without per-file
             // hashes cannot be rechecked and is withheld on weak storage.
             let persisted = &identity.persisted;
+            let whole = persisted.archive_member.is_some() || !persisted.disc_members.is_empty();
+            let rom = persisted.canonical.canonical_rom_name.as_deref();
+            let name = super::release_names::file_stem_for(name.trim(), rom.filter(|_| !whole));
             let disc_tracks: Vec<DiscTrack> = persisted
                 .disc_members
                 .iter()
@@ -205,6 +212,7 @@ pub fn current_dat_names_for_items(
             let candidate = CandidateName {
                 name,
                 source_label: summary.source.source_name.clone(),
+                provider: summary.source.ecosystem,
                 status: freshness,
                 source: CandidateSource::Catalogue,
                 audited: persisted.audited_hashes.clone(),
@@ -566,6 +574,7 @@ mod candidate_name_tests {
             vec![CandidateName {
                 name: "Super Game (USA)".into(),
                 source_label: "Sony - PlayStation".into(),
+                provider: names(&fx, &configured("v1"))[0].provider,
                 status: CandidateNameStatus::Applicable,
                 source: CandidateSource::Catalogue,
                 audited: names(&fx, &configured("v1"))

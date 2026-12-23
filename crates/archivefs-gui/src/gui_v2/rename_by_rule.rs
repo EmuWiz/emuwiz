@@ -422,6 +422,7 @@ impl RuleState {
                             current: String::new(),
                             proposed: None,
                             candidates: Vec::new(),
+                            agreed: None,
                             preview: Err(format!("Could not open the library: {error}")),
                         })
                         .collect();
@@ -2191,6 +2192,7 @@ mod tests {
             title: format!("game {n}"),
             current: format!("game {n}.nes"),
             proposed: None,
+            agreed: (candidates.len() == 1).then(|| candidates[0].clone()),
             candidates,
             preview: Err("Not renamed in this synthetic list.".into()),
         }

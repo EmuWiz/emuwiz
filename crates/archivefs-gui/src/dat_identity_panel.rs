@@ -748,18 +748,33 @@ pub(crate) fn show_dat_identity_section(
             .iter()
             .filter_map(|summary| summary.canonical.canonical_dat_name.as_deref())
             .collect::<std::collections::BTreeSet<_>>();
-        // Verified by each of them, and named alike but for a release number.
-        let one_name = summaries.iter().all(|summary| {
-            summary.canonical.canonical_dat_name.is_none()
-                || matches!(
-                    summary.verification_state,
-                    DatVerificationState::VerifiedSingleMatch { .. }
-                )
-        }) && archivefs_core::dat::release_names::plain_name(
-            &names.iter().copied().collect::<Vec<_>>(),
-        )
-        .is_some();
-        if names.len() > 1 && !one_name {
+        // Each of them verified the file by its exact content, and their names
+        // are those of one release.
+        let every_one_verified = summaries.iter().all(|summary| {
+            summary.canonical.canonical_dat_name.is_some()
+                && summary.verification_state.exact_match()
+                && summary.provenance_freshness == DatProvenanceFreshness::Current
+        });
+        let compatible = names.iter().all(|a| {
+            let mut others = names.iter();
+            others.all(|b| archivefs_core::dat::release_names::compatible_release_names(a, b))
+        });
+        if every_one_verified && compatible {
+            widgets::status_badge(
+                ui,
+                &format!("Confirmed by {} catalogues", summaries.len()),
+                widgets::StatusTone::Success,
+            );
+            if names.len() > 1 {
+                ui.label("They write the game's name in their own way; it is the same release.");
+            }
+        } else if names.len() > 1
+            && !(compatible
+                && summaries.iter().all(|summary| {
+                    summary.canonical.canonical_dat_name.is_none()
+                        || summary.verification_state.exact_match()
+                }))
+        {
             widgets::status_badge(
                 ui,
                 "Needs review · conflicting DAT sources",
@@ -1225,6 +1240,12 @@ mod tests {
         second.canonical.canonical_dat_name = Some("z017 - MySims (World)".into());
         let (text, _) = render(Some("Some Game.zip"), &[first.clone(), second.clone()]);
         assert!(!text.contains("conflicting DAT sources"));
+        assert!(!text.contains("review each source"));
+        assert!(text.contains("Confirmed by 2 catalogues"));
+        second.canonical.canonical_dat_name = Some("MySims (2007)(EA)".into());
+        let (text, _) = render(Some("Some Game.zip"), &[first.clone(), second.clone()]);
+        assert!(text.contains("Confirmed by 2 catalogues"));
+        assert!(text.contains("the same release"));
 
         // One of them did not verify it.
         second.verification_state = DatVerificationState::Probable;
@@ -1242,7 +1263,8 @@ mod tests {
         second.source.source_name = "Redump".into();
 
         let (text, _) = render(Some("Some Game.zip"), &[first, second]);
-        assert!(text.contains("Multiple DAT sources"));
+        assert!(text.contains("Confirmed by 2 catalogues"));
+        assert!(!text.contains("DAT sources ·"));
         assert!(!text.contains("conflicting DAT sources"));
     }
 

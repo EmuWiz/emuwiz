@@ -72,10 +72,7 @@ pub struct PoolCatalogue {
     pub source_id: String,
     pub display_name: String,
     pub sha256: String,
-    /// How authoritative its names are for naming: 0 for the primary
-    /// providers (No-Intro, Redump), 1 for the others, 2 added when the list
-    /// is a variant (Flux, Bitstream, ...). Lower names the game when
-    /// catalogues name one exact file differently.
+    /// See [`super::release_names::naming_rank`].
     pub rank: u8,
     /// Lower-case file extensions of the entries the list holds.
     pub kinds: BTreeSet<String>,
@@ -1200,7 +1197,7 @@ fn catalogues_for(
             not_eligible.push((platform.to_string(), name, why));
             continue;
         }
-        let rank = naming_rank(resolved.ecosystem, &name);
+        let rank = super::release_names::naming_rank(resolved.ecosystem, &name);
         let kinds = rom_kinds(&resolved, platform);
         pool.push(PoolCatalogue {
             source_id,
@@ -1810,7 +1807,9 @@ const CATALOGUES_DISAGREE: &str = "The catalogues name it differently: ";
 const ONLY_CRC_MATCH: &str = "Only a CRC match; not verified";
 const NO_CATALOGUE_DEFINITIVE: &str =
     "No catalogue of the system could give a definitive result for it";
-const NO_USABLE_EVIDENCE: &str = "no usable content evidence";
+/// Reworded, too: 7z archives with a packed list of contents gave this answer
+/// before EmuWiz could read them, and are read once more.
+const NO_USABLE_EVIDENCE: &str = "it gave nothing to compare with";
 
 /// How long a game whose last check failed for a reason that can pass (a
 /// read error, storage, the file changing during the read, a catalogue that
@@ -2074,13 +2073,6 @@ pub(crate) fn no_catalogue_lists_kind(
         };
     }
     KINDS_NEEDING_THEIR_OWN_LIST.contains(&ext.as_str()) && !kinds.contains(&ext)
-}
-
-/// See [`PoolCatalogue::rank`].
-fn naming_rank(ecosystem: super::model::DatEcosystem, name: &str) -> u8 {
-    use super::model::DatEcosystem as E;
-    let base = u8::from(!matches!(ecosystem, E::NoIntro | E::Redump));
-    base + 2 * u8::from(name.contains('('))
 }
 
 /// When every catalogue that named the file matched it by SHA-1 or SHA-256 on

@@ -671,7 +671,10 @@ fn of_file(
         else {
             continue;
         };
-        if !names.contains(&name) {
+        // A list may put a release number in front of the name.
+        let known =
+            |one: &&str| *one == name || crate::dat::release_names::only_a_number_apart(one, name);
+        if !names.iter().any(known) {
             return Err(Unsettled::Doubt(format!(
                 "your library calls it {name}, which does not match its header ({})",
                 release.name

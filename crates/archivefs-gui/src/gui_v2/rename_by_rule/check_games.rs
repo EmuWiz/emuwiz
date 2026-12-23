@@ -521,6 +521,7 @@ mod tests {
             current: name.into(),
             proposed: None,
             candidates: Vec::new(),
+            agreed: None,
             preview: Err(NO_VERIFIED_NAME.into()),
         };
         let rows = vec![row("/g/a.gbc"), row("/g/b.gbc"), row("/g/c.gbc")];
