@@ -1006,11 +1006,15 @@ pub fn apply_game_rename_batch_in_group(
                 == crate::dat::rename_policy::NamePolicy::MayRename
         })
         .collect();
+    let previews_all = previews;
     let previews = allowed.as_slice();
     let Some(first) = previews.first() else {
+        let why = previews_all
+            .iter()
+            .find_map(|preview| crate::dat::rename_policy::keeps_its_name(&preview.source))
+            .unwrap_or(crate::dat::rename_policy::KEEPS_ITS_NAME_WHY);
         return Err(format!(
-            "{kept} game(s) are 7z or RAR archives: {}. Nothing was changed.",
-            crate::dat::rename_policy::KEEPS_ITS_NAME_WHY
+            "{kept} game(s) keep their file name: {why}. Nothing was changed."
         ));
     };
     let mut plan = first.plan.clone();

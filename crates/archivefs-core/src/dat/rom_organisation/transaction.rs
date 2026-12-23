@@ -18,7 +18,7 @@
 //! filesystem the mutation is refused before anything happens.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use crate::safe_read::TrustedRoots;
@@ -314,6 +314,32 @@ pub fn build_organisation_transaction(
 /// nothing has been changed or journalled at that point.
 pub const BUILD_CANCELLED: &str = "the apply was cancelled before any file was changed";
 
+/// Whether this plan entry would give a 7z or RAR (by name or by content) another
+/// file name: such an entry is never part of a built transaction.
+fn entry_keeps_its_name(entry: &OrganisationPlanEntry) -> bool {
+    entry.destination_path.file_name() != entry.source_path.file_name()
+        && crate::dat::rename_policy::name_policy(&entry.source_path)
+            == crate::dat::rename_policy::NamePolicy::KeepsItsName
+}
+
+/// The approved games of `plan` that keep their file name because they are a 7z
+/// or RAR (decided as at Apply: by name and content). They are not in the
+/// transaction, and nothing that follows a rename (saves, playlists) may move.
+pub fn kept_file_names(
+    plan: &OrganisationPlan,
+    approved_sources: &BTreeSet<String>,
+) -> Vec<PathBuf> {
+    plan.entries
+        .iter()
+        .filter(|entry| entry.status == OrganisationStatus::Suggested)
+        .filter(|entry| {
+            approved_sources.contains(&entry.source_path.to_string_lossy().into_owned())
+        })
+        .filter(|entry| entry_keeps_its_name(entry))
+        .map(|entry| entry.source_path.clone())
+        .collect()
+}
+
 /// [`build_organisation_transaction`], checking `cancel` before each file it
 /// reads, so cancelling Apply during its (possibly rate-limited) read of every
 /// approved file takes effect at the next file, not after the last one.
@@ -348,10 +374,7 @@ pub fn build_organisation_transaction_cancellable(
         // Forward renames only (never undo or recovery): an old preview or a
         // saved approval renames no 7z or RAR, by name or by content. The
         // other files of the batch go through.
-        if entry.destination_path.file_name() != entry.source_path.file_name()
-            && crate::dat::rename_policy::name_policy(&entry.source_path)
-                == crate::dat::rename_policy::NamePolicy::KeepsItsName
-        {
+        if entry_keeps_its_name(entry) {
             continue;
         }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {

@@ -24,6 +24,8 @@ pub const APPLY_CHUNK: usize = 250;
 
 /// The result of a game whose batch the person stopped before it began.
 const NOT_STARTED: &str = "Stopped before this batch; left as it was.";
+/// A 7z or RAR found at Apply (by name or content): never renamed.
+const KEPT_NAME: &str = "Kept its file name (7z and RAR archives are never renamed).";
 
 /// The journalled transactions of `ids`, as they are now.
 fn journals_of(
@@ -530,6 +532,20 @@ impl RuleState {
                             }
                             continue;
                         }
+                        // 7z and RAR archives keep their file names: named, never
+                        // counted as renamed, and the rest of the batch goes on.
+                        let (kept, batch): (Vec<_>, Vec<_>) = batch.iter().partition(|preview| {
+                            archivefs_core::dat::rename_policy::name_policy(&preview.source)
+                                == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
+                        });
+                        for preview in &kept {
+                            done.push((preview.source.clone(), Err(KEPT_NAME.to_string())));
+                        }
+                        if batch.is_empty() {
+                            continue;
+                        }
+                        let batch: Vec<_> = batch.into_iter().cloned().collect();
+                        let batch = batch.as_slice();
                         let refs: Vec<_> = batch.iter().collect();
                         let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
                         let group = (steps > 1).then(|| {
@@ -736,6 +752,7 @@ impl RuleState {
         self.last_paths = renamed.clone();
         let mut done_counts =
             archivefs_core::dat::rom_organisation::game_rename::RenameCounts::default();
+        let mut kept_files = 0usize;
         let mut not_started_files = 0usize;
         let mut not_started_games = 0usize;
         let mut failed: Vec<String> = Vec::new();
@@ -749,6 +766,7 @@ impl RuleState {
                     done_counts.sheets += counts.sheets;
                     done_counts.folders += counts.folders;
                 }
+                Err(why) if why == KEPT_NAME => kept_files += 1,
                 Err(why) if why == NOT_STARTED => {
                     not_started_games += 1;
                     not_started_files += counts.files().max(1);
@@ -759,6 +777,17 @@ impl RuleState {
         self.apply_ended = (!failed.is_empty() || done.is_empty(), not_started_games > 0);
         let mut message =
             apply_message(&done_counts, not_started_games, not_started_files, &failed);
+        if kept_files > 0 {
+            message = if done_counts.games == 0 {
+                format!(
+                    "{kept_files} kept their file name (7z and RAR archives are never renamed); nothing was renamed."
+                )
+            } else {
+                format!(
+                    "{message} {kept_files} kept their file name (7z and RAR archives are never renamed)."
+                )
+            };
+        }
         if let Some(line) = self.apply_follow.get() {
             message = format!("{message} {line}");
         }

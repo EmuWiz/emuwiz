@@ -123,8 +123,23 @@ pub fn name_policy(path: &Path) -> NamePolicy {
 /// [`name_policy`] as the words a refusal carries, `None` when the file may be renamed.
 #[must_use]
 pub fn keeps_its_name(path: &Path) -> Option<&'static str> {
-    (name_policy(path) == NamePolicy::KeepsItsName).then_some(KEEPS_ITS_NAME_WHY)
+    if name_policy(path) != NamePolicy::KeepsItsName {
+        return None;
+    }
+    // A ".zip" that cannot be read is not called a 7z: its own reason.
+    if !name_says_7z_or_rar(
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default(),
+    ) && std::fs::File::open(path).is_err()
+    {
+        return Some(UNREADABLE_WHY);
+    }
+    Some(KEEPS_ITS_NAME_WHY)
 }
+
+/// Why a file that cannot be opened is left alone.
+pub const UNREADABLE_WHY: &str = "this file cannot be read right now, so EmuWiz cannot tell what kind of archive it is and leaves its name alone";
 
 #[cfg(test)]
 mod tests {

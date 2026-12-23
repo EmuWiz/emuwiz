@@ -1225,6 +1225,9 @@ impl RomOrganisationPageState {
             return;
         }
         let mut approved = self.approved.clone();
+        // 7z and RAR archives keep their file names: named here, never counted
+        // as renamed, and nothing that follows a rename (saves) moves for them.
+        let kept = archivefs_core::dat::rom_organisation::kept_file_names(plan, &approved);
         // Each game's RetroArch saves are renamed with it, in this same
         // journalled transaction, so one Undo puts everything back.
         let saves = match bulk_guard::bulk_save_entries(&database, plan, &approved, &save_locations)
@@ -1294,6 +1297,13 @@ impl RomOrganisationPageState {
             &database,
         );
         self.record_apply_result(result, transaction);
+        if !kept.is_empty() {
+            let line = kept_names_line(&kept);
+            self.result_message = Some(match self.result_message.take() {
+                Some(message) => format!("{message} {line}"),
+                None => line,
+            });
+        }
     }
 
     /// Records one Apply outcome: complete only for a fully resolved batch,
@@ -2600,6 +2610,28 @@ pub(crate) fn undo_availability(status: OrganisationStatus) -> &'static str {
         | OrganisationStatus::Blocked
         | OrganisationStatus::Unsupported => "Undo: not needed, this file will not be changed",
     }
+}
+
+/// "2 kept their file name" for the 7z and RAR archives of a batch, which are
+/// never renamed (only their library titles can change).
+fn kept_names_line(kept: &[std::path::PathBuf]) -> String {
+    let names: Vec<String> = kept
+        .iter()
+        .take(3)
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    let more = kept.len().saturating_sub(names.len());
+    format!(
+        "{} kept their file name (7z and RAR archives are never renamed): {}{}.",
+        kept.len(),
+        names.join(", "),
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+    )
 }
 
 /// A file name that is itself an archive (a nested container).
@@ -5795,7 +5827,7 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| n.contains("RomM suggests"))
         );
-        // A 7z keeps its name; RomM is its fallback as before.
+        // A 7z keeps its name, whatever the catalogue or RomM say.
         let seven = Path::new("/roms/amiga/lemmings.7z");
         let choice = choose_name(member(), None, seven);
         assert_eq!((choice.name, choice.source), (None, NameSource::Original));
@@ -5803,13 +5835,13 @@ mod tests {
             choice
                 .note
                 .as_deref()
-                .is_some_and(|n| n.contains("file inside this archive"))
+                .is_some_and(|n| n.contains("the file keeps its name"))
         );
         assert!(choice.skipped_archive);
         let with_romm = choose_name(member(), Some("Lemmings.7z".into()), seven);
         assert_eq!(
-            (with_romm.name.as_deref(), with_romm.source),
-            (Some("Lemmings.7z"), NameSource::Romm)
+            (with_romm.name, with_romm.source),
+            (None, NameSource::Original)
         );
         // Even an inner .zip never renames the outer .zip.
         let inner_zip = V::Usable {

@@ -251,6 +251,30 @@ fn quarantine_destination_is_deterministic_and_preserves_the_basename() {
     );
 }
 
+#[test]
+fn a_7z_or_rar_keeps_its_exact_name_inside_a_checksum_folder() {
+    let fx = Fixture::new();
+    for name in ["Game One.7z", "Game One.rar"] {
+        let survivor = write(fx.root(), &format!("a/{name}"), b"payload");
+        let redundant = write(fx.root(), &format!("b/{name}"), b"payload");
+        let mut cache = DuplicateHashCache::new();
+        let proof = prove_duplicate_content(&redundant, &survivor, &mut cache, &fx.trusted(), None)
+            .unwrap();
+        let destination = quarantine_destination(fx.root(), &proof, &redundant).unwrap();
+        assert_eq!(
+            destination.file_name().unwrap().to_string_lossy(),
+            name,
+            "the exact file name stays: {destination:?}"
+        );
+        let quarantine = fx.root().join(QUARANTINE_DIRECTORY_NAME);
+        assert_eq!(
+            destination.parent().unwrap().parent().unwrap().parent(),
+            Some(quarantine.as_path()),
+            "bucket/<checksum>/<name>: {destination:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // build_quarantine_transaction: live re-proof
 // ---------------------------------------------------------------------------

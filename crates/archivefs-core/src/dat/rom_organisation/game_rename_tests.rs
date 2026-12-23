@@ -3609,7 +3609,10 @@ fn a_7z_under_another_name_is_refused_when_applying_and_nothing_moves() {
         Ok(_) => panic!("a 7z must keep its file name"),
         Err(error) => error,
     };
-    assert!(error.contains("7z or RAR"), "{error}");
+    assert!(
+        error.contains(crate::dat::rename_policy::KEEPS_ITS_NAME_WHY),
+        "{error}"
+    );
     assert!(lib.game.exists());
     assert!(!lib.root.join("nes").join("New Name (USA).nes").exists());
 }
