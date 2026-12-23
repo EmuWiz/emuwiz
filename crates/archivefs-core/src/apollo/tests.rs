@@ -647,7 +647,7 @@ mod retroarch {
     }
 
     #[test]
-    fn a_settings_file_changed_meanwhile_wins_and_nothing_is_written() {
+    fn a_setting_changed_meanwhile_wins_and_the_value_from_play_is_kept_aside() {
         use crate::launch::cheat_runtime_retroarch::settings_writeback::write_back;
         let temp = tempfile::tempdir().unwrap();
         let play = Play::new(temp.path(), "true", "audio_volume = \"0.0\"\n");
@@ -667,10 +667,18 @@ mod retroarch {
         let outcome = write_back(&pending.writeback);
         assert!(matches!(
             outcome,
-            crate::launch::cheat_runtime_retroarch::settings_writeback::Writeback::NotSaved(_)
+            crate::launch::cheat_runtime_retroarch::settings_writeback::Writeback::KeptAside { .. }
         ));
         let real = std::fs::read_to_string(&play.config).unwrap();
         assert_eq!(config_value(&real, "audio_volume"), Some("3.0"));
+        // The value from play waits for the player's choice, beside the
+        // backups and inside this test's folder.
+        assert!(pending.writeback.kept_dir.starts_with(temp.path()));
+        let kept = crate::launch::cheat_runtime_retroarch::settings_writeback::kept_aside::list(
+            &pending.writeback.kept_dir,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].settings, vec!["audio_volume".to_string()]);
         pending.discard();
     }
 }

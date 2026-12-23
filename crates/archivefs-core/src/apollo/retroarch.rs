@@ -457,6 +457,13 @@ fn prepare_copy(
             home: std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .filter(|home| home.is_absolute()),
+            // Beside the backups (EmuWiz's data folder), where Home offers
+            // the player's choice.
+            kept_dir: backup_dir
+                .parent()
+                .unwrap_or(backup_dir)
+                .join(settings_writeback::kept_aside::KEPT_DIR),
+            game: "this game".into(),
         },
         scratch_dir,
     })
