@@ -1085,13 +1085,11 @@ pub fn which_xemu_question_for(programs: &[PathBuf], flatpak: bool) -> String {
     let mut found: Vec<Startable> = programs
         .iter()
         .map(|program| Startable {
-            profile_id: String::new(),
             executable: program.clone(),
         })
         .collect();
     if flatpak {
         found.push(Startable {
-            profile_id: String::new(),
             executable: "/usr/bin/flatpak".into(),
         });
     }
@@ -1133,7 +1131,6 @@ fn ask_text(found: &[Startable]) -> String {
 }
 
 struct Startable {
-    profile_id: String,
     executable: PathBuf,
 }
 

@@ -20,7 +20,7 @@ use super::super::verified_builds::installed_flatpak_commit;
 use super::super::xemu_backend::RETAIL_RAM;
 use super::{APP_ID, QemuImg, SILENT, XemuEmulator, XemuFiles, XemuFlatpak};
 use crate::patch_manager::{
-    XemuExecutable, XemuGameRequest, XemuInstallationType, XemuProfile, XemuProfileDiscoveryRoots,
+    XemuGameRequest, XemuInstallationType, XemuProfile, XemuProfileDiscoveryRoots,
     XemuSystemFileKind, discover_xemu_profiles, inspect_xemu_game,
 };
 
@@ -135,6 +135,9 @@ fn session_copy(
 /// The program for the player's own xemu: the one chosen in EmuWiz, else the
 /// only one there is. Two that share one settings file are never told apart
 /// by a guess (`xemu-kvm` beside the ordinary `xemu`).
+#[cfg(test)]
+use crate::patch_manager::XemuExecutable;
+
 #[cfg(test)]
 fn program(profile: &XemuProfile) -> Result<PathBuf, String> {
     let chosen = |e: &&XemuExecutable| e.installation_type == XemuInstallationType::Explicit;

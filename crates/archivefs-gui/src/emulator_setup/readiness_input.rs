@@ -130,6 +130,7 @@ fn xemu_gone_remembered_holds(
 
 /// The xemu setups Play may use, and which one it takes when the player has
 /// saved none: the chosen program's, or else the only one there is.
+#[cfg(test)]
 fn xemu_profile_inputs(
     roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
     chosen: Option<&std::path::Path>,
