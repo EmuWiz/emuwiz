@@ -36,6 +36,12 @@ pub struct XemuStart {
     pub test_display: bool,
     /// The player's xemu settings file, when not the one EmuWiz finds.
     pub config: Option<PathBuf>,
+    /// The older xemu program setting: a choice when none is saved, so a
+    /// session names the same program as Play (the owner's xemu-kvm beside
+    /// another xemu in one settings folder).
+    pub program_setting: Option<PathBuf>,
+    /// EmuWiz-managed xemu programs: candidates, never a choice.
+    pub managed: Vec<PathBuf>,
 }
 
 fn refusal(reason: impl Into<String>) -> StartFailure {
@@ -179,9 +185,19 @@ pub fn start_for_player(
                  make sure xemu is running the same game. Nothing was started",
             )
         })?;
-    let roots = XemuProfileDiscoveryRoots::from_environment().map_err(|_| {
+    let mut roots = XemuProfileDiscoveryRoots::from_environment().map_err(|_| {
         refusal("EmuWiz could not work out where xemu keeps its settings on this computer")
     })?;
+    // The same decision as Play: the saved choice (read by the roots), else
+    // the older program setting; a managed copy is one more candidate.
+    if crate::emulator_install_choice::get("xemu").is_none()
+        && crate::emulator_install_choice::choices_unreadable().is_none()
+    {
+        match &options.program_setting {
+            Some(program) => roots.explicit_executables = vec![program.clone()],
+            None => roots.candidate_executables = options.managed.clone(),
+        }
+    }
     let chosen = session_copy(
         crate::launch::play_installation::xemu_chosen_copy(&roots),
         || discover_xemu_profiles(&roots).profiles,
@@ -427,5 +443,57 @@ mod tests {
     fn the_emulator_can_be_handed_to_another_thread() {
         fn is_send<T: Send>() {}
         is_send::<XemuEmulator>();
+    }
+
+    /// Owner's setup: one xemu settings folder, two programs (xemu-kvm beside
+    /// another xemu), only the older program setting. Cheat Finder and Play
+    /// name the same program (reviewer A, L1).
+    #[test]
+    fn with_one_folder_and_two_programs_a_session_and_play_name_the_older_setting() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::emulator_install_choice::set_in_memory_for_test("xemu", None);
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let folder = home.join(".local/share/xemu/xemu");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("xemu.toml"), b"[sys]\n").unwrap();
+        let mut programs = Vec::new();
+        for relative in ["Applications/xemu-kvm", ".local/bin/xemu"] {
+            let path = home.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            programs.push(path);
+        }
+        let roots = |setting: Option<PathBuf>| XemuProfileDiscoveryRoots {
+            home: home.clone(),
+            xdg_config_home: home.join(".config"),
+            xdg_data_home: home.join(".local/share"),
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: setting.into_iter().collect(),
+            candidate_executables: Vec::new(),
+            once: None,
+            known_version_outputs: Default::default(),
+            appimage_directory: None,
+            path_override: Some(Vec::new()),
+        };
+        // Nothing set: two programs share the folder; no guess.
+        let profile = discover_xemu_profiles(&roots(None))
+            .profiles
+            .into_iter()
+            .find(|p| p.eligible)
+            .unwrap();
+        assert!(program(&profile).is_err(), "two programs, nothing set");
+        // The older setting names xemu-kvm: the session's program.
+        let kvm = programs[0].clone();
+        let set = roots(Some(kvm.clone()));
+        let chosen = crate::launch::play_installation::xemu_chosen_copy(&set)
+            .expect("a set program is a choice")
+            .unwrap();
+        assert_eq!(program(&chosen).unwrap(), kvm);
+        // Play names the same program.
+        let (_, play) = crate::launch::xemu_for_disc(&set, None).unwrap();
+        assert_eq!(play, kvm);
     }
 }

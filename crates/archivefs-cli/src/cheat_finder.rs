@@ -569,6 +569,8 @@ pub fn run(args: Vec<String>) -> Outcome {
                 blind,
                 test_display: standalone.test_display,
                 config: standalone.xemu_config.clone(),
+                program_setting: None,
+                managed: Vec::new(),
             },
         );
         return match run {

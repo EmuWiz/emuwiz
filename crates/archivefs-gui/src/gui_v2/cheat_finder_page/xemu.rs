@@ -324,6 +324,8 @@ impl XemuStandalone {
             blind: false,
             test_display,
             config: self.chosen_config(),
+            program_setting: None,
+            managed: Vec::new(),
         }
     }
 }
