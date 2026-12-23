@@ -118,7 +118,7 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
     match cause {
         Cause::InspectionIncomplete => (
             "Rescan to finish checking this game",
-            "The last scan could not finish reading this game's file, so what EmuWiz saved about it may be out of date. Nothing about the game or its file was changed.",
+            archivefs_core::launch::INSPECTION_INCOMPLETE_REASON,
             Some(ReadinessAction::CheckGamesFolder),
         ),
         Cause::ArcadeCheckDidNotFinish => (
@@ -435,6 +435,13 @@ const AMIBERRY_OWN_REASON: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+const WHDLOAD_HELPER_MISSING: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "An Amiga file this game needs is missing",
+    why: "WHDLoad games need a small Amiga program and an Amiga Kickstart that the emulator has to have. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::RecheckReadiness),
+};
+
 const CHOSEN_COPY_GONE: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "The emulator copy you chose can't be found",
@@ -536,6 +543,7 @@ const AMIBERRY_REFUSES_FILE: Wording = Wording {
 fn own_refusal(blocker: &LaunchBlocker, adapter: Option<&str>) -> Option<(Wording, String)> {
     let wording = match blocker.kind {
         LaunchBlockerKind::MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
+        LaunchBlockerKind::WhdloadHelperMissing => WHDLOAD_HELPER_MISSING,
         LaunchBlockerKind::AmiberryContentFormatUnsupported if adapter == Some("amiberry") => {
             AMIBERRY_REFUSES_FILE
         }

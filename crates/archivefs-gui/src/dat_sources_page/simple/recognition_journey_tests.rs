@@ -676,6 +676,64 @@ fn one_guided_step_checks_assigns_arcade_and_keeps_the_result() {
     );
 }
 
+/// Identify Games and the Sources page ask without the catalogues page ever
+/// being drawn. Files of a list this long are looked at beside the window.
+#[test]
+fn a_long_list_tells_other_pages_the_same() {
+    use super::super::ArcadeSetupState;
+    let dir = tempfile::tempdir().unwrap();
+    let config = mame_setup(dir.path());
+    let mut state = page(dir.path());
+    state.apply(DatSourcesPageAction::SetUpArcadeVerification);
+    finish(&mut state);
+    let (mut registry, _) =
+        DatSourceRegistry::from_config(&load_dat_sources_config_from(&config).unwrap());
+    for number in 0..200 {
+        let path = dir.path().join(format!("{number}.dat"));
+        std::fs::write(&path, dat("Nintendo - Game Boy")).unwrap();
+        let name = number.to_string();
+        registry
+            .add(DatSourceEntry::new(
+                name.clone(),
+                name,
+                path,
+                DatSourceKind::File,
+            ))
+            .unwrap();
+    }
+    assert_eq!(registry.entries().len(), 201);
+    save_dat_sources_config_to(&config, &registry.to_config()).unwrap();
+
+    let mut state = page(dir.path());
+    let arcade = |state: &DatSourcesPageState| super::super::arcade_setup_state(&state.view());
+    let settle = |state: &mut DatSourcesPageState| {
+        let begun = std::time::Instant::now();
+        loop {
+            state.poll();
+            if !state.file_looks.is_looking() && !state.is_busy() {
+                break;
+            }
+            assert!(begun.elapsed().as_secs() < 30, "never settled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    assert_eq!(arcade(&state), ArcadeSetupState::Ready, "not looked at yet");
+    settle(&mut state);
+    assert_eq!(arcade(&state), ArcadeSetupState::Ready);
+
+    // The file is another one than was checked.
+    std::fs::write(dir.path().join("mame.dat"), "something else").unwrap();
+    let begun = std::time::Instant::now();
+    while arcade(&state) == ArcadeSetupState::Ready {
+        assert!(begun.elapsed().as_secs() < 30, "never noticed");
+        settle(&mut state);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let view = state.view();
+    let mame = view.rows.iter().find(|row| row.id == "mame-1").unwrap();
+    assert!(mame.health_stale, "the Sources page says stale validation");
+}
+
 #[test]
 fn without_any_mame_catalogue_the_state_says_so() {
     let dir = tempfile::tempdir().unwrap();

@@ -675,6 +675,9 @@ fn process_error(error: ProcessError) -> RarError {
         ProcessError::OutputLimitExceeded { limit } => RarError::ProcessOutputLimit { limit },
         ProcessError::InvalidLimits => RarError::InvalidProcessLimits,
         ProcessError::Sink { detail } => RarError::Io { detail },
+        ProcessError::Cancelled => RarError::Io {
+            detail: "stopped on request".to_string(),
+        },
         ProcessError::CleanupFailure { detail } => RarError::CleanupFailure { detail },
     }
 }
@@ -1205,7 +1208,7 @@ impl RarArchiveSource {
         let session = provider.open(path, open_timeout).map_err(rar_open_error)?;
         if session.members.len() > limits.max_members {
             return Err(ArchiveMemberSourceError::RefusedLimits {
-                reason: "member count",
+                reason: super::limits::MEMBER_COUNT,
             });
         }
         Ok(Self {

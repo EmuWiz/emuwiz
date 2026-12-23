@@ -47,6 +47,12 @@ impl ConfiguredCatalogue {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread built a list of the installed catalogues.
+    pub(super) static LISTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Ambiguous IDs (including collisions between stores) are withheld, never
 /// resolved by map insertion order. Disabled and missing sources are absent.
 pub fn configured_catalogues(
@@ -63,6 +69,8 @@ pub fn configured_catalogues_among(
     inputs: CatalogueInventoryInputs<'_>,
     wanted: Option<&HashSet<String>>,
 ) -> HashMap<String, ConfiguredCatalogue> {
+    #[cfg(test)]
+    LISTS_BUILT.with(|built| built.set(built.get() + 1));
     let is_wanted = |id: &str| wanted.is_none_or(|wanted| wanted.contains(id));
     let mut rows = HashMap::new();
     let mut seen = HashSet::new();
@@ -218,14 +226,37 @@ pub fn resolve_configured_catalogue(
     source_id: &str,
     inputs: CatalogueInventoryInputs<'_>,
 ) -> Result<super::catalogue_selection::ResolvedCatalogue, String> {
-    resolve_configured_catalogue_in(&configured_catalogues(inputs), source_id, inputs)
+    resolve_row(&configured_catalogues(inputs), source_id, inputs)
 }
 
 /// [`resolve_configured_catalogue`] against an already computed set of
-/// configured catalogues. Building that set hashes every installed catalogue
-/// file, so a run that looks up many catalogues builds it once and passes it
-/// here; the answer is the same as long as `rows` came from the same `inputs`.
+/// configured catalogues. Building that set opens and checks every installed
+/// catalogue file, so a run that looks up many catalogues builds it once and
+/// passes it here. A catalogue whose file is no longer the one `rows` was
+/// built from (an update arrived meanwhile) is looked up afresh, as if no list
+/// had been passed; [`same_catalogues`] tells the caller its list is old.
 pub fn resolve_configured_catalogue_in(
+    rows: &HashMap<String, ConfiguredCatalogue>,
+    source_id: &str,
+    inputs: CatalogueInventoryInputs<'_>,
+) -> Result<super::catalogue_selection::ResolvedCatalogue, String> {
+    let resolved = resolve_row(rows, source_id, inputs);
+    // Looked at after reading, so a file replaced before or during it is seen.
+    let as_listed = resolved.is_ok()
+        && rows.get(source_id).is_some_and(|row| {
+            row.sha256.as_ref().is_none_or(|listed| {
+                bounded_sha256(&row.path, inputs.limits.max_file_size)
+                    .is_ok_and(|now| now == *listed)
+            })
+        });
+    if as_listed {
+        resolved
+    } else {
+        resolve_configured_catalogue(source_id, inputs)
+    }
+}
+
+fn resolve_row(
     rows: &HashMap<String, ConfiguredCatalogue>,
     source_id: &str,
     inputs: CatalogueInventoryInputs<'_>,
@@ -234,4 +265,19 @@ pub fn resolve_configured_catalogue_in(
         "the catalogue is disabled, removed, unavailable or ambiguous".to_string()
     })?;
     resolve_catalogue(&row.reference, inputs).map_err(|error| error.to_string())
+}
+
+/// Whether two lists of the installed catalogues name the same files with the
+/// same contents. A run that built one at its start compares it with a new one
+/// at its end, to notice an update that arrived meanwhile.
+pub fn same_catalogues(
+    one: &HashMap<String, ConfiguredCatalogue>,
+    other: &HashMap<String, ConfiguredCatalogue>,
+) -> bool {
+    one.len() == other.len()
+        && one.iter().all(|(id, row)| {
+            other
+                .get(id)
+                .is_some_and(|now| now.sha256 == row.sha256 && now.path == row.path)
+        })
 }
