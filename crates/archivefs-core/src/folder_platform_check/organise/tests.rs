@@ -3089,3 +3089,85 @@ fn the_undo_of_the_splitting_operation_discloses_its_whole_batch() {
         }
     }
 }
+
+/// Organise holds back a game whose new place is a name an Undo that did
+/// not finish still needs, with the reason; the other games still move, and
+/// that Undo then goes through.
+#[test]
+fn organise_holds_a_game_on_a_name_an_unfinished_undo_needs() {
+    use crate::dat::rom_organisation::game_rename::{
+        ApprovalSurface, RetroArchSaveLocations, apply_game_rename, approve_preview,
+        preview_game_rename, undo_rename_by_id,
+    };
+    let folder = crate::platform::canonical_layout_folder("NES").unwrap();
+    let held_name = format!("{}/Dat Game.zip", folder.display());
+    let mut lib = library(&["snes/Dat Game.zip", "snes/Homebrew.zip", held_name.as_str()]);
+    let s = |f: &str| lib.root.join(f);
+    // An earlier rename of the file at that name, whose Undo did not finish.
+    let earlier = s(&held_name);
+    let id = lib
+        .db
+        .find_archive_id_by_absolute_path(&earlier)
+        .unwrap()
+        .unwrap();
+    lib.db.set_manual_platform(id, "nes").unwrap();
+    let none = RetroArchSaveLocations::default();
+    let preview = preview_game_rename(&lib.db, &earlier, "Placeholder", 1, &none).unwrap();
+    let approval = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
+    let renamed = preview.destination.clone();
+    let rename = apply_game_rename(
+        &preview,
+        &approval,
+        &lib.db,
+        &lib.journal,
+        &AtomicBool::new(false),
+        &none,
+    )
+    .unwrap()
+    .transaction
+    .transaction_id;
+    let away = lib.root.parent().unwrap().join("away.zip");
+    std::fs::rename(&renamed, &away).unwrap();
+    let _ = undo_rename_by_id(&lib.journal, &rename, &AtomicBool::new(false));
+    assert!(!earlier.exists());
+
+    let findings = [
+        finding(&s("snes/Dat Game.zip"), Tier::Confirmed, "NES"),
+        finding(&s("snes/Homebrew.zip"), Tier::Confirmed, "NES"),
+    ];
+    let refs: Vec<&Finding> = findings.iter().collect();
+    let mut plans = plan_organisation(&refs, &[], std::slice::from_ref(&lib.root), 1);
+    prepare(&mut plans[0], &lib.db).unwrap();
+    let approved = approve_all(&plans[0]);
+    let outcome = apply(
+        &plans[0],
+        &approved,
+        &lib.db,
+        &lib.journal,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let held = outcome
+        .transaction
+        .entries
+        .iter()
+        .find(|e| e.source_path == s("snes/Dat Game.zip"))
+        .unwrap();
+    assert_eq!(
+        held.state,
+        crate::dat::rename_apply::model::EntryState::Skipped
+    );
+    assert!(
+        held.failure_reason
+            .as_deref()
+            .unwrap()
+            .contains("is the old name")
+    );
+    assert!(s("snes/Dat Game.zip").exists() && !earlier.exists());
+    assert!(lib.root.join(&folder).join("Homebrew.zip").exists());
+
+    // The earlier Undo goes through once its file is back.
+    std::fs::rename(&away, &renamed).unwrap();
+    undo_rename_by_id(&lib.journal, &rename, &AtomicBool::new(false)).unwrap();
+    assert!(earlier.exists());
+}
