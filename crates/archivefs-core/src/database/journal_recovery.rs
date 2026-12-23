@@ -1403,9 +1403,13 @@ thread_local! {
     pub(super) static UNDO_STOP: std::cell::Cell<Option<UndoStop>> =
         const { std::cell::Cell::new(None) };
     /// Test-only: what another program does to the library at that point.
-    pub(super) static UNDO_OUTSIDER: std::cell::Cell<Option<(UndoStop, fn(&Path))>> =
+    pub(super) static UNDO_OUTSIDER: std::cell::Cell<Option<Outsider>> =
         const { std::cell::Cell::new(None) };
 }
+
+/// When another program comes, and what it does to the library.
+#[cfg(test)]
+pub(super) type Outsider = (UndoStop, fn(&Path));
 
 /// The points at which an undo can be cut off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
