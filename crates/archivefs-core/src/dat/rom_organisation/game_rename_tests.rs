@@ -3724,7 +3724,10 @@ fn a_changed_save_on_an_unproven_drive_keeps_the_game() {
     for held in [&outlook.held, &held] {
         let why = &held[0].reason;
         assert!(why.contains("whether this is the same drive"), "{why}");
-        assert!(!why.contains("rename the game again"), "{why}");
+        // By hand only when it is the same drive: a copy's save must stay.
+        let by_hand = "If it is the same drive and you played since, rename the game again";
+        assert!(why.contains(by_hand), "{why}");
+        assert_eq!(why.matches("rename the game again").count(), 1, "{why}");
     }
     assert_eq!(std::fs::read(&save).unwrap(), b"an older copy");
     assert!(!lib.game.exists() && !other.path().join("Zelda.srm").exists());
@@ -3752,6 +3755,72 @@ fn the_preview_holds_a_game_without_saves_on_an_unproven_drive() {
     let id = tx.transaction_id.clone();
     super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap_err();
     assert!(!lib.game.exists());
+}
+
+/// Reviewer C L1: a game without saves whose own file changed, is gone or is
+/// a copy is not promised its old name: the preview and Undo say the same.
+#[test]
+fn the_preview_holds_a_game_without_saves_whose_file_is_another() {
+    for case in ["changed", "gone", "a copy"] {
+        let lib = Lib::new("Quest.nes", Some("nes"));
+        let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+        let tx = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+            .unwrap()
+            .transaction;
+        let renamed = tx.entries[0].destination_path.clone();
+        let aside = lib.temp.path().join("aside");
+        match case {
+            "changed" => std::fs::write(&renamed, b"patched since, longer").unwrap(),
+            "gone" => std::fs::rename(&renamed, &aside).unwrap(),
+            _ => {
+                std::fs::rename(&renamed, &aside).unwrap();
+                std::fs::copy(&aside, &renamed).unwrap();
+            }
+        }
+        let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+        assert!(outlook.games.is_empty(), "{case}: {:?}", outlook.games);
+        assert_eq!(outlook.held.len(), 1, "{case}");
+        let id = tx.transaction_id.clone();
+        super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap_err();
+        assert!(!lib.game.exists(), "{case}");
+    }
+}
+
+/// A set of a playlist and two cue sheets with one disc's save changed on a
+/// drive that nothing proves: every file and every save stays.
+#[test]
+fn a_disc_set_stays_whole_with_a_changed_save_on_an_unproven_drive() {
+    use crate::dat::rename_apply::drive_number::testing::record_another_number;
+    let mut lib = Lib::new("other.nes", Some("nes"));
+    let m3u = multi_disc_set(&mut lib);
+    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let locations = saves_in(other.path());
+    for save in ["Final (Disc 1).srm", "Final (Disc 2).srm"] {
+        std::fs::write(other.path().join(save), b"save").unwrap();
+    }
+    let preview = preview_disc_set_rename(&lib.db, &m3u, "Final Fantasy", 1, &locations).unwrap();
+    let mut tx = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &locations)
+        .unwrap()
+        .transaction;
+    for entry in &mut tx.entries {
+        if entry.unknown.contains_key(SAVE_ENTRY_KEY) {
+            record_another_number(entry, 1 << 40);
+        }
+    }
+    crate::dat::rename_apply::write_journal(&lib.journal(), &tx).unwrap();
+    std::fs::write(
+        other.path().join("Final Fantasy (Disc 2).srm"),
+        b"an older copy",
+    )
+    .unwrap();
+    let dir = lib.root.join("nes");
+    let (games, saves) = (snapshot(&dir), snapshot(other.path()));
+    let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+    assert!(outlook.games.is_empty(), "{:?}", outlook.games);
+    let id = tx.transaction_id.clone();
+    super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap_err();
+    assert_eq!(snapshot(&dir), games);
+    assert_eq!(snapshot(other.path()), saves);
 }
 
 /// The same for a set of a playlist and two cue sheets: every name, every
@@ -5113,6 +5182,35 @@ fn a_set_moved_by_folder_check_takes_the_save_of_a_disc_played_directly() {
         "every file of the set stays: {kept:?}"
     );
     assert!(found.carry.is_empty());
+
+    // Reviewer C B1a: an earlier Undo stopped halfway after recording Disc
+    // 1's save (Applied in the journal, the set not back). Disc 2 is played
+    // since and another save lies at its old place: the set is held, and
+    // Disc 1's recorded save stays with it (it never goes back alone).
+    std::fs::remove_file(old.join("Game (Disc 1).srm")).unwrap();
+    let mut halfway = transaction.clone();
+    halfway.entries.push(
+        serde_json::from_value(serde_json::json!({
+            "source_path": old.join("Game (Disc 1).srm"),
+            "destination_path": new.join("Game (Disc 1).srm"),
+            "original_basename": "Game (Disc 1).srm",
+            "proposed_basename": "Game (Disc 1).srm",
+            "identity": crate::dat::rename_apply::identity::capture_identity(&new.join("Game (Disc 1).srm")).unwrap(),
+            "state": "applied",
+            crate::database::organisation_paths::SAVE_KEY: {"game": old.join("Game (Disc 1).cue")},
+        }))
+        .unwrap(),
+    );
+    std::fs::write(new.join("Game (Disc 2).srm"), b"played disc 2").unwrap();
+    std::fs::write(old.join("Game (Disc 2).srm"), b"another save").unwrap();
+    let found = super::game_rename::first_save_on_undo(&halfway, &none()).unwrap();
+    assert_eq!(found.held.len(), 1, "{:?}", found.held);
+    assert!(
+        found.keep.contains(&new.join("Game (Disc 1).srm")),
+        "Disc 1's recorded save stays with its set: {:?}",
+        found.keep
+    );
+    assert!(every.iter().all(|path| found.keep.contains(path)));
 }
 
 /// Reviewer C R1: a held 7z is not told to rename the game again (a 7z or

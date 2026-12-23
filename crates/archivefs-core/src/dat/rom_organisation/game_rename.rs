@@ -622,33 +622,42 @@ pub fn undo_save_outlook(
     // As Undo itself begins: with the numbers the drives have now.
     #[cfg(unix)]
     let transaction = &*crate::dat::rename_apply::with_numbers_now(transaction);
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut found = first_save_on_undo(transaction, &live_save_locations())?;
-    // A game on a drive that nothing proves is refused by the Undo itself.
-    #[cfg(unix)]
+    // A game whose own file is no longer the recorded one is refused by the
+    // Undo itself; one without saves was not looked at above.
     for entry in transaction.entries.iter().filter(|e| is_game_entry(e)) {
-        let unproven = game_group(&transaction.entries, entry)
-            .into_iter()
-            .filter(|member| {
-                matches!(
-                    member.state,
-                    EntryState::Applied | EntryState::RollbackFailed
-                ) && !member.unknown.contains_key(SAVE_ENTRY_KEY)
-            })
-            .find_map(crate::dat::rename_apply::unproven_drive);
-        if let Some(why) = unproven
-            && !found.keep.contains(&entry.destination_path)
-        {
-            let game = file_name_of(&entry.destination_path);
-            hold_game(
-                &mut found,
-                &transaction.entries,
-                entry,
-                format!(
-                    "{game} keeps its new name or place: {why}. Nothing is changed for it, and this stays in History."
-                ),
-            );
+        if found.keep.contains(&entry.destination_path) {
+            continue;
         }
+        let group = game_group(&transaction.entries, entry);
+        let differs = group.iter().find(|member| {
+            matches!(
+                member.state,
+                EntryState::Applied | EntryState::RollbackFailed
+            ) && !member.unknown.contains_key(SAVE_ENTRY_KEY)
+                && !crate::dat::rename_apply::rollback::looks_unchanged(member)
+        });
+        let Some(member) = differs else { continue };
+        #[cfg(unix)]
+        let unproven = crate::dat::rename_apply::unproven_drive(member);
+        #[cfg(not(unix))]
+        let unproven: Option<&str> = None;
+        let name = file_name_of(&member.destination_path);
+        let why = match unproven {
+            Some(why) => format!("{why}."),
+            None if std::fs::symlink_metadata(&member.destination_path).is_err() => format!(
+                "{name} is not where the rename left it. If its drive is not connected, connect it and press Undo again."
+            ),
+            None => format!(
+                "{name} has changed since the rename, so Undo leaves it as it is. {}",
+                hand_rename_advice(&group)
+            ),
+        };
+        let game = file_name_of(&entry.destination_path);
+        let reason = format!(
+            "{game} keeps its new name or place: {why} Nothing is changed for it, and this stays in History."
+        );
+        hold_game(&mut found, &transaction.entries, entry, reason);
     }
     // Saves made since, and saves renamed with the game that playing has
     // changed: both go back with it.
@@ -735,13 +744,11 @@ pub(crate) fn first_save_on_undo(
     let mut index = SaveSearchIndex::default();
     let mut libraries: std::collections::BTreeMap<PathBuf, Option<crate::Database>> =
         Default::default();
-    // Every file saves can be named after, a disc of a set moved by Folder
-    // platform check included; only a real track (named by a cue or gdi) is
-    // left out. is_game_entry is for counting games, not for this search.
+    // Every file saves can be named after, each disc of a set moved by
+    // Folder platform check included (a track finds no save; the group keeps
+    // the set together). is_game_entry is for counting games, not for this.
     for entry in applied.iter().filter(|entry| {
-        !entry.unknown.contains_key(SAVE_KEY)
-            && can_own_saves(&transaction.entries, entry)
-            && !is_sheet_track(&transaction.entries, entry)
+        !entry.unknown.contains_key(SAVE_KEY) && can_own_saves(&transaction.entries, entry)
     }) {
         // Already held with its group (another disc of the same set).
         if out.keep.contains(&entry.destination_path) {
@@ -881,41 +888,30 @@ fn can_own_saves(
     })
 }
 
-/// Whether `entry` is a track a cue or gdi of the same rename in its folder
-/// names (read where the sheet is now). An unreadable sheet names nothing, so
-/// the file is searched (a search finds nothing for a real track).
-fn is_sheet_track(
-    entries: &[crate::dat::rename_apply::model::TransactionEntry],
-    entry: &crate::dat::rename_apply::model::TransactionEntry,
-) -> bool {
-    use super::disc_sets::{SheetKind, read_references, sheet_kind};
-    if sheet_kind(&entry.source_path).is_some() {
-        return false;
+/// What a held game can do now. A 7z or RAR (by its name or its first
+/// bytes) is never renamed by hand, so it is told that Undo stays available;
+/// any other game can be given its old name by renaming it again.
+pub(crate) fn hand_rename_advice(
+    group: &[&crate::dat::rename_apply::model::TransactionEntry],
+) -> &'static str {
+    let archive = group.iter().any(|member| {
+        !member.unknown.contains_key(SAVE_ENTRY_KEY)
+            && (member
+                .destination_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(crate::dat::rename_policy::name_says_7z_or_rar)
+                || crate::dat::rename_policy::content_says_7z_or_rar(&member.destination_path))
+    });
+    if archive {
+        UNDO_STAYS_AVAILABLE
+    } else {
+        "To give it its old name now, rename the game again; its saves go with it."
     }
-    let names = [&entry.original_basename, &entry.proposed_basename];
-    entries.iter().any(|sheet| {
-        let Some(kind @ (SheetKind::Cue | SheetKind::Gdi)) = sheet_kind(&sheet.source_path) else {
-            return false;
-        };
-        if sheet.source_path.parent() != entry.source_path.parent() {
-            return false;
-        }
-        let at = if sheet.destination_path.exists() {
-            &sheet.destination_path
-        } else {
-            &sheet.source_path
-        };
-        read_references(at, kind)
-            .unwrap_or_default()
-            .iter()
-            .any(|reference| {
-                Path::new(reference)
-                    .file_name()
-                    .map(|name| name.to_string_lossy())
-                    .is_some_and(|name| names.iter().any(|own| own.eq_ignore_ascii_case(&name)))
-            })
-    })
 }
+
+/// The advice for a held 7z or RAR (never renamed by hand).
+pub(crate) const UNDO_STAYS_AVAILABLE: &str = "Undo stays available for it in History: press Undo again once this is resolved. (A 7z or RAR file keeps its name, so it cannot be renamed back by hand.)";
 
 /// The game a save entry was renamed with (or carried back with).
 fn save_game_of(entry: &crate::dat::rename_apply::model::TransactionEntry) -> Option<&Path> {
@@ -959,12 +955,23 @@ pub(crate) fn game_group<'a>(
         .chain([entry.source_path.as_path()])
         .chain(companion_lead)
         .collect();
+    // Every member first (each companion of the lead or of a disc), then the
+    // saves of ANY member, so a save recorded for one disc stays with its set.
+    let members: std::collections::BTreeSet<&Path> = entries
+        .iter()
+        .filter(|other| {
+            !other.unknown.contains_key(SAVE_ENTRY_KEY)
+                && (games.contains(other.source_path.as_path())
+                    || companion_of(other).is_some_and(|lead| games.contains(lead)))
+        })
+        .map(|other| other.source_path.as_path())
+        .chain(games.iter().copied())
+        .collect();
     entries
         .iter()
         .filter(|other| {
-            games.contains(other.source_path.as_path())
-                || companion_of(other).is_some_and(|lead| games.contains(lead))
-                || save_game_of(other).is_some_and(|game| games.contains(game))
+            members.contains(other.source_path.as_path())
+                || save_game_of(other).is_some_and(|game| members.contains(game))
         })
         .collect()
 }
@@ -999,20 +1006,12 @@ fn changed_saves(
         return Ok(Vec::new());
     }
     let game = file_name_of(&entry.destination_path);
-    // A 7z or RAR is never renamed by hand, so it is not advised.
-    let keeps_its_name = group.iter().any(|member| {
-        !member.unknown.contains_key(SAVE_ENTRY_KEY)
-            && crate::dat::rename_policy::name_policy(&member.destination_path)
-                == crate::dat::rename_policy::NamePolicy::KeepsItsName
-    });
-    let advice = if keeps_its_name {
-        "Undo stays available for it in History: press Undo again once this is resolved. (A 7z or RAR file keeps its name, so it cannot be renamed back by hand.)"
-    } else {
-        "To give it its old name now, rename the game again; its saves go with it."
-    };
+    // Worked out only when the game is really held.
+    let advice = || hand_rename_advice(&group);
     let kept = |why: String| {
         Kept::from(format!(
-            "{game} keeps its new name or place with its saves: {why} Nothing was changed for it, and this stays in History. {advice}"
+            "{game} keeps its new name or place with its saves: {why} Nothing was changed for it, and this stays in History. {}",
+            advice()
         ))
     };
     let mut changed = Vec::new();
@@ -1057,8 +1056,14 @@ fn changed_saves(
                 &current,
             )
         {
+            let by_hand = match advice() {
+                UNDO_STAYS_AVAILABLE => UNDO_STAYS_AVAILABLE,
+                _ => {
+                    "If it is the same drive and you played since, rename the game again to give it its old name; its saves go with it."
+                }
+            };
             return Err(Kept::from(format!(
-                "{game} keeps its new name or place with its saves: {name} is on a drive that has another number than at the rename, and it has changed since, so EmuWiz cannot tell whether this is the same drive. If another drive is connected there, connect the right one and press Undo again. Nothing was changed for it, and this stays in History."
+                "{game} keeps its new name or place with its saves: {name} is on a drive that has another number than at the rename, and it has changed since, so EmuWiz cannot tell whether this is the same drive. If another drive is connected there, connect the right one and press Undo again. {by_hand} Nothing was changed for it, and this stays in History."
             )));
         }
         changed.push((member, current));
@@ -1073,7 +1078,8 @@ fn changed_saves(
         .join(", ");
     let played = |why: String| {
         Kept::from(format!(
-            "{game} keeps its new name or place: {why} Its save ({names}) changed since the rename (it was played) and stays with it; nothing is overwritten, and this stays in History. {advice}"
+            "{game} keeps its new name or place: {why} Its save ({names}) changed since the rename (it was played) and stays with it; nothing is overwritten, and this stays in History. {}",
+            advice()
         ))
     };
     if locations.retroarch_running {

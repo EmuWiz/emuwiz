@@ -399,21 +399,23 @@ pub(crate) fn disc_sets_to_keep_by_metadata(
 ) -> std::collections::BTreeMap<String, String> {
     #[cfg(unix)]
     let transaction = &*super::drive_number::with_numbers_now(transaction);
-    disc_sets_to_keep_by(transaction, |entry| {
-        std::fs::symlink_metadata(&entry.destination_path).is_ok_and(|now| {
-            let known = &entry.identity;
-            #[cfg(unix)]
-            let same = {
-                use std::os::unix::fs::MetadataExt;
-                now.ino() == known.ino
-                    && now.dev() == known.dev
-                    && now.mtime() == known.modified_unix
-            };
-            #[cfg(not(unix))]
-            let same = true;
-            same && now.is_file() && now.len() == known.size_bytes
-        }) || sheet_holds_recorded_text(entry)
-    })
+    disc_sets_to_keep_by(transaction, looks_unchanged)
+}
+
+/// Whether the moved file of `entry` still looks like the recorded one, from
+/// metadata only.
+pub(crate) fn looks_unchanged(entry: &super::model::TransactionEntry) -> bool {
+    std::fs::symlink_metadata(&entry.destination_path).is_ok_and(|now| {
+        let known = &entry.identity;
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            now.ino() == known.ino && now.dev() == known.dev && now.mtime() == known.modified_unix
+        };
+        #[cfg(not(unix))]
+        let same = true;
+        same && now.is_file() && now.len() == known.size_bytes
+    }) || sheet_holds_recorded_text(entry)
 }
 
 fn disc_sets_to_keep_by(

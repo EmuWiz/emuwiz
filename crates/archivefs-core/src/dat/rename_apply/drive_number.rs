@@ -33,14 +33,15 @@ pub(crate) const UNPROVEN: &str = drive_unproven!("");
 /// Why the file at `path` is left where it is, and what can be done. A 7z or
 /// RAR file is never renamed by hand, so that is not advised.
 pub(crate) fn unproven(path: &std::path::Path) -> &'static str {
-    use crate::dat::rename_policy::{NamePolicy, name_policy};
-    match name_policy(path) {
-        NamePolicy::KeepsItsName => {
-            drive_unproven!("A 7z or RAR file keeps its name, so it cannot be renamed back by hand")
-        }
-        NamePolicy::MayRename => {
-            drive_unproven!("To go back to the old name, rename it again")
-        }
+    use crate::dat::rename_policy::{content_says_7z_or_rar, name_says_7z_or_rar};
+    let by_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(name_says_7z_or_rar);
+    if by_name || content_says_7z_or_rar(path) {
+        drive_unproven!("A 7z or RAR file keeps its name, so it cannot be renamed back by hand")
+    } else {
+        drive_unproven!("To go back to the old name, rename it again")
     }
 }
 
