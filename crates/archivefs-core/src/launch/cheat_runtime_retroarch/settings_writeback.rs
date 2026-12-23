@@ -317,6 +317,16 @@ pub(crate) fn lock_settings_file(data_dir: &Path, real: &Path) -> Result<Setting
 /// closed, and no RetroArch is open on the person's own settings). Running
 /// it again after it finished changes nothing.
 pub fn write_back(w: &SettingsWriteback) -> Writeback {
+    write_back_checked(w, &|| Ok(()))
+}
+
+/// [`write_back`], with a check made again once the lock is held: the lock
+/// can wait for another pass, and RetroArch may have been opened meanwhile.
+/// `Err(why)`: nothing is written.
+pub fn write_back_checked(
+    w: &SettingsWriteback,
+    still_safe: &dyn Fn() -> Result<(), String>,
+) -> Writeback {
     let Some(data_dir) = w.kept_dir.parent() else {
         return Writeback::NotSaved("EmuWiz's data folder could not be found".into());
     };
@@ -324,6 +334,9 @@ pub fn write_back(w: &SettingsWriteback) -> Writeback {
         Ok(lock) => lock,
         Err(why) => return Writeback::NotSaved(why),
     };
+    if let Err(why) = still_safe() {
+        return Writeback::NotSaved(why);
+    }
     write_back_locked(w)
 }
 

@@ -2183,7 +2183,9 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
         self.run_checks(false);
         if let Some(step) = self.after_exit.take() {
             let said = step();
-            self.receipt.note(said);
+            if !said.is_empty() {
+                self.receipt.note(said);
+            }
         }
         match self.workspace.take() {
             None => {

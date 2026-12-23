@@ -61,6 +61,9 @@ pub struct KeptRecord {
     pub keys: Vec<KeptValue>,
     #[serde(default)]
     pub choice: Option<KeptChoice>,
+    /// When the choice was made (an older record has none).
+    #[serde(default)]
+    pub chosen_unix: Option<u64>,
 }
 
 /// What a surface shows: never a value.
@@ -71,6 +74,8 @@ pub struct KeptSummary {
     pub settings: Vec<String>,
     pub created_unix: u64,
     pub choice: Option<KeptChoice>,
+    /// When the choice was made.
+    pub chosen_unix: Option<u64>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -135,6 +140,7 @@ pub(super) fn keep_aside(w: &SettingsWriteback, kept: Vec<KeptValue>) -> Result<
         created_unix: now_unix(),
         keys: kept,
         choice: None,
+        chosen_unix: None,
     };
     let bytes = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
     let secs = record.created_unix;
@@ -191,6 +197,7 @@ pub fn list(dir: &Path) -> Vec<KeptSummary> {
             settings: record.keys.into_iter().map(|k| k.key).collect(),
             created_unix: record.created_unix,
             choice: record.choice,
+            chosen_unix: record.chosen_unix,
             file,
         })
         .collect();
@@ -215,12 +222,16 @@ pub fn use_the_games(
     backup_dir: &Path,
     own_settings_free: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
+    let first = read_record(file)?;
+    // The lock first, then the record is read again under it: another
+    // window may have chosen while this one waited, and what this one backs
+    // up must be the file as it is now.
+    let _lock = lock_for(file, &first.settings_file)?;
     let mut record = read_record(file)?;
     if record.choice.is_some() {
         return Err("a choice was already made for these settings".into());
     }
     own_settings_free(&record.settings_file)?;
-    let _lock = lock_for(file, &record.settings_file)?;
     let real_bytes = read_regular(&record.settings_file)?;
     let real = String::from_utf8(real_bytes.clone())
         .map_err(|_| "your settings file is not text".to_string())?;
@@ -241,6 +252,7 @@ pub fn use_the_games(
             backup.display()
         ));
     }
+    record.chosen_unix = Some(now_unix());
     record.choice = Some(KeptChoice::UsedTheGames {
         backup,
         written_sha256: hex(text.as_bytes()),
@@ -254,6 +266,7 @@ pub fn keep_the_current(file: &Path) -> Result<(), String> {
     if record.choice.is_some() {
         return Err("a choice was already made for these settings".into());
     }
+    record.chosen_unix = Some(now_unix());
     record.choice = Some(KeptChoice::KeptTheCurrent);
     save_record(file, &record)
 }
@@ -266,6 +279,9 @@ pub fn undo(
     backup_dir: &Path,
     own_settings_free: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
+    let first = read_record(file)?;
+    let _lock = lock_for(file, &first.settings_file)?;
+    // Read again under the lock (another window may have undone it).
     let mut record = read_record(file)?;
     match record.choice.clone() {
         None => return Err("there is nothing to undo".into()),
@@ -275,7 +291,6 @@ pub fn undo(
             written_sha256,
         }) => {
             own_settings_free(&record.settings_file)?;
-            let _lock = lock_for(file, &record.settings_file)?;
             let now = read_regular(&record.settings_file)?;
             if hex(&now) != written_sha256 {
                 return Err(
@@ -293,5 +308,6 @@ pub fn undo(
         }
     }
     record.choice = None;
+    record.chosen_unix = None;
     save_record(file, &record)
 }

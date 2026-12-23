@@ -1,4 +1,4 @@
-use super::super::{kept_aside, lock_settings_file};
+use super::super::{kept_aside, lock_settings_file, write_back, write_back_checked};
 use super::*;
 use crate::launch::cheat_runtime::{
     MARKER_SCHEMA_VERSION, MarkerState, WORKSPACE_MARKER_NAME, WorkspaceMarker, start_ticks,
@@ -682,4 +682,49 @@ fn nothing_changed_has_its_own_words_and_the_launch_copy_goes_once_settled() {
     );
     assert!(!r[0].words().contains("were saved"));
     assert!(!l.root.join(AT_LAUNCH_FILE).exists());
+}
+
+/// The check made again once the lock is held: RetroArch opened while the
+/// pass waited, so nothing is written.
+#[test]
+fn a_write_is_refused_when_the_recheck_under_the_lock_fails() {
+    let d = tempfile::tempdir().unwrap();
+    let (_, _, w) = style_launch(d.path(), "r2");
+    fs::write(&w.copy, REAL.replace("\"false\"", "\"true\"")).unwrap();
+    let outcome = write_back_checked(&w, &|| Err("RetroArch is open again".into()));
+    assert!(matches!(outcome, Writeback::NotSaved(_)), "{outcome:?}");
+    assert_eq!(fs::read_to_string(&w.real).unwrap(), REAL);
+}
+
+/// Two windows choosing "Use the values" for the same kept settings: the
+/// second reads the record again under the lock and is told a choice was
+/// made; its backup is never the already changed file.
+#[test]
+fn a_second_window_cannot_choose_again_or_back_up_the_changed_file() {
+    let d = tempfile::tempdir().unwrap();
+    let (_, _, w) = style_launch(d.path(), "r1");
+    let kept = kept_aside::keep_aside(
+        &w,
+        vec![kept_aside::KeptValue {
+            key: "video_fullscreen".into(),
+            value_from_game: "true".into(),
+            value_at_launch: "false".into(),
+        }],
+    )
+    .unwrap();
+    let backups = d.path().join("data/backups");
+    kept_aside::use_the_games(&kept, &backups, &free).unwrap();
+    let after_first = fs::read_to_string(&w.real).unwrap();
+    assert!(after_first.contains("video_fullscreen = \"true\""));
+    let second = kept_aside::use_the_games(&kept, &backups, &free);
+    assert!(second.is_err(), "the second window must not choose again");
+    assert_eq!(fs::read_to_string(&w.real).unwrap(), after_first);
+    // One backup only: the file as it was before the first choice.
+    assert_eq!(fs::read_dir(&backups).unwrap().count(), 1);
+    kept_aside::undo(&kept, &backups, &free).unwrap();
+    assert_eq!(fs::read_to_string(&w.real).unwrap(), REAL);
+    assert!(kept_aside::undo(&kept, &backups, &free).is_err());
+    // The time of a choice is kept for the page (not the time it was kept).
+    let listed = kept_aside::list(&w.kept_dir);
+    assert!(listed[0].chosen_unix.is_none());
 }

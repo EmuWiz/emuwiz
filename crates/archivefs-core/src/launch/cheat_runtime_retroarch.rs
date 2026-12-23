@@ -1120,6 +1120,10 @@ pub fn launch_prepared_command(
             command
         },
         |command| {
+            // A start that fails anywhere (journal, options copy, hand-off)
+            // never ran RetroArch: its settings part is cleared before the
+            // runtime's own clean-up looks at the launch.
+            let mut never_started = Some(StartFailed(launch_root.clone()));
             let guarded = command.snapshot_evidence.is_some();
             let verify = || {
                 if guarded {
@@ -1150,7 +1154,7 @@ pub fn launch_prepared_command(
                 }
                 _ => live.is_some(),
             };
-            match cheat_run_attestation(
+            let started = match cheat_run_attestation(
                 &command.arguments,
                 &launch_root,
                 &request.selected_content_path,
@@ -1175,39 +1179,97 @@ pub fn launch_prepared_command(
                         process
                     })
                 }
+            };
+            if started.is_ok() {
+                never_started = None;
             }
-            .map_err(|e| format!("{e:?}"))
+            drop(never_started);
+            started.map_err(|e| format!("{e:?}"))
         },
     );
-    if let Some(w) = writeback {
-        let launch_roots = super::retroarch_resource_projection::approved_retroarch_launch_roots();
+    // The settings step (the check for a RetroArch on the player's own
+    // settings, the lock wait and the disk work) runs on the "has it
+    // closed" worker, once RetroArch is proven closed and before the
+    // clean-up; the window thread only reads what was said. The step is
+    // never run on the window thread: the process scan refuses there.
+    let said_slot: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
+    let settings_step: Option<std::sync::Arc<dyn Fn() + Send + Sync>> =
+        writeback.map(|w| -> std::sync::Arc<dyn Fn() + Send + Sync> {
+            let launch_roots =
+                super::retroarch_resource_projection::approved_retroarch_launch_roots();
+            let said_slot = said_slot.clone();
+            let program = program.clone();
+            let done = std::sync::atomic::AtomicBool::new(false);
+            std::sync::Arc::new(move || {
+                use settings_writeback::{Writeback, pending::finish_in_session};
+                if done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let words = {
+                    // Never written while a RetroArch may be open on the
+                    // player's own settings: left in the journal for the
+                    // next look instead.
+                    let own_free = || {
+                        crate::cheat_finder::running_guard::retroarch_on_own_settings(
+                            &w.real,
+                            &launch_roots,
+                        )
+                    };
+                    let launch_closed = || {
+                        crate::save_snapshots::tree_restore::safety::EmulatorQuiescence::Closed
+                            == crate::cheat_finder::running_guard::launch_retroarch_running_now(
+                                &w.launch_root,
+                                program.as_deref(),
+                                launched_at,
+                            )
+                            .state
+                    };
+                    let recheck = || {
+                        if !launch_closed() {
+                            return Err("RetroArch from this game is open again".to_string());
+                        }
+                        own_free()
+                    };
+                    match own_free() {
+                        Err(why) => {
+                            finish_in_session(
+                                &w.launch_root,
+                                None,
+                                Some(&format!("{why}; they are saved after it closes")),
+                            );
+                            format!(
+                                "Settings changed during play are not saved yet: {why}. EmuWiz \
+                                 keeps them and saves them after it closes, also after EmuWiz is \
+                                 restarted."
+                            )
+                        }
+                        Ok(()) => {
+                            let outcome = settings_writeback::write_back_checked(&w, &recheck);
+                            finish_in_session(&w.launch_root, Some(&outcome), None);
+                            match outcome {
+                                Writeback::NotSaved(_) => format!(
+                                    "{} EmuWiz keeps them and tries again, also after it is \
+                                     restarted.",
+                                    outcome.words()
+                                ),
+                                _ => outcome.words(),
+                            }
+                        }
+                    }
+                };
+                if let Ok(mut slot) = said_slot.lock() {
+                    *slot = Some(words);
+                }
+            })
+        });
+    if settings_step.is_some() {
+        let said_slot = said_slot.clone();
         session.after_exit(move || {
-            use settings_writeback::{Writeback, pending::finish_in_session, write_back};
-            // Never written while a RetroArch may be open on the player's own
-            // settings: left in the journal for the next look instead.
-            if let Err(why) = crate::cheat_finder::running_guard::retroarch_on_own_settings(
-                &w.real,
-                &launch_roots,
-            ) {
-                finish_in_session(
-                    &w.launch_root,
-                    None,
-                    Some(&format!("{why}; they are saved after it closes")),
-                );
-                return format!(
-                    "Settings changed during play are not saved yet: {why}. EmuWiz keeps them \
-                     and saves them after it closes, also after EmuWiz is restarted."
-                );
-            }
-            let outcome = write_back(&w);
-            finish_in_session(&w.launch_root, Some(&outcome), None);
-            match outcome {
-                Writeback::NotSaved(_) => format!(
-                    "{} EmuWiz keeps them and tries again, also after it is restarted.",
-                    outcome.words()
-                ),
-                _ => outcome.words(),
-            }
+            said_slot
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .unwrap_or_default()
         });
     }
     // The watched child can be a launcher (the AppImage runtime) that ends
@@ -1216,13 +1278,19 @@ pub fn launch_prepared_command(
     // launch's folder is running (one the player opened separately does not
     // count).
     session.wait_until_emulator_closed(move || {
-        retroarch_closed_check(
+        let state = retroarch_closed_check(
             crate::cheat_finder::running_guard::launch_retroarch_running_now(
                 &workspace,
                 program.as_deref(),
                 launched_at,
             ),
-        )
+        );
+        if matches!(state, EmulatorClosedCheck::Closed)
+            && let Some(step) = &settings_step
+        {
+            step();
+        }
+        state
     });
     // A folder the game writes in the scratch system folder is kept; copy it
     // to EmuWiz's data folder (EMUWIZ_DATA_HOME in scratch profiles) so it
@@ -1269,6 +1337,15 @@ pub fn launch_prepared_command(
                 receipt: Box::new(session.receipt().clone()),
             })
         }
+    }
+}
+
+/// Dropped while a launch's start failed: clears its waiting settings.
+struct StartFailed(PathBuf);
+
+impl Drop for StartFailed {
+    fn drop(&mut self) {
+        settings_writeback::pending::discard_cheat_settings(&self.0);
     }
 }
 

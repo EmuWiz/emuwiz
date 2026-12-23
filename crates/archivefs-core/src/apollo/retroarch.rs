@@ -607,7 +607,24 @@ impl PendingStyleWriteback {
                 )
                 .is_ok()
             {
-                let result = settings_writeback::write_back(&self.writeback);
+                // Checked again once the lock is held (it may have waited).
+                let recheck = || {
+                    let still_closed = launch_retroarch_running_now(
+                        &self.scratch_dir,
+                        self.program.as_deref(),
+                        self.launched_at,
+                    )
+                    .state
+                        == EmulatorQuiescence::Closed;
+                    if !still_closed {
+                        return Err("RetroArch is open again".to_string());
+                    }
+                    retroarch_on_own_settings(
+                        &self.writeback.real,
+                        std::slice::from_ref(&self.scratch_dir),
+                    )
+                };
+                let result = settings_writeback::write_back_checked(&self.writeback, &recheck);
                 log::info!("APOLLO: {}", result.words());
                 if !matches!(result, settings_writeback::Writeback::NotSaved(_)) {
                     self.cleanup();

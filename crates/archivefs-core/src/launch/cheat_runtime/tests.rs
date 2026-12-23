@@ -2191,6 +2191,63 @@ fn the_write_back_and_clean_up_wait_while_retroarch_still_runs() {
     assert!(receipt.notes.iter().any(|n| n == "written back"));
 }
 
+/// The window thread polls the session to its end; the process scan and the
+/// settings step run on the "has it closed" worker, never on that thread
+/// (the scan refuses there, and a refusal would leave the launch uncleaned).
+#[test]
+fn an_ordinary_launch_ends_cleanly_when_polled_on_the_window_thread() {
+    use crate::launch::cheat_runtime_retroarch::retroarch_closed_check;
+    use std::sync::atomic::AtomicBool;
+    let td = tempfile::TempDir::new().unwrap();
+    let env = Env {
+        base: td.path().join("w"),
+        roots: CheatRuntimeRoots {
+            approved_root: td.path().join("w").join("approved"),
+        },
+    };
+    fs::create_dir_all(&env.base).unwrap();
+    let proc_root = td.path().join("proc");
+    fake_proc(&proc_root, &[("900100", "bash", "/bin/bash")]);
+    let built = build(&env, "window");
+    let workspace = env.root_for("window");
+    let fake = Fake::new();
+    let (mut session, _, _) = run(&env, &built, &binding(), &fake);
+    let said: Arc<Mutex<Option<String>>> = Arc::default();
+    let worker_ran = Arc::new(AtomicBool::new(false));
+    let (slot, ran) = (said.clone(), worker_ran.clone());
+    let scanned = proc_root.clone();
+    let watched = workspace.clone();
+    session.wait_until_emulator_closed(move || {
+        // On the worker: the scan is allowed here.
+        let state = retroarch_closed_check(
+            crate::cheat_finder::running_guard::launch_retroarch_running_in(
+                &scanned, &watched, None, None,
+            ),
+        );
+        if matches!(state, EmulatorClosedCheck::Closed) {
+            *slot.lock().unwrap() = Some("settings saved".into());
+            ran.store(true, Ordering::SeqCst);
+        }
+        state
+    });
+    let slot = said.clone();
+    session.after_exit(move || slot.lock().unwrap().take().unwrap_or_default());
+    session.closed_check.as_mut().unwrap().every = std::time::Duration::ZERO;
+    // This thread is the window thread from here on.
+    crate::memory_card_inventory::restore_guard::mark_window_thread();
+    fake.exit_with(true);
+    let receipt = finish(&mut session);
+    assert!(worker_ran.load(Ordering::SeqCst));
+    assert_eq!(receipt.cleanup, CleanupOutcome::Completed);
+    assert!(receipt.notes.iter().any(|n| n == "settings saved"));
+    assert!(!env.root_for("window").exists(), "nothing left behind");
+    assert!(
+        !receipt.notes.iter().any(|n| n.contains("report it")),
+        "{:?}",
+        receipt.notes
+    );
+}
+
 #[test]
 fn only_a_retroarch_using_this_launchs_folder_is_waited_for() {
     use crate::cheat_finder::running_guard::launch_retroarch_running_in;

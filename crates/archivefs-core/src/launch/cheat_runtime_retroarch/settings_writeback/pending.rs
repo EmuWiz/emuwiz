@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{SettingsWriteback, Writeback, read_regular, write_back};
+use super::{SettingsWriteback, Writeback, read_regular, write_back_checked};
 use crate::cheat_finder::running_guard::{
     LaunchMoment, boot_id, launch_retroarch_running_now, retroarch_on_own_settings,
 };
@@ -602,7 +602,15 @@ pub(crate) fn resume_with(
             drop(hold);
             match recorded {
                 Err(error) => {
+                    // Not recorded as finished: it is looked at again, and
+                    // said as waiting meanwhile, never as saved over and over.
                     log::warn!("RetroArch settings: the journal could not be updated: {error}");
+                    return item(
+                        WaitingState::Waiting,
+                        Some("the result could not be recorded yet; EmuWiz tries again".into()),
+                        kept,
+                        true,
+                    );
                 }
                 Ok(()) if state != WaitingState::Waiting => place.finished(&root),
                 Ok(()) => {}
@@ -646,7 +654,13 @@ pub(crate) fn resume_with(
             kept_dir: part.kept_dir.clone(),
             game: part.game.clone(),
         };
-        let outcome = write_back(&w);
+        // Checked again with the lock held (it may have waited): RetroArch
+        // from this launch, or the player's own, may be open by now.
+        let recheck = || {
+            closed(&part).map_err(str::to_string)?;
+            own_settings_free(&part.real)
+        };
+        let outcome = write_back_checked(&w, &recheck);
         let (state, reason, kept) = state_of(&outcome);
         out.push(finish(hold, state, reason, kept));
     }

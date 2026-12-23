@@ -290,7 +290,9 @@ impl WaitingSettings {
             .kept
             .iter()
             .filter(|kept| {
-                kept.choice.is_none() || now.saturating_sub(kept.created_unix) < SETTLED_STAYS
+                kept.choice.is_none()
+                    || now.saturating_sub(kept.chosen_unix.unwrap_or(kept.created_unix))
+                        < SETTLED_STAYS
             })
             .cloned()
             .collect();
