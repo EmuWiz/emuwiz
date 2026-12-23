@@ -764,8 +764,54 @@ fn load_journal(path: &Path) -> Result<UpdateJournal, UpdateExecutionError> {
             "record exceeds size limit".into(),
         ));
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|e| UpdateExecutionError::Record(format!("{} is corrupt: {e}", path.display())))
+    let mut journal: UpdateJournal = serde_json::from_slice(&bytes)
+        .map_err(|e| UpdateExecutionError::Record(format!("{} is corrupt: {e}", path.display())))?;
+    align_devices(&mut journal);
+    Ok(journal)
+}
+
+/// A disk's device number can change with a restart; its own identity does
+/// not. When the folder is provably the same storage (`same_storage`: same
+/// folder, same filesystem type and non-zero filesystem id), the recorded
+/// device number is replaced by today's one, in the recorded bindings and in
+/// the file identities that were taken on that device. Nowhere else is an
+/// identity accepted with a different device, and every program is still
+/// checked by its hash.
+fn align_devices(journal: &mut UpdateJournal) {
+    let mut moved: Vec<(u64, u64)> = Vec::new();
+    if let (Some(recorded), Some(now)) = (
+        journal.target_parent_binding.clone(),
+        journal
+            .target_path
+            .parent()
+            .and_then(crate::catalogue_health::SourceRootBinding::inspect),
+    ) && recorded.device != now.device
+        && recorded.same_storage(&now)
+    {
+        moved.push((recorded.device, now.device));
+        journal.target_parent_binding = Some(now);
+    }
+    if let (Some(recorded), Some(now)) = (
+        journal.root_binding.clone(),
+        journal
+            .rollback_path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(crate::catalogue_health::SourceRootBinding::inspect),
+    ) && recorded.device != now.device
+        && recorded.same_storage(&now)
+    {
+        moved.push((recorded.device, now.device));
+        journal.root_binding = Some(now);
+    }
+    for identity in [&mut journal.original_identity, &mut journal.staged_identity]
+        .into_iter()
+        .flatten()
+    {
+        if let Some((_, now)) = moved.iter().find(|(old, _)| *old == identity.device) {
+            identity.device = *now;
+        }
+    }
 }
 fn acquire_lock(
     _directory: &Path,

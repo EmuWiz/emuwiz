@@ -353,7 +353,8 @@ impl EmulatorInventoryPageState {
         match roots {
             Ok(roots) => {
                 let inventory = emulator_inventory::discover_installed_emulators_read_only();
-                self.records = discover_records(&inventory, &roots);
+                let records = discover_records(&inventory, &roots);
+                self.set_records(records);
             }
             Err(e) => {
                 self.error = Some(format!("Update recovery discovery needs review: {e}"));
@@ -452,7 +453,12 @@ impl EmulatorInventoryPageState {
         }
         let backend = self.backend();
         let tracked = self.blue.tracked.clone();
-        let root = review.installation.installation_root.clone();
+        // The record lives beside the REAL file (a link's own folder is not
+        // where Recover looks for it).
+        let root = review.plan.target_path.parent().map_or_else(
+            || review.installation.installation_root.clone(),
+            Path::to_path_buf,
+        );
         self.error = None;
         self.spawn(
             ctx,
@@ -841,7 +847,7 @@ impl EmulatorInventoryPageState {
         targets.dedup();
         let mut heading = false;
         for target in targets {
-            if actionable_undo(&self.records, &target).is_none() {
+            if !self.undo_targets.contains(&target) {
                 continue;
             }
             if !heading {
@@ -891,7 +897,9 @@ impl EmulatorInventoryPageState {
         let attention: Vec<_> = self
             .records
             .iter()
-            .filter(|e| e.needs_attention())
+            .zip(self.attention.iter())
+            .filter(|(_, needs)| **needs)
+            .map(|(entry, _)| entry)
             .collect();
         if attention.is_empty() {
             return;

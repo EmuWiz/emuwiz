@@ -36,6 +36,11 @@ pub(crate) struct EmulatorInventoryPageState {
     tracked_running: bool,
     /// Durable update records found on disk (survive a restart).
     records: Vec<UpdateRecordEntry>,
+    /// Worked out ONCE when `records` is read (they hash whole programs): the
+    /// targets whose latest update can be undone, and which records need
+    /// attention. Never recomputed per frame.
+    undo_targets: std::collections::BTreeSet<std::path::PathBuf>,
+    attention: Vec<bool>,
     /// Blue's single background operation and its (test-only) backend override.
     blue: blue::BlueUpdateState,
 }
@@ -63,12 +68,25 @@ impl EmulatorInventoryPageState {
         self.refresh_with_inventory(inventory, remembered);
     }
 
+    /// The one place `records` is replaced: the answers the page draws from
+    /// are worked out here, once, not on every frame.
+    fn set_records(&mut self, records: Vec<UpdateRecordEntry>) {
+        self.undo_targets = records
+            .iter()
+            .filter_map(|e| e.journal.as_ref().ok())
+            .map(|j| j.target_path.clone())
+            .filter(|target| actionable_undo(&records, target).is_some())
+            .collect();
+        self.attention = records.iter().map(|e| e.needs_attention()).collect();
+        self.records = records;
+    }
+
     fn refresh_with_inventory(
         &mut self,
         inventory: EmulatorInventory,
         roots: Vec<std::path::PathBuf>,
     ) {
-        self.records = discover_records(&inventory, &roots);
+        self.set_records(discover_records(&inventory, &roots));
         // Undo is selected explicitly for an installation, never globally by
         // whichever random transaction filename happens to sort last.
         self.review_journal = None;
@@ -692,7 +710,7 @@ fn update_artifact(
 fn update_error_message(error: &UpdateExecutionError) -> String {
     let state = match error {
         UpdateExecutionError::NeedsReconciliation(_) | UpdateExecutionError::Record(_) => {
-            "RECOVERY REQUIRED: the operation may be partly applied. Use \"Recover (conservative)\" in the interrupted-update records below; no executable was deleted."
+            "RECOVERY REQUIRED: the operation may be partly applied. Use Recover in the interrupted-update records below; no executable was deleted."
         }
         _ => "No executable was replaced or removed by this attempt.",
     };

@@ -107,7 +107,9 @@ fn a_folder_the_persons_own_group_can_write_is_applied_and_undone() {
         let meta = fs::metadata(dir.path()).unwrap();
         if !safety::directory_is_private(&meta) {
             // The test account's group has other members, or no line of its
-            // own: the rule refuses, which is the rule working.
+            // own: the rule refuses, which is the rule working. Said loudly:
+            // this test then proved nothing about a group-writable folder.
+            eprintln!("SKIPPED: this account's group is not private, so a 775 folder is refused");
             return;
         }
         assert!(crate::emulator_update_centre::update_blocker(&item).is_none());
@@ -131,4 +133,62 @@ fn an_own_build_is_never_offered_and_says_so() {
     item.installation_type = InstallationType::Manual;
     let why = crate::emulator_update_centre::update_blocker(&item).unwrap();
     assert!(why.contains("your own build"), "{why}");
+}
+
+fn bump_devices(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, inner) in map.iter_mut() {
+                if key == "device" {
+                    if let Some(n) = inner.as_u64() {
+                        *inner = serde_json::json!(n + 1);
+                    }
+                } else {
+                    bump_devices(inner);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(bump_devices),
+        _ => {}
+    }
+}
+
+#[test]
+fn a_changed_device_number_after_a_restart_does_not_block_undo_or_recover() {
+    let f = fixture();
+    let journal = with_faults(&[Fault::UseExchange], || run(&f, stopped).unwrap());
+    let root = &f.installation.installation_root;
+    let record = discover_update_records(root)[0].path.clone();
+    let named = crate::catalogue_health::SourceRootBinding::inspect(root)
+        .is_some_and(|b| b.filesystem_id.iter().any(|byte| *byte != 0));
+    if !named {
+        eprintln!("SKIPPED: this test folder's filesystem has no id of its own");
+        return;
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    bump_devices(&mut value);
+    fs::write(&record, serde_json::to_vec(&value).unwrap()).unwrap();
+    let records = discover_update_records(root);
+    assert!(!records[0].needs_attention(), "{:?}", records[0].journal);
+    assert!(actionable_undo(&records, &journal.target_path).is_some());
+    let reread = records[0].journal.clone().unwrap();
+    rollback_staged_update(&reread, stopped).unwrap();
+    assert_eq!(target(&f), OLD);
+}
+
+#[test]
+fn a_different_folder_is_never_accepted_by_the_device_remap() {
+    let f = fixture();
+    let _ = with_faults(&[Fault::UseExchange], || run(&f, stopped).unwrap());
+    let root = &f.installation.installation_root;
+    let record = discover_update_records(root)[0].path.clone();
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    bump_devices(&mut value);
+    // The recorded folder is another folder: its inode no longer matches.
+    if let Some(inode) = value["target_parent_binding"]["inode"].as_u64() {
+        value["target_parent_binding"]["inode"] = serde_json::json!(inode + 7);
+    }
+    fs::write(&record, serde_json::to_vec(&value).unwrap()).unwrap();
+    let records = discover_update_records(root);
+    assert!(records[0].needs_attention());
 }
