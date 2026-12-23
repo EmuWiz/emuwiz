@@ -56,6 +56,8 @@ pub(crate) struct SuggestedView {
     /// How many can still be taken back.
     pub(crate) undo: usize,
     pub(crate) said: Option<Result<String, String>>,
+    /// The status at the top of the page says so and has Undo.
+    pub(crate) said_above: bool,
 }
 
 impl Suggested {
@@ -205,6 +207,8 @@ impl DatSourcesPageState {
         SuggestedView {
             undo,
             said: self.suggested.said.clone(),
+            said_above: self.status_counts.named_systems_just_used
+                && self.status_counts.said.is_some(),
         }
     }
 
@@ -214,6 +218,18 @@ impl DatSourcesPageState {
 
     pub(super) fn undo_suggested_systems(&mut self) {
         self.suggested.said = Some(self.try_undo_suggested());
+        // What the status said of them is no longer so.
+        if self.status_counts.named_systems_just_used {
+            self.status_counts.named_systems_just_used = false;
+            self.status_counts.said = None;
+        }
+    }
+
+    /// The answer, to be said where the button was pressed and not twice.
+    pub(super) fn take_suggested_answer(&mut self) -> Option<String> {
+        self.suggested.said.take().map(|said| match said {
+            Ok(said) | Err(said) => said,
+        })
     }
 
     /// Sets all of `choices` in one save, or none.

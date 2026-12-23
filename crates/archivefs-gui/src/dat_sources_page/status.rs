@@ -35,6 +35,8 @@ pub(super) struct Counter {
     pub(super) not_added: Vec<String>,
     just_removed: Option<String>,
     pub(super) pack_just_used: bool,
+    /// `said` is about systems that were set in one step from the status.
+    pub(super) named_systems_just_used: bool,
     /// Looks whether the files of entries that come back are the same.
     pub(super) putting_back: Option<put_back::Looking>,
     /// Read from small files, so kept between frames.
@@ -572,6 +574,18 @@ impl DatSourcesPageState {
         });
     }
 
+    /// Undo stands beside what was said about it.
+    pub(crate) fn named_systems_just_used(&self) -> bool {
+        self.status_counts.named_systems_just_used
+            && self.status_counts.said.is_some()
+            && self.suggested_view().undo > 0
+    }
+
+    pub(crate) fn undo_named_systems(&mut self) {
+        self.undo_suggested_systems();
+        self.status_counts.said = self.take_suggested_answer();
+    }
+
     pub(crate) fn status_said(&self) -> Option<&str> {
         self.status_counts.said.as_deref()
     }
@@ -737,7 +751,14 @@ impl DatSourcesPageState {
     pub(crate) fn take_status_step(&mut self, step: &Step) -> bool {
         self.status_counts.said = None;
         self.status_counts.pack_just_used = false;
+        self.status_counts.named_systems_just_used = false;
         let action = match step {
+            Step::UseForNamedSystems { choices, .. } => {
+                self.use_suggested_systems(choices);
+                self.status_counts.said = self.take_suggested_answer();
+                self.status_counts.named_systems_just_used = true;
+                return true;
+            }
             Step::RemoveOldEntries { folder, .. } => {
                 self.remove_old_entries(folder);
                 return true;

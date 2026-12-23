@@ -445,6 +445,12 @@ pub enum Step {
         name: String,
     },
     ChooseSystems,
+    /// Use these, each for the one system it names: catalogue and system.
+    UseForNamedSystems {
+        choices: Vec<(String, String)>,
+        /// Others wait that name more than one system.
+        others: bool,
+    },
     /// Set the system each of these names for certain.
     SetSystems {
         ids: Vec<String>,
@@ -485,6 +491,13 @@ impl Step {
             Self::ShowCatalogueProblems => "Show and repair them".into(),
             Self::FindFile { .. } => "Find the file".into(),
             Self::ChooseSystems => "Review these lists".into(),
+            Self::UseForNamedSystems {
+                choices,
+                others: false,
+            } => format!("Use all {}", number(choices.len())),
+            Self::UseForNamedSystems { choices, .. } => {
+                format!("Use {} of them", number(choices.len()))
+            }
             Self::SetSystems { ids } if ids.len() == 1 => "Set its system".into(),
             Self::SetSystems { .. } => "Set their systems".into(),
             Self::ChooseMatches => "Choose the right match".into(),
@@ -1023,7 +1036,8 @@ fn same_system(a: &str, b: &str) -> bool {
 }
 
 fn needs(facts: &StatusFacts) -> Vec<Need> {
-    let mut needs = Vec::new();
+    let mut needs: Vec<Need> = Vec::new();
+    let mut at_once = None;
     let mut add = |needed: bool, sentence: String, step: Step| {
         needs.push(Need {
             sentence,
@@ -1213,6 +1227,20 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
                 ),
                 Step::ChooseSystems,
             );
+            let clear: Vec<(String, String)> = choices
+                .iter()
+                .filter_map(|one| match one.systems.as_slice() {
+                    [system] => Some((one.id.clone(), system.clone())),
+                    _ => None,
+                })
+                .collect();
+            // One alone is as quick in the list.
+            if clear.len() > 1 {
+                at_once = Some(Step::UseForNamedSystems {
+                    others: clear.len() < choices.len(),
+                    choices: clear,
+                });
+            }
         }
     }
     if let Some(games) = facts.games.as_ref().filter(|games| games.need_choice > 0) {
@@ -1347,6 +1375,13 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
                 needed: false,
             });
         }
+    }
+    if let Some(step) = at_once
+        && let Some(need) = needs
+            .iter_mut()
+            .find(|need| need.step == Step::ChooseSystems)
+    {
+        need.or = Some(std::mem::replace(&mut need.step, step));
     }
     needs.sort_by_key(|need| !need.needed);
     needs
@@ -1587,6 +1622,28 @@ mod tests {
         assert!(status.needs.iter().any(|need| need.step == Step::ShowUnused
             && need.sentence.starts_with("279 catalogues are not needed")));
         assert_eq!(status.systems_to_choose().len(), 1);
+
+        // Two that name one system each are used in one press; one that names
+        // several is left for the person.
+        let mut more = facts.clone();
+        let one = |id: &str, systems: &[&str]| SystemChoice {
+            id: id.into(),
+            name: id.into(),
+            systems: systems.iter().map(|one| one.to_string()).collect(),
+        };
+        let choices = &mut more.catalogues.as_mut().unwrap().choices;
+        *choices = vec![one("a", &["GameBoy"]), one("b", &["GameBoy"])];
+        let need = WorkflowStatus::new(more.clone()).needs[0].clone();
+        assert_eq!(need.step.label(), "Use all 2");
+        assert_eq!(need.or, Some(Step::ChooseSystems));
+        let choices = &mut more.catalogues.as_mut().unwrap().choices;
+        choices.push(one("c", &["GameBoy", "Mega Drive"]));
+        let need = WorkflowStatus::new(more).needs[0].clone();
+        assert_eq!(need.step.label(), "Use 2 of them");
+        let Step::UseForNamedSystems { choices, .. } = need.step else {
+            panic!("{:?}", need.step);
+        };
+        assert!(choices.iter().all(|(id, _)| id != "c"), "{choices:?}");
 
         // One that names the system for certain is not for the person to
         // choose, and not one the library can do without.

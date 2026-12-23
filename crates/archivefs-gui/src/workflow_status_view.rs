@@ -57,6 +57,8 @@ pub(crate) enum Ask {
     UndoRemoval(String),
     /// Stop using the pack that was just taken into use.
     UndoPack,
+    /// Take back the systems that were set in one step just now.
+    UndoNamedSystems,
 }
 
 /// Which list under the status is open.
@@ -146,6 +148,13 @@ pub(crate) fn show(
         for need in needs.iter().filter(|need| need.1.needed && !said(need)) {
             draw(ui, need, false);
         }
+        // One press puts these to use, so on the catalogue page they are not
+        // left below everything else.
+        if part == StatusPart::Top {
+            for need in needs.iter().filter(|need| takes_into_use(&need.1.step)) {
+                draw(ui, need, false);
+            }
+        }
         // Bad news is never left to a closed section.
         if status.change.is_some_and(|change| change.lost > 0)
             && let Some(line) = status.change_line()
@@ -167,9 +176,18 @@ fn offers(status: &WorkflowStatus, part: StatusPart) -> Vec<(usize, &Need)> {
         .filter(|(_, need)| !need.needed && !need.in_details())
         .filter(|(_, need)| !status.headline.contains(&need.sentence))
         .filter(|(_, need)| {
-            part == StatusPart::Whole || !matches!(need.step, Step::UseImported { .. })
+            part == StatusPart::Whole
+                || !(matches!(need.step, Step::UseImported { .. }) || takes_into_use(&need.step))
         })
         .collect()
+}
+
+/// Catalogues that are in the list already and only wait for a system.
+fn takes_into_use(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::SetSystems { .. } | Step::ChooseSystems | Step::UseForNamedSystems { .. }
+    )
 }
 
 pub(crate) fn show_offers(
@@ -326,7 +344,13 @@ fn show_need(
             } else {
                 step.label()
             };
-            let clicked = widgets::action_button(ui, label, style, true).clicked();
+            let mut button = widgets::action_button(ui, label, style, true);
+            if matches!(step, Step::UseForNamedSystems { .. }) {
+                button = button.on_hover_text(
+                    "Each is used for the system it names. No game is moved, renamed or changed, and you can undo it for all of them.",
+                );
+            }
+            let clicked = button.clicked();
             match step {
                 Step::FindFile { id, name } => {
                     if let Some(path) = crate::ui::picker::Dialog::new()
@@ -393,7 +417,7 @@ pub(crate) fn show_way_back(
     ui: &mut egui::Ui,
     said: Option<&str>,
     removed: Option<(String, usize)>,
-    used_pack: bool,
+    undo: Option<Ask>,
 ) -> Option<Ask> {
     let mut ask = None;
     if said.is_none() && removed.is_none() {
@@ -403,10 +427,10 @@ pub(crate) fn show_way_back(
         if let Some(said) = said {
             ui.label(said);
         }
-        if used_pack
+        if undo.is_some()
             && widgets::action_button(ui, "Undo", widgets::ActionStyle::Secondary, true).clicked()
         {
-            ask = Some(Ask::UndoPack);
+            ask = undo;
         }
         if let Some((batch, removed)) = removed {
             ui.label(if removed == 1 {

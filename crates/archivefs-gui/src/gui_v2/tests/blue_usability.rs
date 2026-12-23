@@ -523,6 +523,41 @@ fn the_button_for_all_is_in_view_after_the_jump() {
     assert_eq!(rows.count(), 0, "folded: {page:#?}");
 }
 
+/// From the top of the page, without scrolling: one press uses them all, says
+/// so there, and takes them back there.
+#[test]
+fn all_that_wait_for_a_system_are_used_from_the_top_of_the_page() {
+    let context = egui::Context::default();
+    let lists = [("Nintendo - Game Boy (Private)", ""); 60];
+    let (_folder, mut app) = dat_page(&context, &lists, &["Game Boy"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let click_at_the_top = |app: &mut App, label: &str| {
+        // It counts on a worker.
+        while seen(&frame(&context, app, DAT_WINDOW), label).is_none() {
+            assert!(std::time::Instant::now() < deadline, "no {label}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let output = settled(&context, app);
+        assert!(seen(&output, "DAT Catalogues").is_some(), "not scrolled");
+        let button = seen(&output, label).expect("stays in view");
+        click(&context, app, DAT_WINDOW, button.center());
+        settled(&context, app)
+    };
+    let said = |output: &egui::FullOutput, words: &str| {
+        let page = text(output);
+        page.iter().filter(|one| one.contains(words)).count()
+    };
+    let output = click_at_the_top(&mut app, "Use all 60");
+    let used = "60 catalogues are now used for the system named in them.";
+    assert_eq!(said(&output, used), 1, "{:#?}", text(&output));
+    let page = whole_page(&context, &mut app);
+    assert_eq!(said(&page, used), 1, "said once: {:#?}", text(&page));
+    let output = click_at_the_top(&mut app, "Undo");
+    let back = "60 catalogues are without a system again.";
+    assert_eq!(said(&output, back), 1, "{:#?}", text(&output));
+    assert_eq!(said(&output, used), 0);
+}
+
 /// Far down in a long list: what became of a choice, and Undo, are where the
 /// button was, and the page keeps its place.
 #[test]

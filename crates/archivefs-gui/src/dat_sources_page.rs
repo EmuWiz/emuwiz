@@ -11460,7 +11460,11 @@ fn show_catalogue_list(
         ui_state.goes_to_list = installed.openness < 1.0 && !installed.header_response.clicked();
     }
     // The way back is not hidden in a closed list, also after a new start.
-    if installed.body_returned.is_none() && suggested::show_undo(ui, view) && action.is_none() {
+    if installed.body_returned.is_none()
+        && !view.suggested.said_above
+        && suggested::show_undo(ui, view)
+        && action.is_none()
+    {
         action = Some(DatSourcesPageAction::UndoSuggestedSystems);
     }
 

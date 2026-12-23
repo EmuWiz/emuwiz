@@ -3898,7 +3898,12 @@ impl NativeWorkflows {
                 ui,
                 said,
                 removed,
-                page.pack_just_used(),
+                if page.pack_just_used() {
+                    Some(Ask::UndoPack)
+                } else {
+                    page.named_systems_just_used()
+                        .then_some(Ask::UndoNamedSystems)
+                },
             );
             crate::workflow_status_view::show_not_added(ui, page.not_added());
             ask.or(way_back)
@@ -3941,6 +3946,10 @@ impl NativeWorkflows {
             }
             Ask::UndoPack => {
                 page.apply(crate::dat_sources_page::DatSourcesPageAction::UndoTosecPackUpdate);
+                None
+            }
+            Ask::UndoNamedSystems => {
+                page.undo_named_systems();
                 None
             }
             Ask::UndoRemoval(batch) => {
