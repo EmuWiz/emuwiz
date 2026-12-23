@@ -10,6 +10,7 @@ use crate::saturn_disc_manifest::{
     SaturnTrackType, inspect_saturn_disc,
 };
 use crate::saturn_patch_readiness::SaturnPatchTarget;
+use crate::saturn_zip_disc::UnpackedSaturnZip;
 use crate::standalone_patch::{
     HeaderAdjustment, PatchInspectionState, StandalonePatchApplyPlan, StandalonePatchFormat,
     build_standalone_patch_apply_plan_within, inspect_standalone_patch,
@@ -19,6 +20,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A whole CD set: a 700 MiB disc with room for multi-file and oversized sets.
 /// The tree is hashed and copied in bounded memory.
@@ -49,12 +51,71 @@ pub struct SaturnPatchPlan {
     manifest: SaturnDiscManifest,
     target: PathBuf,
     cue: PathBuf,
+    /// The copy's CUE sheet: same bytes, named so nobody takes the copy for
+    /// the original.
+    output_cue: PathBuf,
     allowance: u64,
 }
 pub fn review_saturn_patch(
     patch: &Path,
     destination: &Path,
     binding: &SaturnPatchBinding,
+) -> io::Result<SaturnPatchPlan> {
+    review(patch, destination, binding, None, &AtomicBool::new(false))
+}
+/// As `review_saturn_patch` or, with `unpacked`, `review_saturn_zip_patch`.
+/// `cancel` is asked before the patch is tried in memory, the slow part.
+pub fn review_saturn_patch_unless(
+    cancel: &AtomicBool,
+    patch: &Path,
+    destination: &Path,
+    binding: &SaturnPatchBinding,
+    unpacked: Option<&UnpackedSaturnZip>,
+) -> io::Result<SaturnPatchPlan> {
+    match unpacked {
+        Some(unpacked) => review_zip(patch, destination, binding, unpacked, cancel),
+        None => review(patch, destination, binding, None, cancel),
+    }
+}
+/// As `review_saturn_patch`, for a disc unpacked from a ZIP. The receipt binds
+/// the ZIP itself, not the private working folder, so Undo and publishing
+/// again keep working after that folder is gone. `unpacked` must outlive
+/// `SaturnPatchPlan::prepare`, which reads the working folder.
+pub fn review_saturn_zip_patch(
+    patch: &Path,
+    destination: &Path,
+    binding: &SaturnPatchBinding,
+    unpacked: &UnpackedSaturnZip,
+) -> io::Result<SaturnPatchPlan> {
+    review_zip(
+        patch,
+        destination,
+        binding,
+        unpacked,
+        &AtomicBool::new(false),
+    )
+}
+fn review_zip(
+    patch: &Path,
+    destination: &Path,
+    binding: &SaturnPatchBinding,
+    unpacked: &UnpackedSaturnZip,
+    cancel: &AtomicBool,
+) -> io::Result<SaturnPatchPlan> {
+    if binding.manifest.source_descriptor != unpacked.cue() {
+        return Err(refuse("reviewed disc is not the one unpacked from the ZIP"));
+    }
+    let plan = review(patch, destination, binding, Some(unpacked.zip()), cancel)?;
+    // The ZIP bound above is still the one the working folder came from.
+    unpacked.require_unchanged()?;
+    Ok(plan)
+}
+fn review(
+    patch: &Path,
+    destination: &Path,
+    binding: &SaturnPatchBinding,
+    zip: Option<&Path>,
+    cancel: &AtomicBool,
 ) -> io::Result<SaturnPatchPlan> {
     if binding.disc_ordinal == 0 || binding.disc_ordinal != binding.patch_disc_ordinal {
         return Err(refuse("wrong reviewed disc ordinal"));
@@ -109,13 +170,17 @@ pub fn review_saturn_patch(
     if patch_content.sha256 != binding.patch_sha256 {
         return Err(refuse("reviewed patch identity mismatch"));
     }
-    let allowance = original
-        .size()?
+    let bound = zip.unwrap_or(&source);
+    let bound_size = match zip {
+        Some(zip) => original.size()?.max(fs::symlink_metadata(zip)?.len()),
+        None => original.size()?,
+    };
+    let allowance = bound_size
         .checked_add(patch_content.size)
         .ok_or_else(|| refuse("input size overflow"))?
         .max(1);
     let tree = TreePatchPlan::review_with_max_total_bytes(
-        &[source.clone(), patch.to_owned()],
+        &[bound.to_owned(), patch.to_owned()],
         destination,
         allowance,
     )?;
@@ -177,7 +242,7 @@ pub fn review_saturn_patch(
     if inspection.patch_sha256 != binding.patch_sha256 {
         return Err(refuse("patch changed during review"));
     }
-    // Canonical source size/checksum and format constraints; no patch execution.
+    // Canonical source size/checksum and format constraints.
     let patch_plan = build_standalone_patch_apply_plan_within(
         &inspection,
         component,
@@ -187,12 +252,40 @@ pub fn review_saturn_patch(
         MAX_COMPONENT_BYTES,
     )
     .map_err(refuse)?;
+    // Tried here, before anything is copied: a refusal later would leave a
+    // whole disc copy behind. The disc and the patch are checked to be these
+    // same ones again before the copy is patched.
+    if cancel.load(Ordering::Relaxed) {
+        return Err(refuse("the check was cancelled"));
+    }
+    let output =
+        prepare_standalone_patch_output_within(&patch_plan, MAX_COMPONENT_BYTES).map_err(refuse)?;
+    if output.bytes.len() as u64 != content.size {
+        return Err(refuse("patched component length changes optical layout"));
+    }
+    let unchanged = Content::bytes(&output.bytes) == *content;
+    drop(output);
+    if unchanged {
+        return Err(refuse(
+            "This patch changes nothing; the disc may already be patched",
+        ));
+    }
     original.verify(&source, MAX_SOURCE_BYTES)?;
     let cue = manifest
         .source_descriptor
         .strip_prefix(&source)
         .map_err(refuse)?
         .to_owned();
+    let output_cue = cue.with_file_name(format!(
+        "{} - patched.cue",
+        cue.file_stem()
+            .ok_or_else(|| refuse("CUE name missing"))?
+            .to_str()
+            .ok_or_else(|| refuse("the CUE's name is not readable text"))?
+    ));
+    if original.0.contains_key(&output_cue) {
+        return Err(refuse("this disc is already a patched copy"));
+    }
     let plan = SaturnPatchPlan {
         tree,
         source,
@@ -203,6 +296,7 @@ pub fn review_saturn_patch(
         manifest: manifest.clone(),
         target,
         cue,
+        output_cue,
         allowance,
     };
     plan.verify_raw_headers(&plan.source)?;
@@ -229,6 +323,7 @@ impl SaturnPatchPlan {
         }
         let content = Content::bytes(&output.bytes);
         fs::write(staging.join(&self.target), output.bytes)?;
+        fs::rename(staging.join(&self.cue), staging.join(&self.output_cue))?;
         Ok(content)
     }
     fn verify(&self, staging: &Path, patched: &Content) -> io::Result<()> {
@@ -236,9 +331,14 @@ impl SaturnPatchPlan {
         expected
             .0
             .insert(self.target.clone(), Some(patched.clone()));
+        let cue = expected.0.remove(&self.cue);
+        expected.0.insert(
+            self.output_cue.clone(),
+            cue.ok_or_else(|| refuse("missing CUE"))?,
+        );
         expected.verify(staging, self.allowance)?;
         self.verify_raw_headers(staging)?;
-        let actual = inspect_saturn_disc(&staging.join(&self.cue)).map_err(refuse)?;
+        let actual = inspect_saturn_disc(&staging.join(&self.output_cue)).map_err(refuse)?;
         if actual.descriptor_sha256 != self.manifest.descriptor_sha256
             || actual.system_id != self.manifest.system_id
             || actual.status != self.manifest.status
