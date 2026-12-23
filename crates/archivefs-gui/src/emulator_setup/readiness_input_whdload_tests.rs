@@ -68,9 +68,21 @@ struct Game {
 }
 
 impl Game {
-    /// `None` on a computer without a 7-Zip that opens such packages.
+    /// Without a 7-Zip that opens such packages this FAILS (a skipped test
+    /// would read as a pass); `EMUWIZ_ALLOW_NO_7ZIP=1` accepts that and gives
+    /// `None`.
     fn new() -> Option<Self> {
-        archivefs_core::dat::archive::lha::LhaProvider::discover(Duration::from_secs(10)).ok()?;
+        if let Err(error) =
+            archivefs_core::dat::archive::lha::LhaProvider::discover(Duration::from_secs(10))
+        {
+            assert!(
+                std::env::var_os("EMUWIZ_ALLOW_NO_7ZIP").is_some(),
+                "no 7-Zip that opens LHA packages: install it or set \
+                 EMUWIZ_ALLOW_NO_7ZIP=1 to accept NOT RUN ({error:?})"
+            );
+            eprintln!("NOT RUN: no 7-Zip that opens LHA packages");
+            return None;
+        }
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("Amiga");
         std::fs::create_dir(&folder).unwrap();
@@ -157,7 +169,6 @@ fn amiberry(input: &launch_readiness_page::LaunchReadinessInput) -> Option<Launc
 #[test]
 fn a_packed_whdload_game_has_its_amiberry_without_a_live_record() {
     let Some(game) = Game::new() else {
-        eprintln!("NOT RUN: no 7-Zip that opens LHA packages");
         return;
     };
     let _worker = crate::storage_gate::as_worker();
@@ -179,7 +190,6 @@ fn a_packed_whdload_game_has_its_amiberry_without_a_live_record() {
 #[test]
 fn while_the_package_is_looked_into_the_window_says_checking() {
     let Some(game) = Game::new() else {
-        eprintln!("NOT RUN: no 7-Zip that opens LHA packages");
         return;
     };
     let window = egui::Context::default();
