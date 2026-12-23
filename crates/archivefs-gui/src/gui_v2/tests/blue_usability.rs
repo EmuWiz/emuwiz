@@ -507,6 +507,20 @@ fn choose_the_system_goes_to_the_list_when_details_was_closed() {
     assert!(!still_jumps(&mut app));
 }
 
+/// The list is short when one button stands for all, and still slides open
+/// when the page goes to it: the button is in view without scrolling.
+#[test]
+fn the_button_for_all_is_in_view_after_the_jump() {
+    let context = egui::Context::default();
+    let lists = [("Nintendo - Game Boy (Private)", ""); 60];
+    let (_folder, mut app) = dat_page(&context, &lists, &["Game Boy"]);
+    press(&context, &mut app, "Review these lists");
+    let output = settled(&context, &mut app);
+    let all = seen(&output, "Set the system for all 60").expect("in view");
+    assert!(all.max.y < DAT_WINDOW[1], "{all:?}");
+    assert_eq!(listed(&output), Vec::<String>::new());
+}
+
 /// Far down in a long list: what became of a choice, and Undo, are where the
 /// button was, and the page keeps its place.
 #[test]

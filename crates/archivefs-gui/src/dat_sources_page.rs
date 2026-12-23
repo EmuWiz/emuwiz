@@ -10631,6 +10631,8 @@ pub(crate) struct DatSourcesPageUi {
     pub(crate) go_to_local_source: bool,
     /// The system of the game the page was opened for.
     pub(crate) for_system: Option<String>,
+    /// The page still goes down to the list, which is sliding open.
+    goes_to_list: bool,
     /// When the page last jumped to the list; see [`keep_jump`].
     jumped_at: Option<f64>,
     pub(crate) local_source_status: LocalDatStatusFilter,
@@ -11449,10 +11451,13 @@ fn show_catalogue_list(
     }
     ui_state.in_place = in_place;
     });
-    if show_matches {
+    // While the list slides open the page is too short to go all the way.
+    ui_state.goes_to_list |= show_matches;
+    if ui_state.goes_to_list {
         installed
             .header_response
             .scroll_to_me(Some(egui::Align::TOP));
+        ui_state.goes_to_list = installed.openness < 1.0 && !installed.header_response.clicked();
     }
     // The way back is not hidden in a closed list, also after a new start.
     if installed.body_returned.is_none() && suggested::show_undo(ui, view) && action.is_none() {

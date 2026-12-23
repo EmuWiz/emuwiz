@@ -540,7 +540,10 @@ pub(super) fn show(
     let several = open
         .iter()
         .any(|row| asked.get(&row.id).is_some_and(|systems| systems.len() > 1));
-    ui.label(why_asked(open.len(), several));
+    // Folded, the list is short and the status just above it says why.
+    if folded(view, ui_state).is_empty() {
+        ui.label(why_asked(open.len(), several));
+    }
     let systems = by_system(view, ui_state);
     let number: usize = systems.values().map(Vec::len).sum();
     if number < 2 {
