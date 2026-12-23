@@ -112,15 +112,17 @@ pub(crate) fn apply(plan: &mut LaunchPlan, context: &AmigaWHDLoadLaunchContext) 
 
 /// The player chose a program for this emulator, and it has gone or cannot be
 /// used. That is then all the page says of it (`chosen_copy`): never that
-/// nothing was chosen, nor what else the emulator lacks.
+/// nothing was chosen, nor what else the emulator lacks. Asked while drawing:
+/// it looks at no file, only at the choices held in memory.
 pub(crate) fn chosen_program_is_out(profile: &WHDLoadProfileInput) -> bool {
+    use archivefs_core::emulator_install_choice as choices;
     use archivefs_core::patch_manager::AmigaEmulatorKind;
     let saved_under = match profile.emulator {
         AmigaEmulatorKind::Amiberry => "Amiberry",
         AmigaEmulatorKind::FsUae => "FS-UAE",
     };
     profile.executable.is_none()
-        && archivefs_core::emulator_install_choice::chosen_copy_problem(saved_under).is_some()
+        && (choices::get(saved_under).is_some() || choices::choices_unreadable().is_some())
 }
 
 /// Amiberry's and the player's own folders.
