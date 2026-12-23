@@ -42,15 +42,16 @@ pub(super) const PAUSES: [Duration; 4] = [
     Duration::from_secs(60),
 ];
 
-/// The one sentence shown when every try failed.
-pub(super) const GAVE_UP: &str = "EmuWiz could not update your installed games in the library just now; it tries again the next time the library loads.";
+/// The one sentence shown when every try failed and there are games the
+/// library does not know yet.
+pub(super) const GAVE_UP: &str = "EmuWiz found newly installed games but could not add them to your library just now; it tries again the next time the library loads.";
 
 /// How a retrier ended, for the window to pick up once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum End {
     /// The write went through and changed the library: load it again.
     Refreshed,
-    /// Every try failed.
+    /// Every try failed, and newly installed games are waiting.
     GaveUp,
 }
 
@@ -101,6 +102,23 @@ pub(super) fn needs_repair(path: &Path) -> bool {
         archivefs_core::interrupted_write(path),
         Ok(archivefs_core::InterruptedWrite::NeedsRecovery)
     )
+}
+
+/// Whether `reports` holds a game the library does not know. False when the
+/// library cannot be read now: nothing is said that is not known.
+fn found_new_games(path: &Path, reports: &[InstalledFolderReport]) -> bool {
+    if reports.iter().all(|report| report.records.is_empty()) {
+        return false;
+    }
+    let Ok(known) =
+        Database::open_read_only(path).and_then(|database| database.installed_game_rows())
+    else {
+        return false;
+    };
+    reports
+        .iter()
+        .flat_map(|report| &report.records)
+        .any(|found| !known.iter().any(|row| row.identity == found.identity))
 }
 
 /// One write of a look's result. `Ok(true)` when it changed the library.
@@ -240,7 +258,7 @@ impl Retrier {
     }
 
     fn run_once(&self, pauses: &[Duration]) {
-        let mut last = None;
+        let mut last: Option<Waiting> = None;
         let mut tried = 0;
         while let Some(pause) = pauses.get(tried) {
             if !self.sleep(*pause) {
@@ -252,14 +270,14 @@ impl Retrier {
             };
             // A newer result that arrived in the middle of a round gets all
             // its own tries, not only the ones that were left.
-            let counted = tries_counted(tried, last, job.0);
+            let counted = tries_counted(tried, last.as_ref().map(|last| last.0), job.0);
             if counted != tried {
                 tried = counted;
-                last = Some(job.0);
+                last = Some(job);
                 continue;
             }
             tried += 1;
-            last = Some(job.0);
+            last = Some(job.clone());
             match self.attempt(&job) {
                 // A newer look took over: its own result decides what is left.
                 None => return,
@@ -285,7 +303,7 @@ impl Retrier {
             }
         }
         // Every try failed (closing returned above).
-        if let Some(generation) = last
+        if let Some((generation, (path, reports))) = last
             && self.gave_up_for(generation)
             && !*lock(&self.closing)
         {
@@ -293,7 +311,9 @@ impl Retrier {
                 "gui_v2 installed games: gave up refreshing after {} tries",
                 pauses.len()
             );
-            self.finish(End::GaveUp);
+            if found_new_games(&path, &reports) {
+                self.finish(End::GaveUp);
+            }
         }
     }
 }
@@ -413,6 +433,35 @@ mod tests {
         assert!(!retrier.running.load(Ordering::Acquire));
     }
 
+    /// The library stays busy, but nothing new is waiting: the same games as
+    /// before, or none at all. Saying otherwise would not be true.
+    #[test]
+    fn a_failed_refresh_without_new_games_says_nothing() {
+        for reports in [report("NPEB00747"), {
+            let mut none = report("NPEB00747");
+            none[0].records.clear();
+            none
+        }] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = library(dir.path());
+            write(&path, &report("NPEB00747")).unwrap();
+            let _other = hold_write(&path);
+            let retrier = Arc::new(Retrier::new());
+            retrier.start(&path, reports, &FAST);
+            wait_until_done(&retrier);
+            assert_eq!(retrier.take_end(), None);
+            assert!(lock(&retrier.pending).is_none());
+        }
+    }
+
+    fn wait_until_done(retrier: &Retrier) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while retrier.running.load(Ordering::Acquire) {
+            assert!(Instant::now() < until, "the retrier kept running");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// A library beside the journal of a change that was cut off.
     #[test]
     fn a_library_that_needs_repair_is_not_retried_and_nothing_is_said() {
@@ -422,11 +471,7 @@ mod tests {
         assert!(needs_repair(&path));
         let retrier = Arc::new(Retrier::new());
         retrier.start(&path, report("NPEB00747"), &FAST);
-        let until = Instant::now() + Duration::from_secs(30);
-        while retrier.running.load(Ordering::Acquire) {
-            assert!(Instant::now() < until, "the retrier kept running");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until_done(&retrier);
         assert_eq!(retrier.take_end(), None, "no message about installed games");
         assert!(lock(&retrier.pending).is_none());
         assert!(needs_repair(&path), "the journal is left for the repair");
