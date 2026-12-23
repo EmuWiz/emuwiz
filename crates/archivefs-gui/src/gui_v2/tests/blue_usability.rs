@@ -518,7 +518,9 @@ fn the_button_for_all_is_in_view_after_the_jump() {
     let output = settled(&context, &mut app);
     let all = seen(&output, "Set the system for all 60").expect("in view");
     assert!(all.max.y < DAT_WINDOW[1], "{all:?}");
-    assert_eq!(listed(&output), Vec::<String>::new());
+    let page = text(&whole_page(&context, &mut app));
+    let rows = page.iter().filter(|one| one.ends_with("no system set yet"));
+    assert_eq!(rows.count(), 0, "folded: {page:#?}");
 }
 
 /// Far down in a long list: what became of a choice, and Undo, are where the
