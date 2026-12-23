@@ -525,9 +525,11 @@ impl Game {
         }
     }
     /// Confirmed gone by a complete scan, on storage that is there now. Files on
-    /// storage that is away are not this.
+    /// storage that is away are not this, and nothing is until its storage has
+    /// been looked at.
     pub fn known_missing(&self) -> bool {
-        self.archive.last_verified_missing_at.is_some()
+        !self.storage_pending
+            && self.archive.last_verified_missing_at.is_some()
             && matches!(
                 self.storage,
                 None | Some(FolderState::FolderGone | FolderState::FolderEmpty)
@@ -891,6 +893,11 @@ impl Library {
         for game in &mut self.games {
             game.storage_pending = true;
         }
+        // No count, colour or sentence about missing or away games until
+        // storage has answered.
+        self.known_missing.clear();
+        self.unavailable.clear();
+        self.storage_findings.clear();
     }
 
     /// The rest of the read failed: nothing is verified, nothing waits.

@@ -284,3 +284,237 @@ fn only_a_start_page_says_games_are_still_arriving_every_library_with_all_rows_d
     assert!(!done.still_loading());
     assert!(!whole.still_loading());
 }
+
+/// Starts a load in `app` that waits for its first rows, with `page` shown.
+fn show_start_page(
+    context: &egui::Context,
+    app: &mut App,
+    page: start_page::StartPage,
+) -> (std::sync::mpsc::Sender<crate::gui_v2::backend::Event>, u64) {
+    app.loaded = false;
+    app.library = Arc::new(Library::default());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.backend.rx = receiver;
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    app.load_job = Some(id);
+    sender
+        .send(crate::gui_v2::backend::Event::StartPage {
+            id,
+            page: Box::new(page),
+        })
+        .unwrap();
+    app.poll(context);
+    app.router.current = Route::BrowsePlay;
+    frame(context, app, [1400.0, 900.0]);
+    (sender, id)
+}
+
+/// `count` made-up rows (titles "Game 00000"…), all on one source.
+fn many_archives(
+    template: &archivefs_core::PersistedArchive,
+    count: usize,
+) -> Vec<archivefs_core::PersistedArchive> {
+    (0..count)
+        .map(|n| {
+            let mut archive = template.clone();
+            archive.id = 1_000_000 + n as i64;
+            archive.display_name = format!("Game {n:05}");
+            archive.normalized_name = archive.display_name.to_lowercase();
+            archive.relative_path = format!("Game {n:05}.zip").into();
+            archive.absolute_path = template
+                .absolute_path
+                .with_file_name(format!("Game {n:05}.zip"));
+            archive
+        })
+        .collect()
+}
+
+#[test]
+fn a_removed_folder_is_never_on_the_live_page_and_an_unknown_card_never_empties_the_shelf() {
+    let _scope = archivefs_core::test_environment::isolate_test_data();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let temp = dat_fixture(&names(4));
+    audit_and_save(&temp);
+    let whole = load_library(&temp.db).unwrap();
+    // The folder is removed from the settings: its rows stay in the database.
+    rusqlite::Connection::open(&temp.db)
+        .unwrap()
+        .execute(
+            "UPDATE source_folders SET removed_from_config_at = '2026-12-01T00:00:00Z'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        start_page::live(&temp.db).is_none(),
+        "no card from a removed folder"
+    );
+    rusqlite::Connection::open(&temp.db)
+        .unwrap()
+        .execute(
+            "UPDATE source_folders SET removed_from_config_at = NULL",
+            [],
+        )
+        .unwrap();
+
+    // A page holding one card the whole library does not list.
+    let page = start_page::live(&temp.db).unwrap();
+    let mut archives: Vec<_> = page
+        .library
+        .games
+        .iter()
+        .map(|g| g.archive.clone())
+        .collect();
+    let mut stranger = archives[0].clone();
+    stranger.id = 987_654;
+    stranger.display_name = "0 Not listed".into();
+    archives.push(stranger);
+    let library = Library::new(archives);
+    let indices = (0..library.games.len()).collect::<Vec<_>>();
+    let page = start_page::StartPage {
+        library: Arc::new(library),
+        indices: Arc::new(indices),
+        total: None,
+        view: page.view.clone(),
+    };
+    let (sender, id) = show_start_page(&context, &mut app, page);
+    let (first, _rest) = crate::gui_v2::backend::library_first_rows(&temp.db).unwrap();
+    sender
+        .send(crate::gui_v2::backend::Event::FirstRows {
+            id,
+            library: Arc::new(first),
+        })
+        .unwrap();
+    app.poll(&context);
+    let kept: Vec<i64> = (app.browse_play.indices.iter())
+        .map(|&i| app.library.games[i].archive.id)
+        .collect();
+    assert_eq!(kept.len(), whole.games.len(), "every listed card kept");
+    assert!(!kept.contains(&987_654));
+}
+
+#[test]
+fn a_game_marked_missing_on_an_away_drive_is_never_called_missing_before_or_after_its_storage_answers()
+ {
+    let temp = dat_fixture(&names(3));
+    let (mut first, _rest) = crate::gui_v2::backend::library_first_rows(&temp.db).unwrap();
+    for game in &mut first.games {
+        game.archive.last_verified_missing_at = Some("2026-12-01T00:00:00Z".into());
+    }
+    // Before storage answered: no missing claim, count or colour.
+    assert!(first.games.iter().all(|g| !g.known_missing()));
+    assert!(
+        first
+            .games
+            .iter()
+            .all(|g| g.not_here() == Some(crate::gui_v2::library::CHECKING_STORAGE))
+    );
+    assert_eq!(first.known_missing.values().sum::<usize>(), 0);
+    // Its drive is away: still not missing, listed as away.
+    let folder = first.games[0]
+        .archive
+        .absolute_path
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    first.set_storage(&[archivefs_core::catalogue_health::FolderFinding {
+        folder,
+        state: archivefs_core::catalogue_health::FolderState::Away,
+    }]);
+    assert!(
+        first
+            .games
+            .iter()
+            .all(|g| !g.known_missing() && g.storage_away())
+    );
+    assert_eq!(first.known_missing.values().sum::<usize>(), 0);
+}
+
+#[test]
+fn a_search_typed_before_the_first_answer_never_keeps_the_early_cards_in_a_large_library() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let temp = dat_fixture(&names(1));
+    let template = load_library(&temp.db).unwrap().games[0].archive.clone();
+    let count = crate::gui_v2::browse_play::IMMEDIATE_FILTER_LIMIT + 50;
+    let whole = Library::new(many_archives(&template, count));
+    // The live page as the database would give it: the first 300 titles.
+    let mut page_library = Library::new(many_archives(&template, 300));
+    page_library.mark_checks_pending();
+    page_library.mark_storage_pending();
+    let page = start_page::StartPage {
+        indices: Arc::new((0..300).collect()),
+        library: Arc::new(page_library),
+        total: None,
+        view: start_page::view_of(&Filter::default(), false, false).unwrap(),
+    };
+    let (sender, id) = show_start_page(&context, &mut app, page);
+    let mut first = whole.clone();
+    first.mark_checks_pending();
+    sender
+        .send(crate::gui_v2::backend::Event::FirstRows {
+            id,
+            library: Arc::new(first),
+        })
+        .unwrap();
+    app.poll(&context);
+    // Large library: the shelf keeps the early cards until the filter answers.
+    frame(&context, &mut app, [1400.0, 900.0]);
+    assert!(
+        app.browse_play.start_shown.is_some(),
+        "kept until the answer"
+    );
+    assert_eq!(app.browse_play.indices.len(), 300);
+    // A search typed now gets its own answer, never the early cards.
+    app.filter.search = "Game 00007".into();
+    let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
+    assert!(app.browse_play.start_shown.is_none());
+    assert!(
+        !strings
+            .iter()
+            .any(|s| s == crate::gui_v2::browse_play::START_PAGE_NOTE)
+    );
+    assert_ne!(app.browse_play.indices.len(), 300, "not the early cards");
+}
+
+#[test]
+fn the_note_about_a_game_no_longer_listed_stays_until_the_next_action() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let temp = dat_fixture(&names(3));
+    app.library = Arc::new(load_library(&temp.db).unwrap());
+    app.loaded = true;
+    app.router.current = Route::BrowsePlay;
+    app.browse_play.focused_not_listed = true;
+    for _ in 0..4 {
+        let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
+        assert!(
+            strings
+                .iter()
+                .any(|s| s == crate::gui_v2::browse_play::FOCUSED_NOT_LISTED),
+            "still said, frame after frame"
+        );
+    }
+    frame_with_events(
+        &context,
+        &mut app,
+        [1400.0, 900.0],
+        vec![egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }],
+    );
+    let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
+    assert!(
+        !strings
+            .iter()
+            .any(|s| s == crate::gui_v2::browse_play::FOCUSED_NOT_LISTED)
+    );
+}

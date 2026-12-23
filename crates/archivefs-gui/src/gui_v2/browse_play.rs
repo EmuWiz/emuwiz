@@ -306,6 +306,8 @@ pub(super) struct StartShown {
     pub total: Option<usize>,
     /// The cards, in their order: compared with the answer that replaces them.
     pub ids: Arc<Vec<i64>>,
+    /// The view the cards were made for: they stand only while it is shown.
+    pub view: super::start_page::View,
 }
 
 /// Cached filter result so typing or scrolling never rescans the catalogue.
@@ -653,20 +655,26 @@ fn two_line_title(text: &str, width: f32) -> egui::text::LayoutJob {
 }
 
 impl App {
+    /// The start-page view the shelf shows now (`None` for one no start
+    /// page is made for).
+    pub(super) fn browse_play_start_view(&self) -> Option<super::start_page::View> {
+        super::start_page::view_of(
+            &self.filter,
+            self.one_per_game.view.enabled,
+            self.collections.scoped().is_some(),
+        )
+    }
+
     pub(super) fn browse_play(&mut self, ui: &mut egui::Ui, selected_id: Option<i64>) {
         // Before this start's first rows: the remembered cards, while the
         // shelf still opens with the view they were for (a search or another
         // system shows "Loading…" instead).
         if !self.loaded
-            && self.browse_play.start_page.as_ref().is_some_and(|page| {
-                super::start_page::view_of(
-                    &self.filter,
-                    self.one_per_game.view.enabled,
-                    self.collections.scoped().is_some(),
-                )
+            && self
+                .browse_play
+                .start_page
                 .as_ref()
-                    != Some(&page.view)
-            })
+                .is_some_and(|page| self.browse_play_start_view().as_ref() != Some(&page.view))
         {
             self.browse_play.start_page = None;
         }
@@ -713,6 +721,7 @@ impl App {
             self.browse_play.start_shown = Some(StartShown {
                 total: page.total,
                 ids: page.ids(),
+                view: page.view.clone(),
             });
             page.indices.clone()
         } else {
@@ -1185,7 +1194,11 @@ impl App {
                 self.browse_play.place = None;
             }
             // The remembered cards handed over: the same games, same place.
-            let from_start_page = self.browse_play.start_shown.is_some();
+            // Only while the shelf still shows the cards' view: a search or
+            // another system typed meanwhile gets its own answer, not them.
+            let view = self.browse_play_start_view();
+            let from_start_page = (self.browse_play.start_shown.as_ref())
+                .is_some_and(|shown| view.as_ref() == Some(&shown.view));
             self.browse_play.reset_scroll |=
                 !only_members_changed && !only_library_changed && !from_start_page;
             if self
@@ -1999,7 +2012,17 @@ impl App {
         }
         if self.browse_play.focused_not_listed {
             ui.label(RichText::new(FOCUSED_NOT_LISTED).color(theme::SECONDARY_TEXT));
-            if self.browse_play.focused_card.is_some() {
+            // Until the next thing the person does (a click, a key, typing),
+            // not just until some card holds focus again.
+            if ui.input(|input| {
+                input.pointer.any_pressed()
+                    || input.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Key { pressed: true, .. } | egui::Event::Text(_)
+                        )
+                    })
+            }) {
                 self.browse_play.focused_not_listed = false;
             }
         }
@@ -2765,15 +2788,29 @@ impl App {
                             // this game (or the whole selection when the
                             // game is part of one). Nothing changes until
                             // the person confirms a preview there.
+                            // A card shown before the library is read cannot
+                            // be renamed yet: said, not silently ignored.
+                            let ready = self.load_job.is_none() && self.library.game(id).is_some();
                             ui.push_id(("v2_browse_play_rename", id), |ui| {
                                 if ui
-                                    .add_sized([inner - 12.0, 34.0], egui::Button::new("Rename"))
+                                    .add_enabled(
+                                        ready,
+                                        egui::Button::new("Rename").min_size(egui::vec2(inner - 12.0, 34.0)),
+                                    )
                                     .on_hover_text(
                                         "Preview a new file name for this game. Nothing changes until you confirm, and Undo is available.",
                                     )
+                                    .on_disabled_hover_text(super::library::APPLY_AFTER_LOADING)
                                     .clicked()
                                 {
                                     self.rename_from_game(id);
+                                }
+                                if !ready {
+                                    ui.label(
+                                        RichText::new(super::library::APPLY_AFTER_LOADING)
+                                            .size(theme::METADATA_SIZE)
+                                            .color(theme::SECONDARY_TEXT),
+                                    );
                                 }
                             });
                             ui.add_space(theme::SPACE_SM);
