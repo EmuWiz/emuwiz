@@ -385,6 +385,7 @@ fn the_records_are_read_on_a_worker_not_by_the_drawing_thread() {
             attention: vec![true],
             ..Default::default()
         },
+        silent: Vec::new(),
     })
     .unwrap();
     page.blue.records_job = Some(rx);

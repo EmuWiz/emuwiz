@@ -184,8 +184,8 @@ pub(super) struct BlueUpdateState {
     backend: Option<Arc<dyn UpdateBackend>>,
     /// The read of the saved records now under way on a worker, and the
     /// number of the newest read asked for.
-    records_job: Option<mpsc::Receiver<RecordsRead>>,
-    records_seq: u64,
+    pub(super) records_job: Option<mpsc::Receiver<RecordsRead>>,
+    pub(super) records_seq: u64,
     /// Folders that did not answer when the records were last read.
     pub(super) silent_folders: Vec<(PathBuf, super::Held)>,
     /// Stopped reads tried again by themselves, and whether the last one ended
