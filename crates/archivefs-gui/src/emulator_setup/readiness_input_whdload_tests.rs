@@ -276,3 +276,60 @@ fn a_chosen_program_that_has_gone_is_all_that_is_said_of_its_emulator() {
         }
     }
 }
+
+/// One floppy image that no catalogue knows: FS-UAE is offered for it from
+/// the library row's system alone, as Blue has it.
+#[test]
+fn an_unknown_floppy_image_has_its_fs_uae_without_a_live_record() {
+    let root = tempfile::tempdir().unwrap();
+    let place = |name: &str| root.path().join(name);
+    for folder in ["Amiga", "fs-uae", "bin"] {
+        std::fs::create_dir(place(folder)).unwrap();
+    }
+    let path = place("Amiga/SunnyQuest.adf");
+    let mut floppy = vec![0_u8; 901_120];
+    floppy[..4].copy_from_slice(b"DOS\0");
+    std::fs::write(&path, floppy).unwrap();
+    std::fs::write(place("made-up.rom"), b"not a real ROM").unwrap();
+    std::fs::write(
+        place("fs-uae/fs-uae.conf"),
+        format!(
+            "amiga_model = A500\nkickstart_file = {}\n",
+            place("made-up.rom").display()
+        ),
+    )
+    .unwrap();
+    let program = place("bin/fs-uae");
+    crate::arcade_mame_probe::tests::write_script(&program, "#!/bin/sh\nexit 0\n");
+    let roots = AmigaProfileDiscoveryRoots {
+        home: place("home"),
+        xdg_config_home: place("config"),
+        xdg_data_home: place("data"),
+        explicit_configuration_roots: vec![(AmigaEmulatorKind::FsUae, place("fs-uae"))],
+        portable_configuration_roots: Vec::new(),
+        explicit_executables: vec![(AmigaEmulatorKind::FsUae, program)],
+        known_version_outputs: Default::default(),
+    };
+    let report =
+        selected_evidence_page::gather_selected_evidence_fast(&path, Some("Amiga")).unwrap();
+    let database = place("no-library.sqlite3");
+    let game = Game {
+        root,
+        path,
+        evidence: selected_evidence_page::SelectedEvidenceState::Ready {
+            generation: 1,
+            report: Box::new(report),
+            hasheous: selected_evidence_page::HasheousState::Idle,
+        },
+        readiness: EmulatorReadinessState::default(),
+    };
+    let _worker = crate::storage_gate::as_worker();
+    let computer = &crate::emulator_setup::amiga_adf::UNKNOWN_TO_CATALOGUES;
+    computer.set(Some((roots, database)));
+    let input = game.input();
+    computer.set(None);
+    assert!(
+        candidate_of("fsuae", &input).is_some(),
+        "FS-UAE is offered for the disk"
+    );
+}

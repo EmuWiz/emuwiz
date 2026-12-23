@@ -136,7 +136,9 @@ pub(crate) fn launch_inputs(focused: &Path, platform: Option<&str>) -> Option<Ad
     if let Some((roots, database)) = UNKNOWN_TO_CATALOGUES.with_borrow(Clone::clone) {
         let config = database.with_extension("toml");
         let media = archivefs_core::launch::local_adf_media(focused).ok()?;
-        return Some(local_inputs_for(&media, platform?, &roots, database, config));
+        return Some(local_inputs_for(
+            &media, platform?, &roots, database, config,
+        ));
     }
     let roots = AmigaProfileDiscoveryRoots::from_environment()?;
     let (database, config) = default_adf_identity_paths()?;

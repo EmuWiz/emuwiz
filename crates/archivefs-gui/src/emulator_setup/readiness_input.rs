@@ -451,13 +451,11 @@ impl ReadinessSources<'_> {
                     // Blue has no live record, only the library row's system.
                     // Where that gives FS-UAE nothing to start, "Try anyway"
                     // below stays as it is.
-                    None => {
-                        amiga_adf::launch_inputs(path, (self.platform_hint)(path).as_deref())
-                            .filter(|inputs| {
-                                !inputs.requests.is_empty()
-                                    || !amiga_adf::is_local_media(&inputs.identity)
-                            })
-                    }
+                    None => amiga_adf::launch_inputs(path, (self.platform_hint)(path).as_deref())
+                        .filter(|inputs| {
+                            !inputs.requests.is_empty()
+                                || !amiga_adf::is_local_media(&inputs.identity)
+                        }),
                 }
             })
         })
