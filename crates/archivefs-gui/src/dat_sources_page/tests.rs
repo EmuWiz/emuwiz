@@ -7501,27 +7501,21 @@ fn dat_acquisition_entry_point_exposes_existing_safe_provider_paths_without_auto
         ..Default::default()
     };
     let output = render(&view, &mut ui_state);
-    assert!(rendered_text_contains(
-        &output,
-        "Get evidence for your library"
-    ));
-    assert!(rendered_text_contains(&output, "No-Intro — cartridge ROMs"));
-    assert!(rendered_text_contains(&output, "Open DAT-o-MATIC"));
-    assert!(rendered_text_contains(&output, "Choose downloaded ZIP…"));
-    assert!(rendered_text_contains(&output, "WHDLoad — Amiga packages"));
-    assert!(rendered_text_contains(&output, "Choose WHDLoad DAT…"));
-    assert!(rendered_text_contains(&output, "TOSEC — vintage systems"));
-    assert!(rendered_text_contains(&output, "Open TOSEC downloads"));
-    assert!(rendered_text_contains(
-        &output,
-        "Import downloaded TOSEC pack…"
-    ));
-    assert!(rendered_text_contains(
-        &output,
-        "Redump — disc and BIOS metadata"
-    ));
-    assert!(rendered_text_contains(&output, "MAME and other local DATs"));
-    assert!(rendered_text_contains(&output, "Choose local DAT…"));
+    // One way in for every kind of catalogue, and none of the earlier ones.
+    assert!(rendered_text_contains(&output, front::ADD));
+    for name in ["No-Intro", "TOSEC", "Redump", "FBNeo"] {
+        assert!(rendered_text_contains(&output, name), "{name}");
+    }
+    for gone in [
+        "Choose downloaded ZIP…",
+        "Choose WHDLoad DAT…",
+        "Import downloaded TOSEC pack…",
+        "Choose extracted release folder",
+        "Choose local DAT…",
+        "Import FBNeo DAT…",
+    ] {
+        assert!(!rendered_text_contains(&output, gone), "{gone}");
+    }
 }
 
 const TOSEC_AMIGA_FLOPPY: &str = r#"<?xml version="1.0"?>
@@ -7561,7 +7555,7 @@ fn a_catalogue_recognised_by_its_release_is_named_and_can_be_left_out() {
     write(quiet, "");
 
     let mut page = fixture.page();
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.start_pack_folder_import(root);
     page.wait_tosec_job();
     let pack = page.view().tosec_packs[0].clone();
     for group in pack.groups.iter() {
@@ -7639,7 +7633,7 @@ fn whdload_local_import_requires_the_parsed_catalogue_identity_and_preserves_pro
     let invalid = fixture.write("lookalike.dat", LOGIQX);
     let mut page = fixture.page();
 
-    page.apply(DatSourcesPageAction::AddWHDLoadDat { path: invalid });
+    page.add_whdload_catalogue(invalid);
     assert!(page.view().rows.is_empty());
     assert!(
         page.view()
@@ -7648,7 +7642,7 @@ fn whdload_local_import_requires_the_parsed_catalogue_identity_and_preserves_pro
             .is_some_and(|error| error.contains("expected Commodore - Amiga - WHDLoad"))
     );
 
-    page.apply(DatSourcesPageAction::AddWHDLoadDat { path: valid });
+    page.add_whdload_catalogue(valid);
     assert_eq!(page.draft.entries().len(), 1);
     let entry = &page.draft.entries()[0];
     assert_eq!(entry.display_name, "WHDLoad / Retroplay catalogue");
@@ -7864,7 +7858,7 @@ fn a_partial_tosec_pack_inventory_is_refused_and_nothing_is_saved() {
         );
     }
     let mut page = fixture.page();
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack });
+    page.start_pack_folder_import(pack);
     page.wait_tosec_job();
 
     let view = page.view();
@@ -7891,7 +7885,7 @@ fn tosec_pack_inventory_starts_with_empty_selection_and_renders_bounded_groups()
         TOSEC_ISO_DEFERRED,
     );
     let mut page = fixture.page();
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack.clone() });
+    page.start_pack_folder_import(pack.clone());
     page.wait_tosec_job();
 
     let view = page.view();
@@ -8009,7 +8003,7 @@ fn tosec_missing_pack_is_honest_after_restart_and_selection_is_explicit() {
         TOSEC_AMIGA_FLOPPY,
     );
     let mut page = fixture.page();
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack.clone() });
+    page.start_pack_folder_import(pack.clone());
     page.wait_tosec_job();
     let group = page.view().tosec_packs[0].groups[0].key.clone();
     let pack_id = page.view().tosec_packs[0].pack_id.clone();
@@ -8039,7 +8033,7 @@ fn tosec_selection_stages_then_activates_managed_content_without_source_dependen
         TOSEC_AMIGA_FLOPPY,
     );
     let mut page = fixture.page();
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack.clone() });
+    page.start_pack_folder_import(pack.clone());
     page.wait_tosec_job();
     let view = page.view();
     let pack_id = view.tosec_packs[0].pack_id.clone();
@@ -9906,7 +9900,6 @@ fn no_intro_pack_selection_is_mutation_free_and_uses_only_the_homepage() {
         view.no_intro_selected_pack.as_ref().unwrap().0,
         "downloaded-pack.zip"
     );
-    assert!(view.no_intro_inspection.is_none());
     assert!(view.no_intro_installed.is_none());
     assert!(!fixture.root.join("state.json").exists());
     assert_eq!(
@@ -10537,7 +10530,6 @@ mod dat_coverage_section {
         let view = page.view();
         let mut ui_state = DatSourcesPageUi::default();
         let output = render_with_details(&view, &mut ui_state);
-        assert!(rendered_text_contains(&output, "Collection coverage"));
         assert!(rendered_text_contains(
             &output,
             "How much of each catalogue you own"
@@ -11198,7 +11190,7 @@ fn importing_an_updated_pack_neither_loses_a_choice_nor_turns_one_on() {
 fn choosing_an_updated_release_folder_keeps_choices_and_says_so() {
     let fixture = Fixture::new();
     let (mut page, new) = page_with_an_older_release(&fixture);
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: new });
+    page.start_pack_folder_import(new);
     assert!(page.is_busy(), "read off the window thread");
     page.wait_tosec_job();
     let ticked = ticked_names(&page, "new");

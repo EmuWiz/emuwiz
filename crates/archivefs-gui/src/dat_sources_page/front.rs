@@ -2,6 +2,7 @@
 //! add catalogues, one to bring them up to date, how each kind stays up to
 //! date, and the list. Everything else is behind Details.
 use super::*;
+use archivefs_core::dat::catalogue_recognition::same_platform;
 use archivefs_core::dat::catalogue_status::{Family, FamilyAction, FamilyStatus, UpdateWay};
 
 /// Which part of the page is drawn.
@@ -10,6 +11,8 @@ pub(crate) enum DatPagePart {
     /// Front and details below each other, as in the setup assistant.
     All,
     Front,
+    /// What there is for the system of the game the page was opened for.
+    System,
     Details,
 }
 
@@ -68,7 +71,7 @@ fn show_buttons(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
     let idle = !view.background_busy && view.load_error.is_none();
     ui.horizontal_wrapped(|ui| {
         let file = widgets::action_button(ui, ADD, widgets::ActionStyle::Secondary, idle)
-            .on_hover_text("A pack you downloaded (ZIP) or a single DAT file, from any provider. EmuWiz finds out by itself what it is and sets the system. No game file is changed.")
+            .on_hover_text("A pack you downloaded (ZIP) or a single DAT file, from any provider: No-Intro, TOSEC, Redump, MAME, FBNeo or the Amiga's WHDLoad list. EmuWiz finds out by itself what it is and sets the system. No game file is changed.")
             .clicked();
         if let Some(path) = crate::ui::picker::Dialog::new()
             .of("add-catalogues")
@@ -96,15 +99,113 @@ fn show_buttons(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
     action
 }
 
+/// The system of the game the person came from: what checks it now, and the
+/// next step when nothing does.
+pub(super) fn show_system(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    ui_state: &mut DatSourcesPageUi,
+) -> Option<DatSourcesPageAction> {
+    let system = ui_state.for_system.clone()?;
+    let mut action = None;
+    let its: Vec<_> = view
+        .rows
+        .iter()
+        .filter(|row| {
+            row.enabled
+                && row
+                    .platform_id
+                    .as_deref()
+                    .is_some_and(|of| same_platform(of, &system))
+        })
+        .collect();
+    let there = its.len();
+    if there > 0 {
+        ui.label(if there == 1 {
+            "1 catalogue is there for this system.".to_string()
+        } else {
+            format!("{there} catalogues are there for this system.")
+        });
+    }
+    let known = view
+        .catalogue_coverage
+        .iter()
+        .find(|row| same_platform(&row.support.platform, &system));
+    match known {
+        Some(row) => {
+            ui.label(&row.support.explanation);
+        }
+        None if view.coverage_loading => {
+            ui.weak("Looking up what there is for this system\u{2026}");
+        }
+        None => {}
+    }
+    ui.horizontal_wrapped(|ui| {
+        if there > 0
+            && widgets::action_button(
+                ui,
+                "Show them in the list",
+                widgets::ActionStyle::Secondary,
+                true,
+            )
+            .clicked()
+        {
+            let shown = its.iter().find_map(|row| row.platform_display.as_deref());
+            ui_state.show_entry(shown.unwrap_or(&system));
+        }
+        let Some(row) = known else { return };
+        let idle = !view.background_busy && view.managed_load_error.is_none();
+        if row.support.state == CatalogueSupport::AvailableNotInstalled
+            && widgets::action_button(ui, "Download and use", widgets::ActionStyle::Primary, idle)
+                .clicked()
+        {
+            action = Some(DatSourcesPageAction::SetUpSystemCatalogue {
+                platform: system.clone(),
+            });
+        } else if row.support.state != CatalogueSupport::InstalledWorking
+            && let Some(link) = row.support.source_link
+        {
+            if widgets::action_button(
+                ui,
+                "Open its download page",
+                widgets::ActionStyle::Secondary,
+                true,
+            )
+            .clicked()
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(link));
+            }
+            ui.label(format!(
+                "Then add the file with \u{201c}{ADD}\u{201d} below."
+            ));
+        }
+    });
+    action
+}
+
 fn show_no_intro_question(
     ui: &mut egui::Ui,
     view: &DatSourcesPageView,
 ) -> Option<DatSourcesPageAction> {
     let mut action = None;
     let idle = !view.background_busy;
-    if let Some(question) = view.no_intro_question {
+    if view.no_intro_replaced {
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{question} Use it instead?"));
+            ui.label("The new No-Intro pack is used now.");
+            if widgets::action_button(ui, "Undo", widgets::ActionStyle::Secondary, idle).clicked() {
+                action = Some(DatSourcesPageAction::RollbackNoIntroPack);
+            }
+        });
+    }
+    // One that was read in an earlier session and never taken into use.
+    let left = (view.no_intro_staged.is_some() && idle)
+        .then_some(view.no_intro_staged_comparison)
+        .flatten()
+        .filter(|is| *is == NoIntroPackComparison::NoActiveSnapshot)
+        .map(|_| "A No-Intro pack was read, but is not used yet.");
+    if let Some(question) = view.no_intro_question.as_deref().or(left) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{question} Do you want to use it?"));
             if widgets::action_button(ui, "Use it", widgets::ActionStyle::Secondary, idle).clicked()
             {
                 action = Some(DatSourcesPageAction::ActivateNoIntroPack);

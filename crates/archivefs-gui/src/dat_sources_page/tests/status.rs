@@ -269,7 +269,7 @@ fn page_with_pack(fixture: &Fixture) -> (DatSourcesPageState, String, TosecSelec
         super::TOSEC_AMIGA_FLOPPY,
     );
     let mut page = fixture.page();
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.start_pack_folder_import(root);
     page.wait_tosec_job();
     let pack = &page.view().tosec_packs[0];
     let (id, key) = (pack.pack_id.clone(), pack.groups[0].key.clone());
@@ -494,7 +494,7 @@ fn what_the_page_says_is_replaced_is_replaced_and_undo_gives_the_same_list_back(
     page.reload_setup();
     let before = std::fs::read(&fixture.config_path).unwrap();
 
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.start_pack_folder_import(root);
     page.wait_tosec_job();
     let pack = page.view().tosec_packs[0].clone();
     for group in pack.groups.iter() {
@@ -643,7 +643,7 @@ fn a_pack_taken_into_use_verifies_a_game_without_a_restart() {
 
     let mut page = fixture.page().with_database_path(Some(database.clone()));
     let root = fixture.root.join("pack");
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.start_pack_folder_import(root);
     page.wait_tosec_job();
     let pack = page.view().tosec_packs[0].clone();
     page.apply(DatSourcesPageAction::SetTosecSelection {

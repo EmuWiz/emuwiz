@@ -582,6 +582,10 @@ impl WorkflowStatus {
                         if c.new == 1 { "it" } else { "them" }
                     ));
                 }
+                if let Some(others) = self.other_catalogues() {
+                    line.push(' ');
+                    line.push_str(&others);
+                }
                 line
             }
         };
@@ -754,16 +758,48 @@ impl WorkflowStatus {
         ))
     }
 
-    /// The whole list in numbers, for Details.
-    pub fn list_line(&self) -> Option<String> {
-        self.catalogues.as_ref().map(|c| {
-            format!(
-                "Catalogue list: {} in all, {} switched on, {} of them without a system.",
-                number(c.in_list),
-                number(c.switched_on),
-                number(c.without_system),
-            )
-        })
+    /// What the catalogues in the list do that check no game: together with
+    /// those that do, all of them. `None` when there is no other.
+    fn other_catalogues(&self) -> Option<String> {
+        let c = self.catalogues.as_ref()?;
+        let others = c.in_list.saturating_sub(c.in_use);
+        let waiting = &self.systems_without_catalogue;
+        let to_set = for_waiting_games(&c.choices, waiting).len()
+            + for_waiting_games(&c.certain, waiting).len();
+        let to_set = to_set.min(c.without_system);
+        let is = |n: usize, one: &str, many: &str| {
+            (n > 0).then(|| format!("{} {}", number(n), if n == 1 { one } else { many }))
+        };
+        let parts: Vec<String> = [
+            is(to_set, "waits for its system", "wait for their system"),
+            is(
+                c.without_system - to_set,
+                "is not needed for your games",
+                "are not needed for your games",
+            ),
+            is(
+                c.with_system.saturating_sub(c.in_use),
+                "cannot be used yet",
+                "cannot be used yet",
+            ),
+            is(
+                c.in_list.saturating_sub(c.switched_on),
+                "is switched off",
+                "are switched off",
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let (last, first) = parts.split_last()?;
+        let parts = match first {
+            [] => last.clone(),
+            _ => format!("{} and {last}", first.join(", ")),
+        };
+        Some(format!(
+            "Of the {} in your list, {parts}.",
+            counted(others, "other", "others")
+        ))
     }
 }
 
@@ -1252,6 +1288,43 @@ mod tests {
         assert_eq!(status.headline, "Everything is ready.");
         assert_eq!(status.next_step(), None, "no button stands out");
         assert_eq!(status.why_paused(), None);
+    }
+
+    #[test]
+    fn every_catalogue_of_the_list_is_accounted_for() {
+        let mut facts = counted_facts();
+        facts.catalogues = Some(CatalogueOverview {
+            in_list: 466,
+            switched_on: 458,
+            with_system: 179,
+            without_system: 279,
+            in_use: 179,
+            choices: vec![SystemChoice {
+                id: "gb".into(),
+                name: "gb".into(),
+                systems: vec!["GameBoy".into()],
+            }],
+            ..Default::default()
+        });
+        facts.systems_without_catalogue = vec![SystemWithoutCatalogue {
+            system: "GameBoy".into(),
+            games: 5,
+        }];
+        let [line, _] = WorkflowStatus::new(facts.clone()).count_lines();
+        // 179 + 1 + 278 + 8 = 466.
+        assert!(
+            line.ends_with(
+                "Of the 287 others in your list, 1 waits for its system, 278 are not needed \
+                 for your games and 8 are switched off."
+            ),
+            "{line}"
+        );
+        if let Some(all) = &mut facts.catalogues {
+            (all.in_list, all.switched_on, all.without_system) = (179, 179, 0);
+            all.choices.clear();
+        }
+        let [line, _] = WorkflowStatus::new(facts).count_lines();
+        assert!(!line.contains("in your list"), "{line}");
     }
 
     #[test]

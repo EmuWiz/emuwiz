@@ -173,11 +173,6 @@ mod tests {
         });
         let view = page.view();
         assert!(view.no_intro_checking);
-        assert_eq!(
-            verify_summary::build(&view).no_intro,
-            verify_summary::NoIntroHealthView::Unavailable,
-            "still checking is not the same as no pack"
-        );
         let ctx = egui::Context::default();
         let mut texts = Vec::new();
         for _ in 0..2 {

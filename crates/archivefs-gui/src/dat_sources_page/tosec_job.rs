@@ -65,7 +65,6 @@ pub(super) enum TosecJobResult {
         path: PathBuf,
         what: Result<super::add_any::Added, String>,
     },
-    NoIntroInspected(Box<Result<NoIntroPackInspection, String>>),
     NoIntroStaged(Box<NoIntroStagedParts>),
     NoIntroActivated(Box<Result<NoIntroPackActivationReport, String>>),
     Staged {
@@ -238,7 +237,9 @@ impl DatSourcesPageState {
         self.start_pack_read(source, true, false);
     }
 
-    /// Imports an extracted release folder without ticking anything new.
+    /// Imports an extracted release folder without ticking anything new, as
+    /// an import noted by an earlier version is repeated.
+    #[cfg(test)]
     pub(super) fn start_pack_folder_import(&mut self, root: PathBuf) {
         self.start_pack_read(root, false, false);
     }
@@ -859,10 +860,6 @@ impl DatSourcesPageState {
         match result {
             TosecJobResult::Activated(result) => self.finish_tosec_activation(*result),
             TosecJobResult::RolledBack(result) => self.finish_tosec_rollback(*result),
-            TosecJobResult::NoIntroInspected(result) => match *result {
-                Ok(inspection) => self.no_intro_inspection = Some(inspection),
-                Err(error) => self.no_intro_action_error = Some(error),
-            },
             TosecJobResult::Recognised { path, what } => self.add_recognised(path, what),
             TosecJobResult::NoIntroStaged(result) => {
                 self.finish_no_intro_stage(*result);

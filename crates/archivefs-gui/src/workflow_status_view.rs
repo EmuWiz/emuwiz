@@ -185,9 +185,6 @@ pub(crate) fn show_details(
     state: &mut StatusUi,
 ) -> Option<Ask> {
     let mut ask = None;
-    if let Some(line) = status.list_line() {
-        ui.label(line);
-    }
     for (index, need) in status.needs.iter().enumerate() {
         if !need.in_details() {
             continue;

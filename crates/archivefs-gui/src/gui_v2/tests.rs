@@ -5244,42 +5244,21 @@ fn gui_v2_dat_management_is_the_native_normal_route() {
 }
 
 #[test]
-fn gui_v2_dat_page_explains_bounded_no_intro_import_without_legacy_handoff() {
+fn the_catalogue_page_has_one_way_to_add_and_one_to_update() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Dat);
 
     let strings = text(&frame(&context, &mut app, [1280.0, 16000.0]));
 
-    assert!(strings.iter().any(|value| value == "Import a catalogue"));
-    assert!(strings.iter().any(|value| value == "No-Intro pack import"));
-    assert!(
-        strings
-            .iter()
-            .any(|value| value.contains("Download the pack from No-Intro"))
-    );
-    // No plain-text label may impersonate the chooser, and the pointer names
-    // the real button and keeps storage jargon out of normal mode.
-    assert!(!strings.iter().any(|value| value == "Choose No-Intro ZIP"));
+    let times = |wanted: &str| strings.iter().filter(|value| *value == wanted).count();
+    assert_eq!(times(crate::dat_sources_page::front::ADD), 1);
+    assert_eq!(times("Check for updates"), 1);
+    assert_eq!(times("Your catalogues"), 1);
     assert!(
         !strings
             .iter()
-            .any(|value| value.contains("content-addressed"))
-    );
-    assert!(strings.iter().any(|value| value.contains(&format!(
-        "\u{201c}{}\u{201d}",
-        crate::dat_sources_page::NO_INTRO_CHOOSER
-    ))));
-    let tall = text(&frame(&context, &mut app, [1280.0, 16000.0]));
-    assert!(
-        tall.iter()
-            .any(|value| value == crate::dat_sources_page::NO_INTRO_CHOOSER),
-        "the real chooser button is on the same page"
-    );
-    assert!(
-        !strings
-            .iter()
-            .any(|value| value.contains("separate window"))
+            .any(|value| value.contains("separate window") || value.contains("content-addressed"))
     );
 }
 
@@ -10493,11 +10472,8 @@ fn setting_up_identification_data_carries_the_game_and_system_and_offers_the_way
     assert_eq!(app.router.current, Route::Section(Section::Dat));
     assert_eq!(app.review.dat_context, Some((1, "SNES".into())));
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
-    assert!(
-        shows(&strings, "Setting up identification data for SNES"),
-        "{strings:?}"
-    );
-    assert!(shows(&strings, "Back to Review identity"));
+    assert!(shows(&strings, "Catalogues for SNES"), "{strings:?}");
+    assert!(shows(&strings, "Back to the game"));
     // returning re-reads what is recorded
     app.review.knowledge_for = Some(1);
     app.go(Route::ReviewIdentity(1));

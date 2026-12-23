@@ -753,16 +753,14 @@ impl App {
                         Route::Section(Section::Sources) => self.sources(ui),
                         Route::Section(Section::Romm) => self.romm_library_page(ui),
                         Route::Section(Section::Dat) => {
+                            self.dat_page_for_a_game(ui);
                             self.show_workflow_status(ui, false);
                             ui.add_space(8.0);
                             self.dat_page_part(ui, DatPagePart::Front);
-                            // Setting up one game goes on in there.
-                            let open = self.review.dat_context.is_some();
                             egui::CollapsingHeader::new("Details")
                                 .id_salt("dat-page-details")
                                 // Page tests look at what is inside.
                                 .default_open(cfg!(test))
-                                .open(open.then_some(true))
                                 .show(ui, |ui| {
                                     self.show_workflow_status(ui, true);
                                     self.dat_sources(ui);
@@ -4243,6 +4241,26 @@ impl App {
         ui.separator();
     }
 
+    /// Opened from one game: its system first, marked, with the way back.
+    fn dat_page_for_a_game(&mut self, ui: &mut egui::Ui) {
+        let Some((game, platform)) = self.review.dat_context.clone() else {
+            return;
+        };
+        let mark = egui::Stroke::new(2.0, ui.visuals().selection.stroke.color);
+        egui::Frame::group(ui.style()).stroke(mark).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(format!("Catalogues for {platform}"));
+                if ui.button("Back to the game").clicked() {
+                    self.review.dat_context = None;
+                    self.go(Route::ReviewIdentity(game));
+                }
+            });
+            self.dat_page_part(ui, DatPagePart::System);
+        });
+        ui.add_space(8.0);
+    }
+
     fn dat_sources(&mut self, ui: &mut egui::Ui) {
         if ui.button("Verify library games…").clicked() {
             let platform = self
@@ -4258,16 +4276,6 @@ impl App {
             } else {
                 self.go(route);
             }
-        }
-        if let Some((game, platform)) = self.review.dat_context.clone() {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.strong(format!("Setting up identification data for {platform}"));
-                ui.label("Choose a compatible catalogue, preview this system's library games and confirm verification.");
-                if ui.button("Back to Review identity").clicked() {
-                    self.review.dat_context = None;
-                    self.go(Route::ReviewIdentity(game));
-                }
-            });
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Need to rename verified files to their trusted DAT names?");
@@ -4298,6 +4306,8 @@ impl App {
                 ui.ctx().clone(),
             ))
         });
+        let game = self.review.dat_context.as_ref();
+        workflows.dat_page_system(game.map(|(_, platform)| platform.clone()));
         if let Some(route) = workflows.show_dat_sources(ui, &mut self.activity, part) {
             self.go(route);
         }

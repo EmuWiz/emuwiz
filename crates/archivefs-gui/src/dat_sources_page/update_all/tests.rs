@@ -181,7 +181,7 @@ fn the_libretro_route_is_a_labelled_browser_download_never_an_automatic_source()
 fn recommended_setup_never_adds_the_optional_libretro_lists() {
     let temp = tempfile::tempdir().unwrap();
     let mut page = page(temp.path());
-    page.set_up_recommended();
+    page.set_up_recommended(None);
     let managed = format!("{:?}", page.managed_sources.descriptors().unwrap());
     assert!(!managed.to_lowercase().contains("libretro"), "{managed}");
     assert!(!temp.path().join("custom_dat_sources.json").exists());
@@ -249,9 +249,13 @@ fn a_catalogue_no_system_uses_is_never_counted_as_in_use() {
     ];
     let summary = validation_summary(&rows);
     assert_eq!(
-        summary.line(),
-        "1 in use \u{b7} 0 in use, with notes \u{b7} 0 need attention \u{b7} 0 not checked yet \
-         \u{b7} 3 imported, not used by any system yet \u{b7} 1 switched off \u{b7} 1 after you save"
+        (
+            summary.in_use,
+            summary.not_used,
+            summary.switched_off,
+            summary.unsaved
+        ),
+        (1, 3, 1, 1)
     );
     assert_eq!(summary.unused[0].name, "no system");
     assert!(summary.unused[0].reason.contains("Choose its system"));

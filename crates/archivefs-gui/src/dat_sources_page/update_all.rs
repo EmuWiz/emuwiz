@@ -169,27 +169,6 @@ pub(crate) struct ValidationSummary {
     pub(crate) unused: Vec<AttentionRow>,
 }
 
-impl ValidationSummary {
-    pub(crate) fn line(&self) -> String {
-        let mut line = format!(
-            "{} in use \u{b7} {} in use, with notes \u{b7} {} need attention \u{b7} {} not checked \
-             yet \u{b7} {} imported, not used by any system yet",
-            self.in_use,
-            self.in_use_with_notes,
-            self.need_attention,
-            self.not_checked,
-            self.not_used
-        );
-        if self.switched_off > 0 {
-            line.push_str(&format!(" \u{b7} {} switched off", self.switched_off));
-        }
-        if self.unsaved > 0 {
-            line.push_str(&format!(" \u{b7} {} after you save", self.unsaved));
-        }
-        line
-    }
-}
-
 pub(crate) fn validation_summary(rows: &[DatSourceRowView]) -> ValidationSummary {
     let mut summary = ValidationSummary::default();
     for row in rows {
@@ -500,7 +479,7 @@ impl DatSourcesPageState {
     /// adds each missing Redump catalogue for a system in the library (set to
     /// update weekly) and downloads it through the normal verified update.
     /// Systems that only allow a browser download are listed, not guessed.
-    pub(super) fn set_up_recommended(&mut self) {
+    pub(super) fn set_up_recommended(&mut self, only: Option<&str>) {
         use archivefs_core::dat::updates::{RedumpBiosSystem, RedumpGameSystem};
         self.update_all.confirm_recommended = false;
         if !self.can_change_managed_sources() {
@@ -513,6 +492,7 @@ impl DatSourcesPageState {
             .coverage
             .iter()
             .filter(|row| row.support.state == CatalogueSupport::AvailableNotInstalled)
+            .filter(|row| only.is_none_or(|one| same_platform(&row.support.platform, one)))
         {
             let wanted = archivefs_core::game_identity::IdentityPlatform::from_catalogue(Some(
                 &row.support.platform,
@@ -910,35 +890,8 @@ fn show_unfinished_imports(
 /// The catalogues EmuWiz downloads, the imports and the systems.
 pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
     let mut action = None;
-    let rows = || {
-        view.managed_rows
-            .iter()
-            .chain(&view.redump_bios_rows)
-            .chain(&view.redump_game_rows)
-            .chain(&view.fbneo_rows)
-    };
-    // Redump game lists are added by hand, so they are not part of the
-    // "EmuWiz downloads for you" figures.
-    let counts = count_catalogues(rows().filter(|row| !is_manual_redump_games(row)));
     widgets::full_width_card(ui, |ui| {
-        ui.strong("The catalogues EmuWiz downloads for you, counted");
-        ui.weak("Only the lists EmuWiz can fetch itself are counted here. Lists you imported by hand are counted below.");
-        ui.horizontal_wrapped(|ui| {
-            for (label, value) in [
-                ("installed", counts.installed),
-                ("confirmed up to date", counts.up_to_date),
-                ("update available", counts.outdated),
-                ("not checked yet", counts.unchecked),
-                ("not installed yet", counts.missing),
-                ("could not be checked", counts.failed),
-            ] {
-                ui.label(format!("{value} {label}"));
-                ui.separator();
-            }
-        });
-        if counts.unchecked > 0 {
-            ui.weak("\"Confirmed up to date\" appears only after a check against the provider. Until you check, a catalogue is installed, but whether it is the newest is not known.");
-        }
+        ui.strong("The catalogues for your systems");
         let recommended: Vec<&CoverageRow> = view
             .catalogue_coverage
             .iter()
@@ -1116,8 +1069,6 @@ fn show_validation_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) {
         return;
     }
     ui.add_space(4.0);
-    ui.strong("Catalogue checks");
-    ui.label(summary.line());
     if summary.need_attention > 0 {
         egui::CollapsingHeader::new(format!(
             "Show the {} that need attention",

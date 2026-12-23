@@ -830,10 +830,15 @@ pub(crate) fn reference_inventory() -> Option<archivefs_core::identity_attention
         }
         match &summary.platform {
             EvidenceValue::Assigned(platform) | EvidenceValue::Confirmed(platform) => {
-                inventory.platforms.insert(
-                    archivefs_core::canonical_platform_for_alias(platform)
-                        .unwrap_or(platform)
-                        .to_lowercase(),
+                let platform =
+                    archivefs_core::canonical_platform_for_alias(platform).unwrap_or(platform);
+                // One list serves both names of a system, such as PC Engine
+                // and TurboGrafx-16.
+                inventory.platforms.extend(
+                    archivefs_core::platform::equivalent_platform_ids(platform)
+                        .into_iter()
+                        .chain([platform])
+                        .map(str::to_lowercase),
                 );
             }
             _ => inventory.has_unattributed = true,

@@ -89,9 +89,9 @@ use archivefs_core::dat::sources::{
     suggest_display_name, validate_dat_source,
 };
 use archivefs_core::dat::tosec_release_pack::{
-    PackAvailability, PersistedTosecPack, TOSEC_OFFICIAL_DOWNLOADS_PAGE, TosecManagedCandidate,
-    TosecManagedSnapshotStore, TosecPackDat, TosecRevisionComparison, TosecSelectionKey,
-    default_tosec_packs_path, load_tosec_packs, save_tosec_packs,
+    PackAvailability, PersistedTosecPack, TosecManagedCandidate, TosecManagedSnapshotStore,
+    TosecPackDat, TosecRevisionComparison, TosecSelectionKey, default_tosec_packs_path,
+    load_tosec_packs, save_tosec_packs,
 };
 use archivefs_core::dat::updates::{
     HttpsManagedDatTransport, ManagedDatProvider, ManagedDatReadOnlySource,
@@ -101,13 +101,13 @@ use archivefs_core::dat::updates::{
     rollback_managed_dat_to_previous, update_managed_dat,
 };
 use archivefs_core::identity_source::no_intro::{
-    NO_INTRO_DATOMATIC_DOWNLOAD_PAGE, NoIntroPackActivationReport, NoIntroPackClassification,
-    NoIntroPackComparison, NoIntroPackDelta, NoIntroPackImportReport, NoIntroPackImportStatus,
-    NoIntroPackInspection, activate_staged_no_intro_pack_at, compare_no_intro_sources,
-    compare_staged_no_intro_pack_at, inspect_no_intro_pack, load_current_no_intro_pack,
-    load_current_no_intro_pack_summary, load_no_intro_snapshots_in_use_at,
-    load_staged_no_intro_pack_at, load_staged_no_intro_pack_summary_at, report_no_intro_lifecycle,
-    rollback_no_intro_pack_at, stage_no_intro_pack,
+    NoIntroPackActivationReport, NoIntroPackClassification, NoIntroPackComparison,
+    NoIntroPackDelta, NoIntroPackImportReport, NoIntroPackImportStatus, NoIntroPackInspection,
+    activate_staged_no_intro_pack_at, compare_no_intro_sources, compare_staged_no_intro_pack_at,
+    load_current_no_intro_pack, load_current_no_intro_pack_summary,
+    load_no_intro_snapshots_in_use_at, load_staged_no_intro_pack_at,
+    load_staged_no_intro_pack_summary_at, report_no_intro_lifecycle, rollback_no_intro_pack_at,
+    stage_no_intro_pack,
 };
 use archivefs_core::safe_read::TrustedRoots;
 use archivefs_core::source_availability::Bounded;
@@ -1016,8 +1016,9 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) tosec_managed: TosecManagedLifecycleView,
     pub(crate) no_intro_selected_pack: Option<(String, u64)>,
     /// Why the pack just read is not used without asking.
-    pub(crate) no_intro_question: Option<&'static str>,
-    pub(crate) no_intro_inspection: Option<NoIntroPackInspection>,
+    pub(crate) no_intro_question: Option<String>,
+    /// The pack in use has just replaced another one.
+    pub(crate) no_intro_replaced: bool,
     pub(crate) no_intro_staged: Option<NoIntroPackInspection>,
     pub(crate) no_intro_staged_comparison: Option<NoIntroPackComparison>,
     pub(crate) no_intro_delta: Option<NoIntroPackDelta>,
@@ -2619,18 +2620,9 @@ pub(crate) enum DatSourcesPageAction {
     CancelMameReplacement {
         id: String,
     },
-    /// A deliberately narrow local import for the public Retroplay-derived
-    /// WHDLoad catalogue.  It remains a user-selected local DAT: no Retroplay
-    /// package infrastructure is downloaded or scraped by EmuWiz.
-    AddWHDLoadDat {
-        path: PathBuf,
-    },
-    OpenNoIntroDownloadPage,
     ChooseNoIntroPack {
         path: PathBuf,
     },
-    InspectNoIntroPack,
-    StageNoIntroPack,
     ActivateNoIntroPack,
     RollbackNoIntroPack,
     AddFolder {
@@ -2759,6 +2751,10 @@ pub(crate) enum DatSourcesPageAction {
     PreviewRecommendedCatalogues,
     /// Confirmed: add and download them.
     SetUpRecommendedCatalogues,
+    /// Adds and downloads the catalogue EmuWiz can fetch for one system.
+    SetUpSystemCatalogue {
+        platform: String,
+    },
     CancelRecommendedCatalogues,
     /// A TOSEC pack ZIP or extracted folder in one step, with the groups for
     /// the person's own systems ticked.
@@ -2787,10 +2783,6 @@ pub(crate) enum DatSourcesPageAction {
     RollbackManagedDat {
         source_id: ManagedDatSourceId,
     },
-    ImportTosecReleasePack {
-        root: PathBuf,
-    },
-    OpenTosecDownloads,
     RemoveTosecReleasePack {
         pack_id: String,
     },
@@ -3808,8 +3800,8 @@ pub(crate) struct DatSourcesPageState {
     no_intro_selected_pack: Option<PathBuf>,
     /// The pack being read is used straight away when that is certain.
     no_intro_one_press: bool,
-    no_intro_question: Option<&'static str>,
-    no_intro_inspection: Option<NoIntroPackInspection>,
+    no_intro_question: Option<String>,
+    no_intro_replaced: bool,
     no_intro_staged: Option<NoIntroPackInspection>,
     no_intro_staged_comparison: Option<NoIntroPackComparison>,
     no_intro_delta: Option<NoIntroPackDelta>,
@@ -4236,7 +4228,7 @@ impl DatSourcesPageState {
             no_intro_selected_pack: None,
             no_intro_one_press: false,
             no_intro_question: None,
-            no_intro_inspection: None,
+            no_intro_replaced: false,
             no_intro_staged: None,
             no_intro_staged_comparison: None,
             no_intro_delta: None,
@@ -5381,21 +5373,18 @@ impl DatSourcesPageState {
                 self.review_decisions.clear();
                 self.abandon_apply_work();
             }
-            DatSourcesPageAction::AddWHDLoadDat { path } => self.add_whdload_catalogue(path),
-            DatSourcesPageAction::OpenNoIntroDownloadPage => {
-                self.no_intro_action_error = open_no_intro_download_page();
-            }
             DatSourcesPageAction::ChooseNoIntroPack { path } => {
                 self.no_intro_selected_pack = Some(path);
-                self.no_intro_inspection = None;
                 self.no_intro_action_error = None;
                 self.no_intro_import_status = None;
             }
             DatSourcesPageAction::AddCatalogues { path } => self.add_catalogues(path),
             DatSourcesPageAction::UseChosenNoIntroPack => self.use_chosen_no_intro_pack(),
-            DatSourcesPageAction::KeepNoIntroPack => self.no_intro_question = None,
-            DatSourcesPageAction::InspectNoIntroPack => self.inspect_no_intro_pack(),
-            DatSourcesPageAction::StageNoIntroPack => self.stage_no_intro_pack(),
+            DatSourcesPageAction::KeepNoIntroPack => {
+                self.no_intro_question = None;
+                self.no_intro_staged = None;
+                self.no_intro_staged_comparison = None;
+            }
             DatSourcesPageAction::ActivateNoIntroPack => self.activate_no_intro_pack(),
             DatSourcesPageAction::RollbackNoIntroPack => self.rollback_no_intro_pack(),
             DatSourcesPageAction::AddFolder { path } => self.add(path, DatSourceKind::Folder),
@@ -5507,7 +5496,10 @@ impl DatSourcesPageState {
             DatSourcesPageAction::CancelRecommendedCatalogues => {
                 self.update_all.confirm_recommended = false;
             }
-            DatSourcesPageAction::SetUpRecommendedCatalogues => self.set_up_recommended(),
+            DatSourcesPageAction::SetUpRecommendedCatalogues => self.set_up_recommended(None),
+            DatSourcesPageAction::SetUpSystemCatalogue { platform } => {
+                self.set_up_recommended(Some(&platform));
+            }
             DatSourcesPageAction::ImportTosecPackOneStep { path } => {
                 self.start_pack_import(path);
             }
@@ -5532,14 +5524,6 @@ impl DatSourcesPageState {
             }
             DatSourcesPageAction::RollbackManagedDat { source_id } => {
                 self.rollback_managed_dat(source_id);
-            }
-            DatSourcesPageAction::ImportTosecReleasePack { root } => {
-                self.start_pack_folder_import(root);
-            }
-            DatSourcesPageAction::OpenTosecDownloads => {
-                if let Some(error) = open_tosec_downloads_page() {
-                    self.tosec_action_error = Some(error);
-                }
             }
             DatSourcesPageAction::RemoveTosecReleasePack { pack_id } => {
                 self.remove_tosec_pack(&pack_id);
@@ -6286,22 +6270,6 @@ impl DatSourcesPageState {
         }
     }
 
-    fn inspect_no_intro_pack(&mut self) {
-        self.no_intro_action_error = None;
-        let Some(path) = self.no_intro_selected_pack.clone() else {
-            self.no_intro_action_error = Some("Choose a No-Intro ZIP first.".to_string());
-            return;
-        };
-        self.start_tosec_worker(
-            "Reading the No-Intro pack. The window stays usable.",
-            move || {
-                tosec_job::TosecJobResult::NoIntroInspected(Box::new(
-                    inspect_no_intro_pack(&path).map_err(|error| error.to_string()),
-                ))
-            },
-        );
-    }
-
     fn stage_no_intro_pack(&mut self) {
         self.no_intro_action_error = None;
         let Some(path) = self.no_intro_selected_pack.clone() else {
@@ -6375,11 +6343,11 @@ impl DatSourcesPageState {
         match result {
             Ok(report) => {
                 self.no_intro_import_status = Some(report.import.status);
+                self.no_intro_replaced = self.no_intro_installed.is_some();
                 self.no_intro_staged = None;
                 self.no_intro_staged_comparison = None;
                 self.no_intro_delta = None;
                 self.start_no_intro_check();
-                self.no_intro_inspection = None;
                 let (replaced, left_off_before) = self.take_no_intro_pack_entries();
                 let mut name_counts = std::collections::BTreeMap::<String, usize>::new();
                 for source in &report.import.accepted {
@@ -6489,6 +6457,7 @@ impl DatSourcesPageState {
     fn finish_no_intro_rollback(&mut self, result: Result<NoIntroPackActivationReport, String>) {
         match result {
             Ok(report) => {
+                self.no_intro_replaced = false;
                 self.no_intro_import_status = Some(report.import.status);
                 self.start_no_intro_check();
                 let (replaced, left_off_before) = self.take_no_intro_pack_entries();
@@ -8792,7 +8761,8 @@ impl DatSourcesPageState {
                 being_read: self.tosec_managed_reading.is_some(),
                 ..self.tosec_managed_view.clone()
             },
-            no_intro_question: self.no_intro_question,
+            no_intro_question: self.no_intro_question.clone(),
+            no_intro_replaced: self.no_intro_replaced,
             no_intro_selected_pack: self.no_intro_selected_pack.as_ref().and_then(|path| {
                 self.storage
                     .stat(path, true)
@@ -8807,7 +8777,6 @@ impl DatSourcesPageState {
                         )
                     })
             }),
-            no_intro_inspection: self.no_intro_inspection.clone(),
             no_intro_staged: self.no_intro_staged.clone(),
             no_intro_staged_comparison: self.no_intro_staged_comparison,
             no_intro_delta: self.no_intro_delta.clone(),
@@ -10613,6 +10582,8 @@ pub(crate) struct DatSourcesPageUi {
     pub(crate) local_source_query: String,
     /// Scroll to the list once, as if its matches were asked for.
     pub(crate) go_to_local_source: bool,
+    /// The system of the game the page was opened for.
+    pub(crate) for_system: Option<String>,
     /// When the page last jumped to the list; see [`keep_jump`].
     jumped_at: Option<f64>,
     pub(crate) local_source_status: LocalDatStatusFilter,
@@ -10924,9 +10895,6 @@ pub(crate) fn local_dat_row_matches_filter(
 const IDENTITY_PROGRAMS: &str = "Game lists from your MAME and ScummVM programs";
 const OWNED_AND_MISSING: &str = "What you have and what is missing, by system";
 
-/// The one working No-Intro pack chooser; other pages point at it by name.
-pub(crate) const NO_INTRO_CHOOSER: &str = "Choose downloaded ZIP…";
-
 /// Draws the whole page and returns at most one requested action.
 pub(crate) fn show_dat_sources_page(
     ui: &mut egui::Ui,
@@ -10994,11 +10962,11 @@ fn show_dat_details(
     }
     ui.add_space(12.0);
 
-    egui::CollapsingHeader::new("Catalogue setup and verification")
-        .default_open(view.rows.is_empty())
+    egui::CollapsingHeader::new("Your No-Intro packs")
+        .default_open(cfg!(test))
         .show(ui, |ui| {
-            if let Some(acquisition_action) = show_evidence_acquisition_section(ui, view) {
-                action = Some(acquisition_action);
+            if let Some(asked) = show_no_intro_details(ui, view) {
+                action = Some(asked);
             }
             ui.add_space(10.0);
         });
@@ -11682,335 +11650,37 @@ fn aggregate_source_id(ui_state: &DatSourcesPageUi, reference: &CatalogueRef) ->
         .map(|_| source_id.clone())
 }
 
-/// A small, task-oriented entry point into the existing DAT-source flows.
-///
-/// This deliberately does not manufacture a generic downloader. No-Intro's
-/// DAT-o-MATIC flow is request/form driven and does not expose a stable
-/// anonymous download contract; TOSEC's official site exposes release pages
-/// and generated pack downloads, but no durable machine-readable resolver.
-/// Both therefore remain explicit local-import workflows. The controls here
-/// make those authority models discoverable without requiring a user to
-/// understand raw DAT filenames.
-fn show_evidence_acquisition_section(
+/// What EmuWiz knows of the imported No-Intro packs, and the way back to an
+/// earlier one. Packs are added at the top of the page.
+fn show_no_intro_details(
     ui: &mut egui::Ui,
     view: &DatSourcesPageView,
 ) -> Option<DatSourcesPageAction> {
-    let mut action = None;
-    let managed_configured = view
-        .managed_rows
-        .iter()
-        .chain(view.redump_bios_rows.iter())
-        .chain(view.redump_game_rows.iter())
-        .filter(|row| row.configured)
-        .count();
-    let managed_installed = view
-        .managed_rows
-        .iter()
-        .chain(view.redump_bios_rows.iter())
-        .chain(view.redump_game_rows.iter())
-        .filter(|row| row.installed)
-        .count();
-    let available_tosec_packs = view
-        .tosec_packs
-        .iter()
-        .filter(|pack| pack.availability == PackAvailability::Available)
-        .count();
-    let selected_tosec_dats: usize = view
-        .tosec_packs
-        .iter()
-        .map(|pack| pack.selected_dat_count)
-        .sum();
-
-    widgets::section_header(
-        ui,
-        "Get evidence for your library",
-        Some(
-            "Choose the source that fits your games. Importing or configuring a catalogue never changes game files.",
-        ),
-    );
-
-    ui.columns(2, |columns| {
-        widgets::card(&mut columns[0], |ui| {
-            ui.label(egui::RichText::new("No-Intro — cartridge ROMs").strong());
-            let status = if view.background_busy {
-                "Download/import in progress"
-            } else if view.no_intro_action_error.is_some() {
-                "Update failed"
-            } else if let Some(comparison) = view.no_intro_staged_comparison {
-                match comparison {
-                    NoIntroPackComparison::NoActiveSnapshot => "Ready to activate",
-                    NoIntroPackComparison::NewerRevision => "Update available",
-                    NoIntroPackComparison::SameSnapshot | NoIntroPackComparison::SameRevision => {
-                        "Same as installed revision"
-                    }
-                    NoIntroPackComparison::OlderRevision => "Older downloaded revision",
-                    NoIntroPackComparison::RevisionUnknown
-                    | NoIntroPackComparison::DifferentSnapshot => "Ready to activate · review revision",
-                }
-            } else if view.no_intro_inspection.is_some() {
-                "Validated · ready to stage"
-            } else if view.no_intro_checking {
-                no_intro_check::CHECKING
-            } else if view.no_intro_installed.is_some() {
-                "Installed · update status unknown"
-            } else {
-                "Not installed"
-            };
-            ui.label(egui::RichText::new(format!("Status: {status}" )).strong());
-            ui.label(
-                egui::RichText::new(
-                    "No-Intro's official DAT-o-MATIC site is recommended, but EmuWiz does not automate downloads from it because its download service is browser-based and automation can be blocked. Download the pack there, then import and validate it here.",
-                )
-                .color(theme::muted(ui))
-                .small(),
-            );
-            if widgets::action_button(
-                ui,
-                "Open DAT-o-MATIC (official)",
-                widgets::ActionStyle::Secondary,
-                !view.background_busy,
-            )
-            .clicked()
-            {
-                action = Some(DatSourcesPageAction::OpenNoIntroDownloadPage);
-            }
-            let clicked = widgets::action_button(
-                ui,
-                NO_INTRO_CHOOSER,
-                widgets::ActionStyle::Primary,
-                !view.background_busy,
-            )
-            .clicked();
-            if action.is_none() && let Some(path) = choose_no_intro_pack(ui.ctx(), clicked)
-            {
-                action = Some(DatSourcesPageAction::ChooseNoIntroPack { path });
-            }
-            if let Some((path, bytes)) = &view.no_intro_selected_pack {
-                ui.label(format!("Selected: {path} ({})", format_bytes(*bytes)));
-                if widgets::action_button(
-                    ui,
-                    "Inspect / validate pack",
-                    widgets::ActionStyle::Quiet,
-                    !view.background_busy,
-                )
-                .clicked()
-                    && action.is_none()
-                {
-                    action = Some(DatSourcesPageAction::InspectNoIntroPack);
-                }
-            }
-            if let Some(lifecycle_action) = show_no_intro_lifecycle_status(ui, view) {
-                action = Some(lifecycle_action);
-            }
-        });
-
-        widgets::card(&mut columns[1], |ui| {
-            ui.label(egui::RichText::new("TOSEC — vintage systems").strong());
-            ui.label(
-                egui::RichText::new(format!(
-                    "Official release packs. EmuWiz opens the official downloads page; you choose and download a pack, then EmuWiz validates and manages the imported snapshot. {available_tosec_packs} imported pack(s) · {selected_tosec_dats} selected DAT(s)."
-                ))
-                .color(theme::muted(ui))
-                .small(),
-            );
-            if widgets::action_button(
-                ui,
-                "Open TOSEC downloads (official)",
-                widgets::ActionStyle::Secondary,
-                !view.background_busy,
-            )
-            .clicked()
-                && action.is_none()
-            {
-                action = Some(DatSourcesPageAction::OpenTosecDownloads);
-            }
-            let clicked = widgets::action_button(
-                ui,
-                "Import downloaded TOSEC pack…",
-                widgets::ActionStyle::Primary,
-                !view.background_busy && view.tosec_load_error.is_none(),
-            )
-            .clicked();
-            if action.is_none() && let Some(root) = choose_tosec_release_pack(ui.ctx(), clicked)
-            {
-                action = Some(DatSourcesPageAction::ImportTosecReleasePack { root });
-            }
-        });
-    });
-    ui.add_space(8.0);
-    ui.columns(2, |columns| {
-        widgets::card(&mut columns[0], |ui| {
-            ui.label(egui::RichText::new("WHDLoad — Amiga packages").strong());
-            ui.label(
-                egui::RichText::new(
-                    "Import the public Commodore - Amiga - WHDLoad DAT. It records complete Retroplay-derived LHA package checksums; EmuWiz never identifies a package from its filename.",
-                )
-                .color(theme::muted(ui))
-                .small(),
-            );
-            let clicked = widgets::action_button(
-                ui,
-                "Choose WHDLoad DAT…",
-                widgets::ActionStyle::Primary,
-                !view.background_busy,
-            )
-            .clicked();
-            if action.is_none() && let Some(path) = choose_whdload_dat_file(ui.ctx(), clicked)
-            {
-                action = Some(DatSourcesPageAction::AddWHDLoadDat { path });
-            }
-        });
-        widgets::card(&mut columns[1], |ui| {
-            ui.label(egui::RichText::new("Redump — disc and BIOS metadata").strong());
-            ui.label(
-                egui::RichText::new(format!(
-                    "{managed_configured} managed source(s) configured · {managed_installed} installed. Fixed PlayStation, PlayStation 2, and Xbox sources are configured below, then checked or updated only when you click an action."
-                ))
-                .color(theme::muted(ui))
-                .small(),
-            );
-        });
-        widgets::card(&mut columns[1], |ui| {
-            ui.label(egui::RichText::new("MAME and other local DATs").strong());
-            ui.label(
-                egui::RichText::new(
-                    "Add a fixed MAME software-list by its authoritative name below, or import any local Logiqx / ClrMamePro DAT using the Local DAT Sources controls.",
-                )
-                .color(theme::muted(ui))
-                .small(),
-            );
-            let clicked = widgets::action_button(
-                ui,
-                "Choose local DAT…",
-                widgets::ActionStyle::Secondary,
-                !view.background_busy,
-            )
-            .clicked();
-            if action.is_none() && let Some(path) = choose_local_dat_file(ui.ctx(), clicked, "Choose a local DAT")
-            {
-                action = Some(DatSourcesPageAction::ImportCatalogueFile { path });
-            }
-        });
-    });
-    if let Some(error) = &view.no_intro_action_error {
-        widgets::banner(
-            ui,
-            "No-Intro pack action failed",
-            error,
-            widgets::StatusTone::Blocked,
-        );
-    }
-    if let Some(inspection) = &view.no_intro_inspection {
-        ui.add_space(8.0);
-        widgets::card(ui, |ui| {
-            ui.label(egui::RichText::new("No-Intro pack inspection").strong());
-            ui.label(format!(
-                "Validated as {} from DAT metadata. {} valid DAT(s), {} rejected member(s).",
-                no_intro_classification_label(inspection.classification),
-                inspection.accepted.len(),
-                inspection.rejected.len()
-            ));
-            for member in &inspection.accepted {
-                ui.label(format!(
-                    "• {} · {:?} · version {}",
-                    member.system_name,
-                    member.variant,
-                    member.upstream_version.as_deref().unwrap_or("unknown")
-                ));
-            }
-            if !inspection.rejected.is_empty() {
-                ui.collapsing("Rejected or unsupported members", |ui| {
-                    for member in &inspection.rejected {
-                        ui.label(format!("{} — {}", member.member, member.reason));
-                    }
-                });
-            }
-            ui.label(egui::RichText::new(
-                "Inspection is read-only. Stage this validated pack first; activation is a separate explicit step.",
-            ).color(theme::muted(ui)).small());
-            if widgets::action_button(
-                ui,
-                "Stage validated pack",
-                widgets::ActionStyle::Primary,
-                !view.background_busy,
-            )
-            .clicked()
-                && action.is_none()
-            {
-                action = Some(DatSourcesPageAction::StageNoIntroPack);
-            }
-        });
-    }
+    let action = show_no_intro_lifecycle_status(ui, view);
     if let Some(staged) = &view.no_intro_staged {
         ui.add_space(8.0);
         widgets::card(ui, |ui| {
-            ui.label(egui::RichText::new("Staged No-Intro update").strong());
+            ui.strong("The pack that was read, but is not used");
             ui.label(format!(
-                "{} · {} valid DAT(s) · version signals retained. The active source has not changed.",
+                "{} · {} catalogue(s)",
                 no_intro_classification_label(staged.classification),
                 staged.accepted.len()
             ));
-            let comparison = match view.no_intro_staged_comparison {
-                Some(NoIntroPackComparison::NoActiveSnapshot) => "No active snapshot exists yet.",
-                Some(NoIntroPackComparison::SameSnapshot) => {
-                    "This staged content matches the active snapshot."
-                }
-                Some(NoIntroPackComparison::NewerRevision) => {
-                    "Update available: the staged DAT revision is newer than the installed revision."
-                }
-                Some(NoIntroPackComparison::SameRevision) => {
-                    "This pack has the same DAT revision as the installed source."
-                }
-                Some(NoIntroPackComparison::OlderRevision) => {
-                    "This pack is older than the installed revision; activation is blocked."
-                }
-                Some(NoIntroPackComparison::RevisionUnknown) => {
-                    "Revision comparison is inconclusive; review the staged pack before activation."
-                }
-                Some(NoIntroPackComparison::DifferentSnapshot) => {
-                    "This staged content differs from the active snapshot; its revision is not known."
-                }
-                None => "The staged content has not been compared with an active snapshot.",
-            };
-            ui.label(comparison);
             if let Some(delta) = &view.no_intro_delta {
                 ui.label(format!(
-                    "Delta: +{} added · -{} removed · {} changed · {} hash changes · {} renamed · {} metadata change(s)",
+                    "Compared with the one you use: {} games added, {} removed, {} changed, {} renamed.",
                     delta.entries_added,
                     delta.entries_removed,
                     delta.entries_changed,
-                    delta.hash_changes,
                     delta.renamed_canonical_entries,
-                    delta.metadata_changes.len(),
                 ));
-                if !delta.metadata_changes.is_empty() {
-                    ui.label(format!(
-                        "Metadata changed for: {}",
-                        delta.metadata_changes.join(", ")
-                    ));
-                }
             }
-            ui.label(egui::RichText::new(
-                "Review the staged release, then activate it explicitly. Activation marks existing verification for re-check.",
-            ).color(theme::muted(ui)).small());
-            let activation_allowed = !matches!(
-                view.no_intro_staged_comparison,
-                Some(
-                    NoIntroPackComparison::SameSnapshot
-                        | NoIntroPackComparison::SameRevision
-                        | NoIntroPackComparison::OlderRevision
-                )
-            );
-            if widgets::action_button(
-                ui,
-                "Activate staged pack",
-                widgets::ActionStyle::Primary,
-                !view.background_busy && activation_allowed,
-            )
-            .clicked()
-                && action.is_none()
-            {
-                action = Some(DatSourcesPageAction::ActivateNoIntroPack);
+            if !staged.rejected.is_empty() {
+                ui.collapsing("Files in the pack that could not be used", |ui| {
+                    for member in &staged.rejected {
+                        ui.label(format!("{}: {}", member.member, member.reason));
+                    }
+                });
             }
         });
     }
@@ -12153,13 +11823,6 @@ fn show_no_intro_lifecycle_status(
     action
 }
 
-fn choose_no_intro_pack(context: &egui::Context, clicked: bool) -> Option<PathBuf> {
-    crate::ui::picker::Dialog::new()
-        .set_title("Choose downloaded No-Intro pack ZIP")
-        .add_filter("No-Intro pack ZIP", &["zip"])
-        .pick_file_if(context, clicked)
-}
-
 fn format_bytes(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
@@ -12207,47 +11870,12 @@ fn inspection_from_import_report(
     }
 }
 
-fn open_no_intro_download_page() -> Option<String> {
-    match std::process::Command::new("xdg-open")
-        .arg(NO_INTRO_DATOMATIC_DOWNLOAD_PAGE)
-        .status()
-    {
-        Ok(status) if status.success() => None,
-        Ok(status) => Some(format!("Could not open DAT-o-MATIC (status {status}).")),
-        Err(error) => Some(format!("Could not open DAT-o-MATIC: {error}")),
-    }
-}
-
-fn open_tosec_downloads_page() -> Option<String> {
-    match std::process::Command::new("xdg-open")
-        .arg(TOSEC_OFFICIAL_DOWNLOADS_PAGE)
-        .status()
-    {
-        Ok(status) if status.success() => None,
-        Ok(status) => Some(format!("Could not open TOSEC downloads (status {status}).")),
-        Err(error) => Some(format!("Could not open TOSEC downloads: {error}")),
-    }
-}
-
 fn choose_local_dat_file(context: &egui::Context, clicked: bool, title: &str) -> Option<PathBuf> {
     crate::ui::picker::Dialog::new()
         .of(title)
         .set_title(title)
         .add_filter("DAT catalogues", &["dat", "xml"])
         .pick_file_if(context, clicked)
-}
-
-fn choose_whdload_dat_file(context: &egui::Context, clicked: bool) -> Option<PathBuf> {
-    crate::ui::picker::Dialog::new()
-        .set_title("Choose Commodore - Amiga - WHDLoad DAT")
-        .add_filter("WHDLoad DAT", &["dat"])
-        .pick_file_if(context, clicked)
-}
-
-fn choose_tosec_release_pack(context: &egui::Context, clicked: bool) -> Option<PathBuf> {
-    crate::ui::picker::Dialog::new()
-        .set_title("Choose an extracted TOSEC release pack")
-        .pick_folder_if(context, clicked)
 }
 
 /// One line of the compact evidence-readiness list: a Ready/Missing badge
@@ -13228,19 +12856,6 @@ fn show_managed_dat_source_row(
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let clicked = row.provider == ManagedDatProvider::Fbneo
-                && widgets::action_button(
-                    ui,
-                    "Import FBNeo DAT…",
-                    widgets::ActionStyle::Primary,
-                    !busy,
-                )
-                .clicked();
-            if action.is_none()
-                && let Some(path) = choose_local_dat_file(ui.ctx(), clicked, "Choose an FBNeo DAT")
-            {
-                action = Some(DatSourcesPageAction::ImportManagedFbneo { path });
-            }
             if widgets::action_button(
                 ui,
                 "Check",
@@ -13772,20 +13387,6 @@ fn show_tosec_release_packs_section(
             },
         );
     }
-    widgets::card(ui, |ui| {
-        ui.label(egui::RichText::new("Add extracted release pack").strong());
-        ui.label(egui::RichText::new("After downloading the official ZIP, extract it and choose the release folder. EmuWiz inventories it read-only and starts with no DAT groups enabled.").color(theme::muted(ui)).small());
-        let clicked = widgets::action_button(
-            ui,
-            "Choose extracted release folder",
-            widgets::ActionStyle::Primary,
-            !view.background_busy && view.tosec_load_error.is_none(),
-        )
-        .clicked();
-        if let Some(path) = choose_tosec_release_pack(ui.ctx(), clicked) {
-            action = Some(DatSourcesPageAction::ImportTosecReleasePack { root: path });
-        }
-    });
     for pack in &view.tosec_packs {
         ui.add_space(8.0);
         widgets::card(ui, |ui| {
@@ -18047,7 +17648,7 @@ impl ArchiveFsApp {
         identify_rename: bool,
         part: front::DatPagePart,
     ) {
-        let with_details = part != front::DatPagePart::Front;
+        let with_details = matches!(part, front::DatPagePart::All | front::DatPagePart::Details);
         let simple_check = self.view == MainView::CheckGames;
         if self.sources_ui.dat_sources_page.is_none() {
             let path = match archivefs_core::dat::sources::default_dat_sources_config_path() {
@@ -18140,7 +17741,11 @@ impl ArchiveFsApp {
             }
         }
         let view = page.lend_view(self.romm_ui.verify_summary);
-        let assignment_action = if simple_check || part == front::DatPagePart::Details {
+        let assignment_action = if simple_check
+            || matches!(
+                part,
+                front::DatPagePart::Details | front::DatPagePart::System
+            ) {
             None
         } else {
             simple::assignment_prompt(ui, &view, &mut self.sources_ui.dat_sources_ui.simple)
@@ -18172,6 +17777,7 @@ impl ArchiveFsApp {
             match part {
                 front::DatPagePart::All => show_dat_sources_page(ui, &view, ui_state),
                 front::DatPagePart::Front => front::show(ui, &view, ui_state),
+                front::DatPagePart::System => front::show_system(ui, &view, ui_state),
                 front::DatPagePart::Details => show_dat_details(ui, &view, ui_state),
             }
         };
