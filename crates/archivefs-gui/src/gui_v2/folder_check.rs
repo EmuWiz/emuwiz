@@ -1049,7 +1049,12 @@ impl App {
                     } else {
                         ui.add(egui::ProgressBar::new(0.0).animate(true));
                     }
-                    for line in super::organise::progress_lines(organise.moving, done, total, stopping) {
+                    let lines = if organise.undoing {
+                        super::organise::undo_progress_lines(done, total, stopping)
+                    } else {
+                        super::organise::progress_lines(organise.moving, done, total, stopping)
+                    };
+                    for line in lines {
                         ui.small(line);
                     }
                     let label = if organise.moving { "Stop after this move" } else { "Not now" };

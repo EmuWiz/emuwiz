@@ -169,6 +169,8 @@ enum Message {
     ),
     /// Only interrupted folder moves were settled; nothing new was moved.
     Settled(Box<Report>),
+    /// An Undo on the worker finished, or stopped between two records.
+    Undone(Box<UndoOutcome>),
 }
 
 /// Folder-move records left for this release to finish or a person to
@@ -257,6 +259,19 @@ pub(super) fn progress_lines(
     lines
 }
 
+/// Plain lines for the working panel while an Undo runs. Pure so it can be tested.
+pub(super) fn undo_progress_lines(done: usize, total: usize, stopping: bool) -> Vec<String> {
+    let left = total.saturating_sub(done);
+    vec![
+        format!("Put back {done} of {total} record(s). {left} left."),
+        if stopping {
+            "Stopping after the record in progress. What is not put back yet stays journalled: press Undo again to finish it.".into()
+        } else {
+            "You can keep using EmuWiz. Each record is journalled; nothing is overwritten.".into()
+        },
+    ]
+}
+
 #[derive(Default)]
 pub(super) enum Phase {
     #[default]
@@ -327,6 +342,8 @@ pub(super) struct State {
     pub progress: Arc<Progress>,
     /// The working phase is the moving step (not the preview step).
     pub moving: bool,
+    /// The working phase is an Undo (its own words; the page stays locked).
+    pub undoing: bool,
 }
 
 impl State {
@@ -496,6 +513,23 @@ impl State {
                 self.pending_folder_moves = Some(pending_folder_moves());
                 self.phase = Phase::Done(report);
             }
+            Ok(Message::Undone(outcome)) => {
+                self.receiver = None;
+                self.moving = false;
+                self.undoing = false;
+                let UndoOutcome {
+                    message,
+                    left_folders,
+                    left_transactions,
+                } = *outcome;
+                self.applied_folders = left_folders;
+                self.applied = left_transactions;
+                self.library_changed = true;
+                // An Undo that failed part-way leaves a record open: read it again.
+                self.pending_folder_moves = None;
+                self.undo_message = Some(message);
+                self.phase = Phase::Idle;
+            }
             Ok(Message::Settled(report)) => {
                 self.receiver = None;
                 if !report.recovered.is_empty() {
@@ -507,6 +541,8 @@ impl State {
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.receiver = None;
+                self.moving = false;
+                self.undoing = false;
                 self.phase = Phase::Failed(
                     "Organising stopped unexpectedly. Any move already made is journalled; open History to review or Undo it.".into(),
                 );
@@ -518,100 +554,169 @@ impl State {
         std::mem::take(&mut self.library_changed)
     }
 
-    /// Undo of the last run, newest transaction first. Also reverses the
-    /// platform corrections sealed into each move.
+    /// Undo of the last run, newest transaction first, on a worker: the
+    /// window stays usable, the page is locked for these records, and
+    /// "Stop after this move" ends it between two records. What was not put
+    /// back stays in `applied`/`applied_folders`, so a second press finishes it.
     pub(super) fn undo(&mut self) {
+        if self.busy() {
+            return;
+        }
         let Ok(journal) =
             archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
         else {
             self.undo_message = Some("The journal folder is not available; use History.".into());
             return;
         };
-        let mut restored = 0;
-        let mut problems = Vec::new();
-        // What this Undo put back, for RetroArch's playlists.
-        let mut back: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-        let mut history_ids: Vec<String> = Vec::new();
-        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
-        // Folder moves ran last, so they are undone first.
-        for mut record in std::mem::take(&mut self.applied_folders).into_iter().rev() {
-            match folder_move::undo(&mut record, &journal) {
-                Ok(()) => {
-                    restored += 1;
-                    history_ids.push(record.id.clone());
-                    if follow::is_back(&record.destination, &record.source) {
-                        back.insert(record.destination.clone(), record.source.clone());
-                    }
-                }
-                Err(why) => problems.push(format!("{}: {why}", record.destination.display())),
-            }
-        }
-        for mut transaction in std::mem::take(&mut self.applied).into_iter().rev() {
-            let root = PathBuf::from(&transaction.source_scan_root);
-            let moved = transaction
-                .entries
-                .iter()
-                .filter(|e| e.state == EntryState::Applied)
-                .count();
-            let before = transaction.clone();
-            use archivefs_core::dat::rename_apply::RollbackResult;
-            match archivefs_core::dat::rom_organisation::rollback_organisation_transaction(
-                &mut transaction,
-                &journal,
-                &AtomicBool::new(false),
-                &root,
-            ) {
-                Ok(outcome) => match outcome.rollback.result {
-                    RollbackResult::FullyRolledBack => restored += moved,
-                    RollbackResult::PartiallyRolledBack {
-                        rolled_back,
-                        failed,
-                    } => {
-                        restored += rolled_back.len();
-                        problems.extend(
-                            failed
-                                .into_iter()
-                                .map(|(p, why)| format!("{}: {why}", p.display())),
-                        );
-                    }
-                    RollbackResult::RollbackFailed { failed } => {
-                        problems.extend(
-                            failed
-                                .into_iter()
-                                .map(|(p, why)| format!("{}: {why}", p.display())),
-                        );
-                    }
-                },
-                Err(error) => problems.push(error),
-            }
-            back.extend(follow::undone_moves(&before, &transaction));
-            history_ids.push(transaction.transaction_id.clone());
-        }
-        // Never part of the Undo: a playlist failure is only reported.
-        let home = (!cfg!(test)).then(follow::home_folder).flatten();
-        let ids: Vec<&str> = history_ids.iter().map(String::as_str).collect();
-        let playlists = follow::follow_in_home(
-            home.as_deref(),
-            &journal,
-            &ids,
-            follow::FollowKind::Undo,
-            &back,
-        )
-        .map(|line| format!(" {line}"))
-        .unwrap_or_default();
-        self.library_changed = true;
-        // An Undo that failed part-way leaves a record open: read it again.
-        self.pending_folder_moves = None;
-        self.undo_message = Some(if problems.is_empty() {
-            format!(
-                "Undo reversed {restored} move(s): every game, set and game folder is back where it was, with its previous system.{playlists}"
-            )
-        } else {
-            format!(
-                "Undo reversed {restored} move(s); some need History: {}.{playlists}",
-                problems.join("; ")
-            )
+        let folders = std::mem::take(&mut self.applied_folders);
+        let transactions = std::mem::take(&mut self.applied);
+        self.undo_message = None;
+        self.phase = Phase::Working("Putting the moves back. Each one is journalled.");
+        self.moving = true;
+        self.undoing = true;
+        let progress = Arc::new(Progress::default());
+        progress
+            .total
+            .store(folders.len() + transactions.len(), Ordering::Relaxed);
+        self.progress = progress.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.receiver = Some(receiver);
+        crate::gui_v2::backend::spawn_worker(move || {
+            let outcome = run_undo(folders, transactions, &journal, &progress);
+            let _ = sender.send(Message::Undone(Box::new(outcome)));
         });
+    }
+}
+
+/// What a worker's Undo gives back: the message for the page and the records
+/// it did not get to (a stop between two records), in their original order.
+struct UndoOutcome {
+    message: String,
+    left_folders: Vec<FolderMoveRecord>,
+    left_transactions: Vec<archivefs_core::dat::rename_apply::RenameTransaction>,
+}
+
+/// The Undo itself, unchanged in what it does: folder moves first (they ran
+/// last), then each transaction, newest first. Only the stop check between
+/// records and the report of what was left are new.
+fn run_undo(
+    folders: Vec<FolderMoveRecord>,
+    transactions: Vec<archivefs_core::dat::rename_apply::RenameTransaction>,
+    journal: &std::path::Path,
+    progress: &Progress,
+) -> UndoOutcome {
+    let mut restored = 0;
+    let mut problems = Vec::new();
+    // What this Undo put back, for RetroArch's playlists.
+    let mut back: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut history_ids: Vec<String> = Vec::new();
+    use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+    // `pending` keeps the original order; popping takes the newest first.
+    let mut pending_folders = folders;
+    while let Some(mut record) = pending_folders.pop() {
+        if progress.cancel.load(Ordering::Relaxed) {
+            pending_folders.push(record);
+            break;
+        }
+        match folder_move::undo(&mut record, journal) {
+            Ok(()) => {
+                restored += 1;
+                history_ids.push(record.id.clone());
+                if follow::is_back(&record.destination, &record.source) {
+                    back.insert(record.destination.clone(), record.source.clone());
+                }
+            }
+            Err(why) => problems.push(format!("{}: {why}", record.destination.display())),
+        }
+        progress.done.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut pending = transactions;
+    // Folder moves left over mean the transactions were not reached either.
+    while pending_folders.is_empty()
+        && let Some(mut transaction) = pending.pop()
+    {
+        if progress.cancel.load(Ordering::Relaxed) {
+            pending.push(transaction);
+            break;
+        }
+        let root = PathBuf::from(&transaction.source_scan_root);
+        let moved = transaction
+            .entries
+            .iter()
+            .filter(|e| e.state == EntryState::Applied)
+            .count();
+        let before = transaction.clone();
+        use archivefs_core::dat::rename_apply::RollbackResult;
+        match archivefs_core::dat::rom_organisation::rollback_organisation_transaction(
+            &mut transaction,
+            journal,
+            &AtomicBool::new(false),
+            &root,
+        ) {
+            Ok(outcome) => match outcome.rollback.result {
+                RollbackResult::FullyRolledBack => restored += moved,
+                RollbackResult::PartiallyRolledBack {
+                    rolled_back,
+                    failed,
+                } => {
+                    restored += rolled_back.len();
+                    problems.extend(
+                        failed
+                            .into_iter()
+                            .map(|(p, why)| format!("{}: {why}", p.display())),
+                    );
+                }
+                RollbackResult::RollbackFailed { failed } => {
+                    problems.extend(
+                        failed
+                            .into_iter()
+                            .map(|(p, why)| format!("{}: {why}", p.display())),
+                    );
+                }
+            },
+            Err(error) => problems.push(error),
+        }
+        back.extend(follow::undone_moves(&before, &transaction));
+        history_ids.push(transaction.transaction_id.clone());
+        progress.done.fetch_add(1, Ordering::Relaxed);
+    }
+    // Never part of the Undo: a playlist failure is only reported.
+    let home = (!cfg!(test)).then(follow::home_folder).flatten();
+    let ids: Vec<&str> = history_ids.iter().map(String::as_str).collect();
+    let playlists = follow::follow_in_home(
+        home.as_deref(),
+        journal,
+        &ids,
+        follow::FollowKind::Undo,
+        &back,
+    )
+    .map(|line| format!(" {line}"))
+    .unwrap_or_default();
+    let not_put_back = pending_folders.len() + pending.len();
+    let mut message = if problems.is_empty() {
+        format!(
+            "Undo reversed {restored} move(s): every game, set and game folder is back where it was, with its previous system.{playlists}"
+        )
+    } else {
+        format!(
+            "Undo reversed {restored} move(s); some need History: {}.{playlists}",
+            problems.join("; ")
+        )
+    };
+    if not_put_back > 0 {
+        message = format!(
+            "Undo stopped when you asked: {restored} move(s) are back, {not_put_back} record(s) are not put back yet and stay journalled. Press Undo again to finish them.{}",
+            if problems.is_empty() {
+                String::new()
+            } else {
+                format!(" Some need History: {}.", problems.join("; "))
+            }
+        );
+    }
+    UndoOutcome {
+        message,
+        left_folders: pending_folders,
+        left_transactions: pending,
     }
 }
 
@@ -871,6 +976,55 @@ mod tests {
         assert!(stopping[1].starts_with("Stopping after the move in progress"));
         let preparing = progress_lines(false, 0, 0, false);
         assert!(preparing[0].contains("Nothing is moved in this step"));
+    }
+
+    #[test]
+    fn undo_progress_says_what_is_back_what_is_left_and_how_to_finish() {
+        let lines = undo_progress_lines(3, 10, false);
+        assert!(lines[0].contains("Put back 3 of 10") && lines[0].contains("7 left"));
+        assert!(lines[1].contains("keep using EmuWiz"));
+        let stopping = undo_progress_lines(3, 10, true);
+        assert!(stopping[0].contains("7 left"));
+        assert!(stopping[1].contains("press Undo again to finish it"));
+    }
+
+    fn folder_record(id: &str) -> FolderMoveRecord {
+        FolderMoveRecord {
+            version: 1,
+            id: id.into(),
+            source: PathBuf::from("/nonexistent/source"),
+            destination: PathBuf::from("/nonexistent/destination"),
+            root: PathBuf::from("/nonexistent"),
+            platform: "Test".into(),
+            database: PathBuf::from("/nonexistent/db"),
+            layout_digest: String::new(),
+            entries: 0,
+            total_bytes: 0,
+            rows: Vec::new(),
+            created_dirs: Vec::new(),
+            state: folder_move::FolderMoveState::Committed,
+            at_unix: 0,
+        }
+    }
+
+    /// A stop asked for before the worker starts touches nothing, keeps every
+    /// record in its original order for a second press, and says so by name.
+    #[test]
+    fn a_stopped_undo_keeps_every_unreached_record_in_order_and_says_so() {
+        let journal = tempfile::tempdir().unwrap();
+        let progress = Progress::default();
+        progress.cancel.store(true, Ordering::Relaxed);
+        let outcome = run_undo(
+            vec![folder_record("a"), folder_record("b")],
+            Vec::new(),
+            journal.path(),
+            &progress,
+        );
+        let ids: Vec<_> = outcome.left_folders.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"], "order kept, nothing dropped");
+        assert!(outcome.message.contains("2 record(s) are not put back yet"));
+        assert!(outcome.message.contains("Press Undo again"));
+        assert_eq!(progress.done.load(Ordering::Relaxed), 0);
     }
 
     #[test]
