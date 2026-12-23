@@ -3753,6 +3753,7 @@ fn gui_v2_database_load_is_real_and_read_only() {
                         ..Default::default()
                     },
                     &archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                        undo: None,
                         provider: "ScreenScraper".into(),
                         provider_record_id: "fixture-record".into(),
                         retrieved_at_unix_seconds: 1,
@@ -5538,6 +5539,7 @@ fn gui_v2_artwork_metadata_displays_local_romm_and_screenscraper_provenance() {
                 ..Default::default()
             },
             receipt: archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                undo: None,
                 provider: "ScreenScraper".into(),
                 provider_record_id: "ss-42".into(),
                 retrieved_at_unix_seconds: 1,
@@ -6969,6 +6971,7 @@ fn batch_enrichment_refreshes_built_and_inflight_metadata_indexes() {
                 ..Default::default()
             },
             receipt: ScreenScraperEnrichmentReceipt {
+                undo: None,
                 provider: "ScreenScraper".into(),
                 provider_record_id: "fixture".into(),
                 retrieved_at_unix_seconds: 1,

@@ -25,6 +25,8 @@ mod mesen_stop_tests;
 mod play_once_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod retroarch_stop_tests;
+#[cfg(test)]
+mod screenscraper_row_tests;
 
 #[path = "native_collection.rs"]
 mod native_collection;
@@ -4623,7 +4625,12 @@ impl NativeWorkflows {
     pub(super) fn show_metadata_tools(
         &mut self,
         ui: &mut egui::Ui,
-        selected: Option<(i64, &Path)>,
+        selected: Option<(
+            i64,
+            &archivefs_core::PersistedArchive,
+            &str,
+            Option<&archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
+        )>,
         activity: &mut Activity,
     ) -> bool {
         let context = ui.ctx().clone();
@@ -4635,7 +4642,8 @@ impl NativeWorkflows {
                 self.app.screenscraper_enrichment.is_running(),
             );
         });
-        if let Some((game_id, path)) = selected {
+        if let Some((game_id, archive, title, existing)) = selected {
+            let path = archive.absolute_path.as_path();
             self.select(path);
             let record = match &self.app.state {
                 LoadState::Ready(data) => data
@@ -4650,37 +4658,77 @@ impl NativeWorkflows {
                 LoadState::Error(_) => None,
             }
             .cloned();
-            if let Some(record) = record {
-                let existing = self
-                    .app
-                    .database_state
-                    .snapshot()
-                    .and_then(|snapshot| snapshot.screenscraper_enrichments.get(&game_id))
-                    .cloned();
-                if let Some(
-                    crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Apply {
-                        archive_id,
-                        values,
-                        receipt,
+            {
+                // What the row on screen says was accepted, not another copy.
+                let existing = existing.cloned();
+                // The Blue window holds no live records: the library row is
+                // the game, as it is for the cheat library above.
+                let subject = record.as_ref().map_or_else(
+                    || {
+                        crate::screenscraper_enrichment_page::EnrichmentSubject::from_library_row(
+                            path.to_path_buf(),
+                            title,
+                            existing.as_ref(),
+                        )
                     },
-                ) = crate::screenscraper_enrichment_page::show(
+                    crate::screenscraper_enrichment_page::EnrichmentSubject::from_record,
+                );
+                let action = crate::screenscraper_enrichment_page::show(
                     ui,
                     &mut self.app.screenscraper_enrichment,
                     &self.app.screenscraper_page,
-                    &record,
+                    &subject,
                     game_id,
+                    Some(archive),
                     existing.as_ref(),
-                ) {
-                    self.app
-                        .apply_screenscraper_enrichment(context, archive_id, values, receipt);
-                    changed = self
-                        .app
-                        .feedback
-                        .as_ref()
-                        .is_some_and(|feedback| feedback.succeeded);
+                );
+                if let Some(action) = action {
+                    use crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction as Act;
+                    let what = match &action {
+                        Act::Apply { .. } => "Applying metadata",
+                        Act::Undo { .. } | Act::UndoBatch { .. } => "Undoing metadata",
+                    };
+                    let job = activity.queue(what, self.selected_route(), false);
+                    activity.start(job);
+                    match action {
+                        Act::Apply {
+                            values, receipt, ..
+                        } => {
+                            // By id, and only if the game and its earlier
+                            // accepted metadata are still what the person
+                            // saw when the look-up started.
+                            let looked_up = self.app.screenscraper_enrichment.looked_up.clone();
+                            let (expected, prior) = looked_up
+                                .as_ref()
+                                .map_or((archive, existing.as_ref()), |seen| {
+                                    (&seen.archive, seen.prior.as_ref())
+                                });
+                            self.app.apply_screenscraper_enrichment_if_current(
+                                context, expected, prior, values, receipt,
+                            );
+                        }
+                        Act::Undo {
+                            archive_id,
+                            receipt,
+                        } => {
+                            self.app
+                                .undo_screenscraper_enrichment(context, archive_id, &receipt);
+                        }
+                        Act::UndoBatch { applied } => {
+                            self.app.undo_screenscraper_batch(context, &applied);
+                        }
+                    }
+                    let feedback = self.app.feedback.as_ref();
+                    let error = feedback
+                        .filter(|feedback| !feedback.succeeded)
+                        .map(|feedback| feedback.message.clone());
+                    activity.finish(
+                        job,
+                        feedback.map_or_else(String::new, |feedback| feedback.message.clone()),
+                        error,
+                    );
+                    changed = feedback.is_some_and(|feedback| feedback.succeeded);
                 }
-            } else {
-                ui.label("Loading the selected game's provider-safe metadata identity…");
             }
         }
         self.observe_metadata_activity(activity);
