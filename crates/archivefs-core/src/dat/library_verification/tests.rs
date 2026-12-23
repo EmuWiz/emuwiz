@@ -5,6 +5,12 @@ use crate::dat::sources::{DatSourceEntry, DatSourceRegistry};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 
+thread_local! {
+    /// While set, an archive that could not be read is on a drive that does
+    /// not answer.
+    pub(super) static STORAGE_AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     db: PathBuf,

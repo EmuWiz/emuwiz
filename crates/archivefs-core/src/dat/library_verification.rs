@@ -1199,6 +1199,12 @@ impl VerificationPreview {
             .map(|a| a.archive_path.to_string_lossy().into_owned())
             .collect();
         let unhashed: BTreeSet<_> = outcome.unhashed.iter().map(|f| f.path.as_str()).collect();
+        let storage_failed: BTreeSet<_> = outcome
+            .archives
+            .iter()
+            .filter(|archive| storage_failed(archive, cancel))
+            .map(|archive| archive.archive_path.clone())
+            .collect();
         outcome.report.entries.retain(|e| {
             // Companion hashes already fed the whole-disc judgement above.
             // They are evidence for that game, not additional Library games.
@@ -1209,6 +1215,8 @@ impl VerificationPreview {
             // unavailable when either the content representation or any relevant
             // catalogue hashes could not be compared by this engine.
             !unhashed.contains(e.local_path.as_str())
+                && !(matches!(e.verdict, super::audit::AuditVerdict::NoUsableEvidence)
+                    && storage_failed.contains(Path::new(&e.local_path)))
                 && (!matches!(e.verdict, super::audit::AuditVerdict::NotInDat)
                     || (!incomplete_coverage.contains(&e.local_path)
                         && (self
@@ -1279,6 +1287,8 @@ impl VerificationPreview {
                 outcome.unhashed.iter().find(|f| Path::new(&f.path) == path)
             {
                 format!("Could not read content: {}", failure.detail)
+            } else if storage_failed.contains(path) {
+                STORAGE_FAILED.into()
             } else if let Some(archive) = outcome.archives.iter().find(|a| a.archive_path == *path)
             {
                 if archive.completion != super::archive::ArchivePassCompletion::Complete
@@ -1340,6 +1350,71 @@ impl VerificationPreview {
             member_hits,
         })
     }
+}
+
+/// Not an answer about the file, so the game is tried again.
+const STORAGE_FAILED: &str = "Could not read content: its drive or folder stopped answering";
+
+/// Whether an archive was not read because its storage failed, not because of
+/// what is in it. A drive that goes away can still answer for the file's size
+/// and date. The readers report such an error as a damaged archive, some of
+/// them without its cause, so the file is then read through once more.
+fn storage_failed(
+    archive: &super::sources::audit_run::DatArchiveAudit,
+    cancel: &AtomicBool,
+) -> bool {
+    use super::archive::{ArchiveMemberStatus, ArchivePassCompletion, ArchivePassStopReason};
+    let mut causes = Vec::new();
+    match &archive.completion {
+        ArchivePassCompletion::Incomplete {
+            reason: ArchivePassStopReason::OuterFileChanged,
+        } => return true,
+        ArchivePassCompletion::Incomplete {
+            reason:
+                ArchivePassStopReason::SourceError { detail }
+                | ArchivePassStopReason::MemberRefused {
+                    status: ArchiveMemberStatus::Corrupt { detail },
+                    ..
+                },
+        } => causes.push(detail),
+        _ => {}
+    }
+    causes.extend(
+        archive
+            .members
+            .iter()
+            .filter_map(|m| match &m.evidence.status {
+                ArchiveMemberStatus::Corrupt { detail } => Some(detail),
+                _ => None,
+            }),
+    );
+    // How an error of the operating system reads, shown and in debug form.
+    !causes.is_empty()
+        && (causes
+            .iter()
+            .any(|detail| detail.contains("(os error ") || detail.contains("Os { code"))
+            || !reads_through(&archive.archive_path, cancel))
+}
+
+fn reads_through(path: &Path, cancel: &AtomicBool) -> bool {
+    use std::io::Read;
+    #[cfg(test)]
+    if tests::STORAGE_AWAY.with(std::cell::Cell::get) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buffer = vec![0; 1 << 20];
+    while !cancel.load(Ordering::Relaxed) {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 /// Why an archive has no result, in the words the list of games shows.

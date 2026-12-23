@@ -1189,3 +1189,48 @@ fn a_cancelled_or_unreadable_one_game_check_is_no_answer_and_holds_nothing_back(
         "{report:#?}"
     );
 }
+
+/// The drive goes away in the middle of the read but still answers for the
+/// file's size and date.
+#[test]
+fn a_zip_not_read_because_its_drive_went_away_is_never_settled() {
+    let f = world();
+    f.add(20, "broken.zip", Some(b"placeholder"), Some("ZX Spectrum"));
+    f.zip_stored("broken.zip", "game.tap", b"broken tape");
+    let path = f.root.join("broken.zip");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(11)
+        .position(|window| window == b"broken tape")
+        .unwrap();
+    bytes[at] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+
+    STORAGE_AWAY.with(|away| away.set(true));
+    let totals = f.check_one(20, "broken.zip");
+    STORAGE_AWAY.with(|away| away.set(false));
+    assert_eq!((totals.saved, totals.errors), (0, 1), "{totals:?}");
+    assert!(
+        totals.unchecked[0].reason.contains("stopped answering"),
+        "{totals:?}"
+    );
+    assert!(!rows(&f).contains_key(&20));
+    assert!(f.notes().is_empty(), "{:?}", f.notes());
+
+    // So the background check reads it. The drive is back and the ZIP itself
+    // is damaged: that is saved, and read again only when the file changes.
+    let first = pass(&f, limits(100, 2));
+    let planned = first.first_match.as_ref().map_or(0, |one| one.planned);
+    assert_eq!(planned, 4, "{first:#?}");
+    assert!(rows(&f).contains_key(&20), "{:?}", rows(&f));
+    let read_again = || {
+        let plan = f.plan();
+        let mut items = plan.groups.iter().flat_map(|group| &group.items);
+        items.any(|item| item.archive_id == 20)
+    };
+    assert!(!read_again());
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    std::fs::write(&path, body(1)).unwrap();
+    f.sized();
+    assert!(read_again());
+}
