@@ -311,7 +311,7 @@ mod tests {
             &write("d.srm", b"not a card"),
             PersistentStateType::MemoryCard,
         );
-        let save = record(&write("e.srm", b"MC"), PersistentStateType::GameSave);
+        let save = record(&write("e.srm", b"MC"), PersistentStateType::NativeSave);
         let records = vec![
             record(&ps1, PersistentStateType::MemoryCard),
             record(&vmu, PersistentStateType::MemoryCard),
