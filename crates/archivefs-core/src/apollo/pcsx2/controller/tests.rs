@@ -963,3 +963,26 @@ fn a_controller_on_every_button_is_set_up_even_with_keyboard_lines_kept() {
     let s = analyze(Some(&one_missing)).unwrap();
     assert_eq!(s.verdict, PadVerdict::Partial);
 }
+
+/// The default way: the controller is added BESIDE each keyboard button, the
+/// keyboard stays, the pad becomes "Controller", and Undo is byte-exact.
+#[test]
+fn beside_keyboard_adds_the_controller_next_to_the_keyboard_and_undo_is_exact() {
+    let original = keyboard_pad();
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::BesideKeyboard).unwrap();
+    assert!(!changes.is_empty());
+    assert!(changes.iter().all(|c| c.kind == ChangeKind::AddLine));
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    let after = fs::read_to_string(&f.ini).unwrap();
+    assert!(after.contains("Cross = Keyboard/K"));
+    assert!(after.contains("Cross = SDL-0/FaceSouth"));
+    let s = analyze(Some(&after)).unwrap();
+    assert_eq!(s.verdict, PadVerdict::Controller);
+    assert!(s.keyboard_kept);
+    // Nothing more to offer afterwards.
+    assert!(plan(&after, 0, Mode::BesideKeyboard).unwrap().is_empty());
+    let u = undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(u.restored_exactly);
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+}

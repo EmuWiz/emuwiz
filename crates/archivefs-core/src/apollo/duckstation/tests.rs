@@ -348,3 +348,22 @@ fn undo_after_the_file_changed_takes_back_only_untouched_lines_and_names_the_res
     assert!(now.contains("Square = Keyboard/Q"));
     assert!(!now.contains("SDL-0/"));
 }
+
+#[test]
+fn beside_keyboard_adds_the_controller_next_to_the_keyboard_for_duckstation() {
+    let original = digital_keyboard();
+    let f = applied(&original, Mode::BesideKeyboard);
+    let after = fs::read_to_string(&f.ini).unwrap();
+    assert!(after.contains("Cross = Keyboard/K"));
+    assert!(after.contains("Cross = SDL-0/A"));
+    assert!(after.contains(LOGIN_LINE));
+    use crate::apollo::pcsx2::controller::{PadVerdict, analyze_for};
+    let s = analyze_for(spec_for(&original), Some(&after)).unwrap();
+    assert_eq!(s.verdict, PadVerdict::Controller);
+    assert!(s.keyboard_kept);
+    let r = undo_for(spec_for(&original), &f.stores, &f.ini, CLOSED)
+        .unwrap()
+        .unwrap();
+    assert!(r.restored_exactly);
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+}

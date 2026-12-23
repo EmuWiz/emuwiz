@@ -335,6 +335,10 @@ pub enum Mode {
     /// Also replace buttons bound only to the keyboard. A button bound to a
     /// controller is never replaced.
     ReplaceKeyboard,
+    /// Add buttons with no binding, and add the controller as a second
+    /// binding beside a keyboard-only button: both keep working and nothing is
+    /// removed. Both emulators accept several bindings for one button.
+    BesideKeyboard,
 }
 
 /// How a change is made.
@@ -406,6 +410,19 @@ pub fn plan_for(
         let values = ini.values(pad, k.key)?;
         let current: Vec<&String> = values.iter().filter(|v| !v.is_empty()).collect();
         let after = format!("SDL-{device}/{}", k.binding);
+        if mode == Mode::BesideKeyboard
+            && !current.is_empty()
+            && current.iter().all(|v| kind_of(v) == BindingKind::Keyboard)
+        {
+            out.push(Change {
+                kind: ChangeKind::AddLine,
+                key: k.key.into(),
+                label: k.label.into(),
+                before: None,
+                after,
+            });
+            continue;
+        }
         let replace = match current.as_slice() {
             [] => true,
             [one] => mode == Mode::ReplaceKeyboard && kind_of(one) == BindingKind::Keyboard,

@@ -423,6 +423,20 @@ fn keyboard_note(status: &PadStatus) -> Option<&'static str> {
 
 /// "N of M buttons are mapped" while some have no binding; once every button
 /// has one, say how many still use only the keyboard instead.
+fn keyboard_only_labels(status: &PadStatus) -> Vec<&'static str> {
+    status
+        .rows
+        .iter()
+        .filter(|r| r.essential && !r.bindings.is_empty())
+        .filter(|r| {
+            !r.bindings
+                .iter()
+                .any(|b| !b.starts_with("Keyboard/") && !b.starts_with("Pointer-"))
+        })
+        .map(|r| r.label)
+        .collect()
+}
+
 fn partial_headline(status: &PadStatus) -> String {
     let total = status.total_essential();
     let mapped = status.mapped_essential();
@@ -568,11 +582,23 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
     ui.add(
         egui::Label::new(
             egui::RichText::new(format!(
-                "These are {}'s controller settings for player 1. They are shared by every PlayStation {} game on it.",
-                view.label,
-                if view.target == Target::Pcsx2 { "2" } else { "1" }
+                "{}'s controller settings for player 1, shared by all PlayStation {} games on it.",
+                view.target.name(),
+                if view.target == Target::Pcsx2 {
+                    "2"
+                } else {
+                    "1"
+                }
             ))
             .weak(),
+        )
+        .wrap(),
+    );
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(format!("Copy used: {}", view.label))
+                .small()
+                .weak(),
         )
         .wrap(),
     );
@@ -581,6 +607,19 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
         ui.label(egui::RichText::new(text).strong());
         page_kit::status_chip(ui, chip_label(&view.status), chip);
     });
+    let only_keyboard = keyboard_only_labels(&view.status);
+    if view.status.verdict == PadVerdict::Partial && !only_keyboard.is_empty() {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!(
+                    "Only on the keyboard: {}. Applying adds the controller beside them; your keyboard buttons stay.",
+                    only_keyboard.join(", ")
+                ))
+                .small(),
+            )
+            .wrap(),
+        );
+    }
     if let Some(note) = keyboard_note(&view.status) {
         ui.add(egui::Label::new(egui::RichText::new(note).small().weak()).wrap());
     }
@@ -808,7 +847,7 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
     if has_keyboard {
         ui.checkbox(
             &mut state.replace_keyboard,
-            "Also replace my keyboard buttons with the controller",
+            "Remove my keyboard buttons and use only the controller",
         );
     } else {
         state.replace_keyboard = false;
@@ -819,7 +858,7 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
     let mode = if state.replace_keyboard {
         Mode::ReplaceKeyboard
     } else {
-        Mode::FillMissing
+        Mode::BesideKeyboard
     };
     if state
         .plan
@@ -852,7 +891,7 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
             );
         }
         Ok(changes) if changes.is_empty() => {
-            ui.label("Nothing to add: every button already has a binding.");
+            ui.label("Nothing to add: every button already works with a controller.");
             skipped_note(ui, view, mode);
         }
         Ok(changes) => {
@@ -866,7 +905,7 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
                         if mode == Mode::ReplaceKeyboard {
                             "Keyboard buttons shown above are replaced; buttons already on a controller are kept. Deadzone, sensitivity and rumble strength are not touched. The emulator must be closed."
                         } else {
-                            "Buttons you have already set are kept. Deadzone, sensitivity and rumble strength are not touched. The emulator must be closed."
+                            "Your keyboard buttons stay and keep working; the controller is added beside them. Buttons already on a controller are kept. Deadzone, sensitivity and rumble strength are not touched. The emulator must be closed."
                         },
                     )
                     .small()
@@ -1219,7 +1258,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut state = ControllerState {
             loading: true,
-            plan: Some((0, Mode::FillMissing, Ok(Vec::new()))),
+            plan: Some((0, Mode::BesideKeyboard, Ok(Vec::new()))),
             second_plan: Some((1, Ok(Vec::new()))),
             rx: Some(rx),
             ..ControllerState::default()
