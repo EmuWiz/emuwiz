@@ -310,3 +310,75 @@ fn applications_is_the_last_resort_only() {
     program(&s.home.join("Applications/SomethingElse.AppImage"));
     assert!(candidates(&s, AmigaEmulatorKind::Amiberry).is_empty());
 }
+
+#[test]
+fn a_chosen_link_survives_its_own_target_being_found_elsewhere_too() {
+    let _guard = choice::test_guard();
+    let s = scratch();
+    let real = program(&s.home.join("real/amiberry"));
+    let link = s.home.join("Applications/chosen-link");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    choose("Amiberry", &link);
+    // The link's target is also found, by its own name, elsewhere (on PATH).
+    let mut roots = roots_for(&s);
+    roots
+        .explicit_executables
+        .push((AmigaEmulatorKind::Amiberry, real.clone()));
+    let found: Vec<AmigaExecutable> = discover_amiga_profiles(&roots)
+        .profiles
+        .into_iter()
+        .flat_map(|profile| profile.executable_candidates)
+        .filter(|e| e.kind == AmigaEmulatorKind::Amiberry)
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].path, fs::canonicalize(&real).unwrap());
+    forget();
+}
+
+#[test]
+fn applications_is_not_searched_while_that_emulators_flatpak_is_installed() {
+    let _guard = choice::test_guard();
+    forget();
+    let s = scratch();
+    program(&s.home.join("Applications/Amiberry-8.5.0-x86_64.AppImage"));
+    assert_eq!(candidates(&s, AmigaEmulatorKind::Amiberry).len(), 1);
+    fs::create_dir_all(s.home.join(".var/app").join(AMIBERRY_FLATPAK_ID)).unwrap();
+    assert!(candidates(&s, AmigaEmulatorKind::Amiberry).is_empty());
+    // The other emulator is untouched by it.
+    program(&s.home.join("Applications/fs-uae"));
+    assert_eq!(candidates(&s, AmigaEmulatorKind::FsUae).len(), 1);
+}
+
+#[test]
+fn applications_takes_only_the_exact_name_or_an_appimage() {
+    let _guard = choice::test_guard();
+    forget();
+    let s = scratch();
+    program(&s.home.join("Applications/amiberry-notes.txt"));
+    program(&s.home.join("Applications/amiberry-8.5.0.AppImage.zsync"));
+    program(&s.home.join("Applications/amiberry-backup"));
+    assert!(candidates(&s, AmigaEmulatorKind::Amiberry).is_empty());
+    program(&s.home.join("Applications/Amiberry"));
+    assert_eq!(candidates(&s, AmigaEmulatorKind::Amiberry).len(), 1);
+}
+
+#[test]
+fn a_chosen_program_on_a_drive_that_is_not_connected_is_kept_not_called_gone() {
+    let _guard = choice::test_guard();
+    let s = scratch();
+    let away = PathBuf::from("/nonexistent-drive-for-test/emulators/amiberry");
+    choose("Amiberry", &away);
+    assert_eq!(chosen_program_problem(&away), Some(PLACE_UNAVAILABLE));
+    assert!(candidates(&s, AmigaEmulatorKind::Amiberry).is_empty());
+    // The choice itself is untouched.
+    assert_eq!(choice::chosen_program("Amiberry"), Some(away));
+    // A program that is not there in a folder that is: gone.
+    let here = s.home.join("Applications/amiberry");
+    fs::create_dir_all(here.parent().unwrap()).unwrap();
+    assert_eq!(
+        chosen_program_problem(&here),
+        Some("it is not there any more")
+    );
+    forget();
+}

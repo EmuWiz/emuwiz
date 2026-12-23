@@ -764,18 +764,34 @@ fn discover_executables(roots: &AmigaProfileDiscoveryRoots) -> Vec<AmigaExecutab
         .collect()
 }
 
+/// The reason given when the drive or folder holding a chosen program is not
+/// connected: the choice is kept for when it returns (not "gone").
+pub const PLACE_UNAVAILABLE: &str = "its drive or folder isn't available";
+
 /// Why a program the player CHOSE cannot be started, or `None`. The one rule
 /// the finder and the card's sentence both use, so they cannot disagree.
 #[must_use]
 pub fn chosen_program_problem(path: &Path) -> Option<&'static str> {
     use std::os::unix::fs::PermissionsExt;
+    let away = |p: &Path| p.parent().is_some_and(|folder| !folder.is_dir());
     let Ok(link) = fs::symlink_metadata(path) else {
-        return Some("it is not there any more");
+        return Some(if away(path) {
+            PLACE_UNAVAILABLE
+        } else {
+            "it is not there any more"
+        });
     };
     let real = if link.file_type().is_symlink() {
         match fs::canonicalize(path) {
             Ok(real) => real,
-            Err(_) => return Some("the link it is leads nowhere"),
+            Err(_) => {
+                return Some(match fs::read_link(path) {
+                    Ok(target) if away(&path.parent().unwrap_or(Path::new("/")).join(target)) => {
+                        PLACE_UNAVAILABLE
+                    }
+                    _ => "the link it is leads nowhere",
+                });
+            }
         }
     } else {
         path.to_path_buf()
@@ -801,6 +817,9 @@ fn chosen_real_path(path: &Path) -> Option<PathBuf> {
 /// `(the path to compare with the saved choice, the program)`.
 fn discover_executables_all(roots: &AmigaProfileDiscoveryRoots) -> Vec<(PathBuf, AmigaExecutable)> {
     let mut values = roots.explicit_executables.clone();
+    // Tests never read the machine's own PATH: what they prove would differ on
+    // every machine. They put what they need in `explicit_executables`.
+    #[cfg(not(test))]
     if let Some(path) = env::var_os("PATH") {
         for directory in env::split_paths(&path).take(128) {
             values.extend([
@@ -811,14 +830,30 @@ fn discover_executables_all(roots: &AmigaProfileDiscoveryRoots) -> Vec<(PathBuf,
     }
     values.sort_by(|a, b| a.1.cmp(&b.1));
     values.dedup_by(|a, b| a.1 == b.1);
+    // Doubles are removed by real path, but a program the player CHOSE is
+    // never the one dropped: a chosen link stays, its target found elsewhere
+    // (on PATH, say) goes.
+    let chosen_paths: Vec<PathBuf> = ["Amiberry", "FS-UAE"]
+        .into_iter()
+        .flat_map(crate::emulator_install_choice::chosen_programs)
+        .collect();
+    let (chosen_values, mut values): (Vec<_>, Vec<_>) = values
+        .into_iter()
+        .partition(|(_, path)| chosen_paths.contains(path));
     crate::path_alias::dedup_by_real_path(&mut values, |entry| entry.1.as_path());
+    let chosen_real: Vec<PathBuf> = chosen_values
+        .iter()
+        .filter_map(|(_, path)| fs::canonicalize(path).ok())
+        .collect();
+    values.retain(|(_, path)| {
+        fs::canonicalize(path).map_or(true, |real| !chosen_real.contains(&real))
+    });
+    values.extend(chosen_values);
+    values.sort_by(|a, b| a.1.cmp(&b.1));
     let mut found: Vec<(AmigaEmulatorKind, PathBuf, PathBuf)> = values
         .into_iter()
         .filter_map(|(kind, path)| {
-            let chosen = roots
-                .explicit_executables
-                .iter()
-                .any(|(_, candidate)| candidate == &path);
+            let chosen = chosen_paths.contains(&path);
             if chosen {
                 // A program the player chose: the real file behind a link,
                 // and only one that can really be started.
@@ -832,12 +867,25 @@ fn discover_executables_all(roots: &AmigaProfileDiscoveryRoots) -> Vec<(PathBuf,
     // emulator and nothing found for it elsewhere, look in the person's own
     // Applications folder. Two programs there are both offered (the person is
     // asked), never guessed between.
-    for (kind, id, prefix) in [
-        (AmigaEmulatorKind::Amiberry, "Amiberry", "amiberry"),
-        (AmigaEmulatorKind::FsUae, "FS-UAE", "fs-uae"),
+    for (kind, id, prefix, flatpak) in [
+        (
+            AmigaEmulatorKind::Amiberry,
+            "Amiberry",
+            "amiberry",
+            AMIBERRY_FLATPAK_ID,
+        ),
+        (
+            AmigaEmulatorKind::FsUae,
+            "FS-UAE",
+            "fs-uae",
+            FS_UAE_FLATPAK_ID,
+        ),
     ] {
+        // Not while that emulator's Flatpak is installed: Play works with it
+        // today, and an AppImage must never start with the Flatpak's settings.
         if found.iter().any(|(k, _, _)| *k == kind)
             || crate::emulator_install_choice::chosen_program(id).is_some()
+            || flatpak_present(roots, flatpak)
         {
             continue;
         }
@@ -879,6 +927,20 @@ fn discover_executables_all(roots: &AmigaProfileDiscoveryRoots) -> Vec<(PathBuf,
         .collect()
 }
 
+/// Whether the Flatpak `app_id` is installed for this person (or system-wide,
+/// looked at only for the real home, never for a test's scratch home).
+fn flatpak_present(roots: &AmigaProfileDiscoveryRoots, app_id: &str) -> bool {
+    let metadata = |base: &Path| {
+        base.join("flatpak/app")
+            .join(app_id)
+            .join("current/active/metadata")
+    };
+    regular(&metadata(&roots.xdg_data_home))
+        || roots.home.join(".var/app").join(app_id).is_dir()
+        || (env::var_os("HOME").map(PathBuf::from).as_deref() == Some(roots.home.as_path())
+            && regular(&metadata(Path::new("/var/lib"))))
+}
+
 /// Programs in `<home>/Applications` whose name starts with `prefix` (any
 /// case): regular, allowed to run, bounded; never started by the search.
 fn applications_finds(home: &Path, prefix: &str) -> Vec<PathBuf> {
@@ -894,8 +956,9 @@ fn applications_finds(home: &Path, prefix: &str) -> Vec<PathBuf> {
             path.file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| {
+                    // Only the program's exact name or an AppImage of it.
                     let lower = name.to_ascii_lowercase();
-                    lower.starts_with(prefix) && !lower.ends_with(".zsync")
+                    lower == prefix || (lower.starts_with(prefix) && lower.ends_with(".appimage"))
                 })
                 && regular(path)
                 && fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)

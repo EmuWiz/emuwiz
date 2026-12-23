@@ -290,14 +290,22 @@ fn chosen_trouble() -> Vec<String> {
             continue;
         };
         if let Some(why) = crate::patch_manager::chosen_program_problem(&path) {
-            let title =
-                if why.starts_with("it is not allowed") || why.starts_with("it is not a program") {
-                    choice::CHOSEN_COPY_NOT_READY_TITLE
-                } else {
-                    choice::CHOSEN_COPY_GONE_TITLE
-                };
+            let away = why == crate::patch_manager::PLACE_UNAVAILABLE;
+            let title = if away {
+                choice::CHOSEN_COPY_AWAY_TITLE
+            } else if why.starts_with("it is not allowed") || why.starts_with("it is not a program")
+            {
+                choice::CHOSEN_COPY_NOT_READY_TITLE
+            } else {
+                choice::CHOSEN_COPY_GONE_TITLE
+            };
+            let kept = if away {
+                format!("{} ", choice::CHOSEN_COPY_AWAY_WHY)
+            } else {
+                String::new()
+            };
             out.push(format!(
-                "{title} ({name}: {}): {why}. {} Fix it, or choose another {name} in Emulator Setup.",
+                "{title} ({name}: {}): {why}. {kept}{} Fix it, or choose another {name} in Emulator Setup. If a game here is a WHDLoad game or has a saved choice, \"Play once\" on the game's launch card plays it with another emulator this one time.",
                 path.display(),
                 choice::CHOSEN_COPY_WHY
             ));

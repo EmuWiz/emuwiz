@@ -207,6 +207,9 @@ pub fn choices_unreadable() -> Option<PathBuf> {
 /// `CHOSEN_COPY_GONE` / `CHOSEN_COPY_NOT_READY` and the Amiga card).
 pub const CHOSEN_COPY_GONE_TITLE: &str = "The emulator copy you chose can't be found";
 pub const CHOSEN_COPY_NOT_READY_TITLE: &str = "The emulator copy you chose isn't ready to play yet";
+pub const CHOSEN_COPY_AWAY_TITLE: &str =
+    "The drive or folder with the emulator copy you chose isn't available";
+pub const CHOSEN_COPY_AWAY_WHY: &str = "Your choice is kept for when it is back.";
 pub const CHOSEN_COPY_WHY: &str = "EmuWiz will not start a different copy by itself, because it may keep other saves and settings. Your game file was found and is unchanged.";
 
 fn key(emulator_id: &str) -> String {
