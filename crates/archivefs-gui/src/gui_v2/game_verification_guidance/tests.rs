@@ -1035,7 +1035,7 @@ fn drawn(
     let context = eframe::egui::Context::default();
     let output = context.run(eframe::egui::RawInput::default(), |context| {
         eframe::egui::CentralPanel::default().show(context, |ui| {
-            show_one_problem(ui, headline, sentence, button);
+            show_one_problem(ui, headline, sentence, button.clone());
         });
     });
     let mut texts = Vec::new();
