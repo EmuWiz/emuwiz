@@ -3183,6 +3183,9 @@ mod tests {
         item.executable_path = path;
         item.installation_root = root.to_path_buf();
         item.update_capability = UpdateCapability::PortableManaged;
+        // An emulator EmuWiz can fetch from its official release feed: the plan
+        // refuses any other, exactly as the Update Centre row does.
+        item.emulator = InventoryEmulator::Cemu;
         item
     }
 
@@ -3250,6 +3253,22 @@ mod tests {
         );
         let why = crate::emulator_update_centre::update_blocker(&item).unwrap();
         assert!(why.contains("AppImageLauncher"), "{why}");
+    }
+
+    /// An emulator EmuWiz has no official download for (Dolphin) was never
+    /// updatable here: the artifact step refuses it before any plan exists.
+    /// The plan says so in the same words as the Update Centre row.
+    #[test]
+    fn an_emulator_without_an_official_download_is_refused_with_its_sentence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut item = existing_appimage(dir.path(), "Dolphin.AppImage");
+        item.emulator = InventoryEmulator::Dolphin;
+        assert_eq!(
+            plan_for(&item).eligibility,
+            UpdateExecutionEligibility::UnsupportedInstallType
+        );
+        let why = crate::emulator_update_centre::update_blocker(&item).unwrap();
+        assert!(why.contains("does not download Dolphin itself"), "{why}");
     }
 
     #[test]

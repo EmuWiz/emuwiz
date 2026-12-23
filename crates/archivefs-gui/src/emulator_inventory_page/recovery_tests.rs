@@ -10,7 +10,7 @@ fn gui_fixture_update(
     use archivefs_core::emulator_update::{UpdateDownloader, UpdateMetadataSource};
     std::fs::write(root.join("synthetic-emulator"), b"old emulator").unwrap();
     let install = EmulatorInstallation {
-        emulator: InventoryEmulator::Dolphin,
+        emulator: InventoryEmulator::Cemu,
         executable_path: root.join("synthetic-emulator"),
         installation_root: root.into(),
         version: Some("1.0".into()),
@@ -138,7 +138,7 @@ fn restart_undo_is_explicit_and_associated_with_the_correct_installation() {
     );
     assert!(page.review_journal.is_none());
     page.records.reverse();
-    page.rollback_confirmation = "ROLL BACK DOLPHIN".into();
+    page.rollback_confirmation = "ROLL BACK CEMU".into();
     page.review_undo_for(&i1.executable_path);
     assert_eq!(page.review_journal, Some(j1));
     assert!(page.rollback_confirmation.is_empty());
@@ -237,7 +237,7 @@ fn undo_that_stops_after_the_executable_moved_requires_recovery_and_drops_the_st
     page.refresh_with_inventory(inventory.clone(), vec![]);
     page.review_undo_for(&install.executable_path);
     assert_eq!(page.review_journal.as_ref(), Some(&journal));
-    page.rollback_confirmation = "ROLL BACK DOLPHIN".into();
+    page.rollback_confirmation = "ROLL BACK CEMU".into();
     // The emulator becomes unverifiable AFTER the published executable moved.
     let calls = std::cell::Cell::new(0);
     page.rollback_review_with(|| {
