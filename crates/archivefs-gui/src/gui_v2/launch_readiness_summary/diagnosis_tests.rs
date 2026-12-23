@@ -745,13 +745,6 @@ fn a_missing_amiga_helper_program_is_named_and_offers_check_again() {
 /// whose program was not found.
 #[test]
 fn a_missing_amiga_emulator_program_is_said_first_with_one_button() {
-    use archivefs_core::emulator_install_choice::{Choice, set_in_memory_for_test};
-    set_in_memory_for_test(
-        "Amiberry",
-        Some(Choice::Path {
-            path: "/made-up/Amiberry.AppImage".into(),
-        }),
-    );
     let mut candidate = blocked(
         &[
             LaunchBlockerKind::WhdloadHelperMissing,
@@ -767,7 +760,6 @@ fn a_missing_amiga_emulator_program_is_said_first_with_one_button() {
     };
     candidate.blockers[1].detail = "EmuWiz found no Amiberry program.".into();
     let summary = project(&plan(vec![candidate]), ReadinessFreshness::Current);
-    set_in_memory_for_test("Amiberry", None);
     assert_eq!(summary.findings.len(), 1);
     let finding = &summary.findings[0];
     assert_eq!(
@@ -777,14 +769,6 @@ fn a_missing_amiga_emulator_program_is_said_first_with_one_button() {
     assert_eq!(
         finding.missing.as_deref(),
         Some("EmuWiz found no Amiberry program")
-    );
-    assert!(
-        finding
-            .technical
-            .iter()
-            .any(|line| line == "The program you chose: /made-up/Amiberry.AppImage"),
-        "{:?}",
-        finding.technical
     );
     assert_eq!(finding.fixes().len(), 1);
     assert_eq!(summary.primary_action, Some(ReadinessAction::SetUpEmulator));

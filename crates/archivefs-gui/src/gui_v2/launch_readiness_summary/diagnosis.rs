@@ -651,16 +651,6 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
             wording,
             blocker_line(blocker),
         );
-        if blocker.kind == LaunchBlockerKind::WhdloadExecutableMissing
-            && let Some(program) =
-                adapter.and_then(archivefs_core::emulator_install_choice::chosen_program)
-        {
-            push(
-                Cause::EmulatorSetupIncomplete,
-                None,
-                format!("The program you chose: {}", program.display()),
-            );
-        }
     }
     if candidate.firmware == FirmwareReadiness::Missing
         && candidate.readiness == LaunchReadiness::Blocked

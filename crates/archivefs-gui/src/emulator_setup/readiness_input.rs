@@ -1207,7 +1207,10 @@ impl ReadinessSources<'_> {
                                 adapter_id,
                                 profile_id: profile.profile_id.clone(),
                                 profile_path: profile.configuration.clone(),
-                                eligible: profile.eligible,
+                                eligible: profile.eligible
+                                    && !launch_readiness_page::amiga_boot::chosen_program_is_out(
+                                        &profile,
+                                    ),
                                 firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
                             },
                         );

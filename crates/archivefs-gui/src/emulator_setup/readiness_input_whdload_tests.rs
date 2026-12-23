@@ -98,6 +98,9 @@ impl Game {
             format!("whdboot_path={}/\n", root.path().join("whdboot").display()),
         )
         .unwrap();
+        let fs_uae = root.path().join("config/fs-uae");
+        std::fs::create_dir_all(&fs_uae).unwrap();
+        std::fs::write(fs_uae.join("fs-uae.conf"), "amiga_model = A1200\n").unwrap();
         let program = root.path().join("Amiberry-8.5.0-x86_64.AppImage");
         crate::arcade_mame_probe::tests::write_script(&program, "#!/bin/sh\nexit 0\n");
         launch_readiness_page::amiga_boot::use_roots(AmigaProfileDiscoveryRoots {
@@ -148,6 +151,13 @@ impl Game {
 }
 
 fn amiberry(input: &launch_readiness_page::LaunchReadinessInput) -> Option<LaunchCandidate> {
+    candidate_of("amiberry", input)
+}
+
+fn candidate_of(
+    emulator: &str,
+    input: &launch_readiness_page::LaunchReadinessInput,
+) -> Option<LaunchCandidate> {
     let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = input else {
         return None;
     };
@@ -156,10 +166,7 @@ fn amiberry(input: &launch_readiness_page::LaunchReadinessInput) -> Option<Launc
         .find(|candidate| {
             matches!(
                 candidate.target,
-                LaunchTarget::Standalone {
-                    adapter_id: "amiberry",
-                    ..
-                }
+                LaunchTarget::Standalone { adapter_id, .. } if adapter_id == emulator
             )
         })
         .cloned()
@@ -222,4 +229,50 @@ fn while_the_package_is_looked_into_the_window_says_checking() {
         crate::emulator_setup::media_checks::poll(&window);
     }
     assert!(waited > 0);
+}
+
+/// A program the player chose and that has gone is named as that, not as
+/// "none found" or "no choice".
+#[test]
+fn a_chosen_program_that_has_gone_is_all_that_is_said_of_its_emulator() {
+    use archivefs_core::emulator_install_choice::{Choice, set_in_memory_for_test};
+    let Some(game) = Game::new() else {
+        return;
+    };
+    let _worker = crate::storage_gate::as_worker();
+    launch_readiness_page::amiga_boot::use_roots(AmigaProfileDiscoveryRoots {
+        home: game.root.path().to_path_buf(),
+        xdg_config_home: game.root.path().join("config"),
+        xdg_data_home: game.root.path().join("data"),
+        explicit_configuration_roots: Vec::new(),
+        portable_configuration_roots: Vec::new(),
+        explicit_executables: Vec::new(),
+        known_version_outputs: Default::default(),
+    });
+    for (saved_under, adapter) in [("Amiberry", "amiberry"), ("FS-UAE", "fsuae")] {
+        let gone = game
+            .root
+            .path()
+            .join(format!("{saved_under}-gone.AppImage"));
+        set_in_memory_for_test(saved_under, Some(Choice::Path { path: gone.clone() }));
+        let input = game.input();
+        set_in_memory_for_test(saved_under, None);
+        let candidate = candidate_of(adapter, &input).expect("the emulator is named");
+        assert_eq!(candidate.readiness, LaunchReadiness::Blocked, "{adapter}");
+        assert!(!candidate.blockers.is_empty(), "{adapter}");
+        for blocker in &candidate.blockers {
+            assert_eq!(
+                blocker.kind,
+                LaunchBlockerKind::ProfileIneligible,
+                "{adapter}: {}",
+                blocker.detail
+            );
+            assert!(
+                crate::emulator_setup::chosen_copy::is_refusal(&blocker.detail)
+                    && blocker.detail.contains(&gone.display().to_string()),
+                "{adapter}: {}",
+                blocker.detail
+            );
+        }
+    }
 }

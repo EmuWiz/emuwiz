@@ -29,7 +29,9 @@ pub(crate) fn apply(plan: &mut LaunchPlan, context: &AmigaWHDLoadLaunchContext) 
                 .iter()
                 .find(|(adapter, profile, _)| adapter == "amiberry" && profile == profile_id)
         {
-            apply_amiberry(candidate, request);
+            if !chosen_program_is_out(&request.profile) {
+                apply_amiberry(candidate, request);
+            }
             continue;
         }
         let LaunchTarget::Standalone {
@@ -82,6 +84,9 @@ pub(crate) fn apply(plan: &mut LaunchPlan, context: &AmigaWHDLoadLaunchContext) 
         else {
             continue;
         };
+        if chosen_program_is_out(&request.profile) {
+            continue;
+        }
         let boot = saved_plan(request);
         if !boot.blockers.is_empty() {
             candidate.blockers.extend(boot.blockers);
@@ -103,6 +108,19 @@ pub(crate) fn apply(plan: &mut LaunchPlan, context: &AmigaWHDLoadLaunchContext) 
         .iter()
         .filter(|c| c.readiness == LaunchReadiness::Blocked)
         .count();
+}
+
+/// The player chose a program for this emulator, and it has gone or cannot be
+/// used. That is then all the page says of it (`chosen_copy`): never that
+/// nothing was chosen, nor what else the emulator lacks.
+pub(crate) fn chosen_program_is_out(profile: &WHDLoadProfileInput) -> bool {
+    use archivefs_core::patch_manager::AmigaEmulatorKind;
+    let saved_under = match profile.emulator {
+        AmigaEmulatorKind::Amiberry => "Amiberry",
+        AmigaEmulatorKind::FsUae => "FS-UAE",
+    };
+    profile.executable.is_none()
+        && archivefs_core::emulator_install_choice::chosen_copy_problem(saved_under).is_some()
 }
 
 /// Amiberry's and the player's own folders.
