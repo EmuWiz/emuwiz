@@ -504,3 +504,26 @@ fn a_game_set_by_a_look_and_then_a_folder_is_counted_once() {
     assert_eq!(undo(&mut lib.db, &lib.db_path, &lib.store).unwrap(), 2);
     assert_eq!(lib.system_of("amiga/Ants.adf"), None);
 }
+
+#[test]
+fn an_undo_that_leaves_a_game_says_so_and_keeps_it_undoable() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Ants.adf", None);
+    lib.game("amiga/Bees.adf", None);
+    look_again_if_due(&mut lib.db, &lib.db_path, &lib.store).unwrap();
+    assert_eq!(undoable(&lib.db, &lib.db_path), 2);
+    // One game cannot be written (the write is ignored for it).
+    let stays = id_of(&lib, "amiga/Bees.adf");
+    let connection = rusqlite::Connection::open(&lib.db_path).unwrap();
+    connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER keep_one BEFORE UPDATE ON platform_assignments \
+             WHEN OLD.archive_id = {stays} BEGIN SELECT RAISE(IGNORE); END;"
+        ))
+        .unwrap();
+    drop(connection);
+    let done = undo_counted(&mut lib.db, &lib.db_path, &lib.store).unwrap();
+    assert_eq!(done, Undone { back: 1, left: 1 });
+    // The game that stayed can still be taken back later.
+    assert_eq!(undoable(&lib.db, &lib.db_path), 1);
+}

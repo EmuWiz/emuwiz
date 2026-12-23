@@ -357,10 +357,28 @@ fn changes_now(database: &Database, record: &Record) -> crate::Result<usize> {
     database.count_folder_name_changes(&items)
 }
 
-/// Takes the last look back, and the folders confirmed by themselves. A game
-/// changed since (chosen, identified or confirmed) is left as it is. Returns
-/// how many went back.
+/// What an Undo did: how many games went back and how many it could not take
+/// back (still as the look left them). A partly finished Undo is never
+/// reported as complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Undone {
+    pub back: usize,
+    pub left: usize,
+}
+
+/// [`undo_counted`], the number that went back.
 pub fn undo(database: &mut Database, database_path: &Path, store: &Path) -> crate::Result<usize> {
+    undo_counted(database, database_path, store).map(|done| done.back)
+}
+
+/// Takes the last look back, and the folders confirmed by themselves. A game
+/// changed since (chosen, identified or confirmed) is left as it is. Counts
+/// again after the write, so what went back is what was really taken back.
+pub fn undo_counted(
+    database: &mut Database,
+    database_path: &Path,
+    store: &Path,
+) -> crate::Result<Undone> {
     let path = record_path(database_path);
     let mut record = load(&path)?;
     // What the button promised, counted once before anything changes.
@@ -390,10 +408,17 @@ pub fn undo(database: &mut Database, database_path: &Path, store: &Path) -> crat
         .map(|item| (item.archive_id, item.platform.clone(), item.before.clone()))
         .collect();
     restored += database.restore_before_folder_names(&items)?;
-    record.last = Batch::default();
+    // Counted again with the same record: what is still as the look left it.
+    let left = changes_now(database, &record)?;
+    if left == 0 {
+        record.last = Batch::default();
+    }
     save(&path, &record)?;
-    log::info!("folder-name Undo: {changing} games promised, {restored} writes");
-    Ok(changing)
+    log::info!("folder-name Undo: {changing} games promised, {restored} writes, {left} left");
+    Ok(Undone {
+        back: changing.saturating_sub(left),
+        left,
+    })
 }
 
 #[cfg(test)]

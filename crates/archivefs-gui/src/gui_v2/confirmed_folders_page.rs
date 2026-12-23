@@ -171,12 +171,24 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         FolderAction::UndoFolderNames => {
             let mut database = archivefs_core::Database::open_or_create(database_path)
                 .map_err(|error| error.to_string())?;
-            let back = archivefs_core::folder_redetect::undo(&mut database, database_path, &store)
-                .map_err(|error| error.to_string())?;
-            Some(format!(
-                "Taken back for {back} game{}. Each has the system it had before (none, if it had none). Your game files were not changed.",
-                plural(back)
-            ))
+            let done =
+                archivefs_core::folder_redetect::undo_counted(&mut database, database_path, &store)
+                    .map_err(|error| error.to_string())?;
+            Some(if done.left == 0 {
+                format!(
+                    "Taken back for {} game{}. Each has the system it had before (none, if it had none). Your game files were not changed.",
+                    done.back,
+                    plural(done.back)
+                )
+            } else {
+                format!(
+                    "{} of {} taken back; {} could not be, and still {} the system from the folder name. Your game files were not changed.",
+                    done.back,
+                    done.back + done.left,
+                    done.left,
+                    if done.left == 1 { "has" } else { "have" }
+                )
+            })
         }
         FolderAction::Confirm(chosen) => {
             // A folder that is away cannot be confirmed; one of them must not
