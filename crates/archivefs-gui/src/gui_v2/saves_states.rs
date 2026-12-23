@@ -2150,7 +2150,14 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                         let (rect, response) =
                             ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
                         super::card_picture::paint(ui.painter(), rect, look);
-                        response.on_hover_text(look.label());
+                        if look == super::card_picture::CardLook::Other {
+                            response.on_hover_text(
+                                "EmuWiz cannot tell which console this card is for from the \
+                                 card itself, so it shows a plain memory card.",
+                            );
+                        } else {
+                            response.on_hover_text(look.label());
+                        }
                     } else if let Some(platform) = emulator_platform_artwork(record.emulator) {
                         row.imagery.platform_icon(ui, platform, side);
                     }
