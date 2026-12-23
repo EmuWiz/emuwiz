@@ -131,6 +131,8 @@ pub(super) struct DatKnowledge {
     /// The saved catalogue header, used only to check which system the
     /// catalogue is for. Nothing stored is changed.
     pub header: CatalogueHeader,
+    /// The title is the person's own choice among entries for the same bytes.
+    pub chosen_by_person: bool,
     /// The saved result itself, kept only so the review page can offer a
     /// choice of title (see `archivefs_core::dat::title_choice`) and say when
     /// the title is the person's. Absent where the knowledge was not read from
@@ -295,6 +297,7 @@ impl DatKnowledge {
                 names: summary.source.catalogue_names.clone(),
                 ecosystem: summary.source.ecosystem,
             },
+            chosen_by_person: summary.person_choice.is_some(),
             saved: None,
         }
     }
@@ -324,10 +327,15 @@ impl DatKnowledge {
 
     /// The most decisive of several sources' answers for one game. Of equally
     /// trusted ones that verify it, the one whose name a rename would use too.
+    /// A title the person chose goes before every catalogue's, as in a rename.
     pub(super) fn best(mut all: Vec<Self>) -> Option<Self> {
         all.retain(|knowledge| !knowledge.stale);
         let verifies =
             |one: &&Self| matches!(one.state, DatVerificationState::VerifiedSingleMatch { .. });
+        let chosen = |one: &Self| verifies(&one) && one.chosen_by_person;
+        if all.iter().any(chosen) {
+            all.retain(chosen);
+        }
         let trusted = all.iter().filter(verifies).any(|one| one.trusted_source);
         let verified: Vec<(usize, &str)> = all
             .iter()
