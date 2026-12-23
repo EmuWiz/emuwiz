@@ -270,6 +270,19 @@ fn a_title_listed_twice_is_not_a_choice() {
     assert!(matches!(c.by_game[&1].why, CheckWhy::Unsettled(_)));
 }
 
+/// A drive that is only disconnected: its files cannot be reached, but no scan
+/// found them gone, so no game becomes an old record.
+#[test]
+fn games_on_a_disconnected_drive_are_not_gone() {
+    let f = one_file_two_titles();
+    std::fs::rename(&f.root, f.root.with_file_name("unplugged")).unwrap();
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!((c.current_games, c.file_moved), (5, 0), "{c:?}");
+    // The folder still needs its system when the drive is back.
+    assert_eq!(c.decisions.games_to_ask(), 1);
+}
+
 #[test]
 fn entries_that_do_not_confirm_a_game_are_a_result_and_not_a_decision() {
     use crate::dat::game_check::{CheckFix, CheckWhy};

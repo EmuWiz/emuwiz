@@ -116,6 +116,32 @@ pub(super) fn what_is_left(counts: &CollectionCounts, titles: usize) -> Vec<Poin
     points
 }
 
+/// The records a scan found gone from their place, said once and never asked
+/// about. A drive that is only away is not among them: a record is marked gone
+/// only by a complete scan of the same drive.
+pub(super) fn gone_words(counts: &CollectionCounts) -> Option<String> {
+    let gone = counts.all.file_moved;
+    if gone == 0 {
+        return None;
+    }
+    let no_system = counts
+        .by_system
+        .get("(no system)")
+        .map_or(0, |part| part.file_moved);
+    let records = if gone == 1 { "record" } else { "records" };
+    let mut words = format!(
+        "{} old {records} whose file is no longer there",
+        number(gone)
+    );
+    if no_system > 0 {
+        words.push_str(&format!(
+            " ({} of them never had a system)",
+            number(no_system)
+        ));
+    }
+    Some(words)
+}
+
 /// The catalogue families that list games of `system` but have given no result
 /// for it yet.
 pub(super) fn families_missing(counts: &CollectionCounts, system: &str) -> Vec<DatEcosystem> {
@@ -341,10 +367,12 @@ impl App {
                 "Checking\u{2026} these numbers are from the last count and may still change.",
             );
         }
-        if points.is_empty() {
+        let gone = gone_words(counts);
+        if points.is_empty() && gone.is_none() {
             return;
         }
         let mut open = None;
+        let mut see_gone = false;
         page_kit::card_frame(ui, |ui| {
             ui.set_min_width(ui.available_width());
             page_kit::section_title(ui, "What is left");
@@ -365,10 +393,28 @@ impl App {
                 });
                 ui.label(egui::RichText::new(point.detail).size(page_kit::SMALL));
             }
+            if let Some(words) = &gone {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(words);
+                    see_gone = page_kit::secondary_button(ui, "Show them").clicked();
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "Not counted as games on this page, and nothing to decide. Games on a drive that is only disconnected are not in this number.",
+                    )
+                    .size(page_kit::SMALL),
+                );
+            }
         });
         ui.add_space(8.0);
         if open.is_some() {
             self.identify_games.listed = open;
+        }
+        if see_gone {
+            // The review of missing games lists them and can forget them.
+            self.problem_nav.focus_missing_review = true;
+            self.go(Route::Section(Section::Problems));
         }
     }
 

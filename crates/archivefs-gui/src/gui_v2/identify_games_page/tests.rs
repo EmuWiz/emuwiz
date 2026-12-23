@@ -1,4 +1,4 @@
-use super::lists::{families_missing, suggested, unlisted_help, what_is_left};
+use super::lists::{families_missing, gone_words, suggested, unlisted_help, what_is_left};
 use super::*;
 use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
 use archivefs_core::dat::model::DatEcosystem;
@@ -75,6 +75,28 @@ fn only_titles_and_unnamed_folders_are_decisions() {
     assert!(results[0].words.starts_with("7,042 games checked"));
     assert!(results[1].words.starts_with("14 games checked"));
     assert!(what_is_left(&CollectionCounts::default(), 0).is_empty());
+}
+
+#[test]
+fn records_whose_file_is_gone_are_said_and_never_asked_about() {
+    let mut counts = counts();
+    assert_eq!(
+        gone_words(&counts).as_deref(),
+        Some("48 old records whose file is no longer there")
+    );
+    let part = Buckets {
+        current_games: 3,
+        file_moved: 3,
+        ..Default::default()
+    };
+    counts.by_system.insert("(no system)".into(), part);
+    assert_eq!(
+        gone_words(&counts).as_deref(),
+        Some("48 old records whose file is no longer there (3 of them never had a system)")
+    );
+    let asked = what_is_left(&counts, 6);
+    assert!(asked.iter().all(|point| !point.words.contains("no longer")));
+    assert_eq!(gone_words(&CollectionCounts::default()), None);
 }
 
 #[test]
