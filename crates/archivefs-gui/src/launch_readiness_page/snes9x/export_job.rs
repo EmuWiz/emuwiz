@@ -15,7 +15,7 @@ use super::PendingExport;
 use eframe::egui;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// Exports running at once, across all games. A further press waits for one
@@ -31,11 +31,32 @@ pub(super) enum Outcome {
     Ask(PendingExport),
 }
 
-/// A running export, kept in the app's memory while it works.
+/// What a job is for; its words and its Cancel follow this.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Kind {
+    /// Copying the game's saves out: can be stopped between files.
+    Export,
+    /// Carrying out "use yours" / "keep mine": finished or refused, never half.
+    Choice,
+}
+
+/// A running job, kept in the app's memory while it works.
 #[derive(Clone)]
 pub(super) struct Running {
     cancel: Arc<AtomicBool>,
     pub(super) started: Instant,
+    pub(super) id: u64,
+    pub(super) kind: Kind,
+}
+
+static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
+
+/// The job whose result is waiting in [`note_id`] (or [`pending_id`]).
+#[derive(Clone, Copy)]
+struct Finished(u64);
+
+fn finished_id(rom: &Path) -> egui::Id {
+    egui::Id::new(("snes9x-export-finished", rom))
 }
 
 impl Running {
@@ -69,14 +90,16 @@ pub(super) fn running(ctx: &egui::Context, rom: &Path) -> Option<Running> {
 struct Finish {
     ctx: egui::Context,
     rom: std::path::PathBuf,
+    id: u64,
     answered: bool,
 }
 
 impl Drop for Finish {
     fn drop(&mut self) {
         ACTIVE.fetch_sub(1, Ordering::SeqCst);
-        let (rom, answered) = (self.rom.clone(), self.answered);
+        let (rom, answered, id) = (self.rom.clone(), self.answered, self.id);
         self.ctx.data_mut(|data| {
+            data.insert_temp(finished_id(&rom), Finished(id));
             data.remove::<Running>(running_id(&rom));
             if !answered {
                 data.insert_temp::<Result<String, String>>(
@@ -89,27 +112,30 @@ impl Drop for Finish {
     }
 }
 
-/// Starts `work` for `rom` on its own thread and returns at once. Does
-/// nothing if this game already has an export running. `work` is given a
-/// function that says whether the person pressed Cancel.
+/// Starts `work` for `rom` on its own thread and returns its number at once,
+/// or `None` if nothing was started (this game already has a job running, or
+/// too many run: the reason is left as the game's result line). `work` is
+/// given a function that says whether the person pressed Cancel.
 pub(super) fn start(
     ctx: &egui::Context,
     rom: &Path,
+    kind: Kind,
     work: impl FnOnce(&dyn Fn() -> bool) -> Outcome + Send + 'static,
-) {
+) -> Option<u64> {
     if running(ctx, rom).is_some() {
-        return;
+        return None;
     }
     if ACTIVE.fetch_add(1, Ordering::SeqCst) >= MOST_AT_ONCE {
         ACTIVE.fetch_sub(1, Ordering::SeqCst);
         ctx.data_mut(|data| {
             data.insert_temp::<Result<String, String>>(
                 note_id(rom),
-                Err("Other exports are still running. Try again when they finish.".into()),
+                Err("Other saves are still being worked on. Try again when they finish.".into()),
             );
         });
-        return;
+        return None;
     }
+    let id = NEXT_JOB.fetch_add(1, Ordering::SeqCst);
     let cancel = Arc::new(AtomicBool::new(false));
     ctx.data_mut(|data| {
         data.insert_temp(
@@ -117,6 +143,8 @@ pub(super) fn start(
             Running {
                 cancel: cancel.clone(),
                 started: Instant::now(),
+                id,
+                kind,
             },
         );
         data.remove::<Result<String, String>>(note_id(rom));
@@ -127,6 +155,7 @@ pub(super) fn start(
         let mut finish = Finish {
             ctx: ctx.clone(),
             rom: rom.clone(),
+            id,
             answered: false,
         };
         let outcome = work(&|| cancel.load(Ordering::Relaxed));
@@ -136,6 +165,33 @@ pub(super) fn start(
         });
         finish.answered = true;
     });
+    Some(id)
+}
+
+/// Where job `id` for `rom` stands: still running, finished with its line
+/// (handed over once), or lost (not running and not finished, which a caller
+/// treats as a failure).
+pub(super) enum Standing {
+    Working,
+    Done(Result<String, String>),
+    Lost,
+}
+
+pub(super) fn standing(ctx: &egui::Context, rom: &Path, id: u64) -> Standing {
+    if running(ctx, rom).is_some_and(|job| job.id == id) {
+        return Standing::Working;
+    }
+    ctx.data_mut(|data| match data.get_temp::<Finished>(finished_id(rom)) {
+        Some(Finished(done)) if done == id => {
+            let line = data.get_temp::<Result<String, String>>(note_id(rom));
+            data.remove::<Result<String, String>>(note_id(rom));
+            match line {
+                Some(line) => Standing::Done(line),
+                None => Standing::Lost,
+            }
+        }
+        _ => Standing::Lost,
+    })
 }
 
 #[cfg(test)]
@@ -165,7 +221,7 @@ mod tests {
         let (release, gate) = mpsc::channel::<()>();
         let (entered, hasentered) = mpsc::channel::<()>();
         let begun = Instant::now();
-        start(&ctx, rom, move |_| {
+        start(&ctx, rom, Kind::Export, move |_| {
             entered.send(()).unwrap();
             gate.recv().unwrap();
             Outcome::Said(Ok("Exported".into()))
@@ -190,7 +246,7 @@ mod tests {
         assert!(frame.elapsed() < Duration::from_millis(500));
         // A second press while it runs is ignored.
         let (second_tx, second_rx) = mpsc::channel::<()>();
-        start(&ctx, rom, move |_| {
+        start(&ctx, rom, Kind::Export, move |_| {
             second_tx.send(()).unwrap();
             Outcome::Said(Ok("second".into()))
         });
@@ -206,7 +262,7 @@ mod tests {
         let ctx = egui::Context::default();
         let rom = Path::new("/games/cancelled-export.sfc");
         let (release, gate) = mpsc::channel::<()>();
-        start(&ctx, rom, move |cancelled| {
+        start(&ctx, rom, Kind::Export, move |cancelled| {
             gate.recv().unwrap();
             Outcome::Said(Err(format!("saw cancel: {}", cancelled())))
         });
@@ -216,30 +272,56 @@ mod tests {
         assert_eq!(note(&ctx, rom), Some(Err("saw cancel: true".into())));
 
         let rom = Path::new("/games/panicking-export.sfc");
-        start(&ctx, rom, |_| panic!("the drive vanished"));
+        start(&ctx, rom, Kind::Export, |_| panic!("the drive vanished"));
         wait_until("a panic frees the game", || running(&ctx, rom).is_none());
         let line = note(&ctx, rom).expect("a line").unwrap_err();
         assert!(line.contains("stopped unexpectedly"), "{line}");
     }
 
     #[test]
-    fn a_save_choice_is_working_then_done_once_and_play_must_wait_for_it() {
-        use super::super::{Answered, take_answer};
+    fn a_choice_waits_for_its_own_job_and_never_takes_an_exports_result() {
         let ctx = egui::Context::default();
         let rom = Path::new("/games/choice.sfc");
-        assert!(matches!(take_answer(&ctx, rom), Answered::Idle));
+        // An export is running: a choice is not started, and says so.
         let (release, gate) = mpsc::channel::<()>();
-        start(&ctx, rom, move |_| {
+        let export = start(&ctx, rom, Kind::Export, move |_| {
+            gate.recv().unwrap();
+            // Ends with the "Replace?" question, not a line.
+            Outcome::Ask(PendingExport {
+                folders: super::super::same_folder(Path::new("/x")),
+                stopped: super::super::ExportStopped::Exists("/x/y".into()),
+                allow_game_folder: false,
+            })
+        })
+        .expect("started");
+        assert_eq!(
+            start(&ctx, rom, Kind::Choice, |_| Outcome::Said(Ok(
+                "copied in".into()
+            ))),
+            None,
+            "a choice is never started while an export runs"
+        );
+        assert!(matches!(standing(&ctx, rom, export), Standing::Working));
+        release.send(()).unwrap();
+        wait_until("the export ends", || running(&ctx, rom).is_none());
+        // The export ended with a question: waiting for a choice's line that
+        // never comes is a failure (Lost), not a spinner for ever.
+        let not_started = export + 1000;
+        assert!(matches!(standing(&ctx, rom, not_started), Standing::Lost));
+
+        // A choice of its own: working, then its own line once.
+        let (release, gate) = mpsc::channel::<()>();
+        let choice = start(&ctx, rom, Kind::Choice, move |_| {
             gate.recv().unwrap();
             Outcome::Said(Ok("copied in".into()))
-        });
-        // While it runs nothing may start: the answer is "working", not done.
-        assert!(matches!(take_answer(&ctx, rom), Answered::Working));
+        })
+        .expect("started");
+        assert!(matches!(standing(&ctx, rom, choice), Standing::Working));
         release.send(()).unwrap();
         wait_until("done", || running(&ctx, rom).is_none());
-        assert!(matches!(take_answer(&ctx, rom), Answered::Done(Ok(_))));
+        assert!(matches!(standing(&ctx, rom, choice), Standing::Done(Ok(_))));
         assert!(
-            matches!(take_answer(&ctx, rom), Answered::Idle),
+            matches!(standing(&ctx, rom, choice), Standing::Lost),
             "handed over once"
         );
     }

@@ -108,6 +108,29 @@ fn inside(folder: &Path, root: &Path) -> bool {
     resolve(folder).starts_with(resolve(root))
 }
 
+/// A save read while it may be being written (an export beside a running
+/// game): the file's size and time are compared before and after the read,
+/// and a read that was disturbed is made once more. A save that will not hold
+/// still is refused rather than copied half-written.
+fn read_steady(path: &Path) -> Result<Vec<u8>, ExportStopped> {
+    let stamp = |path: &Path| {
+        fs::symlink_metadata(path)
+            .ok()
+            .map(|meta| (meta.len(), meta.modified().ok()))
+    };
+    for _ in 0..2 {
+        let before = stamp(path);
+        let bytes = read_bounded(path)?;
+        if stamp(path) == before && bytes.len() as u64 == before.map_or(u64::MAX, |(len, _)| len) {
+            return Ok(bytes);
+        }
+    }
+    Err(refused(format!(
+        "{} was still being written while EmuWiz read it (is the game running?). It was not exported; close the game and try again.",
+        path.display()
+    )))
+}
+
 fn read_bounded(path: &Path) -> Result<Vec<u8>, ExportStopped> {
     let meta = fs::symlink_metadata(path)
         .map_err(|_| refused("EmuWiz has no save for this game yet. Nothing was changed."))?;
@@ -250,7 +273,7 @@ pub fn export_save_to(export: &SaveExport<'_>) -> Result<ExportDone, ExportStopp
     {
         return Err(ExportStopped::GameFolder(export.folder.to_path_buf()));
     }
-    let bytes = read_bounded(export.source)?;
+    let bytes = read_steady(export.source)?;
     fs::create_dir_all(export.folder).map_err(|error| {
         refused(format!(
             "Could not create {}: {error}",

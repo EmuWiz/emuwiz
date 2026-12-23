@@ -3,8 +3,8 @@ use super::*;
 use archivefs_core::launch::process_spawn::{CapturedFileIdentity, WatchedProcess};
 use archivefs_core::launch::snes9x_saves::{
     BesideItem, BesideKind, BesideNotes, Snes9xSaveRoots, StandaloneFolders, beside_game_items,
-    beside_game_notes, export_save, export_saves_to_stoppable, keep_emuwiz_item,
-    standalone_save_folders, use_beside_item,
+    beside_game_notes, export_save, export_saves_to_stoppable, keep_offered_item,
+    standalone_save_folders, use_offered_item,
 };
 use archivefs_core::launch::standalone_save_export::{
     ExportDone, ExportStopped, remember_folder, remembered_folder,
@@ -326,7 +326,9 @@ fn show_saves(ui: &mut egui::Ui, request: &Request) {
             ui.visuals().warn_fg_color,
             "Your own Snes9x saves for this game are waiting for a choice. EmuWiz will not choose for you.",
         );
-        if export_job::running(ui.ctx(), rom).is_some() {
+        if export_job::running(ui.ctx(), rom)
+            .is_some_and(|job| job.kind == export_job::Kind::Choice)
+        {
             // The answer is being carried out (a snapshot is made first); no
             // second one can be given, and Play stays refused until it is done.
             ui.horizontal(|ui| {
@@ -335,8 +337,10 @@ fn show_saves(ui: &mut egui::Ui, request: &Request) {
             });
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(250));
-        } else if let (Some(answer), _) = show_beside_items(ui, &facts.items) {
-            start_answer(ui.ctx(), rom, key, answer);
+        } else if let (Some(answer), _) = show_beside_items(ui, &facts.items)
+            && start_answer(ui.ctx(), rom, key, answer).is_none()
+        {
+            note(ui, Err(CHOICE_NOT_STARTED.into()));
         }
     }
     if let Some(linked) = request.executable().and_then(|executable| {
@@ -378,9 +382,9 @@ fn show_saves(ui: &mut egui::Ui, request: &Request) {
 pub(crate) enum BesideAnswer {
     /// Copy in the person's file at this path (replacing EmuWiz's, which is
     /// kept first).
-    Use(PathBuf),
+    Use(BesideItem),
     /// Keep EmuWiz's, or leave it out: not asked again until it changes.
-    Keep(PathBuf),
+    Keep(BesideItem),
 }
 
 fn kind_label(item: &BesideItem) -> String {
@@ -442,13 +446,13 @@ pub(crate) fn show_beside_items(
             if let Some(text) = use_text {
                 let button = ui.button(text);
                 if button.clicked() {
-                    answer = Some(BesideAnswer::Use(item.outside.clone()));
+                    answer = Some(BesideAnswer::Use(item.clone()));
                 }
                 first.get_or_insert(button);
             }
             let button = ui.button(keep_text);
             if button.clicked() {
-                answer = Some(BesideAnswer::Keep(item.outside.clone()));
+                answer = Some(BesideAnswer::Keep(item.clone()));
             }
             first.get_or_insert(button);
         });
@@ -458,39 +462,43 @@ pub(crate) fn show_beside_items(
 
 /// Carries out an answer with the core functions; the text to show.
 /// Carries out a save choice on a worker (a snapshot is made first, which can
-/// wait on storage), then re-reads what is waiting. Its line is left for
-/// [`take_answer`] or the page's own result line.
-pub(crate) fn start_answer(ctx: &egui::Context, rom: &Path, key: &str, answer: BesideAnswer) {
+/// wait on storage), then re-reads what is waiting. Returns the job's number
+/// for [`take_answer`], or `None` if nothing was started (an export or
+/// another choice is running for this game: say so, offer nothing twice).
+pub(crate) fn start_answer(
+    ctx: &egui::Context,
+    rom: &Path,
+    key: &str,
+    answer: BesideAnswer,
+) -> Option<u64> {
     let (rom, key) = (rom.to_path_buf(), key.to_string());
-    export_job::start(ctx, &rom.clone(), move |_| {
+    export_job::start(ctx, &rom.clone(), export_job::Kind::Choice, move |_| {
         let result = answer_beside(&rom, &key, &answer);
         forget_check(&rom);
         Outcome::Said(result)
-    });
+    })
 }
 
 /// Where a save choice given with [`start_answer`] stands.
 pub(crate) enum Answered {
-    /// Nothing running and nothing waiting.
-    Idle,
     /// Still being carried out: nothing may start yet.
     Working,
     /// Carried out; the line (or failure) to show. Handed over once.
     Done(Result<String, String>),
+    /// Not running and no line for it: never wait for it; treat as a failure.
+    Lost,
 }
 
-pub(crate) fn take_answer(ctx: &egui::Context, rom: &Path) -> Answered {
-    if export_job::running(ctx, rom).is_some() {
-        return Answered::Working;
+pub(crate) fn take_answer(ctx: &egui::Context, rom: &Path, job: u64) -> Answered {
+    match export_job::standing(ctx, rom, job) {
+        export_job::Standing::Working => Answered::Working,
+        export_job::Standing::Done(line) => Answered::Done(line),
+        export_job::Standing::Lost => Answered::Lost,
     }
-    let done: Option<Result<String, String>> = ctx.data_mut(|data| {
-        let id = export_job::note_id(rom);
-        let done = data.get_temp(id);
-        data.remove::<Result<String, String>>(id);
-        done
-    });
-    done.map_or(Answered::Idle, Answered::Done)
 }
+
+/// The line shown when a choice could not even be started.
+pub(crate) const CHOICE_NOT_STARTED: &str = "Another save action for this game is still running. Wait for it to finish, then answer again. Nothing was changed.";
 
 pub(crate) fn answer_beside(
     rom: &Path,
@@ -499,14 +507,14 @@ pub(crate) fn answer_beside(
 ) -> Result<String, String> {
     let roots = Snes9xSaveRoots::from_environment()?;
     match answer {
-        BesideAnswer::Use(outside) => {
-            let name = file_name(outside);
-            use_beside_item(rom, key, &roots, outside)
+        BesideAnswer::Use(item) => {
+            let name = file_name(&item.outside);
+            use_offered_item(rom, key, &roots, item)
                 .map(|kept| used_message(&name, kept.as_deref()))
         }
-        BesideAnswer::Keep(outside) => {
-            let name = file_name(outside);
-            keep_emuwiz_item(rom, key, &roots, outside).map(|()| {
+        BesideAnswer::Keep(item) => {
+            let name = file_name(&item.outside);
+            keep_offered_item(rom, key, &roots, item).map(|()| {
                 format!("{name}: nothing copied. You are asked again only if it changes.")
             })
         }
@@ -627,9 +635,12 @@ fn show_export(
     // question it stopped at, is waiting in the app's memory when it is done.
     let run = |ui: &mut egui::Ui, folders: StandaloneFolders, allow: bool, replace: bool| {
         let (rom, key) = (rom.to_path_buf(), key.to_string());
-        export_job::start(ui.ctx(), &rom.clone(), move |cancelled| {
-            export_outcome(&rom, &key, folders, allow, replace, cancelled)
-        });
+        export_job::start(
+            ui.ctx(),
+            &rom.clone(),
+            export_job::Kind::Export,
+            move |cancelled| export_outcome(&rom, &key, folders, allow, replace, cancelled),
+        );
     };
     let choose_and_run = |ui: &mut egui::Ui, clicked: bool| {
         // Told apart by game, so a late answer never exports another one.
@@ -652,6 +663,10 @@ fn show_export(
     };
 
     if let Some(job) = export_job::running(ui.ctx(), rom) {
+        // A save choice shows its own words above; nothing to cancel there.
+        if job.kind == export_job::Kind::Choice {
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.spinner();
             ui.label(if job.stopping() {
@@ -721,7 +736,7 @@ fn show_export(
                 Some(folder) => run(ui, same_folder(folder), false, false),
                 None => {
                     let (rom, key) = (rom.to_path_buf(), key.to_string());
-                    export_job::start(ui.ctx(), &rom.clone(), move |_| {
+                    export_job::start(ui.ctx(), &rom.clone(), export_job::Kind::Export, move |_| {
                         let result = Snes9xSaveRoots::from_environment().and_then(|roots| {
                             let folder =
                                 archivefs_core::save_library::preserve::default_export_root()
@@ -749,7 +764,7 @@ fn show_export(
             // Working out where Snes9x looks reads its settings file: also off
             // the interface thread.
             let (rom, key, executable) = (rom.to_path_buf(), key.to_string(), executable.clone());
-            export_job::start(ui.ctx(), &rom.clone(), move |cancelled| {
+            export_job::start(ui.ctx(), &rom.clone(), export_job::Kind::Export, move |cancelled| {
                 match Snes9xSaveRoots::from_environment()
                     .ok()
                     .and_then(|roots| standalone_save_folders(&executable, &rom, &roots))

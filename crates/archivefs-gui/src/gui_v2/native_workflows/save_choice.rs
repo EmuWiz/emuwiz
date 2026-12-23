@@ -13,7 +13,7 @@
 
 use super::*;
 use crate::launch_readiness_page::snes9x::{
-    Answered, BesideAnswer, show_beside_items, start_answer, take_answer,
+    Answered, BesideAnswer, CHOICE_NOT_STARTED, show_beside_items, start_answer, take_answer,
 };
 use archivefs_core::launch::snes9x_saves::{BesideItem, Snes9xSaveRoots, beside_game_items};
 
@@ -27,7 +27,7 @@ pub(super) struct SaveChoice {
     focused: bool,
     failure: Option<String>,
     /// The answer being carried out on a worker; nothing starts until it is done.
-    answering: Option<BesideAnswer>,
+    answering: Option<(BesideAnswer, u64)>,
 }
 
 /// The press whose save check is running or answered.
@@ -115,36 +115,37 @@ impl NativeWorkflows {
         // An answer given earlier is carried out off the window thread (it
         // makes a snapshot first, which can wait on storage). Nothing starts
         // until it is done; the question below says so meanwhile.
-        let waiting = choice.answering.is_some();
-        match if waiting {
-            take_answer(context, &choice.rom)
-        } else {
-            Answered::Idle
-        } {
-            Answered::Working => {}
-            Answered::Idle => {}
-            Answered::Done(result) => {
-                if let Some(answer) = choice.answering.take() {
-                    match result {
-                        Ok(_) => {
-                            let (BesideAnswer::Use(outside) | BesideAnswer::Keep(outside)) =
-                                &answer;
-                            choice.items.retain(|item| &item.outside != outside);
-                            choice.failure = None;
-                            choice.focused = false;
-                            if choice.items.is_empty() {
-                                // Every save answered: the waiting Play goes on and starts.
-                                let (game, asked) = (choice.game_id, choice.asked);
-                                self.save_choice = None;
-                                self.save_check = Some(SaveCheck::Clear(game, asked));
-                                context.request_repaint();
-                                return;
-                            }
-                        }
-                        Err(failure) => {
-                            choice.failure = Some(format!("{failure} Nothing was started."));
-                        }
+        // An answer given earlier is carried out off the window thread (it
+        // makes a snapshot first, which can wait on storage). Nothing starts
+        // until it is done; the question below says so meanwhile.
+        if let Some((answer, job)) = choice.answering.clone() {
+            match take_answer(context, &choice.rom, job) {
+                Answered::Working => {}
+                Answered::Done(Ok(_)) => {
+                    choice.answering = None;
+                    let (BesideAnswer::Use(item) | BesideAnswer::Keep(item)) = &answer;
+                    choice.items.retain(|other| other.outside != item.outside);
+                    choice.failure = None;
+                    choice.focused = false;
+                    if choice.items.is_empty() {
+                        // Every save answered: the waiting Play goes on and starts.
+                        let (game, asked) = (choice.game_id, choice.asked);
+                        self.save_choice = None;
+                        self.save_check = Some(SaveCheck::Clear(game, asked));
+                        context.request_repaint();
+                        return;
                     }
+                }
+                Answered::Done(Err(failure)) => {
+                    choice.answering = None;
+                    choice.failure = Some(format!("{failure} Nothing was started."));
+                }
+                Answered::Lost => {
+                    choice.answering = None;
+                    choice.failure = Some(
+                        "That choice could not be carried out. Nothing was started; answer again."
+                            .into(),
+                    );
                 }
             }
         }
@@ -191,8 +192,10 @@ impl NativeWorkflows {
             return;
         }
         if let Some(answer) = answer {
-            start_answer(context, &choice.rom, &choice.key, answer.clone());
-            choice.answering = Some(answer);
+            match start_answer(context, &choice.rom, &choice.key, answer.clone()) {
+                Some(job) => choice.answering = Some((answer, job)),
+                None => choice.failure = Some(CHOICE_NOT_STARTED.to_string()),
+            }
         }
         if choice.answering.is_some() {
             context.request_repaint_after(std::time::Duration::from_millis(200));

@@ -594,7 +594,8 @@ fn states_beside_the_game_are_offered_by_slot_and_imported_only_when_chosen() {
             "snes:abc",
             &f.roots,
             &f.rom.with_extension("000"),
-            &closed(&f)
+            &closed(&f),
+            None
         ),
         Ok(None)
     );
@@ -629,6 +630,7 @@ fn states_beside_the_game_are_offered_by_slot_and_imported_only_when_chosen() {
         &f.roots,
         &f.rom.with_extension("007"),
         &closed(&f),
+        None,
     )
     .unwrap()
     .expect("EmuWiz's state was kept first");
@@ -710,6 +712,7 @@ fn a_replaced_snes9x_state_is_restored_and_undone_through_the_saves_route() {
         &f.roots,
         &f.rom.with_extension("003"),
         &closed(&f),
+        None,
     )
     .unwrap()
     .expect("EmuWiz's state was kept first");
@@ -979,7 +982,7 @@ fn saves_where_the_persons_gtk_snes9x_keeps_them_are_copied_in_and_offered() {
     );
     assert_eq!(beside_game_items(&f.rom, "snes:abc", &f.roots).len(), 1);
 
-    use_beside_item_with(&f.rom, "snes:abc", &f.roots, &state, &closed(&f)).unwrap();
+    use_beside_item_with(&f.rom, "snes:abc", &f.roots, &state, &closed(&f), None).unwrap();
     assert_eq!(
         fs::read(saves.save_dir.join("Game (USA).002")).unwrap(),
         state_bytes("castle")
@@ -1065,6 +1068,7 @@ fn differing_battery_saves_of_the_persons_are_all_offered_never_chosen() {
         &f.roots,
         &sram.join("Game (USA).srm"),
         &closed(&f),
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -1112,7 +1116,7 @@ fn a_chosen_battery_save_and_its_clock_are_kept_and_imported_together() {
     // The person's folder now has no clock: EmuWiz's is kept, then taken out.
     fs::write(&srm, b"v3").unwrap();
     fs::remove_file(&rtc).unwrap();
-    use_beside_item_with(&f.rom, "snes:abc", &f.roots, &srm, &closed(&f)).unwrap();
+    use_beside_item_with(&f.rom, "snes:abc", &f.roots, &srm, &closed(&f), None).unwrap();
     assert_eq!(fs::read(&inside_srm).unwrap(), b"v3");
     assert!(!inside_rtc.exists());
     assert_eq!(
@@ -1168,6 +1172,7 @@ fn copies_whose_clocks_differ_are_offered_never_chosen() {
             &f.roots,
             &sram.join("Game (USA).srm"),
             &closed(&f),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1237,7 +1242,15 @@ fn an_import_into_an_empty_slot_needs_snes9x_closed_and_never_replaces() {
     fs::write(&state, state_bytes("person's")).unwrap();
     let slot = inside.with_extension("006");
     assert!(
-        use_beside_item_with(&f.rom, "snes:abc", &f.roots, &state, &snes9x_running(&f)).is_err()
+        use_beside_item_with(
+            &f.rom,
+            "snes:abc",
+            &f.roots,
+            &state,
+            &snes9x_running(&f),
+            None
+        )
+        .is_err()
     );
     assert!(!slot.exists(), "nothing written while Snes9x runs");
 
@@ -1249,7 +1262,7 @@ fn an_import_into_an_empty_slot_needs_snes9x_closed_and_never_replaces() {
         bytes: written.clone(),
         looks: std::cell::Cell::new(0),
     };
-    assert!(use_beside_item_with(&f.rom, "snes:abc", &f.roots, &state, &observer).is_err());
+    assert!(use_beside_item_with(&f.rom, "snes:abc", &f.roots, &state, &observer, None).is_err());
     assert_eq!(fs::read(&slot).unwrap(), written);
 }
 
@@ -1290,7 +1303,7 @@ fn a_clock_kept_and_taken_out_is_listed_for_its_cartridge() {
         .unwrap();
     fs::write(&srm, b"v2").unwrap();
     fs::remove_file(&rtc).unwrap();
-    use_beside_item_with(&f.rom, "snes:abc", &f.roots, &srm, &closed(&f)).unwrap();
+    use_beside_item_with(&f.rom, "snes:abc", &f.roots, &srm, &closed(&f), None).unwrap();
     let inside_rtc = saves.save_dir.join("Game (USA).rtc");
     assert!(!inside_rtc.exists());
 
@@ -1327,7 +1340,8 @@ fn an_unreadable_clock_of_emuwizs_refuses_the_import() {
     std::os::unix::fs::symlink(&elsewhere, &inside_rtc).unwrap();
     fs::write(&srm, b"v2").unwrap();
 
-    let error = use_beside_item_with(&f.rom, "snes:abc", &f.roots, &srm, &closed(&f)).unwrap_err();
+    let error =
+        use_beside_item_with(&f.rom, "snes:abc", &f.roots, &srm, &closed(&f), None).unwrap_err();
     assert!(error.contains("could not read"), "{error}");
     assert_eq!(fs::read(&inside).unwrap(), b"v1", "nothing written");
     assert!(fs::symlink_metadata(&inside_rtc).unwrap().is_symlink());
@@ -1942,4 +1956,110 @@ fn a_stopped_export_leaves_every_file_whole_or_untouched() {
     );
     assert!(matches!(stopped, Err(ExportStopped::Refused(_))));
     assert!(!other.join("sram/Game (USA).srm").exists());
+}
+
+fn offered_item(f: &Fixture) -> (PathBuf, PathBuf, BesideItem) {
+    let (beside, inside) = seeded(f);
+    fs::write(&beside, b"v2 outside").unwrap();
+    fs::write(&inside, b"v2 inside").unwrap();
+    let item = beside_game_items(&f.rom, "snes:abc", &f.roots)
+        .into_iter()
+        .find(|item| item.outside == beside)
+        .expect("offered");
+    (beside, inside, item)
+}
+
+#[test]
+fn use_yours_is_refused_when_either_save_changed_since_it_was_offered() {
+    for change_outside in [true, false] {
+        let f = Fixture::new();
+        let (beside, inside, item) = offered_item(&f);
+        fs::write(
+            if change_outside { &beside } else { &inside },
+            b"changed later",
+        )
+        .unwrap();
+        let result = use_beside_item_with(
+            &f.rom,
+            "snes:abc",
+            &f.roots,
+            &item.outside,
+            &closed(&f),
+            Some(&item),
+        );
+        let why = result.expect_err("refused");
+        assert!(why.contains("changed since you were asked"), "{why}");
+        // Nothing was copied, kept or recorded.
+        assert_eq!(
+            fs::read(&inside).unwrap(),
+            if change_outside {
+                &b"v2 inside"[..]
+            } else {
+                b"changed later"
+            }
+        );
+        assert!(
+            beside_game_items(&f.rom, "snes:abc", &f.roots)
+                .iter()
+                .any(|i| i.outside == beside)
+        );
+    }
+}
+
+#[test]
+fn keeping_emuwizs_is_refused_for_a_newer_save_and_records_nothing() {
+    let f = Fixture::new();
+    let (beside, _, item) = offered_item(&f);
+    fs::write(&beside, b"a newer save the person never saw").unwrap();
+    let why = keep_offered_item(&f.rom, "snes:abc", &f.roots, &item).expect_err("refused");
+    assert!(why.contains("changed since you were asked"), "{why}");
+    // The newer save is still waiting for a choice: it was not recorded as seen.
+    assert!(
+        beside_game_items(&f.rom, "snes:abc", &f.roots)
+            .iter()
+            .any(|i| i.outside == beside)
+    );
+    // Unchanged files: the same answer is accepted and the question goes away.
+    let (_, _, again) = {
+        let item = beside_game_items(&f.rom, "snes:abc", &f.roots)
+            .into_iter()
+            .find(|i| i.outside == beside)
+            .unwrap();
+        (0, 0, item)
+    };
+    keep_offered_item(&f.rom, "snes:abc", &f.roots, &again).unwrap();
+    assert!(
+        !beside_game_items(&f.rom, "snes:abc", &f.roots)
+            .iter()
+            .any(|i| i.outside == beside)
+    );
+}
+
+#[test]
+fn a_failure_on_a_later_file_says_how_many_were_exported() {
+    use crate::launch::standalone_save_export::ExportStopped;
+    let f = Fixture::new();
+    let (_, inside) = seeded(&f);
+    fs::write(inside.with_extension("002"), gz_state()).unwrap();
+    let chosen = f.root.join("chosen");
+    let blocked = f.root.join("not-a-folder");
+    fs::write(&blocked, b"a file where the states folder should be").unwrap();
+    let folders = StandaloneFolders {
+        battery: chosen.join("sram"),
+        states: blocked,
+    };
+    let Err(ExportStopped::Refused(why)) = export_saves_to_with(
+        &f.rom,
+        "snes:abc",
+        &f.roots,
+        &folders,
+        false,
+        false,
+        &closed(&f),
+    ) else {
+        panic!("the second file cannot be written");
+    };
+    assert!(why.contains("1 of 2 files were exported"), "{why}");
+    assert!(!why.contains("Nothing was changed"), "{why}");
+    assert!(chosen.join("sram/Game (USA).srm").is_file());
 }

@@ -659,8 +659,17 @@ fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temporary = PathBuf::from(temporary);
     let _ = fs::remove_file(&temporary);
     write_private(&temporary, bytes)?;
+    // The new bytes are on disk before the name moves, and the move itself is
+    // on disk afterwards: a crash leaves the old save or the new, never a gap.
+    fs::File::open(&temporary)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| format!("Could not write {}: {error}", temporary.display()))?;
     fs::rename(&temporary, path)
-        .map_err(|error| format!("Could not replace {}: {error}", path.display()))
+        .map_err(|error| format!("Could not replace {}: {error}", path.display()))?;
+    if let Some(folder) = path.parent() {
+        let _ = fs::File::open(folder).and_then(|dir| dir.sync_all());
+    }
+    Ok(())
 }
 
 /// One of the person's saves and EmuWiz's copy of it.
@@ -726,7 +735,7 @@ fn use_outside_save_with(
     if fs::symlink_metadata(save_folder(game_key, roots).join(&name)).is_err() {
         return Err("EmuWiz has no save of this game to replace.".into());
     }
-    use_beside_item_with(rom, game_key, roots, &outside, observer)?
+    use_beside_item_with(rom, game_key, roots, &outside, observer, None)?
         .ok_or_else(|| "EmuWiz's save was not kept first.".into())
 }
 
@@ -833,6 +842,38 @@ pub struct BesideItem {
     pub incompatible: Option<String>,
     pub outside_modified_unix: Option<i64>,
     pub inside_modified_unix: Option<i64>,
+    /// What was offered, as fingerprints: the person's save, EmuWiz's, and for
+    /// a battery save the two clocks. An answer is only carried out while the
+    /// files still match what the person was shown.
+    pub outside_sha: String,
+    pub inside_sha: Option<String>,
+    pub outside_clock: Option<String>,
+    pub inside_clock: Option<String>,
+}
+
+/// The text of an answer that no longer matches the files.
+const CHANGED_SINCE_ASKED: &str = "This save changed since you were asked. Nothing was changed. Ask again to see the current save.";
+
+/// Refuses unless the files are exactly what `item` showed.
+fn still_as_offered(
+    item: &BesideItem,
+    outside: &[u8],
+    inside: Option<&[u8]>,
+    clocks: Option<(Option<&[u8]>, Option<&[u8]>)>,
+) -> Result<(), String> {
+    let digest = |bytes: &[u8]| hex(&Sha256::digest(bytes));
+    let same_clocks = match &clocks {
+        Some((theirs, ours)) => {
+            item.outside_clock.as_deref() == Some(clock_record(*theirs).as_str())
+                && item.inside_clock.as_deref() == Some(clock_record(*ours).as_str())
+        }
+        None => item.outside_clock.is_none(),
+    };
+    if digest(outside) == item.outside_sha && inside.map(digest) == item.inside_sha && same_clocks {
+        Ok(())
+    } else {
+        Err(CHANGED_SINCE_ASKED.into())
+    }
 }
 
 /// Files beside the game that are only reported.
@@ -916,7 +957,7 @@ pub fn beside_game_items(rom: &Path, game_key: &str, roots: &Snes9xSaveRoots) ->
             let digest = hex(&Sha256::digest(&outside));
             // A battery save is the same only when its clock is too: a
             // changed, added or removed `.rtc` is a new choice.
-            let (clock_known, clock_same) = if slot.is_none() {
+            let (clock_known, clock_same, clocks) = if slot.is_none() {
                 let Ok((clock_path, theirs)) = clock_beside(rom, &outside_path) else {
                     continue;
                 };
@@ -927,9 +968,13 @@ pub fn beside_game_items(rom: &Path, game_key: &str, roots: &Snes9xSaveRoots) ->
                 (
                     remembered == clock_record(theirs.as_deref()),
                     ours == theirs,
+                    Some((
+                        clock_record(theirs.as_deref()),
+                        clock_record(ours.as_deref()),
+                    )),
                 )
             } else {
-                (true, true)
+                (true, true, None)
             };
             if (known.get(&seen_key(rom, &outside_path)) == Some(&digest) && clock_known)
                 || (inside.as_deref() == Some(&outside[..]) && clock_same)
@@ -946,6 +991,10 @@ pub fn beside_game_items(rom: &Path, game_key: &str, roots: &Snes9xSaveRoots) ->
                 },
                 outside_modified_unix: modified(&outside_path),
                 inside_modified_unix: inside.as_ref().and_then(|_| modified(&inside_path)),
+                outside_sha: digest.clone(),
+                inside_sha: inside.as_deref().map(|b| hex(&Sha256::digest(b))),
+                outside_clock: clocks.as_ref().map(|(theirs, _)| theirs.clone()),
+                inside_clock: clocks.map(|(_, ours)| ours),
                 outside: outside_path,
                 inside: inside_path.clone(),
             });
@@ -981,7 +1030,32 @@ pub fn use_beside_item(
     roots: &Snes9xSaveRoots,
     outside: &Path,
 ) -> Result<Option<PathBuf>, String> {
-    use_beside_item_with(rom, game_key, roots, outside, &default_closure_observer())
+    use_beside_item_with(
+        rom,
+        game_key,
+        roots,
+        outside,
+        &default_closure_observer(),
+        None,
+    )
+}
+
+/// [`use_beside_item`] for the item the person was shown: refused, with
+/// nothing changed, if either save or a clock is no longer what was offered.
+pub fn use_offered_item(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    item: &BesideItem,
+) -> Result<Option<PathBuf>, String> {
+    use_beside_item_with(
+        rom,
+        game_key,
+        roots,
+        &item.outside,
+        &default_closure_observer(),
+        Some(item),
+    )
 }
 
 fn use_beside_item_with(
@@ -990,6 +1064,7 @@ fn use_beside_item_with(
     roots: &Snes9xSaveRoots,
     outside: &Path,
     observer: &dyn QuiescenceProvider,
+    offered: Option<&BesideItem>,
 ) -> Result<Option<PathBuf>, String> {
     let pair = checked_pair(rom, game_key, roots, outside)?;
     let bytes = read_capped(&pair.outside, MAX_STATE_BYTES)?;
@@ -1068,6 +1143,16 @@ fn use_beside_item_with(
         Some((clock, _)) => current(&clock.inside)?,
         None => None,
     };
+    if let Some(item) = offered {
+        still_as_offered(
+            item,
+            &bytes,
+            save_before.as_deref(),
+            clock
+                .as_ref()
+                .map(|(_, theirs)| (theirs.as_deref(), clock_before.as_deref())),
+        )?;
+    }
     // Everything EmuWiz is about to replace is kept first; nothing is written
     // unless every copy was made and verified.
     let mut made = Vec::new();
@@ -1093,17 +1178,21 @@ fn use_beside_item_with(
         Some(bytes.as_slice()),
         &closed,
     )?;
+    if let Some((clock, theirs)) = &clock
+        && (theirs.is_some() || clock_before.is_some())
+    {
+        publish(
+            &clock.inside,
+            clock_before.as_deref(),
+            theirs.as_deref(),
+            &closed,
+        )
+        .map_err(|why| format!("The save was copied in, but its clock was not: {why}"))?;
+    }
+    // The records come last: a save is only remembered as dealt with once
+    // everything it brings is in place, so a failure never silences the question.
     remember(&pair.save_dir, &seen_key(rom, &pair.outside), &bytes)?;
     if let Some((clock, theirs)) = clock {
-        if theirs.is_some() || clock_before.is_some() {
-            publish(
-                &clock.inside,
-                clock_before.as_deref(),
-                theirs.as_deref(),
-                &closed,
-            )
-            .map_err(|why| format!("The save was copied in, but its clock was not: {why}"))?;
-        }
         remember_record(
             &clock.save_dir,
             &seen_key(rom, &clock.outside),
@@ -1156,9 +1245,54 @@ pub fn keep_emuwiz_item(
     roots: &Snes9xSaveRoots,
     outside: &Path,
 ) -> Result<(), String> {
+    keep_item(rom, game_key, roots, outside, None)
+}
+
+/// [`keep_emuwiz_item`] for the item the person was shown: refused, nothing
+/// recorded, if either save or a clock is no longer what was offered (so a
+/// newer save is never recorded as seen).
+pub fn keep_offered_item(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    item: &BesideItem,
+) -> Result<(), String> {
+    keep_item(rom, game_key, roots, &item.outside, Some(item))
+}
+
+fn keep_item(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    outside: &Path,
+    offered: Option<&BesideItem>,
+) -> Result<(), String> {
     let pair = checked_pair(rom, game_key, roots, outside)?;
     let bytes = read_capped(&pair.outside, MAX_STATE_BYTES)?;
     private_dir(&pair.save_dir)?;
+    if let Some(item) = offered {
+        let current = |path: &Path| -> Result<Option<Vec<u8>>, String> {
+            match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Ok(meta) if meta.is_file() => read_capped(path, MAX_STATE_BYTES).map(Some),
+                _ => Err(CHANGED_SINCE_ASKED.to_string()),
+            }
+        };
+        let inside = current(&pair.inside)?;
+        let clocks = if kind_of(&pair.name) == SaveKind::Battery {
+            let (_, theirs) = clock_beside(rom, &pair.outside)?;
+            let ours = clock_beside(rom, &pair.inside).ok().and_then(|(_, b)| b);
+            Some((theirs, ours))
+        } else {
+            None
+        };
+        still_as_offered(
+            item,
+            &bytes,
+            inside.as_deref(),
+            clocks.as_ref().map(|(t, o)| (t.as_deref(), o.as_deref())),
+        )?;
+    }
     if kind_of(&pair.name) == SaveKind::Battery {
         let (clock, theirs) = clock_beside(rom, &pair.outside)?;
         remember_record(
@@ -1886,7 +2020,7 @@ pub(crate) fn export_saves_to_cancellable(
             )));
         }
         let (source, folder, name, replace) = request(name, folder, replace);
-        done.push(export_save_to(&SaveExport {
+        let one = export_save_to(&SaveExport {
             source: &source,
             folder: &folder,
             file_name: &name,
@@ -1897,7 +2031,25 @@ pub(crate) fn export_saves_to_cancellable(
             backup_root: &backups,
             emulator: "Snes9x",
             closed: &closed,
-        })?);
+        });
+        match one {
+            Ok(finished) => done.push(finished),
+            // Files already exported stay (each is whole); say so instead of
+            // claiming nothing was changed.
+            Err(stopped) if !done.is_empty() => {
+                let why = match stopped {
+                    ExportStopped::Refused(why) => why,
+                    other => other.to_string(),
+                };
+                return Err(ExportStopped::Refused(format!(
+                    "{} {} of {} files were exported before this, each one complete.",
+                    why.replace("Nothing was changed.", "").trim_end(),
+                    done.len(),
+                    files.len()
+                )));
+            }
+            Err(stopped) => return Err(stopped),
+        }
     }
     Ok(done)
 }
