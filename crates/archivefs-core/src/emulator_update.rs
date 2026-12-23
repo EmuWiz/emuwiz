@@ -3930,4 +3930,5 @@ mod tests {
     }
     include!("emulator_update/safety_tests.rs");
     include!("emulator_update/closure_tests.rs");
+    include!("emulator_update/apply_kinds_tests.rs");
 }

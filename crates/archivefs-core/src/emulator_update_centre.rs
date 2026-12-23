@@ -287,10 +287,7 @@ pub fn auto_unavailable_reason(installation: &EmulatorInstallation) -> Option<St
             } else if InstallMethod::of(installation) == InstallMethod::Custom
                 && installation.channel == BuildChannel::Custom
             {
-                Some(
-                    "This is a custom build. EmuWiz will not replace it with an official one."
-                        .into(),
-                )
+                Some("This is your own build; EmuWiz never replaces it.".into())
             } else {
                 None
             }

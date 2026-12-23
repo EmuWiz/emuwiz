@@ -549,7 +549,7 @@ fn group_is_private(gid: u32) -> bool {
     if others_primary {
         return false;
     }
-    let members_ok = std::fs::read_to_string("/etc/group")
+    std::fs::read_to_string("/etc/group")
         .map(|groups| {
             groups.lines().all(|line| {
                 let mut f = line.split(':');
@@ -564,8 +564,7 @@ fn group_is_private(gid: u32) -> bool {
                     .all(|m| m.is_empty() || Some(m) == own_name().as_deref())
             })
         })
-        .unwrap_or(false);
-    members_ok
+        .unwrap_or(false)
 }
 
 fn own_name() -> Option<String> {
