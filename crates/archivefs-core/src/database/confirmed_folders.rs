@@ -169,9 +169,15 @@ impl Database {
             let mut done = Vec::new();
             for (archive_id, platform) in names {
                 let previous = db.current_platform_assignment(*archive_id)?;
+                // No system, a path guess, or an earlier folder-name system
+                // the name now corrects (the alias list moved a system, as
+                // Apple IIGS left Apple II). Anything stronger stays.
                 let open = match &previous {
                     None => true,
-                    Some((_, source)) => source == crate::unsystemed_folders::GUESS_SOURCE,
+                    Some((current, source)) => {
+                        source == crate::unsystemed_folders::GUESS_SOURCE
+                            || (source == "folder_alias" && current != platform)
+                    }
                 };
                 if !open {
                     continue;

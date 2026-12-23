@@ -404,6 +404,11 @@ pub const ES_DE_SYSTEM_MAP: &[EsDeSystemMapping] = &[
         es_de_fullname: "Apple II",
     },
     EsDeSystemMapping {
+        platform_id: "Apple IIGS",
+        es_de_system: "apple2gs",
+        es_de_fullname: "Apple IIGS",
+    },
+    EsDeSystemMapping {
         platform_id: "BBC Micro",
         es_de_system: "bbcmicro",
         es_de_fullname: "Acorn Computers BBC Micro",

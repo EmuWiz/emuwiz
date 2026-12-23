@@ -95,6 +95,11 @@ pub const SYSTEM_PREFERENCES: &[SystemPreference] = &[
     row("MSX2", &["openMSX"], &["bluemsx", "fmsx"]),
     row("ZX Spectrum", &["Fuse"], &["fuse", "vaporspec"]),
     row("Apple II", &[], &["applewin"]),
+    // Their own systems, with no emulator set up yet (not the Apple II one).
+    row("Apple IIGS", &[], &[]),
+    row("VC 4000", &[], &[]),
+    row("Daphne", &[], &[]),
+    row("Sega Beena", &[], &[]),
     row("NEC PC-8801", &[], &["quasi88"]),
     row("Sharp X68000", &[], &["px68k"]),
     row("ScummVM", &["ScummVM"], &["scummvm"]),
