@@ -253,7 +253,7 @@ pub(crate) fn present_summary(summary: &LibraryDatIdentitySummary) -> DatIdentit
         summary.verification_state,
         DatVerificationState::VerifiedSingleMatch { .. } | DatVerificationState::Probable
     ) {
-        summary.canonical.canonical_dat_name.clone()
+        summary.title_name().map(str::to_string)
     } else {
         None
     };
@@ -608,7 +608,9 @@ fn show_summary(
             if let Some(value) = &summary.source.source_revision {
                 rows.push(("Catalogue revision", value.clone()));
             }
-            if let Some(value) = &summary.canonical.canonical_dat_name {
+            if let Some(code) = summary.short_code() {
+                rows.push(("MAME short name", code.to_string()));
+            } else if let Some(value) = &summary.canonical.canonical_dat_name {
                 rows.push(("Canonical DAT name", value.clone()));
             }
             if let Some(value) = &summary.canonical.canonical_rom_name {

@@ -172,7 +172,7 @@ pub fn current_dat_names_for_items(
             }
             // A MAME software list verifies the file, but its entries are
             // short codes, not file names: it offers no name to rename to.
-            if summary.source.ecosystem == Some(super::model::DatEcosystem::MAMESoftwareList) {
+            if crate::database::names_games_by_short_code(summary.source.ecosystem) {
                 continue;
             }
             let freshness = match (&identity.file_state, summary.provenance_freshness) {
@@ -404,6 +404,15 @@ mod candidate_name_tests {
     /// `loose_disc`: the saved row also records the disc's track files (a
     /// loose CUE/GDI), as the audit of such a disc does.
     fn verified_item_with(source_name: &str, weak_storage: bool, loose_disc: Disc) -> Fixture {
+        verified_item_of_kind(source_name, weak_storage, loose_disc, DatEcosystem::NoIntro)
+    }
+
+    fn verified_item_of_kind(
+        source_name: &str,
+        weak_storage: bool,
+        loose_disc: Disc,
+        ecosystem: DatEcosystem,
+    ) -> Fixture {
         let disk = OrdinaryDisk::pretend(weak_storage);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
@@ -429,7 +438,7 @@ mod candidate_name_tests {
             source: DatSourceProvenance {
                 source_id: "src".into(),
                 source_name: source_name.into(),
-                ecosystem: Some(DatEcosystem::NoIntro),
+                ecosystem: Some(ecosystem),
                 variant: None,
                 source_revision: Some("v1".into()),
                 catalogue_sha256: Some("aa11".into()),
@@ -529,6 +538,23 @@ mod candidate_name_tests {
             .unwrap()
             .remove(&fx.archive_id)
             .unwrap_or_default()
+    }
+
+    /// A MAME software list verifies the game but offers no name to rename
+    /// to (Rename by rule and Bulk Rename read these candidates); an arcade
+    /// catalogue still does, and the saved match's title is not a short code.
+    #[test]
+    fn a_software_list_match_offers_no_candidate_name_and_an_arcade_one_does() {
+        let list = verified_item_of_kind(
+            "MAME gx4000",
+            false,
+            Disc::None,
+            DatEcosystem::MAMESoftwareList,
+        );
+        assert!(names(&list, &configured("v1")).is_empty());
+        let arcade =
+            verified_item_of_kind("MAME arcade", false, Disc::None, DatEcosystem::MAMEArcade);
+        assert_eq!(names(&arcade, &configured("v1")).len(), 1);
     }
 
     #[test]

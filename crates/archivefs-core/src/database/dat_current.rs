@@ -983,6 +983,14 @@ pub struct SavedDatNameRow {
     pub ecosystem: Option<crate::dat::model::DatEcosystem>,
 }
 
+/// The one rule: a catalogue of this kind (a MAME software list) names games by
+/// short codes, so a match from it verifies a file but gives no title and no
+/// file name. Arcade catalogues are different: there the short name is right.
+#[must_use]
+pub fn names_games_by_short_code(ecosystem: Option<crate::dat::model::DatEcosystem>) -> bool {
+    ecosystem == Some(crate::dat::model::DatEcosystem::MAMESoftwareList)
+}
+
 /// Said when only a MAME software list verified the file.
 pub const SOFTWARE_LIST_NAMES_NO_FILE: &str = "the catalogue that verified this game (a MAME software list) names games by short codes, not by file names, so your file name is kept; you can still choose a name yourself";
 
@@ -1050,7 +1058,7 @@ pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
     let named_by: Vec<&&SavedDatNameRow> = verified
         .iter()
         .copied()
-        .filter(|r| r.ecosystem != Some(crate::dat::model::DatEcosystem::MAMESoftwareList))
+        .filter(|r| !names_games_by_short_code(r.ecosystem))
         .collect();
     if !verified.is_empty() && named_by.is_empty() {
         return VerifiedDatName::NotUsable(SOFTWARE_LIST_NAMES_NO_FILE.into());

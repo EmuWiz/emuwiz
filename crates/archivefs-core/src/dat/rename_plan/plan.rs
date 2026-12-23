@@ -205,7 +205,7 @@ pub fn build_rename_plan(
 
     // A MAME software list verifies a file, but its entries are short codes
     // ("barb2"), never file names: it proposes no rename at all.
-    if outcome.catalogue_ecosystem == Some(crate::dat::model::DatEcosystem::MAMESoftwareList) {
+    if crate::database::names_games_by_short_code(outcome.catalogue_ecosystem) {
         for proposal in &mut proposals {
             if matches!(
                 proposal.state,

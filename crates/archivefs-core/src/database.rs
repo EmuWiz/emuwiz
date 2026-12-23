@@ -151,7 +151,7 @@ pub(crate) use dat_current::verified_content_sha256;
 pub use dat_current::{
     CatalogueSet, CurrentLibraryDatEvidence, DatRecheckAttempt, SOFTWARE_LIST_NAMES_NO_FILE,
     SavedDatEvidenceRow, SavedDatEvidenceStatus, VerifiedDatEvidence, VerifiedDatName,
-    VerifiedSystem, WeakStorageMatch, WeakStorageOutcome,
+    VerifiedSystem, WeakStorageMatch, WeakStorageOutcome, names_games_by_short_code,
 };
 #[cfg(test)]
 pub(crate) use dat_current::{SavedDatNameRow, decide_verified_dat_name};
