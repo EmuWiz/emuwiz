@@ -485,7 +485,9 @@ pub(crate) fn start_answer(
             .map(|roots| beside_game_items(&rom, &key, &roots))
             .ok();
         context.data_mut(|data| match fresh {
-            Some(items) => data.insert_temp(fresh_id(&rom), items),
+            Some(items) => {
+                data.insert_temp(fresh_id(&rom), items);
+            }
             None => {
                 data.remove::<Vec<BesideItem>>(fresh_id(&rom));
             }
