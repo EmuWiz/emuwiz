@@ -98,7 +98,7 @@ pub(super) fn artwork_label_for(
 
 const PLATFORM_ICON_SIZE: f32 = 22.0;
 /// Largest systems shown as chips; the rest live in the dropdown.
-const TOP_SYSTEMS: usize = 7;
+const TOP_SYSTEMS: usize = 5;
 const CARD_WIDTH: f32 = 220.0;
 const CARD_MAX_WIDTH: f32 = 300.0;
 const CARD_PAD: f32 = 8.0;
@@ -514,20 +514,12 @@ impl App {
             self.browse_play_batch_controls(ui, &library);
             self.library_filters_panel(ui, &library, sort_in_toolbar, short);
         } else {
-            self.collection_message(ui);
-            self.collection_journal_note(ui);
-            self.browse_play_scope_bar(ui, !short);
-            // A short window has no room for another row: the same choices are in a
-            // menu beside the systems.
-            if !short {
-                self.missing_games_bar(ui, &library);
-            }
-            self.edition_notices_bar(ui);
             self.batch_selection
                 .retain(|id| library.by_id.contains_key(&id));
             self.browse_play_batch_controls(ui, &library);
             ui.add_space(theme::SPACE_XS);
             self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
+            self.library_more_row(ui, &library, short);
         }
         let indices = self.browse_play_indices();
         let before_grouping = indices.len();
@@ -712,6 +704,77 @@ impl App {
             ui.add_space(theme::SPACE_XS);
             self.browse_play_systems(ui, library, !sort_in_toolbar, short);
         }
+    }
+
+    /// What the closed More row stands for: every choice inside it that is
+    /// not at its default, so nobody misses games because of a hidden filter.
+    fn library_more_marks(&self) -> Vec<String> {
+        let mut marks = Vec::new();
+        if let Some(view) = self.collections.scoped() {
+            marks.push(if view.favourites {
+                "Favourites".to_string()
+            } else {
+                view.name.clone()
+            });
+        }
+        if self.one_per_game.view.enabled {
+            marks.push("One per Game".into());
+        }
+        if self.filter.show_missing {
+            marks.push("missing games shown".into());
+        }
+        if self.filter.installed_only {
+            marks.push("installed only".into());
+        }
+        marks
+    }
+
+    /// The wide layout's one extra row: a More button (collections, views,
+    /// missing games) marked with what is chosen inside it, then Verify
+    /// Games and Surprise me. Everything inside is the same controls the
+    /// rows above the games used to show.
+    fn library_more_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        library: &super::library::Library,
+        short: bool,
+    ) {
+        self.collection_message(ui);
+        self.collection_journal_note(ui);
+        // A collection being worked in keeps the row open: its sort, rename
+        // and delete controls are what the player is using.
+        let working_in_collection = self
+            .collections
+            .scoped()
+            .is_some_and(|view| !view.favourites);
+        let open = self.browse_play.filters_open || working_in_collection;
+        let marks = self.library_more_marks();
+        ui.horizontal_wrapped(|ui| {
+            let arrow = if open { "▼" } else { "▶" };
+            let label = if marks.is_empty() {
+                format!("{arrow} More")
+            } else {
+                format!("{arrow} More · {}", marks.join(" · "))
+            };
+            let button = ui.button(label).on_hover_text(
+                "Collections, Favourites, One per Game, missing games and Library Views.",
+            );
+            if button.clicked() && !working_in_collection {
+                self.browse_play.filters_open = !open;
+            }
+            self.browse_play_verify_button(ui);
+            self.browse_play_surprise_button(ui);
+        });
+        if open {
+            self.browse_play_scope_bar(ui, !short);
+            // A short window has no room for another row: the same choices
+            // are in a menu beside the systems.
+            if !short {
+                self.missing_games_bar(ui, library);
+            }
+        }
+        // Saved choices that do not apply, and settings that cannot be read.
+        self.edition_notices_bar(ui);
     }
 
     /// The view choices as one button, for a short window.
@@ -1114,7 +1177,11 @@ impl App {
         let font = egui::TextStyle::Button.resolve(ui.style());
         let pad = 2.0 * ui.spacing().button_padding.x;
         let gap = ui.spacing().item_spacing.x;
-        let measure = |text: &str| super::title_fit::text_width(ui, text, &font) + pad;
+        // A button is never narrower than egui's minimum: counting less made
+        // the row think it had room and "Not checked" ran under Big Picture.
+        let min_button = ui.spacing().interact_size.x;
+        let measure =
+            |text: &str| (super::title_fit::text_width(ui, text, &font) + pad).max(min_button);
         // The artwork toggle is laid out at its narrowest labels; a longer
         // one is shown only where the row has room left for it.
         let toggle = measure("Done selecting").max(measure(SELECT_FOR_ARTWORK_SHORT));
@@ -1130,7 +1197,10 @@ impl App {
         let attention = if blue {
             ReadinessFilter::ALL
                 .iter()
-                .map(|filter| measure(filter.label()) - pad + 2.0 * READINESS_BUTTON_PAD + 2.0)
+                .map(|filter| {
+                    (measure(filter.label()) - pad + 2.0 * READINESS_BUTTON_PAD).max(min_button)
+                        + 2.0
+                })
                 .sum::<f32>()
                 + gap
         } else {
@@ -1514,9 +1584,9 @@ impl App {
             if short && with_sort {
                 self.view_menu(ui);
             }
-            self.browse_play_verify_button(ui);
-            if !library_compact(ui.ctx()) {
-                self.browse_play_surprise_button(ui);
+            // The wide layout keeps these two beside the More button.
+            if library_compact(ui.ctx()) {
+                self.browse_play_verify_button(ui);
             }
             if with_sort {
                 self.browse_play_sort_control(ui);
@@ -1822,10 +1892,10 @@ impl App {
             .map(|a| a.2)
             .unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
             for (bucket, position) in first.iter().enumerate() {
                 let button = egui::Button::new(RichText::new(bucket_label(bucket)).strong())
-                    .min_size(egui::vec2(28.0, 28.0));
+                    .min_size(egui::vec2(26.0, 24.0));
                 let response = ui
                     .add_enabled(position.is_some(), button)
                     .on_hover_text(format!("Jump to {}", bucket_label(bucket)));
