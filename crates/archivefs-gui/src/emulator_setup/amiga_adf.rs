@@ -132,6 +132,12 @@ pub(crate) fn launch_inputs(focused: &Path, platform: Option<&str>) -> Option<Ad
     if !is_amiga_adf(focused, platform) {
         return None;
     }
+    #[cfg(test)]
+    if let Some((roots, database)) = UNKNOWN_TO_CATALOGUES.with_borrow(Clone::clone) {
+        let config = database.with_extension("toml");
+        let media = archivefs_core::launch::local_adf_media(focused).ok()?;
+        return Some(local_inputs_for(&media, platform?, &roots, database, config));
+    }
     let roots = AmigaProfileDiscoveryRoots::from_environment()?;
     let (database, config) = default_adf_identity_paths()?;
     match cached_decision(focused)? {
@@ -144,6 +150,23 @@ pub(crate) fn launch_inputs(focused: &Path, platform: Option<&str>) -> Option<Ad
             Some(local_inputs_for(&media, platform, &roots, database, config))
         }
     }
+}
+
+/// A test's own made-up computer whose catalogues know no disk, for the thread
+/// of that test.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static UNKNOWN_TO_CATALOGUES: RefCell<Option<(AmigaProfileDiscoveryRoots, PathBuf)>> =
+        const { RefCell::new(None) };
+}
+
+/// Whether this identity is only the disk's own bytes: no catalogue game.
+pub(crate) fn is_local_media(identity: &CanonicalIdentityStatus) -> bool {
+    matches!(
+        identity,
+        CanonicalIdentityStatus::Resolved(resolved)
+            if resolved.game_key.starts_with(archivefs_core::launch::LOCAL_ADF_KEY_PREFIX)
+    )
 }
 
 /// The local-media route: the same profile checks as the verified route, a

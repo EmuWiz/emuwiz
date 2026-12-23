@@ -442,10 +442,23 @@ impl ReadinessSources<'_> {
         )
         .then(|| {
             focused.and_then(|path| {
-                crate::emulator_setup::amiga_adf::launch_inputs(
-                    path,
-                    focused_record.and_then(|r| r.mount_plan.archive.identity.platform.as_deref()),
-                )
+                use crate::emulator_setup::amiga_adf;
+                match focused_record {
+                    Some(record) => amiga_adf::launch_inputs(
+                        path,
+                        record.mount_plan.archive.identity.platform.as_deref(),
+                    ),
+                    // Blue has no live record, only the library row's system.
+                    // Where that gives FS-UAE nothing to start, "Try anyway"
+                    // below stays as it is.
+                    None => {
+                        amiga_adf::launch_inputs(path, (self.platform_hint)(path).as_deref())
+                            .filter(|inputs| {
+                                !inputs.requests.is_empty()
+                                    || !amiga_adf::is_local_media(&inputs.identity)
+                            })
+                    }
+                }
             })
         })
         .flatten();
