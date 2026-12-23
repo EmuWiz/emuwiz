@@ -604,6 +604,10 @@ fn confirm_rename(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions:
             "Their saves, artwork, manuals and lists follow the new names. You can Undo afterwards.",
         );
         let (label, may_rename) = permissions::show_check(ui, state, &files);
+        let may_rename = may_rename && !state.library_loading;
+        if state.library_loading {
+            ui.label(crate::gui_v2::library::APPLY_AFTER_LOADING);
+        }
         ui.horizontal(|ui| {
             let yes = ui
                 .add_enabled_ui(may_rename, |ui| neon::primary_button(ui, None, &label).clicked())
@@ -687,11 +691,11 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
         && state
             .rows
             .iter()
-            .all(|row| super::titles::inside_collection_archive(&row.source))
+            .all(|row| super::titles::title_only(&row.source))
     {
         ui.label(
             egui::RichText::new(
-                "These games are in read-only collection archives. Change their library titles instead.",
+                "These games cannot be renamed on disk (collection archives, 7z and RAR keep their names). Change their library titles instead.",
             )
             .size(page_kit::SMALL)
             .color(blue::SECONDARY_TEXT),
@@ -1041,7 +1045,7 @@ fn row(
         .map(|outcome| outcome.row_text());
     let checked = checked.as_deref();
     // A game in a collection archive offers a new title, never a new file name.
-    let collection = super::titles::inside_collection_archive(&row.source);
+    let collection = super::titles::title_only(&row.source);
     let title = super::titles::new_title(row, state.kind, &state.titles);
     let new_name = |ui: &mut egui::Ui, asks: &mut RowAsks| {
         if !collection {

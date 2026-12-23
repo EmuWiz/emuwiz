@@ -1419,31 +1419,49 @@ impl ReadinessSources<'_> {
         // the card's note below.
         let mut pcsx2_choice_words: std::collections::HashMap<String, (String, String)> =
             std::collections::HashMap::new();
+        // Reached only once the game's system is resolved (an unknown one
+        // returned above). Whether it is PS2 is read from what the card goes
+        // by: the resolved identity, the report's platform, or the system
+        // the folder or catalogue says.
+        let is_ps2_game = is_ps2_game(
+            &identity_status,
+            selected_game_identity_report.map(|report| report.platform),
+            focused
+                .and_then(|path| (self.platform_hint)(path))
+                .as_deref(),
+            focused_record.and_then(|r| r.mount_plan.archive.identity.platform.as_deref()),
+        );
         let pcsx2_standalone_profiles: Vec<archivefs_core::launch::StandaloneProfileInput> =
             pcsx2_context
                 .as_ref()
                 .map(|context| {
                     let watched_profiles = context.discovery.profiles.clone();
-                    let verifications = self.readiness.pcsx2_bios_cache.answers(
-                        self.firmware_use,
-                        &(&context.discovery.profiles, &context.firmware_evidence),
-                        std::time::Instant::now(),
-                        move |index| {
-                            archivefs_core::patch_manager::pcsx2_profile_bios_inputs(
-                                &watched_profiles[index],
-                            )
-                        },
-                        || {
-                            let profiles = context.discovery.profiles.clone();
-                            let evidence = context.firmware_evidence.clone();
-                            move |index: usize| {
-                                archivefs_core::patch_manager::pcsx2_profile_bios_answer(
-                                    &profiles[index],
-                                    &evidence,
+                    // PCSX2's BIOS folder is looked at only for a PS2 game: a game
+                    // of another system never makes this page touch it.
+                    let verifications = if is_ps2_game {
+                        self.readiness.pcsx2_bios_cache.answers(
+                            self.firmware_use,
+                            &(&context.discovery.profiles, &context.firmware_evidence),
+                            std::time::Instant::now(),
+                            move |index| {
+                                archivefs_core::patch_manager::pcsx2_profile_bios_inputs(
+                                    &watched_profiles[index],
                                 )
-                            }
-                        },
-                    );
+                            },
+                            || {
+                                let profiles = context.discovery.profiles.clone();
+                                let evidence = context.firmware_evidence.clone();
+                                move |index: usize| {
+                                    archivefs_core::patch_manager::pcsx2_profile_bios_answer(
+                                        &profiles[index],
+                                        &evidence,
+                                    )
+                                }
+                            },
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     context
                         .discovery
                         .profiles
@@ -3647,9 +3665,30 @@ mod xemu_profile_input_tests {
     }
 }
 
+/// Whether the game's system is PS2, from what the card itself goes by.
+pub(crate) fn is_ps2_game(
+    identity: &archivefs_core::launch::CanonicalIdentityStatus,
+    report_platform: Option<archivefs_core::game_identity::IdentityPlatform>,
+    hint: Option<&str>,
+    record_platform: Option<&str>,
+) -> bool {
+    use archivefs_core::game_identity::IdentityPlatform;
+    matches!(
+        identity,
+        archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved)
+            if resolved.platform_id == "PS2"
+    ) || report_platform == Some(IdentityPlatform::PlayStation2)
+        || IdentityPlatform::from_catalogue(hint) == IdentityPlatform::PlayStation2
+        || IdentityPlatform::from_catalogue(record_platform) == IdentityPlatform::PlayStation2
+}
+
 #[cfg(test)]
 #[path = "readiness_input_arcade_tests.rs"]
 mod arcade_check_tests;
+
+#[cfg(test)]
+#[path = "readiness_input_ps2_tests.rs"]
+mod ps2_look_tests;
 
 #[cfg(test)]
 mod xemu_choice_tests {

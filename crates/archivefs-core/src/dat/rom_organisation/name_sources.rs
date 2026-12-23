@@ -280,26 +280,6 @@ fn agreed_candidate(
     found.next().cloned().ok_or_else(|| NO_VERIFIED_NAME.into())
 }
 
-/// Why a 7z or RAR archive whose catalogues name it in different ways is left
-/// alone.
-pub const ARCHIVE_KEEPS_NAME: &str = "7z and RAR archives keep their name for now.";
-
-/// The single rename never renames a 7z or RAR archive after the game in it.
-/// Here one gets its game's name only where the catalogues use the same one.
-fn not_a_new_name_for_an_archive(
-    agreed: CandidateName,
-    path: &Path,
-    candidates: &[CandidateName],
-) -> Result<CandidateName, String> {
-    let kind = path.extension().map(|kind| kind.to_ascii_lowercase());
-    let archive = kind.is_some_and(|kind| kind == "7z" || kind == "rar");
-    let stems: Vec<&str> = candidates.iter().map(|one| one.stem.as_str()).collect();
-    if archive && crate::dat::release_names::plain_name(&stems).is_none() {
-        return Err(ARCHIVE_KEEPS_NAME.into());
-    }
-    Ok(agreed)
-}
-
 /// Reads the file again (on a worker) and, when it is still what the
 /// catalogue matched, returns the candidate as applicable. Otherwise says in
 /// words why it is withdrawn. Never changes anything.
@@ -373,6 +353,10 @@ pub struct PreviewControl {
 /// Why a game read in place from a collection archive is not renamed.
 pub const IN_COLLECTION_ARCHIVE: &str =
     "Inside a collection archive that EmuWiz keeps read-only, so its file name can't be changed";
+
+/// Why a 7z or RAR file is not renamed: its file name stays, its title can change.
+pub const KEEPS_ITS_NAME_ROW: &str =
+    "Title only, the file keeps its name (7z and RAR archives keep the file name they have)";
 
 /// One game's row in a rename by rule: what it is now, what the rule would
 /// make it, and the reviewed one-game rename (or why there is none).
@@ -616,8 +600,7 @@ fn preview_by_rule_streaming_inner(
         let agreed = match id.filter(|_| !candidates.is_empty()) {
             None => Err(NO_VERIFIED_NAME.to_string()),
             Some(id) => match database.dat_name_decision(id, catalogues) {
-                Ok(decision) => agreed_candidate(decision, &candidates)
-                    .and_then(|one| not_a_new_name_for_an_archive(one, &game.path, &candidates)),
+                Ok(decision) => agreed_candidate(decision, &candidates),
                 Err(error) => Err(format!("The saved check could not be read ({error})")),
             },
         };
@@ -655,6 +638,12 @@ fn preview_by_rule_streaming_inner(
                 if control.is_some_and(|c| c.collection_mounts.covers(&game.path)) =>
             {
                 (Some(candidate), Err(IN_COLLECTION_ARCHIVE.into()))
+            }
+            Ok(Some(candidate))
+                if crate::dat::rename_policy::name_policy_by_name(&game.path)
+                    == crate::dat::rename_policy::NamePolicy::KeepsItsName =>
+            {
+                (Some(candidate), Err(KEEPS_ITS_NAME_ROW.into()))
             }
             Ok(Some(candidate)) => {
                 let file_only = || {
@@ -893,30 +882,6 @@ mod tests {
             suggestion.contains("never applied automatically"),
             "{suggestion}"
         );
-    }
-
-    /// The single rename leaves 7z and RAR archives alone. Here they get no
-    /// more names than before: only one all catalogues use.
-    #[test]
-    fn a_7z_or_rar_archive_gets_no_name_that_was_chosen_between_catalogues() {
-        let one = |stem: &str| CandidateName {
-            stem: stem.into(),
-            label: "catalogue".into(),
-            status: CandidateStatus::Applicable,
-            audited: None,
-            disc_tracks: Vec::new(),
-        };
-        let ask = |file: &str, names: &[&str]| {
-            let all: Vec<_> = names.iter().map(|name| one(name)).collect();
-            not_a_new_name_for_an_archive(all[0].clone(), Path::new(file), &all)
-        };
-        let two = ["Game (USA)", "Game (1991)(Pub)(US)"];
-        for file in ["/g/a.7z", "/g/a.RAR"] {
-            assert_eq!(ask(file, &two).unwrap_err(), ARCHIVE_KEEPS_NAME);
-            assert!(ask(file, &two[..1]).is_ok());
-            assert!(ask(file, &["Game", "2921 - Game"]).is_ok());
-        }
-        assert!(ask("/g/a.zip", &two).is_ok() && ask("/g/a.gba", &two).is_ok());
     }
 
     fn audited_abc(sha1: &str) -> crate::dat::library_identity_summary::LibraryItemHashes {

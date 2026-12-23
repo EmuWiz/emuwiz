@@ -1279,13 +1279,16 @@ pub(crate) fn copyable_value(ui: &mut egui::Ui, label: &str, full: &str) -> bool
     let mut copy = false;
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(label).strong());
-        let available = (ui.available_width() - 54.0).max(120.0);
-        ui.add_sized(
-            [available, ui.spacing().interact_size.y],
-            egui::Label::new(egui::RichText::new(full).monospace()).truncate(),
-        )
-        .on_hover_text(full);
-        copy = action_button(ui, "Copy", ActionStyle::Quiet, true).clicked();
+        // The button first, from the right: the value gets exactly what is
+        // left. A guessed button width made the line a little wider than its
+        // window, and a resizable window then grew with every frame.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            copy = action_button(ui, "Copy", ActionStyle::Quiet, true).clicked();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(full).monospace()).truncate())
+                    .on_hover_text(full);
+            });
+        });
     });
     copy
 }
@@ -1428,6 +1431,34 @@ pub(crate) fn summary_value(ui: &mut egui::Ui, label: &str, value: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The path line asked for a few points more than its window had, so a
+    /// resizable window grew with every frame until it left the screen.
+    #[test]
+    fn a_window_with_a_path_line_keeps_its_width() {
+        let context = egui::Context::default();
+        let path = Path::new("/mnt/drive/a/rather/long/path/to/a/folder/that/holds/many/games");
+        let mut widths = Vec::new();
+        for _ in 0..60 {
+            let _ = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |context| {
+                    let window = egui::Window::new("Path")
+                        .resizable(true)
+                        .default_width(520.0)
+                        .show(context, |ui| path_value(ui, "Path", path));
+                    widths.push(window.unwrap().response.rect.width());
+                },
+            );
+        }
+        assert_eq!(widths[5], widths[59], "{widths:?}");
+    }
 
     fn rendered_text_contains(output: &egui::FullOutput, needle: &str) -> bool {
         fn shape_contains(shape: &egui::Shape, needle: &str) -> bool {

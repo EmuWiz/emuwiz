@@ -67,6 +67,18 @@ fn binding(file: &File) -> io::Result<SourceRootBinding> {
     if !m.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
+    let (filesystem_type, filesystem_id) = filesystem(file)?;
+    Ok(SourceRootBinding {
+        device: m.dev(),
+        inode: m.ino(),
+        filesystem_type,
+        filesystem_id,
+    })
+}
+
+/// The type and the own identity of the filesystem `file` is on. The identity
+/// is all zeros where the filesystem has none.
+pub(crate) fn filesystem(file: &File) -> io::Result<(i64, Vec<u8>)> {
     let mut stats = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: a live descriptor and writable correctly sized statfs storage.
     if unsafe { libc::fstatfs(file.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
@@ -81,12 +93,7 @@ fn binding(file: &File) -> io::Result<SourceRootBinding> {
         )
     }
     .to_vec();
-    Ok(SourceRootBinding {
-        device: m.dev(),
-        inode: m.ino(),
-        filesystem_type: stats.f_type as i64,
-        filesystem_id: fsid,
-    })
+    Ok((stats.f_type as i64, fsid))
 }
 
 fn observation(file: io::Result<File>, directory: bool) -> PathObservation {

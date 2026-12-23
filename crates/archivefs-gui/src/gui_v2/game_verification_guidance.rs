@@ -956,12 +956,7 @@ fn choice_card(
                 .unwrap_or_else(|| nothing_to_choose_sentence(file_name).to_string()),
             // Only when the several entries are one title listed again.
             DatVerificationState::AmbiguousMultipleCandidates { .. }
-                if saved
-                    .ambiguous_candidates
-                    .iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-                    == 1 =>
+                if archivefs_core::dat::title_choice::is_one_title_listed_again(saved) =>
             {
                 "The catalogue lists the same title more than once, so there is nothing to choose between."
                     .to_string()

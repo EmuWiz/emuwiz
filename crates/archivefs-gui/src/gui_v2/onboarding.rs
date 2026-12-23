@@ -514,6 +514,7 @@ fn lifecycle_emulator_card(
                         | archivefs_core::emulator_lifecycle::LifecycleState::Broken
                 ) && button(ui, "Open Emulator Setup")
                 {
+                    super::setup_target::request(ui.ctx(), &emulator.emulator_id);
                     *action = Some(Action::Open(Section::Emulators));
                 }
                 ui.collapsing("Advanced details", |ui| {
@@ -1253,7 +1254,11 @@ fn platform_details(
         }
         let unresolved = games.iter().filter(|game| !game.identified).count();
         let attention_games = games.iter().filter(|game| game.attention).count();
-        if unresolved > 0 {
+        if games.iter().any(|game| game.checks_pending) {
+            // Which games are identified is not known until the catalogue
+            // results are in: no count that would shrink a moment later.
+            ui.label(super::library::CHECKING_MATCHES);
+        } else if unresolved > 0 {
             attention(ui, &format!("{unresolved} game(s) need identification review"));
             if ui.button("Open game checks").clicked() {
                 *action = Some(Action::Open(Section::Check));
