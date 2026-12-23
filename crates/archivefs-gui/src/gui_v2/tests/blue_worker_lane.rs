@@ -191,3 +191,770 @@ fn a_blue_playing_library_preview_is_cancellable_and_other_kinds_are_not() {
         .expect("apply queued");
     assert!(apply.cancel.is_none(), "apply must run to its safe end");
 }
+
+fn list_request(library: &Arc<Library>, generation: u64) -> super::backend::Command {
+    super::backend::Command::Filter {
+        library: Arc::clone(library),
+        filter: Filter::default(),
+        generation,
+    }
+}
+
+/// The game list's first answer never waits behind background work: with a
+/// long command running on the queue, the list is still sorted and answered
+/// (on a large library it used to stay on "Updating results…" for seconds
+/// after the library itself had loaded).
+#[test]
+fn the_game_list_is_answered_while_a_long_command_runs() {
+    let context = egui::Context::default();
+    let backend = super::backend::Backend::start(context);
+    let blocker = gate(false);
+    backend
+        .send(1, super::backend::Command::Block(Arc::clone(&blocker)))
+        .unwrap();
+    loop {
+        if let super::backend::Event::Started(1) = backend
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+        {
+            break;
+        }
+    }
+    let library = Arc::new(Library::new(vec![
+        archive(1, "Beta", Some("NES")),
+        archive(2, "Alpha", Some("NES")),
+    ]));
+    backend.send(2, list_request(&library, 7)).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let indices = loop {
+        assert!(std::time::Instant::now() < deadline, "no list answer");
+        if let super::backend::Event::Finished {
+            id: 2,
+            outcome:
+                Ok(super::backend::Payload::Filter {
+                    indices,
+                    generation,
+                }),
+        } = backend
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap()
+        {
+            assert_eq!(generation, 7);
+            break indices;
+        }
+    };
+    // The same list, in the same order, as the queue would have given.
+    assert_eq!(indices, library.filter(&Filter::default()));
+    release(&blocker);
+    assert_eq!(finished_order(&backend, 1), vec![1]);
+}
+
+/// Every list request is answered exactly once, with its own generation, so
+/// the window's waiting state always ends and an older answer can never be
+/// shown over a newer one (the window keeps only its newest generation).
+#[test]
+fn every_list_request_gets_one_answer_with_its_own_generation() {
+    let context = egui::Context::default();
+    let backend = super::backend::Backend::start(context);
+    let library = Arc::new(Library::new(vec![archive(1, "Alpha", Some("NES"))]));
+    for generation in 1..=20u64 {
+        backend
+            .send(100 + generation, list_request(&library, generation))
+            .unwrap();
+    }
+    let mut answered = std::collections::BTreeMap::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while answered.len() < 20 {
+        assert!(std::time::Instant::now() < deadline, "{answered:?}");
+        if let super::backend::Event::Finished {
+            id,
+            outcome: Ok(super::backend::Payload::Filter { generation, .. }),
+        } = backend
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap()
+        {
+            assert!(answered.insert(id, generation).is_none(), "answered twice");
+        }
+    }
+    assert!(
+        answered
+            .iter()
+            .all(|(id, generation)| *id == 100 + generation)
+    );
+    // The newest is always worked out in full.
+    assert!(answered.contains_key(&120));
+}
+
+/// A list request that cannot be sent leaves no list waiting for ever: the
+/// waiting state ends at once and the notice says why.
+#[test]
+fn a_list_request_that_cannot_start_does_not_leave_the_list_waiting() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = super::backend::Backend::disconnected();
+    app.loaded = true;
+    app.filter_inflight = false;
+    app.filter_dirty = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    app.poll(&context);
+    assert!(app.filter_dirty.is_none(), "the request was tried");
+    assert!(!app.filter_inflight, "nothing will answer it");
+    assert!(app.notice.is_some());
+}
+
+/// The Setup check only reads (settings, emulators, catalogues) and took 7 s
+/// on a large first start; it runs beside the queue, so loading the library
+/// (and with it the first games) never waits for it. Loading, the list and
+/// every change still go through the queue in their order.
+#[test]
+fn the_setup_check_runs_beside_the_queue_and_the_library_load_does_not() {
+    use super::backend::Command;
+    assert!(Command::EnvironmentCheck.runs_beside_queue());
+    let load = Command::Load {
+        scan: false,
+        cancel: Arc::new(AtomicBool::new(false)),
+        resume: None,
+    };
+    assert!(!load.runs_beside_queue());
+    assert!(!Command::Restore.runs_beside_queue());
+    // The part that opens the library database stays on the queue.
+    assert!(!Command::DatabaseFacts.runs_beside_queue());
+    assert!(!rollback_command().runs_beside_queue());
+}
+
+/// Two Setup checks can now overlap (a refresh while the start-up one still
+/// runs): an older answer arriving after a newer check started never
+/// replaces what the newer one will show, and the newer one is still awaited.
+#[test]
+fn an_older_setup_check_never_replaces_a_newer_one() {
+    use super::backend::{Backend, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    app.environment = None;
+    app.environment_job = Some(5);
+    let old = super::blue_home_library::snapshot_with_sources();
+    answers
+        .send(Event::Finished {
+            id: 4,
+            outcome: Ok(Payload::Environment(old.clone())),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.environment.is_none(), "the older picture is not shown");
+    assert_eq!(app.environment_job, Some(5), "the newer check is awaited");
+    answers
+        .send(Event::Finished {
+            id: 5,
+            outcome: Ok(Payload::Environment(old)),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.environment.is_some());
+    assert_eq!(app.environment_job, None);
+    // The older one, finishing only now, still does not replace it.
+    let mut late = super::blue_home_library::snapshot_with_sources();
+    late.source_count = 99;
+    answers
+        .send(Event::Finished {
+            id: 4,
+            outcome: Ok(Payload::Environment(late)),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert_ne!(app.environment.as_ref().unwrap().source_count, 99);
+}
+
+/// The Setup check no longer opens the library database. When its answer
+/// arrives, the database part is asked for on the queue (after any load,
+/// upgrade, repair or restore queued before it), and its answer completes
+/// what Setup shows.
+#[test]
+fn the_database_part_of_the_setup_check_follows_on_the_queue() {
+    use super::backend::{Backend, Command, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    app.environment = None;
+    app.environment_job = Some(5);
+    let mut snapshot = super::blue_home_library::snapshot_with_sources();
+    snapshot.database_schema = None;
+    snapshot.database_error = None;
+    snapshot.database_upgrade_required = false;
+    answers
+        .send(Event::Finished {
+            id: 5,
+            outcome: Ok(Payload::Environment(snapshot)),
+        })
+        .unwrap();
+    app.poll(&context);
+    let asked: Vec<_> = seen.try_iter().map(|(_, command)| command).collect();
+    assert!(
+        asked
+            .iter()
+            .any(|command| matches!(command, Command::DatabaseFacts)),
+        "the database part is asked for"
+    );
+    assert!(!Command::DatabaseFacts.runs_beside_queue());
+    answers
+        .send(Event::Finished {
+            id: 0,
+            outcome: Ok(Payload::DatabaseFacts(
+                crate::gui_v2::environment::DatabaseFacts {
+                    schema: Some(3),
+                    error: None,
+                    upgrade_required: true,
+                },
+            )),
+        })
+        .unwrap();
+    app.poll(&context);
+    let shown = app.environment.as_ref().unwrap();
+    assert_eq!(shown.database_schema, Some(3));
+    assert!(shown.database_upgrade_required);
+}
+
+/// The library load gives the start-up catalogue check only a short wait;
+/// a verdict it saves later still reaches the library: it is read again.
+#[test]
+fn a_catalogue_verdict_saved_after_the_load_reads_the_library_again() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    // Connected, so a load that starts is really sent.
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (_answers, events) = std::sync::mpsc::channel();
+    app.backend = super::backend::Backend::with_channels(requests, events);
+    app.load_job = None;
+    app.catalogue_verdicts_seen = 0;
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(Some(0));
+    later_verdicts_step(&mut app);
+    assert!(app.load_job.is_none(), "nothing changed, nothing is read");
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(Some(1));
+    later_verdicts_step(&mut app);
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(None);
+    assert!(app.load_job.is_some(), "the library is read again");
+    assert_eq!(app.catalogue_verdicts_seen, 1);
+}
+
+/// A later Setup check does not blank what is known about the database
+/// while its database part is still on the queue.
+#[test]
+fn a_later_setup_check_keeps_the_known_database_facts_until_they_are_read_again() {
+    use super::backend::{Backend, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    let mut known = super::blue_home_library::snapshot_with_sources();
+    known.database_schema = Some(31);
+    known.database_upgrade_required = true;
+    app.environment = Some(known);
+    app.environment_job = Some(9);
+    let mut fresh = super::blue_home_library::snapshot_with_sources();
+    fresh.database_schema = None;
+    fresh.database_upgrade_required = false;
+    answers
+        .send(Event::Finished {
+            id: 9,
+            outcome: Ok(Payload::Environment(fresh)),
+        })
+        .unwrap();
+    app.poll(&context);
+    let shown = app.environment.as_ref().unwrap();
+    assert_eq!(shown.database_schema, Some(31));
+    assert!(shown.database_upgrade_required);
+}
+
+fn fresh_snapshot() -> crate::gui_v2::environment::EnvironmentSnapshot {
+    let mut fresh = super::blue_home_library::snapshot_with_sources();
+    fresh.config_present = false;
+    fresh.database_present = false;
+    fresh.source_count = 0;
+    fresh.identification_data_count = 0;
+    fresh.legacy_config_present = false;
+    fresh.legacy_data_present = false;
+    assert!(fresh.is_fresh());
+    fresh
+}
+
+fn library_then_setup(app: &mut App, context: &egui::Context, click_between: bool) {
+    use super::backend::{Backend, Event, Payload};
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    app.interacted = false;
+    app.welcome_dismissed = false;
+    app.router.current = Route::Section(Section::Home);
+    app.load_job = Some(12);
+    app.environment = None;
+    app.environment_job = Some(13);
+    // On a new computer the empty library now answers before Setup does.
+    answers
+        .send(Event::Finished {
+            id: 12,
+            outcome: Ok(Payload::Library(Arc::new(Library::new(Vec::new())))),
+        })
+        .unwrap();
+    app.poll(context);
+    if click_between {
+        app.change_filter();
+    }
+    answers
+        .send(Event::Finished {
+            id: 13,
+            outcome: Ok(Payload::Environment(fresh_snapshot())),
+        })
+        .unwrap();
+    app.poll(context);
+}
+
+/// Loading the library is not the person doing anything: on a new computer
+/// the welcome (Setup) still opens when the empty library answered first.
+/// A real choice in between keeps the person where they are.
+#[test]
+fn a_new_computer_still_opens_setup_when_the_empty_library_answers_first() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    library_then_setup(&mut app, &context, false);
+    assert_eq!(app.router.current, Route::Section(Section::Setup));
+    let mut app = fixture(&context);
+    library_then_setup(&mut app, &context, true);
+    assert_eq!(app.router.current, Route::Section(Section::Home));
+}
+
+/// The list runs on its own lane: another command's failure does not end
+/// its wait (the page would say no games match), only its own does.
+#[test]
+fn only_the_lists_own_failure_ends_its_wait() {
+    use super::backend::{Backend, Event, LIST_REQUEST_ID};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    app.filter_inflight = true;
+    answers
+        .send(Event::Finished {
+            id: 0,
+            outcome: Err("something else failed".into()),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.filter_inflight, "still waiting for its own answer");
+    answers
+        .send(Event::Finished {
+            id: LIST_REQUEST_ID,
+            outcome: Err("the list failed".into()),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(!app.filter_inflight);
+}
+
+/// The start-up check finished within the load's short wait: the library
+/// already has its verdicts, so it is not read a second time.
+#[test]
+fn verdicts_the_load_already_had_do_not_read_the_library_again() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    // Connected, so a load that starts is really sent.
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (_answers, events) = std::sync::mpsc::channel();
+    app.backend = super::backend::Backend::with_channels(requests, events);
+    app.catalogue_verdicts_seen = 0;
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(Some(1));
+    let mut library = (*app.library).clone();
+    library.catalogue_verdicts = 1;
+    app.load_job = Some(5);
+    app.library_loaded(5, Arc::new(library));
+    app.load_job = None;
+    later_verdicts_step(&mut app);
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(None);
+    assert!(app.load_job.is_none(), "one load, not two");
+}
+
+/// A later verdict waits while a review a fresh library would throw away is
+/// open, and reads the library once it is closed.
+#[test]
+fn a_later_verdict_waits_until_the_open_review_is_closed() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    // Connected, so a load that starts is really sent.
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (_answers, events) = std::sync::mpsc::channel();
+    app.backend = super::backend::Backend::with_channels(requests, events);
+    app.load_job = None;
+    app.catalogue_verdicts_seen = 0;
+    app.duplicate_report = Some(Default::default());
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(Some(1));
+    later_verdicts_step(&mut app);
+    assert!(app.load_job.is_none(), "the review stays as it is");
+    assert!(app.duplicate_report.is_some());
+    app.duplicate_report = None;
+    later_verdicts_step(&mut app);
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(None);
+    assert!(app.load_job.is_some(), "read once the review is closed");
+}
+
+/// After a reload nobody asked for, the shelf keeps its place when the same
+/// games are listed, and starts at the top when the list is different.
+#[test]
+fn a_quiet_reload_keeps_the_shelf_where_it_was_when_the_games_are_the_same() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = super::backend::Backend::disconnected();
+    let games = |count: i64| {
+        Library::new(
+            (1..=count)
+                .map(|id| archive(id, &format!("Game {id}"), Some("nes")))
+                .collect(),
+        )
+    };
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(Some(0));
+    app.library = Arc::new(games(3));
+    app.router.current = Route::BrowsePlay;
+    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(None);
+    assert!(
+        !app.browse_play.reset_scroll_pending(),
+        "the shelf was drawn"
+    );
+    // The same games, read again.
+    let same = games(3);
+    app.quiet_reload = true;
+    app.load_job = Some(5);
+    app.library_loaded(5, Arc::new(same));
+    let _ = app.browse_play_indices();
+    assert!(!app.browse_play.reset_scroll_pending(), "the place is kept");
+    // A list that changed.
+    let fewer = games(2);
+    app.quiet_reload = true;
+    app.load_job = Some(6);
+    app.library_loaded(6, Arc::new(fewer));
+    let _ = app.browse_play_indices();
+    assert!(
+        app.browse_play.reset_scroll_pending(),
+        "a different list starts at the top"
+    );
+}
+
+/// The part of a frame (`App::ui`, which tests cannot call without an
+/// `eframe::Frame`) that takes a later catalogue verdict and starts the load.
+/// `frame` draws through `App::show` and never reaches it.
+fn later_verdicts_step(app: &mut App) {
+    let wanted = app.take_later_catalogue_verdicts();
+    if app.library_reload_due(wanted) {
+        app.load(false);
+    }
+}
+
+fn started(backend: &super::backend::Backend, wanted: u64) {
+    loop {
+        if let super::backend::Event::Started(id) = backend
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            && id == wanted
+        {
+            return;
+        }
+    }
+}
+
+fn summary() -> super::backend::Command {
+    super::backend::Command::BuildProblemSummary {
+        library: Default::default(),
+        duplicates: None,
+    }
+}
+
+fn page_read(open: bool) -> super::backend::Command {
+    super::backend::Command::PageBlock(gate(open))
+}
+
+/// A scan holds the ordinary commands for minutes; the page being looked at
+/// is read meanwhile.
+#[test]
+fn a_page_is_read_while_a_long_job_runs() {
+    let backend = super::backend::Backend::start(egui::Context::default());
+    let scan = gate(false);
+    backend
+        .send(1, super::backend::Command::Block(Arc::clone(&scan)))
+        .unwrap();
+    started(&backend, 1);
+    backend.send(2, page_read(true)).unwrap();
+    backend.send(3, summary()).unwrap();
+    assert_eq!(finished_order(&backend, 2), vec![2, 3]);
+    release(&scan);
+    assert_eq!(finished_order(&backend, 1), vec![1]);
+}
+
+/// One reader; what a person waits for goes before a count of the whole
+/// library that was asked for earlier.
+#[test]
+fn page_reads_run_one_at_a_time_and_the_whole_library_comes_last() {
+    let backend = super::backend::Backend::start(egui::Context::default());
+    let reading = gate(false);
+    backend
+        .send(1, super::backend::Command::PageBlock(Arc::clone(&reading)))
+        .unwrap();
+    started(&backend, 1);
+    backend.send(2, summary()).unwrap();
+    backend.send(3, page_read(true)).unwrap();
+    // The ordinary commands go on beside it.
+    backend
+        .send(4, super::backend::Command::Block(gate(true)))
+        .unwrap();
+    assert_eq!(finished_order(&backend, 1), vec![4]);
+    release(&reading);
+    assert_eq!(finished_order(&backend, 3), vec![1, 3, 2]);
+}
+
+/// The details of a game left again before they were read are not read.
+#[test]
+fn a_game_left_again_gives_up_its_place() {
+    own_library_database();
+    let backend = super::backend::Backend::start(egui::Context::default());
+    let reading = gate(false);
+    backend
+        .send(1, super::backend::Command::PageBlock(Arc::clone(&reading)))
+        .unwrap();
+    started(&backend, 1);
+    let details = |id| super::backend::Command::Detail {
+        game: Box::new(Library::new(vec![archive(id, "Game", Some("nes"))]).games[0].clone()),
+        generation: 1,
+    };
+    backend.send(2, details(2)).unwrap();
+    backend.send(3, details(3)).unwrap();
+    release(&reading);
+    assert_eq!(finished_order(&backend, 2), vec![1, 3]);
+    backend.send(4, page_read(true)).unwrap();
+    assert_eq!(finished_order(&backend, 1), vec![4]);
+}
+
+#[test]
+fn only_reads_run_beside_a_change_to_the_library() {
+    use super::backend::Command;
+    use super::{confirmed_folders_page as systems, library_folders_page as folders};
+    let system = |action| Command::FolderSystems { action };
+    let folder = |action| Command::LibraryFolders { action };
+    for read in [
+        summary(),
+        Command::LoadIdentityKnowledge { archive_id: 1 },
+        system(systems::FolderAction::Load),
+        system(systems::FolderAction::Review("/a".into(), "SNES".into())),
+        system(systems::FolderAction::Effect("/a".into(), "SNES".into())),
+        folder(folders::FolderAction::Load),
+    ] {
+        assert!(read.is_page_read(), "{}", read.label());
+    }
+    for change in [
+        rollback_command(),
+        Command::Load {
+            scan: false,
+            cancel: Default::default(),
+            resume: None,
+        },
+        Command::AssignSystem {
+            archive_id: 1,
+            archive_path: "/a".into(),
+            platform: "SNES".into(),
+        },
+        system(systems::FolderAction::Confirm(Vec::new())),
+        system(systems::FolderAction::Undo(Vec::new())),
+        system(systems::FolderAction::ChooseKind(Vec::new(), "SNES".into())),
+        system(systems::FolderAction::UndoChoice(Vec::new(), String::new())),
+        folder(folders::FolderAction::Rescan(Vec::new())),
+        folder(folders::FolderAction::Add("/a".into())),
+    ] {
+        assert!(!change.is_page_read(), "{}", change.label());
+        assert!(change.read_again().is_none(), "{}", change.label());
+    }
+}
+
+/// A page read sees what was saved whole, never what is being written; and
+/// while the database is held it tries again instead of failing.
+#[test]
+fn a_page_read_beside_a_write_sees_only_what_was_saved() {
+    use super::backend::{Backend, Command, Event};
+    let database = own_library_database();
+    let backend = Backend::start(egui::Context::default());
+    let read = |id| {
+        let command = Command::LoadIdentityKnowledge { archive_id: 1 };
+        backend.send(id, command).unwrap();
+    };
+    let answer = |wanted: u64| loop {
+        let event = backend
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap();
+        if let Event::Finished { id, outcome } = event {
+            assert_eq!(id, wanted);
+            return outcome.map(|_| ());
+        }
+    };
+    let writer = rusqlite::Connection::open(&database).unwrap();
+    // Every read refuses a library of this version, so an answer shows that
+    // it did not see the change.
+    writer
+        .execute_batch("BEGIN IMMEDIATE; PRAGMA user_version = 99999;")
+        .unwrap();
+    read(1);
+    assert_eq!(answer(1), Ok(()));
+    writer.execute_batch("ROLLBACK; BEGIN EXCLUSIVE;").unwrap();
+    read(2);
+    // Longer than one try waits for the database.
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    assert!(
+        !backend
+            .rx
+            .try_iter()
+            .any(|event| matches!(event, Event::Finished { .. })),
+        "still loading, not failed"
+    );
+    writer
+        .execute_batch("PRAGMA user_version = 99999; COMMIT;")
+        .unwrap();
+    assert!(answer(2).is_err(), "read after the change was saved");
+}
+
+/// What was read of a library before another took its place is not shown,
+/// and another command that fails says nothing about it.
+#[test]
+fn a_game_read_for_the_library_before_is_read_again() {
+    use super::backend::{Backend, Command, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, taken) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    app.library = Arc::new(Library::new(vec![
+        archive(1, "One", Some("nes")),
+        archive(2, "Two", Some("nes")),
+    ]));
+    app.router.current = Route::Game(1);
+    app.detail = None;
+    let asked = |app: &mut App| {
+        app.poll(&context);
+        taken.try_iter().find_map(|(id, command)| match command {
+            Command::Detail { game, generation } => Some((id, game.archive.id, generation)),
+            _ => None,
+        })
+    };
+    let answered = |(id, game, generation): (u64, i64, u64)| {
+        let detail = Detail {
+            game,
+            ..Default::default()
+        };
+        answers
+            .send(Event::Finished {
+                id,
+                outcome: Ok(Payload::Detail { detail, generation }),
+            })
+            .unwrap();
+    };
+    let first = asked(&mut app).expect("the game is read");
+    answers
+        .send(Event::Finished {
+            id: first.0 + 1000,
+            outcome: Err("refused".into()),
+        })
+        .unwrap();
+    assert!(asked(&mut app).is_none(), "still on its way");
+    assert_eq!((app.detail_pending, app.detail_failed), (Some(1), None));
+
+    let same = Arc::clone(&app.library);
+    app.replace_library(same);
+    answered(first);
+    let second = asked(&mut app).expect("it is read again");
+    assert!(app.detail.is_none());
+    answered(second);
+    assert!(asked(&mut app).is_none());
+    assert_eq!(app.detail.as_ref().map(|detail| detail.game), Some(1));
+
+    // One that failed for the library before is not said to have failed.
+    app.detail = None;
+    let before = asked(&mut app).unwrap();
+    let same = Arc::clone(&app.library);
+    app.replace_library(same);
+    answers
+        .send(Event::Finished {
+            id: before.0,
+            outcome: Err("could not be read".into()),
+        })
+        .unwrap();
+    let again = asked(&mut app).expect("it is read again");
+    assert_eq!(app.detail_failed, None);
+    answered(again);
+    assert!(asked(&mut app).is_none());
+
+    // Another game is read at once, without waiting for the one just left.
+    app.detail = None;
+    let left = asked(&mut app).unwrap();
+    app.router.current = Route::Game(2);
+    let next = asked(&mut app).expect("the game now open");
+    assert_eq!(next.1, 2);
+    answers
+        .send(Event::Finished {
+            id: left.0,
+            outcome: Err("could not be read".into()),
+        })
+        .unwrap();
+    assert!(asked(&mut app).is_none());
+    assert_eq!((app.detail_pending, app.detail_failed), (Some(2), None));
+    assert!(app.notice.is_none());
+}
+
+/// A failed read of what is recorded is said once and read again only when
+/// asked; a new library starts afresh.
+#[test]
+fn review_identity_stops_after_a_failure_and_starts_afresh_for_a_new_library() {
+    use super::backend::{Backend, Command, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, taken) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    app.library = Arc::new(Library::new(vec![archive(1, "One", Some("nes"))]));
+    app.router.current = Route::ReviewIdentity(1);
+    let asked = |app: &mut App| {
+        app.poll(&context);
+        let _ = frame(&context, app, [1280.0, 900.0]);
+        taken.try_iter().find_map(|(id, command)| {
+            matches!(command, Command::LoadIdentityKnowledge { .. }).then_some(id)
+        })
+    };
+    let fails = |id| {
+        let outcome = Err("could not be read".into());
+        answers.send(Event::Finished { id, outcome }).unwrap();
+    };
+    let first = asked(&mut app).expect("it is read");
+    fails(first);
+    assert_eq!(asked(&mut app), None, "not asked again by itself");
+    assert_eq!(app.review.knowledge_failed, Some(1));
+    // "Try again".
+    app.review.knowledge_failed = None;
+    let second = asked(&mut app).expect("read again when asked");
+    // Another library arrives before the answer about the old one.
+    let same = Arc::clone(&app.library);
+    app.replace_library(same);
+    let old = Payload::IdentityKnowledge {
+        archive_id: 1,
+        knowledge: None,
+    };
+    answers
+        .send(Event::Finished {
+            id: second,
+            outcome: Ok(old),
+        })
+        .unwrap();
+    assert!(asked(&mut app).is_some_and(|third| third != second));
+    assert_eq!(app.review.knowledge_for, None);
+}

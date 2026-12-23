@@ -173,6 +173,11 @@ pub(super) enum Command {
         resume: Option<archivefs_core::ScanStoppedAt>,
     },
     EnvironmentCheck,
+    /// The Setup page's facts about the library database: its schema number,
+    /// read without a full check. On the queue, so it is never read beside a
+    /// load, upgrade or restore the queue runs; repair and recovery have
+    /// workers of their own and are not ordered with it.
+    DatabaseFacts,
     LoadRommLibrary,
     NativeRomm(Box<super::native_workflows::native_romm::Work>),
     RommOperation {
@@ -399,9 +404,161 @@ pub(super) enum Command {
     /// can be observed deterministically.
     #[cfg(test)]
     Block(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
+    /// The same, among the page reads.
+    #[cfg(test)]
+    PageBlock(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
 }
 
 impl Command {
+    /// The command's name, for the worker's timing line in the log.
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            Command::ReconcileLibrary { .. } => "ReconcileLibrary",
+            Command::ReconcileHash { .. } => "ReconcileHash",
+            Command::ReconcileSupportCheck { .. } => "ReconcileSupportCheck",
+            Command::Load { .. } => "Load",
+            Command::EnvironmentCheck => "EnvironmentCheck",
+            Command::DatabaseFacts => "DatabaseFacts",
+            Command::LoadRommLibrary => "LoadRommLibrary",
+            Command::NativeRomm(..) => "NativeRomm",
+            Command::RommOperation { .. } => "RommOperation",
+            Command::Filter { .. } => "Filter",
+            Command::BuildProblemSummary { .. } => "BuildProblemSummary",
+            Command::Detail { .. } => "Detail",
+            Command::Verify { .. } => "Verify",
+            Command::ScanDuplicates { .. } => "ScanDuplicates",
+            Command::LoadIdentityKnowledge { .. } => "LoadIdentityKnowledge",
+            Command::AssignSystem { .. } => "AssignSystem",
+            Command::FolderSystems { .. } => "FolderSystems",
+            Command::LibraryFolders { .. } => "LibraryFolders",
+            Command::ClearSystem { .. } => "ClearSystem",
+            Command::PrepareDuplicateRepair { .. } => "PrepareDuplicateRepair",
+            Command::ApplyDuplicateRepair { .. } => "ApplyDuplicateRepair",
+            Command::UndoDuplicateRepair { .. } => "UndoDuplicateRepair",
+            Command::LoadRepairHistory => "LoadRepairHistory",
+            Command::LooseChecksums { .. } => "LooseChecksums",
+            Command::ZipLooseScan { .. } => "ZipLooseScan",
+            Command::EquivalentScan { .. } => "EquivalentScan",
+            Command::EquivalentApply { .. } => "EquivalentApply",
+            Command::StorageReview { .. } => "StorageReview",
+            Command::Recompress { .. } => "Recompress",
+            Command::RecompressUndo { .. } => "RecompressUndo",
+            Command::MediaSetReview { .. } => "MediaSetReview",
+            Command::DiscLookup { .. } => "DiscLookup",
+            Command::ConfirmDiscOrder { .. } => "ConfirmDiscOrder",
+            Command::RemoveDiscOrder { .. } => "RemoveDiscOrder",
+            Command::MissingPreview => "MissingPreview",
+            Command::MissingGone { .. } => "MissingGone",
+            Command::MissingApply { .. } => "MissingApply",
+            Command::MissingUndo { .. } => "MissingUndo",
+            Command::MissingReceipts => "MissingReceipts",
+            Command::OpenFolder(..) => "OpenFolder",
+            Command::CreateStarterConfig { .. } => "CreateStarterConfig",
+            Command::CreateMountRoot { .. } => "CreateMountRoot",
+            Command::DoctorSummary => "DoctorSummary",
+            Command::OpenDocument { .. } => "OpenDocument",
+            Command::Save(..) => "Save",
+            Command::Restore => "Restore",
+            Command::PlayingLibraryPreview { .. } => "PlayingLibraryPreview",
+            Command::PlayingLibraryApply { .. } => "PlayingLibraryApply",
+            Command::PlayingLibrarySpecial { .. } => "PlayingLibrarySpecial",
+            Command::CanonicalOrganisation { .. } => "CanonicalOrganisation",
+            Command::PersistentStateInventory { .. } => "PersistentStateInventory",
+            Command::SaveSnapshotHistory { .. } => "SaveSnapshotHistory",
+            Command::CreateSaveSnapshot { .. } => "CreateSaveSnapshot",
+            Command::CardRestore(..) => "CardRestore",
+            Command::SaveTracking(..) => "SaveTracking",
+            Command::SingleFileRestore(..) => "SingleFileRestore",
+            Command::XboxSaves(..) => "XboxSaves",
+            Command::SaveLocalCopy { .. } => "SaveLocalCopy",
+            Command::UntiedSaveCheck { .. } => "UntiedSaveCheck",
+            #[cfg(test)]
+            Command::Block(..) => "Block",
+            #[cfg(test)]
+            Command::PageBlock(..) => "PageBlock",
+        }
+    }
+
+    /// Only read, for the page being looked at: see [`super::page_reads`].
+    pub(super) fn is_page_read(&self) -> bool {
+        use super::{confirmed_folders_page as systems, library_folders_page as folders};
+        match self {
+            Command::Detail { .. }
+            | Command::DiscLookup { .. }
+            | Command::LoadIdentityKnowledge { .. }
+            | Command::BuildProblemSummary { .. } => true,
+            Command::FolderSystems { action } => matches!(
+                action,
+                systems::FolderAction::Load
+                    | systems::FolderAction::Review(..)
+                    | systems::FolderAction::Effect(..)
+            ),
+            Command::LibraryFolders { action } => matches!(action, folders::FolderAction::Load),
+            #[cfg(test)]
+            Command::PageBlock(..) => true,
+            _ => false,
+        }
+    }
+
+    /// The same page read once more, for those that open the database.
+    pub(super) fn read_again(&self) -> Option<Self> {
+        match self {
+            Command::Detail { game, generation } => Some(Command::Detail {
+                game: game.clone(),
+                generation: *generation,
+            }),
+            Command::LoadIdentityKnowledge { archive_id } => Some(Command::LoadIdentityKnowledge {
+                archive_id: *archive_id,
+            }),
+            Command::FolderSystems { action } if self.is_page_read() => {
+                Some(Command::FolderSystems {
+                    action: action.clone(),
+                })
+            }
+            Command::LibraryFolders { action } if self.is_page_read() => {
+                Some(Command::LibraryFolders {
+                    action: action.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Commands that run on their own thread beside the queue: each only
+    /// reads for a long time and needs nothing the queued commands change.
+    pub(super) fn runs_beside_queue(&self) -> bool {
+        matches!(
+            self,
+            Command::ZipLooseScan { .. }
+                | Command::LooseChecksums { .. }
+                | Command::SaveLocalCopy { .. }
+                | Command::UntiedSaveCheck { .. }
+                | Command::CreateSaveSnapshot {
+                    off_queue: true,
+                    ..
+                }
+        ) || matches!(
+            self,
+            // It only reads (settings, emulators, catalogues) and needs
+            // nothing the queue changes; in front of the library load
+            // it held every first opening of the game list for seconds.
+            Command::EnvironmentCheck
+        ) || matches!(
+            self,
+            Command::CardRestore(job)
+                if matches!(**job, super::card_restore::Job::Create { off_queue: true, .. })
+        ) || matches!(
+            self,
+            // One Xbox game's backup reads the whole drive twice.
+            Command::XboxSaves(job)
+                if matches!(
+                    **job,
+                    super::xbox_saves::Job::MeasureGame { .. }
+                        | super::xbox_saves::Job::BackupGame { .. }
+                )
+        )
+    }
+
     /// Undo and recovery commands jump the queue: they run before any other
     /// command still waiting, though never alongside one (Night Watch S11-04).
     /// They are all small, and a person asking to put something back should
@@ -441,6 +598,7 @@ pub(super) enum Payload {
     LibraryFolders(super::library_folders_page::LibraryFolders),
     Library(SharedLibrary),
     Environment(crate::gui_v2::environment::EnvironmentSnapshot),
+    DatabaseFacts(crate::gui_v2::environment::DatabaseFacts),
     /// A confirmed setup action finished; the plain sentence to show.
     SetupCreated(String),
     DoctorSummary(String),
@@ -618,10 +776,94 @@ impl Queues {
             .pop_front()
             .or_else(|| self.ordinary.pop_front())
     }
+    fn waiting(&self) -> usize {
+        self.recovery.len() + self.ordinary.len()
+    }
 }
+
+/// The game list's own lane. Sorting and searching the list works only on
+/// the library snapshot each request carries (no database, no files), so it
+/// needs nothing the queue's other commands change. Waiting behind them is
+/// what kept a large library's first list on "Updating results…" for
+/// seconds after the library itself had loaded. Only the newest request
+/// waits: a newer one replaces an older one that has not started.
+#[derive(Default)]
+struct ListLaneSlot {
+    waiting: Option<(u64, Command)>,
+    closed: bool,
+}
+
+type ListLane = Arc<(std::sync::Mutex<ListLaneSlot>, std::sync::Condvar)>;
+
+impl ListLaneSlot {
+    /// Puts `request` in line and returns the one it replaced, if any.
+    fn replace(&mut self, request: (u64, Command)) -> Option<(u64, Command)> {
+        self.waiting.replace(request)
+    }
+}
+
+/// Runs the game list's requests one at a time until the backend closes.
+fn run_list_lane(lane: ListLane, answers: Sender<Event>, context: eframe::egui::Context) {
+    loop {
+        let (id, command) = {
+            let (slot, ready) = &*lane;
+            let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                if slot.closed {
+                    return;
+                }
+                if let Some(request) = slot.waiting.take() {
+                    break request;
+                }
+                slot = ready
+                    .wait(slot)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        };
+        if answers.send(Event::Started(id)).is_err() {
+            return;
+        }
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute(id, command, &answers)
+        }))
+        .unwrap_or_else(|_| Err("The background operation stopped unexpectedly.".into()));
+        if answers.send(Event::Finished { id, outcome }).is_err() {
+            return;
+        }
+        context.request_repaint();
+    }
+}
+
+/// The answer for a list request a newer one replaced before it started:
+/// every request is answered once, and its generation is older than the
+/// window's, so its (empty) list is never shown.
+fn replaced_list_answer(id: u64, command: Command) -> Option<Event> {
+    match command {
+        Command::Filter { generation, .. } => Some(Event::Finished {
+            id,
+            outcome: Ok(Payload::Filter {
+                indices: Vec::new(),
+                generation,
+            }),
+        }),
+        _ => None,
+    }
+}
+
+/// The id the game list's requests are sent with: never an activity's (they
+/// count up from 1), so the list's own failure can be told from others'.
+pub(super) const LIST_REQUEST_ID: u64 = u64::MAX - 1;
 
 pub(super) struct Backend {
     queues: Arc<std::sync::Mutex<Queues>>,
+    list_lane: ListLane,
+    /// Answers for replaced list requests, from the window's side.
+    list_answers: Option<Sender<Event>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    list_worker: Option<std::thread::JoinHandle<()>>,
+    page_reads: super::page_reads::PageReads,
+    /// `None` when it could not be started: the queue then reads the pages.
+    page_reader: Option<std::thread::JoinHandle<()>>,
     wake: Sender<()>,
     /// Test seam: a raw request channel standing in for the worker, so a
     /// test can read the exact command the App sent. Never set in production.
@@ -698,6 +940,8 @@ pub(crate) fn name_this_worker(name: &std::ffi::CStr) {
 impl Drop for Backend {
     fn drop(&mut self) {
         super::installed_retry::RETRIER.close();
+        self.close_list_lane();
+        self.page_reads.close();
     }
 }
 
@@ -708,6 +952,15 @@ impl Drop for Backend {
 #[cfg(test)]
 impl Drop for Backend {
     fn drop(&mut self) {
+        self.close_list_lane();
+        self.page_reads.close();
+        for lane in [self.list_worker.take(), self.page_reader.take()] {
+            if let Some(lane) = lane
+                && !std::thread::panicking()
+            {
+                let _ = lane.join();
+            }
+        }
         let Some(worker) = self.worker.take() else {
             return;
         };
@@ -733,11 +986,35 @@ impl Drop for Backend {
     }
 }
 
+/// Runs `work` and contains a panic in it (a third-party decoder's, say) at
+/// the worker's edge.
+pub(super) fn contained(work: impl FnOnce() -> Result<Payload, String>) -> Result<Payload, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err("The background operation stopped unexpectedly.".into()))
+}
+
 impl Backend {
     pub fn start(context: eframe::egui::Context) -> Self {
         let (wake, tokens) = mpsc::channel::<()>();
         let (answers, rx) = mpsc::channel();
         let queues = Arc::new(std::sync::Mutex::new(Queues::default()));
+        let list_lane = ListLane::default();
+        let list_worker = {
+            let (lane, sent, repaint) = (Arc::clone(&list_lane), answers.clone(), context.clone());
+            std::thread::Builder::new()
+                .name("game-list".into())
+                .spawn_worker_thread(move || run_list_lane(lane, sent, repaint))
+                .ok()
+        };
+        let page_reads = super::page_reads::PageReads::default();
+        let page_reader = {
+            let (lane, sent, repaint) = (page_reads.clone(), answers.clone(), context.clone());
+            std::thread::Builder::new()
+                .name("page-reads".into())
+                .spawn_worker_thread(move || lane.run(sent, repaint))
+                .ok()
+        };
+        let list_answers = list_worker.is_some().then(|| answers.clone());
         let worker_queues = Arc::clone(&queues);
         // A retried installed-games refresh that ends wakes the window.
         let wake_window = context.clone();
@@ -757,32 +1034,17 @@ impl Backend {
                     break;
                 }
                 context.request_repaint();
+                // What the worker does and for how long: a page waiting for
+                // its answer waits for everything queued before it.
+                let label = command.label();
+                let began = std::time::Instant::now();
+                let behind = worker_queues
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .waiting();
                 // It can read for a long time and needs nothing the other commands
                 // change, so browsing and searching do not wait behind it.
-                if matches!(
-                    command,
-                    Command::ZipLooseScan { .. }
-                        | Command::LooseChecksums { .. }
-                        | Command::SaveLocalCopy { .. }
-                        | Command::UntiedSaveCheck { .. }
-                        | Command::CreateSaveSnapshot {
-                            off_queue: true,
-                            ..
-                        }
-                ) || matches!(
-                    &command,
-                    Command::CardRestore(job)
-                        if matches!(**job, super::card_restore::Job::Create { off_queue: true, .. })
-                ) || matches!(
-                    &command,
-                    // One Xbox game's backup reads the whole drive twice.
-                    Command::XboxSaves(job)
-                        if matches!(
-                            **job,
-                            super::xbox_saves::Job::MeasureGame { .. }
-                                | super::xbox_saves::Job::BackupGame { .. }
-                        )
-                ) {
+                if command.runs_beside_queue() {
                     let (sent, repaint) = (answers.clone(), context.clone());
                     let started = std::thread::Builder::new().spawn_worker_thread(move || {
                         let outcome =
@@ -807,6 +1069,10 @@ impl Backend {
                     execute(id, command, &answers)
                 }))
                 .unwrap_or_else(|_| Err("The background operation stopped unexpectedly.".into()));
+                log::debug!(
+                    "Background worker: {label} took {} ms ({behind} more waiting)",
+                    began.elapsed().as_millis()
+                );
                 if answers.send(Event::Finished { id, outcome }).is_err() {
                     break;
                 }
@@ -815,6 +1081,11 @@ impl Backend {
         });
         Self {
             queues,
+            list_lane,
+            list_answers,
+            list_worker,
+            page_reads,
+            page_reader,
             wake,
             raw: None,
             rx,
@@ -828,6 +1099,11 @@ impl Backend {
         let (wake, _) = mpsc::channel();
         Self {
             queues: Arc::new(std::sync::Mutex::new(Queues::default())),
+            list_lane: ListLane::default(),
+            list_answers: None,
+            list_worker: None,
+            page_reads: Default::default(),
+            page_reader: None,
             wake,
             raw: Some(requests),
             rx,
@@ -842,16 +1118,51 @@ impl Backend {
         let (_, rx) = mpsc::channel();
         Self {
             queues: Arc::new(std::sync::Mutex::new(Queues::default())),
+            list_lane: ListLane::default(),
+            list_answers: None,
+            list_worker: None,
+            page_reads: Default::default(),
+            page_reader: None,
             wake,
             raw: None,
             rx,
             worker: None,
         }
     }
+    /// Ends the game list's lane: a request still waiting is dropped and the
+    /// one running finishes on its own; nothing waits for it.
+    fn close_list_lane(&self) {
+        let (slot, ready) = &*self.list_lane;
+        let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.closed = true;
+        slot.waiting = None;
+        ready.notify_all();
+    }
+
     pub fn send(&self, id: u64, command: Command) -> Result<(), String> {
         const GONE: &str = "The background worker is unavailable. Close and reopen GUI v2; your games have not been changed.";
         if let Some(raw) = &self.raw {
             return raw.send((id, command)).map_err(|_| GONE.into());
+        }
+        if matches!(command, Command::Filter { .. })
+            && let Some(answers) = &self.list_answers
+        {
+            let (slot, ready) = &*self.list_lane;
+            let replaced = slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .replace((id, command));
+            ready.notify_one();
+            if let Some((old, command)) = replaced
+                && let Some(answer) = replaced_list_answer(old, command)
+            {
+                let _ = answers.send(answer);
+            }
+            return Ok(());
+        }
+        if self.page_reader.is_some() && command.is_page_read() {
+            self.page_reads.add(id, command);
+            return Ok(());
         }
         self.queues
             .lock()
@@ -889,7 +1200,11 @@ fn clear_unfinished_safety_copies(path: &std::path::Path) {
     });
 }
 
-fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload, String> {
+pub(super) fn execute(
+    id: u64,
+    command: Command,
+    answers: &Sender<Event>,
+) -> Result<Payload, String> {
     match command {
         Command::NativeRomm(work) => {
             super::native_workflows::native_romm::run(*work);
@@ -1019,6 +1334,9 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             super::missing_review::undoable_receipts(),
         )),
         Command::EnvironmentCheck => Ok(Payload::Environment(crate::gui_v2::environment::gather())),
+        Command::DatabaseFacts => Ok(Payload::DatabaseFacts(
+            crate::gui_v2::environment::DatabaseFacts::read(),
+        )),
         Command::LoadRommLibrary => Ok(Payload::RommLibrary(
             crate::gui_v2::romm_library::load_snapshot()?,
         )),
@@ -1100,7 +1418,13 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             // What RPCS3 has installed now, before the Library is read:
             // looked at off this thread and waited for a few seconds at most.
             super::installed_look::sync_installed_games(&path);
+            // The start-up catalogue check gets a short wait only; its later
+            // verdicts read the library again.
+            crate::dat_catalogue_picker::wait_for_startup_catalogue_check();
+            // Read before the list is: a verdict saved after this reloads.
+            let verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
             let mut library = load_library(&path)?;
+            library.catalogue_verdicts = verdicts;
             library.sources = sources;
             library.scan_warning = scan_warning;
             library.scan_note = scan_note;
@@ -1294,7 +1618,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             Ok(Payload::DuplicateApplied(Box::new(record)))
         }
         #[cfg(test)]
-        Command::Block(gate) => {
+        Command::Block(gate) | Command::PageBlock(gate) => {
             let (open, signal) = &*gate;
             let mut open = open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             while !*open {

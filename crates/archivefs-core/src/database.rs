@@ -86,6 +86,10 @@ mod unfinished_backups;
 pub use unfinished_backups::remove_unfinished_library_backups;
 mod library_platforms;
 pub mod library_titles;
+mod new_folder;
+#[cfg(test)]
+#[path = "database/new_folder_tests.rs"]
+mod new_folder_tests;
 mod newer_schema;
 #[cfg(test)]
 #[path = "database/newer_schema_tests.rs"]
@@ -110,6 +114,7 @@ pub use installed_games::{
     InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
 };
 pub use nested_scan::{NestedMountOutcome, NestedMountState};
+pub use new_folder::list_new_folder_at;
 mod cue_revalidation;
 pub(crate) mod organisation_paths;
 pub use cue_revalidation::{CueDiscCatalogue, CueDiscRevalidation};
@@ -4807,6 +4812,12 @@ fn busy_message(context: &str, error: &rusqlite::Error) -> Option<String> {
                  ({error})"
             )
         })
+}
+
+/// Whether `message` is the sentence of [`busy_message`]: another task is
+/// saving, and the same read works again in a moment.
+pub fn says_library_is_busy(message: &str) -> bool {
+    message.contains("your library is busy right now") || message.contains("database is locked")
 }
 
 fn db_error(context: &str, error: rusqlite::Error) -> ArchiveFsError {

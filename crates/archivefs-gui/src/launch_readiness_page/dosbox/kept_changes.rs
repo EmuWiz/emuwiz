@@ -69,18 +69,7 @@ pub(super) fn carry_out(
         KeptAction::RemoveUnfinished(path) => changes.remove_unfinished(path).map(freed),
         KeptAction::FinishRemoval(path) => changes.finish_removal(path).map(freed),
     };
-    outcome.unwrap_or_else(|reason| {
-        if reason.contains(archivefs_core::launch::dosbox_overlay::PARTLY_REMOVED) {
-            return format!(
-                "The removal did not finish: {}. You can finish it on this game's page.",
-                reason.trim_end_matches('.')
-            );
-        }
-        format!(
-            "That could not be done: {}. Nothing was deleted.",
-            reason.trim_end_matches('.')
-        )
-    })
+    outcome.unwrap_or_else(|reason| super::super::kept_disk::not_done(&reason))
 }
 
 /// One action being carried out.
