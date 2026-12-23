@@ -57,6 +57,7 @@ pub mod seal;
 pub mod sheet_text;
 pub mod writer_gate;
 
+pub use drive_number::{unproven_drive, with_numbers_now};
 pub use exact_resume::{
     ExactResumeError, ExactResumeExecution, ExactResumeInspection, ExactResumeOutcome,
     ExactResumeRefusal, ExactResumeResult, build_envelope, compute_plan_digest, exact_resume_state,

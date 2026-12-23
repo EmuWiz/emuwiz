@@ -87,7 +87,7 @@ pub(crate) fn take_numbers_now(transaction: &mut RenameTransaction) -> bool {
 }
 
 /// `transaction` as [`take_numbers_now`] would make it, for a look only.
-pub(crate) fn with_numbers_now(transaction: &RenameTransaction) -> Cow<'_, RenameTransaction> {
+pub fn with_numbers_now(transaction: &RenameTransaction) -> Cow<'_, RenameTransaction> {
     let numbers = DriveNumbers::of(transaction);
     if !numbers.changed() {
         return Cow::Borrowed(transaction);
@@ -107,6 +107,12 @@ pub(crate) fn only_number_differs(recorded: &ObjectIdentity, current: &ObjectIde
             },
             current,
         )
+}
+
+/// Why Undo leaves the file of `entry` where it is although only the drive's
+/// number differs, for a look at a transaction from [`with_numbers_now`].
+pub fn unproven_drive(entry: &TransactionEntry) -> Option<&'static str> {
+    (is_move(entry) && seems_only_renumbered(entry)).then_some(UNPROVEN)
 }
 
 /// As [`only_number_differs`] for the file at its new place, from metadata.

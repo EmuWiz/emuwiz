@@ -2523,7 +2523,8 @@ thread_local! {
 ///   after resolving the folders that exist now (no symlink escape);
 /// * every file the transaction moved is still the very same file (device
 ///   and inode as journalled), so a different drive mounted at the same
-///   place, or a replaced folder, is refused.
+///   place, or a replaced folder, is refused. A drive that is proven to be
+///   the same one may have another number since a restart.
 pub(crate) fn recorded_organisation_root(
     transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
 ) -> Result<PathBuf, &'static str> {
@@ -2561,6 +2562,7 @@ pub(crate) fn recorded_organisation_root(
         return Err("the recorded folder is missing or is now reached through a link");
     }
     let mut proven = 0;
+    let transaction = &*archivefs_core::dat::rename_apply::with_numbers_now(transaction);
     for entry in &transaction.entries {
         for path in [&entry.source_path, &entry.destination_path] {
             if !plain(path) || !path.starts_with(&root) || path == &root {
@@ -2576,6 +2578,11 @@ pub(crate) fn recorded_organisation_root(
                     && now.ino() == entry.identity.ino
                     && now.dev() == entry.identity.dev
             });
+            if !same_file
+                && let Some(reason) = archivefs_core::dat::rename_apply::unproven_drive(entry)
+            {
+                return Err(reason);
+            }
             if !same_file {
                 return Err(
                     "a moved file is no longer the same file (the drive or folder has changed)",

@@ -897,6 +897,87 @@ fn a_changed_output_is_a_visible_blocker_with_a_plain_reason() {
     ));
 }
 
+/// `entry` as recorded when its drive had another number, with the record of
+/// its game folder that proves the drive if the filesystem has an identity.
+fn under_another_number(directory: &Path, entry: &mut TransactionEntry) -> bool {
+    use archivefs_core::catalogue_health::SourceRootBinding;
+    let now = SourceRootBinding::inspect(directory).unwrap();
+    let mut then = now.clone();
+    then.device += 1;
+    entry.identity.dev += 1;
+    let folder = serde_json::json!({
+        "folder": 1, "root": directory, "root_identity": then,
+        "relative": [], "absolute": [],
+    });
+    entry.unknown.insert(
+        "organisation_catalogue_v1".into(),
+        serde_json::json!({
+            "database": directory.join("library.sqlite3"), "device": 1, "inode": 1,
+            "archive": 1, "old": folder, "new": folder,
+            "projections": [], "fingerprint": false,
+        }),
+    );
+    now.same_storage(&then)
+}
+
+#[test]
+fn a_new_drive_number_leaves_undo_on_offer_and_an_unproven_one_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, destination, mut entry) = real_output(dir.path());
+    let mut unproven = entry.clone();
+    unproven.identity.dev += 1;
+    let proven = under_another_number(dir.path(), &mut entry);
+    let preview = |entry: &TransactionEntry| {
+        check_undo_safety(&entry_of(
+            &tx("t", TransactionState::Applied, vec![entry.clone()]),
+            Source::CanonicalOrganisation,
+        ))
+    };
+    // A filesystem without an identity of its own proves nothing.
+    assert_eq!(preview(&entry).safe(), proven);
+    let refused = preview(&unproven);
+    assert!(!refused.safe());
+    assert_eq!(
+        refused.unavailable_because().as_deref(),
+        Some("Undo is unavailable because EmuWiz cannot prove that this is the same drive.")
+    );
+    assert!(refused.blockers[0].describe().contains("rename it again"));
+    // Another file at the place is still a changed one, whatever the number.
+    std::fs::write(&destination, b"edited after the rename, longer").unwrap();
+    for entry in [&entry, &unproven] {
+        assert!(matches!(
+            preview(entry).blockers[0],
+            Blocker::OutputChanged(_)
+        ));
+    }
+}
+
+/// A whole batch: every file of the drive goes by the one proven folder.
+#[test]
+fn a_batch_under_a_new_drive_number_leaves_undo_on_offer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut proven = false;
+    let entries: Vec<_> = (0..3)
+        .map(|n| {
+            let folder = dir.path().join(n.to_string());
+            std::fs::create_dir(&folder).unwrap();
+            let (_, _, mut entry) = real_output(&folder);
+            if n == 0 {
+                proven = under_another_number(dir.path(), &mut entry);
+            } else {
+                entry.identity.dev += 1;
+            }
+            entry
+        })
+        .collect();
+    let preview = check_undo_safety(&entry_of(
+        &tx("t", TransactionState::Applied, entries),
+        Source::CanonicalOrganisation,
+    ));
+    assert_eq!(preview.checked, 3);
+    assert_eq!(preview.safe(), proven, "{:?}", preview.blockers);
+}
+
 #[test]
 fn an_occupied_original_path_blocks_the_preview() {
     let dir = tempfile::tempdir().unwrap();

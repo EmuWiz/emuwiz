@@ -62,7 +62,7 @@ pub(crate) fn own_filesystem_id(device: u64, id: &[u8]) -> bool {
 impl SourceRootBinding {
     /// The same filesystem and folder. A disk's device number may change with a
     /// restart; its own identity does not.
-    pub(crate) fn same_storage(&self, other: &Self) -> bool {
+    pub fn same_storage(&self, other: &Self) -> bool {
         self == other
             || (own_filesystem_id(self.device, &self.filesystem_id)
                 && own_filesystem_id(other.device, &other.filesystem_id)
