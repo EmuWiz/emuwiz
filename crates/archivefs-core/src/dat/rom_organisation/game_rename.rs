@@ -315,6 +315,11 @@ pub struct RetroArchSaveLocations {
     /// Configured folders that could not be examined reliably. Any entry
     /// refuses the rename: saves there could not be ruled out.
     pub uncheckable: Vec<String>,
+    /// Configured save or state folders whose drive is away (a folder under
+    /// /mnt, /media or /run/media that is not there or does not answer, or
+    /// one on a drive the system table lists that is not mounted now). Any
+    /// entry refuses the rename: the saves there would lose their game.
+    pub unavailable: Vec<UnavailableSaveFolder>,
     /// RetroArch was running when this was read: it may be playing the game
     /// and write its save under the old name, so saves are not renamed then.
     pub retroarch_running: bool,
@@ -324,6 +329,149 @@ pub struct RetroArchSaveLocations {
     /// A RetroArch profile may write a game's first battery save beside the
     /// game (see [`first_save_lands_beside`]).
     pub first_save_beside: bool,
+}
+
+/// A configured save folder whose drive is away, and where it is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnavailableSaveFolder {
+    pub folder: PathBuf,
+    /// The setting and the settings file that name it.
+    pub setting: String,
+}
+
+impl UnavailableSaveFolder {
+    /// Once per rename: what is wrong, that nothing changed, and the way on
+    /// for a person who no longer has that drive.
+    pub fn refusal(&self) -> String {
+        format!(
+            "Your save folder {} is not available (is its drive connected?). Nothing was renamed, so your saves stay with their games. Connect it and try again. If that drive is gone for good, change the save folder in RetroArch ({}).",
+            self.folder.display(),
+            self.setting
+        )
+    }
+}
+
+/// The drives this computer knows: the mount points the system table
+/// (/etc/fstab) lists and those mounted now. Read from local files only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SaveDriveView {
+    pub listed: Vec<PathBuf>,
+    pub mounted: Vec<PathBuf>,
+}
+
+impl SaveDriveView {
+    pub fn read() -> Self {
+        fn unescape(field: &str) -> PathBuf {
+            PathBuf::from(field.replace("\\040", " ").replace("\\011", "\t"))
+        }
+        let listed = std::fs::read_to_string("/etc/fstab")
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .filter_map(|line| line.split_whitespace().nth(1))
+            .filter(|point| point.starts_with('/'))
+            .map(unescape)
+            .collect();
+        let mounted = std::fs::read_to_string("/proc/self/mountinfo")
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(4))
+            .map(unescape)
+            .collect();
+        Self { listed, mounted }
+    }
+
+    /// A drive the table lists, holding `path`, that is not mounted now.
+    fn listed_but_away(&self, path: &Path) -> Option<&Path> {
+        self.listed
+            .iter()
+            .filter(|point| point.as_path() != Path::new("/"))
+            .filter(|point| path.starts_with(point))
+            .find(|point| !self.mounted.contains(point))
+            .map(PathBuf::as_path)
+    }
+
+    /// Whether a configured save folder with this status is on a drive that
+    /// is away. A folder on this computer's own disk that was never created
+    /// is not: RetroArch then writes beside the game.
+    pub fn drive_away(
+        &self,
+        path: &Path,
+        status: crate::emulator_environment::retroarch::SaveDirectoryStatus,
+    ) -> bool {
+        use crate::emulator_environment::retroarch::SaveDirectoryStatus as S;
+        let removable = ["/mnt", "/media", "/run/media"]
+            .iter()
+            .any(|root| path.starts_with(root));
+        match status {
+            S::Missing | S::NotADirectory | S::Uncheckable => {
+                removable || self.listed_but_away(path).is_some()
+            }
+            // An empty folder where a listed drive is not mounted.
+            S::Usable | S::NotWritable => self.listed_but_away(path).is_some(),
+            S::Symlink => false,
+        }
+    }
+}
+
+/// The host filesystem, with every look at a path that is not on this
+/// computer's own disks bounded (a drive that does not answer is reported
+/// as an error after the deadline, never waited on).
+struct BoundedLookFilesystem {
+    prober: crate::source_availability::SourceProber,
+}
+
+impl crate::emulator_environment::ReadOnlyHostFilesystem for BoundedLookFilesystem {
+    fn probe(&self, path: &Path) -> crate::emulator_environment::FsProbe {
+        use crate::emulator_environment::FsProbe;
+        use crate::source_availability::{Bounded, FileKind};
+        match self.prober.stat_bounded(path, false) {
+            Bounded::Answered(facts) => match facts.kind {
+                FileKind::File => FsProbe::PresentFile,
+                FileKind::Folder => FsProbe::PresentDirectory,
+                FileKind::Link => FsProbe::Symlink,
+                FileKind::Other => FsProbe::WrongType,
+            },
+            Bounded::Absent => FsProbe::Missing,
+            _ => FsProbe::IoError,
+        }
+    }
+    fn directory_writable(&self, path: &Path) -> Option<bool> {
+        crate::emulator_environment::HostReadOnlyFilesystem.directory_writable(path)
+    }
+    fn size_no_follow(&self, path: &Path) -> Option<u64> {
+        crate::emulator_environment::HostReadOnlyFilesystem.size_no_follow(path)
+    }
+    fn probe_executable(&self, path: &Path) -> crate::emulator_environment::ExecutableProbe {
+        crate::emulator_environment::HostReadOnlyFilesystem.probe_executable(path)
+    }
+    fn resolve_executable(&self, path: &Path) -> Option<PathBuf> {
+        crate::emulator_environment::HostReadOnlyFilesystem.resolve_executable(path)
+    }
+    fn probe_firmware_candidate(&self, path: &Path) -> crate::emulator_environment::FsProbe {
+        crate::emulator_environment::HostReadOnlyFilesystem.probe_firmware_candidate(path)
+    }
+    fn read_bounded(
+        &self,
+        path: &Path,
+        max_bytes: usize,
+    ) -> crate::emulator_environment::BoundedReadResult {
+        crate::emulator_environment::HostReadOnlyFilesystem.read_bounded(path, max_bytes)
+    }
+    fn executable_header(&self, path: &Path) -> crate::emulator_environment::BoundedReadResult {
+        crate::emulator_environment::HostReadOnlyFilesystem.executable_header(path)
+    }
+    fn list_dir_bounded(
+        &self,
+        path: &Path,
+        max_entries: usize,
+    ) -> crate::emulator_environment::BoundedListResult {
+        crate::emulator_environment::HostReadOnlyFilesystem.list_dir_bounded(path, max_entries)
+    }
+    fn probe_regular_file_executable_bit(&self, path: &Path) -> Option<bool> {
+        crate::emulator_environment::HostReadOnlyFilesystem.probe_regular_file_executable_bit(path)
+    }
 }
 
 impl RetroArchSaveLocations {
@@ -346,11 +494,22 @@ impl RetroArchSaveLocations {
     pub fn discover_in(
         environment: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
     ) -> Self {
-        use crate::emulator_environment::HostReadOnlyFilesystem;
+        Self::discover_with_drives(environment, &SaveDriveView::read())
+    }
+
+    /// [`Self::discover_in`] with a given view of the drives (tests use a
+    /// made-up table, never the real one).
+    pub fn discover_with_drives(
+        environment: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
+        drives: &SaveDriveView,
+    ) -> Self {
         use crate::emulator_environment::retroarch::{
             SaveDirectoryStatus, discover_retroarch_environment,
         };
-        let report = match discover_retroarch_environment(&HostReadOnlyFilesystem, environment) {
+        let filesystem = BoundedLookFilesystem {
+            prober: crate::source_availability::SourceProber::live(),
+        };
+        let report = match discover_retroarch_environment(&filesystem, environment) {
             Ok(report) => report,
             Err(error) => {
                 return Self {
@@ -386,6 +545,27 @@ impl RetroArchSaveLocations {
             .iter()
             .flat_map(|profile| &profile.save_directories)
         {
+            // A folder whose drive is away: the saves there would lose
+            // their game, so the rename waits for it.
+            if let Some(directory) = &finding.directory
+                && drives.drive_away(Path::new(&directory.display), finding.status)
+            {
+                let folder = PathBuf::from(&directory.display);
+                if !locations
+                    .unavailable
+                    .iter()
+                    .any(|known| known.folder == folder)
+                {
+                    locations.unavailable.push(UnavailableSaveFolder {
+                        folder,
+                        setting: format!(
+                            "{} in {}",
+                            finding.config_key, finding.settings_file.display
+                        ),
+                    });
+                }
+                continue;
+            }
             match (&finding.directory, finding.status) {
                 // Nothing there: RetroArch writes beside the game instead.
                 (Some(_), SaveDirectoryStatus::Missing | SaveDirectoryStatus::NotADirectory) => {}
@@ -2777,6 +2957,9 @@ pub(crate) fn find_retroarch_saves_with(
     locations: &RetroArchSaveLocations,
     index: &mut SaveSearchIndex,
 ) -> Result<Vec<PathBuf>, String> {
+    if let Some(away) = locations.unavailable.first() {
+        return Err(away.refusal());
+    }
     if let Some(folder) = locations.uncheckable.first() {
         return Err(format!(
             "RetroArch's save setting {folder} could not be checked, so saves for this game cannot be ruled out. Nothing was changed."

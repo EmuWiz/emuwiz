@@ -4940,3 +4940,79 @@ fn a_held_7z_is_told_undo_stays_available_not_to_rename_it() {
     assert!(why.contains("Undo stays available"), "{why}");
     assert!(!why.contains("rename the game again"), "{why}");
 }
+
+/// Owner rule (ORACLE 2026-12-23): a configured save folder whose drive is
+/// away refuses the rename, with where it is set; one on this computer's own
+/// disk that was never created does not. Made-up drive tables only.
+#[test]
+fn a_save_folder_on_a_drive_that_is_away_refuses_the_rename() {
+    use super::game_rename::SaveDriveView;
+    // Missing under /mnt: the drive is away.
+    let (_home, env) =
+        retroarch_home("savefile_directory = \"/mnt/emuwiz-made-up-drive-not-there/saves\"\n");
+    let found = RetroArchSaveLocations::discover_with_drives(&env, &SaveDriveView::default());
+    assert_eq!(found.unavailable.len(), 1, "{found:?}");
+    let why = super::game_rename::find_retroarch_saves(Path::new("/games/Zelda.nes"), &found)
+        .unwrap_err();
+    assert!(
+        why.contains("Your save folder /mnt/emuwiz-made-up-drive-not-there/saves is not available (is its drive connected?)")
+            && why.contains("Nothing was renamed")
+            && why.contains("savefile_directory in "),
+        "{why}"
+    );
+
+    // A drive the (made-up) table lists that is not mounted: its empty
+    // mount point folder, and a folder missing below it, are both away.
+    let (home, env) = retroarch_home(
+        "savefile_directory = \"~/drive\"\nsavestate_directory = \"~/drive/states\"\n",
+    );
+    let drive = home.path().join("drive");
+    std::fs::create_dir_all(&drive).unwrap();
+    let table = SaveDriveView {
+        listed: vec![PathBuf::from("/"), drive.clone()],
+        mounted: vec![PathBuf::from("/")],
+    };
+    let found = RetroArchSaveLocations::discover_with_drives(&env, &table);
+    let away: Vec<_> = found.unavailable.iter().map(|u| u.folder.clone()).collect();
+    assert_eq!(away, vec![drive.clone(), drive.join("states")], "{found:?}");
+    // Mounted now: an ordinary folder again.
+    let mounted = SaveDriveView {
+        mounted: vec![PathBuf::from("/"), drive.clone()],
+        ..table
+    };
+    let found = RetroArchSaveLocations::discover_with_drives(&env, &mounted);
+    assert!(found.unavailable.is_empty(), "{found:?}");
+    assert_eq!(found.directories, vec![drive.clone()]);
+
+    // Never created on this computer's own disk: nothing there, no refusal.
+    let (_home, env) = retroarch_home("savefile_directory = \"~/never-made\"\n");
+    let found = RetroArchSaveLocations::discover_with_drives(&env, &SaveDriveView::default());
+    assert!(
+        found.unavailable.is_empty() && found.uncheckable.is_empty(),
+        "{found:?}"
+    );
+}
+
+/// A Bulk Rename with a save folder whose drive is away renames none of the
+/// games whose saves could be there (with RetroArch's one save folder, that
+/// is every game), each with the reason; nothing moves.
+#[test]
+fn a_bulk_rename_with_a_save_drive_away_renames_nothing() {
+    let lib = Lib::new("Zelda.nes", Some("nes"));
+    let locations = RetroArchSaveLocations {
+        unavailable: vec![super::game_rename::UnavailableSaveFolder {
+            folder: PathBuf::from("/mnt/made-up/saves"),
+            setting: "savefile_directory in /made-up/retroarch.cfg".into(),
+        }],
+        ..Default::default()
+    };
+    let error = preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &locations)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        error.contains("is not available (is its drive connected?)"),
+        "{error}"
+    );
+    assert!(lib.game.exists());
+    assert!(!lib.root.join("nes").join("Zelda (USA).nes").exists());
+}
