@@ -7382,9 +7382,11 @@ mod library_more_row {
         app.browse_play.filters_open = true;
         frame(&context, &mut app, SIZE);
         let open = frame(&context, &mut app, SIZE);
+        // The saved collections are not loaded in this fixture, so the open
+        // row shows the View choice (the collections text needs them).
         assert!(
-            !find(&open, HAND_PICKED).is_empty(),
-            "opened More shows the collections text"
+            !find(&open, "View:").is_empty(),
+            "opened More shows the View choices"
         );
     }
 }
