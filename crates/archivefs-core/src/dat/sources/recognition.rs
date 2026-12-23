@@ -11,6 +11,7 @@
 //! It assigns systems only; it never enables a catalogue, reads a game file,
 //! starts a scan or verification, or touches saved match records.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use super::config::{
@@ -19,8 +20,8 @@ use super::config::{
 };
 use super::validation::observation_text;
 use super::{
-    DatHealthState, DatSourceEntry, DatSourceKind, DatSourceRegistry, PlatformProvenance,
-    RecognitionReceipt,
+    DatHealthState, DatSourceEntry, DatSourceKind, DatSourceRegistry, ListChange,
+    PlatformProvenance, RecognitionReceipt, RecordedDatHeader,
 };
 use crate::dat::catalogue_recognition::{CatalogueRecognition, recognise_catalogue, same_platform};
 use crate::dat::model::DatEcosystem;
@@ -100,6 +101,18 @@ pub struct RecognitionRow {
 /// Recognition for one catalogue from its last validation, without reading
 /// the catalogue again (only its size and modification time are looked at).
 pub fn recognition_state(entry: &DatSourceEntry) -> RecognitionState {
+    state_with(
+        entry,
+        |header| observation_text(&entry.path).as_deref() == Some(header.observed.as_str()),
+        |header| recognise_catalogue(header.name.as_deref(), header.ecosystem),
+    )
+}
+
+fn state_with(
+    entry: &DatSourceEntry,
+    unchanged: impl FnOnce(&RecordedDatHeader) -> bool,
+    recognise: impl FnOnce(&RecordedDatHeader) -> CatalogueRecognition,
+) -> RecognitionState {
     if entry.kind == DatSourceKind::Folder {
         return RecognitionState::Folder;
     }
@@ -112,13 +125,91 @@ pub fn recognition_state(entry: &DatSourceEntry) -> RecognitionState {
     let Some(header) = entry.health.current_header() else {
         return RecognitionState::NotChecked;
     };
-    if observation_text(&entry.path).as_deref() != Some(header.observed.as_str()) {
+    if !unchanged(header) {
         return RecognitionState::Changed;
     }
-    RecognitionState::Recognised(recognise_catalogue(
-        header.name.as_deref(),
-        header.ecosystem,
-    ))
+    RecognitionState::Recognised(recognise(header))
+}
+
+/// What is known of a catalogue file, looked at elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileNow {
+    /// Its size, and its time in seconds and nanoseconds.
+    Seen(u64, Option<(i64, u32)>),
+    /// It is gone or cannot be read.
+    Gone,
+    /// Nobody has looked yet: what its last check recorded still stands.
+    NotLookedAt,
+}
+
+/// Everything a page shows of the recognition, from one pass over the list.
+#[derive(Debug, Clone, Default)]
+pub struct Recognition {
+    /// As [`recognition_rows`].
+    pub rows: Vec<RecognitionRow>,
+    /// As [`safe_matches`].
+    pub safe: Vec<SafeMatch>,
+}
+
+/// [`recognition_rows`] and [`safe_matches`] for a list that is shown again
+/// and again: asks no drive, and works out each header name only once.
+#[derive(Debug, Default)]
+pub struct Recogniser {
+    known: HashMap<Option<String>, Vec<(Option<DatEcosystem>, CatalogueRecognition)>>,
+}
+
+impl Recogniser {
+    /// More header names than any list has; then it starts again.
+    const KEPT: usize = 50_000;
+
+    pub fn recognise(
+        &mut self,
+        registry: &DatSourceRegistry,
+        file_now: impl Fn(&DatSourceEntry) -> FileNow,
+    ) -> Recognition {
+        if self.known.len() > Self::KEPT {
+            self.known.clear();
+        }
+        let mut found = Recognition::default();
+        for entry in registry.entries() {
+            let state = state_with(
+                entry,
+                |header| match file_now(entry) {
+                    FileNow::NotLookedAt => true,
+                    FileNow::Gone => false,
+                    FileNow::Seen(size, modified) => {
+                        super::observation_of(
+                            Some(size),
+                            modified.map(|(seconds, _)| seconds),
+                            modified.map(|(_, nanos)| nanos),
+                        )
+                        .as_deref()
+                            == Some(header.observed.as_str())
+                    }
+                },
+                |header| self.recognised(header),
+            );
+            found.safe.extend(safe_match(entry, &state));
+            found.rows.push(row(entry, state));
+        }
+        sort_rows(&mut found.rows);
+        sort_matches(&mut found.safe);
+        found
+    }
+
+    fn recognised(&mut self, header: &RecordedDatHeader) -> CatalogueRecognition {
+        if let Some(known) = self.known.get(&header.name)
+            && let Some((_, recognition)) = known.iter().find(|(of, _)| *of == header.ecosystem)
+        {
+            return recognition.clone();
+        }
+        let recognition = recognise_catalogue(header.name.as_deref(), header.ecosystem);
+        self.known
+            .entry(header.name.clone())
+            .or_default()
+            .push((header.ecosystem, recognition.clone()));
+        recognition
+    }
 }
 
 /// Whether the entry's system was applied from a recognised match, not
@@ -195,36 +286,41 @@ pub fn recognition_rows(registry: &DatSourceRegistry) -> Vec<RecognitionRow> {
     let mut rows: Vec<RecognitionRow> = registry
         .entries()
         .iter()
-        .map(|entry| {
-            let state = recognition_state(entry);
-            RecognitionRow {
-                source_id: entry.id.clone(),
-                display_name: entry.display_name.clone(),
-                path: entry.path.clone(),
-                enabled: entry.enabled,
-                header_name: matches!(state, RecognitionState::Recognised(_))
-                    .then(|| entry.health.current_header()?.name.clone())
-                    .flatten(),
-                assigned: entry.platform_display(),
-                assigned_by_recognition: assigned_by_recognition(entry),
-                origin: entry.platform_provenance(),
-                group: group(entry, &state),
-                no_checksums: entry.health.comparable_checksums == Some(false)
-                    && !matches!(
-                        entry.health.current_header().and_then(|h| h.ecosystem),
-                        Some(DatEcosystem::MAMEArcade | DatEcosystem::FBNeo)
-                    ),
-                state,
-            }
-        })
+        .map(|entry| row(entry, recognition_state(entry)))
         .collect();
+    sort_rows(&mut rows);
+    rows
+}
+
+fn row(entry: &DatSourceEntry, state: RecognitionState) -> RecognitionRow {
+    RecognitionRow {
+        source_id: entry.id.clone(),
+        display_name: entry.display_name.clone(),
+        path: entry.path.clone(),
+        enabled: entry.enabled,
+        header_name: matches!(state, RecognitionState::Recognised(_))
+            .then(|| entry.health.current_header()?.name.clone())
+            .flatten(),
+        assigned: entry.platform_display(),
+        assigned_by_recognition: assigned_by_recognition(entry),
+        origin: entry.platform_provenance(),
+        group: group(entry, &state),
+        no_checksums: entry.health.comparable_checksums == Some(false)
+            && !matches!(
+                entry.health.current_header().and_then(|h| h.ecosystem),
+                Some(DatEcosystem::MAMEArcade | DatEcosystem::FBNeo)
+            ),
+        state,
+    }
+}
+
+fn sort_rows(rows: &mut [RecognitionRow]) {
     rows.sort_by(|a, b| {
         a.group
             .cmp(&b.group)
             .then_with(|| a.display_name.cmp(&b.display_name))
             .then_with(|| a.source_id.cmp(&b.source_id))
     });
-    rows
 }
 
 /// What a registered catalogue does for the library now, for a page to say.
@@ -284,13 +380,21 @@ pub struct SafeMatch {
 /// The safe matches in `registry`: enabled file catalogues with no system
 /// set, whose current header is an ordinary game list for one system.
 pub fn safe_matches(registry: &DatSourceRegistry) -> Vec<SafeMatch> {
-    let mut matches: Vec<SafeMatch> = registry.entries().iter().filter_map(safe_match).collect();
+    let mut matches: Vec<SafeMatch> = registry
+        .entries()
+        .iter()
+        .filter_map(|entry| safe_match(entry, &recognition_state(entry)))
+        .collect();
+    sort_matches(&mut matches);
+    matches
+}
+
+fn sort_matches(matches: &mut [SafeMatch]) {
     matches.sort_by(|a, b| {
         a.display_name
             .cmp(&b.display_name)
             .then_with(|| a.source_id.cmp(&b.source_id))
     });
-    matches
 }
 
 /// Sets the system of every safe match in the saved settings without anybody
@@ -310,7 +414,7 @@ pub fn apply_automatic_matches(config_path: &Path) -> Result<Option<AppliedMatch
         .iter()
         // Cheapest first: an assigned catalogue's file is not looked at.
         .filter(|entry| entry.platform.is_none() && !entry.automatic_system_declined)
-        .filter_map(safe_match)
+        .filter_map(|entry| safe_match(entry, &recognition_state(entry)))
         .collect();
     if matches.is_empty() {
         return Ok(None);
@@ -319,12 +423,57 @@ pub fn apply_automatic_matches(config_path: &Path) -> Result<Option<AppliedMatch
     apply_safe_matches(config_path, &revision, &registry, &matches).map(Some)
 }
 
-fn safe_match(entry: &DatSourceEntry) -> Option<SafeMatch> {
-    let state = recognition_state(entry);
-    if group(entry, &state) != RecognitionGroup::SafeMatch {
+/// Sets the system of one catalogue that has just proved itself on a game of
+/// `platform`, as recognised by EmuWiz and with the same Undo. `None`, writing
+/// nothing, when it has a system, when the person undid or cleared one, or
+/// when its header does not make `platform` certain. A save by someone else in
+/// between is read again, never overwritten.
+pub fn apply_automatic_match_for(
+    config_path: &Path,
+    source_id: &str,
+    platform: &str,
+) -> Result<Option<ListChange>, ApplyRefusal> {
+    let mut tries = 5;
+    loop {
+        let (config, before) = load_dat_sources_config_with_revision(config_path)
+            .map_err(|error| ApplyRefusal::Settings(DatSourcesSaveError::Failed(error)))?;
+        let (registry, _) = DatSourceRegistry::from_config(&config);
+        let Some(found) = registry
+            .get(source_id)
+            .filter(|entry| entry.platform.is_none() && !entry.automatic_system_declined)
+            .and_then(|entry| safe_match(entry, &recognition_state(entry)))
+            .filter(|found| same_platform(found.platform, platform))
+        else {
+            return Ok(None);
+        };
+        match apply_safe_matches(config_path, &before, &registry, &[found]) {
+            Ok(applied) => {
+                return Ok(Some(ListChange {
+                    before,
+                    after: applied.revision,
+                    added: Vec::new(),
+                    taken_out: None,
+                    recognised: applied
+                        .registry
+                        .get(source_id)
+                        .cloned()
+                        .into_iter()
+                        .collect(),
+                }));
+            }
+            Err(ApplyRefusal::Settings(DatSourcesSaveError::ChangedElsewhere)) if tries > 1 => {
+                tries -= 1;
+            }
+            Err(refusal) => return Err(refusal),
+        }
+    }
+}
+
+fn safe_match(entry: &DatSourceEntry, state: &RecognitionState) -> Option<SafeMatch> {
+    if group(entry, state) != RecognitionGroup::SafeMatch {
         return None;
     }
-    let RecognitionState::Recognised(CatalogueRecognition::Games { platform }) = state else {
+    let RecognitionState::Recognised(CatalogueRecognition::Games { platform }) = *state else {
         return None;
     };
     let header = entry.health.current_header()?;
@@ -432,7 +581,8 @@ pub fn apply_safe_matches(
         }
         // Recomputed from the checked record, including a fresh look at the
         // file's size and modification time.
-        if safe_match(checked_entry).as_ref() != Some(item) {
+        let state = recognition_state(checked_entry);
+        if safe_match(checked_entry, &state).as_ref() != Some(item) {
             return Err(stale("changed after it was checked"));
         }
     }

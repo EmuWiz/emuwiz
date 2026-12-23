@@ -241,7 +241,7 @@ impl ArchiveFsApp {
                     LoadState::Loading { previous, .. } => previous.as_deref(),
                     LoadState::Error(_) => None,
                 };
-                built = self.build_launch_readiness_input(live);
+                built = self.build_shown_launch_readiness_input(live);
                 &built
             }
         };

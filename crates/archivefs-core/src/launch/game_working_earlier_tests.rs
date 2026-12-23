@@ -780,3 +780,46 @@ fn set_moved(entry: &Path, unix_seconds: u64) {
     record.moved_unix_seconds = unix_seconds;
     fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
 }
+
+type Happens = Box<dyn FnOnce(&Path)>;
+
+thread_local! {
+    static SECOND_LOOK: std::cell::RefCell<Option<Happens>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Called by `move_aside` just before it lists the files again.
+pub(super) fn before_second_look(folder: &Path) {
+    if let Some(happens) = SECOND_LOOK.with(|slot| slot.borrow_mut().take()) {
+        happens(folder);
+    }
+}
+
+#[test]
+fn a_file_added_while_waiting_stops_the_move_and_nothing_is_changed() {
+    let _serial = staging_serial();
+    let game = game(&[0x72; 4096]);
+    let kept = game.played(b"first");
+    SECOND_LOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|folder: &Path| {
+            fs::write(folder.join("added.sav"), b"late").unwrap();
+        }));
+    });
+
+    let refused = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap_err();
+
+    assert!(refused.contains("changed while"), "{refused}");
+    assert_eq!(fs::read(&kept.disk).unwrap(), b"first");
+    assert_eq!(fs::read(kept.folder.join("added.sav")).unwrap(), b"late");
+    let key = kept.folder.file_name().unwrap().to_str().unwrap();
+    assert!(earlier(&game.root, key).is_empty());
+    // The next try moves both, and records both.
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    assert!(
+        aside
+            .record
+            .files
+            .iter()
+            .any(|file| file.path == Path::new("added.sav"))
+    );
+}

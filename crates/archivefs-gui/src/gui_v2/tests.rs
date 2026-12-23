@@ -196,6 +196,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         history_view: Default::default(),
         discovery_import_history: Default::default(),
         database_recovery: Default::default(),
+        kept_cheat_files: Default::default(),
         duckstation_history: Default::default(),
         retroarch_cheat_history: Default::default(),
         title_history: Default::default(),
@@ -12410,6 +12411,7 @@ mod duckstation_profile_resolution {
         DuckStationResolutionView {
             mode: EmulatorSelectionMode::Auto,
             selection_note: None,
+            choice_unreadable: false,
             outcome,
         }
     }
@@ -12558,6 +12560,7 @@ mod ppsspp_profile_resolution {
         ResolutionView {
             mode: EmulatorSelectionMode::Auto,
             selection_note: None,
+            choice_unreadable: false,
             outcome: ResolutionOutcome::NoInstallation {
                 assessments: Vec::new(),
             },

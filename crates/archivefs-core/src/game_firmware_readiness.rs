@@ -465,7 +465,9 @@ fn project_state(
 
     match candidate_firmware {
         FirmwareReadiness::Missing => GameFirmwareState::Missing,
-        FirmwareReadiness::PresentUnverified => GameFirmwareState::PresentUnverified,
+        FirmwareReadiness::PresentUnverified | FirmwareReadiness::EmulatorChooses => {
+            GameFirmwareState::PresentUnverified
+        }
         FirmwareReadiness::Unknown if !accepted.is_empty() => GameFirmwareState::PresentUnverified,
         // `Verified` returned above; kept here so the match stays exhaustive.
         FirmwareReadiness::Unknown
