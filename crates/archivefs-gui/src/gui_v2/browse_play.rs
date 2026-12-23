@@ -197,6 +197,9 @@ pub(super) struct BrowsePlayState {
     library_token: std::sync::Weak<super::library::Library>,
     /// The shelf starts from the top again when the search or system changes.
     reset_scroll: bool,
+    /// The games shown before a reload nobody asked for: the shelf stays
+    /// where it was if the new list holds the same games, in the same order.
+    place: Option<Vec<i64>>,
     /// Plain-language reason some covers are missing, taken from the covers
     /// drawn last frame, so it is said once instead of on every card.
     cover_note: Option<String>,
@@ -1013,7 +1016,16 @@ impl App {
                     && old.5.map(|(id, _, sort)| (id, sort))
                         == key.5.map(|(id, _, sort)| (id, sort))
             });
-            self.browse_play.reset_scroll |= !only_members_changed;
+            // Only the library was read again (same search, system and
+            // filters): keep the place until the new list says otherwise.
+            let only_library_changed = self.browse_play.place.is_some()
+                && self.browse_play.key.as_ref().is_some_and(|old| {
+                    (&old.0, &old.1, old.2, old.3, old.5) == (&key.0, &key.1, key.2, key.3, key.5)
+                });
+            if !only_library_changed {
+                self.browse_play.place = None;
+            }
+            self.browse_play.reset_scroll |= !only_members_changed && !only_library_changed;
             if self
                 .browse_play
                 .key
@@ -1033,12 +1045,14 @@ impl App {
                     &self.filter,
                     self.collections.sort,
                 ));
+                self.browse_play_check_place();
                 // Classic shares the filter and reads the worker's list.
                 if !only_members_changed && self.library.games.len() > IMMEDIATE_FILTER_LIMIT {
                     self.change_filter();
                 }
             } else if self.library.games.len() <= IMMEDIATE_FILTER_LIMIT {
                 self.browse_play.indices = Arc::new(self.library.filter(&self.filter));
+                self.browse_play_check_place();
             } else {
                 self.browse_play.indices = Arc::default();
                 self.browse_play.applied_generation = None;
@@ -1053,6 +1067,7 @@ impl App {
         {
             self.browse_play.indices = Arc::new(self.indices.clone());
             self.browse_play.applied_generation = Some(self.filter_generation);
+            self.browse_play_check_place();
         }
         let base = self.browse_play.indices.clone();
         let filter = self.filter.readiness;
@@ -1075,6 +1090,34 @@ impl App {
         ));
         self.browse_play.readiness_view = Some((token, version, filter, view.clone()));
         view
+    }
+
+    /// Before a reload nobody asked for: which games the shelf shows now.
+    pub(super) fn browse_play_remember_place(&mut self) {
+        let shown = &self.browse_play.indices;
+        let games = &self.library.games;
+        self.browse_play.place = (!shown.is_empty()).then(|| {
+            shown
+                .iter()
+                .filter_map(|i| games.get(*i).map(|game| game.archive.id))
+                .collect()
+        });
+    }
+
+    /// The new list after such a reload: a different list starts at the top.
+    fn browse_play_check_place(&mut self) {
+        let Some(before) = self.browse_play.place.take() else {
+            return;
+        };
+        let games = &self.library.games;
+        let same = before.len() == self.browse_play.indices.len()
+            && self
+                .browse_play
+                .indices
+                .iter()
+                .zip(&before)
+                .all(|(i, id)| games.get(*i).is_some_and(|game| game.archive.id == *id));
+        self.browse_play.reset_scroll |= !same;
     }
 
     pub(super) fn browse_play_reset_scroll(&mut self) {
@@ -2503,66 +2546,7 @@ impl App {
                                     }
                                 });
                             }
-                            let style_target =
-                                (super::picture_style::applies_to_platform(&game.platform)
-                                    || super::picture_style::is_retroarch_style_system(
-                                        &game.platform,
-                                    )
-                                    || super::picture_style::is_mame_style_platform(
-                                        &game.platform,
-                                    ))
-                                .then(|| {
-                                    self.native_workflows.as_ref().and_then(|w| {
-                                        w.display_target(id, &game.archive.absolute_path)
-                                    })
-                                });
-                            if let Some(target) = style_target.filter(|target| {
-                                super::picture_style::offered_for(&game.platform, target.as_ref())
-                            }) {
-                                ui.add_space(theme::SPACE_SM);
-                                egui::CollapsingHeader::new("Picture style")
-                                    .id_salt(("v2_picture_style", id))
-                                    .default_open(false)
-                                    .show(ui, |ui| {
-                                        super::picture_style::show(
-                                            ui,
-                                            &mut self.picture_style,
-                                            id,
-                                            target.as_ref(),
-                                        )
-                                    });
-                            }
-                            if super::enhancements_panel::applies_to_platform(&game.platform) {
-                                super::enhancements_panel::show(
-                                    ui,
-                                    &mut self.enhancements,
-                                    id,
-                                    &game.archive.absolute_path,
-                                    &game.title,
-                                );
-                            }
-                            if super::controller_panel::applies_to_platform(&game.platform) {
-                                super::controller_panel::show(
-                                    ui,
-                                    &mut self.pcsx2_controller,
-                                    id,
-                                );
-                            }
-                            if super::ps2_style::applies_to_platform(&game.platform) {
-                                ui.add_space(theme::SPACE_SM);
-                                egui::CollapsingHeader::new("Picture, performance and audio")
-                                    .id_salt(("v2_ps2_style", id))
-                                    .default_open(false)
-                                    .show(ui, |ui| {
-                                        super::ps2_style::show(
-                                            ui,
-                                            &mut self.ps2_style,
-                                            id,
-                                            &game.archive.absolute_path,
-                                            &game.title,
-                                        )
-                                    });
-                            }
+                            self.game_setting_sections(ui, game);
                             ui.add_space(theme::SPACE_SM);
                             ui.collapsing("Advanced details", |ui| {
                                 self.artwork_provider_details(ui, id);
@@ -2570,6 +2554,81 @@ impl App {
                         });
                 });
             });
+    }
+
+    /// The per-game setting sections that used to live only in the selected-game
+    /// panel: Picture style, the enhancements, the controller page and the
+    /// PS2 picture/performance/audio page. One place draws them, for the
+    /// Library's side panel and for Game details, so both show the same state.
+    pub(super) fn game_setting_sections(&mut self, ui: &mut egui::Ui, game: &Game) {
+        let id = game.archive.id;
+        let style_target = (super::picture_style::applies_to_platform(&game.platform)
+            || super::picture_style::is_retroarch_style_system(&game.platform)
+            || super::picture_style::is_mame_style_platform(&game.platform))
+        .then(|| {
+            self.native_workflows
+                .as_ref()
+                .and_then(|w| w.display_target(id, &game.archive.absolute_path))
+        });
+        if let Some(target) = style_target
+            .filter(|target| super::picture_style::offered_for(&game.platform, target.as_ref()))
+        {
+            ui.add_space(theme::SPACE_SM);
+            egui::CollapsingHeader::new("Picture style")
+                .id_salt(("v2_picture_style", id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    super::picture_style::show(ui, &mut self.picture_style, id, target.as_ref())
+                });
+        }
+        if super::enhancements_panel::applies_to_platform(&game.platform) {
+            super::enhancements_panel::show(
+                ui,
+                &mut self.enhancements,
+                id,
+                &game.archive.absolute_path,
+                &game.title,
+            );
+        }
+        if let Some(target) = super::controller_panel::target_for_platform(&game.platform) {
+            let source = self
+                .native_workflows
+                .as_ref()
+                .map_or(super::native_workflows::PlaySource::Waiting, |workflows| {
+                    workflows.play_source(id, &game.archive.absolute_path)
+                });
+            match super::controller_panel::gate(target, &source) {
+                super::controller_panel::Gate::Show => {
+                    super::controller_panel::show(ui, &mut self.pcsx2_controller, id, target);
+                }
+                super::controller_panel::Gate::Say(line) => {
+                    ui.add_space(theme::SPACE_SM);
+                    ui.add(egui::Label::new(egui::RichText::new(&line).weak()).wrap());
+                    super::controller_panel::show_unavailable(
+                        ui,
+                        &mut self.pcsx2_controller,
+                        id,
+                        target,
+                        &line,
+                    );
+                }
+            }
+        }
+        if super::ps2_style::applies_to_platform(&game.platform) {
+            ui.add_space(theme::SPACE_SM);
+            egui::CollapsingHeader::new("Picture, performance and audio")
+                .id_salt(("v2_ps2_style", id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    super::ps2_style::show(
+                        ui,
+                        &mut self.ps2_style,
+                        id,
+                        &game.archive.absolute_path,
+                        &game.title,
+                    )
+                });
+        }
     }
 
     /// The game's real launch readiness with its one primary button (Play
