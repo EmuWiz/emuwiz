@@ -662,7 +662,7 @@ impl App {
                 }
                 if self.library_failure.is_none() && self.library_repair.takes_over_failure() {
                     // A finished repair reports above the page it gave back.
-                    self.show_library_repair(ui);
+                    self.show_library_repair(ui, true);
                 }
                 if self.show_library_failure(ui) {
                     return;
@@ -676,7 +676,10 @@ impl App {
                     .id_salt("v2_library_repair_elsewhere")
                     .max_height(height)
                     .auto_shrink([false, true])
-                    .show(ui, |ui| self.show_library_repair(ui));
+                    .show(ui, |ui| self.show_library_repair(ui, false));
+            }
+            if matches!(route, Route::Home | Route::Section(Section::Home)) {
+                self.show_library_failure_on_home(ui);
             }
             // Browse & Play is an application layout: the shelf scrolls, the page
             // does not, so the selected game and its Play button stay in view.
