@@ -600,6 +600,99 @@ fn rollback_restores_the_exact_original_path() {
     assert!(survivor.exists());
 }
 
+/// Plans, builds and applies a two-member group of 7z files (the exact name
+/// stays, in a checksum folder).
+fn plan_build_apply_7z(fx: &Fixture) -> (RenameTransaction, PathBuf, PathBuf) {
+    let survivor = write(fx.root(), "keep/Game One.7z", b"identical payload data");
+    let redundant = write(
+        fx.root(),
+        "elsewhere/Game One (copy).7z",
+        b"identical payload data",
+    );
+    let evidence = vec![
+        keeper(&survivor, true, true),
+        keeper(&redundant, false, false),
+    ];
+    let mut cache = DuplicateHashCache::new();
+    let plan =
+        plan_duplicate_quarantine(&evidence, fx.root(), &fx.trusted(), &mut cache, None).unwrap();
+    let mut tx = build_quarantine_transaction(
+        &plan.proposals,
+        &survivor,
+        fx.root(),
+        1,
+        &mut cache,
+        &fx.trusted(),
+        None,
+    )
+    .unwrap();
+    let outcome = apply_quarantine_transaction(
+        &mut tx,
+        &survivor,
+        fx.root(),
+        1,
+        fx.trusted(),
+        &fx.journal_dir,
+        &no_cancel(),
+        &mut cache,
+    )
+    .unwrap();
+    (outcome.transaction, survivor, redundant)
+}
+
+#[test]
+fn a_7z_set_aside_keeps_its_exact_name_and_goes_back_with_undo() {
+    let fx = Fixture::new();
+    let (mut tx, _survivor, redundant) = plan_build_apply_7z(&fx);
+    let moved = tx.entries[0].destination_path.clone();
+    assert_eq!(
+        moved.file_name().unwrap().to_string_lossy(),
+        "Game One (copy).7z",
+        "the exact name stays"
+    );
+    assert!(moved.exists());
+    let outcome =
+        rollback_quarantine_transaction(&mut tx, &fx.journal_dir, &no_cancel(), fx.root()).unwrap();
+    assert_eq!(
+        outcome.rollback.result,
+        crate::dat::rename_apply::model::RollbackResult::FullyRolledBack
+    );
+    assert!(redundant.exists(), "back at its exact place");
+    assert!(!moved.exists());
+}
+
+#[test]
+fn a_record_written_before_with_a_checksum_prefixed_name_still_goes_back() {
+    // Older versions set a 7z aside as `<checksum>-<name>` directly in the
+    // bucket. Undo never asks the new naming rule, so such a record goes back
+    // to its exact place. (The record is built from a ZIP run and then given
+    // 7z names, which is all an old record differs by.)
+    let fx = Fixture::new();
+    let (mut tx, _survivor, redundant) = plan_build_apply(&fx);
+    let old_destination = tx.entries[0].destination_path.clone();
+    let seven_destination = old_destination.with_file_name(format!(
+        "{}.7z",
+        old_destination.file_stem().unwrap().to_string_lossy()
+    ));
+    std::fs::rename(&old_destination, &seven_destination).unwrap();
+    let seven_source = redundant.with_file_name("game (copy).7z");
+    tx.entries[0].destination_path = seven_destination.clone();
+    tx.entries[0].source_path = seven_source.clone();
+    tx.entries[0].original_basename = "game (copy).7z".into();
+    tx.entries[0].proposed_basename = seven_destination
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let outcome =
+        rollback_quarantine_transaction(&mut tx, &fx.journal_dir, &no_cancel(), fx.root()).unwrap();
+    assert_eq!(
+        outcome.rollback.result,
+        crate::dat::rename_apply::model::RollbackResult::FullyRolledBack
+    );
+    assert!(seven_source.exists(), "back at its exact place");
+}
+
 #[test]
 fn rollback_refuses_when_the_original_source_path_became_occupied() {
     let fx = Fixture::new();
