@@ -15,12 +15,12 @@ GENERATED from the live registries by `archivefs_core::format_coverage_matrix` -
 
 | Measure | Count |
 |---|---:|
-| Registered platforms | 93 |
+| Registered platforms | 97 |
 | PLATFORM × EXTENSION rows | 467 |
 | Strong claims | 109 |
 | Strong claims the plain scan does not store | 4 |
 | Platforms with no Library route at all | 0 |
-| Platforms claiming no extension | 1 |
+| Platforms claiming no extension | 5 |
 | Registered extensions no platform claims | 7 |
 
 ## Deferred strong claims
@@ -48,7 +48,11 @@ None.
 
 ## Platforms claiming no extension
 
+- Apple IIGS
 - Dragon / Tandy CoCo
+- VC 4000
+- Daphne
+- Sega Beena
 
 ## Matrix
 

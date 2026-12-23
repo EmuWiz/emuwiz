@@ -101,16 +101,18 @@ pub(crate) fn platform_asset_category(platform: &str) -> PlatformAssetCategory {
         | "Psion EPOC32"
         | "Psion SIBO" => PlatformAssetCategory::Handheld,
         "Acorn Archimedes" | "Acorn Atom" | "Acorn Electron" | "Acorn Risc PC" | "Amiga"
-        | "Amstrad CPC" | "Apple II" | "Atari 8-bit" | "AtariST" | "BBC Micro"
+        | "Amstrad CPC" | "Apple II" | "Apple IIGS" | "Atari 8-bit" | "AtariST" | "BBC Micro"
         | "Commodore 128" | "Commodore 64" | "Commodore 16" | "Commodore Plus-4" | "DOS"
         | "Enterprise" | "FM Towns" | "Macintosh" | "MSX" | "MSX2" | "NEC PC-8801"
         | "NEC PC-9801" | "Oric" | "PC" | "PC-98" | "ScummVM" | "Sharp X68000" | "VIC-20"
         | "Thomson MO" | "Thomson TO" | "ZX Spectrum" => PlatformAssetCategory::Computer,
-        "Arcade" => PlatformAssetCategory::Arcade,
+        "Arcade" | "Daphne" => PlatformAssetCategory::Arcade,
         "AmigaCD32" | "Commodore CDTV" | "Neo Geo CD" | "PC Engine CD" | "PC-FX"
         | "Philips CD-i" | "Sega CD" => PlatformAssetCategory::OpticalDisc,
         "Atari2600" | "Atari5200" | "Atari7800" | "Atari Jaguar" | "PC Engine"
-        | "TurboGrafx-16" | "CasioLoopy" | "Videopac" => PlatformAssetCategory::Cartridge,
+        | "TurboGrafx-16" | "CasioLoopy" | "Videopac" | "VC 4000" | "Sega Beena" => {
+            PlatformAssetCategory::Cartridge
+        }
         _ => PlatformAssetCategory::Unknown,
     }
 }
