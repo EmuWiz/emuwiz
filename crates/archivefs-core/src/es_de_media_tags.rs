@@ -150,13 +150,17 @@ pub fn retag_text(
         .map(|found| found.map(|(text, changes, left)| (text, changes.len(), left)))
 }
 
+/// The text with its tags changed, each tag changed (rename index, text
+/// before, text after) and why any were left.
+pub type Retext = (String, Vec<(usize, String, String)>, Vec<String>);
+
 /// [`retag_text`] also returning each tag changed, as its text before and
 /// after (decoded), so a change can be recorded and put back by its text.
 pub fn retag_text_with(
     xml: &str,
     bases: &[PathBuf],
     renames: &[(PathBuf, PathBuf)],
-) -> Result<Option<(String, Vec<(usize, String, String)>, Vec<String>)>, String> {
+) -> Result<Option<Retext>, String> {
     let spans = tag_spans(xml).ok_or("not well-formed XML, so it was not changed")?;
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut changes: Vec<(usize, String, String)> = Vec::new();
