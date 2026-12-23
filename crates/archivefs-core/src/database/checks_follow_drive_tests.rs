@@ -241,7 +241,7 @@ fn the_saved_checks_of_a_proven_drive_follow_its_new_number() {
     connection
         .execute(
             "INSERT INTO source_nested_boundaries VALUES(?1,?2,NULL)",
-            params![f.source, b"other-drive".as_slice()],
+            params![f.source, "other-drive"],
         )
         .unwrap();
     let before = f.saved(kept);
@@ -526,6 +526,8 @@ fn a_third_number_after_an_interruption_loses_nothing() {
         )
         .unwrap();
         assert_eq!(f.confirm(&review).unwrap(), SavedChecks::Kept(kept));
+        let headings = |line: &&Value| line.get("new_number").is_some();
+        assert_eq!(f.copy().unwrap().iter().filter(headings).count(), 2);
     }
 }
 

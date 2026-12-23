@@ -38,7 +38,8 @@
 //! confirmation adds what is new to the unfinished file and changes the rest.
 //! Should the drive have yet another number by then, the unfinished file tells
 //! which one the first part got. So a record can be in the file twice; the
-//! later line is the newer value.
+//! later line is the newer value. Put back by hand, `facts_json` has to be
+//! written as a BLOB; as text it is a record that cannot be read.
 //!
 //! The old number stands only in the folder's record, and confirming replaces
 //! it. So whatever may pass (a busy library, another EmuWiz at the same work,
@@ -260,7 +261,10 @@ impl<'a> Drive<'a> {
         recorded: &SourceRootBinding,
     ) -> Result<Self> {
         let nested = connection
-            .prepare("SELECT relative_path FROM source_nested_boundaries WHERE source_folder_id=?1")
+            .prepare(
+                "SELECT CAST(relative_path AS BLOB) FROM source_nested_boundaries \
+                 WHERE source_folder_id=?1",
+            )
             .and_then(|mut statement| {
                 statement
                     .query_map([review.source_id], |r| r.get::<_, Vec<u8>>(0))?
@@ -428,17 +432,18 @@ impl<'a> Drive<'a> {
         };
         out.space()?;
         let known = self.take_over(&unfinished, &mut out)?;
-        out.line(
-            &serde_json::json!({
-                "folder": self.root.to_string_lossy(),
-                "source_folder_id": self.source,
-                "recorded": self.recorded,
-                "old_number": self.old[0],
-                "new_number": self.now,
-            })
-            .to_string(),
-        )?;
-        let (mut found, mut new) = (Vec::new(), false);
+        let heading = serde_json::json!({
+            "folder": self.root.to_string_lossy(),
+            "source_folder_id": self.source,
+            "recorded": self.recorded,
+            "old_number": self.old[0],
+            "new_number": self.now,
+        })
+        .to_string();
+        out.line(&heading)?;
+        // Another number is news even when every record is known already.
+        let mut new = !known.contains(&hash_of(heading.as_bytes()));
+        let mut found = Vec::new();
         self.read(connection, |record, line| {
             if !known.contains(&hash_of(line.as_bytes())) {
                 out.line(&line)?;
@@ -447,7 +452,7 @@ impl<'a> Drive<'a> {
             found.push(record);
             Ok(())
         })?;
-        if !new {
+        if found.is_empty() || !new {
             return Ok((found, false));
         }
         out.out.flush().map_err(failed)?;
