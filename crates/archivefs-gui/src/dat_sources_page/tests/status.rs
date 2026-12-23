@@ -876,6 +876,36 @@ fn a_pack_that_only_adds_is_used_by_itself_and_can_be_undone() {
     assert_eq!(use_step(&page), None);
 }
 
+/// The row with the most in it went past the right edge at 1280 points.
+fn no_row_is_wider_than_the_window(view: &DatSourcesPageView) {
+    const WIDTH: f32 = 640.0;
+    let context = egui::Context::default();
+    let draw = || {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(WIDTH, 900.0),
+            )),
+            ..Default::default()
+        };
+        context.run(input, |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                front::show(ui, view, &mut DatSourcesPageUi::default());
+            });
+        })
+    };
+    draw();
+    let mut offered = false;
+    for clipped in draw().shapes {
+        if let egui::Shape::Text(text) = clipped.shape {
+            let right = text.pos.x + text.galley.size().x;
+            assert!(right <= WIDTH, "{right}: {}", text.galley.text());
+            offered |= text.galley.text() == "Use it";
+        }
+    }
+    assert!(offered);
+}
+
 /// Closing EmuWiz between the two steps of "use" left the pack unused for good.
 #[test]
 fn a_pack_that_is_active_but_not_in_the_list_is_offered_again() {
@@ -889,6 +919,7 @@ fn a_pack_that_is_active_but_not_in_the_list_is_offered_again() {
     let mut page = fixture.page();
     let step = use_step(&page).expect("offered");
     assert!(page.view().ready_pack.is_some(), "beside TOSEC too");
+    no_row_is_wider_than_the_window(&page.view());
     assert!(page.take_status_step(&step));
     page.wait_tosec_job();
     assert_eq!(page.view().rows.len(), 1, "{:?}", page.tosec_action_error);

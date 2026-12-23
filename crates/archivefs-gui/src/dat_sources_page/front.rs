@@ -286,8 +286,8 @@ fn show_family(
         UpdateWay::SuppliedByYou if there => "For a newer list, add its file above.",
         UpdateWay::SuppliedByYou => "Add its file above when you have one.",
     };
-    ui.horizontal(|ui| {
-        ui.set_min_height(34.0);
+    // In a narrow window what does not fit goes on the next line.
+    ui.horizontal_wrapped(|ui| {
         let (mark, tone) = if there || checking {
             ("In use", widgets::StatusTone::Success)
         } else if ready.is_some() {
@@ -295,16 +295,21 @@ fn show_family(
         } else {
             ("Not there", widgets::StatusTone::Pending)
         };
-        ui.allocate_ui_with_layout(
-            egui::vec2(180.0, 24.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.set_min_width(180.0);
-                ui.strong(status.name);
-            },
-        );
+        let column = |ui: &mut egui::Ui, width: f32, add: &dyn Fn(&mut egui::Ui)| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 24.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(width);
+                    add(ui);
+                },
+            );
+        };
+        column(ui, 180.0, &|ui| {
+            ui.strong(status.name);
+        });
         if !checking {
-            widgets::status_badge(ui, mark, tone);
+            column(ui, 84.0, &|ui| widgets::status_badge(ui, mark, tone));
         }
         let label = ui.label(line);
         if let Some(note) = status.provider_note {
@@ -341,6 +346,8 @@ fn show_family(
                         });
                     }
                 }
+                // First the pack that is here already.
+                FamilyAction::OpenProviderPage(_) if ready.is_some() => {}
                 FamilyAction::OpenProviderPage(url) => {
                     if widgets::action_button(
                         ui,
