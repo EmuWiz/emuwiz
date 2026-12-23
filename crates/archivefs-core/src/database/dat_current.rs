@@ -974,6 +974,8 @@ pub struct SavedDatNameRow {
     pub canonical_dat_name: Option<String>,
     /// The match was made through one member of an outer archive.
     pub through_archive_member: bool,
+    /// The title is a person's choice among entries for the same bytes.
+    pub person_choice: bool,
 }
 
 /// Whether a library item has one verified catalogue name that a rename may
@@ -1056,6 +1058,12 @@ pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
                 .map(str::trim)
                 .filter(|n| !n.is_empty()),
         ) else {
+            if row.person_choice {
+                return VerifiedDatName::NotUsable(
+                    "you chose this title yourself, and EmuWiz cannot name the file after it yet (Rename by rule can)"
+                        .into(),
+                );
+            }
             return VerifiedDatName::NotUsable(
                 "the saved match does not record a single catalogue file name".into(),
             );
@@ -1189,6 +1197,7 @@ fn judge_name_row(
             canonical_rom_name: saved.canonical.canonical_rom_name.clone(),
             canonical_dat_name: saved.canonical.canonical_dat_name.clone(),
             through_archive_member: saved.archive_member.is_some(),
+            person_choice: saved.person_choice.is_some(),
         },
         raw_sha1,
     )))

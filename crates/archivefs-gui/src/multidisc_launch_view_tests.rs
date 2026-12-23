@@ -671,3 +671,82 @@ fn a_cue_bin_release_gets_a_retroarch_playlist_when_the_core_lists_cue_and_m3u()
         other => panic!("{other:?}"),
     }
 }
+
+/// A title a person chose among entries for the same bytes never backs a saved
+/// disk order, though the same result without the choice does.
+#[test]
+fn a_persons_chosen_title_does_not_back_a_saved_disk_order() {
+    use archivefs_core::dat::library_identity_summary::{
+        DatCanonicalIdentity, DatHashEvidenceSummary, DatProvenanceFreshness,
+        DatSetDependencySummary, DatSourceProvenance, DatVerificationState,
+        LibraryDatIdentitySummary,
+    };
+    let root = temp_root("chosen-order");
+    let names = ["Orbit (USA) (Disc 1)", "Orbit (USA) (Disc 2)"];
+    let (set, paths) = catalogue_set(&root, MediaFamily::Optical, &names, Some(2));
+    let summary_for = |name: &str| LibraryDatIdentitySummary {
+        person_choice: None,
+        verification_state: DatVerificationState::VerifiedSingleMatch {
+            algorithm: "SHA-1".into(),
+        },
+        source: DatSourceProvenance {
+            source_id: "tosec".into(),
+            source_name: "TOSEC".into(),
+            ecosystem: None,
+            variant: None,
+            source_revision: Some("1".into()),
+            catalogue_sha256: None,
+            author: None,
+            configured_platform: None,
+            catalogue_names: vec![],
+            dat_path: "x".into(),
+        },
+        canonical: DatCanonicalIdentity {
+            canonical_dat_name: Some(name.into()),
+            canonical_rom_name: None,
+            region: None,
+            revision: None,
+        },
+        hash_evidence: DatHashEvidenceSummary {
+            matched_algorithm: Some("SHA-1".into()),
+            matched_value: Some("abc".into()),
+            available_algorithms: vec!["SHA-1".into()],
+        },
+        provenance_freshness: DatProvenanceFreshness::Current,
+        ambiguous_candidates: Vec::new(),
+        candidate_provenance: Vec::new(),
+        set_dependency: DatSetDependencySummary::Pending {
+            reason: "not retained".into(),
+        },
+    };
+    let archive_ids: std::collections::HashMap<&Path, i64> = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| (path.as_path(), index as i64 + 1))
+        .collect();
+    let revisions =
+        std::collections::HashMap::from([("tosec".to_string(), (Some("1".to_string()), None))]);
+    let mut identities: DatIdentities = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (index as i64 + 1, vec![summary_for(name)]))
+        .collect();
+    assert!(dat_order_still_backed(
+        &set,
+        &archive_ids,
+        &identities,
+        &revisions
+    ));
+    identities.get_mut(&2).unwrap()[0].person_choice =
+        Some(archivefs_core::dat::title_choice::PersonTitleChoice {
+            title: names[1].into(),
+            offered: vec![names[1].into(), "Orbit (Europe) (Disc 2)".into()],
+            chosen_at: "2026-12-23".into(),
+        });
+    assert!(!dat_order_still_backed(
+        &set,
+        &archive_ids,
+        &identities,
+        &revisions
+    ));
+}
