@@ -602,15 +602,22 @@ fn status_line(
             ..Default::default()
         },
     );
-    job.append(
-        &format!("  ·  DAT: {}", game.dat_identity_summary()),
-        0.0,
-        egui::TextFormat {
-            font_id: font,
-            color: theme::SECONDARY_TEXT,
-            ..Default::default()
-        },
-    );
+    // One status per card. The catalogue half is added only where it says
+    // something the status does not: "Verified · DAT: Not checked" and
+    // "Verified · DAT: Verified" were two statements about one question.
+    let dat = game.dat_identity_summary();
+    let redundant = dat == "Not checked" || (dat == "Verified" && status == "Verified");
+    if !redundant {
+        job.append(
+            &format!("  ·  DAT: {dat}"),
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color: theme::SECONDARY_TEXT,
+                ..Default::default()
+            },
+        );
+    }
     job.wrap = egui::text::TextWrapping {
         max_width: width,
         max_rows: 1,
@@ -618,6 +625,17 @@ fn status_line(
         overflow_character: Some('…'),
     };
     job
+}
+
+/// What the card's one status rests on, for the hover text: the identity
+/// state and the catalogue result, in plain words. Nothing here changes what
+/// the card says is verified.
+fn status_hover(game: &Game) -> String {
+    format!(
+        "Identity: {}. Catalogue (DAT): {}.",
+        game.identity_summary(),
+        game.dat_identity_summary()
+    )
 }
 
 /// A title clamped to two lines so every card is the same height.
@@ -2443,16 +2461,18 @@ impl App {
                 },
             );
             let blue = theme::blue_profile(&child);
-            child.add(
-                egui::Label::new(status_line(
-                    game,
-                    inner.width(),
-                    blue,
-                    self.browse_play.readiness.not_ready_reason(game),
-                ))
-                .wrap()
-                .selectable(false),
-            );
+            child
+                .add(
+                    egui::Label::new(status_line(
+                        game,
+                        inner.width(),
+                        blue,
+                        self.browse_play.readiness.not_ready_reason(game),
+                    ))
+                    .wrap()
+                    .selectable(false),
+                )
+                .on_hover_text(status_hover(game));
             // The star stays usable while games are multi-selected; it sits
             // beside the selection tick, never under it.
             if !self.batch_selecting {
@@ -2580,7 +2600,8 @@ impl App {
                     ))
                     .wrap()
                     .selectable(false),
-                );
+                )
+                .on_hover_text(status_hover(game));
             });
             // Centred in the row, so below the selection tick in its corner.
             if !self.batch_selecting {
@@ -2669,7 +2690,7 @@ impl App {
                                             ))
                                             .wrap()
                                             .selectable(false),
-                                        );
+                                        ).on_hover_text(status_hover(game));
                                         this.game_collection_actions(ui, id, &game.title);
                                     },
                                 );
@@ -2700,7 +2721,7 @@ impl App {
                                         ))
                                         .wrap()
                                         .selectable(false),
-                                    );
+                                    ).on_hover_text(status_hover(game));
                                 } else {
                                     ui.label(
                                         RichText::new(&game.platform).color(theme::SECONDARY_TEXT),
