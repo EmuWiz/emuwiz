@@ -118,7 +118,9 @@ pub(super) struct Repaired {
 pub(super) enum Phase {
     /// Nothing to say (the library loaded, or the failure is not ours).
     Idle,
-    Checking,
+    /// Looking at the library. True once a change that was cut off is found
+    /// and the repair is being tried on a copy, which can take a while.
+    Checking(bool),
     /// Another EmuWiz or program is still saving to the library.
     StillSaving(Option<Holder>),
     Needed(Offer),
@@ -136,6 +138,8 @@ pub(super) enum Finished {
 }
 
 enum Message {
+    /// A change that was cut off was found; the copies are being made.
+    CutOffFound,
     Step(Step),
     /// What the check found, and whether some of this person's programs
     /// could not be looked at.
@@ -255,10 +259,12 @@ impl LibraryRepair {
         let Some(database) = self.database() else {
             return;
         };
-        self.phase = Some(Phase::Checking);
+        self.phase = Some(Phase::Checking(false));
         let asked = std::mem::take(&mut self.asked);
         self.start(move |tx| {
-            let phase = check(&database, asked);
+            let phase = check(&database, asked, &|| {
+                let _ = tx.send(Message::CutOffFound);
+            });
             let unseen = matches!(phase, Phase::Needed(_))
                 && archivefs_core::own_processes_not_inspectable() > 0;
             let _ = tx.send(Message::Checked(phase, unseen));
@@ -383,7 +389,7 @@ impl LibraryRepair {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.job = None;
-                    if matches!(self.phase(), Phase::Working(_) | Phase::Checking) {
+                    if matches!(self.phase(), Phase::Working(_) | Phase::Checking(_)) {
                         self.phase = Some(Phase::Stopped(Failure {
                             technical: "The repair worker stopped before reporting.".into(),
                             ..Failure::default()
@@ -394,6 +400,7 @@ impl LibraryRepair {
                 }
             };
             match message {
+                Message::CutOffFound => self.phase = Some(Phase::Checking(true)),
                 Message::Step(step) => self.phase = Some(Phase::Working(step)),
                 Message::Checked(phase, unseen) => {
                     self.job = None;
@@ -498,9 +505,10 @@ const OWN_READS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Finds out what is wrong and tries the repair on a copy. Changes nothing
 /// in the library.
-fn check(database: &Path, asked: bool) -> Phase {
+fn check(database: &Path, asked: bool, cut_off_found: &dyn Fn()) -> Phase {
     match archivefs_core::interrupted_write(database) {
         Ok(InterruptedWrite::NeedsRecovery) => {
+            cut_off_found();
             // Another page may just be reading the library file.
             let until = std::time::Instant::now() + OWN_READS_WAIT;
             loop {
@@ -720,7 +728,8 @@ pub(super) const FINISH_REPAIR_ACTION: &str = "Finish the repair";
 pub(super) const FINISH_UNDO_HEADING: &str = "Undoing the repair was interrupted";
 pub(super) const FINISH_UNDO: &str = "EmuWiz was putting your library back as it was before a repair, and that did not finish. Finishing it completes the undo from the safety copy. Your library as it was after the repair is kept too.";
 pub(super) const FINISH_UNDO_ACTION: &str = "Finish undoing";
-pub(super) const CHECKING: &str = "EmuWiz is checking your library. If a repair is needed, it makes a safety copy and tries the repair on a second copy first…";
+pub(super) const CHECKING: &str = "Checking your library…";
+pub(super) const CHECKING_CUT_OFF: &str = "Checking your library: the last change to it was cut off. EmuWiz is trying a repair on a copy, which can take a minute. Nothing in your library is changed. You can keep using EmuWiz, or close it; it then checks again next time.";
 pub(super) const WORKING_HEADING: &str = "Repairing your library";
 pub(super) const WORKING_NOTE: &str =
     "You can keep using EmuWiz while this runs. Please do not close it.";
@@ -753,7 +762,8 @@ fn holder_sentence(holder: &Holder) -> String {
 pub(super) fn words(phase: &Phase) -> Option<(&'static str, String)> {
     Some(match phase {
         Phase::Idle => return None,
-        Phase::Checking => (CHECKING, String::new()),
+        Phase::Checking(false) => (CHECKING, String::new()),
+        Phase::Checking(true) => (CHECKING_CUT_OFF, String::new()),
         // The load-failure panel's own words (#770) cover a writer at work.
         Phase::StillSaving(_) => return None,
         Phase::Needed(Offer::Repair) => (NEEDED_HEADING, format!("{NEEDED}\n\n{SAFETY_FIRST}")),
@@ -980,7 +990,7 @@ impl App {
                 ui.add_space(6.0);
             }
             match &phase {
-                Phase::Checking => {
+                Phase::Checking(_) => {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.add(egui::Label::new(heading).wrap());
@@ -1037,7 +1047,7 @@ impl App {
                         choice = Some(Choice::CancelUndo);
                     }
                 }
-                Phase::Idle | Phase::StillSaving(_) | Phase::Checking | Phase::Working(_) => {}
+                Phase::Idle | Phase::StillSaving(_) | Phase::Checking(_) | Phase::Working(_) => {}
             });
             if let Some(technical) = technical_of(&phase) {
                 egui::CollapsingHeader::new("Technical details")

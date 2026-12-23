@@ -409,7 +409,8 @@ fn what_the_player_reads_never_names_the_journal_or_a_command() {
         ..Failure::default()
     };
     let phases = [
-        Phase::Checking,
+        Phase::Checking(false),
+        Phase::Checking(true),
         Phase::Needed(Offer::Repair),
         Phase::Stopped(Failure {
             copy_failed: true,
@@ -487,8 +488,8 @@ fn blue_shows_the_repair_in_place_of_the_load_failure_and_holds_loads_while_it_r
     app.library_repair.keep_load_notice(notice());
     app.router.current = Route::Home;
     let output = frame(&context, &mut app, [1280.0, 720.0]);
-    if app.library_repair.phase() == &Phase::Checking {
-        let line = super::super::tests::text_bounds(&output, CHECKING);
+    for said in [CHECKING, CHECKING_CUT_OFF] {
+        let line = super::super::tests::text_bounds(&output, said);
         assert!(line.iter().all(|line| line.right() <= 1280.0), "{line:?}");
     }
     settle(&mut app.library_repair);
