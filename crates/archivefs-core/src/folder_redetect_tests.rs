@@ -365,16 +365,16 @@ fn undo_leaves_a_folder_the_person_confirmed_afterwards() {
 fn a_folder_that_disagrees_with_one_above_or_inside_still_asks() {
     let mut lib = Lib::new();
     // The folder above names another system.
-    lib.game("amiga/Arcade/Game.zip", Some(("Arcade", "folder_alias")));
+    lib.game("amiga/Arcade/Game.iso", Some(("Arcade", "folder_alias")));
     // A system folder inside holds games of another system.
-    lib.game("psx/Ants.bin", Some(("PSX", "folder_alias")));
+    lib.game("psx/Ants.iso", Some(("PSX", "folder_alias")));
     lib.game(
-        "psx/Saturn/Rings.bin",
+        "psx/Saturn/Rings.iso",
         Some(("Sega Saturn", "folder_alias")),
     );
     assert_eq!(auto(&mut lib), None);
     assert_eq!(
-        lib.system_of("amiga/Arcade/Game.zip"),
+        lib.system_of("amiga/Arcade/Game.iso"),
         folder_alias("Arcade")
     );
 }
@@ -382,8 +382,8 @@ fn a_folder_that_disagrees_with_one_above_or_inside_still_asks() {
 #[test]
 fn the_iigs_and_pc_folders_stay_out_of_the_automatic_pass() {
     let mut lib = Lib::new();
-    lib.game("apple-iigs/Game.2mg", Some(("Apple II", "folder_alias")));
-    lib.game("pc/Game.exe", Some(("PC", "folder_alias")));
+    lib.game("apple-iigs/Game.iso", Some(("Apple II", "folder_alias")));
+    lib.game("pc/Game.iso", Some(("PC", "folder_alias")));
     assert_eq!(auto(&mut lib), None);
 }
 
@@ -526,4 +526,13 @@ fn an_undo_that_leaves_a_game_says_so_and_keeps_it_undoable() {
     assert_eq!(done, Undone { back: 1, left: 1 });
     // The game that stayed can still be taken back later.
     assert_eq!(undoable(&lib.db, &lib.db_path), 1);
+}
+
+#[test]
+fn a_folder_left_to_the_person_is_never_confirmed_by_its_name() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
+    keep_asking_about(&lib.db_path, &lib.root.join("amiga")).unwrap();
+    assert_eq!(auto(&mut lib), None);
+    assert_eq!(lib.system_of("amiga/Ants.adf"), folder_alias("Amiga"));
 }

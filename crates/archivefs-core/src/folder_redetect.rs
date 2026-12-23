@@ -357,6 +357,18 @@ fn changes_now(database: &Database, record: &Record) -> crate::Result<usize> {
     database.count_folder_name_changes(&items)
 }
 
+/// Leaves `folder` as a question for the person: the automatic pass never
+/// confirms it from its name (as for a folder taken back with Undo). For a
+/// test or a person who wants to be asked about one folder.
+pub fn keep_asking_about(database_path: &Path, folder: &Path) -> crate::Result<()> {
+    let path = record_path(database_path);
+    let mut record = load(&path)?;
+    if !record.auto_seen.iter().any(|seen| seen == folder) {
+        record.auto_seen.push(folder.to_path_buf());
+    }
+    save(&path, &record)
+}
+
 /// What an Undo did: how many games went back and how many it could not take
 /// back (still as the look left them). A partly finished Undo is never
 /// reported as complete.
