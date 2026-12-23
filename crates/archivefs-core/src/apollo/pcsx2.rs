@@ -296,6 +296,17 @@ fn header_of(line: &str) -> Option<&str> {
     t.strip_prefix('[')?.strip_suffix(']')
 }
 
+/// The name inside `[...]` for any line that opens a section, however it is
+/// written (`[pad1]`, `[Pad1] ; note`): used to refuse a file whose header
+/// EmuWiz would not match the way the emulator does, instead of adding a
+/// second section.
+fn loose_header(line: &str) -> Option<&str> {
+    let t = line.trim().trim_start_matches('\u{feff}');
+    let rest = t.strip_prefix('[')?;
+    let (inner, _) = rest.split_once(']')?;
+    Some(inner.trim())
+}
+
 fn key_of(line: &str) -> Option<(&str, &str)> {
     let t = line.trim_start();
     if t.starts_with(';') || t.starts_with('#') || t.starts_with('[') {
@@ -359,6 +370,13 @@ impl IniText {
     fn section(&self, name: &str) -> Result<Option<(usize, usize)>, String> {
         let mut found = None;
         for (i, line) in self.lines.iter().enumerate() {
+            if header_of(line) != Some(name)
+                && loose_header(line).is_some_and(|n| n.eq_ignore_ascii_case(name))
+            {
+                return Err(format!(
+                    "the [{name}] header is written in a way EmuWiz can't match safely (case or a comment after the bracket)"
+                ));
+            }
             if header_of(line) == Some(name) {
                 if found.is_some() {
                     return Err(format!("the file has two [{name}] sections"));
@@ -369,7 +387,7 @@ impl IniText {
         Ok(found.map(|start| {
             let end = self.lines[start + 1..]
                 .iter()
-                .position(|l| header_of(l).is_some())
+                .position(|l| header_of(l).is_some() || loose_header(l).is_some())
                 .map_or(self.lines.len(), |p| start + 1 + p);
             (start, end)
         }))
@@ -379,6 +397,7 @@ impl IniText {
         let Some((start, end)) = self.section(section)? else {
             return Ok(None);
         };
+        self.refuse_key_in_another_case(start, end, key)?;
         let hits: Vec<usize> = (start + 1..end)
             .filter(|&i| key_of(&self.lines[i]).is_some_and(|(k, _)| k == key))
             .collect();
@@ -387,6 +406,25 @@ impl IniText {
             [one] => Ok(Some(*one)),
             _ => Err(format!("[{section}] sets {key} more than once")),
         }
+    }
+
+    /// A key written in another case (`cross =`) would be read by the emulator
+    /// as the same button: refuse rather than write a second, different line.
+    fn refuse_key_in_another_case(
+        &self,
+        start: usize,
+        end: usize,
+        key: &str,
+    ) -> Result<(), String> {
+        let odd = (start + 1..end).any(|i| {
+            key_of(&self.lines[i]).is_some_and(|(k, _)| k != key && k.eq_ignore_ascii_case(key))
+        });
+        if odd {
+            return Err(format!(
+                "{key} is written in another letter case in the settings file, which EmuWiz can't match safely"
+            ));
+        }
+        Ok(())
     }
 
     pub fn get(&self, section: &str, key: &str) -> Result<Option<String>, String> {
@@ -421,6 +459,7 @@ impl IniText {
         let Some((start, end)) = self.section(section)? else {
             return Ok(Vec::new());
         };
+        self.refuse_key_in_another_case(start, end, key)?;
         Ok((start + 1..end)
             .filter_map(|i| key_of(&self.lines[i]))
             .filter(|(k, _)| *k == key)
@@ -502,12 +541,22 @@ impl IniText {
 // ----------------------------------------------------------------- files
 
 /// A PCSX2 installation's data folder: where `inis/` and `gamesettings/`
-/// live. Portable installs (a `portable.ini` beside the program) keep them
-/// next to the program; others use PCSX2's per-user folders.
+/// live. Portable installs (a `portable.ini` or `portable.txt` beside the
+/// program itself) keep them next to the program; others use PCSX2's
+/// per-user folders. An AppImage is never portable by a marker beside the
+/// `.AppImage` file: PCSX2 reads it only beside its own binary inside the
+/// image (see `launch::installation_known::PCSX2`).
 pub fn data_dir_for(executable: &Path, home: &Path, xdg_config_home: &Path) -> Option<PathBuf> {
     let resolved = fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
     let folder = resolved.parent()?;
-    if folder.join("portable.ini").is_file() {
+    let appimage = resolved
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("AppImage"));
+    if !appimage
+        && ["portable.ini", "portable.txt"]
+            .iter()
+            .any(|marker| folder.join(marker).is_file())
+    {
         return Some(folder.to_path_buf());
     }
     let flatpak = home.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");

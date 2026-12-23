@@ -75,6 +75,7 @@ pub mod bbc_tape;
 /// Fail-closed typed bezel apply planning. Mutation remains adapter-gated.
 pub mod bezel_apply;
 /// Read-only master BIOS inventory and emulator projection planning.
+pub mod bios_folder;
 pub mod bios_projection;
 pub mod bounded_paths;
 pub mod catalogue_health;
@@ -227,6 +228,7 @@ pub mod wizzy_voice;
 #[cfg(any(test, feature = "test-support"))]
 pub use database::database_restore_fault_injection;
 pub use database::library_titles;
+pub use database::list_new_folder_at;
 pub use database::remove_unfinished_library_backups;
 pub use database::{
     ArchiveChangeKind, ArchiveObservationKind, ArchiveUpsertOutcome,
@@ -629,6 +631,8 @@ pub mod saturn_patch_readiness;
 /// Read-only comparison proof for a future deterministic Saturn data-track
 /// rebuild. This module contains no builder or apply operation.
 pub mod saturn_rebuild_proof;
+/// One Saturn disc inside a ZIP, unpacked privately for the patch workflow.
+pub mod saturn_zip_disc;
 
 /// Pure, read-only Sega CD/Mega-CD boot-signature evidence
 /// (`SEGADISCSYSTEM` only - see the module documentation for scope limits).
@@ -7751,10 +7755,12 @@ impl<'a> ArchiveScanner<'a> {
                     }
                 };
                 // A link set aside by Remove link or a retarget (kept only so
-                // Undo can put it back) is never a game.
+                // Undo can put it back) is never a game, and neither is a
+                // patched copy that Undo took out or that is being built.
                 if path.file_name().is_some_and(|name| {
                     repair::link_repair::is_held_link_name(&name.to_string_lossy())
-                }) {
+                }) || patch_output_recovery::tree::is_kept_copy(&real_path)
+                {
                     continue;
                 }
                 let mut linked = None;
@@ -16275,6 +16281,35 @@ mod tests {
             archives.is_empty(),
             "tombstones must not be playable: {archives:?}"
         );
+    }
+
+    /// Only the exact folder name EmuWiz generates is left out; folders the
+    /// player named, however similar, are scanned like any other.
+    #[test]
+    fn scanner_leaves_out_only_emuwiz_own_set_aside_copies() {
+        let root = test_root("scanner_leaves_out_set_aside_copies");
+        let source = root.join("library");
+        let players = [
+            ".emuwiz-patch-tree-my games",
+            ".emuwiz-patch-tree-abc",
+            ".emuwiz-patch-tree-abc123-old",
+            "emuwiz-patch-tree-abc123",
+            ".hidden",
+        ];
+        for name in players.iter().chain(&[".emuwiz-patch-tree-aB3xYz"]) {
+            fs::create_dir_all(source.join(name)).unwrap();
+            fs::write(source.join(name).join("Game.zip"), b"rom").unwrap();
+        }
+        let mut found: Vec<_> = ArchiveScanner::new(&scanner_config(&source))
+            .scan_archives()
+            .unwrap()
+            .into_iter()
+            .map(|archive| archive.path)
+            .collect();
+        found.sort();
+        let mut expected = players.map(|name| source.join(name).join("Game.zip"));
+        expected.sort();
+        assert_eq!(found, expected);
     }
 
     #[test]

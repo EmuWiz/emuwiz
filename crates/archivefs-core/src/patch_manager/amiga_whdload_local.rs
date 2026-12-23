@@ -109,6 +109,28 @@ pub struct AmigaProfileDiscovery {
     pub warnings: Vec<AmigaWarning>,
 }
 
+impl AmigaProfileDiscovery {
+    /// The setups of one emulator a game can be started with. A folder without
+    /// settings beside one that has them is the emulator's data folder
+    /// (`~/.local/share/amiberry` beside `~/.config/amiberry`), not a second
+    /// setup.
+    pub fn setups(&self, emulator: AmigaEmulatorKind) -> Vec<&AmigaProfile> {
+        let all = || {
+            self.profiles
+                .iter()
+                .filter(|profile| profile.emulator == emulator)
+        };
+        let with_settings: Vec<_> = all()
+            .filter(|profile| profile.global_config_path.is_some())
+            .collect();
+        if with_settings.is_empty() {
+            all().collect()
+        } else {
+            with_settings
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmigaProfileDiscoveryRoots {
     pub home: PathBuf,
@@ -762,11 +784,20 @@ fn discover_executables_all(roots: &AmigaProfileDiscoveryRoots) -> Vec<AmigaExec
         .into_iter()
         .filter(|(_, path)| regular(path))
         .map(|(_kind, path)| AmigaExecutable {
-            installation_type: if roots
-                .explicit_executables
-                .iter()
-                .any(|(_, candidate)| candidate == &path)
-            {
+            // Only a program set by hand is `Explicit`; the chosen one keeps
+            // its location's type (see `emulator_install_choice::set_by_hand`),
+            // so a chosen FS-UAE still starts the ordinary FS-UAE settings.
+            installation_type: if roots.explicit_executables.iter().any(|(kind, candidate)| {
+                candidate == &path
+                    && crate::emulator_install_choice::set_by_hand(
+                        match kind {
+                            AmigaEmulatorKind::Amiberry => "Amiberry",
+                            AmigaEmulatorKind::FsUae => "FS-UAE",
+                        },
+                        &path,
+                        std::slice::from_ref(candidate),
+                    )
+            }) {
                 AmigaInstallationType::Explicit
             } else {
                 AmigaInstallationType::Native
@@ -1118,6 +1149,7 @@ mod tests {
                 kick_name: None,
                 kick_size: None,
                 kick_crc: None,
+                kick_hints: Vec::new(),
                 config: Some("trainer=0".into()),
                 extension_bytes: Vec::new(),
             },
@@ -1220,6 +1252,29 @@ mod tests {
         assert_eq!(paths(&settings), vec![saved.join("MyA500.uae")]);
         // The data folder is the same installation: not offered a second time.
         assert_eq!(paths(&data), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn amiberrys_data_folder_beside_its_settings_is_not_a_second_setup() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config");
+        let data = temp.path().join("data");
+        fs::create_dir_all(config.join("amiberry")).unwrap();
+        fs::create_dir_all(data.join("amiberry/WHDBoot")).unwrap();
+        fs::write(config.join("amiberry/amiberry.conf"), "rom_path=/roms\n").unwrap();
+        let found = discover_amiga_profiles(&AmigaProfileDiscoveryRoots {
+            home: temp.path().join("home"),
+            xdg_config_home: config.clone(),
+            xdg_data_home: data,
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: Vec::new(),
+            known_version_outputs: BTreeMap::new(),
+        });
+        assert_eq!(found.profiles.len(), 2);
+        let setups = found.setups(AmigaEmulatorKind::Amiberry);
+        assert_eq!(setups.len(), 1);
+        assert_eq!(setups[0].configuration_root, config.join("amiberry"));
     }
 
     #[test]

@@ -36,6 +36,8 @@ mod cheat_catalogue;
 mod cheat_compatibility;
 #[cfg(test)]
 mod cheat_consolidation_tests;
+#[cfg(all(test, unix))]
+mod chosen_copy_binding_tests;
 /// Synthetic WHDLoad slave and inspection fixtures shared with the launch tests.
 #[cfg(test)]
 pub(crate) use whdload_trainer_discovery::tests as whdload_trainer_discovery_fixtures;
@@ -169,6 +171,7 @@ mod launch_memory;
 mod scummvm_trainer;
 mod shared_preview;
 mod shared_transaction;
+mod snes9x_cht;
 mod snes9x_local;
 mod staging_job;
 mod stella_local;
@@ -630,9 +633,9 @@ pub use duckstation_local::{
     DuckStationProfile, DuckStationProfileDiscovery, DuckStationProfileDiscoveryRoots,
     DuckStationSaveStateInventory, DuckStationSerialMapping, DuckStationSettings,
     DuckStationTextureInventory, DuckStationUserDirectoryMode, DuckStationWarning,
-    DuckStationWarningKind, discover_duckstation_profiles, inspect_duckstation_game,
-    inspect_duckstation_playlist, normalize_duckstation_ps1_serial, parse_duckstation_version,
-    resolve_duckstation_native_launch_binding,
+    DuckStationWarningKind, discover_duckstation_profiles, duckstation_portable_roots,
+    inspect_duckstation_game, inspect_duckstation_playlist, normalize_duckstation_ps1_serial,
+    parse_duckstation_version, resolve_duckstation_native_launch_binding,
 };
 pub use duckstation_native::{
     DuckStationBatchConflict, DuckStationDiscTopology, DuckStationFolders,
@@ -897,9 +900,13 @@ pub use pcsx2::{
     Pcsx2InstallationCandidate, ReadOnlyFilesystem, ReadOnlyPcsx2Adapter,
 };
 pub use pcsx2_firmware::{
+    FlatpakAccess, PCSX2_CHOOSES_WORDS, Pcsx2BiosAnswer, Pcsx2BiosFinding, Pcsx2BiosSelection,
     Pcsx2BiosVerificationOutcome, Pcsx2GameInspectionWithFirmware, Pcsx2VerifiedBios,
-    inspect_pcsx2_game_with_firmware_evidence, pcsx2_profile_bios_inputs,
-    pcsx2_profile_bios_verification, resolve_pcsx2_bios,
+    flatpak_app_id_of, flatpak_existing_access, flatpak_own_folder,
+    inspect_pcsx2_game_with_firmware_evidence, lexical_normal, pcsx2_bios_read_grants,
+    pcsx2_bios_read_only_note, pcsx2_profile_bios_answer, pcsx2_profile_bios_inputs,
+    pcsx2_profile_bios_selection, pcsx2_profile_bios_verification, resolve_pcsx2_bios,
+    select_pcsx2_bios,
 };
 pub use pcsx2_identity::{
     Pcsx2GameIdentity, Pcsx2IdentityState, Pcsx2ProfileChoiceError, confirmed_pcsx2_profile,
@@ -929,6 +936,7 @@ pub use pcsx2_local::{
     Pcsx2SerialMapping, Pcsx2Settings, Pcsx2TextureInventory, Pcsx2UserDirectoryMode,
     discover_pcsx2_profiles, inspect_pcsx2_game, inspect_pcsx2_profile,
     inspect_pcsx2_profile_with_activation, match_pcsx2_inventory, parse_pcsx2_version,
+    pcsx2_bios_folder, pcsx2_configured_folder, pcsx2_old_portable_id_names, pcsx2_profile_folder,
     resolve_pcsx2_memcard_slots, resolve_pcsx2_native_launch_binding,
 };
 pub use pcsx2_pnach::{
@@ -1225,6 +1233,9 @@ pub use whdload_trainer_storage::{
     WHDLOAD_TRAINER_OPTION_EXTENSION, WHDLOAD_TRAINER_OPTION_FOLDER, WhdloadTrainerStorageError,
     whdload_trainer_option_file, whdload_trainer_option_file_in,
 };
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use xemu_local::set_flatpak_launcher_for_test as set_xemu_flatpak_launcher_for_test;
 pub use xemu_local::{
     XEMU_MAX_CONFIG_BYTES, XEMU_MAX_PROFILES, XemuConfig, XemuDiscoveryError, XemuExecutable,
     XemuGameIdMapping, XemuGameInspection, XemuGameRequest, XemuHealth, XemuInstallationType,

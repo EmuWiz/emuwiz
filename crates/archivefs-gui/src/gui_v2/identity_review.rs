@@ -304,11 +304,28 @@ impl DatKnowledge {
         }
     }
 
-    /// The most decisive of several sources' answers for one game.
-    pub(super) fn best(all: Vec<Self>) -> Option<Self> {
-        all.into_iter()
-            .filter(|knowledge| !knowledge.stale)
-            .max_by_key(Self::rank)
+    /// The most decisive of several sources' answers for one game. Of equally
+    /// trusted ones that verify it and name it alike but for a release number,
+    /// the plain name.
+    pub(super) fn best(mut all: Vec<Self>) -> Option<Self> {
+        all.retain(|knowledge| !knowledge.stale);
+        let verifies =
+            |one: &&Self| matches!(one.state, DatVerificationState::VerifiedSingleMatch { .. });
+        let trusted = all.iter().filter(verifies).any(|one| one.trusted_source);
+        let verified: Vec<(usize, &str)> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, one)| verifies(one) && one.trusted_source == trusted)
+            .filter_map(|(index, one)| Some((index, one.title.as_deref()?)))
+            .collect();
+        let names: Vec<&str> = verified.iter().map(|(_, name)| *name).collect();
+        if names.iter().any(|name| *name != names[0])
+            && let Some(plain) = archivefs_core::dat::release_names::plain_name(&names)
+        {
+            let index = verified[plain].0;
+            return Some(all.swap_remove(index));
+        }
+        all.into_iter().max_by_key(Self::rank)
     }
 }
 
@@ -331,6 +348,13 @@ pub(super) struct VerifiedFacts {
     pub source: Option<String>,
     /// Verified by the file's own evidence rather than by a DAT audit.
     pub by_file_evidence: bool,
+    /// Verified as the disk inside the catalogue's DIM image.
+    pub as_dim_image: bool,
+}
+
+/// Whether a conflict is only that some of the game's disks are missing.
+pub(super) fn partly(detail: &str) -> bool {
+    detail.starts_with(archivefs_core::dat::dim_contents::PARTLY)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,6 +412,9 @@ impl Review {
         match &self.state {
             ReviewState::Verified(_) => "Verified",
             ReviewState::ReferenceMatched => "Matched to reference data",
+            ReviewState::Conflict { detail } if partly(detail) => {
+                "Only part of this game was matched"
+            }
             ReviewState::Conflict { .. } => "The evidence disagrees",
             ReviewState::Ambiguous { .. } => "We found more than one possible match",
             ReviewState::NoSystem => "This game needs a system",
@@ -412,12 +439,17 @@ impl Review {
             ReviewState::Verified(facts) if facts.by_file_evidence => {
                 "EmuWiz verified this game from the file's own contents.".to_string()
             }
+            ReviewState::Verified(facts) if facts.as_dim_image => {
+                use archivefs_core::dat::dim_contents::{VERIFIED, VERIFIED_DETAIL};
+                format!("{VERIFIED} {VERIFIED_DETAIL}")
+            }
             ReviewState::Verified(_) => {
                 "Its exact fingerprint matches one entry in trusted identification data.".to_string()
             }
             ReviewState::ReferenceMatched => {
                 "This set was checked against the MAME reference data.".to_string()
             }
+            ReviewState::Conflict { detail } if partly(detail) => detail.clone(),
             ReviewState::Conflict { detail } => format!(
                 "Trusted evidence disagrees about what this is ({detail}). EmuWiz will not pick one for you."
             ),
@@ -497,6 +529,10 @@ pub(super) fn review_for(game: &Game, ctx: &IdentityContext, dat: Option<&DatKno
                     .or_else(|| game.dat_exact.flatten().map(str::to_string)),
                 by_file_evidence: class == IdentityAttention::Identified
                     && game.dat_exact.is_none(),
+                as_dim_image: canonical.is_some_and(|k| {
+                    matches!(&k.state, DatVerificationState::VerifiedSingleMatch { algorithm }
+                        if algorithm == archivefs_core::dat::dim_contents::ALGORITHM)
+                }),
                 title,
             }),
             apparent_release: None,

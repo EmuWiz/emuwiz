@@ -647,6 +647,8 @@ fn reset_moves_a_linked_games_changes_aside_and_says_where() {
         kept_by: KeptBy::Layer,
         sizes: Vec::new(),
         unfinished: Vec::new(),
+        removals: Vec::new(),
+        interrupted: None,
     };
     assert!(linked.has_changes());
     let note = reset_linked_changes(&linked, &DosBoxClosed);
@@ -897,6 +899,8 @@ fn reset_use_again_and_removal_are_refused_unless_dosbox_is_known_to_be_closed()
             kept_by: KeptBy::Layer,
             sizes: Vec::new(),
             unfinished: Vec::new(),
+            removals: Vec::new(),
+            interrupted: None,
         };
         let note = reset_linked_changes(&on_page, &DosBoxIs(answer));
         if answer == EmulatorQuiescence::Unknown {
@@ -1014,4 +1018,364 @@ fn the_removal_questions_name_the_game_what_goes_and_what_stays() {
     );
     assert!(body.contains("It holds no progress"), "{body}");
     assert!(body.contains("Removing it cannot be undone."), "{body}");
+}
+
+// --- the same actions, carried out on a worker -------------------------------
+
+/// Every text the DOSBox card shows in one frame.
+fn card_texts(ctx: &egui::Context, state: &mut StandaloneLaunchState) -> String {
+    fn collect(shape: &egui::Shape, into: &mut String) {
+        match shape {
+            egui::Shape::Text(text) => {
+                into.push_str(text.galley.text());
+                into.push('\n');
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, into)),
+            _ => {}
+        }
+    }
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| show(ui, &dos(), state));
+    });
+    let mut texts = String::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, &mut texts);
+    }
+    texts
+}
+
+#[test]
+fn while_kept_changes_are_moved_the_game_is_neither_checked_nor_offered() {
+    let f = fixture(CLEAN);
+    let ctx = egui::Context::default();
+    let mut state = StandaloneLaunchState::default();
+    state.dosbox.focus(Some(&f.game));
+    let (release, wait) = mpsc::channel::<()>();
+    let window = std::thread::current().id();
+    state.dosbox.kept_job = Some(kept_changes::KeptJob::run(
+        &ctx,
+        f.game.clone(),
+        "Moving this game's changes aside…",
+        move || {
+            assert_ne!(std::thread::current().id(), window);
+            let _ = wait.recv();
+            "Moved.".into()
+        },
+    ));
+    // The window goes on drawing, says what is happening, and starts no
+    // check, so there is nothing to approve or to play.
+    let texts = card_texts(&ctx, &mut state);
+    assert!(
+        texts.contains("Moving this game's changes aside"),
+        "{texts}"
+    );
+    assert!(state.dosbox.key.is_none() && state.dosbox.job.is_none());
+    assert!(state.dosbox.request().is_none());
+
+    // Another game can be looked at meanwhile; the work goes on, and is
+    // still there when this game is shown again.
+    let other = f.game.with_file_name("Another game");
+    std::fs::create_dir(&other).unwrap();
+    state.dosbox.focus(Some(&other));
+    let texts = card_texts(&ctx, &mut state);
+    assert!(!texts.contains("Moving this game's changes"), "{texts}");
+    assert!(state.dosbox.key.is_some());
+    state.dosbox.focus(Some(&f.game));
+    let texts = card_texts(&ctx, &mut state);
+    assert!(
+        texts.contains("Moving this game's changes aside"),
+        "{texts}"
+    );
+    assert!(state.dosbox.key.is_none());
+
+    // Done: what happened is kept for the card and the game is checked anew.
+    release.send(()).unwrap();
+    for _ in 0..2000 {
+        card_texts(&ctx, &mut state);
+        if state.dosbox.kept_job.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(state.dosbox.kept_job.is_none(), "the work did not end");
+    assert_eq!(state.dosbox.reset_note.as_deref(), Some("Moved."));
+    assert!(state.dosbox.key.is_some());
+}
+
+#[test]
+fn every_kept_action_says_what_happened_and_refuses_while_dosbox_may_be_running() {
+    use kept_changes::{KeptAction, carry_out};
+    let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
+    let aliases = tempfile::tempdir().unwrap();
+    let row = aliases.path().join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &row).unwrap();
+    let before = listing(&real);
+    let linked = linked_of(&check_without_layering(&f, &row)).clone();
+    let overlay = linked.changes.clone().unwrap();
+    let save = overlay.mount.upper.join("SAVE.DAT");
+    std::fs::write(&save, "level 3").unwrap();
+
+    let running = DosBoxIs(EmulatorQuiescence::Running);
+    let said = carry_out(&linked, &KeptAction::Reset, &running);
+    assert!(said.contains("Nothing was deleted"), "{said}");
+    assert_eq!(std::fs::read_to_string(&save).unwrap(), "level 3");
+
+    let said = carry_out(&linked, &KeptAction::Reset, &DosBoxClosed);
+    assert!(said.contains("moved aside, not deleted"), "{said}");
+    let aside = overlay.earlier()[0].path.clone();
+
+    for action in [
+        KeptAction::UseAgain(aside.clone()),
+        KeptAction::RemoveEarlier(aside.clone()),
+    ] {
+        let said = carry_out(&linked, &action, &running);
+        assert!(said.starts_with("That could not be done"), "{said}");
+        assert!(aside.join("SAVE.DAT").exists());
+    }
+    let said = carry_out(
+        &linked,
+        &KeptAction::Tick(aside.clone(), true),
+        &DosBoxClosed,
+    );
+    assert_eq!(said, "Noted.");
+    let said = carry_out(
+        &linked,
+        &KeptAction::RemoveEarlier(aside.clone()),
+        &DosBoxClosed,
+    );
+    assert!(said.contains("Untick Keep"), "{said}");
+    carry_out(
+        &linked,
+        &KeptAction::Tick(aside.clone(), false),
+        &DosBoxClosed,
+    );
+
+    let said = carry_out(&linked, &KeptAction::UseAgain(aside), &DosBoxClosed);
+    assert!(said.contains("in use again"), "{said}");
+    assert_eq!(std::fs::read_to_string(&save).unwrap(), "level 3");
+    assert_eq!(listing(&real), before);
+}
+
+/// A game linked into the library under two names, with something saved.
+fn two_rows(f: &Fixture, aliases: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
+    let real = f.game.canonicalize().unwrap();
+    let rows = ["Game One (link)", "Game One (second link)"].map(|name| {
+        let row = aliases.path().join(name);
+        std::os::unix::fs::symlink(&real, &row).unwrap();
+        row
+    });
+    let overlay = linked_of(&check_without_layering(f, &rows[0]))
+        .changes
+        .clone()
+        .unwrap();
+    std::fs::write(overlay.mount.upper.join("SAVE.DAT"), "level 3").unwrap();
+    let [first, second] = rows;
+    (first, second, overlay.folder)
+}
+
+/// Draws until the action under way has ended.
+fn draw_until_done(ctx: &egui::Context, state: &mut StandaloneLaunchState) -> String {
+    let mut texts = String::new();
+    for _ in 0..2000 {
+        texts = card_texts(ctx, state);
+        if state.dosbox.kept_job.is_none() {
+            return texts;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the work did not end: {texts}");
+}
+
+#[test]
+fn an_action_that_ends_while_another_game_is_shown_is_told_when_its_game_is_shown() {
+    let f = fixture(CLEAN);
+    let ctx = egui::Context::default();
+    let mut state = StandaloneLaunchState::default();
+    let other = f.game.with_file_name("Another game");
+    std::fs::create_dir(&other).unwrap();
+    state.dosbox.kept_job = Some(kept_changes::KeptJob::run(
+        &ctx,
+        f.game.clone(),
+        "Moving…",
+        || "Moved aside, not deleted.".into(),
+    ));
+    state.dosbox.focus(Some(&other));
+    let texts = draw_until_done(&ctx, &mut state);
+    assert!(!texts.contains("Moved aside"), "{texts}");
+    // Yet another visit elsewhere does not lose it.
+    state.dosbox.focus(None);
+    state.dosbox.focus(Some(&other));
+    assert!(!card_texts(&ctx, &mut state).contains("Moved aside"));
+
+    state.dosbox.focus(Some(&f.game));
+    let texts = card_texts(&ctx, &mut state);
+    assert!(texts.contains("Moved aside, not deleted."), "{texts}");
+    // Also when the check that follows is refused.
+    state.dosbox.job = None;
+    state.dosbox.result = Some(refused("DOSBox is not installed."));
+    let texts = card_texts(&ctx, &mut state);
+    assert!(texts.contains("DOSBox is not installed."), "{texts}");
+    assert!(texts.contains("Moved aside, not deleted."), "{texts}");
+}
+
+#[test]
+fn two_rows_of_one_folder_both_wait_while_its_changes_are_moved() {
+    let f = fixture(CLEAN);
+    let aliases = tempfile::tempdir().unwrap();
+    let (first, second, folder) = two_rows(&f, &aliases);
+    let overlays = overlays(&f);
+    let real = archivefs_core::launch::dosbox_overlay::RealFolder::inspect(
+        &f.game.canonicalize().unwrap(),
+    )
+    .unwrap();
+    // The premise: the second row leads to the same kept changes.
+    assert_eq!(
+        overlays.existing(&second, &real, "other").unwrap().folder,
+        folder
+    );
+    let DosBoxCheck::Ready(mut ready) = check_dosbox_game_in(
+        &f.game.canonicalize().unwrap(),
+        &dos(),
+        binding(&f),
+        DosBoxHostAccess::none(),
+        &f.bwrap_ok,
+        Ok(overlays.clone()),
+    ) else {
+        panic!("the game was refused");
+    };
+    let ctx = egui::Context::default();
+    let mut state = StandaloneLaunchState::default();
+    state.dosbox.focus(Some(&second));
+    let show_second = |state: &mut StandaloneLaunchState, ready: &DosBoxReady| {
+        state.dosbox.key = Some((second.clone(), dos()));
+        state.dosbox.job = None;
+        state.dosbox.result = Some(DosBoxCheck::Ready(Box::new(ready.clone())));
+        assert!(state.dosbox.approve());
+    };
+    let (release, wait) = mpsc::channel::<()>();
+    let start = |state: &mut StandaloneLaunchState| {
+        state.dosbox.kept_job = Some(kept_changes::KeptJob::run(
+            &ctx,
+            first.clone(),
+            "Moving…",
+            move || {
+                let _ = wait.recv();
+                "Moved.".into()
+            },
+        ));
+    };
+    start(&mut state);
+    // A game that is not linked keeps nothing there and is not held up.
+    show_second(&mut state, &ready);
+    assert!(state.dosbox.request().is_some());
+
+    ready.linked = Some(LinkedReady {
+        game: archivefs_core::launch::locate_linked_dosbox_game(&second)
+            .unwrap()
+            .unwrap(),
+        changes: overlays.existing(&second, &real, "other"),
+        replaced: None,
+        kept_by: KeptBy::Layer,
+        sizes: Vec::new(),
+        unfinished: Vec::new(),
+        removals: Vec::new(),
+        interrupted: None,
+    });
+    show_second(&mut state, &ready);
+    assert!(state.dosbox.request().is_none());
+    let texts = card_texts(&ctx, &mut state);
+    assert!(texts.contains(WAITS_FOR_KEPT_CHANGES), "{texts}");
+    assert!(!texts.contains("User-approved"), "{texts}");
+
+    // Afterwards this row is checked again: its answer is out of date. The
+    // link goes first, so that this check, which looks at the real computer,
+    // ends at once.
+    std::fs::remove_file(&second).unwrap();
+    release.send(()).unwrap();
+    draw_until_done(&ctx, &mut state);
+    assert!(state.dosbox.approval.is_none());
+}
+
+#[test]
+fn a_removal_that_was_cut_off_is_listed_and_finished_only_when_asked() {
+    use kept_changes::{KeptAction, carry_out};
+    let f = fixture(CLEAN);
+    let aliases = tempfile::tempdir().unwrap();
+    let (row, _, folder) = two_rows(&f, &aliases);
+    let left = folder.join(".upper.reset-1700000000.removing");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::write(left.join("SAVE.DAT"), [0u8; 1234]).unwrap();
+    // The saved changes make a computer without layering refuse the game;
+    // move them aside so that the page is shown.
+    let overlay = overlays(&f)
+        .existing(
+            &row,
+            &archivefs_core::launch::dosbox_overlay::RealFolder::inspect(
+                &f.game.canonicalize().unwrap(),
+            )
+            .unwrap(),
+            "",
+        )
+        .unwrap();
+    overlay.reset().unwrap();
+
+    let linked = linked_of(&check_without_layering(&f, &row)).clone();
+    assert_eq!(linked.removals, vec![(left.clone(), 1234)]);
+    assert!(left.exists());
+    let (title, body) = finish_removal_question("Game One", &left, 1234);
+    assert!(title.contains("Game One"));
+    assert!(body.contains("cannot be undone") && body.contains("did not finish"));
+
+    let said = carry_out(
+        &linked,
+        &KeptAction::FinishRemoval(left.clone()),
+        &DosBoxClosed,
+    );
+    assert!(said.starts_with("Removed."), "{said}");
+    assert!(!left.exists());
+    assert_eq!(overlay.earlier().len(), 1);
+}
+
+#[test]
+fn a_removal_that_stops_halfway_never_says_that_nothing_was_deleted() {
+    use kept_changes::{KeptAction, carry_out};
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture(CLEAN);
+    let aliases = tempfile::tempdir().unwrap();
+    let (row, _, folder) = two_rows(&f, &aliases);
+    let real = archivefs_core::launch::dosbox_overlay::RealFolder::inspect(
+        &f.game.canonicalize().unwrap(),
+    )
+    .unwrap();
+    let overlay = overlays(&f).existing(&row, &real, "").unwrap();
+    let locked = overlay.mount.upper.join("LOCKED");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("A.DAT"), "1234").unwrap();
+    let aside = overlay.reset().unwrap().unwrap();
+    let linked = linked_of(&check_without_layering(&f, &row)).clone();
+    let locked = aside.join("LOCKED");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Root may delete it all the same; then there is nothing to stop at.
+    let as_root = std::fs::write(locked.join("probe"), "").is_ok();
+
+    let said = carry_out(&linked, &KeptAction::RemoveEarlier(aside), &DosBoxClosed);
+    if as_root {
+        assert!(said.starts_with("Removed."), "{said}");
+        return;
+    }
+    let left = overlay.unfinished_removals();
+    assert_eq!(left.len(), 1, "{said}");
+    std::fs::set_permissions(
+        left[0].join("LOCKED"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    assert!(!said.contains("Nothing was deleted"), "{said}");
+    assert!(said.contains("did not finish"), "{said}");
+    assert!(said.contains(&left[0].display().to_string()), "{said}");
+    assert!(left[0].starts_with(&folder));
+    // The locked file, and the save when it was not reached before.
+    assert!([4, 11].contains(&overlay.finish_removal(&left[0]).unwrap()));
+    assert!(!left[0].exists());
 }

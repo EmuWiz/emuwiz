@@ -125,12 +125,7 @@ fn executables(roots: &MesenProfileDiscoveryRoots) -> Vec<MesenExecutable> {
 }
 
 fn executables_all(roots: &MesenProfileDiscoveryRoots) -> Vec<MesenExecutable> {
-    let mut paths: Vec<(PathBuf, MesenInstallationType)> = roots
-        .explicit_executables
-        .iter()
-        .cloned()
-        .map(|p| (p, MesenInstallationType::Explicit))
-        .collect();
+    let mut paths: Vec<(PathBuf, MesenInstallationType)> = Vec::new();
     if let Some(path) = env::var_os("PATH") {
         for dir in env::split_paths(&path) {
             for name in EXECUTABLE_NAMES {
@@ -138,6 +133,16 @@ fn executables_all(roots: &MesenProfileDiscoveryRoots) -> Vec<MesenExecutable> {
             }
         }
     }
+    // The chosen program keeps the type its location gives it (see
+    // `emulator_install_choice::set_by_hand`).
+    let listed = crate::emulator_install_choice::listed_programs(
+        "Mesen",
+        &roots.explicit_executables,
+        &paths,
+        MesenInstallationType::Explicit,
+        MesenInstallationType::Native,
+    );
+    paths.extend(listed);
     paths.sort();
     paths.dedup();
     crate::path_alias::dedup_by_real_path(&mut paths, |entry| &entry.0);
@@ -415,5 +420,53 @@ mod chosen_installation_tests {
         crate::emulator_install_choice::set_in_memory_for_test("Mesen", None);
         assert_eq!(chosen, vec![programs[1].clone()]);
         assert!(fallback.is_empty(), "{fallback:?}");
+    }
+
+    /// A portable Mesen (`settings.json` beside it), chosen in Emulator
+    /// Setup in a folder of its own while `~/.config/Mesen2` also exists:
+    /// Play binds it with the folder beside it, never the ordinary one.
+    #[test]
+    fn a_chosen_portable_copy_keeps_the_settings_beside_it() {
+        let _guard = crate::emulator_install_choice::test_guard();
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let beside = root.join("games/mesen");
+        fs::create_dir_all(&beside).unwrap();
+        fs::write(beside.join(SETTINGS_FILE), b"{}").unwrap();
+        fs::create_dir_all(root.join("config/Mesen2")).unwrap();
+        fs::write(root.join("config/Mesen2").join(SETTINGS_FILE), b"{}").unwrap();
+        let program = beside.join("Mesen");
+        fs::write(&program, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        crate::emulator_install_choice::set_in_memory_for_test(
+            "Mesen",
+            Some(crate::emulator_install_choice::Choice::Path {
+                path: program.clone(),
+            }),
+        );
+        let roots = MesenProfileDiscoveryRoots {
+            home: root.to_path_buf(),
+            xdg_config_home: root.join("config"),
+            explicit_configuration_roots: Vec::new(),
+            // Exactly what `from_environment` takes.
+            explicit_executables: crate::emulator_install_choice::chosen_programs("Mesen"),
+            known_version_outputs: BTreeMap::new(),
+        };
+        let bound: Vec<(PathBuf, PathBuf)> = discover_mesen_profiles(&roots)
+            .profiles
+            .iter()
+            .filter(|profile| profile.eligible)
+            .filter_map(|profile| {
+                resolve_mesen_native_launch_binding(profile)
+                    .ok()
+                    .map(|binding| (binding.executable, profile.configuration_path.clone()))
+            })
+            .collect();
+        crate::emulator_install_choice::set_in_memory_for_test("Mesen", None);
+        assert_eq!(bound, vec![(program, beside)]);
     }
 }

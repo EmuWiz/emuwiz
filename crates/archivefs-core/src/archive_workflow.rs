@@ -808,6 +808,7 @@ fn classify_tool_failure(error: ProcessError) -> ArchiveEligibility {
         ProcessError::Io { .. }
         | ProcessError::InvalidLimits
         | ProcessError::Sink { .. }
+        | ProcessError::Cancelled
         | ProcessError::CleanupFailure { .. } => ArchiveEligibility::ToolFailed,
     }
 }

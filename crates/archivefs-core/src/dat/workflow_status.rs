@@ -179,6 +179,8 @@ pub struct GameCounts {
     pub to_check: usize,
     /// Cannot be checked now: no catalogue, no system, or no file.
     pub waiting: usize,
+    /// Why those wait.
+    pub why_waiting: WhyWaiting,
     /// Old places a file has left.
     pub moved: usize,
     /// Checked since EmuWiz was opened, and how many of those are verified,
@@ -187,9 +189,23 @@ pub struct GameCounts {
     pub verified_now: usize,
 }
 
+/// Why games cannot be checked now. All zero in a count that was kept by a
+/// version that did not note it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WhyWaiting {
+    /// No catalogue in use lists their system or their kind of file.
+    pub no_catalogue: usize,
+    pub system_unknown: usize,
+    pub file_away: usize,
+    /// Read only when the person allows it.
+    pub on_network: usize,
+}
+
 impl GameCounts {
     pub fn from_collection(counts: &CollectionCounts) -> Self {
         let all = &counts.all;
+        let wait = |why| all.waiting.get(&why).copied().unwrap_or(0);
         Self {
             games: all.current_games,
             verified: all.verified,
@@ -199,6 +215,12 @@ impl GameCounts {
             need_choice: all.needs_choice,
             to_check: all.ready_to_check + all.needs_checking_again,
             waiting: all.waiting_total() + all.unplaced,
+            why_waiting: WhyWaiting {
+                no_catalogue: wait(WaitingFor::Catalogue),
+                system_unknown: wait(WaitingFor::SystemKnown),
+                file_away: wait(WaitingFor::FileAccess),
+                on_network: wait(WaitingFor::NetworkStorage),
+            },
             moved: all.file_moved,
             checked_now: 0,
             verified_now: 0,
@@ -534,6 +556,41 @@ impl WorkflowStatus {
             }
         };
         [catalogues, games]
+    }
+
+    /// Why games wait, most first. `None` when none waits.
+    pub fn waiting_line(&self) -> Option<String> {
+        let why = &self.games.as_ref()?.why_waiting;
+        let named: Vec<&str> = self
+            .systems_without_catalogue
+            .iter()
+            .take(2)
+            .map(|one| one.system.as_str())
+            .collect();
+        let named = match named.is_empty() {
+            true => String::new(),
+            false => format!(", such as {}", named.join(" and ")),
+        };
+        let mut parts = [
+            (
+                why.no_catalogue,
+                format!("no catalogue in use lists their system or kind of file{named}"),
+            ),
+            (why.system_unknown, "their system is not known yet".into()),
+            (why.file_away, "their file can\u{2019}t be reached now".into()),
+            (
+                why.on_network,
+                "they are on network storage or in an archive mount, which is read only if you allow it"
+                    .into(),
+            ),
+        ];
+        parts.sort_by_key(|(games, _)| std::cmp::Reverse(*games));
+        let parts: Vec<String> = parts
+            .iter()
+            .filter(|(games, _)| *games > 0)
+            .map(|(games, why)| format!("{} because {why}", number(*games)))
+            .collect();
+        (!parts.is_empty()).then(|| format!("Waiting: {}.", parts.join("; ")))
     }
 
     /// What the last change of the catalogues did to the results. How many
@@ -1120,6 +1177,29 @@ mod tests {
             need.or.as_ref().map(Step::label).as_deref(),
             Some("Choose the folder again")
         );
+    }
+
+    #[test]
+    fn the_page_says_why_games_wait() {
+        let mut counts = CollectionCounts::default();
+        counts.all.waiting = [(WaitingFor::Catalogue, 5_073), (WaitingFor::FileAccess, 3)].into();
+        let mut facts = counted_facts();
+        assert_eq!(WorkflowStatus::new(facts.clone()).waiting_line(), None);
+        facts.games = Some(GameCounts::from_collection(&counts));
+        facts.systems_without_catalogue = [("Sharp X68000", 2_945), ("Amiga", 2_128)]
+            .map(|(system, games)| SystemWithoutCatalogue {
+                system: system.into(),
+                games,
+            })
+            .into();
+        assert_eq!(
+            WorkflowStatus::new(facts).waiting_line().unwrap(),
+            "Waiting: 5,073 because no catalogue in use lists their system or kind of file, \
+             such as Sharp X68000 and Amiga; 3 because their file can\u{2019}t be reached now."
+        );
+        // A count kept by an earlier version has no reasons.
+        let kept: GameCounts = serde_json::from_str(r#"{"games":9,"waiting":4}"#).unwrap();
+        assert_eq!((kept.waiting, kept.why_waiting), (4, WhyWaiting::default()));
     }
 
     #[test]

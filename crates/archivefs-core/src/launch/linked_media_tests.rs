@@ -765,14 +765,28 @@ fn the_cleanup_waits_once_however_many_games_are_running() {
         let media = resolve_linked_media(&link).unwrap().unwrap();
         held.push(stage_linked_media(&f.managed(), &media).unwrap());
     }
-    let started = std::time::Instant::now();
-    let report = retire_idle_linked_layouts(&f.managed());
-    let took = started.elapsed();
+    // Each lock really is held, so each is refused after the waiting it was
+    // given. What is counted is the waiting handed out, not the time it took.
+    let mut given = Vec::new();
+    let report = retire_idle_linked_layouts_locking(&f.managed(), &mut |key, patience| {
+        given.push(patience);
+        let refused = lock_layout_within(&f.managed(), key, std::time::Duration::ZERO);
+        // As if it had waited out everything it was given.
+        (refused, patience)
+    });
     assert_eq!(report.busy.len(), 4, "{report:?}");
+    assert_eq!(given.len(), 4, "every layout was asked about");
+    assert_eq!(given[0], LOCK_PATIENCE, "the first gets the whole wait");
     assert!(
-        took < LOCK_PATIENCE * 2,
-        "four running games cost {took:?}; one shared wait is {LOCK_PATIENCE:?}"
+        given[1..].iter().all(|left| left.is_zero()),
+        "the rest get none: {given:?}"
     );
+    assert_eq!(
+        given.iter().sum::<std::time::Duration>(),
+        LOCK_PATIENCE,
+        "one shared wait however many games are running"
+    );
+    drop(held);
 }
 
 #[test]
@@ -807,4 +821,171 @@ fn a_launch_that_stopped_partway_does_not_block_the_game_for_good() {
     assert!(!dir.join(first).exists());
     // The real file is untouched.
     assert!(f.p("store/Partway (Track 1).bin").is_file());
+}
+
+/// One process entry that never answers (a file whose read blocks) must not
+/// hold the clean-up: after the limit the layout counts as in use, which is
+/// the safe side.
+#[test]
+fn a_process_entry_that_never_answers_ends_the_scan_at_the_limit_as_in_use() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+    let f = Fixture::new();
+    let dir = f.p("managed/0123456789abcdef");
+    fs::create_dir_all(&dir).unwrap();
+    // SAFETY: a plain system call without arguments.
+    let euid = unsafe { libc::geteuid() };
+    let proc_root = f.p("proc-stuck");
+    fake_proc(&proc_root, euid, 1_000_000, &[(400, b"x", None, 2_000_000)]);
+    // The command line is a pipe nobody writes to: reading it blocks.
+    let cmdline = proc_root.join("400/cmdline");
+    fs::remove_file(&cmdline).unwrap();
+    let c_path = std::ffi::CString::new(cmdline.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid NUL-terminated path and a plain mode.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let probes = vec![LayoutProbe::of(&dir)];
+    let started = Instant::now();
+    let used = layouts_in_use_within(
+        proc_root,
+        probes,
+        std::process::id(),
+        euid,
+        Duration::from_millis(300),
+    );
+    assert_eq!(used, vec![true]);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    // The given-up scan is still out: the next look does not start another
+    // thread on the same stuck entry, it answers "in use" at once.
+    let again_started = Instant::now();
+    let again = layouts_in_use_within(
+        f.p("proc-stuck"),
+        vec![LayoutProbe::of(&dir)],
+        std::process::id(),
+        euid,
+        Duration::from_secs(30),
+    );
+    assert_eq!(again, vec![true]);
+    assert!(
+        again_started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        again_started.elapsed()
+    );
+    // Let the abandoned reader go.
+    drop(fs::OpenOptions::new().write(true).open(&cmdline));
+}
+
+/// A rebuild whose link target changed writes its record before it makes
+/// anything. If EmuWiz stops between, the old link may still be on disk: it
+/// must still be recognised as EmuWiz's own, or the game is refused for good.
+#[test]
+fn a_rebuild_with_a_changed_link_target_still_proves_the_old_link_after_a_stop() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Moved");
+    let link = f.link("library/psx/Moved.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = staged.dir.clone();
+    let old = staged.entries.clone();
+    drop(staged);
+    // The same names, made another way (a member's link now points elsewhere).
+    let moved: Vec<ManagedEntry> = old
+        .iter()
+        .map(|entry| match entry {
+            ManagedEntry::Link { name, .. } => ManagedEntry::Link {
+                name: name.clone(),
+                target: PathBuf::from("/somewhere/else").join(name),
+            },
+            other => other.clone(),
+        })
+        .collect();
+    let written = intended_entries(&old, moved.clone());
+    for entry in old.iter().chain(moved.iter()) {
+        assert!(written.contains(entry), "{entry:?} must stay recorded");
+    }
+    // Stopped after the record, before the links: the disk holds the old
+    // links, the record both.
+    write_manifest(&dir, &media.link, &written).unwrap();
+    let again = stage_linked_media(&f.managed(), &media)
+        .expect("the old links are EmuWiz's own and are replaced, not refused");
+    drop(again);
+    // A record holding both names the same path twice: the clean-up judges
+    // each by what is on disk and retires the layout without complaint.
+    write_manifest(&dir, &media.link, &written).unwrap();
+    let report = retire_idle_linked_layouts(&f.managed());
+    assert!(!dir.exists(), "{report:?}");
+}
+
+/// EmuWiz restarted and the same game is started while the crash clean-up is
+/// still looking at the processes: the start is turned away at the layout's
+/// lock (it never builds under the scan), and the layout is still there,
+/// whole, when the scan ends (a scan that cannot finish counts as in use).
+#[test]
+fn a_start_during_the_process_scan_is_turned_away_and_the_layout_survives() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Restarted");
+    let link = f.link("library/psx/Restarted.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = staged.dir.clone();
+    // The first EmuWiz is gone: its lock with it, the layout stays.
+    drop(staged);
+    // The scan meets a process entry that does not answer.
+    // SAFETY: a plain system call without arguments.
+    let euid = unsafe { libc::geteuid() };
+    let proc_root = f.p("proc-slow");
+    fake_proc(&proc_root, euid, 1_000_000, &[(500, b"x", None, 2_000_000)]);
+    let cmdline = proc_root.join("500/cmdline");
+    fs::remove_file(&cmdline).unwrap();
+    let c_path = std::ffi::CString::new(cmdline.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid NUL-terminated path and a plain mode.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let managed = f.managed();
+    let scan = {
+        let managed = managed.clone();
+        let proc_root = proc_root.clone();
+        std::thread::spawn(move || {
+            TEST_PROC_ROOT.with(|root| *root.borrow_mut() = Some(proc_root));
+            retire_idle_linked_layouts(&managed)
+        })
+    };
+    // The scan itself says when it has begun: it takes the layout's lock
+    // before it looks at any process, and this open is refused (ENXIO) until
+    // it is at the entry. Asking for the lock instead would not tell the scan
+    // from a program another test started, which can hold a copy of a lock for
+    // a moment. While this handle is open and silent, the entry does not
+    // answer: it is kept to the end.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let silent = loop {
+        let opened = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&cmdline);
+        match opened {
+            Ok(writer) => break writer,
+            Err(error) => assert_eq!(error.raw_os_error(), Some(libc::ENXIO), "{error}"),
+        }
+        assert!(std::time::Instant::now() < until, "the scan never began");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let refused = stage_linked_media(&managed, &media).err();
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|text| text.contains("already starting or running")),
+        "{refused:?}"
+    );
+    let report = scan.join().unwrap();
+    assert!(dir.exists(), "{report:?}");
+    assert_eq!(report.busy, vec![dir.clone()], "{report:?}");
+    assert!(report.removed.is_empty(), "{report:?}");
+    // The layout is usable again afterwards.
+    let again = stage_linked_media(&managed, &media).expect("the start goes on once the scan ends");
+    assert!(again.launch_path.exists());
+    // Lets the abandoned reader go.
+    drop(silent);
 }

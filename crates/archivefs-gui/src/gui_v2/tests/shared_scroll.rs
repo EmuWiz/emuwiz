@@ -25,6 +25,7 @@ fn ready(context: &egui::Context, section: Section, simple: bool, scale: f32) ->
     let empty = || ResolutionView {
         mode: EmulatorSelectionMode::Auto,
         selection_note: None,
+        choice_unreadable: false,
         outcome: ResolutionOutcome::NoInstallation {
             assessments: vec![],
         },

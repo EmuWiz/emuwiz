@@ -120,7 +120,7 @@ pub(super) const SURPRISE_ME: &str = "Surprise me";
 pub(super) const VERIFY_GAMES: &str = "Verify Games";
 /// Below this height the selected-game panel uses the compact cover so Play
 /// stays beside it instead of below a tall picture.
-const TIGHT_PANEL_HEIGHT: f32 = 440.0;
+const TIGHT_PANEL_HEIGHT: f32 = 560.0;
 /// The shortest body the Library lays itself out in; a shorter window scrolls
 /// the page to it rather than squeezing the shelf and the selected game.
 pub(super) const MIN_BODY_HEIGHT: f32 = 300.0;
@@ -2359,12 +2359,15 @@ impl App {
                                         dat.on_hover_text(note);
                                     }
                                 }
-                                this.game_collection_actions(ui, id, &game.title);
                                 if tight {
                                     // The detail scroll bar takes 12 points.
                                     let scrollbar = if compact { 0.0 } else { 12.0 };
+                                    // Play, Cancel and the reason come before
+                                    // Favourite and Collections, so they are in
+                                    // view without scrolling.
                                     Self::play_row(this, ui, game, text_width - scrollbar, tight);
                                 }
+                                this.game_collection_actions(ui, id, &game.title);
                             });
                         });
                     };
@@ -2411,66 +2414,7 @@ impl App {
                                     }
                                 });
                             }
-                            let style_target =
-                                (super::picture_style::applies_to_platform(&game.platform)
-                                    || super::picture_style::is_retroarch_style_system(
-                                        &game.platform,
-                                    )
-                                    || super::picture_style::is_mame_style_platform(
-                                        &game.platform,
-                                    ))
-                                .then(|| {
-                                    self.native_workflows.as_ref().and_then(|w| {
-                                        w.display_target(id, &game.archive.absolute_path)
-                                    })
-                                });
-                            if let Some(target) = style_target.filter(|target| {
-                                super::picture_style::offered_for(&game.platform, target.as_ref())
-                            }) {
-                                ui.add_space(theme::SPACE_SM);
-                                egui::CollapsingHeader::new("Picture style")
-                                    .id_salt(("v2_picture_style", id))
-                                    .default_open(false)
-                                    .show(ui, |ui| {
-                                        super::picture_style::show(
-                                            ui,
-                                            &mut self.picture_style,
-                                            id,
-                                            target.as_ref(),
-                                        )
-                                    });
-                            }
-                            if super::enhancements_panel::applies_to_platform(&game.platform) {
-                                super::enhancements_panel::show(
-                                    ui,
-                                    &mut self.enhancements,
-                                    id,
-                                    &game.archive.absolute_path,
-                                    &game.title,
-                                );
-                            }
-                            if super::controller_panel::applies_to_platform(&game.platform) {
-                                super::controller_panel::show(
-                                    ui,
-                                    &mut self.pcsx2_controller,
-                                    id,
-                                );
-                            }
-                            if super::ps2_style::applies_to_platform(&game.platform) {
-                                ui.add_space(theme::SPACE_SM);
-                                egui::CollapsingHeader::new("Picture, performance and audio")
-                                    .id_salt(("v2_ps2_style", id))
-                                    .default_open(false)
-                                    .show(ui, |ui| {
-                                        super::ps2_style::show(
-                                            ui,
-                                            &mut self.ps2_style,
-                                            id,
-                                            &game.archive.absolute_path,
-                                            &game.title,
-                                        )
-                                    });
-                            }
+                            self.game_setting_sections(ui, game);
                             ui.add_space(theme::SPACE_SM);
                             ui.collapsing("Advanced details", |ui| {
                                 self.artwork_provider_details(ui, id);
@@ -2478,6 +2422,81 @@ impl App {
                         });
                 });
             });
+    }
+
+    /// The per-game setting sections that used to live only in the selected-game
+    /// panel: Picture style, the enhancements, the controller page and the
+    /// PS2 picture/performance/audio page. One place draws them, for the
+    /// Library's side panel and for Game details, so both show the same state.
+    pub(super) fn game_setting_sections(&mut self, ui: &mut egui::Ui, game: &Game) {
+        let id = game.archive.id;
+        let style_target = (super::picture_style::applies_to_platform(&game.platform)
+            || super::picture_style::is_retroarch_style_system(&game.platform)
+            || super::picture_style::is_mame_style_platform(&game.platform))
+        .then(|| {
+            self.native_workflows
+                .as_ref()
+                .and_then(|w| w.display_target(id, &game.archive.absolute_path))
+        });
+        if let Some(target) = style_target
+            .filter(|target| super::picture_style::offered_for(&game.platform, target.as_ref()))
+        {
+            ui.add_space(theme::SPACE_SM);
+            egui::CollapsingHeader::new("Picture style")
+                .id_salt(("v2_picture_style", id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    super::picture_style::show(ui, &mut self.picture_style, id, target.as_ref())
+                });
+        }
+        if super::enhancements_panel::applies_to_platform(&game.platform) {
+            super::enhancements_panel::show(
+                ui,
+                &mut self.enhancements,
+                id,
+                &game.archive.absolute_path,
+                &game.title,
+            );
+        }
+        if let Some(target) = super::controller_panel::target_for_platform(&game.platform) {
+            let source = self
+                .native_workflows
+                .as_ref()
+                .map_or(super::native_workflows::PlaySource::Waiting, |workflows| {
+                    workflows.play_source(id, &game.archive.absolute_path)
+                });
+            match super::controller_panel::gate(target, &source) {
+                super::controller_panel::Gate::Show => {
+                    super::controller_panel::show(ui, &mut self.pcsx2_controller, id, target);
+                }
+                super::controller_panel::Gate::Say(line) => {
+                    ui.add_space(theme::SPACE_SM);
+                    ui.add(egui::Label::new(egui::RichText::new(&line).weak()).wrap());
+                    super::controller_panel::show_unavailable(
+                        ui,
+                        &mut self.pcsx2_controller,
+                        id,
+                        target,
+                        &line,
+                    );
+                }
+            }
+        }
+        if super::ps2_style::applies_to_platform(&game.platform) {
+            ui.add_space(theme::SPACE_SM);
+            egui::CollapsingHeader::new("Picture, performance and audio")
+                .id_salt(("v2_ps2_style", id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    super::ps2_style::show(
+                        ui,
+                        &mut self.ps2_style,
+                        id,
+                        &game.archive.absolute_path,
+                        &game.title,
+                    )
+                });
+        }
     }
 
     /// The game's real launch readiness with its one primary button (Play

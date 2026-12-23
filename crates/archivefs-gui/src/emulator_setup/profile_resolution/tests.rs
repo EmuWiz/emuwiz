@@ -325,7 +325,13 @@ fn an_unreadable_remembered_choice_is_reported_not_hidden() {
             .any(|w| w.contains("could not be read")),
         "{view:#?}"
     );
-    assert_eq!(view.health, ResolutionHealth::HealthyWithNotes);
+    // Play starts no copy now, and the page says the same, naming none.
+    assert_eq!(view.health, ResolutionHealth::Unavailable);
+    assert_eq!(
+        view.headline,
+        archivefs_core::launch::play_installation::duckstation::CHOICE_UNREADABLE
+    );
+    assert_eq!(view.executable, None);
 }
 
 // ---- Launch consumes the shared resolver --------------------------------
@@ -553,7 +559,7 @@ mod launch {
     }
 
     #[test]
-    fn an_unreadable_remembered_choice_is_carried_into_the_launch_decision() {
+    fn an_unreadable_remembered_choice_starts_no_copy() {
         let machine = Machine::new();
         let (exe, _) = machine.default_install("DuckStation", true, true);
         write(
@@ -561,13 +567,16 @@ mod launch {
             "[[emulator_selection]]\nemulator = \"DuckStation\"\nmode = \"forced\"\n",
         );
         let selection = selection(&machine, &[&exe]);
+        // The player chose something EmuWiz cannot read: the automatic pick
+        // could be another copy, so Launch starts none and says why.
         match &selection.authority {
-            DuckStationLaunchAuthority::Authorised { mode, notes, .. } => {
-                assert_eq!(*mode, "AUTO");
-                assert!(notes.iter().any(|n| n.contains("could not be read")));
-            }
+            DuckStationLaunchAuthority::Refused { reason } => assert_eq!(
+                reason,
+                archivefs_core::launch::play_installation::duckstation::CHOICE_UNREADABLE
+            ),
             other => panic!("{other:?}"),
         }
+        assert!(selection.discovery.profiles.is_empty());
     }
 
     #[test]

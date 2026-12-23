@@ -1964,7 +1964,7 @@ mod tests {
         fs::write(&track, b"data").unwrap();
         let elsewhere = dir.path().join("roms/nes/Any.nes");
 
-        let prober = shared_reader();
+        let mut prober = shared_reader();
         let reader = ReadAsStorage(&prober, Storage::Remote);
         let mut busy = 0;
         for attempt in 0..4 * MAX_PER_MOUNT {
@@ -2030,7 +2030,15 @@ mod tests {
             assert!(std::time::Instant::now() < until, "readers still counted");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        // ...and with real files there, the same check frees the links.
+        // ...and with real files there, the same check frees the links. The
+        // storage is answering now, so the same shared reader (the one that
+        // hit the limit) is given time to start: it is this test program
+        // again, and a loaded machine can take longer than the stalled
+        // phase's 400 ms to begin it. Nothing is loosened that the stalled
+        // phase proved (it kept its short deadline, above); this phase
+        // proves the check recovers, with the answer still required in full.
+        prober.deadline = std::time::Duration::from_secs(30);
+        let reader = ReadAsStorage(&prober, Storage::Remote);
         fs::remove_file(&list).unwrap();
         fs::write(&list, "<gameList></gameList>\n").unwrap();
         fs::remove_file(&sheet).unwrap();

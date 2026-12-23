@@ -338,6 +338,8 @@ impl ArchiveFsApp {
                 // does: the shared choice every page and Play read, and the
                 // program setting.
                 if let Some(choice_id) = program_choice_id(emulator) {
+                    self.emulator_readiness
+                        .note_xemu_drive_before_choice(choice_id);
                     crate::emulator_install_choice::set(
                         choice_id,
                         Some(crate::emulator_install_choice::Choice::Path { path: path.clone() }),
@@ -368,6 +370,8 @@ impl ArchiveFsApp {
                 // nothing is uninstalled). A choices file that can't be read
                 // is left alone: Emulator Setup already says so.
                 if let Some(choice_id) = program_choice_id(emulator) {
+                    self.emulator_readiness
+                        .note_xemu_drive_before_choice(choice_id);
                     let _ = crate::emulator_install_choice::forget(choice_id);
                     self.emulator_readiness
                         .installation_choice_changed(choice_id);
@@ -1006,6 +1010,7 @@ impl ArchiveFsApp {
     /// is only trusted when its exact path matches the focused archive. This
     /// keeps launch planning on the core identity bridge while making it
     /// available without opening Cheats & Mods first.
+    #[cfg(test)]
     pub(crate) fn build_launch_readiness_input(
         &self,
         live: Option<&LoadedData>,
@@ -1016,7 +1021,8 @@ impl ArchiveFsApp {
     /// The same input, for the drawn readiness card and nothing else: its
     /// PCSX2 and Flycast BIOS answers may be ones already held while they are
     /// verified again off the interface thread (see `firmware_answers`).
-    /// Never use this for anything that can lead to a launch.
+    /// Play itself is not decided here: Classic's Play uses this input too
+    /// (app_pages.rs), and the launch verifies the firmware again.
     pub(crate) fn build_shown_launch_readiness_input(
         &self,
         live: Option<&LoadedData>,
@@ -2311,14 +2317,14 @@ pub(crate) fn managed_redump_bios_evidence(
 /// does not have one - launch readiness there is byte-for-byte unchanged.
 /// The id the shared installation choice is saved under for an emulator
 /// whose program setting Browse and Clear change (the saved file keys it in
-/// lower case, as its adapter id). xemu is left out: its choice handling is
-/// on hold, so Browse and Clear change only its program setting, as before.
+/// lower case, as its adapter id). xemu too: Play follows its saved choice,
+/// so Browse must choose the program it names there as well.
 fn program_choice_id(
     emulator: crate::emulator_setup_overrides::OverridableEmulator,
 ) -> Option<&'static str> {
-    (emulator != crate::emulator_setup_overrides::OverridableEmulator::Xemu
-        && emulator.supports_executable_override())
-    .then_some(emulator.adapter_id())
+    emulator
+        .supports_executable_override()
+        .then_some(emulator.adapter_id())
 }
 
 pub(crate) fn managed_appimage_explicit_executables(

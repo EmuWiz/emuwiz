@@ -3287,6 +3287,9 @@ impl App {
             },
         );
         super::game_detail_facts::show(ui, game, &rows);
+        // Setting sections that used to be only in the Library's side panel
+        // (dropped in the compact layout): one shared drawing, same state.
+        self.game_setting_sections(ui, game);
     }
 
     /// The readiness card, which owns the single primary action.
@@ -3753,6 +3756,7 @@ impl App {
                     super::wiiu_disc::show(ui, game);
                     super::saturn_manifest::show(ui, game);
                 });
+            self.open_patched_copy(ui.ctx());
         }
         // Closed by default and last, so it never moves anything above it.
         self.show_game_doctor(ui, game);
@@ -3986,6 +3990,30 @@ impl App {
         if let Some(destination) = destination {
             self.go(destination);
         }
+        self.open_patched_copy(ui.ctx());
+    }
+
+    /// Goes to the patched copy the person asked for: its game page when the
+    /// library has it, otherwise the ordinary search of the game folders.
+    fn open_patched_copy(&mut self, ctx: &egui::Context) {
+        let Some(folder) = super::optical_patch_apply::take_open_request(ctx) else {
+            return;
+        };
+        let known = self
+            .library
+            .games
+            .iter()
+            .find(|game| game.archive.absolute_path.starts_with(&folder))
+            .map(|game| game.archive.id);
+        match known {
+            Some(id) => self.go(Route::Game(id)),
+            // The copy was just added: wait for the library that lists it.
+            None if self.load_job.is_some() || self.library_reload_wanted => {
+                super::optical_patch_apply::keep_open_request(ctx, folder);
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            None => self.quick_target(super::quick_actions::QuickTarget::Rescan),
+        }
     }
 
     pub(super) fn launch(&mut self, ui: &mut egui::Ui, game_id: i64) {
@@ -4085,7 +4113,11 @@ impl App {
             super::setup_for_game::emulator_panel(ui, game, &rows)
         });
         // The shared page owns wheel input and keyboard focus reveal.
-        workflows.show_setup(ui, environment.as_ref());
+        // A program chosen since the last setup check is checked again on
+        // the check's worker; the card shows "Checking…" until then.
+        if workflows.show_setup(ui, environment.as_ref()) {
+            self.refresh_environment(ui.ctx());
+        }
         self.setup_panel_action(ui.ctx(), panel);
     }
 

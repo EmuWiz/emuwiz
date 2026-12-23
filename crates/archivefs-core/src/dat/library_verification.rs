@@ -215,7 +215,7 @@ fn digest(path: &Path) -> Result<String, String> {
     }
     Ok(hex(&hasher.finalize()))
 }
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+pub(crate) fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     a.is_file()
         && b.is_file()
@@ -665,6 +665,9 @@ fn preview_verification(
             // that catalogue's formats, so it can only be verified, never
             // recorded as a definitive negative.
             && !header_kind.is_some_and(|kind| extension_fits_kind(&path, kind))
+            // A raw X68000 disk is compared as the DIM image a catalogue lists.
+            && !(super::dim_contents::is_x68000(Some(&preview.platform))
+                && super::dim_contents::raw_disk_name(&path))
             // A CHD holds a Redump disc's tracks; the audit hashes each one as
             // Redump hashed its `.bin` (see `dat::chd_track_audit`).
             && !(ext(&path) == "chd" && parsed.source.ecosystem == DatEcosystem::Redump)
@@ -1262,7 +1265,7 @@ impl VerificationPreview {
                         )
                     })
                 {
-                    "Archive content was unreadable, unsupported or incompletely inspected".into()
+                    archive_not_read(&archive.completion)
                 } else {
                     MEMBERS_WITHOUT_RESULT.into()
                 }
@@ -1311,6 +1314,18 @@ impl VerificationPreview {
             totals,
             member_hits,
         })
+    }
+}
+
+/// Why an archive has no result, in the words the list of games shows.
+fn archive_not_read(completion: &super::archive::ArchivePassCompletion) -> String {
+    use super::archive::{ArchivePassCompletion, ArchivePassStopReason};
+    let too_many = super::archive::limits::too_many_files();
+    match completion {
+        ArchivePassCompletion::Incomplete {
+            reason: ArchivePassStopReason::SourceError { detail },
+        } if *detail == too_many => too_many,
+        _ => "Archive content was unreadable, unsupported or incompletely inspected".into(),
     }
 }
 
