@@ -547,13 +547,22 @@ fn zelda_run(dir: &Path, content: &Path, key: &str) -> RetroArchRun {
     fs::write(&exe, b"retroarch build 1").unwrap();
     fs::write(&core, b"core build 1").unwrap();
     std::thread::sleep(Duration::from_millis(1100));
+    let launched = seconds(SystemTime::now());
+    // A file's time comes from the kernel's coarse clock, which can lag
+    // SystemTime by a tick: a state written in the same instant as the
+    // launch second began could be stamped just before it and not count as
+    // written during the run (GitLab, once). A real state is saved seconds
+    // after launch; wait until the next second has begun, as it has then.
+    while seconds(SystemTime::now()) <= launched {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     RetroArchRun {
         executable: exe,
         arguments: vec!["-L".into(), core.into(), content.as_os_str().to_owned()],
         content: content.to_path_buf(),
         game_key: Some(key.to_uppercase()),
         made_with_cheats: false,
-        launched_unix_seconds: seconds(SystemTime::now()),
+        launched_unix_seconds: launched,
     }
 }
 
