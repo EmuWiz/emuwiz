@@ -125,6 +125,9 @@ pub(super) fn remembered_play_step(
     }
 }
 
+/// The game that had focus among the first cards is not in the whole list
+/// (it was listed under an older location or name).
+pub(super) const FOCUSED_NOT_LISTED: &str = "The game you were on is not in the finished list: it moved or was renamed. Search for it by name.";
 /// In place of the number of games while a live first page is shown.
 pub(super) const COUNTING_GAMES: &str = "Counting your games…";
 /// Under the remembered cards, until the whole list is read.
@@ -339,6 +342,9 @@ pub(super) struct BrowsePlayState {
     /// The remembered total, shown while the list drawn is still the
     /// remembered cards (until the first filter answer).
     pub(super) start_shown: Option<StartShown>,
+    /// The whole list did not hold the card that had focus on the first
+    /// cards: said under the count instead of jumping elsewhere.
+    pub(super) focused_not_listed: bool,
     /// The last view remembered for the next start, so it is written once.
     pub(super) remembered_for: Option<(super::start_page::Stamp, super::start_page::View, usize)>,
     /// Play pressed on this game while its catalogue results were still being
@@ -1256,6 +1262,20 @@ impl App {
                     },
                     shown.ids.len()
                 );
+                // The focused game stays the focused game, found by id.
+                let focused = (self.browse_play.focused_card.map(|(_, id)| id))
+                    .or(self.browse_play.focus_game);
+                if differ > 0
+                    && let Some(id) = focused
+                {
+                    let games = &self.library.games;
+                    match (self.browse_play.indices.iter())
+                        .position(|&i| games.get(i).is_some_and(|g| g.archive.id == id))
+                    {
+                        Some(position) => self.browse_play.alpha_jump = Some(position),
+                        None => self.browse_play.focused_not_listed = true,
+                    }
+                }
             }
             self.browse_play_check_place();
         }
@@ -1976,6 +1996,12 @@ impl App {
             }
             Some(Some(total)) => self.browse_play_summary(ui, total),
             None => self.browse_play_summary(ui, indices.len()),
+        }
+        if self.browse_play.focused_not_listed {
+            ui.label(RichText::new(FOCUSED_NOT_LISTED).color(theme::SECONDARY_TEXT));
+            if self.browse_play.focused_card.is_some() {
+                self.browse_play.focused_not_listed = false;
+            }
         }
         if self.browse_play.start_shown.is_some() {
             ui.label(
