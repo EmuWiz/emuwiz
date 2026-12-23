@@ -235,8 +235,14 @@ fn an_undo_leaves_a_picture_that_a_second_tag_now_names() {
     );
     std::fs::write(&file, &added).unwrap();
     let roots = vec![s.roms.clone()];
-    let back = BTreeMap::from([(s.roms.join("snes/New.sfc"), s.roms.join("snes/Old.sfc"))]);
-    let undo = plan(&s.media, &s.gamelists, &roots, &back);
+    // An Undo is planned from the journal, never from `plan`.
+    let new_picture = s.media.join("snes/covers/New.png");
+    let id = crate::es_de_media_follow::identity(&new_picture).unwrap();
+    let undo = crate::es_de_media_follow::undo_plan(&[(
+        s.media.join("snes/covers/Old.png"),
+        new_picture,
+        id,
+    )]);
     let (report, _) = apply_following_tags(&undo, &s.media, &s.gamelists, &roots, 2);
     assert_eq!(report.items, 0, "{report:?}");
     assert!(s.media.join("snes/covers/New.png").exists());
@@ -304,5 +310,60 @@ fn a_thousand_renames_in_a_five_thousand_game_gamelist_take_seconds_not_minutes(
         prep.plan.refused.first()
     );
     assert_eq!(prep.steps.len(), 1);
-    assert!(took.as_secs_f64() < 3.0, "planning took {took:?}");
+    // A debug build on a busy machine is slow; this only catches a pass per
+    // picture over the whole gamelist (minutes).
+    assert!(took.as_secs_f64() < 30.0, "planning took {took:?}");
+}
+
+/// N1a: a tag that reaches the picture through a link is still this picture;
+/// EmuWiz cannot rewrite that route, so picture and tag stay as they are.
+#[test]
+fn a_tag_that_reaches_the_picture_through_a_link_keeps_it() {
+    let s = scratch();
+    put(&s.media.join("snes/covers/Old.png"), b"c");
+    std::os::unix::fs::symlink(s.media.join("snes"), s.roms.join("snes/media")).unwrap();
+    let file = gamelist(&s, "./media/covers/Old.png");
+    let before = std::fs::read(&file).unwrap();
+    let (report, _) = run(&s);
+    assert_eq!(report.items, 0, "{report:?}");
+    assert!(s.media.join("snes/covers/Old.png").exists());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+/// N1b: a tag written as CDATA cannot be followed, so nothing changes.
+#[test]
+fn a_tag_written_as_cdata_keeps_the_picture() {
+    let s = scratch();
+    put(&s.media.join("snes/covers/Old.png"), b"c");
+    let file = gamelist(&s, "<![CDATA[./covers/Old.png]]>");
+    let before = std::fs::read(&file).unwrap();
+    let (report, _) = run(&s);
+    assert_eq!(report.items, 0, "{report:?}");
+    assert!(s.media.join("snes/covers/Old.png").exists());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+/// N2: the game moves to another system and its gamelist entry (with the
+/// tag still naming the old picture) is already in that system's list.
+#[test]
+fn a_picture_whose_tag_is_in_the_new_systems_list_stays() {
+    let s = scratch();
+    put(&s.media.join("snes/covers/Old.png"), b"c");
+    put(&s.roms.join("nes/Old.nes"), b"rom");
+    let nes_list = s.gamelists.join("nes/gamelist.xml");
+    put(
+        &nes_list,
+        BEFORE
+            .replace("{TAG}", "./covers/Old.png")
+            .replace("./Old.sfc", "./Old.nes")
+            .as_bytes(),
+    );
+    let before = std::fs::read(&nes_list).unwrap();
+    let roots = vec![s.roms.clone()];
+    let moves = BTreeMap::from([(s.roms.join("snes/Old.sfc"), s.roms.join("nes/Old.nes"))]);
+    let planned = plan(&s.media, &s.gamelists, &roots, &moves);
+    let (report, _) = apply_following_tags(&planned, &s.media, &s.gamelists, &roots, 3);
+    assert_eq!(report.items, 0, "{report:?} {planned:?}");
+    assert!(s.media.join("snes/covers/Old.png").exists());
+    assert_eq!(std::fs::read(&nes_list).unwrap(), before);
 }

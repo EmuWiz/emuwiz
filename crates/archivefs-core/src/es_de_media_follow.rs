@@ -191,8 +191,10 @@ pub fn plan(
                 .or_default() += 1;
         }
     }
-    let mut gamelist_text: BTreeMap<String, (String, Option<crate::es_de_media_tags::TagIndex>)> =
-        BTreeMap::new();
+    let mut gamelist_text: BTreeMap<
+        String,
+        std::rc::Rc<(String, Option<crate::es_de_media_tags::TagIndex>)>,
+    > = BTreeMap::new();
     let mut taken: BTreeSet<PathBuf> = BTreeSet::new();
     for (old, new) in moves {
         let files = artwork_of(media_root, roots, old);
@@ -288,18 +290,29 @@ pub fn plan(
         // The gamelist as written and with its character references read
         // (`&amp;` is `&`), so a tag naming a file is always seen.
         // Read and parsed once per gamelist, however many pictures follow.
-        let (combined, index) = gamelist_text.entry(system.clone()).or_insert_with(|| {
-            let raw = read_bounded_gamelist(&gamelists.join(&system).join("gamelist.xml"))
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_default();
-            let decoded = crate::es_de_gamelist_relink::decode(&raw).unwrap_or_default();
-            let index = if raw.is_empty() {
-                None
-            } else {
-                crate::es_de_media_tags::TagIndex::new(raw.clone())
-            };
-            (format!("{raw}\n{decoded}"), index)
-        });
+        let mut load = |name: &str| {
+            gamelist_text
+                .entry(name.to_string())
+                .or_insert_with(|| {
+                    let raw = read_bounded_gamelist(&gamelists.join(name).join("gamelist.xml"))
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                        .unwrap_or_default();
+                    let decoded = crate::es_de_gamelist_relink::decode(&raw).unwrap_or_default();
+                    let index = if raw.is_empty() {
+                        None
+                    } else {
+                        crate::es_de_media_tags::TagIndex::new(raw.clone())
+                    };
+                    std::rc::Rc::new((format!("{raw}\n{decoded}"), index))
+                })
+                .clone()
+        };
+        let here = load(&system);
+        let (combined, index) = (&here.0, &here.1);
+        // A game that moves to another system has its gamelist entry moved
+        // first: a tag it left in the new list may still name the old picture.
+        let there = (new_system != system).then(|| load(&new_system));
+        let new_bases = tag_bases(media_root, gamelists, roots, &new_system);
         let bases = tag_bases(media_root, gamelists, roots, &system);
         for file in files {
             let Some(type_folder) = file
@@ -324,6 +337,17 @@ pub fn plan(
                 Some("not a regular file, so it was left as it was".to_string())
             } else if let crate::es_de_media_tags::Decision::Refuse(why) =
                 crate::es_de_media_tags::decide(index.as_ref(), combined, &bases, &file, &to)
+            {
+                Some(why)
+            } else if let Some(there) = &there
+                && let crate::es_de_media_tags::Decision::Refuse(why) =
+                    crate::es_de_media_tags::decide(
+                        there.1.as_ref(),
+                        &there.0,
+                        &new_bases,
+                        &file,
+                        &to,
+                    )
             {
                 Some(why)
             } else if std::fs::symlink_metadata(&to).is_ok() || taken.contains(&to) {

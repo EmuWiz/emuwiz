@@ -24,14 +24,22 @@ use serde::{Deserialize, Serialize};
 /// processing instruction is never taken for one). `None` when the text is
 /// not well-formed XML.
 fn tag_spans(xml: &str) -> Option<Vec<(usize, usize)>> {
+    tag_scan(xml).map(|(spans, _)| spans)
+}
+
+/// [`tag_spans`] and the raw text of every child element that is not plain
+/// text (CDATA, comments inside it): a name found only there cannot be
+/// followed.
+fn tag_scan(xml: &str) -> Option<(Vec<(usize, usize)>, String)> {
     use quick_xml::events::Event;
     if let Some(rest) = xml.strip_prefix('\u{feff}') {
         let by = xml.len() - rest.len();
-        return tag_spans(rest).map(|spans| {
-            spans
+        return tag_scan(rest).map(|(spans, opaque)| {
+            let spans = spans
                 .into_iter()
                 .map(|(start, end)| (start + by, end + by))
-                .collect()
+                .collect();
+            (spans, opaque)
         });
     }
     let mut reader = quick_xml::Reader::from_str(xml);
@@ -39,6 +47,7 @@ fn tag_spans(xml: &str) -> Option<Vec<(usize, usize)>> {
     // Where the open child's text starts, and whether it is plain text.
     let mut open: Option<(usize, bool)> = None;
     let mut spans = Vec::new();
+    let mut opaque = String::new();
     loop {
         let before = usize::try_from(reader.buffer_position()).ok()?;
         match reader.read_event().ok()? {
@@ -59,9 +68,13 @@ fn tag_spans(xml: &str) -> Option<Vec<(usize, usize)>> {
             Event::End(_) => {
                 if stack.len() == 3
                     && let Some((start, plain)) = open.take()
-                    && plain
                 {
-                    spans.push((start, before));
+                    if plain {
+                        spans.push((start, before));
+                    } else if let Some(raw) = xml.get(start..before) {
+                        opaque.push_str(raw);
+                        opaque.push('\n');
+                    }
                 }
                 stack.pop();
             }
@@ -74,7 +87,7 @@ fn tag_spans(xml: &str) -> Option<Vec<(usize, usize)>> {
             _ => {}
         }
     }
-    stack.is_empty().then_some(spans)
+    stack.is_empty().then_some((spans, opaque))
 }
 
 /// `value` as a file under one of `bases`, without `.` parts; `None` for a
@@ -105,6 +118,8 @@ fn resolve(value: &str, bases: &[PathBuf]) -> Vec<PathBuf> {
 #[derive(Debug, Clone)]
 pub struct TagIndex {
     xml: String,
+    /// Raw text of tag elements that are not plain text (CDATA ...).
+    opaque: String,
     spans: Vec<(usize, usize)>,
     texts: Vec<String>,
     by_name: BTreeMap<String, Vec<usize>>,
@@ -118,7 +133,7 @@ fn last_name(text: &str) -> &str {
 impl TagIndex {
     /// `None` when `xml` is not well-formed XML.
     pub fn new(xml: String) -> Option<TagIndex> {
-        let spans = tag_spans(&xml)?;
+        let (spans, opaque) = tag_scan(&xml)?;
         let texts: Vec<String> = spans
             .iter()
             .map(|&(start, end)| decode(&xml[start..end]).unwrap_or_default())
@@ -132,6 +147,7 @@ impl TagIndex {
         }
         Some(TagIndex {
             xml,
+            opaque,
             spans,
             texts,
             by_name,
@@ -165,10 +181,24 @@ impl TagIndex {
             .iter()
             .filter(|&&at| {
                 let found = resolve(&self.texts[at], bases);
-                !found.iter().any(|f| f == file)
-                    && found.iter().all(|f| std::fs::symlink_metadata(f).is_err())
+                if found.iter().any(|f| f == file) {
+                    return false;
+                }
+                // Another path to the very same file (a link): still this
+                // picture, reached by a route EmuWiz cannot rewrite.
+                found.iter().any(|f| same_file(f, file))
+                    || found.iter().all(|f| std::fs::symlink_metadata(f).is_err())
             })
             .count()
+    }
+}
+
+/// Whether two paths are the same file (device, inode and size).
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino() && a.len() == b.len(),
+        _ => false,
     }
 }
 
@@ -210,6 +240,11 @@ pub fn decide(
             Decision::NoTag
         };
     };
+    if index.opaque.contains(&name) {
+        return Decision::Refuse(
+            "the ES-DE gamelist names this file in a way EmuWiz cannot follow, so it was left as it was".into(),
+        );
+    }
     if !index.mentions(&name) {
         return Decision::NoTag;
     }
