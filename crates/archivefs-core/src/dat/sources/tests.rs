@@ -4070,3 +4070,37 @@ fn an_entry_is_put_back_without_its_file_but_never_twice() {
         Err(DatRegistryError::DuplicatePath { .. })
     ));
 }
+
+#[test]
+fn every_change_of_a_list_gives_a_new_revision_and_a_copy_keeps_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("one.dat");
+    std::fs::write(&path, "<datafile/>").unwrap();
+    let entry = DatSourceEntry::new("one".into(), "One".into(), path, DatSourceKind::File);
+    let mut list = DatSourceRegistry::new();
+    let mut seen = vec![list.revision()];
+    let mut is_new = |list: &DatSourceRegistry| {
+        assert!(!seen.contains(&list.revision()));
+        seen.push(list.revision());
+        assert_eq!(list.clone().revision(), list.revision());
+    };
+    list.add(entry.clone()).unwrap();
+    is_new(&list);
+    list.get_mut("one").unwrap().enabled = false;
+    is_new(&list);
+    let _ = list.policy_mut();
+    is_new(&list);
+    list.remove("one").unwrap();
+    is_new(&list);
+    list.put_back(entry.clone()).unwrap();
+    is_new(&list);
+    list.remove_recorded(&["one".into()], "batch", 1, folder.path());
+    is_new(&list);
+    list.undo_removal("batch");
+    is_new(&list);
+    list.forget_removed(&entry);
+    is_new(&list);
+    let (read, _) = DatSourceRegistry::from_config(&list.to_config());
+    is_new(&read);
+    assert_eq!(read, list, "compared by what they hold");
+}

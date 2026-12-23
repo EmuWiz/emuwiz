@@ -160,11 +160,12 @@ fn recheck_now(database: &std::path::Path, game: RecheckTarget) -> Result<GameRe
         .as_ref()
         .map(archivefs_core::safe_read::TrustedRoots::from_config)
         .unwrap_or_else(archivefs_core::safe_read::TrustedRoots::none);
+    let configured = catalogues.configured();
     recheck_game(
         database,
         archive_id,
-        &catalogues.configured(),
-        &|source| catalogues.resolve(source),
+        &configured,
+        &|source| catalogues.resolve_in(&configured, source),
         &trusted,
         &std::sync::atomic::AtomicBool::new(false),
     )

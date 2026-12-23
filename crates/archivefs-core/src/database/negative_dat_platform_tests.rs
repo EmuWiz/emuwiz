@@ -963,3 +963,47 @@ fn by_default_a_guessed_system_is_proposed_for_correction_not_changed() {
     assert_eq!(identities.inserted, 1);
     assert_eq!(db.library_dat_identities_for_item(2).unwrap().len(), 1);
 }
+
+/// One row of the DAT table with only what the pair check looks at.
+fn negative_row(db: &Database, archive: i64, source: &str, header: &str, updated_at: &str) {
+    db.connection
+        .execute(
+            "INSERT INTO library_dat_identities(archive_id,dat_source_id,verification_state,completeness,\
+             audited_at,facts_json,created_at,updated_at) \
+             VALUES(?1,?2,'no_match','exhaustive','2026-01-02',CAST(?3 AS BLOB),'2026-01-02',?4)",
+            params![
+                archive,
+                source,
+                format!("{{\"source\":{{\"catalogue_names\":[\"{header}\"]}}}}"),
+                updated_at
+            ],
+        )
+        .unwrap();
+}
+
+#[test]
+fn the_newest_negative_of_each_source_and_platform_decides() {
+    let (_directory, mut db) = fixture();
+    for id in 1..=5 {
+        seed(
+            &mut db,
+            id,
+            Some(if id == 5 { "SNES" } else { "Game Boy Advance" }),
+        );
+    }
+    let other = "Nintendo - Super Nintendo Entertainment System";
+    // By time, whatever the order of the rows.
+    negative_row(&db, 1, "time", GBA_HEADER, "2026-02-02");
+    negative_row(&db, 2, "time", other, "2026-01-01");
+    // At the same time, the row written last.
+    negative_row(&db, 3, "tie", other, "2026-02-02");
+    negative_row(&db, 4, "tie", GBA_HEADER, "2026-02-02");
+    // Another platform of the same source is judged by its own row.
+    negative_row(&db, 5, "time", GBA_HEADER, "2026-03-03");
+    let applies = negative_dat_applicability(&db.connection).unwrap();
+    let of = |source: &str, platform: &str| applies[&(source.to_string(), platform.to_string())];
+    assert_eq!(applies.len(), 3);
+    assert!(of("time", "Game Boy Advance"));
+    assert!(of("tie", "Game Boy Advance"));
+    assert!(!of("time", "SNES"));
+}

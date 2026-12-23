@@ -9,6 +9,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::flatpak_access::access_from_entries;
 use super::*;
 use crate::dat::firmware_evidence::FirmwareSystem;
 use crate::dat::model::DatEcosystem;
@@ -202,22 +203,67 @@ fn plausible_filename_with_wrong_hash_is_unknown_not_verified() {
 // --- 7: symlink BIOS -> blocked -----------------------------------------------------------------
 
 #[test]
-fn symlink_bios_is_unsafe() {
-    let root = fixture_root("symlink");
-    let bios_root = root.join("bios");
-    let real = write_bios(&bios_root, "real.bin", BIOS_BYTES);
-    let link = bios_root.join("scph-70012.bin");
-    symlink(&real, &link).unwrap();
+fn a_link_to_a_verified_plain_file_in_the_parent_folder_is_verified() {
+    // The owner's real layout: the BIOS folder holds relative links to files
+    // kept one folder up.
+    let root = fixture_root("symlink-parent");
+    let bios_root = root.join("bios/ps2");
+    fs::create_dir_all(&bios_root).unwrap();
+    let real = write_bios(&root.join("bios"), "real.bin", BIOS_BYTES);
+    assert!(real.exists());
+    symlink("../real.bin", bios_root.join("scph-70012.bin")).unwrap();
     let evidence = vec![record_for("fixture", BIOS_BYTES)];
     let outcome = resolve_pcsx2_bios(
         &bios_root,
         &configured_global_config("scph-70012.bin"),
         &evidence,
     );
-    assert!(matches!(
-        outcome,
-        Pcsx2BiosVerificationOutcome::Unsafe { .. }
-    ));
+    let Pcsx2BiosVerificationOutcome::Verified(v) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(v.path, bios_root.join("scph-70012.bin"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_link_to_unknown_content_is_not_in_the_catalogue() {
+    let root = fixture_root("symlink-unknown");
+    let bios_root = root.join("bios/ps2");
+    fs::create_dir_all(&bios_root).unwrap();
+    write_bios(&root.join("bios"), "real.bin", BIOS_BYTES);
+    symlink("../real.bin", bios_root.join("a.bin")).unwrap();
+    let outcome = resolve_pcsx2_bios(&bios_root, &configured_global_config("a.bin"), &[]);
+    assert!(
+        matches!(outcome, Pcsx2BiosVerificationOutcome::Unknown { .. }),
+        "{outcome:?}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn dangling_looping_folder_and_pipe_links_are_refused_without_blocking() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = fixture_root("symlink-refused");
+    let bios_root = root.join("bios");
+    fs::create_dir_all(&bios_root).unwrap();
+    symlink("../nowhere.bin", bios_root.join("dangling.bin")).unwrap();
+    symlink("loop-b.bin", bios_root.join("loop-a.bin")).unwrap();
+    symlink("loop-a.bin", bios_root.join("loop-b.bin")).unwrap();
+    fs::create_dir_all(root.join("a-folder")).unwrap();
+    symlink("../a-folder", bios_root.join("folder.bin")).unwrap();
+    let fifo = root.join("a-pipe");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    symlink("../a-pipe", bios_root.join("pipe.bin")).unwrap();
+    let started = std::time::Instant::now();
+    for name in ["dangling.bin", "loop-a.bin", "folder.bin", "pipe.bin"] {
+        let outcome = resolve_pcsx2_bios(&bios_root, &configured_global_config(name), &[]);
+        assert!(
+            matches!(outcome, Pcsx2BiosVerificationOutcome::Unsafe { .. }),
+            "{name}: {outcome:?}"
+        );
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -663,4 +709,721 @@ fn bios_only_verification_matches_the_full_inspection() {
     for root in [missing, verified, configured] {
         let _ = fs::remove_dir_all(root);
     }
+}
+
+// --- the BIOS folder is where PCSX2 is told it is -----------------------------------------------
+
+/// A synthetic "BIOS" of the size PCSX2's own search accepts (4 MiB), made of
+/// bytes this test invents.
+fn big_bios(tag: u8) -> Vec<u8> {
+    (0..4 * 1024 * 1024u32)
+        .map(|i| (i as u8).wrapping_add(tag))
+        .collect()
+}
+
+fn write_ini(root: &std::path::Path, text: &str) {
+    fs::create_dir_all(root.join("inis")).unwrap();
+    fs::write(root.join("inis/PCSX2.ini"), text).unwrap();
+}
+
+fn answer(profile: &Pcsx2Profile, evidence: &[FirmwareIdentityRecord]) -> Pcsx2BiosSelection {
+    let inspected = inspect_pcsx2_game_with_firmware_evidence(
+        profile,
+        &Pcsx2GameRequest {
+            verified_ps2_serial: None,
+            verified_executable_crc: None,
+            emulator_serial: None,
+        },
+        evidence,
+    );
+    // The BIOS-only answer the planner uses must say the same.
+    assert_eq!(
+        pcsx2_profile_bios_verification(profile, evidence),
+        inspected.bios_selection.outcome.as_legacy_state()
+    );
+    inspected.bios_selection
+}
+
+#[test]
+fn a_relative_bios_folder_with_parent_steps_is_the_one_read() {
+    // Exactly the owner's shape: the profile sits deep, the BIOS folder is
+    // reached with `../` steps.
+    let root = fixture_root("relative-folder");
+    let profile_root = root.join("a/b/config/PCSX2");
+    let real = root.join("shared/bios-ps2");
+    let bytes = big_bios(1);
+    write_bios(&real, "good.bin", &bytes);
+    write_ini(
+        &profile_root,
+        "[Folders]\nBios = ../../../../shared/bios-ps2\n[Filenames]\nBIOS = good.bin\n",
+    );
+    let evidence = vec![record_for("good", &bytes)];
+    let selection = answer(&profile_at(&profile_root), &evidence);
+    assert!(
+        matches!(selection.outcome, Pcsx2BiosVerificationOutcome::Verified(_)),
+        "{selection:?}"
+    );
+    assert!(!selection.fallback);
+    assert!(selection.explain().contains("good.bin"));
+    assert!(selection.explain().contains("shared/bios-ps2"));
+    assert!(
+        pcsx2_profile_bios_inputs(&profile_at(&profile_root))
+            .iter()
+            .any(|p| p.ends_with("shared/bios-ps2"))
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_absolute_bios_folder_is_the_one_read() {
+    let root = fixture_root("absolute-folder");
+    let profile_root = root.join("cfg");
+    let real = root.join("elsewhere");
+    let bytes = big_bios(2);
+    write_bios(&real, "x.bin", &bytes);
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = x.bin\n",
+            real.display()
+        ),
+    );
+    let evidence = vec![record_for("x", &bytes)];
+    let selection = answer(&profile_at(&profile_root), &evidence);
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Verified(_)
+    ));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_empty_bios_folder_value_means_the_stock_bios_folder() {
+    let root = fixture_root("empty-folder");
+    let bytes = big_bios(3);
+    write_bios(&root.join("bios"), "s.bin", &bytes);
+    write_ini(&root, "[Folders]\nBios =\n[Filenames]\nBIOS = s.bin\n");
+    let evidence = vec![record_for("s", &bytes)];
+    let selection = answer(&profile_at(&root), &evidence);
+    assert_eq!(selection.folder, root.join("bios"));
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Verified(_)
+    ));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_missing_configured_file_with_one_verified_alternative_names_it() {
+    let root = fixture_root("fallback-one");
+    let bytes = big_bios(4);
+    write_bios(&root.join("bios"), "other.bin", &bytes);
+    // Not BIOS-sized, never a choice for PCSX2 either.
+    write_bios(&root.join("bios"), "other.nvm", b"tiny");
+    write_ini(&root, "[Filenames]\nBIOS = gone.bin\n");
+    let evidence = vec![record_for("other", &bytes)];
+    let selection = answer(&profile_at(&root), &evidence);
+    let Pcsx2BiosVerificationOutcome::Verified(v) = &selection.outcome else {
+        panic!("{selection:?}");
+    };
+    assert!(v.path.ends_with("other.bin"));
+    assert!(selection.fallback);
+    let words = selection.explain();
+    assert!(
+        words.contains("gone.bin") && words.contains("other.bin"),
+        "{words}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_missing_configured_file_with_several_candidates_is_not_ready() {
+    let root = fixture_root("fallback-many");
+    let (a, b) = (big_bios(5), big_bios(6));
+    write_bios(&root.join("bios"), "a.bin", &a);
+    write_bios(&root.join("bios"), "b.bin", &b);
+    write_ini(&root, "[Filenames]\nBIOS = gone.bin\n");
+    let evidence = vec![record_for("a", &a), record_for("b", &b)];
+    let selection = answer(&profile_at(&root), &evidence);
+    assert!(
+        matches!(
+            selection.outcome,
+            Pcsx2BiosVerificationOutcome::Ambiguous { .. }
+        ),
+        "{selection:?}"
+    );
+    assert_ne!(
+        selection.outcome.as_legacy_state(),
+        Pcsx2BiosVerification::Verified
+    );
+    let words = selection.explain();
+    assert!(
+        words.contains("gone.bin") && words.contains("cannot say which"),
+        "{words}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_missing_configured_file_counts_links_the_way_pcsx2_lists_them() {
+    // PCSX2 lists files with `stat`, so a link to a BIOS-sized file is a
+    // candidate; a dangling link is not.
+    let root = fixture_root("fallback-link");
+    let bytes = big_bios(7);
+    let real = write_bios(&root.join("store"), "real.bin", &bytes);
+    fs::create_dir_all(root.join("bios")).unwrap();
+    symlink(&real, root.join("bios/link.bin")).unwrap();
+    symlink("../gone.bin", root.join("bios/dangling.bin")).unwrap();
+    write_ini(&root, "[Filenames]\nBIOS = gone.bin\n");
+    let evidence = vec![record_for("real", &bytes)];
+    let selection = answer(&profile_at(&root), &evidence);
+    assert!(
+        matches!(selection.outcome, Pcsx2BiosVerificationOutcome::Verified(_)),
+        "{selection:?}"
+    );
+    assert!(selection.fallback);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_game_settings_bios_entry_is_honoured_like_pcsx2_does() {
+    let root = fixture_root("per-game");
+    let (global, game) = (big_bios(8), big_bios(9));
+    write_bios(&root.join("bios"), "global.bin", &global);
+    write_bios(&root.join("bios"), "game.bin", &game);
+    write_ini(&root, "[Filenames]\nBIOS = global.bin\n");
+    fs::create_dir_all(root.join("gamesettings")).unwrap();
+    fs::write(
+        root.join("gamesettings/SLUS-00001.ini"),
+        "[Filenames]\nBIOS = game.bin\n",
+    )
+    .unwrap();
+    let evidence = vec![record_for("global", &global), record_for("game", &game)];
+    let inspected = inspect_pcsx2_game_with_firmware_evidence(
+        &profile_at(&root),
+        &Pcsx2GameRequest {
+            verified_ps2_serial: Some("SLUS-00001".into()),
+            verified_executable_crc: None,
+            emulator_serial: None,
+        },
+        &evidence,
+    );
+    let Pcsx2BiosVerificationOutcome::Verified(v) = &inspected.bios_selection.outcome else {
+        panic!("{:?}", inspected.bios_selection);
+    };
+    assert!(v.path.ends_with("game.bin"), "{:?}", v.path);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_bios_folder_that_does_not_answer_gives_up_instead_of_waiting() {
+    // A FIFO as the folder's file would block a plain open; the folder itself
+    // is local here, so this checks the contract the gate gives: a look that
+    // returns `None` becomes `Unreadable`, never a hang.
+    use crate::bounded_paths::PathGate;
+    use crate::repair::duplicate_storage::StorageMap;
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+    let table =
+        "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /net-bios-hang-test rw - nfs4 server:/x rw\n";
+    let gate = PathGate::with(
+        StorageMap::from_mountinfo(table),
+        Duration::from_millis(100),
+        Duration::from_secs(5),
+    );
+    let (_keep, held) = channel::<()>();
+    let started = Instant::now();
+    let answered = gate.ask(
+        std::path::Path::new("/net-bios-hang-test/bios"),
+        move || held.recv().is_ok(),
+    );
+    assert!(answered.is_none());
+    assert!(started.elapsed() < Duration::from_secs(3));
+    // And the resolver turns exactly that into a plain answer.
+    let selection = select_in_folder_with(
+        &gate,
+        std::path::Path::new("/net-bios-hang-test/bios"),
+        None,
+        &[],
+    );
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Unreadable { .. }
+    ));
+}
+
+fn selected(profile: &Pcsx2Profile, evidence: &[FirmwareIdentityRecord]) -> Pcsx2BiosSelection {
+    pcsx2_profile_bios_selection(profile, evidence)
+}
+
+#[test]
+fn a_sandbox_is_given_only_the_selected_bios_file_and_what_it_leads_to() {
+    let root = fixture_root("grants");
+    let profile_root = root.join("cfg");
+    let folder = root.join("bios/ps2");
+    fs::create_dir_all(&folder).unwrap();
+    write_bios(&root.join("bios"), "real.bin", BIOS_BYTES);
+    symlink("../real.bin", folder.join("a.bin")).unwrap();
+    // Unrelated links: one into a private folder, one that goes nowhere.
+    fs::create_dir_all(root.join("private")).unwrap();
+    fs::write(root.join("private/secret"), b"x").unwrap();
+    symlink(root.join("private/secret"), folder.join("b.bin")).unwrap();
+    symlink("nowhere", folder.join("c.bin")).unwrap();
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = a.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&profile_root);
+    let evidence = vec![record_for("synthetic", BIOS_BYTES)];
+    let selection = selected(&profile, &evidence);
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Verified(_)
+    ));
+    let grants = pcsx2_bios_read_grants(&profile, &selection, None).expect("grants");
+    let real = |p: &std::path::Path| fs::canonicalize(p).unwrap();
+    assert_eq!(
+        grants,
+        vec![
+            real(&folder).join("a.bin"),
+            real(&root.join("bios/real.bin"))
+        ],
+        "the path PCSX2 opens, and the real file: nothing else"
+    );
+    assert!(
+        grants.iter().all(|g| !g.starts_with(root.join("private"))),
+        "an unrelated link grants nothing"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn nothing_is_granted_inside_the_apps_own_folder() {
+    let root = fixture_root("grants-own");
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    write_bios(&profile_root.join("bios"), "own.bin", BIOS_BYTES);
+    write_ini(&profile_root, "[Filenames]\nBIOS = own.bin\n");
+    let profile = profile_at(&profile_root);
+    let evidence = vec![record_for("synthetic", BIOS_BYTES)];
+    let selection = selected(&profile, &evidence);
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Verified(_)
+    ));
+    let grants =
+        pcsx2_bios_read_grants(&profile, &selection, Some("net.pcsx2.PCSX2")).expect("grants");
+    assert!(grants.is_empty(), "{grants:?}");
+    assert!(selection.read_only_note.is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_custom_folder_without_write_access_says_so_in_one_line() {
+    let root = fixture_root("grants-note");
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    let folder = root.join("shared-bios");
+    write_bios(&folder, "x.bin", BIOS_BYTES);
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = x.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&profile_root);
+    let evidence = vec![record_for("synthetic", BIOS_BYTES)];
+    let selection = selected(&profile, &evidence);
+    let note = selection.read_only_note.clone().expect("a note");
+    assert!(selection.explain().contains(&note), "the details carry it");
+    assert!(note.contains("cannot save console settings"), "{note}");
+    assert!(!note.contains('\n'));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_backslash_in_the_bios_path_refuses_the_grant_with_the_reason() {
+    let root = fixture_root("grants-backslash");
+    let profile_root = root.join("cfg");
+    let folder = root.join("bios");
+    write_bios(&folder, "a\\b.bin", BIOS_BYTES);
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = a\\b.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&profile_root);
+    let evidence = vec![record_for("synthetic", BIOS_BYTES)];
+    let selection = selected(&profile, &evidence);
+    let error = pcsx2_bios_read_grants(&profile, &selection, None).unwrap_err();
+    assert!(error.contains("backslash"), "{error}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn what_the_sandbox_already_has_is_never_lowered() {
+    let entries = |list: &[&str]| list.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+    let path = std::path::Path::new("/mnt/usbdrive/bios/ps2/a.bin");
+    let home = std::path::Path::new("/home/someone");
+    assert_eq!(
+        access_from_entries(&entries(&["/mnt/local", "/mnt/games:rw"]), path, Some(home)),
+        FlatpakAccess::None
+    );
+    assert_eq!(
+        access_from_entries(&entries(&["/mnt/usbdrive"]), path, Some(home)),
+        FlatpakAccess::ReadWrite
+    );
+    assert_eq!(
+        access_from_entries(&entries(&["/mnt/usbdrive/bios:ro"]), path, Some(home)),
+        FlatpakAccess::ReadOnly
+    );
+    assert_eq!(
+        access_from_entries(&entries(&["host"]), path, Some(home)),
+        FlatpakAccess::ReadWrite
+    );
+    assert_eq!(
+        access_from_entries(
+            &entries(&["/mnt/usbdrive", "!/mnt/usbdrive/bios"]),
+            path,
+            Some(home)
+        ),
+        FlatpakAccess::None
+    );
+    assert_eq!(
+        access_from_entries(
+            &entries(&["home"]),
+            std::path::Path::new("/home/someone/x"),
+            Some(home)
+        ),
+        FlatpakAccess::ReadWrite
+    );
+    assert_eq!(
+        flatpak_app_id_of(std::path::Path::new(
+            "/home/u/.var/app/net.pcsx2.PCSX2/config/PCSX2"
+        ))
+        .as_deref(),
+        Some("net.pcsx2.PCSX2")
+    );
+}
+
+#[test]
+fn a_file_and_a_link_to_it_are_one_bios_not_two() {
+    let root = fixture_root("one-bios");
+    let profile_root = root.join("cfg");
+    let folder = root.join("bios");
+    let bytes = big_bios(7);
+    write_bios(&folder, "real.bin", &bytes);
+    symlink("real.bin", folder.join("alias.bin")).unwrap();
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let evidence = vec![record_for("synthetic", &bytes)];
+    let selection = selected(&profile_at(&profile_root), &evidence);
+    assert_eq!(
+        selection.finding(),
+        Pcsx2BiosFinding::VerifiedThroughFallback
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_bios_folder_is_found_in_a_settings_file_with_hundreds_of_other_keys() {
+    let root = fixture_root("big-ini");
+    let profile_root = root.join("cfg");
+    let mut text = String::from("[Other]\n");
+    for index in 0..400 {
+        text.push_str(&format!("Key{index} = {index}\n"));
+    }
+    text.push_str("[Folders]\nBios = /somewhere/else/bios\n[Filenames]\nBIOS = x.bin\n");
+    write_ini(&profile_root, &text);
+    let profile = profile_at(&profile_root);
+    let config = inspect_pcsx2_config(&pcsx2_global_config_path(&profile.configuration_path));
+    assert_eq!(
+        pcsx2_bios_folder(&profile.configuration_path, &config),
+        PathBuf::from("/somewhere/else/bios")
+    );
+    assert_eq!(configured_bios_filename(&config), Some("x.bin"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_unready_bios_never_starts_play_in_a_sandbox_that_cannot_see_the_folder() {
+    let root = fixture_root("grants-ambiguous");
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    let folder = root.join("shared-bios");
+    write_bios(&folder, "one.bin", &big_bios(1));
+    write_bios(&folder, "two.bin", &big_bios(2));
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = missing.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&profile_root);
+    let evidence = vec![
+        record_for("one", &big_bios(1)),
+        record_for("two", &big_bios(2)),
+    ];
+    let selection = selected(&profile, &evidence);
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Ambiguous { .. }
+    ));
+    let error = pcsx2_bios_read_grants(&profile, &selection, Some("net.pcsx2.PCSX2")).unwrap_err();
+    assert_eq!(error, selection.summary());
+    // Through the launch binding, as Play asks.
+    let binding = Ok(crate::patch_manager::Pcsx2NativeLaunchBinding {
+        executable: PathBuf::from("/usr/bin/flatpak"),
+        user_directory_mode: crate::patch_manager::Pcsx2UserDirectoryMode::FlatpakSandbox,
+        installation: crate::launch::installation::LaunchInstallation::flatpak("net.pcsx2.PCSX2")
+            .unwrap(),
+    });
+    assert!(
+        crate::launch::pcsx2_command::pcsx2_bios_grants_for(&binding, &profile, &selection)
+            .is_err()
+    );
+    // A folder that is the app's own needs no grant, whatever the answer.
+    let own = fixture_root("grants-ambiguous-own");
+    let own_profile_root = own.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    write_bios(&own_profile_root.join("bios"), "a.bin", &big_bios(1));
+    write_bios(&own_profile_root.join("bios"), "b.bin", &big_bios(2));
+    let own_profile = profile_at(&own_profile_root);
+    let own_selection = selected(&own_profile, &evidence);
+    assert_eq!(
+        pcsx2_bios_read_grants(&own_profile, &own_selection, Some("net.pcsx2.PCSX2")),
+        Ok(Vec::new())
+    );
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(own).unwrap();
+}
+
+#[test]
+fn a_bios_folder_reached_through_a_link_is_refused_with_the_reason() {
+    let root = fixture_root("grants-linkfolder");
+    let profile_root = root.join("cfg");
+    let real = root.join("real-bios");
+    write_bios(&real, "x.bin", BIOS_BYTES);
+    symlink(&real, root.join("linked-bios")).unwrap();
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = x.bin\n",
+            root.join("linked-bios").display()
+        ),
+    );
+    let profile = profile_at(&profile_root);
+    let evidence = vec![record_for("synthetic", BIOS_BYTES)];
+    let selection = selected(&profile, &evidence);
+    let error = pcsx2_bios_read_grants(&profile, &selection, None).unwrap_err();
+    assert!(error.contains("reached through a link"), "{error}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn existing_sandbox_access_is_judged_in_flatpaks_own_order() {
+    let entries = |list: &[&str]| list.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+    let home = Some(std::path::Path::new("/home/u"));
+    let path = std::path::Path::new("/mnt/usbdrive/bios/a.bin");
+    assert_eq!(
+        access_from_entries(&entries(&["host", "!host:reset"]), path, home),
+        FlatpakAccess::None
+    );
+    assert_eq!(
+        access_from_entries(
+            &entries(&["host", "!host:reset", "/mnt/usbdrive:ro"]),
+            path,
+            home
+        ),
+        FlatpakAccess::ReadOnly
+    );
+    for reserved in [
+        "/tmp/x/a.bin",
+        "/var/x/a.bin",
+        "/root/a.bin",
+        "/run/user/1000/a.bin",
+    ] {
+        assert_eq!(
+            access_from_entries(
+                &entries(&["host", "/tmp", "/var"]),
+                std::path::Path::new(reserved),
+                home
+            ),
+            FlatpakAccess::None,
+            "{reserved}"
+        );
+    }
+    assert_eq!(
+        access_from_entries(
+            &entries(&["host"]),
+            std::path::Path::new("/run/media/u/d/a.bin"),
+            home
+        ),
+        FlatpakAccess::ReadWrite
+    );
+}
+
+#[test]
+fn a_backslash_matters_only_when_a_grant_is_needed() {
+    let root = fixture_root("grants-backslash-own");
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    write_bios(&profile_root.join("bios"), "a\\b.bin", BIOS_BYTES);
+    write_ini(&profile_root, "[Filenames]\nBIOS = a\\b.bin\n");
+    let profile = profile_at(&profile_root);
+    let evidence = vec![record_for("synthetic", BIOS_BYTES)];
+    let selection = selected(&profile, &evidence);
+    assert_eq!(
+        pcsx2_bios_read_grants(&profile, &selection, Some("net.pcsx2.PCSX2")),
+        Ok(Vec::new())
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_link_in_the_apps_own_folder_that_points_outside_is_still_made_visible() {
+    let root = fixture_root("grants-own-link");
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    let outside = root.join("usb-drive");
+    write_bios(&outside, "real.bin", BIOS_BYTES);
+    let own_bios = profile_root.join("bios");
+    fs::create_dir_all(&own_bios).unwrap();
+    symlink(outside.join("real.bin"), own_bios.join("a.bin")).unwrap();
+    write_ini(&profile_root, "[Filenames]\nBIOS = a.bin\n");
+    let profile = profile_at(&profile_root);
+    let evidence = vec![record_for("synthetic", BIOS_BYTES)];
+    let selection = selected(&profile, &evidence);
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Verified(_)
+    ));
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    assert_eq!(
+        grants,
+        vec![fs::canonicalize(outside.join("real.bin")).unwrap()],
+        "the file inside the app's folder needs nothing; the real file outside does"
+    );
+    // Read-write access to the drive already there: nothing is added.
+    let writable = |_: &std::path::Path| FlatpakAccess::ReadWrite;
+    assert!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &writable)
+            .unwrap()
+            .is_empty()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_uncertain_bios_is_not_refused_when_the_sandbox_already_sees_the_folder_read_only() {
+    let root = fixture_root("grants-uncertain");
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    let folder = root.join("shared-bios");
+    write_bios(&folder, "one.bin", &big_bios(1));
+    write_bios(&folder, "two.bin", &big_bios(2));
+    write_ini(
+        &profile_root,
+        &format!("[Folders]\nBios = {}\n", folder.display()),
+    );
+    let profile = profile_at(&profile_root);
+    let evidence = vec![
+        record_for("one", &big_bios(1)),
+        record_for("two", &big_bios(2)),
+    ];
+    let selection = selected(&profile, &evidence);
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Ambiguous { .. }
+    ));
+    let read_only = |_: &std::path::Path| FlatpakAccess::ReadOnly;
+    assert_eq!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &read_only),
+        Ok(Vec::new())
+    );
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    assert_eq!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &none),
+        Err(selection.summary())
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn access_added_by_the_user_and_removed_by_the_user_follow_flatpaks_order() {
+    let entries = |list: &[&str]| list.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+    let home = Some(std::path::Path::new("/home/u"));
+    let path = std::path::Path::new("/mnt/usbdrive/bios/a.bin");
+    // System manifest, system overrides, then the user's overrides.
+    assert_eq!(
+        access_from_entries(&entries(&["/mnt/usbdrive", "!/mnt/usbdrive"]), path, home),
+        FlatpakAccess::None,
+        "the user removed what the system gave"
+    );
+    assert_eq!(
+        access_from_entries(&entries(&["/mnt/other", "/mnt/usbdrive:ro"]), path, home),
+        FlatpakAccess::ReadOnly,
+        "the user added it"
+    );
+}
+
+fn linked_folder_fixture(name: &str) -> (PathBuf, PathBuf, Pcsx2Profile, Pcsx2BiosSelection) {
+    let root = fixture_root(name);
+    let profile_root = root.join("cfg");
+    let real = root.join("real-bios");
+    write_bios(&real, "x.bin", BIOS_BYTES);
+    symlink(&real, root.join("linked-bios")).unwrap();
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = x.bin\n",
+            root.join("linked-bios").display()
+        ),
+    );
+    let profile = profile_at(&profile_root);
+    let evidence = vec![record_for("synthetic", BIOS_BYTES)];
+    let selection = selected(&profile, &evidence);
+    (root, fs::canonicalize(real).unwrap(), profile, selection)
+}
+
+#[test]
+fn a_linked_folder_the_sandbox_already_sees_read_only_is_allowed() {
+    let (root, _real, profile, selection) = linked_folder_fixture("grants-link-ro");
+    let read_only = |_: &std::path::Path| FlatpakAccess::ReadOnly;
+    assert_eq!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &read_only),
+        Ok(Vec::new())
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_linked_folder_with_access_to_the_real_place_only_is_refused() {
+    let (root, real, profile, selection) = linked_folder_fixture("grants-link-real-only");
+    let real_only = move |path: &std::path::Path| {
+        if path.starts_with(&real) {
+            FlatpakAccess::ReadOnly
+        } else {
+            FlatpakAccess::None
+        }
+    };
+    let error = pcsx2_bios_read_grants_with(&profile, &selection, &real_only).unwrap_err();
+    assert!(error.contains("reached through a link"), "{error}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn dot_dot_cannot_hide_a_share_from_the_gate() {
+    use std::path::Path;
+    assert_eq!(
+        lexical_normal(Path::new("/home/u/a/../../../mnt/nas/bios")),
+        Path::new("/mnt/nas/bios"),
+        "the folded path starts at the share, so the gate treats it as remote"
+    );
 }

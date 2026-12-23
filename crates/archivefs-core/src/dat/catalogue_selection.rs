@@ -1230,7 +1230,7 @@ pub(crate) fn bounded_sha256(path: &Path, max_bytes: u64) -> Result<String, Cata
     }
     if let Some(key) = key {
         let mut cache = HASH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.len() >= 4096 {
+        if cache.len() >= HASHES_KEPT {
             cache.clear();
         }
         cache.insert(path.to_path_buf(), (key, hex.clone()));
@@ -1239,6 +1239,11 @@ pub(crate) fn bounded_sha256(path: &Path, max_bytes: u64) -> Result<String, Cata
 }
 
 type HashKey = (u64, u64, u64, i64, i64, i64, i64, u64);
+
+/// Far more than any installed set (one published pack alone holds over 3,000):
+/// a set that did not fit would be hashed again for every list of it. A few
+/// hundred bytes each.
+const HASHES_KEPT: usize = 65_536;
 
 /// Digests of catalogue files already hashed, by path; see [`bounded_sha256`].
 static HASH_CACHE: std::sync::LazyLock<

@@ -603,6 +603,7 @@ pub(crate) fn project_gated(
     };
     summary.freshness = freshness;
     attach_duckstation_resolver_notices(&mut summary, input);
+    attach_lost_saves_notice(&mut summary, input);
     attach_findings(&mut summary, input);
     if let LaunchReadinessInput::Plan { plan, .. } = input
         && matches!(
@@ -770,6 +771,25 @@ fn name_what_x68000_misses(findings: &mut [diagnosis::Finding], plan: &LaunchPla
             }
             _ => {}
         }
+    }
+}
+
+/// Play is ready but the game's own saves would be lost: said on the card,
+/// and on the small one, which shows only the first warning.
+fn attach_lost_saves_notice(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {
+    if summary.primary_action == Some(ReadinessAction::Play)
+        && let LaunchReadinessInput::Plan {
+            plan,
+            amiga_whdload: Some(context),
+            ..
+        } = input
+        && selected_candidate(plan).is_some_and(|candidate| context.loses_saves(&candidate.target))
+    {
+        summary.status = ReadinessPresentationState::ReadyWithWarnings;
+        summary.warnings.insert(
+            0,
+            crate::launch_readiness_page::WHDLOAD_SAVES_NOT_KEPT.into(),
+        );
     }
 }
 

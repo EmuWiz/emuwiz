@@ -272,6 +272,46 @@ fn passes_of_one_run_plan_once_and_end_where_planning_every_time_ends() {
     assert!(plans.is_some());
 }
 
+/// The first pass after a count uses what the count planned: it looks up no
+/// system's catalogues again and ends exactly where a pass that plans ends. A
+/// plan made with other catalogues is not used.
+#[test]
+fn a_pass_after_a_count_does_not_plan_again() {
+    use crate::dat::collection_counts::collection_counts_since_change;
+    use std::sync::atomic::AtomicUsize;
+    let f = world();
+    f.sized();
+    let never = AtomicBool::new(false);
+    let registry = f.registry();
+    let inputs = inputs_for(&registry, &f);
+    let mut configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
+    let (note, outdated) = (f.dir.path().join("note"), f.dir.path().join("outdated"));
+    let looked_at = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    crate::dat::reaudit::show_progress_in(looked_at.clone());
+    let (_, planned) =
+        collection_counts_since_change(&f.db, inputs, &never, &note, &outdated).unwrap();
+    let planned = planned.expect("nothing changed during the count");
+    let games = 7;
+    assert!(
+        looked_at.load(Ordering::Relaxed) >= games,
+        "a count shows that it gets on, game by game"
+    );
+    let mut plans = AutoPassPlans::from_count(&f.db, &configured, planned.clone(), &never);
+    assert!(plans.as_ref().is_some_and(|plans| plans.games() > 0));
+
+    let lookups = AtomicUsize::new(0);
+    let report = pass_reusing(&f, limits(100, 2), &|| false, &mut plans, &lookups);
+    assert_eq!(lookups.load(Ordering::Relaxed), 0, "planned once");
+    let g = world();
+    let same = pass(&g, limits(100, 2));
+    assert_eq!(report.read(), same.read());
+    assert_eq!(rows(&f), rows(&g));
+
+    let one = configured.keys().next().unwrap().clone();
+    configured.remove(&one);
+    assert!(AutoPassPlans::from_count(&f.db, &configured, planned, &never).is_none());
+}
+
 #[test]
 fn a_closed_writer_gate_or_other_library_work_reads_and_writes_nothing() {
     let f = world();

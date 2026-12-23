@@ -1011,6 +1011,7 @@ impl ArchiveFsApp {
     /// is only trusted when its exact path matches the focused archive. This
     /// keeps launch planning on the core identity bridge while making it
     /// available without opening Cheats & Mods first.
+    #[cfg(test)]
     pub(crate) fn build_launch_readiness_input(
         &self,
         live: Option<&LoadedData>,
@@ -1021,7 +1022,8 @@ impl ArchiveFsApp {
     /// The same input, for the drawn readiness card and nothing else: its
     /// PCSX2 and Flycast BIOS answers may be ones already held while they are
     /// verified again off the interface thread (see `firmware_answers`).
-    /// Never use this for anything that can lead to a launch.
+    /// Play itself is not decided here: Classic's Play uses this input too
+    /// (app_pages.rs), and the launch verifies the firmware again.
     pub(crate) fn build_shown_launch_readiness_input(
         &self,
         live: Option<&LoadedData>,
