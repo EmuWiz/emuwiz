@@ -601,6 +601,12 @@ fn a_verified_x68000_disk_that_cannot_be_looked_at_says_so() {
     verified_x68000("no-answer");
 }
 
+/// Game Details while its own check of the saved match is still running.
+#[test]
+fn a_verified_x68000_disk_whose_match_is_being_confirmed_is_not_a_guess() {
+    verified_x68000("match-pending");
+}
+
 /// Draws as if the game's storage delivers it, but nothing asked about the
 /// file since has been answered.
 fn unanswered(zip: &Path, work: impl FnOnce()) {
@@ -722,10 +728,16 @@ fn verified_x68000_child_entry() {
         }
         "late-answer" => {
             blue.wait_until(|b| b.shown(PLAY), 60);
-            for (page, checking) in [(
-                blue.app.router.current.clone(),
-                "is checking this game's file",
-            )] {
+            for (page, checking) in [
+                (
+                    blue.app.router.current.clone(),
+                    "is checking this game's file",
+                ),
+                (
+                    Route::Game(blue.game),
+                    "Checking whether this game is ready",
+                ),
+            ] {
                 blue.app.router.current = page;
                 unanswered(&zip, || {
                     draw_a_while(&mut blue);
@@ -766,6 +778,62 @@ fn verified_x68000_child_entry() {
                 }
                 assert!(!blue.saw("is checking this game's file"), "{:?}", blue.last);
             });
+        }
+        "match-pending" => {
+            blue.wait_until(|b| b.shown(PLAY), 60);
+            blue.app.router.current = Route::Game(blue.game);
+            // No worker runs, so the answer stays out for as long as drawn.
+            super::super::tests::panel_pending(&mut blue.app, blue.game);
+            draw_a_while(&mut blue);
+            let checking = "Checking whether this game is ready";
+            assert!(blue.shown(checking), "{:?}", blue.last);
+            // It is the check that is awaited, not the drive.
+            blue.wait_until(|b| b.shown("Still checking this game against"), 10);
+            assert!(!blue.saw("Still waiting for the"), "{:?}", blue.last);
+            for guess in GUESSES {
+                assert!(!blue.saw(guess), "{guess}: {:?}", blue.last);
+            }
+            crate::storage_gate::waited_too_long();
+            let unfinished = "The check has not finished yet";
+            blue.wait_until(|b| b.shown(unfinished) && b.shown("Try anyway"), 10);
+            assert!(!blue.saw("could not look at this file"), "{:?}", blue.last);
+            blue.app.review.verification_guidance.invalidate();
+            let confirmed = |b: &Blue| {
+                b.app
+                    .review
+                    .verification_guidance
+                    .result_for(b.game)
+                    .is_some()
+            };
+            blue.wait_until(
+                |b| confirmed(b) && !b.shown(checking) && !b.shown(unfinished),
+                60,
+            );
+            // The next visit confirms the same match again, without taking
+            // Play away meanwhile.
+            blue.seen.clear();
+            super::super::tests::panel_pending(&mut blue.app, blue.game);
+            draw_a_while(&mut blue);
+            assert!(!blue.saw(checking), "{:?}", blue.last);
+            assert!(!blue.saw(unfinished), "{:?}", blue.last);
+            for guess in GUESSES {
+                assert!(!blue.saw(guess), "{guess}: {:?}", blue.last);
+            }
+            // An answer that does not confirm it: as any game that is not
+            // verified, and the earlier confirmation no longer counts.
+            blue.app.review.verification_guidance.set_for_test(
+                blue.game,
+                None,
+                Some(super::super::game_verification_guidance::Guidance {
+                    reason: "Verification status unavailable",
+                    explanation: String::new(),
+                    action: super::super::game_verification_guidance::Action::Review,
+                }),
+            );
+            blue.wait_until(|b| b.shown("only a guess from the folder"), 30);
+            blue.seen.clear();
+            super::super::tests::panel_pending(&mut blue.app, blue.game);
+            blue.wait_until(|b| b.shown(checking), 30);
         }
         "no-answer" => {
             blue.wait_until(|b| b.shown(PLAY), 60);

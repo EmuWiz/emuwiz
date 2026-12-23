@@ -3315,7 +3315,7 @@ impl App {
                 ))
             });
             workflows.note_catalogue_row(&game.archive);
-            workflows.note_verified_system(game, identity_verified);
+            workflows.note_detail_identity(game, identity.as_ref());
             workflows.show_readiness_summary(
                 ui,
                 id,

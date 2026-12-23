@@ -187,6 +187,8 @@ pub(super) struct NativeWorkflows {
     saved_source_history: SavedSourceHistory,
     /// The last "can a launch request be built" answer, for the game shown.
     route_truth: std::cell::RefCell<launch_readiness_summary::route_truth::RouteCache>,
+    /// The saved matches Game Details has confirmed since EmuWiz started.
+    confirmed_matches: std::collections::BTreeMap<i64, archivefs_core::VerifiedSystem>,
     /// Whether the shown game's storage is delivering its file right now.
     /// Boxed: `App` holds this state inline, and every byte here is on the
     /// stack of each frame that moves an `App` (a GUI test overflowed).
@@ -700,6 +702,35 @@ impl NativeWorkflows {
             .clone()
             .filter(|_| verified && game.dat_exact.is_some() && !game.dat_proof_invalidated)
             .map(|system| (game.archive.absolute_path.clone(), system));
+        self.app.catalogued_proof_pending = false;
+    }
+
+    /// Game Details' own answer about `game`'s saved match. While the page is
+    /// still confirming it, whether the system is verified is not known yet,
+    /// which is not the same as "no". One it confirmed before, for the same
+    /// saved match of the same unchanged file, is not awaited again.
+    pub(super) fn note_detail_identity(
+        &mut self,
+        game: &super::library::Game,
+        identity: Option<&super::detail_identity::DetailIdentity>,
+    ) {
+        let id = game.archive.id;
+        let checking = matches!(
+            identity,
+            Some(super::detail_identity::DetailIdentity::Checking)
+        );
+        let verified = identity.is_some_and(|identity| identity.is_verified());
+        self.note_verified_system(game, checking || verified);
+        if checking {
+            self.app.catalogued_proof_pending =
+                self.confirmed_matches.get(&id) != game.verified_system.as_ref();
+        } else if let Some(system) = game.verified_system.as_ref().filter(|_| verified) {
+            if self.confirmed_matches.get(&id) != Some(system) {
+                self.confirmed_matches.insert(id, system.clone());
+            }
+        } else {
+            self.confirmed_matches.remove(&id);
+        }
     }
 
     /// The system the library lists `path` under, as last handed over.
@@ -743,6 +774,7 @@ impl NativeWorkflows {
         self.app.catalogued_platform_source = platform_source;
         // Only [`Self::note_verified_system`] states one, for this row alone.
         self.app.catalogued_verified_system = None;
+        self.app.catalogued_proof_pending = false;
         self.app.catalogued_row_health = Some((
             archive.absolute_path.clone(),
             archive.last_known_health.clone(),
@@ -869,6 +901,7 @@ impl NativeWorkflows {
             saved_source_history: SavedSourceHistory::default(),
             route_truth: Default::default(),
             source_check: Default::default(),
+            confirmed_matches: Default::default(),
             reload_when_open: None,
             waiting_for_source: false,
             waiting_for_arcade_check: false,

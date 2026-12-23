@@ -1073,6 +1073,10 @@ impl ArchiveFsApp {
         else {
             return Checked::Known(None);
         };
+        if self.catalogued_proof_pending {
+            return crate::storage_gate::not_yet(crate::storage_gate::MATCH, path);
+        }
+        crate::storage_gate::settled(crate::storage_gate::MATCH, path);
         // Compares the file's stamp: looked at here only on this computer's
         // own disks, otherwise off this thread.
         let system = system.clone();
