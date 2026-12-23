@@ -4958,12 +4958,8 @@ fn an_unfinished_undo_keeps_its_old_names_until_it_finishes() {
     let away = lib.temp.path().join("away-Quest (USA).nes");
     std::fs::rename(nes.join("Quest (USA).nes"), &away).unwrap();
     let _ = super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel());
-    let journal = || {
-        crate::dat::rename_apply::read_journal(
-            &crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap(),
-        )
-        .unwrap()
-    };
+    let journal_file = crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap();
+    let journal = || crate::dat::rename_apply::read_journal(&journal_file).unwrap();
     let needed: Vec<PathBuf> = names_an_undo_needs(&journal())
         .into_iter()
         .map(|n| n.0)
