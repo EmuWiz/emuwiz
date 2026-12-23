@@ -423,6 +423,7 @@ impl Command {
             Command::LoadIdentityKnowledge { .. } => "LoadIdentityKnowledge",
             Command::AssignSystem { .. } => "AssignSystem",
             Command::FolderSystems { .. } => "FolderSystems",
+            Command::LookAtFolderNames => "LookAtFolderNames",
             Command::LibraryFolders { .. } => "LibraryFolders",
             Command::ClearSystem { .. } => "ClearSystem",
             Command::PrepareDuplicateRepair { .. } => "PrepareDuplicateRepair",
