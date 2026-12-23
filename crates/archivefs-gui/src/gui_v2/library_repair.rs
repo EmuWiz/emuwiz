@@ -22,7 +22,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use archivefs_core::{InterruptedWrite, JournalRecoveryReceipt, JournalRecoveryState};
 use eframe::egui;
 
-use super::{App, pages::primary};
+use super::{App, Notice, pages::primary};
 
 /// Who still has the library open, as far as it could be established.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,8 +110,8 @@ pub(super) struct LeftUnfinished {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Repaired {
     pub receipt: Box<JournalRecoveryReceipt>,
-    /// Games in the repaired library, when this build could read it.
-    pub games: Option<usize>,
+    /// This build could read the games in the repaired library.
+    pub opens: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +163,9 @@ pub(super) struct LibraryRepair {
     /// The person asked for another check: earlier results that did not pass
     /// and unfinished copies hold nothing back.
     asked: bool,
+    /// The general message about the load that failed. Shown only when the
+    /// check finds nothing that this card speaks about.
+    load_notice: Option<Notice>,
     job: Option<Receiver<Message>>,
 }
 
@@ -437,6 +440,19 @@ impl LibraryRepair {
         finished
     }
 
+    pub(super) fn keep_load_notice(&mut self, notice: Notice) {
+        self.load_notice = Some(notice);
+    }
+
+    /// The kept message, once the check has ended without a card of its own.
+    fn take_load_notice(&mut self) -> Option<Notice> {
+        if self.working() {
+            return None;
+        }
+        let notice = self.load_notice.take();
+        notice.filter(|_| !self.takes_over_failure())
+    }
+
     /// Whether this controller's panel replaces the plain load-failure one.
     /// A writer still at work is the load-failure panel's own case (#770's
     /// "Another EmuWiz is still updating your library"), so it keeps it.
@@ -621,13 +637,12 @@ pub(super) fn run_repair(
         }
     })?;
     report(Step::CheckingResult);
-    let games = archivefs_core::Database::open_read_only(database)
-        .and_then(|db| db.load_archives())
-        .map(|archives| archives.len())
-        .ok();
+    let opens = archivefs_core::Database::open_read_only(database)
+        .and_then(|db| db.load_library_archives())
+        .is_ok();
     Ok(Some(Repaired {
         receipt: Box::new(receipt),
-        games,
+        opens,
     }))
 }
 
@@ -765,9 +780,9 @@ pub(super) fn words(phase: &Phase) -> Option<(&'static str, String)> {
                 None => (STOPPED_HEADING, stopped_text(failure)),
             },
         },
-        Phase::Repaired(repaired) | Phase::ConfirmUndo(repaired) => {
-            (REPAIRED_HEADING, repaired_text(repaired))
-        }
+        Phase::Repaired(repaired) => (REPAIRED_HEADING, repaired_text(repaired)),
+        // Only the question: its buttons must be in view with it.
+        Phase::ConfirmUndo(_) => (CONFIRM_UNDO_HEADING, CONFIRM_UNDO.into()),
     })
 }
 
@@ -861,13 +876,14 @@ fn stopped_text(failure: &Failure) -> String {
 
 fn repaired_text(repaired: &Repaired) -> String {
     let receipt = &repaired.receipt;
-    let mut text = match repaired.games {
-        Some(1) => "Your library opens again with 1 game, and it passed its integrity check.".to_string(),
-        Some(games) => format!(
-            "Your library opens again with {games} games, and it passed its integrity check."
-        ),
-        None if !receipt.opens_as_current_library => "Your library is whole again and passed its integrity check. It was saved by an older EmuWiz, so it now needs the usual library upgrade.".to_string(),
-        None => "Your library is whole again and passed its integrity check.".to_string(),
+    // No number: Home counts the games that are there now, not every entry
+    // the library remembers, and two numbers would only raise a question.
+    let mut text = if repaired.opens {
+        "Your library opens again, and it passed its integrity check.".to_string()
+    } else if !receipt.opens_as_current_library {
+        "Your library is whole again and passed its integrity check. It was saved by an older EmuWiz, so it now needs the usual library upgrade.".to_string()
+    } else {
+        "Your library is whole again and passed its integrity check.".to_string()
     };
     text.push(' ');
     text.push_str(if receipt.journal_restored_content {
@@ -888,9 +904,7 @@ fn undone_notice(receipt: &JournalRecoveryReceipt) -> String {
         .as_ref()
         .map(|undo| undo.set_aside_dir.display().to_string())
         .unwrap_or_else(|| receipt.recovery_dir.display().to_string());
-    format!(
-        "The repair was undone: your library is back exactly as it was before the repair. Your library as it was after the repair is kept in {kept}."
-    )
+    format!("The repair was undone. Your library as it was after the repair is kept in {kept}.")
 }
 
 fn technical_of(phase: &Phase) -> Option<String> {
@@ -946,6 +960,9 @@ impl App {
         if self.library_repair.poll() == Some(Finished::Reload) {
             self.retry_library_load();
         }
+        if let Some(notice) = self.library_repair.take_load_notice() {
+            self.notice = Some(notice);
+        }
     }
 
     /// The repair panel. Drawn in place of the load-failure panel while a
@@ -966,7 +983,7 @@ impl App {
                 Phase::Checking => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(heading);
+                        ui.add(egui::Label::new(heading).wrap());
                     });
                     return;
                 }
@@ -983,16 +1000,8 @@ impl App {
             }
             ui.heading(heading);
             ui.label(&text);
-            match &phase {
-                Phase::Needed(_) if self.library_repair.unseen_programs => {
-                    ui.label(UNSEEN);
-                }
-                Phase::ConfirmUndo(_) => {
-                    ui.add_space(6.0);
-                    ui.strong(CONFIRM_UNDO_HEADING);
-                    ui.label(CONFIRM_UNDO);
-                }
-                _ => {}
+            if self.library_repair.unseen_programs && matches!(phase, Phase::Needed(_)) {
+                ui.label(UNSEEN);
             }
             ui.horizontal_wrapped(|ui| match &phase {
                 Phase::Needed(offer) => {

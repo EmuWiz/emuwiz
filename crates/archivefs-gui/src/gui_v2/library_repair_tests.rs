@@ -201,7 +201,7 @@ fn a_library_left_by_a_killed_writer_is_repaired_undone_and_repaired_again_in_bl
     let Phase::Repaired(repaired) = repair.phase().clone() else {
         panic!("{:?}", repair.phase());
     };
-    assert_eq!(repaired.games, Some(GAMES as usize));
+    assert!(repaired.opens);
     assert!(repaired.receipt.journal_restored_content);
     assert_eq!(repaired.receipt.state, JournalRecoveryState::Applied);
     assert!(!journal_of(&database).exists());
@@ -218,10 +218,7 @@ fn a_library_left_by_a_killed_writer_is_repaired_undone_and_repaired_again_in_bl
         interrupted.1
     );
     let (_, said) = words(repair.phase()).unwrap();
-    assert!(
-        said.contains(&format!("opens again with {GAMES} games")),
-        "{said}"
-    );
+    assert!(said.contains("Your library opens again"), "{said}");
     assert!(said.contains(&repaired.receipt.recovery_dir.display().to_string()));
     // The repair report stays when the library then loads.
     repair.library_loaded();
@@ -480,7 +477,23 @@ fn blue_shows_the_repair_in_place_of_the_load_failure_and_holds_loads_while_it_r
     app.loaded = false;
     app.library_load_failed(&error);
     assert!(app.library_repair.working(), "the check runs on the worker");
+    // One message: the general one about the load waits for the check, and
+    // the line that says it is checking stays inside the window.
+    let notice = || super::super::Notice {
+        message: "Loading your library could not finish.".into(),
+        done: false,
+        technical: String::new(),
+    };
+    app.library_repair.keep_load_notice(notice());
+    app.router.current = Route::Home;
+    let output = frame(&context, &mut app, [1280.0, 720.0]);
+    if app.library_repair.phase() == &Phase::Checking {
+        let line = super::super::tests::text_bounds(&output, CHECKING);
+        assert!(line.iter().all(|line| line.right() <= 1280.0), "{line:?}");
+    }
     settle(&mut app.library_repair);
+    app.poll_library_repair();
+    assert!(app.notice.is_none());
     app.router.current = Route::BrowsePlay;
     let shown = text(&frame(&context, &mut app, [1280.0, 720.0]));
     let has = |needle: &str| shown.iter().any(|line| line.contains(needle));
@@ -806,4 +819,42 @@ fn too_little_room_to_undo_is_said_plainly() {
         said.contains("needs about 900 MB, and 120 MB is free"),
         "{said}"
     );
+}
+
+/// When the check finds nothing to repair, the general message about the
+/// load that failed is shown after all.
+#[test]
+fn a_failed_load_that_is_not_ours_keeps_its_message() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = library_with_games(temp.path());
+    let context = egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    app.library_repair = LibraryRepair::pinned(&context, database);
+    app.library_repair.library_unavailable();
+    app.library_repair.keep_load_notice(super::super::Notice {
+        message: "Loading your library could not finish.".into(),
+        done: false,
+        technical: String::new(),
+    });
+    settle(&mut app.library_repair);
+    assert_eq!(app.library_repair.phase(), &Phase::Idle);
+    app.poll_library_repair();
+    assert!(app.notice.is_some());
+}
+
+/// The Undo question is shown with its own two buttons, without the report.
+#[test]
+fn the_undo_question_stands_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = killed_mid_write(temp.path());
+    let context = egui::Context::default();
+    let mut repair = LibraryRepair::pinned(&context, database);
+    repair.library_unavailable();
+    settle(&mut repair);
+    repair.repair();
+    settle(&mut repair);
+    repair.ask_undo();
+    let (heading, said) = words(repair.phase()).unwrap();
+    assert_eq!(heading, CONFIRM_UNDO_HEADING);
+    assert_eq!(said, CONFIRM_UNDO);
 }

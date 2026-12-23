@@ -667,7 +667,7 @@ impl App {
                 // Said where the player is, not only on the Library pages.
                 // Bounded, so that the page below stays reachable; tall enough
                 // that the button is in view at 1280x720.
-                let height = ui.available_height() * 0.6;
+                let height = ui.available_height() * 0.7;
                 egui::ScrollArea::vertical()
                     .id_salt("v2_library_repair_elsewhere")
                     .max_height(height)
