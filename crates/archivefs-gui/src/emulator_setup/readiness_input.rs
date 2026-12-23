@@ -103,6 +103,25 @@ pub(crate) fn disc_zip_roots(
     None
 }
 
+/// With a remembered xemu setup that is no longer there, no other one is
+/// offered or taken in its place.
+fn xemu_gone_remembered_holds(
+    inputs: &mut [archivefs_core::launch::StandaloneProfileInput],
+    default_profile: &mut Option<String>,
+    remembered: Option<&str>,
+) {
+    let Some(remembered) = remembered else {
+        return;
+    };
+    if inputs.iter().any(|input| input.profile_id == remembered) {
+        return;
+    }
+    for input in inputs.iter_mut() {
+        input.eligible = false;
+    }
+    *default_profile = None;
+}
+
 /// The xemu setups Play may use, and which one it takes when the player has
 /// saved none: the chosen program's, or else the only one there is.
 fn xemu_profile_inputs(
@@ -1837,9 +1856,21 @@ impl ReadinessSources<'_> {
             .emulator_setup_overrides
             .executable(crate::emulator_setup_overrides::OverridableEmulator::Xemu);
         if let Some(roots) = xemu_launch_roots(chosen_xemu, managed_xemu_appimages.clone()) {
-            let (inputs, default_profile) =
+            let (mut inputs, default_profile) =
                 xemu_profile_inputs(&roots, xemu_play_program(chosen_xemu).as_deref());
             xemu_default_profile = default_profile;
+            // A remembered xemu whose settings folder is gone is never
+            // replaced by another one in ordinary Play (Play from a ZIP
+            // refuses the same way): reviewer A R4.
+            xemu_gone_remembered_holds(
+                &mut inputs,
+                &mut xemu_default_profile,
+                self.readiness
+                    .remembered_emulator_profiles
+                    .iter()
+                    .find(|profile| profile.adapter == "xemu")
+                    .map(|profile| profile.profile_id.as_str()),
+            );
             standalone_profiles.extend(inputs);
         }
         if let Some(inspection) = self.readiness.cemu.inspection_for(focused) {
@@ -2253,16 +2284,35 @@ impl ReadinessSources<'_> {
                 crate::emulator_setup::chosen_copy::offered_for(choice_id, platform)
             })
         };
+        let xemu_older_setting = xemu_play_program(chosen_xemu);
         let mut chosen_unusable = crate::emulator_setup::chosen_copy::unusable(
             &standalone_profiles,
             |choice_id| {
-                if offered_here(choice_id) {
-                    archivefs_core::emulator_install_choice::chosen_copy_problem(choice_id)
-                } else {
-                    None
+                if !offered_here(choice_id) {
+                    return None;
                 }
+                // The older xemu program setting is a choice too: when it
+                // cannot be started the card says so (reviewer A R2).
+                if choice_id == "xemu"
+                    && archivefs_core::emulator_install_choice::get("xemu").is_none()
+                    && archivefs_core::emulator_install_choice::choices_unreadable().is_none()
+                    && let Some(program) = xemu_older_setting.as_deref()
+                {
+                    return Some(archivefs_core::emulator_install_choice::program_problem(
+                        program,
+                    ));
+                }
+                archivefs_core::emulator_install_choice::chosen_copy_problem(choice_id)
             },
-            crate::emulator_setup::chosen_copy::chosen_copy_named,
+            |choice_id| {
+                if choice_id == "xemu"
+                    && archivefs_core::emulator_install_choice::get("xemu").is_none()
+                    && let Some(program) = xemu_older_setting.as_deref()
+                {
+                    return Some(program.display().to_string());
+                }
+                crate::emulator_setup::chosen_copy::chosen_copy_named(choice_id)
+            },
             |choice_id| {
                 if offered_here(choice_id) {
                     crate::emulator_setup::chosen_copy::other_copies(choice_id)
@@ -3808,6 +3858,29 @@ mod xemu_choice_tests {
         if startable.len() == 1 {
             assert_eq!(default.as_deref(), Some(startable[0].profile_id.as_str()));
         }
+    }
+
+    /// Reviewer A R4: a remembered xemu whose settings folder is gone is not
+    /// replaced by the one that is there.
+    #[test]
+    fn a_remembered_xemu_that_is_gone_is_not_replaced_by_another() {
+        let mut inputs = vec![archivefs_core::launch::StandaloneProfileInput {
+            adapter_id: "xemu",
+            profile_id: "xemu:/there".into(),
+            profile_path: None,
+            eligible: true,
+            firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
+        }];
+        let mut default = Some("xemu:/there".to_string());
+        super::xemu_gone_remembered_holds(&mut inputs, &mut default, Some("xemu:/gone"));
+        assert!(!inputs[0].eligible && default.is_none());
+        // Remembered and still there, or nothing remembered: unchanged.
+        let mut inputs = vec![inputs.remove(0)];
+        inputs[0].eligible = true;
+        let mut default = Some("xemu:/there".to_string());
+        super::xemu_gone_remembered_holds(&mut inputs, &mut default, Some("xemu:/there"));
+        super::xemu_gone_remembered_holds(&mut inputs, &mut default, None);
+        assert!(inputs[0].eligible && default.is_some());
     }
 
     /// Reviewer A B2: a copy EmuWiz downloaded is one candidate more, never
