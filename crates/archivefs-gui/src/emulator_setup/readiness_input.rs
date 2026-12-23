@@ -272,9 +272,10 @@ pub(crate) fn xemu_roots_on(
     managed: Vec<std::path::PathBuf>,
 ) -> archivefs_core::patch_manager::XemuProfileDiscoveryRoots {
     if let Some(chosen) = program {
+        // The finder searches nowhere else while a program is set; PATH and
+        // the home folders stay in the roots so the xemus that could play
+        // once are still found.
         roots.explicit_executables = vec![chosen.to_path_buf()];
-        roots.path_override = Some(Vec::new());
-        roots.appimage_directory = None;
     } else {
         // A copy EmuWiz downloaded is one candidate more, never the person's choice.
         roots.candidate_executables.extend(managed);
