@@ -21,6 +21,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use archivefs_core::PersistedArchive;
 
 use super::library::{CheckedReadiness, Game};
+use crate::emulator_setup::media_checks::Checked;
 use crate::*;
 
 /// Checks running at once. Small on purpose: each reads the game's headers.
@@ -551,7 +552,6 @@ pub(super) fn build_input(
     let member_path = |_: &ArchiveRecord| None;
     let is_scummvm_folder = |p: &Path| scummvm && p == archive.absolute_path;
     let loose_ref = |p: &Path| {
-        use crate::emulator_setup::media_checks::Checked;
         let kind =
             archivefs_core::ArchiveKind::from_storage(&archive.archive_kind).filter(|kind| {
                 !kind.is_mount_input()
@@ -578,16 +578,20 @@ pub(super) fn build_input(
             .flatten()
     };
     let verified_system = |p: &Path| {
-        job.verified_system
-            .as_ref()
-            .filter(|_| p == archive.absolute_path)
-            .and_then(|system| system.current_for(p))
+        Checked::Known(
+            job.verified_system
+                .as_ref()
+                .filter(|_| p == archive.absolute_path)
+                .and_then(|system| system.current_for(p)),
+        )
     };
     let verified_then_changed = |p: &Path| {
-        job.verified_system
-            .as_ref()
-            .filter(|_| p == archive.absolute_path)
-            .and_then(|system| system.changed_since_verified(p))
+        Checked::Known(
+            job.verified_system
+                .as_ref()
+                .filter(|_| p == archive.absolute_path)
+                .and_then(|system| system.changed_since_verified(p)),
+        )
     };
     let cheat_workflow = None;
     let is_arcade_set_directory =
@@ -650,7 +654,9 @@ pub(super) fn record_outcome(
     game: &Game,
     outcome: Outcome,
 ) {
-    if let Outcome::Known(result) = outcome {
+    if let Outcome::Known(result) = outcome
+        && !game.checks_pending
+    {
         cache.record_background(game, result);
     }
 }
@@ -744,7 +750,9 @@ impl Scheduler {
     ) -> Vec<Job> {
         visible
             .take(MAX_CANDIDATES)
-            .filter(|game| !game.no_file_launch() && !self.settled.contains_key(&game.archive.id))
+            // A game still waiting for its catalogue results has no answer yet.
+            .filter(|game| !game.no_file_launch() && !game.checks_pending)
+            .filter(|game| !self.settled.contains_key(&game.archive.id))
             .filter(|game| !is_cached(game))
             .map(Job::for_game)
             .collect()

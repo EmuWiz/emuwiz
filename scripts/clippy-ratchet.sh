@@ -14,7 +14,14 @@ baseline_file=.github/clippy-warning-baseline
 json=$(mktemp)
 trap 'rm -f "$json"' EXIT
 
-${CARGO:-cargo} clippy --workspace --all-targets --locked --message-format=json >"$json"
+# When Clippy itself fails (the code does not compile), name the compiler's
+# errors before failing with Clippy's own exit code.
+status=0
+${CARGO:-cargo} clippy --workspace --all-targets --locked --message-format=json >"$json" || status=$?
+if [ "$status" -ne 0 ]; then
+  python3 -I scripts/clippy_ratchet.py errors "$json" || true
+  exit "$status"
+fi
 
 case "${1:-}" in
   --count) exec python3 -I scripts/clippy_ratchet.py count "$json" ;;
