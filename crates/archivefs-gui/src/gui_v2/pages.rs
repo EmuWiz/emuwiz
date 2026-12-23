@@ -4257,7 +4257,7 @@ impl App {
         let Some((game, platform)) = self.review.dat_context.clone() else {
             return;
         };
-        let mark = egui::Stroke::new(2.0, ui.visuals().selection.stroke.color);
+        let mark = egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color);
         egui::Frame::group(ui.style()).stroke(mark).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {

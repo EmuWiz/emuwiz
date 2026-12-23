@@ -5,7 +5,6 @@ use super::*;
 use archivefs_core::dat::pack_detect::{DetectedPackKind, classify_entries};
 use archivefs_core::source_availability::{Bounded, StorageWatch};
 use archivefs_core::zip_open::{NameReader, ZipNames};
-use std::io::Read as _;
 
 /// Enough of a DAT file for its header.
 const HEADER_BYTES: u64 = 16 * 1024;
