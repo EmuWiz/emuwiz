@@ -951,6 +951,10 @@ fn combined_identity_refusal_reason(archive: &DatArchiveAudit) -> String {
         if member.evidence_sources.is_empty() {
             return "the matched member carries no recorded evidence source".to_string();
         }
+        if archive.format != "lha" {
+            return "the file matches exactly, but no catalogue confirms that it is the whole game"
+                .to_string();
+        }
     }
     "this archive's evidence could not be resolved to a single outer-rename identity".to_string()
 }
@@ -1154,6 +1158,7 @@ mod tests {
             catalogue_author: None,
             catalogue_homepage: None,
             catalogue_ecosystem: None,
+            downloaded_disks: None,
             catalogue_variant: None,
             unreadable_catalogues: Vec::new(),
             report: AuditReport {

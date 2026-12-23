@@ -60,16 +60,13 @@ pub(super) struct SavesStatesState {
     /// The games each listed save could belong to by name (likely matches
     /// and same-file-name games), worked out once by the inventory worker.
     pub(super) suggestions: NameSuggestions,
-    /// The library the last inventory was matched against. A different one
-    /// (a rescan, an upgrade, a repair) means the matches and suggestions
-    /// above are re-worked by a fresh inventory, never per frame.
-    pub(super) matched_library: Option<usize>,
-    /// The library the worker's kept archive member names belong to, held
-    /// weakly so its memory (and address) cannot be reused by a later one,
-    /// and a number counted up whenever it is a different library: a scan,
-    /// a rename or any other replacement reads the names again.
-    pub(super) member_names_library: std::sync::Weak<super::library::Library>,
-    pub(super) member_names_number: u64,
+    /// The library number (`App::library_number`) the last inventory was
+    /// matched against. A different library (a rescan, a rename, an upgrade,
+    /// a repair) means a fresh inventory, never per frame. The same load's
+    /// catalogue results completing its first rows keep the number: nothing
+    /// the check reads changes then (names, paths, ids, identity reports are
+    /// in the first rows), so the save folders are not read a second time.
+    pub(super) matched_library: Option<u64>,
     /// When the list shown is the kept last check (not this run's own):
     /// when that check finished. None once a fresh check has arrived.
     pub(super) kept_from: Option<i64>,
@@ -186,22 +183,6 @@ impl SavesStatesState {
                 }
             }
         }
-    }
-
-    /// The number of `library` for the worker's kept member names: the same
-    /// while it is the same library, a new one when it was replaced.
-    pub(super) fn library_number(
-        &mut self,
-        library: &std::sync::Arc<super::library::Library>,
-    ) -> u64 {
-        if !std::ptr::eq(
-            self.member_names_library.as_ptr(),
-            std::sync::Arc::as_ptr(library),
-        ) {
-            self.member_names_library = std::sync::Arc::downgrade(library);
-            self.member_names_number = self.member_names_number.wrapping_add(1);
-        }
-        self.member_names_number
     }
 }
 

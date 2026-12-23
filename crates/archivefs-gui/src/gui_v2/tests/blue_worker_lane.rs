@@ -1050,3 +1050,49 @@ fn only_commands_that_change_saves_hold_up_the_save_check() {
     assert!(!Command::XboxSaves(Box::new(xbox_saves::Job::Read)).changes_saves());
     assert!(!Command::DatabaseFacts.changes_saves());
 }
+
+/// A read started from Game Details that fails marks the game it was for, not
+/// the page open by then, and "Read again" starts exactly one new read.
+#[test]
+fn a_failed_read_started_from_game_details_marks_its_own_game_and_reads_again_once() {
+    use super::backend::{Backend, Command, Event};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, taken) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    app.library = Arc::new(Library::new(vec![
+        archive(1, "One", Some("nes")),
+        archive(2, "Two", Some("nes")),
+    ]));
+    let reads = |app: &mut App| {
+        app.poll(&context);
+        taken
+            .try_iter()
+            .filter_map(|(id, command)| {
+                matches!(command, Command::LoadIdentityKnowledge { .. }).then_some(id)
+            })
+            .collect::<Vec<_>>()
+    };
+    // Game Details asks for game 1; the person moves on to game 2's page.
+    app.ensure_identity_knowledge(1);
+    app.router.current = Route::ReviewIdentity(2);
+    let first = reads(&mut app);
+    assert_eq!(first.len(), 1);
+    answers
+        .send(Event::Finished {
+            id: first[0],
+            outcome: Err("could not be read".into()),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert_eq!(app.review.knowledge_failed, Some(1));
+    // Not asked again by itself.
+    app.ensure_identity_knowledge(1);
+    assert!(reads(&mut app).is_empty());
+    // "Read again": exactly one new read, however often it is pressed.
+    app.read_identity_again(1);
+    app.read_identity_again(1);
+    assert_eq!(reads(&mut app).len(), 1);
+    assert_eq!(app.review.knowledge_failed, None);
+}

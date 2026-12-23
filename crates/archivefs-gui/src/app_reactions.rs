@@ -247,14 +247,22 @@ pub(crate) fn apply_page_requests(
                 app.sources_ui.quick_rename_mode = false;
                 app.view = MainView::DatSources;
             }
-            AppOperationRequest::ApplyScreenScraperEnrichment(action) => {
-                let crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Apply {
+            AppOperationRequest::ApplyScreenScraperEnrichment(action) => match *action {
+                crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Apply {
                     archive_id,
                     values,
                     receipt,
-                } = *action;
-                app.apply_screenscraper_enrichment(context.clone(), archive_id, values, receipt);
-            }
+                } => {
+                    app.apply_screenscraper_enrichment(context.clone(), archive_id, values, receipt)
+                }
+                crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Undo {
+                    archive_id,
+                    receipt,
+                } => app.undo_screenscraper_enrichment(context.clone(), archive_id, &receipt),
+                crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::UndoBatch {
+                    applied,
+                } => app.undo_screenscraper_batch(context.clone(), &applied),
+            },
         }
     }
 }

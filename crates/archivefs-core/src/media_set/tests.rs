@@ -688,6 +688,7 @@ fn wrong_profile_cannot_select_a_representation() {
 fn current_verified_dat_summary_is_consumed_without_new_authority() {
     use crate::dat::library_identity_summary::*;
     let summary = |n| LibraryDatIdentitySummary {
+        person_choice: None,
         verification_state: DatVerificationState::VerifiedSingleMatch {
             algorithm: "SHA-1".into(),
         },

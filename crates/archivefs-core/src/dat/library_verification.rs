@@ -37,6 +37,9 @@ pub const NOT_IN_CATALOGUE_FORMATS: &str =
     "Format not represented by this catalogue or unsupported container";
 pub const MEMBERS_WITHOUT_RESULT: &str =
     "Archive member evidence is ambiguous, partial, weak or outside this catalogue's formats";
+/// Everything that counts in an archive is in the catalogue, by exact content,
+/// yet nothing in the catalogue says that this is all of one game.
+pub const EXACT_NOT_WHOLE: &str = "Every game file in it matches the catalogue exactly, but the catalogue cannot confirm that this is the whole game";
 /// A game on network or archive-mounted storage, skipped by a check of many
 /// games. It was not read: it neither failed nor is it unmatched.
 pub const REMOTE_NOT_READ: &str = "On network or archive-mounted storage: skipped by a check of many games (check it from its own page, or include such games)";
@@ -137,6 +140,8 @@ pub struct VerificationPreview {
     scope: VerificationScope,
     database_path: PathBuf,
     request: DatAuditRequest,
+    /// The disks of a TOSEC list EmuWiz downloaded itself.
+    downloaded_disks: Option<super::dim_contents::DownloadedDisks>,
     fingerprints: BTreeMap<PathBuf, std::fs::Metadata>,
     // Frozen physical audit population, including descriptor companions that
     // are not Library rows. Only scope.eligible may receive saved identities.
@@ -567,6 +572,9 @@ fn preview_verification(
         },
         database_path,
         request: resolved.to_dat_audit_request(PathBuf::from("/"), limits, None),
+        downloaded_disks: (resolved.tosec_download.as_ref() == Some(&sha256))
+            .then(|| super::dim_contents::DownloadedDisks::read(&frozen))
+            .flatten(),
         fingerprints: BTreeMap::new(),
         targets: CatalogueAuditTargets::default(),
         _snapshot: snapshot,
@@ -1148,6 +1156,8 @@ impl VerificationPreview {
         let mut outcome =
             run_dat_audit_with_targets(&self.request, trusted, cancel, progress, cache, &targets)
                 .map_err(|e| e.to_string())?;
+        // (The audit itself saw only the frozen copy.)
+        outcome.downloaded_disks = self.downloaded_disks.clone();
         // A same-system catalogue may cover only TAP, for example. Decoded ZIP
         // members in other representations cannot authorize a negative identity.
         let incomplete_coverage: BTreeSet<_> = outcome
@@ -1266,6 +1276,8 @@ impl VerificationPreview {
                     })
                 {
                     archive_not_read(&archive.completion)
+                } else if super::library_identity_projection::only_exact_members(archive) {
+                    EXACT_NOT_WHOLE.into()
                 } else {
                     MEMBERS_WITHOUT_RESULT.into()
                 }

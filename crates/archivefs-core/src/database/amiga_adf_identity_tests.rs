@@ -763,3 +763,24 @@ fn a_persisted_filename_only_result_is_not_silence() {
 #[cfg(target_os = "linux")]
 #[path = "amiga_adf_identity_amiberry_tests.rs"]
 mod amiberry;
+
+/// A title a person chose among entries for the same bytes is theirs, not the
+/// catalogue's: a row written by a real audit, marked as that choice, is no
+/// longer launch identity.
+#[test]
+fn a_persons_chosen_title_is_never_launch_identity() {
+    let lab = single();
+    assert!(lab.identity("amiga", "speedball.adf").is_ok());
+    let choice = r#"{"title":"x","offered":["x","y"],"chosen_at":"2026-12-23"}"#;
+    let changed = lab
+        .db
+        .connection
+        .execute(
+            "UPDATE library_dat_identities \
+             SET facts_json = CAST(json_set(CAST(facts_json AS TEXT), '$.person_choice', json(?1)) AS BLOB)",
+            [choice],
+        )
+        .unwrap();
+    assert!(changed >= 1);
+    assert!(lab.identity("amiga", "speedball.adf").is_err());
+}

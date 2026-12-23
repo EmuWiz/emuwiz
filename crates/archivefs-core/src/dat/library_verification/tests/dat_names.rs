@@ -86,7 +86,20 @@ fn row(source: &str, status: Status, verdict: &str, rom: Option<&str>) -> SavedD
         canonical_rom_name: rom.map(Into::into),
         canonical_dat_name: rom.map(|r| r.trim_end_matches(".gba").into()),
         through_archive_member: false,
+        person_choice: false,
     }
+}
+
+#[test]
+fn a_rename_says_so_when_the_title_is_the_persons_choice() {
+    let mut chosen = row("a", Status::Current, "verified_single_match", None);
+    chosen.canonical_dat_name = Some("Mid-Garts (Japan)".into());
+    chosen.person_choice = true;
+    let VerifiedDatName::NotUsable(why) = decide_verified_dat_name(&[chosen]) else {
+        panic!("a chosen title has no catalogue file name to rename by");
+    };
+    assert!(why.contains("you chose this title yourself"), "{why}");
+    assert!(why.contains("Rename by rule can"), "{why}");
 }
 
 #[test]

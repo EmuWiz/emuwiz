@@ -121,6 +121,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         catalogue_verdicts_seen: 0,
         environment_shown: 0,
         quiet_reload: false,
+        first_rows_of: None,
+        duplicates_after_checks: false,
         big_picture: None,
         pad_shell: None,
         filter_dirty: None,
@@ -3753,6 +3755,7 @@ fn gui_v2_database_load_is_real_and_read_only() {
                         ..Default::default()
                     },
                     &archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                        undo: None,
                         provider: "ScreenScraper".into(),
                         provider_record_id: "fixture-record".into(),
                         retrieved_at_unix_seconds: 1,
@@ -5538,6 +5541,7 @@ fn gui_v2_artwork_metadata_displays_local_romm_and_screenscraper_provenance() {
                 ..Default::default()
             },
             receipt: archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                undo: None,
                 provider: "ScreenScraper".into(),
                 provider_record_id: "ss-42".into(),
                 retrieved_at_unix_seconds: 1,
@@ -6969,6 +6973,7 @@ fn batch_enrichment_refreshes_built_and_inflight_metadata_indexes() {
                 ..Default::default()
             },
             receipt: ScreenScraperEnrichmentReceipt {
+                undo: None,
                 provider: "ScreenScraper".into(),
                 provider_record_id: "fixture".into(),
                 retrieved_at_unix_seconds: 1,
@@ -8921,7 +8926,9 @@ pub(super) fn drain(
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap()
         {
-            super::backend::Event::Started(_) => {}
+            super::backend::Event::Started(_)
+            | super::backend::Event::FirstRows { .. }
+            | super::backend::Event::RestFailed { .. } => {}
             super::backend::Event::Progress {
                 id: seen,
                 progress: p,
@@ -9532,6 +9539,7 @@ fn knowledge(
         candidates: vec!["Amidar (USA)".into(), "Amidar (Europe)".into()],
         technical: "SHA-1 abc".into(),
         header: Default::default(),
+        saved: None,
     }
 }
 
@@ -10529,8 +10537,13 @@ fn a_fresh_exact_dat_match_is_verified_on_every_page_and_launch_says_what_it_sti
     // Review Identity: verified, nothing to confirm
     app.router.current = Route::ReviewIdentity(vid);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    let source = "Confirmed by an exact match in No-Intro.";
     assert!(
-        shows(&strings, "Verified") && !shows(&strings, "Confirm"),
+        shows(&strings, "Verified")
+            && shows(&strings, source)
+            && !strings
+                .iter()
+                .any(|line| line.contains("Confirm") && line != source),
         "{strings:?}"
     );
     // Problems: the selected game says verified; no identity finding for it
@@ -12420,6 +12433,7 @@ mod hasheous_check;
 mod history_records;
 mod installed_games_retry;
 mod organisation_outcomes;
+mod progressive_load;
 mod ready_filter_consistency;
 mod simple_shell_ui;
 mod slice2b_layout;
@@ -13520,18 +13534,22 @@ fn the_cheats_centre_renders_at_every_size_and_scale_without_clipping_panics() {
     }
 }
 
-/// The kept member names follow the library itself, not its contents or
-/// address: the same library keeps its number, a replacement with the same
-/// games (a rename) gets a new one.
+/// The Save Centre follows the window's library number: a replacement
+/// (a scan, a rename: the same games) is checked again and its member names
+/// read again; the same load completing its first rows is not, so the save
+/// folders are read once per load (PANTHEON A, 2026-12-23).
 #[test]
-fn the_save_centre_counts_a_replaced_library_as_new_even_with_the_same_games() {
-    let mut state = super::saves_states::SavesStatesState::default();
-    let first = Arc::new(Library::default());
-    let number = state.library_number(&first);
-    assert_eq!(state.library_number(&first), number);
-    let renamed = Arc::new(Library::default());
-    assert_ne!(state.library_number(&renamed), number);
-    drop(first);
-    let again = state.library_number(&renamed);
-    assert_eq!(state.library_number(&renamed), again);
+fn the_save_centre_checks_a_new_library_again_but_not_the_completed_first_rows() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.replace_library(Arc::new(Library::default()));
+    let first = app.library_number;
+    app.saves_states.matched_library = Some(first);
+    // First rows completed in place: same number.
+    app.first_rows_completed(Arc::new(Library::default()));
+    assert_eq!(app.library_number, first);
+    assert_eq!(app.saves_states.matched_library, Some(app.library_number));
+    // A rescan or rename brings another library: another number.
+    app.replace_library(Arc::new(Library::default()));
+    assert_ne!(app.saves_states.matched_library, Some(app.library_number));
 }
