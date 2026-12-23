@@ -89,18 +89,25 @@ def label(img, box, colour, lines=0, ink=(255, 255, 255, 120)):
 
 
 def card_ps1(img):
-    pts = cut_card(250, 120, 774, 904, 150)
-    body(img, shape_mask(pts), (150, 160, 178), (96, 106, 130), (210, 218, 235), (120, 150, 255))
-    label(img, (322, 250, 702, 520), (60, 70, 108), 2)
-    contacts(img, 340, 684, 724, 860, 3)
+    # squat light-grey card, one big clipped corner, a ribbed grip edge, wide connector
+    pts = cut_card(190, 170, 834, 860, 190)
+    body(img, shape_mask(pts), (196, 200, 210), (128, 134, 150), (240, 244, 252), (150, 170, 255))
+    for i in range(6):
+        rr(img, (260 + i * 24, 214, 274 + i * 24, 300), 6, (150, 156, 172))
+    label(img, (270, 340, 754, 590), (78, 88, 128), 2, (210, 220, 255, 150))
+    rr(img, (250, 650, 774, 690), 12, (104, 110, 128))
+    contacts(img, 300, 724, 730, 840, 5)
 
 
 def card_ps2(img):
-    pts = cut_card(250, 120, 774, 904, 150)
-    body(img, shape_mask(pts), (46, 56, 92), (14, 18, 40), (96, 150, 255), (70, 120, 255))
-    label(img, (322, 250, 702, 500), (24, 32, 66), 2, (140, 190, 255, 150))
-    rr(img, (322, 560, 702, 588), 14, (60, 120, 255))
-    contacts(img, 340, 684, 724, 860, 4)
+    # the PS1 card's squat, wide cousin in black: label field high up, fine ribs
+    pts = cut_card(190, 170, 834, 860, 190)
+    body(img, shape_mask(pts), (58, 60, 76), (16, 18, 28), (120, 132, 180), (70, 110, 255))
+    label(img, (270, 220, 754, 400), (28, 32, 54), 2, (150, 180, 255, 150))
+    for i in range(14):
+        rr(img, (262 + i * 34, 450, 276 + i * 34, 600), 6, (36, 40, 58))
+    rr(img, (250, 650, 774, 690), 12, (36, 40, 58))
+    contacts(img, 300, 724, 730, 840, 5)
 
 
 def card_vmu(img):
@@ -148,21 +155,60 @@ def card_saturn(img):
 
 
 def card_xbox(img):
-    pts = cut_card(200, 150, 824, 840, 150)
-    body(img, shape_mask(pts), (66, 74, 66), (18, 24, 20), (120, 220, 90), (80, 210, 70))
-    rr(img, (290, 260, 520, 490), 40, (112, 210, 80))
-    rr(img, (340, 310, 470, 440), 22, (26, 34, 28))
+    # a chunky rounded plug-in unit: big body, a window, a narrower rounded plug
+    m = shape_mask(rrect=(190, 130, 834, 640), radius=110)
+    body(img, m, (92, 100, 92), (30, 36, 32), (150, 240, 110), (90, 220, 70))
+    rr(img, (270, 210, 754, 460), 60, (22, 28, 24))
+    rr(img, (310, 250, 480, 420), 40, (112, 210, 80))
     for i in range(3):
-        rr(img, (362, 334 + i * 36, 448, 346 + i * 36), 6, (112, 210, 80))
-    label(img, (560, 280, 780, 470), (34, 44, 36), 2, (140, 230, 110, 160))
-    contacts(img, 300, 724, 640, 780, 5, (140, 230, 110))
+        rr(img, (520, 270 + i * 44, 700, 284 + i * 44), 7, (112, 210, 80))
+    plug = shape_mask(rrect=(300, 600, 724, 900), radius=60)
+    body(img, plug, (70, 76, 70), (24, 28, 26), (150, 240, 110), (90, 220, 70))
+    rr(img, (350, 650, 674, 700), 18, (18, 22, 20))
+    contacts(img, 370, 654, 730, 860, 7, (140, 230, 110))
 
 
 def card_handheld(img):
-    pts = [(280, 110), (684, 110), (780, 206), (780, 914), (244, 914), (244, 146)]
-    body(img, shape_mask(pts), (86, 190, 220), (30, 110, 160), (190, 240, 255), (60, 200, 255))
-    label(img, (316, 220, 708, 560), (232, 248, 255), 3, (30, 110, 160, 170))
-    contacts(img, 316, 708, 760, 880, 7)
+    # a game-cartridge: shouldered top, ribbed grip, label window, edge connector
+    pts = [(300, 110), (724, 110), (724, 170), (800, 200), (800, 820), (224, 820), (224, 200), (300, 170)]
+    body(img, shape_mask(pts), (92, 196, 226), (30, 108, 160), (196, 242, 255), (60, 200, 255))
+    for i in range(5):
+        rr(img, (330, 150 + i * 14, 694, 158 + i * 14), 4, (30, 100, 150))
+    label(img, (290, 270, 734, 600), (232, 248, 255), 3, (30, 110, 160, 170))
+    rr(img, (300, 820, 724, 900), 10, (30, 70, 110))
+    contacts(img, 316, 708, 835, 905, 8)
+
+
+def card_psp(img):
+    # Memory-Stick-Duo-like stick: small, one clipped corner, notch tab, light label
+    pts = cut_card(250, 200, 774, 820, 130)
+    body(img, shape_mask(pts), (236, 240, 250), (150, 160, 190), (255, 255, 255), (170, 190, 255))
+    rr(img, (330, 280, 694, 470), 18, (60, 90, 190))
+    rr(img, (360, 316, 600, 334), 8, (210, 224, 255))
+    rr(img, (360, 360, 540, 378), 8, (210, 224, 255))
+    rr(img, (700, 520, 760, 600), 10, (110, 120, 150))
+    contacts(img, 320, 704, 690, 800, 10, (226, 182, 70))
+
+
+def card_vita(img):
+    # much smaller than the PSP stick: a tiny near-black card, one clipped corner
+    pts = cut_card(372, 330, 652, 760, 70)
+    body(img, shape_mask(pts), (70, 76, 96), (22, 26, 40), (150, 170, 230), (90, 140, 255))
+    rr(img, (410, 372, 614, 470), 12, (30, 36, 56))
+    rr(img, (428, 396, 540, 408), 6, (150, 190, 255))
+    contacts(img, 408, 616, 640, 720, 8, (200, 200, 214))
+
+
+def card_floppy(img):
+    # 3.5-inch save disk: square, clipped corner, metal shutter, label strip
+    pts = [(190, 170), (780, 170), (834, 224), (834, 854), (190, 854)]
+    body(img, shape_mask(pts), (66, 72, 96), (30, 34, 54), (150, 164, 220), (100, 120, 220))
+    rr(img, (330, 170, 690, 380), 10, (190, 196, 210))
+    rr(img, (560, 200, 650, 350), 8, (60, 66, 86))
+    rr(img, (270, 520, 754, 810), 14, (238, 232, 214))
+    rr(img, (310, 570, 640, 590), 8, (190, 70, 80))
+    rr(img, (310, 630, 700, 646), 8, (150, 150, 160))
+    rr(img, (310, 690, 600, 706), 8, (150, 150, 160))
 
 
 def card_neutral(img):
@@ -173,10 +219,20 @@ def card_neutral(img):
     contacts(img, 340, 684, 724, 860, 3)
 
 
+def card_empty(img):
+    pts = cut_card(250, 120, 774, 904, 150)
+    body(img, shape_mask(pts), (92, 96, 112), (60, 64, 82), (130, 136, 156), (90, 100, 130))
+    rr(img, (322, 250, 702, 520), 22, (70, 74, 94))
+    rr(img, (362, 330, 662, 350), 10, (96, 100, 122))
+    rr(img, (362, 380, 582, 400), 10, (96, 100, 122))
+    contacts(img, 340, 684, 724, 860, 3, (140, 130, 100))
+
+
 KINDS = {
     "ps1": card_ps1, "ps2": card_ps2, "vmu": card_vmu, "gamecube": card_gamecube,
     "n64pak": card_n64, "saturn": card_saturn, "xbox": card_xbox,
-    "handheld": card_handheld, "neutral": card_neutral,
+    "handheld": card_handheld, "neutral": card_neutral, "empty": card_empty,
+    "psp": card_psp, "vita": card_vita, "floppy": card_floppy,
 }
 
 

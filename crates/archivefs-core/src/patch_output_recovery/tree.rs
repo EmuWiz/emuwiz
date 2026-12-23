@@ -22,6 +22,34 @@ use crate::dat::rename_apply::identity::capture_identity;
 use crate::dat::rename_apply::model::{ObjectIdentity, ObjectKind};
 use crate::dat::rename_apply::noclobber::rename_noreplace;
 
+/// Copies that are being built, or were taken out by Undo, are kept beside
+/// their destination under this name with their journal.
+const STAGING_PREFIX: &str = ".emuwiz-patch-tree-";
+
+/// Random letters and digits after the prefix.
+const STAGING_RANDOM: usize = 6;
+
+/// A new, uniquely named staging folder inside `parent`.
+pub(crate) fn staging_in(parent: &Path) -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(STAGING_PREFIX)
+        .rand_bytes(STAGING_RANDOM)
+        .tempdir_in(parent)
+}
+
+/// Whether `path` is a staging folder this module named: never a game for a
+/// library scan. Only a real folder with the exact generated name counts, so
+/// a folder of the player's own is not hidden by a similar one.
+pub fn is_kept_copy(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(STAGING_PREFIX))
+        .is_some_and(|random| {
+            random.len() == STAGING_RANDOM && random.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
 const MAX_ENTRIES: usize = 16_384;
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
@@ -309,10 +337,7 @@ where
     plan.revalidate()?;
     absent(&plan.destination)?;
     let parent = plan.destination.parent().unwrap();
-    let staging = tempfile::Builder::new()
-        .prefix(".emuwiz-patch-tree-")
-        .tempdir_in(parent)?
-        .keep();
+    let staging = staging_in(parent)?.keep();
     let owned = directory(&staging)?;
     let result = (|| {
         produce(&staging)?;
@@ -409,7 +434,7 @@ fn load(path: &Path) -> io::Result<(File, Receipt)> {
         || !receipt
             .staging
             .file_name()
-            .is_some_and(|s| s.to_string_lossy().starts_with(".emuwiz-patch-tree-"))
+            .is_some_and(|s| s.to_string_lossy().starts_with(STAGING_PREFIX))
         || receipt.plan.destination == receipt.staging
         || receipt.plan.destination == path
     {

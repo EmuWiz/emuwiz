@@ -343,6 +343,10 @@ pub(super) fn look_at_folder_names(database_path: &Path) -> Option<String> {
 
 fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
     use archivefs_core::folder_redetect as redetect;
+    // Never creates a library: a missing one keeps the error the page shows.
+    if !database_path.exists() {
+        return None;
+    }
     let mut database = archivefs_core::Database::open_or_create(database_path).ok()?;
     let mut parts = Vec::new();
     match redetect::look_again_if_due(&mut database, database_path, store) {
