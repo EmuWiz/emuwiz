@@ -680,21 +680,46 @@ fn note_copied_from(save_dir: &Path, bytes: &[u8], source: &Path) {
     }
 }
 
-/// Whether EmuWiz itself kept a snapshot of this very save holding exactly
-/// these bytes: then EmuWiz may have written them back (a restore), and the
-/// file's own time is the time of that write, not of the progress.
-fn kept_by_emuwiz(roots: &Snes9xSaveRoots, inside: &Path, inside_sha: &str) -> bool {
-    crate::save_snapshots::history::list_snapshots(&roots.data_dir.join("snapshots"))
-        .snapshots
-        .iter()
-        .any(|snapshot| {
-            snapshot.manifest.original_save_path == inside
-                && snapshot
-                    .manifest
-                    .artifacts
-                    .iter()
-                    .any(|artifact| artifact.sha256 == inside_sha)
-        })
+/// Whether a restore (or its Undo) put exactly these bytes into this very
+/// save: the restore receipts say so. Then the file's own time is the time of
+/// that write, not of the progress. A snapshot of bytes already there changes
+/// nothing about the file's time and does not count; only a write does. If a
+/// receipt cannot be read it cannot be told, so this says yes (no date).
+fn put_back_by_a_restore(roots: &Snes9xSaveRoots, inside: &Path, inside_sha: &str) -> bool {
+    let receipts = roots.data_dir.join("restore-receipts");
+    let entries = match fs::read_dir(&receipts) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+        Ok(entries) => entries,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { return true };
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Some(receipt) = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        else {
+            return true;
+        };
+        let target = receipt
+            .pointer("/target_binding/target_path")
+            .and_then(serde_json::Value::as_str);
+        if target.map(Path::new) != Some(inside) {
+            continue;
+        }
+        let wrote =
+            |key: &str| receipt.get(key).and_then(serde_json::Value::as_str) == Some(inside_sha);
+        if wrote("post_restore_actual_sha256")
+            || wrote("post_restore_expected_sha256")
+            || wrote("pre_restore_target_sha256")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// The date of the progress in EmuWiz's save (when it is certain) and whether
@@ -714,8 +739,8 @@ fn inside_progress(
     if seen(save_dir).values().any(|digest| digest == inside_sha) {
         return (None, true);
     }
-    // Possibly put back by EmuWiz (a restore): its file time is the restore's.
-    if kept_by_emuwiz(roots, inside, inside_sha) {
+    // Put back by a restore (or its Undo): its file time is the restore's.
+    if put_back_by_a_restore(roots, inside, inside_sha) {
         return (None, false);
     }
     // Written by the game since (or never copied): its own date is the progress.

@@ -1422,7 +1422,7 @@ mod save_date_tests {
     }
 
     #[test]
-    fn a_save_that_may_have_been_put_back_by_emuwiz_has_no_date_and_no_mark() {
+    fn a_save_a_restore_wrote_has_no_date_and_no_mark() {
         let (yours, theirs) = save_lines(&item(None, false));
         assert!(theirs.contains("date is not certain"), "{theirs}");
         assert!(!yours.contains("newest") && !theirs.contains("newest"));

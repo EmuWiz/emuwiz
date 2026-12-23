@@ -2218,7 +2218,7 @@ fn the_first_automatic_copy_records_where_it_came_from() {
 }
 
 #[test]
-fn an_old_copy_put_back_keeps_its_true_date_but_a_save_put_back_that_was_not_a_copy_has_none() {
+fn an_old_copy_put_back_keeps_its_true_date_but_a_save_a_restore_wrote_has_none() {
     let f = Fixture::new();
     let (old, new) = old_beside_new_elsewhere(&f);
     import(&f, &row_for(&f, &old));
@@ -2238,9 +2238,28 @@ fn an_old_copy_put_back_keeps_its_true_date_but_a_save_put_back_that_was_not_a_c
     assert!(row.inside_is_copy);
     assert_eq!(row.inside_progress_unix, Some(1_700_000_000)); // not the restore's time
 
-    // Restore of the game-written save: EmuWiz wrote it back, the game did not.
+    // The game-written save, put back by a restore: the receipt says so.
     fs::write(&inside, b"played by the game").unwrap();
+    let receipts = f.roots.data_dir.join("restore-receipts");
+    fs::create_dir_all(&receipts).unwrap();
+    let receipt = receipts.join("restore-1.json");
+    fs::write(
+        &receipt,
+        serde_json::json!({
+            "target_binding": { "target_path": inside },
+            "post_restore_actual_sha256": hex(&Sha256::digest(b"played by the game")),
+        })
+        .to_string(),
+    )
+    .unwrap();
     let row = row_for(&f, &new);
     assert!(!row.inside_is_copy);
     assert_eq!(row.inside_progress_unix, None, "no date, so no newest mark");
+
+    // A snapshot of bytes already there is no write: with no receipt the game's
+    // own time counts, although a snapshot of these bytes exists.
+    fs::remove_file(&receipt).unwrap();
+    set_time(&inside, 1_780_000_000);
+    let row = row_for(&f, &new);
+    assert_eq!(row.inside_progress_unix, Some(1_780_000_000));
 }
