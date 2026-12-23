@@ -1526,10 +1526,13 @@ fn keep_a_copy(
             // Decided by the observer, under a kernel lease where possible.
             emulator_use: EmulatorUseStatus::Unknown,
         };
-        match crate::save_snapshots::history::create_snapshot_observed(
+        match crate::save_snapshots::history::create_snapshot_observed_within(
             crate::persistent_state_inventory::StateEmulator::Snes9x,
             request,
             observer,
+            // The choice between two saves is carried out on the window's
+            // own thread.
+            &crate::memory_card_inventory::restore_guard::LeasePatience::brief(),
         ) {
             Ok(snapshot) => {
                 crate::save_snapshots::verify_snapshot(&snapshot).map_err(|error| {

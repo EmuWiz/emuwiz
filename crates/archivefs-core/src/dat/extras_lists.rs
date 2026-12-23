@@ -12,7 +12,9 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use super::catalogue_selection::CatalogueInventoryInputs;
-use super::configured_catalogues::{configured_catalogues, resolve_configured_catalogue};
+use super::configured_catalogues::{
+    ConfiguredCatalogue, configured_catalogues, resolve_configured_catalogue_in,
+};
 
 /// The extras kinds No-Intro publishes beside a main list.
 const EXTRAS_LABELS: &[&str] = &[
@@ -47,7 +49,15 @@ pub fn extras_proposals(
     database_path: &Path,
     inputs: CatalogueInventoryInputs<'_>,
 ) -> Result<Vec<ExtrasProposal>, String> {
-    let configured = configured_catalogues(inputs);
+    extras_proposals_in(&configured_catalogues(inputs), database_path, inputs)
+}
+
+/// [`extras_proposals`] with the list of installed catalogues already built.
+pub(crate) fn extras_proposals_in(
+    configured: &std::collections::HashMap<String, ConfiguredCatalogue>,
+    database_path: &Path,
+    inputs: CatalogueInventoryInputs<'_>,
+) -> Result<Vec<ExtrasProposal>, String> {
     let by_name: std::collections::HashMap<&str, &str> = configured
         .values()
         .map(|c| (c.display_name.as_str(), c.source_id.as_str()))
@@ -59,12 +69,13 @@ pub fn extras_proposals(
     .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for catalogue in configured.values() {
+        super::reaudit::note_progress();
         let Some((base, _)) = split_extras_name(&catalogue.display_name) else {
             continue;
         };
         let (Some(main_id), Ok(extras)) = (
             by_name.get(base),
-            resolve_configured_catalogue(&catalogue.source_id, inputs),
+            resolve_configured_catalogue_in(configured, &catalogue.source_id, inputs),
         ) else {
             continue;
         };
@@ -72,7 +83,7 @@ pub fn extras_proposals(
         if extras.assigned_platform.is_some() {
             continue;
         }
-        let Some(platform) = resolve_configured_catalogue(main_id, inputs)
+        let Some(platform) = resolve_configured_catalogue_in(configured, main_id, inputs)
             .ok()
             .and_then(|main| main.assigned_platform)
             .and_then(|p| crate::canonical_platform_for_alias(&p).map(str::to_owned))

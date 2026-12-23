@@ -17,13 +17,20 @@ use sha2::{Digest, Sha256};
 use super::amiga_whdload_command::WHDLoadLaunchInput;
 use super::process_spawn::{CapturedFileIdentity, PreparedProcessCommand, WatchedProcess};
 use super::safe_launch_sandbox::fs as workspace_fs;
-use crate::dat::archive::{lha::LhaProvider, lha_header::LhaEntryKind, limits::ArchiveLimits};
+use crate::dat::archive::{
+    lha::LhaProvider,
+    lha_header::LhaEntryKind,
+    limits::{ArchiveLimits, MAX_MEMBERS_PER_ARCHIVE},
+};
 use crate::identity_source::whdload::parse_whdload_slave;
 use crate::safe_read::TrustedRoots;
 
 const MAX_FILE: u64 = 32 * 1024 * 1024;
 const MAX_TOTAL: u64 = 128 * 1024 * 1024;
-const MAX_FILES: usize = 512;
+/// Files in the player's own boot template (WHDLoad, its tools and firmware).
+/// The game package has the limit identification uses, so a game EmuWiz can
+/// identify is not refused at Play for its number of files.
+const MAX_TEMPLATE_FILES: usize = 512;
 const MAX_MANIFEST: u64 = 128 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,7 +93,46 @@ pub fn manifest_path(configuration: &Path) -> PathBuf {
 }
 
 fn fail(message: impl Into<String>) -> String {
-    format!("WHDLoad boot blocked: {}", message.into())
+    format!("This WHDLoad game cannot be started: {}", message.into())
+}
+
+const HELPERS_MISSING: &str = "This WHDLoad game cannot be started: FS-UAE does not have ";
+
+/// The Amiga programs every start through FS-UAE runs.
+const HELPERS: [(&str, &str); 3] = [
+    ("WHDLoad", "Boot/C/WHDLoad"),
+    ("SetPatch", "Boot/C/SetPatch"),
+    ("uae-configuration", "Boot/C/uae-configuration"),
+];
+
+/// Whether a refusal of [`inspect_boot`] is about these programs.
+pub(super) fn is_helper_missing(detail: &str) -> bool {
+    detail.starts_with(HELPERS_MISSING)
+}
+
+/// Names every one of the programs that is not listed or not in the folder.
+fn missing_helpers(manifest: &BootManifest) -> Option<String> {
+    let missing: Vec<&str> = HELPERS
+        .iter()
+        .filter(|(_, path)| {
+            !manifest.files.iter().any(|file| file.path == *path)
+                || std::fs::symlink_metadata(manifest.template_root.join(path))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+        .map(|(name, _)| *name)
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "{HELPERS_MISSING}the Amiga helper programs it needs: {} missing. Put your own copy \
+             into {} and list it in the start-up file, then press Check again.",
+            match missing.as_slice() {
+                [only] => format!("{only} is"),
+                [rest @ .., last] => format!("{} and {last} are", rest.join(", ")),
+                [] => String::new(),
+            },
+            manifest.template_root.join("Boot/C").display()
+        )
+    })
 }
 
 fn io(error: std::io::Error) -> String {
@@ -101,6 +147,18 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn safe_relative(path: &str) -> bool {
+    safe_path(path, b" ._-")
+}
+
+/// A game's own data files may also have brackets in their names. They are
+/// only ever written to disk; the slave's path, which the guest's startup
+/// script names, stays with [`safe_relative`] because AmigaDOS reads brackets
+/// as a pattern.
+fn safe_package_path(path: &str) -> bool {
+    safe_path(path, b" ._-()")
+}
+
+fn safe_path(path: &str, punctuation: &[u8]) -> bool {
     !path.is_empty()
         && path.len() <= 240
         && path.split('/').count() <= 12
@@ -112,7 +170,7 @@ fn safe_relative(path: &str) -> bool {
                 && !part.to_ascii_lowercase().ends_with(".uaem")
                 && part
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b))
+                    .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
                 && !part.ends_with(' ')
                 && !part.ends_with('.')
         })
@@ -204,7 +262,7 @@ fn path_spellings<'a>(paths: impl Iterator<Item = &'a str>) -> Result<(), String
 }
 
 fn template_files(manifest: &BootManifest) -> Result<BTreeSet<String>, String> {
-    if manifest.files.is_empty() || manifest.files.len() > MAX_FILES {
+    if manifest.files.is_empty() || manifest.files.len() > MAX_TEMPLATE_FILES {
         return Err(fail("template file limit"));
     }
     let mut names = BTreeSet::new();
@@ -250,9 +308,9 @@ fn enumerate(
     if depth > 12 {
         return Err(fail("template nesting limit"));
     }
-    for entry in workspace_fs::entries(directory, MAX_FILES + 1).map_err(io)? {
+    for entry in workspace_fs::entries(directory, MAX_TEMPLATE_FILES + 1).map_err(io)? {
         *visited += 1;
-        if *visited > MAX_FILES * 2 {
+        if *visited > MAX_TEMPLATE_FILES * 2 {
             return Err(fail("template entry limit"));
         }
         let name = entry
@@ -273,7 +331,7 @@ fn enumerate(
         } else if !metadata.is_file() || !output.insert(path) {
             return Err(fail("unsupported template entry"));
         }
-        if output.len() > MAX_FILES {
+        if output.len() > MAX_TEMPLATE_FILES {
             return Err(fail("template file limit"));
         }
     }
@@ -326,13 +384,23 @@ pub fn inspect_boot(request: &WHDLoadLaunchInput) -> Result<BootApproval, String
         .executable
         .as_ref()
         .ok_or_else(|| fail("missing FS-UAE executable"))?;
-    let (bytes, manifest_file) =
-        read(&manifest_path(configuration), MAX_MANIFEST).map_err(|e| {
-            fail(format!(
-                "supply explicit authorized template manifest {}: {e}",
-                manifest_path(configuration).display()
-            ))
-        })?;
+    let set_file = manifest_path(configuration);
+    if std::fs::symlink_metadata(&set_file)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(format!(
+            "{HELPERS_MISSING}a start-up set for WHDLoad games. It needs your own copies of the \
+             Amiga helper programs WHDLoad, SetPatch and uae-configuration, and a file that lists \
+             them. EmuWiz cannot make it for you yet. EmuWiz looked for {}.",
+            set_file.display()
+        ));
+    }
+    let (bytes, manifest_file) = read(&set_file, MAX_MANIFEST).map_err(|e| {
+        fail(format!(
+            "supply explicit authorized template manifest {}: {e}",
+            manifest_path(configuration).display()
+        ))
+    })?;
     let manifest: BootManifest = serde_json::from_slice(&bytes).map_err(|e| fail(e.to_string()))?;
     if manifest.schema != 1
         || manifest.machine != "A1200"
@@ -356,6 +424,9 @@ pub fn inspect_boot(request: &WHDLoadLaunchInput) -> Result<BootApproval, String
         return Err(fail(
             "authorization, game binding, WHDLoad version 18 or disposable-save acknowledgement missing/unsupported",
         ));
+    }
+    if let Some(missing) = missing_helpers(&manifest) {
+        return Err(missing);
     }
     template_files(&manifest)?;
     let mut actual = BTreeSet::new();
@@ -405,7 +476,7 @@ pub fn inspect_boot(request: &WHDLoadLaunchInput) -> Result<BootApproval, String
 }
 
 fn write_new(root: &File, relative: &str, bytes: &[u8]) -> Result<(), String> {
-    if !safe_relative(relative) {
+    if !safe_package_path(relative) {
         return Err(fail("unsafe staging destination"));
     }
     let parts: Vec<_> = relative.split('/').collect();
@@ -414,8 +485,9 @@ fn write_new(root: &File, relative: &str, bytes: &[u8]) -> Result<(), String> {
         directory = workspace_fs::mkdir(&directory, part.as_ref(), true).map_err(io)?;
     }
     let mut file = workspace_fs::create(&directory, parts.last().unwrap().as_ref()).map_err(io)?;
-    file.write_all(bytes).map_err(io)?;
-    file.sync_all().map_err(io)
+    // Not forced to disk: the workspace is thrown away after playing, and a
+    // game can have thousands of files to wait for.
+    file.write_all(bytes).map_err(io)
 }
 
 /// Owns all guest-writable files. No real content path appears in its config.
@@ -545,7 +617,7 @@ pub(crate) fn prepare_boot_with_trainer(
             &workspace.path().join("package.lha"),
             &TrustedRoots::none(),
             ArchiveLimits {
-                max_members: MAX_FILES,
+                max_members: MAX_MEMBERS_PER_ARCHIVE,
                 max_member_logical_bytes: MAX_FILE,
                 max_archive_logical_bytes: MAX_TOTAL,
                 ..Default::default()
@@ -559,7 +631,7 @@ pub(crate) fn prepare_boot_with_trainer(
     let mut total = 0u64;
     for member in &members {
         let path = member.path.trim_end_matches('/');
-        if !safe_relative(path)
+        if !safe_package_path(path)
             || names
                 .insert(path.to_ascii_lowercase(), member.kind.clone())
                 .is_some()
