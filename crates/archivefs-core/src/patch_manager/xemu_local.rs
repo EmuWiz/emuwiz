@@ -120,6 +120,9 @@ pub struct XemuProfileDiscoveryRoots {
     pub explicit_configuration_roots: Vec<PathBuf>,
     pub portable_configuration_roots: Vec<PathBuf>,
     pub explicit_executables: Vec<PathBuf>,
+    /// Programs EmuWiz may start but the person never chose (a copy EmuWiz
+    /// downloaded): one candidate more, never "the chosen xemu".
+    pub candidate_executables: Vec<PathBuf>,
     pub known_version_outputs: BTreeMap<PathBuf, String>,
     pub appimage_directory: Option<PathBuf>,
     /// Optional controlled PATH directories for deterministic callers and
@@ -148,6 +151,7 @@ impl XemuProfileDiscoveryRoots {
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
             explicit_executables: crate::emulator_install_choice::chosen_programs("xemu"),
+            candidate_executables: Vec::new(),
             known_version_outputs: BTreeMap::new(),
             appimage_directory,
             path_override: None,
@@ -736,13 +740,22 @@ fn validate_profile(candidate: Candidate, executables: &[XemuExecutable]) -> Xem
 
 fn discover_executables(roots: &XemuProfileDiscoveryRoots) -> Vec<XemuExecutable> {
     let mut paths = roots.explicit_executables.clone();
-    for directory in [
-        roots.home.join("Applications"),
-        roots.home.join(".local/bin"),
-        roots.home.join(".local/share/applications"),
-        roots.home.join("AppImages"),
-        roots.home.join("bin"),
-    ] {
+    paths.extend(roots.candidate_executables.iter().cloned());
+    // A program the person chose (the saved choice or the older program
+    // setting) is the only one: nothing else in the home folders or on PATH
+    // stands beside it.
+    let search_elsewhere = roots.explicit_executables.is_empty();
+    for directory in search_elsewhere
+        .then_some([
+            roots.home.join("Applications"),
+            roots.home.join(".local/bin"),
+            roots.home.join(".local/share/applications"),
+            roots.home.join("AppImages"),
+            roots.home.join("bin"),
+        ])
+        .into_iter()
+        .flatten()
+    {
         paths.extend([
             directory.join("xemu"),
             directory.join("xemu.AppImage"),
@@ -750,16 +763,18 @@ fn discover_executables(roots: &XemuProfileDiscoveryRoots) -> Vec<XemuExecutable
             directory.join("xemu-kvm"),
         ]);
     }
-    if let Some(directory) = &roots.appimage_directory {
-        paths.extend([directory.join("xemu.AppImage"), directory.join("xemu")]);
-    }
-    let path_directories = roots
-        .path_override
-        .clone()
-        .or_else(|| env::var_os("PATH").map(|path| env::split_paths(&path).collect()));
-    if let Some(path_directories) = path_directories {
-        for directory in path_directories.into_iter().take(128) {
-            paths.push(directory.join("xemu"));
+    if search_elsewhere {
+        if let Some(directory) = &roots.appimage_directory {
+            paths.extend([directory.join("xemu.AppImage"), directory.join("xemu")]);
+        }
+        let path_directories = roots
+            .path_override
+            .clone()
+            .or_else(|| env::var_os("PATH").map(|path| env::split_paths(&path).collect()));
+        if let Some(path_directories) = path_directories {
+            for directory in path_directories.into_iter().take(128) {
+                paths.push(directory.join("xemu"));
+            }
         }
     }
     paths.sort();
@@ -778,7 +793,9 @@ fn discover_executables(roots: &XemuProfileDiscoveryRoots) -> Vec<XemuExecutable
             // program `Explicit`: it types every AppImage `Portable`, which
             // its ordinary (Native) profile refuses, and that profile already
             // accepts `Explicit`. A chosen xemu AppImage starts only this way.
-            installation_type: if roots.explicit_executables.contains(&path) {
+            installation_type: if roots.explicit_executables.contains(&path)
+                || roots.candidate_executables.contains(&path)
+            {
                 XemuInstallationType::Explicit
             } else if roots
                 .appimage_directory
@@ -1164,6 +1181,7 @@ mod tests {
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
             explicit_executables: Vec::new(),
+            candidate_executables: Vec::new(),
             known_version_outputs: BTreeMap::new(),
             appimage_directory: None,
             path_override: Some(Vec::new()),

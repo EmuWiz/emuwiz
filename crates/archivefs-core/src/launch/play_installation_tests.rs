@@ -334,6 +334,7 @@ fn xbox() -> Xbox {
         explicit_configuration_roots: Vec::new(),
         portable_configuration_roots: Vec::new(),
         explicit_executables: Vec::new(),
+        candidate_executables: Vec::new(),
         known_version_outputs: std::collections::BTreeMap::new(),
         appimage_directory: None,
         path_override: Some(Vec::new()),

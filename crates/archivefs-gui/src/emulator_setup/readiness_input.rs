@@ -135,7 +135,13 @@ fn xemu_profile_inputs(
                 && archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
                     .is_ok()
         });
-        if let (Some(only), None) = (startable.next(), startable.next()) {
+        // "The only one" only when no other xemu setup exists that could be
+        // meant (one whose program cannot be bound, or an AppImage known by
+        // its name only): then Play asks.
+        let others_exist = discovery.profiles.iter().filter(|p| p.eligible).count() > 1;
+        if let (Some(only), None) = (startable.next(), startable.next())
+            && !others_exist
+        {
             default_profile = Some(only.profile_id.clone());
         }
     }
@@ -211,7 +217,8 @@ pub(crate) fn xemu_roots_on(
         roots.path_override = Some(Vec::new());
         roots.appimage_directory = None;
     } else {
-        roots.explicit_executables.extend(managed);
+        // A copy EmuWiz downloaded is one candidate more, never the person's choice.
+        roots.candidate_executables.extend(managed);
     }
     roots
 }
@@ -3596,6 +3603,7 @@ mod xemu_profile_input_tests {
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
             explicit_executables: vec![program.clone()],
+            candidate_executables: Vec::new(),
             known_version_outputs: Default::default(),
             appimage_directory: None,
             path_override: Some(Vec::new()),
@@ -3648,6 +3656,7 @@ mod xemu_choice_tests {
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
             explicit_executables: Vec::new(),
+            candidate_executables: Vec::new(),
             known_version_outputs: std::collections::BTreeMap::new(),
             appimage_directory: None,
             path_override: Some(Vec::new()),
@@ -3799,6 +3808,32 @@ mod xemu_choice_tests {
         if startable.len() == 1 {
             assert_eq!(default.as_deref(), Some(startable[0].profile_id.as_str()));
         }
+    }
+
+    /// Reviewer A B2: a copy EmuWiz downloaded is one candidate more, never
+    /// the person's choice: with a startable Flatpak beside it, Play asks and
+    /// does not change by itself after the download.
+    #[test]
+    fn a_downloaded_copy_is_a_candidate_not_a_choice() {
+        let (temp, roots, kvm) = machine();
+        set_in_memory_for_test("xemu", None);
+        let launcher = temp.path().join("bin/flatpak");
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::write(&launcher, b"#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        archivefs_core::patch_manager::set_xemu_flatpak_launcher_for_test(Some(launcher));
+        std::fs::create_dir_all(roots.home.join(".local/share/flatpak/app/app.xemu.xemu")).unwrap();
+        let with_managed = super::xemu_roots_on(roots.clone(), None, vec![kvm]);
+        assert!(
+            with_managed.explicit_executables.is_empty(),
+            "a managed copy is never an explicit choice"
+        );
+        let (_, default) = xemu_profile_inputs(&with_managed, None);
+        archivefs_core::patch_manager::set_xemu_flatpak_launcher_for_test(None);
+        assert_eq!(default, None, "two candidates: Play asks");
     }
 
     /// What every route says for one (older setting, saved choice) pair:

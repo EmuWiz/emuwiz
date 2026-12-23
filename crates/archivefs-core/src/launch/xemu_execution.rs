@@ -686,7 +686,9 @@ pub fn xemu_for_disc(
     roots: &XemuProfileDiscoveryRoots,
     remembered: Option<&str>,
 ) -> Result<(String, PathBuf), String> {
-    let found = discover_xemu_profiles(roots)
+    let discovery = discover_xemu_profiles(roots);
+    let eligible = discovery.profiles.iter().filter(|p| p.eligible).count();
+    let found: Vec<Startable> = discovery
         .profiles
         .iter()
         .filter_map(|profile| {
@@ -697,6 +699,20 @@ pub fn xemu_for_disc(
             })
         })
         .collect();
+    // Nothing chosen or remembered: "the only one" only when no other xemu
+    // setup exists that could be meant (a program that cannot be bound, or an
+    // AppImage known by its name only); otherwise the person is asked.
+    let nothing_chosen = remembered.is_none()
+        && roots.explicit_executables.is_empty()
+        && crate::emulator_install_choice::get("xemu").is_none()
+        && crate::emulator_install_choice::choices_unreadable().is_none();
+    if nothing_chosen && eligible > 1 && found.len() <= 1 && !found.is_empty() {
+        return Err(
+            "there is more than one xemu here, each with its own virtual hard \
+                    drive and saves; choose one in Emulator Setup"
+                .into(),
+        );
+    }
     pick_xemu(found, remembered, &roots.explicit_executables)
 }
 
