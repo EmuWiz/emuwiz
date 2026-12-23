@@ -364,3 +364,90 @@ mod remembered_play {
         assert!(memory.is_none());
     }
 }
+
+#[test]
+fn completing_a_large_library_never_empties_the_shelf_and_keeps_the_focused_card() {
+    let context = egui::Context::default();
+    let mut first = Library::new(
+        (1..=10_001)
+            .map(|id| archive(id, &format!("Game {id:05}"), Some("SNES")))
+            .collect(),
+    );
+    first.mark_checks_pending();
+    let mut whole = first.clone();
+    whole.checks_done();
+    let mut app = fixture(&context);
+    app.artwork.index = Some(Arc::new(MediaIndex::default()));
+    app.router.current = Route::BrowsePlay;
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    app.first_rows_arrived(id, Arc::new(first));
+    // The worker's filter answer for the first rows.
+    app.browse_play_indices();
+    app.indices = (0..app.library.games.len()).collect();
+    app.filter_dirty = None;
+    app.filter_inflight = false;
+    let shown = app.browse_play_indices();
+    assert_eq!(shown.len(), 10_001);
+    let focused = app.library.games[5_000].archive.id;
+    app.browse_play.focused_card = Some((egui::Id::new("card"), focused));
+
+    app.library_loaded(id, Arc::new(whole));
+    let kept = app.browse_play_indices();
+    assert_eq!(
+        kept.len(),
+        10_001,
+        "the shelf keeps its list until the new answer"
+    );
+    assert_eq!(
+        app.browse_play.focused_card.map(|(_, game)| game),
+        Some(focused)
+    );
+    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        !strings.iter().any(|s| s.contains("Updating results")),
+        "no empty shelf at completion"
+    );
+    assert!(
+        strings.iter().any(|s| s.starts_with("Game 0")),
+        "rows still drawn"
+    );
+}
+
+#[test]
+fn no_game_is_offered_for_an_online_lookup_until_its_verification_is_known() {
+    let context = egui::Context::default();
+    let mut first = Library::new(vec![
+        archive(1, "Known", Some("SNES")),
+        archive(2, "Mystery", None),
+    ]);
+    first.mark_checks_pending();
+    let mut app = fixture(&context);
+    app.library = Arc::new(first.clone());
+    app.loaded = true;
+    app.router.current = Route::Tool(crate::gui_v2::routes::ToolPage::UnknownGames);
+    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|s| s == crate::gui_v2::library::LOOKUP_AFTER_CHECKS)
+    );
+    assert!(
+        !strings.iter().any(|s| s.starts_with("Inventory:")),
+        "no list yet"
+    );
+
+    let mut failed = first;
+    failed.checks_failed();
+    app.library = Arc::new(failed);
+    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|s| s == crate::gui_v2::library::LOOKUP_AFTER_FAILED_CHECKS)
+    );
+    assert!(!strings.iter().any(|s| s.starts_with("Inventory:")));
+}

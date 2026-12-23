@@ -295,6 +295,10 @@ pub(super) struct BrowsePlayState {
     /// The games shown before a reload nobody asked for: the shelf stays
     /// where it was if the new list holds the same games, in the same order.
     pub(super) place: Option<Vec<i64>>,
+    /// The catalogue results just completed the rows shown (same games, same
+    /// order): the shelf keeps drawing its list until the new filter answer,
+    /// never emptying in between.
+    pub(super) keep_list_until_answer: bool,
     /// Play pressed on this game while its catalogue results were still being
     /// read, and when: it starts once they are in, by the usual rules.
     pub(super) play_after_checks: Option<RememberedPlay>,
@@ -1079,7 +1083,16 @@ impl App {
             } else if self.library.games.len() <= IMMEDIATE_FILTER_LIMIT {
                 self.browse_play.indices = Arc::new(self.library.filter(&self.filter));
                 self.browse_play_check_place();
+            } else if only_library_changed
+                && self.browse_play.keep_list_until_answer
+                && (self.browse_play.indices.iter()).all(|&i| i < self.library.games.len())
+            {
+                // Same games in the same order: the list shown stays valid
+                // until the worker's answer replaces it.
+                self.browse_play.applied_generation = None;
+                self.change_filter();
             } else {
+                self.browse_play.keep_list_until_answer = false;
                 self.browse_play.indices = Arc::default();
                 self.browse_play.applied_generation = None;
                 self.change_filter();
@@ -1093,6 +1106,7 @@ impl App {
         {
             self.browse_play.indices = Arc::new(self.indices.clone());
             self.browse_play.applied_generation = Some(self.filter_generation);
+            self.browse_play.keep_list_until_answer = false;
             self.browse_play_check_place();
         }
         let base = self.browse_play.indices.clone();
@@ -1793,6 +1807,7 @@ impl App {
         if self.collections.scoped().is_none()
             && library.games.len() > IMMEDIATE_FILTER_LIMIT
             && (self.filter_dirty.is_some() || self.filter_inflight)
+            && !self.browse_play.keep_list_until_answer
         {
             ui.spinner();
             ui.label("Updating results…");

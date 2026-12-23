@@ -1208,6 +1208,7 @@ impl App {
     /// open Details stay, and the library number does not rise again.
     fn first_rows_completed(&mut self, library: SharedLibrary) {
         self.browse_play_remember_place();
+        self.browse_play.keep_list_until_answer = true;
         free_later::free_shared_large(std::mem::replace(&mut self.library, library));
         // Multi-disc sets are in now: a disc lookup is asked again.
         self.library.publish_launch_media();

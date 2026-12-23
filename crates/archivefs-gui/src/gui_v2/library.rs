@@ -406,6 +406,9 @@ pub(super) const MATCHES_NOT_READ: &str = "Catalogue matches could not be read";
 /// The banner when the games loaded but their catalogue results did not.
 pub(super) const PART_LOADED: &str = "Only part of your library could be loaded.";
 pub(super) const PART_LOADED_DETAIL: &str = "Your games are listed, but their catalogue matches could not be read, so none is shown as verified. Your game files were not changed.";
+pub(super) const LOOKUP_AFTER_CHECKS: &str =
+    "Checking which games are already verified. The lookup list appears as soon as that is done.";
+pub(super) const LOOKUP_AFTER_FAILED_CHECKS: &str = "EmuWiz could not read which games are verified, so nothing is offered for a lookup. Try loading the library again.";
 pub(super) const DUPLICATES_AFTER_CHECKS: &str =
     "Comparing starts as soon as the catalogue matches are checked.";
 
