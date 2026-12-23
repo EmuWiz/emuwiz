@@ -156,6 +156,60 @@ fn first_rows_are_shown_only_for_the_current_load_and_never_over_a_shown_library
     );
 }
 
+#[test]
+fn folder_pages_read_again_once_at_completion_not_for_the_first_rows() {
+    let context = egui::Context::default();
+    let temp = dat_fixture(&names(2));
+    audit_and_save(&temp);
+    let (first, rest) = super::backend::library_first_rows(&temp.db).unwrap();
+    let mut whole = first.clone();
+    super::backend::library_add_the_rest(
+        &mut whole,
+        rest.unwrap(),
+        &temp.db,
+        &catalogues(&temp.db).unwrap(),
+    )
+    .unwrap();
+    let mut app = fixture(&context);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.backend.rx = receiver;
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    app.load_job = Some(id);
+    app.folder_systems.loaded = true;
+    app.library_folders.loaded = true;
+    sender
+        .send(super::backend::Event::FirstRows {
+            id,
+            library: Arc::new(first),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(
+        app.loaded && app.library.checks_pending(),
+        "first rows shown"
+    );
+    assert!(
+        app.folder_systems.loaded && app.library_folders.loaded,
+        "not read again yet"
+    );
+    sender
+        .send(super::backend::Event::Finished {
+            id,
+            outcome: Ok(super::backend::Payload::Library(Arc::new(whole))),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.library.settled());
+    assert!(
+        !app.folder_systems.loaded && !app.library_folders.loaded,
+        "read again once"
+    );
+}
+
 mod remembered_play {
     use crate::gui_v2::browse_play::{
         PLAY_AFTER_CHECKS_AT_MOST, RememberedStep as Step, remember_play, remembered_play_step,

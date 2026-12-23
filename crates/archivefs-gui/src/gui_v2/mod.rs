@@ -1206,6 +1206,8 @@ impl App {
             free_later::free_shared(summary);
         }
         self.problem_summary_job = None;
+        // What the review pages knew came from the rows without results.
+        self.review.invalidate();
         self.refilter();
         self.review.verification_guidance.invalidate();
         if std::mem::take(&mut self.duplicates_after_checks) {
