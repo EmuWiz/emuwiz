@@ -162,15 +162,26 @@ impl Database {
         }
     }
 
-    /// How many games are present (not marked missing): one cheap query.
-    pub fn count_present_archives(&self) -> Result<i64> {
+    /// A short fingerprint of the games that are present (not marked
+    /// missing): their number, the newest row and the latest change. It
+    /// differs when a game goes and another comes, or one is renamed or moved,
+    /// though their number stays the same. One cheap query.
+    pub fn present_archives_fingerprint(&self) -> Result<String> {
         self.connection
             .query_row(
-                "SELECT COUNT(*) FROM archives WHERE last_verified_missing_at IS NULL",
+                "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(updated_at), '') \
+                 FROM archives WHERE last_verified_missing_at IS NULL",
                 [],
-                |row| row.get(0),
+                |row| {
+                    Ok(format!(
+                        "{}.{}.{}",
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?
+                    ))
+                },
             )
-            .map_err(|error| db_error("failed to count the games", error))
+            .map_err(|error| db_error("failed to fingerprint the games", error))
     }
 
     /// Gives each game the system its folder name names, when it has none or

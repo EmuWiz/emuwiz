@@ -96,14 +96,15 @@ fn load(path: &Path) -> crate::Result<Record> {
     }
 }
 
-/// The list version with the number of games: a look runs again when either
-/// changed (a new list, or a scan that added games), and costs one query when
+/// The list version with a fingerprint of the present games: a look runs again
+/// when either changed (a new list, or a scan that added, removed, renamed or
+/// moved games, even if their number is the same), and costs one query when
 /// neither did.
 fn fingerprint(database: &Database) -> crate::Result<String> {
     Ok(format!(
         "{}:{}",
         table_version(),
-        database.count_present_archives()?
+        database.present_archives_fingerprint()?
     ))
 }
 

@@ -409,3 +409,25 @@ fn automatic_rules_are_kept_apart_from_the_persons_file() {
     assert!(rules.rules.iter().all(|rule| rule.by_name));
     assert_eq!(rules.rules.len(), 1);
 }
+
+#[test]
+fn the_same_number_of_games_with_a_new_folder_is_still_looked_at() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
+    auto(&mut lib).unwrap();
+    // One game goes (marked missing by a scan) and another comes: the number
+    // of present games is the same.
+    rusqlite::Connection::open(&lib.db_path)
+        .unwrap()
+        .execute(
+            "UPDATE archives SET last_verified_missing_at = '2026-12-23T00:00:00Z'",
+            [],
+        )
+        .unwrap();
+    lib.game("c64/Pac.d64", Some(("Commodore 64", "folder_alias")));
+    assert_eq!(auto(&mut lib).unwrap().folders, 1);
+    assert_eq!(
+        lib.system_of("c64/Pac.d64").unwrap().1,
+        crate::database::FOLDER_NAME_AUTO_SOURCE
+    );
+}
