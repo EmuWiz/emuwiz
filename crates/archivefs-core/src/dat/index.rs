@@ -307,9 +307,20 @@ pub struct DatIndex {
     /// declared parent?" in O(1). See
     /// [`crate::platform_evidence_fusion::release_relationship`].
     pub game_clone_of: HashMap<String, Option<String>>,
+    /// Games of a MAME software list that hold more than one file (floppies,
+    /// a cartridge plus a data area, split ROMs). A file equal to one member
+    /// is a part of such a set, never the whole game, so verification does
+    /// not take it as the game. Empty for every other catalogue.
+    parts_of_a_set: std::collections::HashSet<usize>,
 }
 
 impl DatIndex {
+    /// Whether `rom` is only one member of a multi-file game of a MAME
+    /// software list: a single file never verifies such a game.
+    pub fn is_part_of_a_set(&self, rom: &DatRomRef) -> bool {
+        self.parts_of_a_set.contains(&rom.game_index)
+    }
+
     /// Builds an index from a parsed DAT file.
     ///
     /// Every ROM in every game is indexed by each hash it carries and by its
@@ -322,7 +333,22 @@ impl DatIndex {
             by_sha256: HashMap::new(),
             by_filename: HashMap::new(),
             game_clone_of: HashMap::new(),
+            parts_of_a_set: std::collections::HashSet::new(),
         };
+        if dat.source.ecosystem == super::model::DatEcosystem::MAMESoftwareList {
+            for (game_index, game) in dat.games.iter().enumerate() {
+                let members = game.roms.len()
+                    + game
+                        .parts
+                        .iter()
+                        .flat_map(|part| &part.data_areas)
+                        .map(|area| area.roms.len())
+                        .sum::<usize>();
+                if members > 1 {
+                    index.parts_of_a_set.insert(game_index);
+                }
+            }
+        }
 
         for game in &dat.games {
             index

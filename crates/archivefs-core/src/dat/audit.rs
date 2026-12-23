@@ -380,6 +380,10 @@ pub fn collect_crypto_candidates(known: &KnownFileEvidence, index: &DatIndex) ->
             _ => index.lookup_md5(&normalised),
         };
         for candidate in candidates {
+            // One file of a multi-file software-list game is not the game.
+            if index.is_part_of_a_set(candidate) {
+                continue;
+            }
             if cryptographic_hash_disagrees(known, candidate) {
                 contradicted.insert(candidate.key());
                 continue;
@@ -459,13 +463,18 @@ pub(crate) fn audit_one(known: &KnownFileEvidence, index: &DatIndex) -> AuditVer
         && let Some(normalised) = normalise_for_lookup(crc, "CRC32")
     {
         compared_any = true;
-        let candidates = index.lookup_crc32(&normalised);
+        let candidates: Vec<&super::index::SharedRomRef> = index
+            .lookup_crc32(&normalised)
+            .iter()
+            .filter(|candidate| !index.is_part_of_a_set(candidate))
+            .collect();
         if !candidates.is_empty() {
             // A 32-bit checksum agreeing proves nothing once a stronger hash
             // the DAT publishes for that same entry says otherwise. Such an
             // entry is not a candidate at all, with or without a size match.
             let uncontradicted: Vec<_> = candidates
                 .iter()
+                .copied()
                 .filter(|candidate| !cryptographic_hash_disagrees(known, candidate))
                 .collect();
             if uncontradicted.is_empty() {
@@ -559,11 +568,15 @@ pub(crate) fn audit_one(known: &KnownFileEvidence, index: &DatIndex) -> AuditVer
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| known.filename.clone());
     if !filename.is_empty() {
-        let candidates = index.lookup_filename(&filename);
-        if !candidates.is_empty() {
+        let candidates: Vec<_> = index
+            .lookup_filename(&filename)
+            .iter()
+            .filter(|candidate| !index.is_part_of_a_set(candidate))
+            .collect();
+        if let Some(first) = candidates.first() {
             return AuditVerdict::FilenameOnly {
-                game_name: candidates[0].game_name.clone(),
-                rom_name: candidates[0].rom_name.clone(),
+                game_name: first.game_name.clone(),
+                rom_name: first.rom_name.clone(),
             };
         }
     }
@@ -1323,5 +1336,113 @@ mod tests {
             verdict(file_with(Some(SHA1_Y), None), &index),
             AuditVerdict::NotInDat
         );
+    }
+
+    fn software_list_of(games: Vec<(&str, Vec<DatRomEntry>)>) -> DatIndex {
+        let dat = ParsedDat {
+            source: DatSource {
+                format: DatFormat::Logiqx,
+                ecosystem: DatEcosystem::MAMESoftwareList,
+                file_path: "list.xml".into(),
+                name: Some("gx4000".into()),
+                description: None,
+                version: None,
+                author: None,
+                homepage: None,
+                clrmamepro_header: None,
+                entry_count: games.len(),
+                rom_count: games.iter().map(|(_, r)| r.len()).sum(),
+                parse_warnings: Vec::new(),
+                packing_policy: DatPackingPolicy::Standard,
+            },
+            games: games
+                .into_iter()
+                .map(|(name, roms)| DatGameEntry {
+                    name: name.into(),
+                    roms,
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        DatIndex::build(&dat)
+    }
+
+    fn rom_with(name: &str, sha1: &str, status: Option<&str>) -> DatRomEntry {
+        DatRomEntry {
+            name: name.into(),
+            size_bytes: Some(131072),
+            sha1: Some(sha1.into()),
+            status: status.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    /// A software-list game of one whole file verifies; one file of a
+    /// two-file game does not name the game; a bad or missing dump never
+    /// verifies (invented checksums).
+    #[test]
+    fn a_software_list_verifies_only_a_whole_single_file_that_is_a_good_dump() {
+        let index = software_list_of(vec![
+            ("Whole", vec![rom_with("whole.bin", SHA1_A, None)]),
+            (
+                "Two Disks",
+                vec![
+                    rom_with("disk1.bin", SHA1_B, None),
+                    rom_with(
+                        "disk2.bin",
+                        "2222222222222222222222222222222222222222",
+                        None,
+                    ),
+                ],
+            ),
+            (
+                "Bad",
+                vec![rom_with(
+                    "bad.bin",
+                    "4444444444444444444444444444444444444444",
+                    Some("baddump"),
+                )],
+            ),
+            (
+                "Missing",
+                vec![rom_with(
+                    "none.bin",
+                    "5555555555555555555555555555555555555555",
+                    Some("nodump"),
+                )],
+            ),
+        ]);
+        let sha = |value: &str| file().with_sha1(value).with_size(131072);
+        assert!(verdict(sha(SHA1_A), &index).is_confident(), "whole file");
+        for part in [
+            SHA1_B,
+            "2222222222222222222222222222222222222222",
+            "4444444444444444444444444444444444444444",
+            "5555555555555555555555555555555555555555",
+        ] {
+            assert!(!verdict(sha(part), &index).is_confident(), "{part}");
+        }
+        // The same by CRC32 and by file name.
+        let mut crc_part = rom_with("disk1.bin", SHA1_B, None);
+        crc_part.crc32 = Some("abcdef01".into());
+        let index = software_list_of(vec![(
+            "Two Disks",
+            vec![crc_part, rom_with("disk2.bin", SHA1_A, None)],
+        )]);
+        let by_crc = verdict(file().with_crc32("abcdef01").with_size(131072), &index);
+        assert!(!by_crc.is_confident(), "{by_crc:?}");
+        let by_name = verdict(KnownFileEvidence::new("x/disk1.bin", "disk1.bin"), &index);
+        assert!(
+            !matches!(by_name, AuditVerdict::FilenameOnly { .. }),
+            "{by_name:?}"
+        );
+    }
+
+    /// Another catalogue kind keeps its behaviour: a game of two files in an
+    /// ordinary DAT still has each file recognised.
+    #[test]
+    fn an_ordinary_catalogue_still_recognises_one_file_of_a_two_file_game() {
+        let index = index_of(vec![("Game A", rom_with("a.bin", SHA1_A, None))]);
+        assert!(verdict(file().with_sha1(SHA1_A).with_size(131072), &index).is_confident());
     }
 }
