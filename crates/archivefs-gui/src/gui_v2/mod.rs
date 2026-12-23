@@ -1239,7 +1239,12 @@ impl App {
     /// changed and one Undo in Detect Systems. When nothing is due it costs
     /// one small query and leaves no trace.
     fn look_at_folder_names_if_due(&mut self) {
+        // Until the catalogue results are in, nothing is decided from games
+        // that are still arriving or checking, and after a failed read nothing
+        // is verified: nothing is looked at then.
         if self.folder_names_running
+            || !self.library.settled()
+            || self.library.results_failed()
             || self.library.games.is_empty()
             || self.load_job.is_some()
             || self.catalogue_being_changed()
@@ -1292,6 +1297,8 @@ impl App {
             self.quiet_reload = false;
             self.first_rows_completed(library);
             self.library_repair.library_loaded();
+            // The complete library is in: only now is the look decided.
+            self.look_at_folder_names_if_due();
             return;
         }
         // A reload nobody asked for keeps the list where the person left it.
