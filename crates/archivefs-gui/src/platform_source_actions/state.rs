@@ -129,6 +129,9 @@ pub(crate) enum SourceActionOutcome {
     Removed(RemoveSourceFolderOutcome),
     Rebound {
         path: PathBuf,
+        /// Games whose saved checks stay valid: the same drive under
+        /// another number.
+        checks_kept: usize,
     },
 }
 

@@ -1148,10 +1148,19 @@ pub(crate) fn source_action_success_message(outcome: &SourceActionOutcome) -> St
                 outcome.removed_source.path.display()
             ),
         },
-        SourceActionOutcome::Rebound { path } => format!(
-            "Source rebound: {}. No game was marked missing and no file was changed. Scan it \
+        SourceActionOutcome::Rebound { path, checks_kept } => format!(
+            "Source rebound: {}. No game was marked missing and no file was changed. {}Scan it \
              again to bring its catalogue up to date.",
-            path.display()
+            path.display(),
+            match checks_kept {
+                0 => String::new(),
+                1 => "It is the same drive as before, so the saved check of 1 game was kept. "
+                    .to_string(),
+                games => format!(
+                    "It is the same drive as before, so the saved checks of {games} games were \
+                     kept. "
+                ),
+            }
         ),
     }
 }
@@ -1205,8 +1214,11 @@ pub(crate) fn run_source_action(
             keep_catalogue,
         } => remove_source_folder_default(path, *keep_catalogue).map(SourceActionOutcome::Removed),
         SourceAction::Rebind { review } => {
-            rebind_source_after_review_default(review).map(|()| SourceActionOutcome::Rebound {
-                path: review.path.clone(),
+            rebind_source_after_review_default(review).map(|checks_kept| {
+                SourceActionOutcome::Rebound {
+                    path: review.path.clone(),
+                    checks_kept,
+                }
             })
         }
     }

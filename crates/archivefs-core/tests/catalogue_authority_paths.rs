@@ -185,7 +185,13 @@ fn source_bindings_have_one_insert_and_one_update_writer() {
         "writer definition, first capture and one reviewed path"
     );
     assert!(function_body(&text, "pub(super) fn bind_scan_source(").contains("write_rebind("));
-    assert!(function_body(&text, "pub fn confirm_source_rebind(").contains("write_rebind("));
+    assert!(
+        function_body(&text, "pub fn confirm_source_rebind(")
+            .contains("confirm_reviewed_storage(review, None)")
+    );
+    assert!(
+        function_body(&text, "pub(crate) fn confirm_reviewed_storage(").contains("write_rebind(")
+    );
     assert!(
         function_body(&text, "pub fn rebind_source_after_review(")
             .contains("confirm_source_rebind(review)")

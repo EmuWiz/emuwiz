@@ -1,4 +1,5 @@
 //! Coverage proofs and explicit presence-only reconciliation. No cleanup or relink.
+use super::checks_follow_drive::DriveRenumbered;
 use super::*;
 use crate::catalogue_health::{
     BoundRoot, CatalogueHealthReport, NestedBoundaryObservation, NestedState, REBIND_REVIEW_AGAIN,
@@ -698,6 +699,34 @@ impl Database {
     /// observations, coverage or Missing evidence, and it records no scan: a new
     /// complete scan is still required before anything can be marked Missing.
     pub fn confirm_source_rebind(&mut self, review: &SourceRebindReview) -> Result<()> {
+        self.confirm_reviewed_storage(review, None).map(|_| ())
+    }
+
+    /// How many games have a saved check that stays valid when `review` is
+    /// confirmed, because the folder is proven to be on the same drive under
+    /// another device number (see [`super::checks_follow_drive`]).
+    pub(crate) fn checks_kept_by(&self, review: &SourceRebindReview) -> Result<usize> {
+        if self.schema_version()? < 29 {
+            return Ok(0);
+        }
+        DriveRenumbered::proven(
+            &self.connection,
+            review.source_id,
+            &review.path,
+            review.recorded.as_ref(),
+            &review.current,
+        )?
+        .map_or(Ok(0), |drive| drive.games(&self.connection))
+    }
+
+    /// [`Self::confirm_source_rebind`]; with a verified backup of the library
+    /// in hand it also keeps the saved checks of a proven drive, in the same
+    /// transaction. Returns how many games keep theirs.
+    pub(crate) fn confirm_reviewed_storage(
+        &mut self,
+        review: &SourceRebindReview,
+        backup: Option<&VerifiedLibraryBackup>,
+    ) -> Result<usize> {
         let stale = || ArchiveFsError::Database(REBIND_REVIEW_AGAIN.into());
         if SourceRootBinding::inspect(&review.path).as_ref() != Some(&review.current) {
             return Err(stale());
@@ -718,6 +747,13 @@ impl Database {
         if removed || path != review.path.as_os_str().as_bytes() {
             return Err(stale());
         }
+        let drive = DriveRenumbered::proven(
+            &tx,
+            review.source_id,
+            &review.path,
+            review.recorded.as_ref(),
+            &review.current,
+        )?;
         // The catalogue epoch is a monotonic counter bumped by triggers on every
         // mutation of sources, archives, scans, coverage, bindings, identity facts
         // and platform assignments. A source removed and re-added, a changed role,
@@ -763,8 +799,13 @@ impl Database {
         {
             return Err(stale());
         }
+        let kept = match (backup, drive) {
+            (Some(_), Some(drive)) => drive.apply(&tx)?,
+            _ => 0,
+        };
         tx.commit()
-            .map_err(|e| db_error("commit reviewed source rebind", e))
+            .map_err(|e| db_error("commit reviewed source rebind", e))?;
+        Ok(kept)
     }
 
     /// Source-level catalogue state for every configured, active source, from
