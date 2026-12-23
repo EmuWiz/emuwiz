@@ -1196,7 +1196,8 @@ impl App {
         self.first_rows_of = None;
         self.browse_play_remember_place();
         free_later::free_shared_large(std::mem::replace(&mut self.library, library));
-        self.duplicates_after_checks = false;
+        // Multi-disc sets read before the failure still start together.
+        self.library.publish_launch_media();
         self.browse_play_drop_remembered_play();
         self.review.invalidate();
         self.refilter();
@@ -1213,8 +1214,15 @@ impl App {
         // Multi-disc sets are in now: a disc lookup is asked again.
         self.library.publish_launch_media();
         self.game_detail_facts = game_detail_facts::State::default();
-        self.forget_duplicate_results();
+        // Same files at the same paths: a ZIP and loose-copy scan running or
+        // finished meanwhile stays valid. Only the exact-duplicate report
+        // (which compares saved hashes) is made again.
+        if let Some(report) = self.duplicate_report.take() {
+            free_later::free(report);
+        }
         self.collections.library_changed(&self.library);
+        // A file check counted from the rows without results is read again.
+        self.verification = None;
         // Counted again with the identity results.
         if let Some(summary) = self.problem_summary.take() {
             free_later::free_shared(summary);
@@ -1226,6 +1234,10 @@ impl App {
         self.review.verification_guidance.invalidate();
         if std::mem::take(&mut self.duplicates_after_checks) {
             self.start_duplicate_scan();
+        }
+        // An index someone asked for meanwhile lacks the ScreenScraper data.
+        if self.artwork.index.is_some() && !self.artwork.index_loading {
+            self.refresh_artwork_index();
         }
     }
 
@@ -1318,6 +1330,10 @@ impl App {
         }
         self.artwork.index_loading = false;
         self.index_job = None;
+        // "Find duplicates" pressed while the results were unavailable.
+        if std::mem::take(&mut self.duplicates_after_checks) {
+            self.start_duplicate_scan();
+        }
     }
     fn load(&mut self, scan: bool) {
         self.load_from(scan, None);
@@ -1833,7 +1849,13 @@ impl App {
     /// there is one index however many surfaces ask. Browse & Play is a
     /// consumer like any other: nothing needs to visit Museum first.
     fn ensure_artwork_index(&mut self) {
-        if self.loaded && self.artwork.index.is_none() && !self.artwork.index_loading {
+        // Built once from complete rows: ScreenScraper details and pictures
+        // are part of the catalogue results still being read.
+        if self.loaded
+            && self.library.settled()
+            && self.artwork.index.is_none()
+            && !self.artwork.index_loading
+        {
             self.start_artwork_index("Preparing artwork");
         }
     }
@@ -2187,6 +2209,10 @@ impl App {
         self.go(Route::Section(Section::Check));
     }
     fn start_verification(&mut self) {
+        // Counted from complete rows only (see the Check page).
+        if !self.library.settled() {
+            return;
+        }
         let Some(platform) = self.check_platform.clone() else {
             return;
         };
@@ -2223,8 +2249,9 @@ impl App {
             return;
         }
         // Saved hashes are part of the catalogue results: compare once they
-        // are in (started by `first_rows_completed`).
-        if !self.library.settled() {
+        // are in (started by `first_rows_completed`), never from a list
+        // whose results could not be read.
+        if !self.library.settled() || self.library.results_failed() {
             self.duplicates_after_checks = true;
             return;
         }
@@ -3632,8 +3659,14 @@ impl App {
                                 self.finish_library_folders(Err(error.clone()));
                             }
                             if was_load_job {
-                                // Rows already shown stay as last loaded,
-                                // not complete (their checks stay "Checking…").
+                                // Rows shown whose rest ended without saying so
+                                // (a worker that stopped): they stop waiting
+                                // the same way, verified by nothing.
+                                if self.first_rows_of == Some(id) {
+                                    let mut rows = (*self.library).clone();
+                                    rows.checks_failed();
+                                    self.first_rows_failed(Arc::new(rows));
+                                }
                                 self.first_rows_of = None;
                                 self.scan_pause.scan_failed();
                                 self.library_load_failed(&error);

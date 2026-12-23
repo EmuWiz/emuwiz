@@ -1422,19 +1422,28 @@ pub(super) fn execute(
             let sources = archivefs_core::load_source_folder_configs_default()
                 .map(|sources| sources.iter().filter(|source| source.enabled).count())
                 .unwrap_or_default();
-            // What RPCS3 has installed now, before the Library is read:
-            // looked at off this thread and waited for a few seconds at most.
-            let looked = Instant::now();
-            super::installed_look::sync_installed_games(&path);
             log::debug!(
-                "gui_v2 library: before the first rows: safety copies {} ms, sources {} ms, installed look {} ms",
+                "gui_v2 library: before the first rows: safety copies {} ms, sources {} ms",
                 safety_copies.as_millis(),
-                (looked - before - safety_copies).as_millis(),
-                looked.elapsed().as_millis()
+                (before.elapsed() - safety_copies).as_millis(),
             );
             // The games first: the window can show them while their saved
             // catalogue results are read.
             let (first, rest) = library_first_rows(&path)?;
+            // What RPCS3 has installed now: looked at after the rows are on
+            // screen (off this thread, a few seconds at most). A look that
+            // changed what is listed has the rows read again, so the complete
+            // library includes it.
+            // (No database means nothing to look for: the look needs one.)
+            let installed_look = || {
+                let looked = Instant::now();
+                let changed = super::installed_look::sync_installed_games(&path);
+                log::debug!(
+                    "gui_v2 library: installed look {} ms (changed: {changed})",
+                    looked.elapsed().as_millis()
+                );
+                changed
+            };
             let mut verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
             let mut library = match rest {
                 None => first,
@@ -1444,6 +1453,18 @@ pub(super) fn execute(
                         id,
                         library: shown.clone(),
                     });
+                    // The rows on screen stay; the complete read uses the
+                    // newly listed installed games.
+                    let (shown, rest) = if installed_look() {
+                        match library_first_rows(&path)? {
+                            (again, Some(rest)) => (Arc::new(again), rest),
+                            (_, None) => {
+                                return Err("The library database is no longer there.".into());
+                            }
+                        }
+                    } else {
+                        (shown, rest)
+                    };
                     // The start-up catalogue check gets a short wait only; its
                     // later verdicts read the library again.
                     crate::dat_catalogue_picker::wait_for_startup_catalogue_check();
@@ -2398,6 +2419,10 @@ pub(super) fn library_add_the_rest(
     let dat_evidence = database
         .current_library_dat_evidence_within(sources, &gate)
         .map_err(|error| error.to_string())?;
+    // Read before anything is applied: a failure leaves no row marked.
+    let enrichments = database
+        .load_screenscraper_enrichments()
+        .map_err(|error| error.to_string())?;
     // Current source and content evidence is shared with Game Details.
     for (archive_id, ecosystem) in dat_evidence.exact {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
@@ -2443,10 +2468,7 @@ pub(super) fn library_add_the_rest(
             library.games[index].dat_state = Some(state);
         }
     }
-    for enrichment in database
-        .load_screenscraper_enrichments()
-        .map_err(|error| error.to_string())?
-    {
+    for enrichment in enrichments {
         if let Some(index) = library.by_id.get(&enrichment.archive_id).copied() {
             library.games[index].screenscraper = Some(enrichment);
         }

@@ -451,3 +451,51 @@ fn no_game_is_offered_for_an_online_lookup_until_its_verification_is_known() {
     );
     assert!(!strings.iter().any(|s| s.starts_with("Inventory:")));
 }
+
+#[test]
+fn a_load_that_stops_without_its_rest_still_stops_waiting_and_finds_no_duplicates_without_evidence()
+{
+    let context = egui::Context::default();
+    let temp = dat_fixture(&names(2));
+    let (first, _rest) = super::backend::library_first_rows(&temp.db).unwrap();
+    let mut app = fixture(&context);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.backend.rx = receiver;
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    app.load_job = Some(id);
+    sender
+        .send(super::backend::Event::FirstRows {
+            id,
+            library: Arc::new(first),
+        })
+        .unwrap();
+    app.poll(&context);
+    let pressed = app.library.games[0].archive.id;
+    crate::gui_v2::browse_play::remember_play(
+        &mut app.browse_play.play_after_checks,
+        pressed,
+        std::time::Instant::now(),
+        1,
+    );
+    // No RestFailed: the worker stopped (a panic) and only the error came.
+    sender
+        .send(super::backend::Event::Finished {
+            id,
+            outcome: Err("the background worker stopped".into()),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.library.results_failed());
+    assert!(app.library.games.iter().all(|game| !game.checks_pending));
+    assert!(
+        app.browse_play.play_after_checks.is_none(),
+        "nothing starts"
+    );
+    // Nothing is compared without the saved evidence.
+    app.start_duplicate_scan();
+    assert!(app.duplicate_job.is_none());
+}

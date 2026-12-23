@@ -409,6 +409,9 @@ pub(super) const PART_LOADED_DETAIL: &str = "Your games are listed, but their ca
 pub(super) const LOOKUP_AFTER_CHECKS: &str =
     "Checking which games are already verified. The lookup list appears as soon as that is done.";
 pub(super) const LOOKUP_AFTER_FAILED_CHECKS: &str = "EmuWiz could not read which games are verified, so nothing is offered for a lookup. Try loading the library again.";
+pub(crate) const APPLY_AFTER_LOADING: &str =
+    "Your library is being read. This can start as soon as that is done.";
+pub(super) const DUPLICATES_AFTER_FAILED_CHECKS: &str = "Comparing needs the catalogue matches, which could not be read. It starts once the library loads completely.";
 pub(super) const DUPLICATES_AFTER_CHECKS: &str =
     "Comparing starts as soon as the catalogue matches are checked.";
 

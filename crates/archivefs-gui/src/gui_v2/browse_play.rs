@@ -45,6 +45,9 @@ pub(super) const SELECT_FOR_ARTWORK_NAME: &str = "Select for artwork (up to 25 g
 /// Play while a game's saved catalogue results are still being read.
 pub(super) const PLAY_WAITS_FOR_CATALOGUE: &str =
     "Checking this game's catalogue match. You can press Play now.";
+/// Where a page waits for the catalogue results and has no Play of its own.
+pub(super) const CHECKING_THIS_GAME: &str =
+    "Checking catalogue matches. This part is ready in a few seconds.";
 /// Play pressed while the catalogue match is checked.
 pub(super) const PLAY_AFTER_CHECKS: &str = "Checking this game, then it starts.";
 /// The check took long: ask again rather than start out of the blue.
@@ -120,6 +123,23 @@ pub(super) fn remembered_play_step(
     } else {
         RememberedStep::Ask
     }
+}
+
+/// The shared "still checking" line for a game whose catalogue results are
+/// being read, on every page that would otherwise show its readiness.
+pub(super) fn pending_answer(ui: &mut egui::Ui) {
+    pending_line(ui, CHECKING_THIS_GAME);
+}
+
+fn pending_line(ui: &mut egui::Ui, text: &str) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(text)
+                .size(theme::METADATA_SIZE)
+                .color(theme::SECONDARY_TEXT),
+        )
+        .wrap(),
+    );
 }
 
 /// Whether `ui`'s area is what the person sees: no modal dialog and no
@@ -2668,6 +2688,89 @@ impl App {
         }
     }
 
+    /// The one answer for a game whose catalogue results are still being
+    /// read, wherever its Play is shown (Library card, Game details): Play
+    /// can be pressed now and is remembered; the usual rules decide once the
+    /// results are in. No readiness check starts without them.
+    pub(super) fn pending_play(this: &mut Self, ui: &mut egui::Ui, id: i64, width: f32) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        // Another game selected meanwhile drops its press; this one notes
+        // that its card is still in front.
+        remembered_play_step(
+            &mut this.browse_play.play_after_checks,
+            id,
+            false,
+            false,
+            std::time::Instant::now(),
+            pass,
+            card_in_front(ui),
+        );
+        if this.browse_play.play_after_checks.is_some() {
+            ui.horizontal(|ui| {
+                super::busy_symbol::show(ui);
+                ui.label(RichText::new(PLAY_AFTER_CHECKS).strong());
+            });
+            if ui
+                .add_sized([width, 34.0], egui::Button::new("Cancel"))
+                .clicked()
+            {
+                this.browse_play.play_after_checks = None;
+            }
+            return;
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Play").strong()).min_size(egui::vec2(width, 40.0)),
+            )
+            .clicked()
+        {
+            remember_play(
+                &mut this.browse_play.play_after_checks,
+                id,
+                std::time::Instant::now(),
+                pass,
+            );
+        }
+        pending_line(ui, PLAY_WAITS_FOR_CATALOGUE);
+    }
+
+    /// After the catalogue results: a Play remembered on this game starts
+    /// here, by the usual rules, or asks (see [`remembered_play_step`]).
+    /// The route to go to, if it starts.
+    pub(super) fn remembered_play_now(
+        this: &mut Self,
+        ui: &egui::Ui,
+        id: i64,
+        view: &super::launch_readiness_summary::CompactReadiness,
+    ) -> Option<Route> {
+        let step = remembered_play_step(
+            &mut this.browse_play.play_after_checks,
+            id,
+            !view.pending && !view.spinner,
+            view.play_enabled,
+            std::time::Instant::now(),
+            ui.ctx().cumulative_pass_nr(),
+            card_in_front(ui),
+        );
+        if step == RememberedStep::Ask {
+            this.browse_play.play_checked_note = Some((id, PLAY_AFTER_LONG_CHECK));
+        } else if (this.browse_play.play_checked_note).is_some_and(|(game, _)| game != id) {
+            this.browse_play.play_checked_note = None;
+        }
+        if let Some((_, note)) = this.browse_play.play_checked_note {
+            ui.label(RichText::new(note).strong());
+        }
+        (step == RememberedStep::Start)
+            .then(|| {
+                this.native_workflows.as_mut()?.readiness_action_route(
+                    ui.ctx(),
+                    super::launch_readiness_summary::ReadinessAction::Play,
+                    id,
+                )
+            })
+            .flatten()
+    }
+
     /// The game's real launch readiness with its one primary button (Play
     /// when the game is ready or not yet checked, otherwise the step that
     /// fixes the first problem), then Game details. Preservation-only media
@@ -2745,57 +2848,7 @@ impl App {
             ui.add_sized([width, 34.0], egui::Button::new("Game details"))
                 .clicked()
         } else if game.checks_pending {
-            // Its saved catalogue results are still being read: Play can be
-            // pressed now and is remembered; the usual rules decide once the
-            // results are in. Nothing starts without them.
-            let pass = ui.ctx().cumulative_pass_nr();
-            // Another game selected meanwhile drops its press; this one notes
-            // that its card is still in front.
-            remembered_play_step(
-                &mut this.browse_play.play_after_checks,
-                id,
-                false,
-                false,
-                std::time::Instant::now(),
-                pass,
-                card_in_front(ui),
-            );
-            let waiting = this.browse_play.play_after_checks.is_some();
-            if waiting {
-                ui.horizontal(|ui| {
-                    super::busy_symbol::show(ui);
-                    ui.label(RichText::new(PLAY_AFTER_CHECKS).strong());
-                });
-                if ui
-                    .add_sized([width, 34.0], egui::Button::new("Cancel"))
-                    .clicked()
-                {
-                    this.browse_play.play_after_checks = None;
-                }
-            } else {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Play").strong())
-                            .min_size(egui::vec2(width, 40.0)),
-                    )
-                    .clicked()
-                {
-                    remember_play(
-                        &mut this.browse_play.play_after_checks,
-                        id,
-                        std::time::Instant::now(),
-                        pass,
-                    );
-                }
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(PLAY_WAITS_FOR_CATALOGUE)
-                            .size(theme::METADATA_SIZE)
-                            .color(theme::SECONDARY_TEXT),
-                    )
-                    .wrap(),
-                );
-            }
+            Self::pending_play(this, ui, id, width);
             ui.add_sized([width, 34.0], egui::Button::new("Game details"))
                 .clicked()
         } else {

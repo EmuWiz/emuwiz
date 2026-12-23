@@ -1679,36 +1679,44 @@ impl App {
             .current(on_screen)
             .and_then(|id| library.game(id))
             .cloned();
+        // A game whose catalogue results are still being read gets no check
+        // yet: the card says Checking until they are in.
         let summary = if let Some(game) = &picked {
-            let id = game.archive.id;
-            let path = &game.archive.absolute_path;
-            let workflows = self.native_workflows.get_or_insert_with(|| {
-                Box::new(super::native_workflows::NativeWorkflows::new(
-                    ui.ctx().clone(),
-                ))
-            });
-            workflows.note_catalogue_row(&game.archive);
-            workflows.note_verified_system(game, game.dat_exact.is_some());
-            let (summary, _) = workflows.readiness_projection(
-                ui.ctx(),
-                id,
-                path,
-                game.archive.identity_report.as_ref(),
-                game.dat_exact.is_some(),
-                false,
-                &mut self.activity,
-            );
-            // Only this game's own answer is ever shown.
-            (workflows.selected_game_on_screen().as_ref() == Some(&(id, path.clone())))
-                .then_some((id, summary))
+            if game.checks_pending {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
+                None
+            } else {
+                let id = game.archive.id;
+                let path = &game.archive.absolute_path;
+                let workflows = self.native_workflows.get_or_insert_with(|| {
+                    Box::new(super::native_workflows::NativeWorkflows::new(
+                        ui.ctx().clone(),
+                    ))
+                });
+                workflows.note_catalogue_row(&game.archive);
+                workflows.note_verified_system(game, game.dat_exact.is_some());
+                let (summary, _) = workflows.readiness_projection(
+                    ui.ctx(),
+                    id,
+                    path,
+                    game.archive.identity_report.as_ref(),
+                    game.dat_exact.is_some(),
+                    false,
+                    &mut self.activity,
+                );
+                // Only this game's own answer is ever shown.
+                (workflows.selected_game_on_screen().as_ref() == Some(&(id, path.clone())))
+                    .then_some((id, summary))
+            }
         } else {
             self.native_workflows
                 .as_ref()
                 .and_then(|workflows| workflows.selected_game_on_screen())
                 .filter(|(id, path)| {
-                    library
-                        .game(*id)
-                        .is_some_and(|game| game.archive.absolute_path == *path)
+                    library.game(*id).is_some_and(|game| {
+                        game.archive.absolute_path == *path && !game.checks_pending
+                    })
                 })
                 .and_then(|(id, path)| {
                     self.native_workflows
@@ -2527,6 +2535,13 @@ impl App {
                 "File check: {} missing · {} with a saved health warning",
                 result.missing, result.attention
             ));
+        } else if !self.library.settled() {
+            // Its answer depends on the catalogue results still being read.
+            ui.add_enabled(
+                false,
+                egui::Button::new("Also check that these files are still present"),
+            );
+            super::browse_play::pending_answer(ui);
         } else if ui
             .button("Also check that these files are still present")
             .clicked()
@@ -3296,6 +3311,13 @@ impl App {
     fn detail_readiness(&mut self, ui: &mut egui::Ui, game: &Game) {
         self.nkit_guidance(ui, game, false);
         let id = game.archive.id;
+        if game.checks_pending {
+            // The same answer as the Library card: no check without the
+            // catalogue results, Play remembered until they are in.
+            let width = ui.available_width().min(360.0);
+            Self::pending_play(self, ui, id, width);
+            return;
+        }
         // The readiness card owns the single primary action: Play
         // when the game is ready, otherwise the step that fixes it.
         let file_missing = self
@@ -3337,8 +3359,13 @@ impl App {
             let summary = workflows.shown_readiness(id, &game.archive.absolute_path)?;
             Some(workflows.compact_of(summary))
         });
+        let mut remembered = None;
         if let Some(view) = shown {
             self.note_checked_readiness(game, &view);
+            remembered = Self::remembered_play_now(self, ui, id, &view);
+        }
+        if let Some(route) = remembered {
+            self.go(route);
         }
         let refused_route = self
             .native_workflows
@@ -4066,13 +4093,9 @@ impl App {
         super::computer_play::show(self, ui, &game);
         super::launch_readiness_summary::text_damage::show(self, ui, &game);
         if game.checks_pending {
-            // Its saved catalogue results are still being read: launch waits
-            // for them rather than deciding without them.
-            ui.add_enabled(
-                false,
-                egui::Button::new(egui::RichText::new("Play").strong()),
-            );
-            ui.label(super::browse_play::PLAY_WAITS_FOR_CATALOGUE);
+            // The same answer as the Library card and the readiness card.
+            let width = ui.available_width().min(360.0);
+            Self::pending_play(self, ui, game_id, width);
             return;
         }
         let workflows = self.native_workflows.get_or_insert_with(|| {
