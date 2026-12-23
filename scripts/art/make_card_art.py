@@ -100,11 +100,14 @@ def card_ps1(img):
 
 
 def card_ps2(img):
-    pts = cut_card(250, 120, 774, 904, 150)
-    body(img, shape_mask(pts), (46, 56, 92), (14, 18, 40), (96, 150, 255), (70, 120, 255))
-    label(img, (322, 250, 702, 500), (24, 32, 66), 2, (140, 190, 255, 150))
-    rr(img, (322, 560, 702, 588), 14, (60, 120, 255))
-    contacts(img, 340, 684, 724, 860, 4)
+    # the PS1 card's squat, wide cousin in black: label field high up, fine ribs
+    pts = cut_card(190, 170, 834, 860, 190)
+    body(img, shape_mask(pts), (58, 60, 76), (16, 18, 28), (120, 132, 180), (70, 110, 255))
+    label(img, (270, 220, 754, 400), (28, 32, 54), 2, (150, 180, 255, 150))
+    for i in range(14):
+        rr(img, (262 + i * 34, 450, 276 + i * 34, 600), 6, (36, 40, 58))
+    rr(img, (250, 650, 774, 690), 12, (36, 40, 58))
+    contacts(img, 300, 724, 730, 840, 5)
 
 
 def card_vmu(img):
@@ -152,14 +155,17 @@ def card_saturn(img):
 
 
 def card_xbox(img):
-    pts = cut_card(200, 150, 824, 840, 150)
-    body(img, shape_mask(pts), (66, 74, 66), (18, 24, 20), (120, 220, 90), (80, 210, 70))
-    rr(img, (290, 260, 520, 490), 40, (112, 210, 80))
-    rr(img, (340, 310, 470, 440), 22, (26, 34, 28))
+    # a chunky rounded plug-in unit: big body, a window, a narrower rounded plug
+    m = shape_mask(rrect=(190, 130, 834, 640), radius=110)
+    body(img, m, (92, 100, 92), (30, 36, 32), (150, 240, 110), (90, 220, 70))
+    rr(img, (270, 210, 754, 460), 60, (22, 28, 24))
+    rr(img, (310, 250, 480, 420), 40, (112, 210, 80))
     for i in range(3):
-        rr(img, (362, 334 + i * 36, 448, 346 + i * 36), 6, (112, 210, 80))
-    label(img, (560, 280, 780, 470), (34, 44, 36), 2, (140, 230, 110, 160))
-    contacts(img, 300, 724, 640, 780, 5, (140, 230, 110))
+        rr(img, (520, 270 + i * 44, 700, 284 + i * 44), 7, (112, 210, 80))
+    plug = shape_mask(rrect=(300, 600, 724, 900), radius=60)
+    body(img, plug, (70, 76, 70), (24, 28, 26), (150, 240, 110), (90, 220, 70))
+    rr(img, (350, 650, 674, 700), 18, (18, 22, 20))
+    contacts(img, 370, 654, 730, 860, 7, (140, 230, 110))
 
 
 def card_handheld(img):
@@ -185,14 +191,12 @@ def card_psp(img):
 
 
 def card_vita(img):
-    # slim near-black card, clipped corner, glossy stripe, fine contacts
-    pts = cut_card(280, 150, 744, 880, 120)
+    # much smaller than the PSP stick: a tiny near-black card, one clipped corner
+    pts = cut_card(372, 330, 652, 760, 70)
     body(img, shape_mask(pts), (70, 76, 96), (22, 26, 40), (150, 170, 230), (90, 140, 255))
-    rr(img, (350, 250, 674, 430), 18, (30, 36, 56))
-    rr(img, (380, 290, 560, 306), 8, (150, 190, 255))
-    rr(img, (380, 330, 520, 346), 8, (150, 190, 255))
-    ImageDraw.Draw(img).polygon([(350, 470), (674, 470), (674, 520), (350, 560)], fill=(255, 255, 255, 40))
-    contacts(img, 340, 684, 740, 840, 9, (200, 200, 214))
+    rr(img, (410, 372, 614, 470), 12, (30, 36, 56))
+    rr(img, (428, 396, 540, 408), 6, (150, 190, 255))
+    contacts(img, 408, 616, 640, 720, 8, (200, 200, 214))
 
 
 def card_floppy(img):
