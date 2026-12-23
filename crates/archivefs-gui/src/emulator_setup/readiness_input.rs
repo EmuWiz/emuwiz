@@ -97,7 +97,7 @@ pub(crate) fn disc_zip_roots(
                 .iter()
                 .find(|profile| profile.adapter == "xemu")
                 .map(|profile| profile.profile_id.clone());
-            DiscZipRoots::Xbox(roots, remembered)
+            DiscZipRoots::Xbox(Box::new(roots), remembered)
         });
     }
     None

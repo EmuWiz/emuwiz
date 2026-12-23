@@ -22,7 +22,7 @@ pub(crate) struct DiscProgress {
 #[derive(Clone, Debug)]
 pub(crate) enum DiscZipRoots {
     /// With the xemu setup the person chose to keep using, if any.
-    Xbox(XemuProfileDiscoveryRoots, Option<String>),
+    Xbox(Box<XemuProfileDiscoveryRoots>, Option<String>),
     Xbox360(XeniaProfileDiscoveryRoots),
 }
 
