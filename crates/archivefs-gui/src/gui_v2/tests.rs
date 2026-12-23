@@ -12426,6 +12426,7 @@ mod history_page {
     }
 }
 
+mod beside_queue;
 mod blue_home_library;
 mod blue_usability;
 mod game_context;

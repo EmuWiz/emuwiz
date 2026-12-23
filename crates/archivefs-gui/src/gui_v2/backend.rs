@@ -411,6 +411,16 @@ pub(super) enum Command {
     /// The same, among the page reads.
     #[cfg(test)]
     PageBlock(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
+    /// Test only: a library load that holds the worker until `gate` opens.
+    #[cfg(test)]
+    LoadBlock(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
+    /// Test only: runs beside the queue and holds until `gate` opens; counts
+    /// how many of it run at once (most seen kept in the second counter).
+    #[cfg(test)]
+    BesideBlock(
+        Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        Arc<(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize)>,
+    ),
 }
 
 impl Command {
@@ -482,6 +492,10 @@ impl Command {
             Command::Block(..) => "Block",
             #[cfg(test)]
             Command::PageBlock(..) => "PageBlock",
+            #[cfg(test)]
+            Command::LoadBlock(..) => "LoadBlock",
+            #[cfg(test)]
+            Command::BesideBlock(..) => "BesideBlock",
         }
     }
 
@@ -532,7 +546,21 @@ impl Command {
 
     /// Commands that run on their own thread beside the queue: each only
     /// reads for a long time and needs nothing the queued commands change.
+    /// A library load: it only reads what a command beside the queue needs,
+    /// so such a command does not wait for it.
+    fn is_library_load(&self) -> bool {
+        #[cfg(test)]
+        if matches!(self, Command::LoadBlock(..)) {
+            return true;
+        }
+        matches!(self, Command::Load { .. })
+    }
+
     pub(super) fn runs_beside_queue(&self) -> bool {
+        #[cfg(test)]
+        if matches!(self, Command::BesideBlock(..)) {
+            return true;
+        }
         matches!(
             self,
             Command::ZipLooseScan { .. }
@@ -789,22 +817,50 @@ pub(super) struct VerificationResult {
 /// `Backend` is dropped.
 #[derive(Default)]
 struct Queues {
-    recovery: std::collections::VecDeque<(u64, Command)>,
-    ordinary: std::collections::VecDeque<(u64, Command)>,
+    recovery: std::collections::VecDeque<(u64, Command, u64)>,
+    ordinary: std::collections::VecDeque<(u64, Command, u64)>,
+    /// Numbers every queued command in the order it was sent.
+    next_seq: u64,
+    /// Queued commands, waiting or running, that a command started beside the
+    /// queue must let finish first (every one but a library load, which only
+    /// reads what such a command needs).
+    unfinished: std::collections::BTreeSet<u64>,
+    /// Kinds started beside the queue and not yet finished: one each.
+    beside: std::collections::HashSet<&'static str>,
 }
+
+/// At most this many commands run beside the queue at once; more wait in it.
+const BESIDE_AT_ONCE: usize = 4;
 
 impl Queues {
     fn push(&mut self, id: u64, command: Command) {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        if !command.is_library_load() && !command.runs_beside_queue() {
+            self.unfinished.insert(seq);
+        }
         if command.is_recovery() {
-            self.recovery.push_back((id, command));
+            self.recovery.push_back((id, command, seq));
         } else {
-            self.ordinary.push_back((id, command));
+            self.ordinary.push_back((id, command, seq));
         }
     }
-    fn pop(&mut self) -> Option<(u64, Command)> {
+    fn pop(&mut self) -> Option<(u64, Command, u64)> {
         self.recovery
             .pop_front()
             .or_else(|| self.ordinary.pop_front())
+    }
+    /// The command numbered `seq` has finished.
+    fn finished(&mut self, seq: u64) {
+        self.unfinished.remove(&seq);
+    }
+    /// What a command sent now beside the queue waits for: every queued one
+    /// sent before it that is not finished (`None`: nothing).
+    fn barrier(&self) -> Option<u64> {
+        self.unfinished.last().copied()
+    }
+    fn earlier_unfinished(&self, barrier: Option<u64>) -> bool {
+        barrier.is_some_and(|barrier| self.unfinished.range(..=barrier).next().is_some())
     }
     fn waiting(&self) -> usize {
         self.recovery.len() + self.ordinary.len()
@@ -884,8 +940,69 @@ fn replaced_list_answer(id: u64, command: Command) -> Option<Event> {
 /// count up from 1), so the list's own failure can be told from others'.
 pub(super) const LIST_REQUEST_ID: u64 = u64::MAX - 1;
 
+/// Runs `command` (its kind already counted in [`Queues::beside`]) on its own
+/// thread once every queued command up to `barrier` has finished, then frees
+/// its kind and wakes whoever waits for that.
+fn spawn_beside(
+    queues: Arc<std::sync::Mutex<Queues>>,
+    settled: Arc<std::sync::Condvar>,
+    sent: Sender<Event>,
+    repaint: eframe::egui::Context,
+    (id, command, label, barrier): (u64, Command, &'static str, Option<u64>),
+) {
+    let release = {
+        let (queues, settled) = (Arc::clone(&queues), Arc::clone(&settled));
+        move || {
+            queues
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .beside
+                .remove(label);
+            settled.notify_all();
+        }
+    };
+    let (answers, wake) = (sent.clone(), repaint.clone());
+    let release_on_fail = release.clone();
+    let started = std::thread::Builder::new().spawn_worker_thread(move || {
+        // Everything sent before it (but a library load) first.
+        let mut held = queues
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while held.earlier_unfinished(barrier) {
+            held = settled
+                .wait(held)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        drop(held);
+        let _ = sent.send(Event::Started(id));
+        repaint.request_repaint();
+        let began = Instant::now();
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(id, command, &sent)))
+                .unwrap_or_else(|_| Err("The background operation stopped unexpectedly.".into()));
+        log::debug!(
+            "Background worker: {label} took {} ms (beside the queue)",
+            began.elapsed().as_millis()
+        );
+        release();
+        let _ = sent.send(Event::Finished { id, outcome });
+        repaint.request_repaint();
+    });
+    if started.is_err() {
+        release_on_fail();
+        let outcome = Err("The check could not start.".to_string());
+        let _ = answers.send(Event::Finished { id, outcome });
+        wake.request_repaint();
+    }
+}
+
 pub(super) struct Backend {
     queues: Arc<std::sync::Mutex<Queues>>,
+    /// Woken whenever a queued command finishes.
+    settled: Arc<std::sync::Condvar>,
+    /// Where a command started beside the queue answers (`None` in tests
+    /// whose worker is the test itself).
+    beside: Option<(Sender<Event>, eframe::egui::Context)>,
     list_lane: ListLane,
     /// Answers for replaced list requests, from the window's side.
     list_answers: Option<Sender<Event>>,
@@ -1029,6 +1146,9 @@ impl Backend {
         let (wake, tokens) = mpsc::channel::<()>();
         let (answers, rx) = mpsc::channel();
         let queues = Arc::new(std::sync::Mutex::new(Queues::default()));
+        let settled = Arc::new(std::sync::Condvar::new());
+        let worker_settled = Arc::clone(&settled);
+        let beside = Some((answers.clone(), context.clone()));
         let list_lane = ListLane::default();
         let list_worker = {
             let (lane, sent, repaint) = (Arc::clone(&list_lane), answers.clone(), context.clone());
@@ -1054,7 +1174,7 @@ impl Backend {
             while tokens.recv().is_ok() {
                 // One token was sent per queued command, so there is always
                 // something to take; recovery work is taken first.
-                let Some((id, command)) = worker_queues
+                let Some((id, command, seq)) = worker_queues
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .pop()
@@ -1076,23 +1196,27 @@ impl Backend {
                 // It can read for a long time and needs nothing the other commands
                 // change, so browsing and searching do not wait behind it.
                 if command.runs_beside_queue() {
-                    let (sent, repaint) = (answers.clone(), context.clone());
-                    let started = std::thread::Builder::new().spawn_worker_thread(move || {
-                        let outcome =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                execute(id, command, &sent)
-                            }))
-                            .unwrap_or_else(|_| {
-                                Err("The background operation stopped unexpectedly.".into())
-                            });
-                        let _ = sent.send(Event::Finished { id, outcome });
-                        repaint.request_repaint();
-                    });
-                    if let Err(error) = started {
-                        let outcome = Err(format!("The check could not start: {error}"));
-                        let _ = answers.send(Event::Finished { id, outcome });
-                        context.request_repaint();
+                    // Queued because one of its kind was running (or the
+                    // limit was reached): it waits for that, never two of a
+                    // kind at once and never more than the limit.
+                    let label = command.label();
+                    let mut held = worker_queues
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    while held.beside.contains(label) || held.beside.len() >= BESIDE_AT_ONCE {
+                        held = worker_settled
+                            .wait(held)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                     }
+                    held.beside.insert(label);
+                    drop(held);
+                    spawn_beside(
+                        Arc::clone(&worker_queues),
+                        Arc::clone(&worker_settled),
+                        answers.clone(),
+                        context.clone(),
+                        (id, command, label, None),
+                    );
                     continue;
                 }
                 // Contain third-party decoder/backend panics at the worker boundary.
@@ -1104,6 +1228,12 @@ impl Backend {
                     "Background worker: {label} took {} ms ({behind} more waiting)",
                     began.elapsed().as_millis()
                 );
+                // Commands started beside the queue after this one may go now.
+                worker_queues
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .finished(seq);
+                worker_settled.notify_all();
                 if answers.send(Event::Finished { id, outcome }).is_err() {
                     break;
                 }
@@ -1112,6 +1242,8 @@ impl Backend {
         });
         Self {
             queues,
+            settled,
+            beside,
             list_lane,
             list_answers,
             list_worker,
@@ -1130,6 +1262,8 @@ impl Backend {
         let (wake, _) = mpsc::channel();
         Self {
             queues: Arc::new(std::sync::Mutex::new(Queues::default())),
+            settled: Arc::new(std::sync::Condvar::new()),
+            beside: None,
             list_lane: ListLane::default(),
             list_answers: None,
             list_worker: None,
@@ -1149,6 +1283,8 @@ impl Backend {
         let (_, rx) = mpsc::channel();
         Self {
             queues: Arc::new(std::sync::Mutex::new(Queues::default())),
+            settled: Arc::new(std::sync::Condvar::new()),
+            beside: None,
             list_lane: ListLane::default(),
             list_answers: None,
             list_worker: None,
@@ -1168,6 +1304,41 @@ impl Backend {
         slot.closed = true;
         slot.waiting = None;
         ready.notify_all();
+    }
+
+    /// Starts a command that runs beside the queue now, on its own thread,
+    /// instead of after everything queued before it: it still waits for every
+    /// earlier queued command except a library load, so a check sent after a
+    /// change sees the change. Gives the command back (to be queued as
+    /// before) when it is not such a command, when one of its kind is still
+    /// running, or when [`BESIDE_AT_ONCE`] are.
+    fn start_beside(&self, id: u64, command: Command) -> Result<(), Command> {
+        let Some((answers, context)) = &self.beside else {
+            return Err(command);
+        };
+        if !command.runs_beside_queue() {
+            return Err(command);
+        }
+        let label = command.label();
+        let barrier = {
+            let mut queues = self
+                .queues
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if queues.beside.contains(label) || queues.beside.len() >= BESIDE_AT_ONCE {
+                return Err(command);
+            }
+            queues.beside.insert(label);
+            queues.barrier()
+        };
+        spawn_beside(
+            Arc::clone(&self.queues),
+            Arc::clone(&self.settled),
+            answers.clone(),
+            context.clone(),
+            (id, command, label, barrier),
+        );
+        Ok(())
     }
 
     pub fn send(&self, id: u64, command: Command) -> Result<(), String> {
@@ -1195,6 +1366,10 @@ impl Backend {
             self.page_reads.add(id, command);
             return Ok(());
         }
+        let command = match self.start_beside(id, command) {
+            Ok(()) => return Ok(()),
+            Err(command) => command,
+        };
         self.queues
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1205,8 +1380,18 @@ impl Backend {
                 .queues
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            queues.recovery.retain(|(queued, _)| *queued != id);
-            queues.ordinary.retain(|(queued, _)| *queued != id);
+            let taken: Vec<u64> = (queues.recovery.iter())
+                .chain(queues.ordinary.iter())
+                .filter(|(queued, _, _)| *queued == id)
+                .map(|(_, _, seq)| *seq)
+                .collect();
+            queues.recovery.retain(|(queued, _, _)| *queued != id);
+            queues.ordinary.retain(|(queued, _, _)| *queued != id);
+            for seq in taken {
+                queues.finished(seq);
+            }
+            drop(queues);
+            self.settled.notify_all();
             return Err(GONE.into());
         }
         Ok(())
@@ -1783,7 +1968,22 @@ pub(super) fn execute(
             Ok(Payload::DuplicateApplied(Box::new(record)))
         }
         #[cfg(test)]
-        Command::Block(gate) | Command::PageBlock(gate) => {
+        Command::BesideBlock(gate, running) => {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = running.0.fetch_add(1, SeqCst) + 1;
+            running.1.fetch_max(now, SeqCst);
+            let (open, signal) = &*gate;
+            let mut open = open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !*open {
+                open = signal
+                    .wait(open)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            running.0.fetch_sub(1, SeqCst);
+            Ok(Payload::Done)
+        }
+        #[cfg(test)]
+        Command::Block(gate) | Command::PageBlock(gate) | Command::LoadBlock(gate) => {
             let (open, signal) = &*gate;
             let mut open = open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             while !*open {
