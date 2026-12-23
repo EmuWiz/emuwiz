@@ -18,7 +18,7 @@ use super::super::{
     App,
     backend::SpawnWorkerThread as _,
     guidance::GuidanceCategory,
-    library::UNKNOWN_PLATFORM,
+    library::{CHECKING, UNKNOWN_PLATFORM},
     media_sources::Kind,
     nav_groups::{self, NavIcon, paint_icon},
     played_page::{Filter, did_not_start},
@@ -477,7 +477,12 @@ impl App {
             },
             Figure {
                 label: "Verified",
-                value: library(self.library.verification.verified),
+                // Catalogue results still being read: no figure yet.
+                value: if self.loaded && self.library.checks_pending() {
+                    CHECKING.to_owned()
+                } else {
+                    library(self.library.verification.verified)
+                },
                 route: Route::Section(Section::Check),
             },
             Figure {
@@ -491,11 +496,10 @@ impl App {
             },
             Figure {
                 label: "Problems",
-                value: known(
-                    self.problem_summary
-                        .as_ref()
-                        .map(|summary| summary.attention_count()),
-                ),
+                value: match &self.problem_summary {
+                    Some(summary) if summary.checks_pending => CHECKING.to_owned(),
+                    summary => known(summary.as_ref().map(|summary| summary.attention_count())),
+                },
                 route: Route::Section(Section::Problems),
             },
         ]

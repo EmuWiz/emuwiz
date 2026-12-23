@@ -249,6 +249,9 @@ pub(super) struct ProblemSummary {
     /// How many problems each [`Severity`] has, counted once when built: Home
     /// shows them in every frame, and must not read the whole list for it.
     severity_counts: [usize; 3],
+    /// Made while catalogue results were still being read: identity
+    /// problems are not counted yet, so no figure is final.
+    pub(super) checks_pending: bool,
 }
 
 impl ProblemSummary {
@@ -271,6 +274,9 @@ impl ProblemSummary {
                 problems.push(file_problem(game));
             } else if game.dat_exact.is_some() {
                 // An exact authoritative DAT match is verified automatically.
+            } else if game.checks_pending {
+                // Its catalogue results are still being read: not a problem
+                // until they say so (the summary is made again when they are in).
             } else {
                 let facts = IdentityFacts {
                     platform: (game.platform != UNKNOWN_PLATFORM).then_some(game.platform.as_str()),
@@ -369,6 +375,7 @@ impl ProblemSummary {
             problems,
             category_indices,
             severity_counts,
+            checks_pending: library.checks_pending(),
         }
     }
 
@@ -775,6 +782,7 @@ pub(in crate::gui_v2) mod tests {
             attention: missing,
             storage: None,
             screenscraper: None,
+            checks_pending: false,
             installed_unchecked: false,
             search: title.to_lowercase(),
         }

@@ -733,6 +733,12 @@ pub(super) enum Event {
         id: u64,
         outcome: Result<Payload, String>,
     },
+    /// A library load's first part: every game, its catalogue results still
+    /// to come. The same load then finishes with the whole library.
+    FirstRows {
+        id: u64,
+        library: SharedLibrary,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1411,12 +1417,39 @@ pub(super) fn execute(
             // What RPCS3 has installed now, before the Library is read:
             // looked at off this thread and waited for a few seconds at most.
             super::installed_look::sync_installed_games(&path);
-            // The start-up catalogue check gets a short wait only; its later
-            // verdicts read the library again.
-            crate::dat_catalogue_picker::wait_for_startup_catalogue_check();
-            // Read before the list is: a verdict saved after this reloads.
-            let verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
-            let mut library = load_library(&path)?;
+            // The games first: the window can show them while their saved
+            // catalogue results are read.
+            let (first, rest) = library_first_rows(&path)?;
+            let mut verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
+            let mut library = match rest {
+                None => first,
+                Some(rest) => {
+                    let shown = Arc::new(first);
+                    let _ = answers.send(Event::FirstRows {
+                        id,
+                        library: shown.clone(),
+                    });
+                    // The start-up catalogue check gets a short wait only; its
+                    // later verdicts read the library again.
+                    crate::dat_catalogue_picker::wait_for_startup_catalogue_check();
+                    // Read before the evidence is: a verdict saved after this
+                    // reads the library again.
+                    verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
+                    let catalogues = archivefs_core::dat::sources::default_dat_sources_config_path(
+                    )
+                    .map(|path| {
+                        archivefs_core::dat::configured_catalogues::load_configured_catalogues(
+                            &path,
+                        )
+                    })
+                    .unwrap_or_default();
+                    // The window holds the first part: this read goes on with
+                    // its own copy, in the same order.
+                    let mut library = Arc::unwrap_or_clone(shown);
+                    library_add_the_rest(&mut library, rest, &path, &catalogues)?;
+                    library
+                }
+            };
             library.catalogue_verdicts = verdicts;
             library.sources = sources;
             library.scan_warning = scan_warning;
@@ -2128,9 +2161,28 @@ pub(super) fn load_library_with_catalogues(
         archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
     >,
 ) -> Result<Library, String> {
+    let (mut library, rest) = library_first_rows(path)?;
+    if let Some(rest) = rest {
+        library_add_the_rest(&mut library, rest, path, sources)?;
+    }
+    Ok(library)
+}
+
+/// What the second part of a library read needs from the first.
+pub(super) struct LibraryRest {
+    database: Database,
+    gate: archivefs_core::bounded_paths::PathGate,
+    start: Instant,
+}
+
+/// The first part of a library read: every game row, ready to select,
+/// scroll, search and open, with its catalogue results still to come
+/// ([`Library::checks_pending`]). `None` for the rest when there is no
+/// library file (nothing more to read).
+pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<LibraryRest>), String> {
     let start = Instant::now();
     if !path.exists() {
-        return Ok(Library::default());
+        return Ok((Library::default(), None));
     }
     use archivefs_core::catalogue_health::{FolderFinding, FolderState};
     // A library from the version before is read as it is; the app asks
@@ -2187,24 +2239,6 @@ pub(super) fn load_library_with_catalogues(
     // any other error (permission, I/O) keeps it listed.
     // Storage that does not answer is given up, never waited for.
     let gate = archivefs_core::bounded_paths::PathGate::new();
-    // Saved sets are shown only while they still count. Reading them is
-    // never a reason for the library not to load.
-    let (mut saved_media_sets, saved_disc_files) =
-        crate::multidisc_launch_view::saved_sets_and_disc_files_within(
-            &database, &archives, sources, &gate,
-        )
-        .unwrap_or_else(|error| {
-            log::debug!("gui_v2 library: saved multi-disc sets not read: {error}");
-            Default::default()
-        });
-    // The player's own confirmed orders follow; a verified set always wins.
-    let (confirmed, confirmed_orders_problem) = crate::multidisc_launch_view::player_confirmed_sets(
-        path,
-        &archives,
-        &saved_media_sets,
-        &gate,
-    );
-    saved_media_sets.extend(confirmed);
     let mut library =
         Library::with_history_retiring(archives, &renames, Some(&configured), |path| {
             let file = path.to_path_buf();
@@ -2229,13 +2263,75 @@ pub(super) fn load_library_with_catalogues(
             .is_some_and(|row| row.last_check == archivefs_core::InstalledCheck::CouldNotBeChecked);
     }
     library.installed = installed;
-    library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
-    library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
-    library.confirmed_orders_problem = confirmed_orders_problem;
     library.identity_context = super::library::IdentityContext {
         inventory: crate::dat_catalogue_picker::reference_inventory(),
         matched,
     };
+    library.upgrade = upgrade;
+    library.mark_checks_pending();
+    library.verification = super::library::VerificationCounts::of(&library.games);
+    library.load_ms = start.elapsed().as_millis();
+    log::debug!(
+        "gui_v2 library: first rows, {} games, {} ms",
+        library.games.len(),
+        library.load_ms
+    );
+    Ok((
+        library,
+        Some(LibraryRest {
+            database,
+            gate,
+            start,
+        }),
+    ))
+}
+
+/// The rest of a library read, onto the first part: multi-disc sets and
+/// every saved catalogue result, judged as before. Games keep their order.
+pub(super) fn library_add_the_rest(
+    library: &mut Library,
+    rest: LibraryRest,
+    path: &Path,
+    sources: &std::collections::HashMap<
+        String,
+        archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
+    >,
+) -> Result<(), String> {
+    let LibraryRest {
+        database,
+        gate,
+        start,
+    } = rest;
+    // Every row the first part read (shown, older location, retired).
+    let archives: Vec<archivefs_core::PersistedArchive> = library
+        .games
+        .iter()
+        .chain(&library.historical)
+        .chain(&library.retired)
+        .map(|game| game.archive.clone())
+        .collect();
+    // Saved sets are shown only while they still count. Reading them is
+    // never a reason for the library not to load.
+    let (mut saved_media_sets, saved_disc_files) =
+        crate::multidisc_launch_view::saved_sets_and_disc_files_within(
+            &database, &archives, sources, &gate,
+        )
+        .unwrap_or_else(|error| {
+            log::debug!("gui_v2 library: saved multi-disc sets not read: {error}");
+            Default::default()
+        });
+    // The player's own confirmed orders follow; a verified set always wins.
+    let (confirmed, confirmed_orders_problem) = crate::multidisc_launch_view::player_confirmed_sets(
+        path,
+        &archives,
+        &saved_media_sets,
+        &gate,
+    );
+    drop(archives);
+    saved_media_sets.extend(confirmed);
+    library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
+    library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
+    library.confirmed_orders_problem = confirmed_orders_problem;
     let dat_evidence = database
         .current_library_dat_evidence_within(sources, &gate)
         .map_err(|error| error.to_string())?;
@@ -2292,7 +2388,7 @@ pub(super) fn load_library_with_catalogues(
             library.games[index].screenscraper = Some(enrichment);
         }
     }
-    library.upgrade = upgrade;
+    library.checks_done();
     library.verification = super::library::VerificationCounts::of(&library.games);
     library.load_ms = start.elapsed().as_millis();
     log::debug!(
@@ -2300,7 +2396,7 @@ pub(super) fn load_library_with_catalogues(
         library.games.len(),
         library.load_ms
     );
-    Ok(library)
+    Ok(())
 }
 
 fn load_detail(game: &Game) -> Result<Detail, String> {
