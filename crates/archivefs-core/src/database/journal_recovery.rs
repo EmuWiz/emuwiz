@@ -40,8 +40,23 @@ use super::journal_state::{self, RollbackJournalState};
 use super::{Database, MIGRATIONS, latest_known_version, now_utc_string};
 use crate::{ArchiveFsError, Result};
 
+/// Starts the refusal of a check that found too little free space. Nothing
+/// was copied then.
+pub const RECOVERY_NEEDS_ROOM: &str = "preparing a recovery needs about";
+/// Starts the refusal of an undo that found too little free space. Nothing
+/// was copied or changed then.
+pub const UNDO_NEEDS_ROOM: &str = "undoing the recovery needs about";
+/// Kept free beside the copies when a person asked for them.
+const RESERVE: u64 = 64 * 1024 * 1024;
+/// Kept free at least when the copies are made without anyone asking.
+const AUTOMATIC_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
+/// So many copies left unfinished since the last finished one, and no
+/// further copy is made without being asked for.
+const UNFINISHED_LIMIT: usize = 2;
 const RECEIPT_FORMAT: u32 = 1;
 const RECEIPT_NAME: &str = "receipt.json";
+/// Written instead of a receipt when the recovered copy did not pass.
+const CHECK_FAILED_NAME: &str = "check-failed.json";
 /// A lock released a moment ago can still look held for a few milliseconds
 /// (a process being spawned elsewhere briefly shares the descriptor).
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -93,6 +108,83 @@ pub struct JournalRecoveryUndo {
     pub set_aside_journal: Option<PreservedFile>,
     /// Whether the library had changed since the recovery was applied.
     pub changed_since_recovery: bool,
+    /// The very file this undo puts in the library's place, which must never
+    /// be opened without its journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed_database: Option<PlacedFile>,
+}
+
+/// One file on this computer, recognised without reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacedFile {
+    pub device: u64,
+    pub inode: u64,
+    pub bytes: u64,
+    pub modified: (i64, i64),
+}
+
+impl From<Stamp> for PlacedFile {
+    fn from(stamp: Stamp) -> Self {
+        Self {
+            device: stamp.device,
+            inode: stamp.inode,
+            bytes: stamp.len,
+            modified: stamp.mtime,
+        }
+    }
+}
+
+/// The preserved pair whose recovered copy did not pass its check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FailedCheck {
+    format: u32,
+    database_path: PathBuf,
+    database: PreservedFile,
+    journal: PreservedFile,
+    reason: String,
+    /// The EmuWiz build that checked it: another build checks again.
+    #[serde(default)]
+    build: String,
+}
+
+/// What [`check_journal_recovery`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalRecoveryCheck {
+    /// A checked recovery is ready to be applied.
+    Ready(Box<JournalRecoveryReceipt>),
+    /// The copy did not recover cleanly, so applying is not offered. The
+    /// library was not changed; the preserved pair is in `recovery_dir`.
+    CopyFailed {
+        recovery_dir: PathBuf,
+        reason: String,
+    },
+    /// Earlier checks were cut off and left these folders with unfinished
+    /// copies, so no further copy was made without being asked for.
+    LeftUnfinished { folders: Vec<PathBuf> },
+}
+
+/// Why a recovered copy has no result.
+enum CopyCheck {
+    /// What the copy is: the same bytes give the same answer again.
+    Verdict(String),
+    /// Something got in the way (a full or failing drive, a busy file), so
+    /// nothing is known about the copy.
+    Trouble(ArchiveFsError),
+}
+
+impl From<ArchiveFsError> for CopyCheck {
+    fn from(error: ArchiveFsError) -> Self {
+        Self::Trouble(error)
+    }
+}
+
+impl From<CopyCheck> for ArchiveFsError {
+    fn from(check: CopyCheck) -> Self {
+        match check {
+            CopyCheck::Verdict(reason) => refuse(reason),
+            CopyCheck::Trouble(error) => error,
+        }
+    }
 }
 
 /// The durable record of one recovery, kept beside the preserved files.
@@ -520,12 +612,18 @@ pub fn read_journal_recovery_receipt(recovery_dir: &Path) -> Result<JournalRecov
 /// Lets SQLite roll back on `database` (a private copy, or the live file
 /// during an authorised apply) and checks the result. Returns the schema
 /// version and saved DAT rows by verdict.
-fn sqlite_rollback_and_check(database: &Path) -> Result<(i64, BTreeMap<String, u64>)> {
+fn sqlite_rollback_and_check(
+    database: &Path,
+) -> std::result::Result<(i64, BTreeMap<String, u64>), CopyCheck> {
     let error = |what: &str, error: rusqlite::Error| {
-        refuse(format!(
-            "SQLite could not {what} {}: {error}",
-            database.display()
-        ))
+        let reason = format!("SQLite could not {what} {}: {error}", database.display());
+        // Only what SQLite says about the content is a verdict.
+        match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) => {
+                CopyCheck::Verdict(reason)
+            }
+            _ => CopyCheck::Trouble(refuse(reason)),
+        }
     };
     let connection = rusqlite::Connection::open_with_flags(
         database,
@@ -551,7 +649,7 @@ fn sqlite_rollback_and_check(database: &Path) -> Result<(i64, BTreeMap<String, u
         })
         .map_err(|e| error("check", e))?;
     if integrity != ["ok"] {
-        return Err(refuse(format!(
+        return Err(CopyCheck::Verdict(format!(
             "after SQLite's rollback {} fails its integrity check: {}",
             database.display(),
             integrity.join("; ")
@@ -562,7 +660,7 @@ fn sqlite_rollback_and_check(database: &Path) -> Result<(i64, BTreeMap<String, u
         .and_then(|mut statement| statement.exists([]))
         .map_err(|e| error("check", e))?;
     if broken_keys {
-        return Err(refuse(format!(
+        return Err(CopyCheck::Verdict(format!(
             "after SQLite's rollback {} has broken record relationships",
             database.display()
         )));
@@ -598,6 +696,257 @@ fn sqlite_rollback_and_check(database: &Path) -> Result<(i64, BTreeMap<String, u
 /// read. Creates one recovery folder beside the database.
 pub fn prepare_journal_recovery(database_path: &Path) -> Result<JournalRecoveryReceipt> {
     let _lock = UpgradeLock::acquire_waiting(database_path, LOCK_WAIT)?;
+    match prepare_locked(database_path, "", RESERVE)? {
+        JournalRecoveryCheck::Ready(receipt) => Ok(*receipt),
+        JournalRecoveryCheck::CopyFailed { reason, .. } => Err(refuse(reason)),
+        JournalRecoveryCheck::LeftUnfinished { .. } => Err(refuse(
+            "the recovery was not prepared. Nothing was changed.",
+        )),
+    }
+}
+
+/// [`prepare_journal_recovery`] for a check that runs by itself, so perhaps
+/// at every start: when the library and its journal are still byte for byte
+/// a pair that was checked before, that result is given again and nothing is
+/// copied. Changes nothing in the library.
+///
+/// `build` names the running EmuWiz: a copy that did not pass is checked
+/// again by another build. `asked` is a person asking for another try: a copy
+/// that did not pass, and copies left unfinished, then hold nothing back.
+pub fn check_journal_recovery(
+    database_path: &Path,
+    build: &str,
+    asked: bool,
+) -> Result<JournalRecoveryCheck> {
+    let _lock = UpgradeLock::acquire_waiting(database_path, LOCK_WAIT)?;
+    require_recoverable_state(database_path)?;
+    let prepared: Vec<_> = journal_recoveries(database_path)
+        .into_iter()
+        .filter(|receipt| receipt.state == JournalRecoveryState::Prepared)
+        .collect();
+    let failed: Vec<_> = if asked {
+        Vec::new()
+    } else {
+        failed_checks(database_path)
+            .into_iter()
+            .filter(|(_, check)| check.build == build)
+            .collect()
+    };
+    if !prepared.is_empty() || !failed.is_empty() {
+        let live = (
+            hash_file(database_path)?,
+            hash_file(&sidecar(database_path, "-journal"))?,
+        );
+        for receipt in prepared.into_iter().rev() {
+            if (&receipt.database, &receipt.journal) == (&live.0, &live.1)
+                && preserved_as_recorded(&receipt)
+            {
+                return Ok(JournalRecoveryCheck::Ready(Box::new(receipt)));
+            }
+        }
+        for (recovery_dir, check) in failed {
+            if (&check.database, &check.journal) == (&live.0, &live.1) {
+                return Ok(JournalRecoveryCheck::CopyFailed {
+                    recovery_dir,
+                    reason: check.reason,
+                });
+            }
+        }
+    }
+    if !asked {
+        let folders = left_unfinished(database_path);
+        if folders.len() >= UNFINISHED_LIMIT {
+            return Ok(JournalRecoveryCheck::LeftUnfinished { folders });
+        }
+    }
+    let library = fs::symlink_metadata(database_path).map_or(0, |metadata| metadata.len());
+    let reserve = if asked {
+        RESERVE
+    } else {
+        AUTOMATIC_RESERVE.max(library)
+    };
+    prepare_locked(database_path, build, reserve)
+}
+
+/// The undo that put the half-saved library back but whose journal is gone:
+/// another program opened the library between the two steps, or the computer
+/// stopped there. Such a library must not be opened, because without its
+/// journal it looks whole. Reads receipts and file facts only, never the
+/// library itself, so no lock on it is disturbed.
+fn half_undone(database_path: &Path) -> Option<JournalRecoveryReceipt> {
+    let live = PlacedFile::from(stamp(database_path).ok()?);
+    let found = journal_recoveries(database_path)
+        .into_iter()
+        .find(|receipt| {
+            receipt.state == JournalRecoveryState::Undoing
+                && receipt.undo.as_ref().is_some_and(|undo| {
+                    undo.placed_database == Some(live)
+                        && undo.set_aside_database != receipt.database
+                })
+        })?;
+    let journal = journal_state::rollback_journal_state(database_path);
+    (!matches!(journal, Ok(RollbackJournalState::LiveHeader { .. }))).then_some(found)
+}
+
+/// Refuses to open a library that an undo left without its journal.
+pub(super) fn refuse_half_undone(database_path: &Path) -> Result<()> {
+    match half_undone(database_path) {
+        None => Ok(()),
+        Some(receipt) => Err(refuse(format!(
+            "undoing the repair of this library was interrupted, and it must be finished before \
+             the library can be opened. The recovery folder is {}. Nothing was changed.",
+            receipt.recovery_dir.display()
+        ))),
+    }
+}
+
+/// Recovery folders newer than the last finished check that hold neither a
+/// receipt nor a failed check: their copying or checking was cut off. The
+/// name starts with the time, so names sort by age.
+fn left_unfinished(database_path: &Path) -> Vec<PathBuf> {
+    let mut folders = recovery_folders(database_path);
+    folders.sort();
+    let finished = |folder: &PathBuf| {
+        [RECEIPT_NAME, CHECK_FAILED_NAME]
+            .iter()
+            .any(|name| fs::symlink_metadata(folder.join(name)).is_ok())
+    };
+    let newest_first = folders.into_iter().rev();
+    let mut unfinished: Vec<_> = newest_first
+        .take_while(|folder| !finished(folder))
+        .collect();
+    unfinished.reverse();
+    unfinished
+}
+
+/// The recovery whose apply or undo was cut off and that can still be
+/// finished on the library as it is now: the journal beside the library is
+/// the one it recorded, its safety copy is whole, and the database is in a
+/// state that step leaves behind. A receipt that merely still says "applying"
+/// or "undoing" (the step had in fact finished, and the library went on) is
+/// not one: a later cut-off write needs a check of its own. Only reads.
+pub fn cut_off_journal_recovery(database_path: &Path) -> Result<Option<JournalRecoveryReceipt>> {
+    let _lock = UpgradeLock::acquire_waiting(database_path, LOCK_WAIT)?;
+    if let Some(receipt) = half_undone(database_path) {
+        return Ok(Some(receipt));
+    }
+    let started: Vec<_> = journal_recoveries(database_path)
+        .into_iter()
+        .rev()
+        .filter(|receipt| {
+            matches!(
+                receipt.state,
+                JournalRecoveryState::Applying | JournalRecoveryState::Undoing
+            )
+        })
+        .collect();
+    if started.is_empty() {
+        return Ok(None);
+    }
+    require_recoverable_state(database_path)?;
+    let journal = hash_file(&sidecar(database_path, "-journal"))?;
+    for receipt in started {
+        if receipt.journal != journal {
+            continue;
+        }
+        let Some(name) = database_path.file_name() else {
+            continue;
+        };
+        let original = receipt.recovery_dir.join("original").join(name);
+        let can_finish = match (receipt.state, &receipt.undo) {
+            (JournalRecoveryState::Applying, _) => {
+                preserved_as_recorded(&receipt)
+                    && every_page_from_either(
+                        database_path,
+                        &original,
+                        &receipt.recovery_dir.join("recovered").join(name),
+                    )?
+            }
+            (_, Some(undo)) => {
+                let live = hash_file(database_path)?;
+                (live == undo.set_aside_database || live == receipt.database)
+                    && hash_file(&original).is_ok_and(|found| found == receipt.database)
+                    && hash_file(&sidecar(&original, "-journal"))
+                        .is_ok_and(|found| found == receipt.journal)
+            }
+            (_, None) => false,
+        };
+        if can_finish {
+            return Ok(Some(receipt));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the preserved pair and the checked copy still are what `receipt`
+/// says. Applying verifies the same again.
+fn preserved_as_recorded(receipt: &JournalRecoveryReceipt) -> bool {
+    let Some(name) = receipt.database_path.file_name() else {
+        return false;
+    };
+    let original = receipt.recovery_dir.join("original").join(name);
+    let recovered = receipt.recovery_dir.join("recovered").join(name);
+    let is = |path: &Path, expected: &PreservedFile| {
+        hash_file(path).is_ok_and(|found| &found == expected)
+    };
+    is(&original, &receipt.database)
+        && is(&sidecar(&original, "-journal"), &receipt.journal)
+        && is(&recovered, &receipt.recovered)
+}
+
+/// Recovery folders of `database_path` whose copy did not pass its check.
+fn failed_checks(database_path: &Path) -> Vec<(PathBuf, FailedCheck)> {
+    recovery_folders(database_path)
+        .into_iter()
+        .filter_map(|folder| {
+            let mut bytes = Vec::new();
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(folder.join(CHECK_FAILED_NAME))
+                .and_then(|file| file.take(1024 * 1024).read_to_end(&mut bytes))
+                .ok()?;
+            let check: FailedCheck = serde_json::from_slice(&bytes).ok()?;
+            (check.format == RECEIPT_FORMAT && check.database_path == database_path)
+                .then_some((folder, check))
+        })
+        .collect()
+}
+
+/// Free space for this user in `folder`.
+fn free_space(folder: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(folder.as_os_str().as_bytes())
+        .map_err(|_| refuse("the database folder path contains a NUL byte"))?;
+    // SAFETY: zeroed `statvfs` is a valid out-buffer; the path is NUL-terminated.
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stats) } != 0 {
+        return Err(refuse(
+            "could not read the free space beside the library database",
+        ));
+    }
+    Ok((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
+}
+
+/// Refuses, starting with `what`, when fewer than `needed` bytes are free.
+fn require_room(what: &str, folder: &Path, needed: u64) -> Result<()> {
+    let free = free_space(folder)?;
+    #[cfg(test)]
+    let free = TEST_FREE_SPACE.with(std::cell::Cell::get).unwrap_or(free);
+    if free < needed {
+        return Err(refuse(format!(
+            "{what} {} MiB free beside the library database and only {} MiB is free. Nothing \
+             was changed.",
+            needed / (1024 * 1024),
+            free / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
+/// `build` is recorded with a copy that did not pass; `reserve` stays free
+/// beside the copies.
+fn prepare_locked(database_path: &Path, build: &str, reserve: u64) -> Result<JournalRecoveryCheck> {
     if !database_path.is_absolute() || database_path.to_str().is_none() {
         return Err(refuse(
             "the library database path must be absolute and valid UTF-8 for a recovery receipt \
@@ -616,28 +965,11 @@ pub fn prepare_journal_recovery(database_path: &Path) -> Result<JournalRecoveryR
         .ok_or_else(|| refuse("the library database path has no parent folder"))?;
 
     // Two copies of the database and of the journal, plus headroom.
-    // SAFETY: zeroed `statvfs` is a valid out-buffer; the path is NUL-terminated.
-    let free = {
-        use std::os::unix::ffi::OsStrExt;
-        let c_path = std::ffi::CString::new(parent.as_os_str().as_bytes())
-            .map_err(|_| refuse("the database folder path contains a NUL byte"))?;
-        let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
-        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stats) } != 0 {
-            return Err(refuse(
-                "could not read the free space beside the library database",
-            ));
-        }
-        (stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64)
-    };
-    let needed = 2 * (before.0.len + journal_bytes) + 64 * 1024 * 1024;
-    if free < needed {
-        return Err(refuse(format!(
-            "preparing a recovery needs about {} MiB free beside the library database and \
-             only {} MiB is free. Nothing was changed.",
-            needed / (1024 * 1024),
-            free / (1024 * 1024)
-        )));
-    }
+    require_room(
+        RECOVERY_NEEDS_ROOM,
+        parent,
+        2 * (before.0.len + journal_bytes) + reserve,
+    )?;
 
     let created_at = now_utc_string();
     use std::os::unix::fs::DirBuilderExt;
@@ -685,6 +1017,10 @@ pub fn prepare_journal_recovery(database_path: &Path) -> Result<JournalRecoveryR
     let recovered_dir = recovery_dir.join("recovered");
     make(&original_dir)?;
     make(&recovered_dir)?;
+    // The folder itself must survive a power cut before a receipt in it says
+    // that the safety copy exists.
+    sync_dir(&recovery_dir)?;
+    sync_dir(parent)?;
 
     let mut journal_name = file_name.clone();
     journal_name.push("-journal");
@@ -720,17 +1056,49 @@ pub fn prepare_journal_recovery(database_path: &Path) -> Result<JournalRecoveryR
         ));
     }
     sync_dir(&recovered_dir)?;
-    let (schema_version, saved_dat_rows) = sqlite_rollback_and_check(&work)?;
-    if journal_state::rollback_journal_state(&work)?
-        == (RollbackJournalState::LiveHeader {
-            bytes: journal.bytes,
-        })
-    {
-        return Err(refuse(
-            "SQLite did not treat the journal as an interrupted write on the copy. Follow \
-             docs/DATABASE_RECOVERY.md. Nothing was changed.",
-        ));
+    #[cfg(test)]
+    if let Some(error) = CHECK_TROUBLE.with(std::cell::Cell::take) {
+        return Err(refuse(error));
     }
+    let checked = sqlite_rollback_and_check(&work).and_then(|found| {
+        if journal_state::rollback_journal_state(&work)?
+            == (RollbackJournalState::LiveHeader {
+                bytes: journal.bytes,
+            })
+        {
+            return Err(CopyCheck::Verdict(
+                "SQLite did not treat the journal as an interrupted write on the copy. Follow \
+                 docs/DATABASE_RECOVERY.md. Nothing was changed."
+                    .into(),
+            ));
+        }
+        Ok(found)
+    });
+    let (schema_version, saved_dat_rows) = match checked {
+        Ok(found) => found,
+        // Says nothing about the copy, so it is not remembered.
+        Err(CopyCheck::Trouble(error)) => return Err(error),
+        Err(CopyCheck::Verdict(reason)) => {
+            // Remembered, so that the same pair is not copied and checked
+            // again at every start. Not being able to write it changes
+            // nothing about the answer.
+            let failed = FailedCheck {
+                format: RECEIPT_FORMAT,
+                database_path: database_path.to_path_buf(),
+                database,
+                journal,
+                reason: reason.clone(),
+                build: build.to_string(),
+            };
+            if let Err(error) = write_failed_check(&recovery_dir, &failed) {
+                log::warn!("library recovery: the failed check was not recorded: {error}");
+            }
+            return Ok(JournalRecoveryCheck::CopyFailed {
+                recovery_dir,
+                reason,
+            });
+        }
+    };
     let recovered = hash_file(&work)?;
     let opens_as_current_library = schema_version == latest_known_version(MIGRATIONS)
         && Database::open_read_only(&work)
@@ -756,7 +1124,18 @@ pub fn prepare_journal_recovery(database_path: &Path) -> Result<JournalRecoveryR
         undo: None,
     };
     write_receipt(&receipt)?;
-    Ok(receipt)
+    Ok(JournalRecoveryCheck::Ready(Box::new(receipt)))
+}
+
+fn write_failed_check(recovery_dir: &Path, failed: &FailedCheck) -> std::io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(recovery_dir.join(CHECK_FAILED_NAME))?;
+    file.write_all(&serde_json::to_vec_pretty(failed)?)?;
+    file.sync_all()
 }
 
 /// Lets SQLite roll the journal back on the live database, after proving
@@ -939,22 +1318,9 @@ pub fn library_database_open_by(database_path: &Path) -> Result<Vec<u32>> {
 /// Every recovery folder beside `database_path` whose receipt names it,
 /// oldest first. Unreadable folders are skipped. Reads only receipts.
 pub fn journal_recoveries(database_path: &Path) -> Vec<JournalRecoveryReceipt> {
-    let (Some(parent), Some(file_name)) = (database_path.parent(), database_path.file_name())
-    else {
-        return Vec::new();
-    };
-    let mut prefix = file_name.to_os_string();
-    prefix.push(".journal-recovery-");
-    let prefix = prefix.to_string_lossy().into_owned();
-    let Ok(entries) = fs::read_dir(parent) else {
-        return Vec::new();
-    };
-    let mut receipts: Vec<JournalRecoveryReceipt> = entries
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter_map(|entry| {
-            let folder = entry.path();
+    let mut receipts: Vec<JournalRecoveryReceipt> = recovery_folders(database_path)
+        .into_iter()
+        .filter_map(|folder| {
             read_journal_recovery_receipt(&folder)
                 .ok()
                 .filter(|receipt| {
@@ -970,62 +1336,207 @@ pub fn journal_recoveries(database_path: &Path) -> Vec<JournalRecoveryReceipt> {
     receipts
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Test-only fault: stop an undo after the journal is back but before
-    /// the database is, as a kill at that moment would.
-    pub(super) static UNDO_STOP_AFTER_JOURNAL: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
+/// This user's processes, other than this one, whose open files cannot be
+/// looked at, so that [`library_database_open_by`] cannot speak for them.
+/// Processes of other users are not counted. Those in another PID namespace
+/// are not visible at all.
+pub fn own_processes_not_inspectable() -> usize {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return 0;
+    };
+    processes
+        .flatten()
+        .filter(|process| {
+            let name = process.file_name();
+            let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+                return false;
+            };
+            pid != std::process::id()
+                && fs::read_dir(process.path().join("fd"))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+                // The folder's owner is root for a process that forbids being
+                // looked at, so the real user is read from its status.
+                && fs::read_to_string(process.path().join("status")).is_ok_and(|status| {
+                    status
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Uid:"))
+                        .and_then(|ids| ids.split_whitespace().next())
+                        .and_then(|id| id.parse::<u32>().ok())
+                        == Some(me)
+                })
+        })
+        .count()
 }
 
-/// Copies `source` to a new staging file beside `target`, checks it is
-/// `expected`, and renames it over `target`. The staging file is removed
-/// again if anything before the rename fails; `target` is only ever
-/// replaced whole.
-fn put_back(source: &Path, target: &Path, expected: &PreservedFile) -> Result<()> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| refuse("the library database path has no parent folder"))?;
-    let name = target
-        .file_name()
-        .ok_or_else(|| refuse("the library database path has no file name"))?
-        .to_string_lossy()
-        .into_owned();
-    let mut attempt = 0_u32;
-    let staged = loop {
-        let candidate = parent.join(format!(".{name}.undo-{}-{attempt}", std::process::id()));
-        if fs::symlink_metadata(&candidate).is_err() {
-            break candidate;
-        }
-        attempt += 1;
-        if attempt > 1000 {
-            return Err(refuse("could not choose a staging name beside the library"));
-        }
+/// Folders beside `database_path` with the name of a recovery of it.
+fn recovery_folders(database_path: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(file_name)) = (database_path.parent(), database_path.file_name())
+    else {
+        return Vec::new();
     };
-    let copied = copy_new(source, &staged);
-    let result = match copied {
-        Ok(copy) if &copy == expected => fs::rename(&staged, target).map_err(|error| {
-            refuse(format!(
-                "could not put {} back in place: {error}",
-                target.display()
-            ))
-        }),
-        Ok(_) => Err(refuse(format!(
+    let mut prefix = file_name.to_os_string();
+    prefix.push(".journal-recovery-");
+    let prefix = prefix.to_string_lossy().into_owned();
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only free space beside the library.
+    pub(super) static TEST_FREE_SPACE: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+    /// Test-only fault: the next check of a copy ends with this error, as a
+    /// failing drive would make it.
+    pub(super) static CHECK_TROUBLE: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+    /// Test-only fault: stop an undo at this point, as a kill would.
+    pub(super) static UNDO_STOP: std::cell::Cell<Option<UndoStop>> =
+        const { std::cell::Cell::new(None) };
+    /// Test-only: what another program does to the library at that point.
+    pub(super) static UNDO_OUTSIDER: std::cell::Cell<Option<Outsider>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// When another program comes, and what it does to the library.
+#[cfg(test)]
+pub(super) type Outsider = (UndoStop, fn(&Path));
+
+/// The points at which an undo can be cut off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UndoStop {
+    /// Both files are ready; nothing is written down or replaced.
+    Staged,
+    /// Written down; nothing is replaced.
+    Recorded,
+    /// The journal is back, the database is not.
+    JournalBack,
+    /// Both are back; that is not written down yet.
+    BothBack,
+}
+
+fn undo_reached(point: UndoStop, database_path: &Path) -> Result<()> {
+    #[cfg(test)]
+    {
+        if let Some((at, outsider)) = UNDO_OUTSIDER.get()
+            && at == point
+        {
+            outsider(database_path);
+        }
+        if UNDO_STOP.get() == Some(point) {
+            return Err(refuse(format!("test fault: stopped at {point:?}")));
+        }
+    }
+    let _ = (point, database_path);
+    Ok(())
+}
+
+/// Files an undo made and still has to answer for: removed again when it
+/// ends before they are needed.
+#[derive(Default)]
+struct Unneeded {
+    files: Vec<PathBuf>,
+    folder: Option<PathBuf>,
+}
+
+impl Unneeded {
+    fn keep(&mut self) {
+        self.files.clear();
+        self.folder = None;
+    }
+}
+
+impl Drop for Unneeded {
+    fn drop(&mut self) {
+        for file in &self.files {
+            let _ = fs::remove_file(file);
+        }
+        if let Some(folder) = &self.folder {
+            let _ = fs::remove_dir(folder);
+        }
+    }
+}
+
+/// Copies `source` to `staged`, a name of its own inside the recovery folder
+/// (the same drive as the library), and checks it is `expected`. What an
+/// undo that was cut off left under that name is replaced.
+fn stage(
+    source: &Path,
+    staged: &Path,
+    expected: &PreservedFile,
+    unneeded: &mut Unneeded,
+) -> Result<()> {
+    match fs::remove_file(staged) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(refuse(format!(
+                "could not replace {}: {error}",
+                staged.display()
+            )));
+        }
+    }
+    unneeded.files.push(staged.to_path_buf());
+    if &copy_new(source, staged)? != expected {
+        return Err(refuse(format!(
             "the safety copy {} read back differently while it was being put back",
             source.display()
-        ))),
-        Err(error) => Err(error),
-    };
-    if result.is_err() {
-        // Only the staging file this call created; never the target.
-        let _ = fs::remove_file(&staged);
+        )));
     }
-    result
+    Ok(())
+}
+
+fn swap_in(staged: &Path, target: &Path) -> Result<()> {
+    fs::rename(staged, target).map_err(|error| {
+        refuse(format!(
+            "could not put {} back in place: {error}",
+            target.display()
+        ))
+    })
+}
+
+/// Refuses while any program, this one included, has the library open.
+fn require_not_open(database_path: &Path) -> Result<()> {
+    let holders = library_database_open_by(database_path)?;
+    if !journal_state::sqlite_write_lock_held(database_path)?
+        && !journal_state::own_process_holds_lock(database_path)?
+        && holders.is_empty()
+    {
+        return Ok(());
+    }
+    Err(refuse(format!(
+        "the library database is open in a running program{}. Close every EmuWiz window and \
+         process and try again. Nothing was changed.",
+        if holders.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (process {})",
+                holders
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    )))
 }
 
 /// Why Undo is refused once the library has changed since the repair.
 pub const UNDO_REFUSED_CHANGED_SINCE_REPAIR: &str = "the library has changed since the repair, so Undo would lose those changes. Nothing was \
      changed.";
+
+const CHANGED_MEANWHILE: &str = "the library changed while the undo was being made ready, so something is still using it. \
+     Nothing was changed.";
 
 /// Whether the library database is no longer the repaired copy this
 /// receipt recorded: something was saved to it after the repair. Undo of
@@ -1041,8 +1552,11 @@ pub fn changed_since_journal_recovery(
 /// preserved database and journal from `original/`, byte for byte. The
 /// library as it is now is first copied into a new folder inside the
 /// recovery folder and recorded in the receipt, so nothing is lost. The
-/// journal goes back before the database, so an interruption never leaves
-/// the interrupted database without its journal; undoing again finishes.
+/// two files are made ready first and then take their places directly after
+/// each other, the journal first: a stop in between leaves the repaired
+/// database beside the journal, which SQLite rolls back to the same repaired
+/// database. Should the interrupted database ever end up without its journal,
+/// no EmuWiz opens it ([`refuse_half_undone`]). Undoing again finishes.
 ///
 /// Afterwards EmuWiz refuses to open the library again until it is
 /// recovered (a new recovery). Refuses while any process, this one
@@ -1089,28 +1603,7 @@ pub fn undo_journal_recovery(
         ));
     }
     let journal_path = sidecar(database_path, "-journal");
-    let holders = library_database_open_by(database_path)?;
-    if journal_state::sqlite_write_lock_held(database_path)?
-        || journal_state::own_process_holds_lock(database_path)?
-        || !holders.is_empty()
-    {
-        return Err(refuse(format!(
-            "the library database is open in a running program{}. Close every EmuWiz window and \
-             process and try again. Nothing was changed.",
-            if holders.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " (process {})",
-                    holders
-                        .iter()
-                        .map(u32::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            }
-        )));
-    }
+    require_not_open(database_path)?;
     let file_name = database_path
         .file_name()
         .ok_or_else(|| refuse("the library database path has no file name"))?
@@ -1128,6 +1621,14 @@ pub fn undo_journal_recovery(
              be put back. Nothing was changed.",
         ));
     }
+    let live_stamps = || -> Result<_> {
+        let journal = match fs::symlink_metadata(&journal_path) {
+            Ok(_) => Some(stamp(&journal_path)?),
+            Err(_) => None,
+        };
+        Ok((stamp(database_path)?, journal))
+    };
+    let before = live_stamps()?;
     let live_database = hash_file(database_path)?;
     let live_journal = match journal_state::rollback_journal_state(database_path)? {
         RollbackJournalState::Absent => None,
@@ -1144,21 +1645,30 @@ pub fn undo_journal_recovery(
         }
     };
 
-    if receipt.state == JournalRecoveryState::Applied {
+    // The library as it is now is set aside, and both originals are made
+    // ready before anything is replaced.
+    let set_aside = if receipt.state == JournalRecoveryState::Applied {
+        live_database.bytes + live_journal.as_ref().map_or(0, |journal| journal.bytes)
+    } else {
+        0
+    };
+    let staged = if live_database == receipt.database {
+        receipt.journal.bytes
+    } else {
+        receipt.database.bytes + receipt.journal.bytes
+    };
+    if receipt.state == JournalRecoveryState::Applied && live_database != receipt.recovered {
+        return Err(refuse(UNDO_REFUSED_CHANGED_SINCE_REPAIR));
+    }
+    require_room(UNDO_NEEDS_ROOM, recovery_dir, set_aside + staged + RESERVE)?;
+
+    let was_applied = receipt.state == JournalRecoveryState::Applied;
+    let mut set_aside_files = Unneeded::default();
+    if was_applied {
         // Undo puts back the library as it was before the repair. Anything
         // saved since the repair (a scan, a rename, corrections) would leave
         // the library silently, so Undo is offered only while the library is
-        // still exactly the repaired copy.
-        if live_database != receipt.recovered {
-            return Err(refuse(UNDO_REFUSED_CHANGED_SINCE_REPAIR));
-        }
-        let before = (
-            stamp(database_path)?,
-            live_journal
-                .as_ref()
-                .map(|_| stamp(&journal_path))
-                .transpose()?,
-        );
+        // still exactly the repaired copy (checked above).
         let started_at = now_utc_string();
         let mut attempt = 0_u32;
         let set_aside_dir = loop {
@@ -1188,28 +1698,19 @@ pub fn undo_journal_recovery(
                 }
             }
         };
+        set_aside_files.files = vec![
+            set_aside_dir.join(&file_name),
+            set_aside_dir.join(&journal_name),
+        ];
+        set_aside_files.folder = Some(set_aside_dir.clone());
         let set_aside_database = copy_new(database_path, &set_aside_dir.join(&file_name))?;
         let set_aside_journal = live_journal
             .as_ref()
             .map(|_| copy_new(&journal_path, &set_aside_dir.join(&journal_name)))
             .transpose()?;
         sync_dir(&set_aside_dir)?;
-        let after = (
-            stamp(database_path)?,
-            live_journal
-                .as_ref()
-                .map(|_| stamp(&journal_path))
-                .transpose()?,
-        );
-        if before != after
-            || set_aside_database != live_database
-            || set_aside_journal != live_journal
-        {
-            return Err(refuse(format!(
-                "the library changed while it was being set aside in {}, so something is still \
-                 using it. Nothing was changed.",
-                set_aside_dir.display()
-            )));
+        if set_aside_database != live_database || set_aside_journal != live_journal {
+            return Err(refuse(CHANGED_MEANWHILE));
         }
         receipt.undo = Some(JournalRecoveryUndo {
             started_at,
@@ -1218,20 +1719,18 @@ pub fn undo_journal_recovery(
             changed_since_recovery: set_aside_database != receipt.recovered,
             set_aside_database,
             set_aside_journal,
+            placed_database: None,
         });
-        receipt.state = JournalRecoveryState::Undoing;
-        write_receipt(&receipt)?;
     } else {
-        // An undo that was cut off: each live file is either what it set
-        // aside or already the preserved original.
+        // An undo that was cut off: the live database is either what it set
+        // aside or already the preserved original. A journal with a live
+        // header is the preserved one (checked above); any other holds nothing.
         let undo = receipt.undo.as_ref().ok_or_else(|| {
             refuse("the recovery receipt says an undo started but has no record of it")
         })?;
         let database_known =
             live_database == undo.set_aside_database || live_database == receipt.database;
-        let journal_known = live_journal == undo.set_aside_journal
-            || live_journal.as_ref() == Some(&receipt.journal);
-        if !database_known || !journal_known {
+        if !database_known {
             return Err(refuse(
                 "the library is neither what the interrupted undo set aside nor the safety copy, \
                  so something else changed it. Nothing was changed.",
@@ -1239,21 +1738,81 @@ pub fn undo_journal_recovery(
         }
     }
 
-    if live_journal.as_ref() != Some(&receipt.journal) {
-        put_back(&original_journal, &journal_path, &receipt.journal)?;
-        // Make the restored journal durable before the database is replaced:
-        // a power cut between the two renames must never leave the old
-        // database's replacement on disk without its journal.
-        if let Some(parent) = journal_path.parent() {
-            sync_dir(parent)?;
+    let mut staged_files = Unneeded::default();
+    let staged_journal = recovery_dir.join("undo-ready-journal");
+    let staged_database = recovery_dir.join("undo-ready-database");
+    let journal_missing = live_journal.as_ref() != Some(&receipt.journal);
+    let database_missing = live_database != receipt.database;
+    if journal_missing {
+        stage(
+            &original_journal,
+            &staged_journal,
+            &receipt.journal,
+            &mut staged_files,
+        )?;
+    }
+    if database_missing {
+        stage(
+            &original_database,
+            &staged_database,
+            &receipt.database,
+            &mut staged_files,
+        )?;
+    }
+    undo_reached(UndoStop::Staged, database_path)?;
+    // Making them ready took a while: nobody may have come to the library.
+    if live_stamps()? != before {
+        return Err(refuse(CHANGED_MEANWHILE));
+    }
+    require_not_open(database_path)?;
+    let placed = stamp(if database_missing {
+        &staged_database
+    } else {
+        database_path
+    })?;
+    let applied_receipt = was_applied.then(|| JournalRecoveryReceipt {
+        undo: None,
+        ..receipt.clone()
+    });
+    if let Some(undo) = receipt.undo.as_mut() {
+        undo.placed_database = Some(placed.into());
+    }
+    receipt.state = JournalRecoveryState::Undoing;
+    write_receipt(&receipt)?;
+    if let Err(error) = require_not_open(database_path) {
+        // Nothing is replaced yet, so the undo has not started after all.
+        if let Some(applied) = applied_receipt
+            && let Err(unwritten) = write_receipt(&applied)
+        {
+            set_aside_files.keep();
+            return Err(unwritten);
         }
+        return Err(error);
     }
-    #[cfg(test)]
-    if UNDO_STOP_AFTER_JOURNAL.with(std::cell::Cell::get) {
-        return Err(refuse("test fault: stopped after the journal was put back"));
+    set_aside_files.keep();
+    undo_reached(UndoStop::Recorded, database_path)?;
+    if journal_missing {
+        swap_in(&staged_journal, &journal_path)?;
     }
-    if live_database != receipt.database {
-        put_back(&original_database, database_path, &receipt.database)?;
+    undo_reached(UndoStop::JournalBack, database_path)?;
+    if database_missing {
+        swap_in(&staged_database, database_path)?;
+    }
+    undo_reached(UndoStop::BothBack, database_path)?;
+    // A program that opened the library between those two steps has rolled
+    // the journal back on the file that is gone now, and removed it.
+    if !matches!(
+        journal_state::rollback_journal_state(database_path)?,
+        RollbackJournalState::LiveHeader { .. }
+    ) && PlacedFile::from(stamp(database_path)?) == PlacedFile::from(placed)
+    {
+        stage(
+            &original_journal,
+            &staged_journal,
+            &receipt.journal,
+            &mut staged_files,
+        )?;
+        swap_in(&staged_journal, &journal_path)?;
     }
     if let Some(parent) = database_path.parent() {
         sync_dir(parent)?;
