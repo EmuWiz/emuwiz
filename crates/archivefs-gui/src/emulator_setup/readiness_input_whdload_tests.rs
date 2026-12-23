@@ -135,7 +135,18 @@ impl Game {
             freshness_for: &|_, _| archivefs_core::launch::EvidenceFreshness::Current,
             member_path: &|_| None,
             is_scummvm_folder: &|_| false,
-            loose_ref: &|_| Checked::Known(None),
+            // Asked as Blue asks it, with the kind the library has for the file.
+            loose_ref: &|path| {
+                let lha = path.extension().is_some_and(|end| end == "lha");
+                media_checks::loose_content(
+                    if lha {
+                        archivefs_core::ArchiveKind::Lha
+                    } else {
+                        archivefs_core::ArchiveKind::DirectGameImage
+                    },
+                    path,
+                )
+            },
             is_arcade_set_directory: &|_| false,
             platform_hint: &|_| Some("Amiga".into()),
             platform_source: &|_| None,
