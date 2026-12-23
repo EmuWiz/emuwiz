@@ -3783,17 +3783,19 @@ fn an_outer_archive_rollback_restores_the_original_path_and_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let roms = dir.path().join("roms");
     std::fs::create_dir_all(&roms).unwrap();
-    let source = roms.join("bad_old_name.7z");
-    // A real ZIP written under a `.7z` name is fine here: rollback only
-    // cares about path/identity, never archive-format internals.
+    let source = roms.join("bad_old_name.zip");
+    // Rollback only cares about path/identity, never archive-format
+    // internals. (A 7z or RAR is never renamed forward any more; its old
+    // journals still roll back through this same code, which never asks the
+    // name policy.)
     let (original_bytes, original_members) = write_real_zip(&source);
     let journal = dir.path().join("journal");
     std::fs::create_dir_all(&journal).unwrap();
 
     let proposals = vec![outer_archive_proposal(
         source.to_str().unwrap(),
-        "bad_old_name.7z",
-        "Golden Axe (Europe).7z",
+        "bad_old_name.zip",
+        "Golden Axe (Europe).zip",
     )];
     let plan = plan(proposals, 1, &roms);
     let cancel = no_cancel();
@@ -3807,14 +3809,14 @@ fn an_outer_archive_rollback_restores_the_original_path_and_bytes() {
     )
     .unwrap();
     let mut tx = outcome.transaction;
-    assert!(roms.join("Golden Axe (Europe).7z").exists());
+    assert!(roms.join("Golden Axe (Europe).zip").exists());
 
     let rollback = rollback_transaction(&mut tx, &journal, &cancel).unwrap();
 
     assert_eq!(rollback.result, RollbackResult::FullyRolledBack);
     assert_eq!(rollback.transaction.state, TransactionState::RolledBack);
     assert!(source.exists(), "the original path is restored");
-    assert!(!roms.join("Golden Axe (Europe).7z").exists());
+    assert!(!roms.join("Golden Axe (Europe).zip").exists());
     assert_eq!(
         std::fs::read(&source).unwrap(),
         original_bytes,
@@ -5145,4 +5147,57 @@ fn a_real_rename_and_its_undo_carry_favourites_and_collections_with_the_game() {
         db.save_journalled_collection_moves(&journal).unwrap().moved,
         0
     );
+}
+
+#[test]
+fn a_7z_and_a_rar_are_never_renamed_but_the_zip_of_the_same_batch_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let roms = dir.path().join("roms");
+    std::fs::create_dir_all(&roms).unwrap();
+    let zip = roms.join("old.zip");
+    write_real_zip(&zip);
+    let seven = roms.join("old.7z");
+    std::fs::write(&seven, b"7z bytes").unwrap();
+    let rar = roms.join("old.rar");
+    std::fs::write(&rar, b"rar bytes").unwrap();
+    // A name that lies: the content says 7z.
+    let disguised = roms.join("disguised.zip");
+    std::fs::write(&disguised, b"7z\xBC\xAF\x27\x1C and more").unwrap();
+    let proposals = vec![
+        outer_archive_proposal(zip.to_str().unwrap(), "old.zip", "Game (World).zip"),
+        outer_archive_proposal(seven.to_str().unwrap(), "old.7z", "Game (World).7z"),
+        outer_archive_proposal(rar.to_str().unwrap(), "old.rar", "Game (World).rar"),
+        outer_archive_proposal(
+            disguised.to_str().unwrap(),
+            "disguised.zip",
+            "Other (World).zip",
+        ),
+    ];
+    let plan = plan(proposals, 1, &roms);
+    let approved = approved_of(&[&zip, &seven, &rar, &disguised]);
+    let (tx, kept) = build_transaction_reporting_kept(&plan, &approved, 1).unwrap();
+    assert_eq!(tx.entries.len(), 1, "only the ZIP is renamed");
+    assert_eq!(tx.entries[0].original_basename, "old.zip");
+    assert_eq!(kept.len(), 3, "{kept:?}");
+}
+
+#[test]
+fn a_batch_of_only_7z_and_rar_renames_nothing_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let roms = dir.path().join("roms");
+    std::fs::create_dir_all(&roms).unwrap();
+    let seven = roms.join("old.7z");
+    std::fs::write(&seven, b"7z bytes").unwrap();
+    let plan = plan(
+        vec![outer_archive_proposal(
+            seven.to_str().unwrap(),
+            "old.7z",
+            "Game (World).7z",
+        )],
+        1,
+        &roms,
+    );
+    let error = build_transaction(&plan, &approved_of(&[&seven]), 1).unwrap_err();
+    assert_eq!(error, ApplyError::NameKept(vec![seven.clone()]));
+    assert!(seven.exists());
 }

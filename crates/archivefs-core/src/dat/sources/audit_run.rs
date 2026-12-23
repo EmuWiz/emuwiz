@@ -4707,7 +4707,7 @@ game (
     }
 
     #[test]
-    fn one_member_7z_exact_match_produces_a_safe_outer_rename() {
+    fn one_member_7z_exact_match_is_shown_but_the_file_keeps_its_name() {
         let dir = tempfile::tempdir().unwrap();
         let dat_path = dir.path().join("one.dat");
         let archive = dir.path().join("random.7z");
@@ -4723,10 +4723,9 @@ game (
             &AtomicBool::new(false),
         )
         .unwrap();
-        assert_eq!(
-            plan.proposals[0].proposed_basename.as_deref(),
-            Some("Canonical Game.7z")
-        );
+        // Owner decision (26 Nov 2026): a 7z keeps its file name.
+        assert_eq!(plan.proposals[0].proposed_basename, None);
+        assert!(!plan.proposals[0].actionable);
     }
 
     #[test]

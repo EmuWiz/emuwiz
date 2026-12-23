@@ -347,6 +347,10 @@ pub struct PreviewControl {
 pub const IN_COLLECTION_ARCHIVE: &str =
     "Inside a collection archive that EmuWiz keeps read-only, so its file name can't be changed";
 
+/// Why a 7z or RAR file is not renamed: its file name stays, its title can change.
+pub const KEEPS_ITS_NAME_ROW: &str =
+    "Title only, the file keeps its name (7z and RAR archives keep the file name they have)";
+
 /// One game's row in a rename by rule: what it is now, what the rule would
 /// make it, and the reviewed one-game rename (or why there is none).
 #[derive(Debug, Clone)]
@@ -625,6 +629,12 @@ fn preview_by_rule_streaming_inner(
                 if control.is_some_and(|c| c.collection_mounts.covers(&game.path)) =>
             {
                 (Some(candidate), Err(IN_COLLECTION_ARCHIVE.into()))
+            }
+            Ok(Some(candidate))
+                if crate::dat::rename_policy::name_policy_by_name(&game.path)
+                    == crate::dat::rename_policy::NamePolicy::KeepsItsName =>
+            {
+                (Some(candidate), Err(KEEPS_ITS_NAME_ROW.into()))
             }
             Ok(Some(candidate)) => {
                 let file_only = || {

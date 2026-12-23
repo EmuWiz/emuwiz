@@ -345,6 +345,15 @@ pub fn build_organisation_transaction_cancellable(
         if entry.destination_path.as_os_str().is_empty() {
             continue;
         }
+        // Forward renames only (never undo or recovery): an old preview or a
+        // saved approval renames no 7z or RAR, by name or by content. The
+        // other files of the batch go through.
+        if entry.destination_path.file_name() != entry.source_path.file_name()
+            && crate::dat::rename_policy::name_policy(&entry.source_path)
+                == crate::dat::rename_policy::NamePolicy::KeepsItsName
+        {
+            continue;
+        }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(BUILD_CANCELLED.into());
         }

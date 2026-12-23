@@ -401,6 +401,14 @@ fn derive_proposal(
         }
     }
 
+    if state == ProposalState::Suggested
+        && let Some(why) =
+            crate::dat::rename_policy::keeps_its_name_by_name(Path::new(&entry.local_path))
+    {
+        state = ProposalState::Unsupported;
+        blockers.push(why.to_string());
+    }
+
     if state == ProposalState::Suggested {
         if ambiguity_reason.is_some() {
             state = ProposalState::Ambiguous;
@@ -623,6 +631,15 @@ fn derive_outer_archive_proposals(
             SourceObjectKind::RegularFile => {}
         }
 
+        if state == ProposalState::Suggested
+            && let Some(why) =
+                crate::dat::rename_policy::keeps_its_name_by_name(&archive.archive_path)
+        {
+            // A 7z or RAR keeps its file name (owner decision 26 Nov 2026);
+            // the row stays visible and counted, but is never a rename.
+            state = ProposalState::Unsupported;
+            blockers.push(why.to_string());
+        }
         if state == ProposalState::Suggested {
             match derive_outer_archive_basename(&resolution.identity.game_name, current_basename) {
                 DeriveOutcome::Ok(derived) => {
@@ -747,6 +764,15 @@ fn derive_combined_archive_proposals(
                 state = ProposalState::Unsupported;
                 blockers.push("the source archive is a broken symlink".to_string());
             }
+        }
+        if state == ProposalState::Suggested
+            && let Some(why) =
+                crate::dat::rename_policy::keeps_its_name_by_name(&archive.archive_path)
+        {
+            // A 7z or RAR keeps its file name (owner decision 26 Nov 2026);
+            // the row stays visible and counted, but is never a rename.
+            state = ProposalState::Unsupported;
+            blockers.push(why.to_string());
         }
         if state == ProposalState::Suggested {
             match derive_outer_archive_basename(&identity.game_name, current_basename) {
@@ -2423,7 +2449,7 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_one_set_7z_produces_a_correct_outer_rename_proposal() {
+    fn a_complete_one_set_7z_is_shown_but_never_renamed() {
         let dir = temp();
         let archive = write(dir.path(), "old.7z");
         let mut out = outcome(dir.path(), Vec::new(), Vec::new(), None, false);
@@ -2446,10 +2472,15 @@ mod tests {
         assert_eq!(plan.proposals.len(), 1);
         let proposal = &plan.proposals[0];
         assert!(proposal.is_outer_archive);
-        assert_eq!(proposal.state, ProposalState::Suggested);
-        assert_eq!(
-            proposal.proposed_basename.as_deref(),
-            Some("Golden Axe (Europe).7z")
+        // Owner decision (26 Nov 2026): a 7z keeps its file name.
+        assert_eq!(proposal.state, ProposalState::Unsupported);
+        assert!(!proposal.actionable);
+        assert_eq!(proposal.proposed_basename, None);
+        assert!(
+            proposal
+                .blockers
+                .iter()
+                .any(|b| b.contains("keep the file name"))
         );
     }
 

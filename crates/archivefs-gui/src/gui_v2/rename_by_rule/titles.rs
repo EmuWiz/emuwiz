@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use archivefs_core::dat::archive_mounts::ArchiveMounts;
 use archivefs_core::dat::rom_organisation::name_sources::{
-    CandidateName, CandidateStatus, IN_COLLECTION_ARCHIVE, NO_VERIFIED_NAME, RuleRow,
-    agreed_candidate,
+    CandidateName, CandidateStatus, IN_COLLECTION_ARCHIVE, KEEPS_ITS_NAME_ROW, NO_VERIFIED_NAME,
+    RuleRow, agreed_candidate,
 };
 use archivefs_core::library_titles::{
     TitleApplied, TitleOrigin, TitleReceipt, TitleRequest, TitleState, clean_new_title,
@@ -43,13 +43,37 @@ pub(super) fn inside_collection_archive(path: &Path) -> bool {
     guard.as_ref().is_some_and(|(_, m)| m.covers(path))
 }
 
-/// A game in a collection archive is never offered a file rename. A game
-/// still waiting for a catalogue check keeps saying so, so it can be checked.
+/// Whether the file is a 7z or RAR archive on disk: it keeps its file name
+/// (owner decision 26 Nov 2026) and only its library title can change. By
+/// name alone: no file is opened.
+pub(super) fn keeps_its_file_name(path: &Path) -> bool {
+    archivefs_core::dat::rename_policy::name_policy_by_name(path)
+        == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
+}
+
+/// Whether the row is offered a new title and never a new file name: a game
+/// read in place from a collection archive, or a 7z or RAR file.
+pub(super) fn title_only(path: &Path) -> bool {
+    inside_collection_archive(path) || keeps_its_file_name(path)
+}
+
+/// Why this row's file keeps its name, in words.
+pub(super) fn title_only_reason(path: &Path) -> &'static str {
+    if inside_collection_archive(path) {
+        IN_COLLECTION_ARCHIVE
+    } else {
+        KEEPS_ITS_NAME_ROW
+    }
+}
+
+/// A game in a collection archive, or a 7z or RAR file, is never offered a
+/// file rename. A game still waiting for a catalogue check keeps saying so,
+/// so it can be checked.
 pub(super) fn hold_back_file_rename(row: &mut RuleRow) {
-    if inside_collection_archive(&row.source)
+    if title_only(&row.source)
         && row.preview.as_ref().err().map(String::as_str) != Some(NO_VERIFIED_NAME)
     {
-        row.preview = Err(IN_COLLECTION_ARCHIVE.into());
+        row.preview = Err(title_only_reason(&row.source).into());
     }
 }
 
@@ -107,7 +131,7 @@ pub(super) fn suggestion(row: &RuleRow) -> Option<&CandidateName> {
 /// What would change for one row, if anything. A typed title wins, then the
 /// person's rule, then a verified name, then a suggestion they accepted.
 pub(super) fn new_title(row: &RuleRow, kind: RuleKind, titles: &Titles) -> Option<NewTitle> {
-    if !inside_collection_archive(&row.source) {
+    if !title_only(&row.source) {
         return None;
     }
     // A catalogue candidate carries its audit; a rule's result does not.
@@ -121,7 +145,9 @@ pub(super) fn new_title(row: &RuleRow, kind: RuleKind, titles: &Titles) -> Optio
         NewTitle::Rule(candidate.stem.clone())
     } else if let Some(candidate) = verified_name(row) {
         NewTitle::Verified(candidate.clone())
-    } else if titles.accepted.contains(&row.source) {
+    } else if titles.accepted.contains(&row.source) && inside_collection_archive(&row.source) {
+        // Never a title from a guess for a 7z or RAR file: only a verified
+        // name, or one the person typed or made with their own rule.
         NewTitle::Suggested(suggestion(row)?.clone())
     } else {
         return None;
@@ -302,8 +328,9 @@ pub(super) fn cell(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(format!(
-                            "Title: {}. {IN_COLLECTION_ARCHIVE}",
-                            row.title
+                            "Title: {}. {}",
+                            row.title,
+                            title_only_reason(&row.source)
                         ))
                         .size(page_kit::SMALL)
                         .color(blue::DIM_TEXT),

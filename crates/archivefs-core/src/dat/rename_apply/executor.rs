@@ -48,6 +48,8 @@ pub enum HardConflictMode {
 pub enum ApplyError {
     /// No proposals were both approved and actionable.
     NothingApproved,
+    /// Everything approved was a 7z or RAR archive, which keeps its file name.
+    NameKept(Vec<PathBuf>),
     /// The plan is stale (its generation no longer matches the current one).
     StalePlan { plan: u64, current: u64 },
     /// The plan was generated with different (or unknown) classification
@@ -91,6 +93,12 @@ impl std::fmt::Display for ApplyError {
             Self::NothingApproved => {
                 write!(f, "no approved, actionable proposals were selected")
             }
+            Self::NameKept(paths) => write!(
+                f,
+                "{} 7z or RAR archive(s) keep their file name, so nothing was renamed: {}",
+                paths.len(),
+                crate::dat::rename_policy::KEEPS_ITS_NAME_WHY
+            ),
             Self::StalePlan { plan, current } => write!(
                 f,
                 "the plan is stale (generation {plan}, current {current}); run a fresh audit"
@@ -165,6 +173,17 @@ pub fn build_transaction(
     approved_paths: &BTreeSet<String>,
     current_generation: u64,
 ) -> Result<RenameTransaction, ApplyError> {
+    build_transaction_reporting_kept(plan, approved_paths, current_generation)
+        .map(|(transaction, _)| transaction)
+}
+
+/// [`build_transaction`], also returning the approved 7z and RAR archives
+/// whose names are kept (they are not in the transaction).
+pub fn build_transaction_reporting_kept(
+    plan: &RenamePlan,
+    approved_paths: &BTreeSet<String>,
+    current_generation: u64,
+) -> Result<(RenameTransaction, Vec<PathBuf>), ApplyError> {
     validate_classifier_version(Some(&plan.classifier_version))?;
     if plan.generation != current_generation {
         return Err(ApplyError::StalePlan {
@@ -175,6 +194,7 @@ pub fn build_transaction(
     let BuiltEntries {
         entries,
         changed_since_audit,
+        name_kept,
     } = build_transaction_entries(plan, approved_paths);
     if !changed_since_audit.is_empty() {
         // Refuse the whole batch: the reviewed plan no longer describes the
@@ -183,6 +203,9 @@ pub fn build_transaction(
         return Err(ApplyError::SourceChangedSinceAudit(changed_since_audit));
     }
     if entries.is_empty() {
+        if !name_kept.is_empty() {
+            return Err(ApplyError::NameKept(name_kept));
+        }
         return Err(ApplyError::NothingApproved);
     }
     let transaction_id = new_transaction_id(crate::dat::sources::now_unix());
@@ -204,7 +227,7 @@ pub fn build_transaction(
         super::exact_resume::build_envelope(plan, approved_paths, &transaction, created_at_unix);
     super::exact_resume::store_envelope(&mut transaction, envelope);
     super::exact_resume::set_state(&mut transaction, super::model::ExactResumeState::Pending);
-    Ok(transaction)
+    Ok((transaction, name_kept))
 }
 
 /// Why an approved source no longer matches its audit evidence.
@@ -306,6 +329,11 @@ pub struct BuiltEntries {
     /// audit evidence of the *unchanged* files is untouched by the refusal:
     /// a fresh audit reuses their cached hashes and hashes only these.
     pub changed_since_audit: Vec<ChangedSource>,
+    /// Approved proposals for a 7z or RAR archive (by name or by content):
+    /// never renamed, whatever an old preview or a saved approval says. The
+    /// other files of the batch go through; these are reported as "name kept"
+    /// (owner decision 26 Nov 2026, [`crate::dat::rename_policy`]).
+    pub name_kept: Vec<PathBuf>,
 }
 
 /// Builds the transaction entries for the approved, actionable proposals of a
@@ -335,6 +363,13 @@ pub fn build_transaction_entries(
         let Some(parent) = proposal.source_path.parent() else {
             continue;
         };
+        // Forward renames only: undo and recovery never come through here.
+        if crate::dat::rename_policy::name_policy(&proposal.source_path)
+            == crate::dat::rename_policy::NamePolicy::KeepsItsName
+        {
+            built.name_kept.push(proposal.source_path.clone());
+            continue;
+        }
         if let Some(audited) = proposal.audited_fingerprint.as_ref() {
             let current =
                 crate::identity_source::hashing::FileFingerprint::observe(&proposal.source_path);

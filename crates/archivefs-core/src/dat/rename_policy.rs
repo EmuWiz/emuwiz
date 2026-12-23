@@ -1,0 +1,175 @@
+//! Which files may get another file name.
+//!
+//! Owner decision (26 November 2026, restated 23 December 2026): a ZIP may take
+//! a verified catalogue name; a 7z or RAR archive keeps the file name it has,
+//! and only the title the library shows may change. The decision is made here,
+//! once, and every route that renames a game file asks it: the single-game
+//! rename (typed names too), Bulk Rename, Rename by rule, the DAT plans and
+//! the Organise planner. It is asked while previewing AND again when a
+//! transaction is built, so an old preview or a saved approval renames no 7z or
+//! RAR after an update.
+//!
+//! Only the forward direction asks. Undo, crash recovery and reading a journal
+//! never do: a 7z or RAR renamed by an earlier version can always be undone.
+//!
+//! Nothing here renames, opens or changes a file; it reads at most the first
+//! few bytes, so a file whose content is 7z or RAR is recognised even under a
+//! different extension.
+
+use std::io::Read;
+use std::path::Path;
+
+/// 7z signature (`7z\xBC\xAF\x27\x1C`).
+const SEVEN_ZIP_MAGIC: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
+/// RAR signature, both generations (`Rar!\x1A\x07`).
+const RAR_MAGIC: [u8; 6] = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07];
+
+/// The plain-English reason shown where a row is "title only".
+pub const KEEPS_ITS_NAME: &str = "Title only, the file keeps its name";
+
+/// Why a 7z or RAR file does not get another name, for a message beside it.
+pub const KEEPS_ITS_NAME_WHY: &str =
+    "7z and RAR archives keep the file name they have; only the title EmuWiz shows can change";
+
+/// How a file's name may be treated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamePolicy {
+    /// The file may get another name (a ZIP, a loose file, anything not a 7z or RAR).
+    MayRename,
+    /// A 7z or RAR archive, or a part of one: the name stays; the title may change.
+    KeepsItsName,
+}
+
+/// Whether `name` (a file name, no folder) is a 7z or RAR archive, or one part of
+/// a split one, by its name alone: `.7z`, `.rar`, `.7z.001`, `.part1.rar`, `.r00`.
+#[must_use]
+pub fn name_says_7z_or_rar(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some((stem, extension)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    match extension {
+        "7z" | "rar" => true,
+        // `.7z.001`, `.7z.002`, ...
+        digits if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+            stem.ends_with(".7z")
+        }
+        // `.r00`, `.r01`, ... the old RAR volume names.
+        volume if volume.len() == 3 && volume.starts_with('r') => {
+            volume[1..].bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+/// Whether the first bytes of the file at `path` are a 7z or RAR signature.
+/// `false` when the file cannot be read: the name alone then decides.
+fn content_says_7z_or_rar(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0_u8; 6];
+    if file.read_exact(&mut head).is_err() {
+        return false;
+    }
+    head == SEVEN_ZIP_MAGIC || head == RAR_MAGIC
+}
+
+/// The question a preview asks: by the file name alone. No file is opened, so
+/// no sleeping drive is woken for a library of many thousands of rows.
+#[must_use]
+pub fn name_policy_by_name(path: &Path) -> NamePolicy {
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(name_says_7z_or_rar)
+    {
+        NamePolicy::KeepsItsName
+    } else {
+        NamePolicy::MayRename
+    }
+}
+
+/// [`name_policy_by_name`] as the words a refusal carries.
+#[must_use]
+pub fn keeps_its_name_by_name(path: &Path) -> Option<&'static str> {
+    (name_policy_by_name(path) == NamePolicy::KeepsItsName).then_some(KEEPS_ITS_NAME_WHY)
+}
+
+/// The question Apply asks, on a worker: by the name, and by the first bytes
+/// where the file can be read, so a 7z or RAR under another extension is
+/// recognised too.
+#[must_use]
+pub fn name_policy(path: &Path) -> NamePolicy {
+    let by_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(name_says_7z_or_rar);
+    if by_name || content_says_7z_or_rar(path) {
+        NamePolicy::KeepsItsName
+    } else {
+        NamePolicy::MayRename
+    }
+}
+
+/// [`name_policy`] as the words a refusal carries, `None` when the file may be renamed.
+#[must_use]
+pub fn keeps_its_name(path: &Path) -> Option<&'static str> {
+    (name_policy(path) == NamePolicy::KeepsItsName).then_some(KEEPS_ITS_NAME_WHY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_of_7z_and_rar_and_their_parts_keep_their_name() {
+        for name in [
+            "Game.7z",
+            "Game.RAR",
+            "Game.rar",
+            "Game.part1.rar",
+            "Game.part01.RAR",
+            "Game.r00",
+            "Game.R17",
+            "Game.7z.001",
+            "Game.7z.012",
+        ] {
+            assert!(name_says_7z_or_rar(name), "{name}");
+        }
+        for name in [
+            "Game.zip", "Game.ZIP", "Game.z01", "Game.nes", "Game.chd", "Game.iso", "Game.001",
+            "Game.r0", "Game.rom", "Game",
+        ] {
+            assert!(!name_says_7z_or_rar(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn content_decides_when_the_name_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let sevenz = dir.path().join("Game.bin");
+        std::fs::write(&sevenz, [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 0]).unwrap();
+        let rar = dir.path().join("Other.dat");
+        std::fs::write(&rar, b"Rar!\x1A\x07\x01\x00....").unwrap();
+        let zip = dir.path().join("Zipped.bin");
+        std::fs::write(&zip, b"PK\x03\x04....").unwrap();
+        let rom = dir.path().join("Plain.nes");
+        std::fs::write(&rom, b"NES\x1A....").unwrap();
+        assert_eq!(name_policy(&sevenz), NamePolicy::KeepsItsName);
+        assert_eq!(name_policy(&rar), NamePolicy::KeepsItsName);
+        assert_eq!(name_policy(&zip), NamePolicy::MayRename);
+        assert_eq!(name_policy(&rom), NamePolicy::MayRename);
+        // A file that does not exist: the name alone decides.
+        assert_eq!(
+            name_policy(&dir.path().join("Gone.7z")),
+            NamePolicy::KeepsItsName
+        );
+        assert_eq!(
+            name_policy(&dir.path().join("Gone.zip")),
+            NamePolicy::MayRename
+        );
+        assert!(keeps_its_name(&rar).is_some());
+        assert!(keeps_its_name(&zip).is_none());
+    }
+}

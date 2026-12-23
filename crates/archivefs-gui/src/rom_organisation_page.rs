@@ -2636,6 +2636,24 @@ pub(crate) fn choose_name(
     source: &Path,
 ) -> NameChoice {
     use archivefs_core::VerifiedDatName as V;
+    // Owner decision (26 Nov 2026, restored 23 Dec 2026): a 7z or RAR archive
+    // keeps the file name it has, whatever the catalogue or RomM say; only its
+    // library title can change (as a title only, from a verified name).
+    // Decided by name alone: no file is opened while previewing.
+    if archivefs_core::dat::rename_policy::name_policy_by_name(source)
+        == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
+    {
+        return NameChoice {
+            name: None,
+            source: NameSource::Original,
+            note: Some(format!(
+                "{}: {}",
+                archivefs_core::dat::rename_policy::KEEPS_ITS_NAME,
+                archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY
+            )),
+            skipped_archive: true,
+        };
+    }
     let extension = |p: &Path| {
         p.extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
