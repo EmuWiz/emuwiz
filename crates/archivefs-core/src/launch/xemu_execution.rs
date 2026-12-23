@@ -767,6 +767,27 @@ pub fn xemu_everything_found(roots: &XemuProfileDiscoveryRoots) -> (Vec<PathBuf>
     let programs = crate::emulator_install_choice::without_choice(|| {
         crate::patch_manager::xemu_programs_found(&open)
     });
+    // AppImages under other names (xemu-0.8.5-x86_64.AppImage) in the same
+    // home folders: for counting and offering only, so the Flatpak is never
+    // taken silently beside one.
+    let mut programs = programs;
+    for directory in [
+        "Applications",
+        ".local/bin",
+        ".local/share/applications",
+        "AppImages",
+        "bin",
+    ] {
+        let Ok(entries) = fs::read_dir(roots.home.join(directory)) else {
+            continue;
+        };
+        for entry in entries.flatten().take(512) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("xemu") && name.ends_with(".AppImage") {
+                programs.push(entry.path());
+            }
+        }
+    }
     // Only programs that may be run count (a fresh download without the
     // right to run does not make a question), each real file once even when
     // reached through a link.
@@ -986,7 +1007,15 @@ pub fn decide_xemu_from(facts: &XemuFacts) -> XemuDecision {
             None => cannot(chosen_problem_words(facts.chosen_problem.as_ref())),
         };
     }
-    // 4. The remembered setup beats the older program setting.
+    // 4. The older program setting: only that program, even beside a
+    // remembered setup of another drive (the owner's xemu-kvm).
+    if facts.older_setting {
+        return match facts.chosen_setups.first() {
+            Some(one) => start(one),
+            None => cannot(chosen_problem_words(facts.chosen_problem.as_ref())),
+        };
+    }
+    // 5. The remembered setup (below the older program setting).
     if let Some(id) = &facts.remembered {
         return match facts.setups.iter().find(|one| &one.profile_id == id) {
             Some(one) => start(one),
@@ -999,13 +1028,6 @@ pub fn decide_xemu_from(facts: &XemuFacts) -> XemuDecision {
                 "the xemu you chose to use cannot be started; choose again in Emulator Setup"
                     .into(),
             ),
-        };
-    }
-    // 5. The older program setting: only that program.
-    if facts.older_setting {
-        return match facts.chosen_setups.first() {
-            Some(one) => start(one),
-            None => cannot(chosen_problem_words(facts.chosen_problem.as_ref())),
         };
     }
     // 6. Nothing chosen: the only xemu there is, else ask.
@@ -1469,7 +1491,8 @@ mod decision_table_tests {
             decide_xemu_from(&gone),
             XemuDecision::CannotStart { .. }
         ));
-        // The remembered setup beats the older setting.
+        // The owner's setup, Flatpak remembered: the older setting (xemu-kvm)
+        // still wins over a remembered setup of another drive.
         let remembered = XemuFacts {
             older_setting: true,
             remembered: Some("flatpak".into()),
@@ -1480,8 +1503,8 @@ mod decision_table_tests {
         assert_eq!(
             decide_xemu_from(&remembered),
             XemuDecision::Start {
-                profile_id: "flatpak".into(),
-                program: "/usr/bin/flatpak".into()
+                profile_id: "native".into(),
+                program: "/home/p/Applications/xemu-kvm".into()
             }
         );
         // A remembered folder that two programs could start: asked.
@@ -1717,6 +1740,40 @@ mod decision_table_tests {
         });
         let (_, _others) = cannot(&d);
         drop(b);
+
+        // Owner's setup, Flatpak remembered: the older setting (xemu-kvm)
+        // starts, never the remembered Flatpak with its other drive.
+        let (b, _) = decide(&Machine {
+            programs: vec!["Applications/xemu-kvm"],
+            native_settings: true,
+            flatpak: true,
+            older: Some("Applications/xemu-kvm"),
+            ..Machine::default()
+        });
+        let flatpak_id = discover_xemu_profiles(&b.roots)
+            .profiles
+            .into_iter()
+            .find(|p| {
+                p.installation_type == crate::patch_manager::XemuInstallationType::FlatpakUser
+            })
+            .expect("the Flatpak setup")
+            .profile_id;
+        let d = decide_xemu(
+            &b.roots,
+            XemuDecisionInputs {
+                choice_profile: None,
+                remembered: Some(&flatpak_id),
+            },
+        );
+        assert!(started(&d).ends_with("Applications/xemu-kvm"), "{d:?}");
+
+        // An AppImage under another name beside the Flatpak: asked, never silent.
+        let (_, d) = decide(&Machine {
+            programs: vec!["Applications/xemu-0.8.5-x86_64.AppImage"],
+            flatpak: true,
+            ..Machine::default()
+        });
+        assert!(asked(&d).contains("xemu-0.8.5-x86_64.AppImage"));
 
         // Play once beats everything saved: this one, for this start.
         let (b, _) = decide(&Machine {

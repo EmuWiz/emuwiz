@@ -284,7 +284,7 @@ pub(crate) fn xemu_once_offer(
         let LaunchTarget::Standalone { adapter_id, .. } = &candidate.target else {
             return None;
         };
-        if adapter_id != "xemu" {
+        if *adapter_id != "xemu" {
             return None;
         }
         candidate
