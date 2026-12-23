@@ -14,6 +14,12 @@ struct Window {
     rows: usize,
     offset: f32,
     label: &'static str,
+    /// What a search leaves of the rows.
+    found: fn(usize) -> bool,
+    /// A row that is opened and higher than the window.
+    opened: Option<usize>,
+    /// Another button follows the list; with the focus it counts as `rows`.
+    below: bool,
 }
 
 impl Window {
@@ -24,6 +30,9 @@ impl Window {
             rows,
             offset: 0.0,
             label: "row",
+            found: |_| true,
+            opened: None,
+            below: false,
         }
     }
 
@@ -43,15 +52,23 @@ impl Window {
                 let area = egui::ScrollArea::vertical()
                     .vertical_scroll_offset(self.offset)
                     .show(ui, |ui| {
-                        for number in 0..self.rows {
-                            row(ui, self.rows, number, |ui| {
+                        let rows: Vec<_> =
+                            (0..self.rows).filter(|row| (self.found)(*row)).collect();
+                        for &number in &rows {
+                            row(ui, rows.len(), number, |ui| {
                                 shown.drawn.push(number);
                                 if ui.button("Open").has_focus() {
                                     shown.focus = Some(number);
                                 }
                                 ui.label(self.label);
+                                if self.opened == Some(number) {
+                                    ui.add_space(900.0);
+                                }
                                 add(ui, number);
                             });
+                        }
+                        if self.below && ui.button("Below").has_focus() {
+                            shown.focus = Some(self.rows);
                         }
                     });
                 shown.length = area.content_size.y;
@@ -64,22 +81,35 @@ impl Window {
         self.draw(Vec::new(), |_, _| {})
     }
 
-    /// The row with the focus after the key was pressed.
-    fn tab(&self, shift: bool) -> Option<usize> {
-        let modifiers = if shift {
-            egui::Modifiers::SHIFT
-        } else {
-            egui::Modifiers::NONE
-        };
-        let press = |pressed| egui::Event::Key {
-            key: egui::Key::Tab,
+    fn press(key: egui::Key, shift: bool, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
             physical_key: None,
             pressed,
             repeat: false,
-            modifiers,
-        };
-        self.draw(vec![press(true)], |_, _| {});
-        self.draw(vec![press(false)], |_, _| {}).focus
+            modifiers: if shift {
+                egui::Modifiers::SHIFT
+            } else {
+                egui::Modifiers::NONE
+            },
+        }
+    }
+
+    /// The row with the focus after the key was pressed.
+    fn tab(&self, shift: bool) -> Option<usize> {
+        let tab = |pressed| Self::press(egui::Key::Tab, shift, pressed);
+        self.draw(vec![tab(true)], |_, _| {});
+        self.draw(vec![tab(false)], |_, _| {}).focus
+    }
+
+    /// The same when it is pressed again in every picture, as a held key or a
+    /// controller does when the pictures are slow.
+    fn held(&self, key: egui::Key, shift: bool, times: usize) -> Option<usize> {
+        for _ in 0..times {
+            self.draw(vec![Self::press(key, shift, true)], |_, _| {});
+        }
+        self.frame();
+        self.frame().focus
     }
 }
 
@@ -124,6 +154,75 @@ fn the_keyboard_goes_on_past_the_edge_of_the_view_both_ways() {
     }
     window.offset = length / 2.0;
     assert_eq!(window.tab(true), Some(38));
+}
+
+#[test]
+fn a_held_key_goes_row_by_row_out_of_view() {
+    use egui::Key::{ArrowDown, ArrowUp, Tab};
+    let mut window = Window::new(3000);
+    window.frame();
+    let length = window.frame().length;
+    for _ in 0..41 {
+        window.tab(false);
+    }
+    window.offset = length / 2.0;
+    assert_eq!(window.frame().focus, Some(40));
+    assert_eq!(window.held(Tab, true, 5), Some(35));
+    assert_eq!(window.held(ArrowUp, false, 5), Some(30));
+    assert_eq!(window.held(Tab, false, 5), Some(35));
+    assert_eq!(window.held(ArrowDown, false, 5), Some(40));
+}
+
+#[test]
+fn the_keyboard_comes_back_into_the_list_from_below() {
+    let mut window = Window::new(3000);
+    window.below = true;
+    window.frame();
+    window.frame();
+    // Nothing has the focus: backwards begins at the end of the page.
+    assert_eq!(window.tab(true), Some(3000));
+    assert_eq!(window.tab(true), Some(2999));
+    assert_eq!(window.tab(true), Some(2998));
+    assert_eq!(window.tab(false), Some(2999));
+    assert_eq!(window.tab(false), Some(3000));
+    assert_eq!(window.held(egui::Key::Tab, true, 4), Some(2996));
+}
+
+#[test]
+fn the_keyboard_goes_on_after_an_opened_row_higher_than_the_window() {
+    let mut window = Window::new(3000);
+    window.opened = Some(10);
+    window.frame();
+    window.frame();
+    for number in 0..=12 {
+        assert_eq!(window.tab(false), Some(number));
+    }
+    for number in (8..12).rev() {
+        assert_eq!(window.tab(true), Some(number));
+    }
+}
+
+#[test]
+fn a_search_keeps_the_focus_on_a_row_it_leaves_and_starts_anew_otherwise() {
+    let mut window = Window::new(3000);
+    window.frame();
+    let length = window.frame().length;
+    for _ in 0..41 {
+        window.tab(false);
+    }
+    window.offset = length / 4.0;
+    window.found = |row| row % 2 == 0;
+    window.frame();
+    assert_eq!(window.frame().focus, Some(40));
+    assert_eq!(window.tab(false), Some(42));
+    assert_eq!(window.tab(true), Some(40));
+    assert_eq!(window.tab(true), Some(38));
+
+    // The search takes the row away, so nothing has the focus.
+    window.found = |row| row % 2 == 1;
+    window.frame();
+    assert_eq!(window.frame().focus, None);
+    assert_eq!(window.tab(false), Some(1));
 }
 
 #[test]
