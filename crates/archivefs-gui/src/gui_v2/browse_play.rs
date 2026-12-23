@@ -2368,7 +2368,10 @@ impl App {
 
     /// Title and system, and which copy this is when another shares the title:
     /// favourites belong to one copy, not to a title.
-    fn game_hover(&self, game: &Game) -> String {
+    /// The card's tip: only what the card does not already show. The title
+    /// and system are readable on it, so the tip appears only to tell two
+    /// copies of one title apart.
+    fn game_hover(&self, game: &Game) -> Option<String> {
         let copy = self
             .library
             .has_title_twin(game.archive.id)
@@ -2380,10 +2383,7 @@ impl App {
                 )
             })
             .flatten();
-        match copy {
-            Some(copy) => format!("{}\n{}\n{copy}", game.title, game.platform),
-            None => format!("{}\n{}", game.title, game.platform),
-        }
+        copy.map(|copy| format!("{}\n{}\n{copy}", game.title, game.platform))
     }
 
     /// A whole-card button: picture, two-line title, and "system · status".
@@ -2474,9 +2474,11 @@ impl App {
                 self.note_focused_star(badge, id);
             }
             Self::paint_selection_mark(ui, rect, in_set);
-            let response = response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(self.game_hover(game));
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let response = match self.game_hover(game) {
+                Some(tip) => response.on_hover_text(tip),
+                None => response,
+            };
             self.rename_game_menu(&response, id);
             if self.batch_selecting {
                 let mark = if self.batch_selection.contains(id) {
@@ -2599,9 +2601,11 @@ impl App {
                 self.note_focused_star(star, id);
             }
             Self::paint_selection_mark(ui, rect, in_set);
-            let response = response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(self.game_hover(game));
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let response = match self.game_hover(game) {
+                Some(tip) => response.on_hover_text(tip),
+                None => response,
+            };
             self.rename_game_menu(&response, id);
             if self.batch_selecting {
                 let mark = if self.batch_selection.contains(id) {
@@ -3222,11 +3226,11 @@ pub(super) fn retired_note(library: &super::library::Library) -> Option<(String,
     };
     Some((
         format!(
-            "{} older records not listed (their library location was removed).",
+            "{} older records not listed",
             thousands(library.retired.len())
         ),
         format!(
-            "Kept in the database, not deleted. {} have a file with the same name in your library that could not be confirmed as the same game; {} were not found in your library.",
+            "Their library location was removed. Kept in the database, not deleted. {} have a file with the same name in your library that could not be confirmed as the same game; {} were not found in your library.",
             thousands(count(Retirement::UnresolvedCopies)),
             thousands(count(Retirement::NotFoundAnywhere))
         ),
