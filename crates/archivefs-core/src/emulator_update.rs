@@ -53,6 +53,10 @@ pub struct AvailableVersion {
     pub source: UpdateMetadataSource,
     pub provenance: String,
     pub checked_unix_seconds: u64,
+    /// The SHA-256 of every file the release publishes (lower case), so a
+    /// program of unknown version can be told to be exactly that release.
+    #[serde(default)]
+    pub asset_digests: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -494,7 +498,7 @@ pub fn plan_staged_update(
         // The same decision the Update Centre row shows: one function, so the
         // page never offers what the plan refuses.
         UpdateExecutionEligibility::UnsupportedInstallType
-    } else if installation.version.is_none() {
+    } else if installation.version.is_none() && update.status != UpdateStatus::UpdateAvailable {
         UpdateExecutionEligibility::VersionUnknown
     } else if update.status != UpdateStatus::UpdateAvailable
         || update.available_version.as_deref() != Some(artifact.version.as_str())
@@ -2042,6 +2046,18 @@ impl OfficialMetadataProvider {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
+            asset_digests: json
+                .get("assets")
+                .and_then(|v| v.as_array())
+                .map(|assets| {
+                    assets
+                        .iter()
+                        .filter_map(|a| a.get("digest").and_then(|d| d.as_str()))
+                        .filter_map(|d| d.strip_prefix("sha256:"))
+                        .map(str::to_ascii_lowercase)
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 }
@@ -2133,6 +2149,7 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
                     source: UpdateMetadataSource::PackageMetadata,
                     provenance: format!("apt-cache policy {}{note}", owner.package),
                     checked_unix_seconds: now,
+                    asset_digests: Vec::new(),
                 })
             }
             InstallationType::Flatpak => {
@@ -2171,6 +2188,7 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
                     source: UpdateMetadataSource::FlatpakMetadata,
                     provenance: format!("flatpak remote-info {app_id}{note}"),
                     checked_unix_seconds: now,
+                    asset_digests: Vec::new(),
                 })
             }
             _ => self.latest(installation.emulator, channel),
@@ -2404,6 +2422,44 @@ pub fn compare_versions(installed: &str, available: &str) -> Option<std::cmp::Or
     }
 }
 
+/// Whether an installation of unknown version is byte for byte one of the
+/// files the newest release publishes: `Some(true)`/`Some(false)` when the
+/// release published digests and the file could be hashed, else `None`.
+/// Hashing is remembered by size, time and inode, so a large file is read once.
+fn unknown_version_matches_release(
+    installation: &EmulatorInstallation,
+    digests: &[String],
+) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    static MEMO: std::sync::Mutex<Option<std::collections::HashMap<(u64, u64, u64, i64), String>>> =
+        std::sync::Mutex::new(None);
+    if digests.is_empty() {
+        return None;
+    }
+    let meta = fs::metadata(&installation.executable_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let key = (meta.dev(), meta.ino(), meta.len(), meta.mtime());
+    let known = MEMO
+        .lock()
+        .ok()
+        .and_then(|memo| memo.as_ref().and_then(|m| m.get(&key).cloned()));
+    let hash = match known {
+        Some(hash) => hash,
+        None => {
+            let mut file = File::open(&installation.executable_path).ok()?;
+            let hash = hash_reader(&mut file).ok()?;
+            if let Ok(mut memo) = MEMO.lock() {
+                memo.get_or_insert_with(Default::default)
+                    .insert(key, hash.clone());
+            }
+            hash
+        }
+    };
+    Some(digests.iter().any(|d| d.eq_ignore_ascii_case(&hash)))
+}
+
 pub fn compare_installation(
     installation: &EmulatorInstallation,
     latest: Result<AvailableVersion, MetadataError>,
@@ -2428,14 +2484,34 @@ pub fn compare_installation(
                     Some("The available metadata describes a different release channel.".into()),
                 )
             } else if installation.version.is_none() {
-                (
-                    Some(metadata.version),
-                    channel,
-                    metadata.source,
-                    metadata.provenance,
-                    UpdateStatus::VersionUnknown,
-                    Some("Installed version is unknown, so no comparison was made.".into()),
-                )
+                // The file's own SHA-256 against what the release publishes: equal
+                // is certain without starting the program.
+                match unknown_version_matches_release(installation, &metadata.asset_digests) {
+                    Some(true) => (
+                        Some(metadata.version),
+                        channel,
+                        metadata.source,
+                        metadata.provenance,
+                        UpdateStatus::UpToDate,
+                        Some("The file is exactly the newest official release (its SHA-256 matches the published one).".into()),
+                    ),
+                    Some(false) => (
+                        Some(metadata.version),
+                        channel,
+                        metadata.source,
+                        metadata.provenance,
+                        UpdateStatus::UpdateAvailable,
+                        Some("The installed version is unknown: this file is not the newest official release, so it may be older. Updating keeps it and Undo puts it back.".into()),
+                    ),
+                    None => (
+                        Some(metadata.version),
+                        channel,
+                        metadata.source,
+                        metadata.provenance,
+                        UpdateStatus::VersionUnknown,
+                        Some("Installed version is unknown, so no comparison was made.".into()),
+                    ),
+                }
             } else if let Some(ordering) = if metadata.source
                 == UpdateMetadataSource::PackageMetadata
                 && installation.installation_type == InstallationType::SystemPackage
@@ -2720,8 +2796,42 @@ mod tests {
             source: UpdateMetadataSource::OfficialReleaseApi,
             provenance: "fixture".into(),
             checked_unix_seconds: 1,
+            asset_digests: Vec::new(),
         }
     }
+    #[test]
+    fn an_unknown_version_is_judged_by_the_files_own_sha256_against_the_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut item = existing_appimage(dir.path(), "Cemu.AppImage");
+        item.version = None;
+        let own = hash_file(&item.executable_path).unwrap();
+        let mut latest = metadata("2.6", BuildChannel::Stable);
+        // Nothing published to compare with: the version stays unknown.
+        assert_eq!(
+            compare_installation(&item, Ok(latest.clone())).status,
+            UpdateStatus::VersionUnknown
+        );
+        // The file is exactly the newest release.
+        latest.asset_digests = vec!["0".repeat(64), own.to_ascii_uppercase()];
+        let same = compare_installation(&item, Ok(latest.clone()));
+        assert_eq!(same.status, UpdateStatus::UpToDate);
+        assert_eq!(same.available_version.as_deref(), Some("2.6"));
+        // A different file: offered, saying the version is unknown.
+        latest.asset_digests = vec!["1".repeat(64)];
+        let other = compare_installation(&item, Ok(latest));
+        assert_eq!(other.status, UpdateStatus::UpdateAvailable);
+        assert!(other.warning.unwrap().contains("unknown"));
+        // And the plan for it is allowed (the update is proven different).
+        let mut update = update_result(&item);
+        update.installed_version = None;
+        let plan = plan_staged_update(&item, &update, artifact(NEW), QuiescenceEvidence::Stopped);
+        assert_eq!(plan.eligibility, UpdateExecutionEligibility::Ready);
+        // Without that proof an unknown version is still not updated.
+        update.status = UpdateStatus::VersionUnknown;
+        let plan = plan_staged_update(&item, &update, artifact(NEW), QuiescenceEvidence::Stopped);
+        assert_eq!(plan.eligibility, UpdateExecutionEligibility::VersionUnknown);
+    }
+
     #[test]
     fn a_github_asset_redirect_is_followed_only_to_github_download_hosts() {
         let start = "https://github.com/o/r/releases/download/v1/a.AppImage";
