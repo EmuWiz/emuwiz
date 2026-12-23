@@ -431,3 +431,63 @@ fn the_same_number_of_games_with_a_new_folder_is_still_looked_at() {
         crate::database::FOLDER_NAME_AUTO_SOURCE
     );
 }
+
+#[test]
+fn one_undo_takes_back_every_run_since_the_last_undo() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
+    auto(&mut lib).unwrap();
+    lib.game("c64/Pac.d64", Some(("Commodore 64", "folder_alias")));
+    auto(&mut lib).unwrap();
+    // The button says how many it takes back: both runs.
+    assert_eq!(undoable(&lib.db_path), 2);
+    undo(&mut lib.db, &lib.db_path, &lib.store).unwrap();
+    assert_eq!(lib.system_of("amiga/Ants.adf"), folder_alias("Amiga"));
+    assert_eq!(lib.system_of("c64/Pac.d64"), folder_alias("Commodore 64"));
+    assert_eq!(undoable(&lib.db_path), 0);
+}
+
+#[test]
+fn an_automatic_rule_for_a_folder_in_the_persons_file_is_not_read() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
+    auto(&mut lib).unwrap();
+    let folder = lib.root.join("amiga");
+    // The person confirms the same folder; an older version rewrites the
+    // file without the separate automatic file knowing.
+    folders::confirm(&mut lib.db, &lib.store, &[(folder.clone(), "Amiga".into())]).unwrap();
+    let auto_file = lib.store.with_file_name(folders::AUTO_FILE_NAME);
+    std::fs::write(
+        &auto_file,
+        format!(
+            "{{\"version\":1,\"rules\":[{{\"folder\":{},\"platform\":\"Amiga\",\"binding\":null,\"confirmed_at_unix\":0}}]}}",
+            serde_json::to_string(&folder).unwrap()
+        ),
+    )
+    .unwrap();
+    let rules = folders::load(&lib.store).unwrap();
+    assert_eq!(rules.rules.len(), 1);
+    assert!(!rules.rules[0].by_name, "the person's rule wins");
+}
+
+#[test]
+fn a_folder_whose_drive_was_away_is_looked_at_again() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
+    let away = lib.root.join("amiga");
+    let hidden = lib.root.join("amiga-away");
+    std::fs::rename(&away, &hidden).unwrap();
+    assert_eq!(auto(&mut lib), None);
+    std::fs::rename(&hidden, &away).unwrap();
+    // Nothing else changed in the library: the earlier look must not have
+    // been recorded as done.
+    assert_eq!(auto(&mut lib).unwrap().folders, 1);
+}
+
+#[test]
+fn a_name_that_cannot_be_kept_is_left_out_and_not_silently_dropped() {
+    use std::os::unix::ffi::OsStrExt;
+    let bad = Path::new(std::ffi::OsStr::from_bytes(b"/games/amiga\xff"));
+    assert!(!can_keep_a_rule_for(bad));
+    assert!(can_keep_a_rule_for(Path::new("/games/amiga")));
+}

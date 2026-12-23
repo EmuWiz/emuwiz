@@ -167,6 +167,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         reconcile: Default::default(),
         folder_systems: Default::default(),
         folder_names_running: false,
+        folder_names_reload: false,
         library_folders: Default::default(),
         identify_games: Default::default(),
         verification: None,

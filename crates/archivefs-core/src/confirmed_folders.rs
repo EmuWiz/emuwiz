@@ -84,10 +84,18 @@ fn auto_path(store: &Path) -> PathBuf {
 pub fn load(store: &Path) -> crate::Result<Rules> {
     let mut rules = load_file(store)?;
     let auto = load_file(&auto_path(store))?;
-    rules.rules.extend(auto.rules.into_iter().map(|mut rule| {
-        rule.by_name = true;
-        rule
-    }));
+    // A folder in the person's file is theirs: an automatic rule for it (left
+    // by going back to an older version and returning) is not read.
+    let persons: Vec<PathBuf> = rules.rules.iter().map(|rule| rule.folder.clone()).collect();
+    rules.rules.extend(
+        auto.rules
+            .into_iter()
+            .filter(|rule| !persons.contains(&rule.folder))
+            .map(|mut rule| {
+                rule.by_name = true;
+                rule
+            }),
+    );
     Ok(rules)
 }
 

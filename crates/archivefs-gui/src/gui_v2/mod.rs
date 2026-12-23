@@ -781,6 +781,8 @@ pub(super) struct App {
     folder_systems: confirmed_folders_page::State,
     /// The look at folder names is running now.
     folder_names_running: bool,
+    /// The look changed something: the library is read again, quietly.
+    folder_names_reload: bool,
     library_folders: library_folders_page::State,
     identify_games: identify_games_page::State,
     multi: media_sets::MultiDiscState,
@@ -971,6 +973,7 @@ impl App {
             reconcile: Default::default(),
             folder_systems: Default::default(),
             folder_names_running: false,
+            folder_names_reload: false,
             library_folders: Default::default(),
             identify_games: Default::default(),
             multi: Default::default(),
@@ -1383,6 +1386,19 @@ impl App {
             && !self.reviewing_library_results()
         {
             self.catalogue_verdicts_seen = verdicts;
+            self.quiet_reload = true;
+            return true;
+        }
+        false
+    }
+
+    /// The look at folder names changed something: read the library again
+    /// the same quiet way as for later catalogue verdicts (the list stays
+    /// where the person left it), and not while a review would be lost.
+    fn take_folder_names_reload(&mut self) -> bool {
+        if self.folder_names_reload && self.load_job.is_none() && !self.reviewing_library_results()
+        {
+            self.folder_names_reload = false;
             self.quiet_reload = true;
             return true;
         }
@@ -3629,7 +3645,7 @@ impl App {
                                         self.folder_systems.loaded = false;
                                         // Shown at once: the library is read
                                         // again quietly.
-                                        self.library_reload_wanted = true;
+                                        self.folder_names_reload = true;
                                     }
                                     None => {
                                         self.folder_names_running = false;
@@ -4207,6 +4223,7 @@ impl eframe::App for App {
             }
         }
         reload_library |= self.take_later_catalogue_verdicts();
+        reload_library |= self.take_folder_names_reload();
         let reload_library = optical_patch_apply::take_reload_request(ui.ctx()) || reload_library;
         if self.library_reload_due(reload_library) {
             self.load(false);

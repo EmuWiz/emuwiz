@@ -174,7 +174,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             let back = archivefs_core::folder_redetect::undo(&mut database, database_path, &store)
                 .map_err(|error| error.to_string())?;
             Some(format!(
-                "Taken back for {back} game{}. They have no system again. Your game files were not changed.",
+                "Taken back for {back} game{}. Each has the system it had before (none, if it had none). Your game files were not changed.",
                 plural(back)
             ))
         }
@@ -362,11 +362,24 @@ fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
     }
     match redetect::confirm_named_folders(&mut database, database_path, store) {
         Ok(Some(done)) => parts.push(format!(
-            "{} folder{} named for their system ({} game{}) were set from their names.",
+            "{} folder{} named for their system ({} game{}) were set from their names.{}",
             done.folders,
             plural(done.folders),
             done.games,
-            plural(done.games)
+            plural(done.games),
+            if done.left_out.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " {} left out because EmuWiz cannot keep a rule for its name: {}.",
+                    done.left_out.len(),
+                    done.left_out
+                        .iter()
+                        .map(|folder| folder_name(folder))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
         )),
         Ok(None) => {}
         Err(error) => log::warn!("confirming folders named for their system failed: {error}"),
@@ -959,7 +972,7 @@ impl App {
                         if ui
                             .add_enabled(
                                 !busy,
-                                egui::Button::new(if rule.by_name { "Change" } else { "Undo" }),
+                                egui::Button::new(if rule.by_name { "Remove" } else { "Undo" }),
                             )
                             .on_hover_text("Removes this confirmation. Each game gets back the system EmuWiz had before; a system you chose for one game stays.")
                             .clicked()
@@ -1225,13 +1238,13 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
     if state.names_undoable > 0 {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!(
-                "{} game{} took the system their folder name gives at the last look.",
+                "{} game{} took the system their folder name gives since the last Undo.",
                 state.names_undoable,
                 plural(state.names_undoable)
             ));
             if ui
                 .add_enabled(!busy, egui::Button::new("Undo"))
-                .on_hover_text("Puts those games back as they were. Nothing is renamed or moved.")
+                .on_hover_text("Puts all of those games back as they were, and takes back the folders EmuWiz confirmed from their names. A folder or game you set yourself stays. Nothing is renamed or moved.")
                 .clicked()
             {
                 action = Some(FolderAction::UndoFolderNames);

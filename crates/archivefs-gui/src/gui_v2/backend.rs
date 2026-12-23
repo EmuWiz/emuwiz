@@ -1600,10 +1600,12 @@ pub(super) fn execute(
             super::confirmed_folders_page::run(&path, &action).map(Payload::FolderSystems)
         }
         Command::LookAtFolderNames => {
-            let path = default_database_path().map_err(|error| error.to_string())?;
-            Ok(Payload::FolderNamesLooked(
-                super::confirmed_folders_page::look_at_folder_names(&path),
-            ))
+            // Never an error: the look is done quietly, and the window must
+            // learn that it ended either way.
+            let note = default_database_path()
+                .ok()
+                .and_then(|path| super::confirmed_folders_page::look_at_folder_names(&path));
+            Ok(Payload::FolderNamesLooked(note))
         }
         Command::LibraryFolders { action } => {
             super::library_folders_page::run(&action).map(Payload::LibraryFolders)

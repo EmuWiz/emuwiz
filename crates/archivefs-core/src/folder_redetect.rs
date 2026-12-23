@@ -201,19 +201,16 @@ pub fn look_again_if_due(
     };
     record.table = version;
     // One Undo: the newest look that changed something.
-    if !done.is_empty() {
-        record.last = Batch {
-            items: done
-                .into_iter()
-                .map(|(archive_id, platform, before)| Item {
-                    archive_id,
-                    platform,
-                    before,
-                })
-                .collect(),
-            ..Batch::default()
-        };
-    }
+    // The one Undo takes back everything set since the last Undo, so earlier
+    // runs are added to, never replaced.
+    record
+        .last
+        .items
+        .extend(done.into_iter().map(|(archive_id, platform, before)| Item {
+            archive_id,
+            platform,
+            before,
+        }));
     save(&path, &record)?;
     Ok(Some(looked))
 }
@@ -228,6 +225,15 @@ const NEVER_BY_NAME: &[&str] = &["Xbox", "Xbox360", "PC"];
 pub struct AutoConfirmed {
     pub folders: usize,
     pub games: usize,
+    /// Folders left out because EmuWiz cannot keep a rule for them (a name it
+    /// cannot store); they stay as questions.
+    pub left_out: Vec<PathBuf>,
+}
+
+/// Whether a rule for `folder` can be kept: its name is text and its storage
+/// can be recognised again.
+fn can_keep_a_rule_for(folder: &Path) -> bool {
+    folder.to_str().is_some()
 }
 
 /// Confirms, once each, the folders whose own name is the system's name
@@ -249,6 +255,10 @@ pub fn confirm_named_folders(
         return Ok(None);
     }
     let mut wanted: Vec<(PathBuf, String)> = Vec::new();
+    let mut left_out: Vec<PathBuf> = Vec::new();
+    // A folder that was only skipped because its drive is away is looked at
+    // again; the record is not marked done then.
+    let mut away = false;
     for candidate in folders::preview(database, store)? {
         let named_by_itself = candidate
             .folder
@@ -265,16 +275,25 @@ pub fn confirm_named_folders(
             || candidate.replaced > 0
             || NEVER_BY_NAME.contains(&candidate.platform.as_str())
             || candidate.already_confirmed
-            || !candidate.reachable()
             || record.auto_seen.contains(&candidate.folder)
             || above_names_another(&candidate.folder, &candidate.platform)
         {
             continue;
         }
+        if !candidate.reachable() {
+            away = true;
+            continue;
+        }
+        if !can_keep_a_rule_for(&candidate.folder) {
+            left_out.push(candidate.folder);
+            continue;
+        }
         wanted.push((candidate.folder, candidate.platform));
     }
+    if !away {
+        record.confirmed_for.clone_from(&version);
+    }
     if wanted.is_empty() {
-        record.confirmed_for = version;
         save(&path, &record)?;
         return Ok(None);
     }
@@ -288,7 +307,6 @@ pub fn confirm_named_folders(
         .into_iter()
         .filter(|(folder, _)| !applied.inactive.iter().any(|(away, _)| away == folder))
         .collect();
-    record.confirmed_for = version;
     record
         .auto_seen
         .extend(done.iter().map(|(folder, _)| folder.clone()));
@@ -299,9 +317,10 @@ pub fn confirm_named_folders(
     let result = AutoConfirmed {
         folders: done.len(),
         games: applied.confirmed,
+        left_out,
     };
-    record.last.folders = done;
-    record.last.folder_games = applied.confirmed;
+    record.last.folders.extend(done);
+    record.last.folder_games += applied.confirmed;
     save(&path, &record)?;
     Ok(Some(result))
 }
