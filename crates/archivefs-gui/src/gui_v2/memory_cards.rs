@@ -1064,12 +1064,16 @@ fn tile_art(
     icon_pictures: &mut super::save_icon::SaveIcons,
 ) {
     use super::artwork::Picture;
-    const CARD: f32 = 96.0;
+    // The drawing fills about 60-80 % of its picture file (glow and margin),
+    // so the file is drawn at 130 px for a card about 96 px high; the glow
+    // may run a little under the text.
+    const CARD: f32 = 130.0;
+    const ROW: f32 = 104.0;
     const PIC: f32 = 44.0;
     const GAP: f32 = 6.0;
     let (look, covers) = (facts.look, facts.covers);
     let (row, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), CARD), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::hover());
     let icons = &facts.icons[..facts.icons.len().min(SAVE_PICTURES)];
     let mut pictures = Vec::new();
     if let Some(artwork) = artwork
@@ -1099,7 +1103,10 @@ fn tile_art(
         GAP + PIC * 2.0 + 4.0
     };
     let left = row.center().x - (CARD + beside) / 2.0;
-    let card = egui::Rect::from_min_size(egui::pos2(left, row.top()), egui::Vec2::splat(CARD));
+    let card = egui::Rect::from_min_size(
+        egui::pos2(left, row.center().y - CARD / 2.0),
+        egui::Vec2::splat(CARD),
+    );
     let tint = if facts.quiet {
         egui::Color32::from_white_alpha(110)
     } else {
@@ -1114,7 +1121,7 @@ fn tile_art(
         egui::Rect::from_min_size(
             egui::pos2(
                 left + CARD + GAP + column * (PIC + 4.0),
-                row.top() + 2.0 + line * (PIC + 4.0),
+                row.top() + 3.0 + line * (PIC + 4.0),
             ),
             egui::Vec2::splat(PIC),
         )
