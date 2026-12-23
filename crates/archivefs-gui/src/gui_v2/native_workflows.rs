@@ -686,6 +686,19 @@ pub(super) fn play_source_from(
     }
 }
 
+/// The catalogues the status asks a system for, with the systems they name.
+/// `None` before catalogues and games are counted.
+fn needs_system(
+    status: &archivefs_core::dat::workflow_status::WorkflowStatus,
+) -> Option<BTreeMap<String, Vec<String>>> {
+    (status.catalogues.is_some() && status.games.is_some()).then(|| {
+        let choices = status.systems_to_choose();
+        let ids = choices.iter();
+        ids.map(|one| (one.id.clone(), one.systems.clone()))
+            .collect()
+    })
+}
+
 impl NativeWorkflows {
     /// After [`Self::note_catalogue_row`]: what this game's current verified
     /// catalogue match says its system is, when `verified` (the caller's own
@@ -3724,6 +3737,11 @@ impl NativeWorkflows {
         self.app.ensure_dat_sources_page_loaded().ok()?;
         let page = self.app.sources_ui.dat_sources_page.as_mut()?;
         let status = page.workflow_status(identification);
+        let list = &mut self.app.sources_ui.dat_sources_ui;
+        if list.local_source_status == crate::dat_sources_page::LocalDatStatusFilter::NeedsSystem {
+            // While it counts anew, the list stays.
+            list.needs_system = needs_system(&status).or(list.needs_system.take());
+        }
         let ui_state = &mut self.status_ui;
         let ask = if details {
             crate::workflow_status_view::show_details(ui, &status, ui_state)
@@ -3746,7 +3764,13 @@ impl NativeWorkflows {
             }
             Ask::Step(step) => {
                 let done = page.take_status_step(step);
-                if matches!(step, Step::ChooseSystems | Step::ShowUnused) {
+                if *step == Step::ChooseSystems {
+                    let list = &mut self.app.sources_ui.dat_sources_ui;
+                    list.needs_system = needs_system(&status);
+                    list.show_needs_system();
+                    self.open_dat_details = true;
+                }
+                if *step == Step::ShowUnused {
                     let list = &mut self.app.sources_ui.dat_sources_ui;
                     list.local_source_query.clear();
                     list.local_source_status =

@@ -183,7 +183,7 @@ pub struct GameCounts {
     pub waiting: usize,
     /// Why those wait.
     pub why_waiting: WhyWaiting,
-    /// Old places a file has left.
+    /// Old places a file has left; not part of `games`.
     pub moved: usize,
     /// Checked since EmuWiz was opened, and how many of those are verified,
     /// also when they were before.
@@ -209,7 +209,9 @@ impl GameCounts {
         let all = &counts.all;
         let wait = |why| all.waiting.get(&why).copied().unwrap_or(0);
         Self {
-            games: all.current_games,
+            // An old place of a file is no game: it would be in the total and
+            // in none of the parts shown beside it.
+            games: all.current_games.saturating_sub(all.file_moved),
             verified: all.verified,
             checked_without_match: all.arcade_sets_checked
                 + all.checked_no_match
@@ -346,6 +348,10 @@ pub enum Step {
         name: String,
     },
     ChooseSystems,
+    /// Set the system each of these names for certain.
+    SetSystems {
+        ids: Vec<String>,
+    },
     ChooseMatches,
     /// Switch these catalogues of the list on again.
     SwitchOn {
@@ -381,7 +387,9 @@ impl Step {
             Self::RetryDownloads => "Try the downloads again".into(),
             Self::ShowCatalogueProblems => "Show and repair them".into(),
             Self::FindFile { .. } => "Find the file".into(),
-            Self::ChooseSystems => "Choose the system".into(),
+            Self::ChooseSystems => "Review these lists".into(),
+            Self::SetSystems { ids } if ids.len() == 1 => "Set its system".into(),
+            Self::SetSystems { .. } => "Set their systems".into(),
             Self::ChooseMatches => "Choose the right match".into(),
             Self::SwitchOn { ids } if ids.len() == 1 => "Switch it on".into(),
             Self::SwitchOn { .. } => "Switch them on".into(),
@@ -428,6 +436,25 @@ pub struct WorkflowStatus {
     pub downloads: Downloads,
     /// What is needed first, then the offers.
     pub needs: Vec<Need>,
+}
+
+/// Why EmuWiz asks before it uses catalogues whose header names a system: said
+/// by the status and above the list it opens. `several`: one of them names more
+/// than one system.
+pub fn why_asked(number: usize, several: bool) -> String {
+    let is = match number {
+        1 => "It is not an ordinary game list",
+        _ => "They are not ordinary game lists",
+    };
+    let which = match (several, number) {
+        (false, _) => "",
+        (true, 1) => ", or names more than one system",
+        (true, _) => ", or name more than one system",
+    };
+    format!(
+        "{is} (but updates, downloads or older dumps, for example){which}, so EmuWiz asks before using {}.",
+        if number == 1 { "it" } else { "them" }
+    )
 }
 
 impl WorkflowStatus {
@@ -481,6 +508,15 @@ impl WorkflowStatus {
             downloads: facts.downloads,
             needs,
         }
+    }
+
+    /// The catalogues [`Step::ChooseSystems`] is about, for the list it opens.
+    pub fn systems_to_choose(&self) -> Vec<&SystemChoice> {
+        self.catalogues
+            .as_ref()
+            .map_or_else(Vec::new, |catalogues| {
+                for_waiting_games(&catalogues.choices, &self.systems_without_catalogue)
+            })
     }
 
     /// The one button to stand out: the first thing that is needed. `None`
@@ -675,12 +711,11 @@ impl WorkflowStatus {
 /// The systems of the library whose games wait for a catalogue, and which a
 /// catalogue without a system may be meant for. Only these are worth a
 /// question to the person.
-fn worth_a_choice<'a>(
-    catalogues: &'a CatalogueOverview,
+fn for_waiting_games<'a>(
+    catalogues: &'a [SystemChoice],
     waiting: &[SystemWithoutCatalogue],
 ) -> Vec<&'a SystemChoice> {
     catalogues
-        .choices
         .iter()
         .filter(|choice| {
             choice
@@ -739,32 +774,18 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             Step::ReadAgain,
         );
     }
-    for one in &facts.unfinished_imports {
-        let name = one.source.file_name().map_or_else(
-            || one.source.to_string_lossy(),
-            |name| name.to_string_lossy(),
-        );
-        add(
-            // One the person cancelled is settled; they can still have it.
-            one.state != AttemptState::Cancelled,
-            format!("Catalogue pack \u{201c}{name}\u{201d}: {}", one.text()),
-            Step::ImportPack {
-                source: one.source.clone(),
-                label: one.button(),
-            },
-        );
-    }
+    // First of all: one press puts thousands of catalogues to work.
     if let Some(pack) = &facts.ready_pack {
         let PackChange {
             added, newer, same, ..
         } = pack.change;
         let what = match (added, newer, same) {
             (_, 0, 0) => format!(
-                "{} not used yet.",
+                "Your TOSEC pack is not in use yet: {} waiting.",
                 counted(
                     pack.catalogues,
-                    "imported TOSEC catalogue is",
-                    "imported TOSEC catalogues are"
+                    "imported catalogue is",
+                    "imported catalogues are"
                 )
             ),
             _ => {
@@ -794,7 +815,7 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
                 } else {
                     format!("{} and {last}", parts.join(", "))
                 };
-                format!("An imported TOSEC pack is not used yet. If you use it, {all}.")
+                format!("Your TOSEC pack is not in use yet. If you use it, {all}.")
             }
         };
         add(
@@ -804,6 +825,21 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             ),
             Step::UseImported {
                 pack_id: pack.pack_id.clone(),
+            },
+        );
+    }
+    for one in &facts.unfinished_imports {
+        let name = one.source.file_name().map_or_else(
+            || one.source.to_string_lossy(),
+            |name| name.to_string_lossy(),
+        );
+        add(
+            // One the person cancelled is settled; they can still have it.
+            one.state != AttemptState::Cancelled,
+            format!("Catalogue pack \u{201c}{name}\u{201d}: {}", one.text()),
+            Step::ImportPack {
+                source: one.source.clone(),
+                label: one.button(),
             },
         );
     }
@@ -871,13 +907,38 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
                 Step::ShowCatalogueProblems,
             ),
         }
-        let choices = worth_a_choice(catalogues, &facts.systems_without_catalogue);
+        let certain = for_waiting_games(&catalogues.certain, &facts.systems_without_catalogue);
+        if !certain.is_empty() {
+            add(
+                true,
+                if certain.len() == 1 {
+                    "1 catalogue names a system whose games wait for one, but is not set to it. Until then no game is checked with it.".into()
+                } else {
+                    format!(
+                        "{} catalogues name systems whose games wait for one, but are not set to them. Until then no game is checked with them.",
+                        number(certain.len())
+                    )
+                },
+                Step::SetSystems {
+                    ids: certain.iter().map(|one| one.id.clone()).collect(),
+                },
+            );
+        }
+        let choices = for_waiting_games(&catalogues.choices, &facts.systems_without_catalogue);
         if !choices.is_empty() {
             add(
                 true,
                 format!(
-                    "{} may be for games you have, but EmuWiz cannot tell the system for certain.",
-                    counted(choices.len(), "catalogue", "catalogues")
+                    "{} not in use yet. {}",
+                    counted(
+                        choices.len(),
+                        "catalogue for games you have is",
+                        "catalogues for games you have are"
+                    ),
+                    why_asked(
+                        choices.len(),
+                        choices.iter().any(|one| one.systems.len() > 1)
+                    )
                 ),
                 Step::ChooseSystems,
             );
@@ -969,8 +1030,11 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         );
     }
     if let Some(catalogues) = &facts.catalogues {
-        let choices = worth_a_choice(catalogues, &facts.systems_without_catalogue).len();
-        let unused = catalogues.without_system.saturating_sub(choices);
+        let choices =
+            for_waiting_games(&catalogues.choices, &facts.systems_without_catalogue).len();
+        let certain =
+            for_waiting_games(&catalogues.certain, &facts.systems_without_catalogue).len();
+        let unused = catalogues.without_system.saturating_sub(choices + certain);
         if unused > 0 && facts.games.is_some() {
             add(
                 false,
@@ -1206,11 +1270,28 @@ mod tests {
             system: "GameBoy".into(),
             games: 5,
         }];
-        let status = WorkflowStatus::new(facts);
+        let status = WorkflowStatus::new(facts.clone());
         assert_eq!(status.headline, "1 thing needs you.");
         assert_eq!(status.next_step(), Some(&Step::ChooseSystems));
         assert!(status.needs.iter().any(|need| need.step == Step::ShowUnused
             && need.sentence.starts_with("279 catalogues are not needed")));
+        assert_eq!(status.systems_to_choose().len(), 1);
+
+        // One that names the system for certain is not for the person to
+        // choose, and not one the library can do without.
+        if let Some(catalogues) = &mut facts.catalogues {
+            catalogues.certain = vec![SystemChoice {
+                id: "sure".into(),
+                name: "sure".into(),
+                systems: vec!["GameBoy".into()],
+            }];
+        }
+        let status = WorkflowStatus::new(facts);
+        let ids = vec!["sure".into()];
+        assert_eq!(status.next_step(), Some(&Step::SetSystems { ids }));
+        assert_eq!(status.systems_to_choose().len(), 1);
+        assert!(status.needs.iter().any(|need| need.step == Step::ShowUnused
+            && need.sentence.starts_with("278 catalogues are not needed")));
     }
 
     #[test]
@@ -1440,10 +1521,12 @@ mod tests {
                 ..Default::default()
             },
         });
+        // It comes before anything else that needs the person.
+        facts.downloads.failed = 1;
         let status = WorkflowStatus::new(facts);
         let said = &status.needs[0].sentence;
         for part in [
-            "If you use it, up to 2,750 catalogues are added, 3 newer versions replace older ones \
+            "Your TOSEC pack is not in use yet. If you use it, up to 2,750 catalogues are added, 3 newer versions replace older ones \
              and 54 take the place of the same ones in your list.",
             "some results can change",
             "You can undo this",

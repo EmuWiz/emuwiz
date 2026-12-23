@@ -3064,6 +3064,81 @@ mod first_matching {
             assert_eq!(rows, vec![(31, "c64-arcade".into())], "{rows:?}");
         }
 
+        /// Two lists that name a game alike but for the release number: both
+        /// results are saved and the plain name is the one to rename to, in
+        /// either order and whichever list names games first.
+        #[test]
+        fn a_release_number_leaves_a_verified_game_its_plain_name() {
+            use crate::database::VerifiedDatName;
+            const PLAIN: &str = "Racer (USA)";
+            for number in ["2921", "z002"] {
+                for plain_first in [true, false] {
+                    // Which list, if any, is of the provider that names first.
+                    for primary in [None, Some("c64-adventure"), Some("c64-arcade")] {
+                        let mut c = c64();
+                        let one = |name: String, body: &str| (name, tape(body));
+                        let plain = vec![
+                            one(PLAIN.into(), "same"),
+                            one("Other (USA)".into(), "other"),
+                        ];
+                        let numbered = vec![
+                            one(format!("{number} - {PLAIN}"), "same"),
+                            one(format!("{number} - Other (Europe)"), "other"),
+                        ];
+                        let (first, second) = match plain_first {
+                            true => (plain, numbered),
+                            false => (numbered, plain),
+                        };
+                        c.dats[0].2 = first;
+                        c.dats[1].2 = second;
+                        c.dats[2].2 = vec![one("Unrelated Misc".into(), "misc")];
+                        c.dats[3].2 = vec![one("Unrelated Sports".into(), "sports")];
+                        c.write();
+                        if let Some(id) = primary {
+                            let path = c.f.dir.path().join(format!("{id}.dat"));
+                            let text = std::fs::read_to_string(&path).unwrap();
+                            std::fs::write(&path, text.replace("TOSEC", "No-Intro")).unwrap();
+                        }
+                        c.f.add(31, "racer.tap", Some(&tape("same")), Some(C64));
+                        c.f.add(32, "other.tap", Some(&tape("other")), Some(C64));
+                        c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+                        let case = format!("{number}, plain first {plain_first}, {primary:?}");
+                        let rows = |id: i64| -> Vec<String> {
+                            c.identity_rows()
+                                .into_iter()
+                                .filter(|(row, ..)| *row == id)
+                                .map(|(_, source, ..)| source)
+                                .collect()
+                        };
+                        assert_eq!(rows(31), ["c64-adventure", "c64-arcade"], "{case}");
+                        let registry = c.registry();
+                        let configured = crate::dat::configured_catalogues::configured_catalogues(
+                            inputs_for(&registry, &c.f),
+                        );
+                        let names = Database::open_read_only(&c.f.db)
+                            .unwrap()
+                            .verified_dat_names_for_archives(&[31], &configured)
+                            .unwrap();
+                        let VerifiedDatName::Usable {
+                            rom_name,
+                            game_name,
+                            ..
+                        } = &names[&31].name
+                        else {
+                            panic!("{case}: {:?}", names[&31].name);
+                        };
+                        assert_eq!(rom_name, "Racer (USA).tap", "{case}");
+                        assert_eq!(game_name, PLAIN, "{case}");
+                        // Another region stays a disagreement: the provider
+                        // that names first decides, else nobody does.
+                        let decided: Vec<String> =
+                            primary.iter().map(|id| id.to_string()).collect();
+                        assert_eq!(rows(32), decided, "{case}");
+                    }
+                }
+            }
+        }
+
         /// One file listed by two catalogues under different names: verified
         /// as the same file only when the names cannot mean different
         /// releases. Each catalogue's row keeps its own name, and the name to

@@ -1306,6 +1306,254 @@ fn every_saved_change_of_lists_asks_identification_to_look_again_once() {
     assert_eq!(signals(&page), 1, "removed");
 }
 
+/// Which of two catalogues with one name was chosen, is said; and before the
+/// count nothing claims that none needs a system.
+#[test]
+fn a_system_chosen_for_one_of_two_catalogues_with_the_same_name_says_which() {
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    for name in ["one.dat", "two.dat"] {
+        let path = fixture.write(name, LOGIQX);
+        page.apply(DatSourcesPageAction::AddFile { path });
+    }
+    let ids: Vec<_> = page.view().rows.iter().map(|row| row.id.clone()).collect();
+    for id in &ids {
+        page.draft.get_mut(id).unwrap().display_name = "Same".into();
+    }
+    let mut ui = DatSourcesPageUi {
+        local_source_status: LocalDatStatusFilter::NeedsSystem,
+        ..DatSourcesPageUi::default()
+    };
+    let output = render(&page.view(), &mut ui);
+    assert!(rendered_text_contains(&output, "still counting"));
+    assert!(!rendered_text_contains(
+        &output,
+        "No catalogue needs a system"
+    ));
+
+    let asked = ids.iter().map(|id| (id.clone(), vec!["Game Boy".into()]));
+    ui.needs_system = Some(asked.collect());
+    page.apply(DatSourcesPageAction::SetPlatform {
+        id: ids[1].clone(),
+        platform: Some("Game Boy".into()),
+    });
+    ui.system_chosen_for = Some(ids[1].clone());
+    let output = render(&page.view(), &mut ui);
+    let said = format!("\u{201c}Same\u{201d} (id {}) is used after Save", ids[1]);
+    assert!(rendered_text_contains(&output, &said));
+    let row = |id: &str| format!("Same · DAT file · id {id} · no system set yet");
+    assert!(rendered_text_contains(&output, &row(&ids[0])));
+    assert!(!rendered_text_contains(&output, &row(&ids[1])));
+}
+
+/// A page with saved catalogues that have no system, by the names of their
+/// files.
+fn page_without_systems(fixture: &Fixture, names: &[&str]) -> DatSourcesPageState {
+    let mut page = fixture.page();
+    for name in names {
+        let path = fixture.write(name, LOGIQX);
+        page.apply(DatSourcesPageAction::AddFile { path });
+    }
+    page.apply(DatSourcesPageAction::Save);
+    assert!(!page.is_dirty(), "{:?}", page.save_state);
+    page
+}
+
+fn choose(id: &str, platform: &str) -> DatSourcesPageAction {
+    DatSourcesPageAction::SetPlatform {
+        id: id.into(),
+        platform: Some(platform.into()),
+    }
+}
+
+/// No system: takes back the one that was chosen here.
+fn take_back(id: &str) -> DatSourcesPageAction {
+    DatSourcesPageAction::AssignPlatformNow {
+        id: id.into(),
+        platform: String::new(),
+    }
+}
+
+#[test]
+fn a_system_chosen_and_then_saved_is_taken_back_as_if_never_chosen() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat"]);
+    page.apply(choose("one", "Game Boy"));
+    page.apply(DatSourcesPageAction::Save);
+    // Cleared without saving and chosen again: still the first answer.
+    page.apply(DatSourcesPageAction::SetPlatform {
+        id: "one".into(),
+        platform: None,
+    });
+    page.apply(choose("one", "Game Boy"));
+    page.apply(take_back("one"));
+    assert!(!page.is_dirty());
+    let saved = fixture.page().saved.get("one").unwrap().clone();
+    assert_eq!(saved.platform, None);
+    assert!(!saved.automatic_system_declined);
+}
+
+/// Another program or a check wrote the file: nothing is overwritten, the
+/// refusal is said where the button was, and the button stays.
+#[test]
+fn a_refused_save_or_undo_says_so_beside_its_button() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat"]);
+    page.apply(DatSourcesPageAction::AssignPlatformNow {
+        id: "one".into(),
+        platform: "Game Boy".into(),
+    });
+    let mut ui = DatSourcesPageUi {
+        local_source_status: LocalDatStatusFilter::NeedsSystem,
+        needs_system: Some([("two".into(), vec!["Game Boy".into()])].into()),
+        system_chosen_for: Some("one".into()),
+        ..DatSourcesPageUi::default()
+    };
+    let mut other = fixture.page();
+    other.apply(DatSourcesPageAction::SetEnabled {
+        id: "two".into(),
+        enabled: false,
+    });
+    other.apply(DatSourcesPageAction::Save);
+    let on_disk = std::fs::read(&fixture.config_path).unwrap();
+
+    page.apply(take_back("one"));
+    let output = render(&page.view(), &mut ui);
+    assert!(rendered_text_contains(&output, "changed somewhere else"));
+    assert!(rendered_text_contains(&output, "is now used for"));
+    assert!(rendered_text_contains(&output, "Undo"), "Undo stays");
+    assert!(rendered_text_contains(&output, "Read the list again"));
+    let mut busy = page.view();
+    busy.background_busy = true;
+    let output = render(&busy, &mut ui);
+    let why = "Possible when the work on the catalogues that runs now is done.";
+    assert!(rendered_text_contains(&output, why));
+    // It has a system that is not the person's choice: nothing to take back.
+    let mut read = page.view();
+    let one = read.rows.iter_mut().find(|row| row.id == "one").unwrap();
+    one.system_by_person = false;
+    let output = render(&read, &mut ui);
+    assert!(!rendered_text_contains(&output, "is now used for"));
+
+    page.apply(choose("two", "Game Boy"));
+    page.apply(DatSourcesPageAction::Remove { id: "one".into() });
+    let output = render(&page.view(), &mut ui);
+    let waits = "2 changes wait for Save, 1 of them a removal.";
+    assert!(rendered_text_contains(&output, waits));
+    page.apply(DatSourcesPageAction::Save);
+    let output = render(&page.view(), &mut ui);
+    assert!(rendered_text_contains(&output, "Not saved: "));
+    assert!(rendered_text_contains(&output, "Read the list again"));
+    assert_eq!(std::fs::read(&fixture.config_path).unwrap(), on_disk);
+}
+
+#[test]
+fn a_refusal_is_one_sentence() {
+    for (error, said) in [
+        ("Not saving: it is busy.", "Not saved: it is busy."),
+        ("try again", "Not saved: try again."),
+    ] {
+        assert_eq!(not_saved(error), said);
+    }
+}
+
+#[test]
+fn a_catalogue_list_that_cannot_be_read_is_not_being_counted() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.config_path.parent().unwrap()).unwrap();
+    std::fs::write(&fixture.config_path, "not a list").unwrap();
+    let page = fixture.page();
+    assert!(page.view().load_error.is_some());
+    let mut ui = DatSourcesPageUi {
+        local_source_status: LocalDatStatusFilter::NeedsSystem,
+        go_to_local_source: true,
+        ..DatSourcesPageUi::default()
+    };
+    let output = render(&page.view(), &mut ui);
+    assert!(!rendered_text_contains(&output, "still counting"));
+    let said = "Your catalogue list could not be read. Nothing was changed.";
+    assert!(rendered_text_contains(&output, said));
+}
+
+/// "Save now" while new catalogues are being read: the choice is on disk, and
+/// what the check found is there too.
+#[test]
+fn a_choice_saved_while_a_check_runs_and_what_it_reads_are_both_kept() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat"]);
+    page.start_catalogue_check();
+    let deadline = Instant::now() + JOB_TIMEOUT;
+    loop {
+        page.apply(choose("one", "Game Boy"));
+        page.apply(DatSourcesPageAction::Save);
+        if !page.is_dirty() {
+            break;
+        }
+        // The check was first: that is said, and it works after reading again.
+        assert!(matches!(page.save_state, DatSaveState::Failed(_)));
+        assert!(Instant::now() < deadline, "never saved");
+        page.apply(DatSourcesPageAction::ReloadSetup);
+    }
+    while page.catalogue_check.is_some() {
+        page.poll();
+        assert!(Instant::now() < deadline, "the check did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let saved = fixture.page().saved.clone();
+    assert_eq!(
+        saved.get("one").unwrap().platform.as_deref(),
+        Some("Game Boy")
+    );
+    for id in ["one", "two"] {
+        assert!(saved.get(id).unwrap().health.current_header().is_some());
+    }
+}
+
+/// Only what is still as the button left it goes back, also after a restart;
+/// what was changed since stays and is named.
+#[test]
+fn undo_for_all_leaves_what_was_changed_since_and_names_it() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat"]);
+    // The person said no to a system for this one before.
+    page.apply(choose("two", "Game Boy"));
+    page.apply(DatSourcesPageAction::SetPlatform {
+        id: "two".into(),
+        platform: None,
+    });
+    page.apply(DatSourcesPageAction::Save);
+    let all = ["one", "two", "three"].map(|id| (id.to_string(), "Game Boy".to_string()));
+    page.apply(DatSourcesPageAction::UseSuggestedSystems(all.into()));
+    assert_eq!(page.view().suggested.undo, 3);
+    page.apply(choose("three", "N64"));
+    page.apply(DatSourcesPageAction::Save);
+
+    let mut page = fixture.page();
+    assert_eq!(page.view().suggested.undo, 2, "after a restart");
+    page.apply(DatSourcesPageAction::SetEnabled {
+        id: "one".into(),
+        enabled: false,
+    });
+    page.apply(DatSourcesPageAction::UndoSuggestedSystems);
+    let said = page.view().suggested.said.unwrap().unwrap();
+    let name = page.saved.get("three").unwrap().display_name.clone();
+    assert!(
+        said.contains(&format!("left as they are: {name}.")),
+        "{said}"
+    );
+    assert!(page.is_dirty(), "the other change still waits");
+    let saved = fixture.page().saved.clone();
+    let of = |id: &str| {
+        let entry = saved.get(id).unwrap();
+        (entry.platform.clone(), entry.automatic_system_declined)
+    };
+    assert_eq!(of("one"), (None, false));
+    assert!(saved.get("one").unwrap().enabled, "not saved with it");
+    assert_eq!(of("two"), (None, true));
+    assert_eq!(of("three"), (Some("N64".into()), false));
+    assert_eq!(fixture.page().view().suggested.undo, 0);
+}
+
 #[test]
 fn a_cleared_or_removed_list_can_be_put_back_on_the_page() {
     let fixture = Fixture::new();

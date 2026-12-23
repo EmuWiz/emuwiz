@@ -1535,7 +1535,17 @@ fn automatic_matches_set_the_certain_systems_only_and_settle() {
             .unwrap()
             .set_platform_by_person(Some("MasterSystem".into()));
     });
-    let applied = apply_automatic_matches(&setup.config).unwrap().unwrap();
+    // Switched off while the files were being looked at.
+    let before = std::fs::read(&setup.config).unwrap();
+    assert!(
+        apply_automatic_matches(&setup.config, &|| false)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(std::fs::read(&setup.config).unwrap(), before);
+    let applied = apply_automatic_matches(&setup.config, &|| true)
+        .unwrap()
+        .unwrap();
     assert_eq!(applied.applied.len(), 1);
     let after = setup.registry();
     assert_eq!(
@@ -1553,19 +1563,29 @@ fn automatic_matches_set_the_certain_systems_only_and_settle() {
     );
     // Nothing left to set: a second run writes nothing.
     let saved = std::fs::read(&setup.config).unwrap();
-    assert!(apply_automatic_matches(&setup.config).unwrap().is_none());
+    assert!(
+        apply_automatic_matches(&setup.config, &|| true)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(std::fs::read(&setup.config).unwrap(), saved);
 }
 
 #[test]
 fn an_undone_automatic_system_is_never_set_by_itself_again() {
     let setup = Setup::new(&[("gbc", "gbc.dat", "Nintendo - Game Boy Color")]);
-    apply_automatic_matches(&setup.config).unwrap().unwrap();
+    apply_automatic_matches(&setup.config, &|| true)
+        .unwrap()
+        .unwrap();
     // As after a restart: everything is read back from the settings.
     let last = last_undoable_apply(&setup.registry()).unwrap();
     undo_apply(&setup.config, &setup.revision(), &last.batch).unwrap();
     assert_eq!(platforms(&setup.registry())[0].1, None);
-    assert!(apply_automatic_matches(&setup.config).unwrap().is_none());
+    assert!(
+        apply_automatic_matches(&setup.config, &|| true)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(platforms(&setup.registry())[0].1, None);
     // The person can still apply it themselves, which takes the "no" back.
     let preview = safe_matches(&setup.registry());
@@ -1602,7 +1622,9 @@ fn a_system_the_person_cleared_is_not_set_by_itself() {
             .unwrap()
             .set_platform_by_person(None);
     });
-    apply_automatic_matches(&setup.config).unwrap().unwrap();
+    apply_automatic_matches(&setup.config, &|| true)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         platforms(&setup.registry()),
         vec![
@@ -1679,7 +1701,11 @@ fn a_catalogue_changed_since_its_check_is_not_set_by_itself() {
     std::thread::sleep(std::time::Duration::from_millis(20));
     touch(&setup.path("gbc.dat"));
     let saved = std::fs::read(&setup.config).unwrap();
-    assert!(apply_automatic_matches(&setup.config).unwrap().is_none());
+    assert!(
+        apply_automatic_matches(&setup.config, &|| true)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(std::fs::read(&setup.config).unwrap(), saved);
 }
 

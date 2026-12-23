@@ -411,7 +411,8 @@ impl DatSourcesPageState {
             || active.active_source_path.as_ref() == Some(&pack.root_path);
         let begun = match ended(&pack.pack_id) {
             Some(PackUse::Unfinished) => true,
-            _ if !self.active_in_use() => is_active && ended(&pack.pack_id).is_none(),
+            // No pack is in use, and nobody undid this one: also after a restart.
+            _ if !self.active_in_use() => ended(&pack.pack_id).is_none(),
             _ if is_active
                 || active
                     .active_since
@@ -738,6 +739,18 @@ impl DatSourcesPageState {
             }
             Step::SwitchOn { ids } => {
                 self.switch_on(ids);
+                return true;
+            }
+            Step::SetSystems { ids } => {
+                let mut certain =
+                    archivefs_core::dat::sources::recognition::safe_matches(&self.saved);
+                certain.retain(|one| ids.contains(&one.source_id));
+                self.apply(DatSourcesPageAction::ApplyRecognisedSystems { preview: certain });
+                self.status_counts.said = match &self.recognition_message {
+                    Some(Ok(said)) => Some(format!("{said} You can undo this under Details.")),
+                    Some(Err(why)) => Some(why.clone()),
+                    None => None,
+                };
                 return true;
             }
             Step::UseImported { pack_id } => {

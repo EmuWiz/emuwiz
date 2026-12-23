@@ -535,12 +535,11 @@ impl super::App {
                 super::backend::spawn_worker(move || {
                     let _ = sender.send(production_pack_check());
                 });
-                let (sender, receiver) = mpsc::channel();
-                self.dat_auto_update.catalogues = Some(receiver);
-                super::backend::spawn_worker(move || {
-                    let _ = sender.send(production_auto_catalogues());
-                });
+                self.start_auto_catalogues(production_auto_catalogues, context);
             }
+        }
+        if !cfg!(test) {
+            self.start_auto_catalogues_when_turned_on(production_auto_catalogues, context);
         }
         self.poll_pack_check();
         self.poll_pack_notes();
@@ -568,6 +567,37 @@ impl super::App {
             }
         }
         changed || entered
+    }
+
+    fn start_auto_catalogues(
+        &mut self,
+        run: impl FnOnce() -> CatalogueRun + Send + 'static,
+        context: &eframe::egui::Context,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        self.dat_auto_update.catalogues = Some(receiver);
+        let context = context.clone();
+        super::backend::spawn_worker(move || {
+            let _ = sender.send(run());
+            context.request_repaint();
+        });
+    }
+
+    /// With the switch off at the start the session's run did nothing. Turned
+    /// on, it does its work then, and not only after the next start.
+    fn start_auto_catalogues_when_turned_on(
+        &mut self,
+        run: impl FnOnce() -> CatalogueRun + Send + 'static,
+        context: &eframe::egui::Context,
+    ) {
+        if self.dat_auto_update.started
+            && self.dat_auto_update.catalogues.is_none()
+            && self
+                .catalogue_page()
+                .is_some_and(|page| page.take_automatic_turned_on())
+        {
+            self.start_auto_catalogues(run, context);
+        }
     }
 
     pub(super) fn start_dat_auto_update(
@@ -722,7 +752,9 @@ impl super::App {
             .is_none_or(|page| !page.list_changes_over())
     }
 
-    fn catalogue_page(&mut self) -> Option<&mut crate::dat_sources_page::DatSourcesPageState> {
+    pub(super) fn catalogue_page(
+        &mut self,
+    ) -> Option<&mut crate::dat_sources_page::DatSourcesPageState> {
         self.native_workflows
             .as_mut()
             .and_then(|workflows| workflows.app.sources_ui.dat_sources_page.as_mut())

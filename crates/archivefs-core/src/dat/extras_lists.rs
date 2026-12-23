@@ -69,6 +69,7 @@ pub(crate) fn extras_proposals_in(
     .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for catalogue in configured.values() {
+        super::reaudit::note_progress();
         let Some((base, _)) = split_extras_name(&catalogue.display_name) else {
             continue;
         };
