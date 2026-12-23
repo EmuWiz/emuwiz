@@ -747,12 +747,16 @@ pub(crate) fn show(
             // card below): the theme's own item spacing is switched off here,
             // because it was added on top of that gap and pushed the last
             // column past the right edge.
+            let card_spacing = ui.spacing().item_spacing.x;
             ui.spacing_mut().item_spacing.x = 0.0;
             for (index, candidate) in row.iter().enumerate() {
                 ui.allocate_ui_with_layout(
                     egui::vec2(grid.card_width, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
+                        // Inside a card the theme's spacing applies as usual
+                        // (name, badge, details); only the row had it off.
+                        ui.spacing_mut().item_spacing.x = card_spacing;
                         let focused = focused_emulator.is_some_and(|focus| {
                             focus.eq_ignore_ascii_case(candidate.name)
                                 || focus.eq_ignore_ascii_case(candidate.adapter_id)
