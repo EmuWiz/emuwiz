@@ -550,7 +550,7 @@ pub(super) fn show(
     ui.horizontal_wrapped(|ui| {
         set = widgets::action_button(
             ui,
-            &format!("Set the system for all {number}"),
+            format!("Set the system for all {number}"),
             widgets::ActionStyle::Primary,
             !view.dirty,
         )
