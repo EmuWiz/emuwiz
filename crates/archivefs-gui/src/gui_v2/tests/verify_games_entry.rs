@@ -198,6 +198,7 @@ fn an_invalidated_proof_or_re_check_guidance_is_offered_as_a_re_check() {
         reason: "Audit has no usable exact result",
         explanation: String::new(),
         action: Action::Recheck,
+        checked: None,
     };
     assert_eq!(
         Action::one_game_check(&unchecked, Some(&recheck)),

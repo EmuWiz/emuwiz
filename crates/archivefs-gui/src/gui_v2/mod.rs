@@ -1263,7 +1263,7 @@ impl App {
         // never a plain success (Night Watch S06-06).
         let loaded = format!(
             "{} games available to browse. Original game files were not changed.{}{}",
-            browse_play::thousands(library.games.len()),
+            browse_play::thousands(library.total()),
             library
                 .scan_note
                 .as_deref()
@@ -3700,6 +3700,9 @@ impl App {
                             }
                             if self.review.assign_job.is_some_and(|(job, _)| job == id) {
                                 self.review.assign_job = None;
+                                // "The check changed, look again": the page reads
+                                // the saved check again instead of showing the old one.
+                                self.review.invalidate();
                             }
                             if self.folder_systems.job == Some(id) {
                                 self.finish_folder_systems(Err(error.clone()));

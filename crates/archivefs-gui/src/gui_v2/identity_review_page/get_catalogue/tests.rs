@@ -87,6 +87,8 @@ fn a_check_that_saved_no_answer_says_why() {
             totals: Default::default(),
             weak_storage: None,
             skipped: Vec::new(),
+            other_version: None,
+            still_confirmed: false,
         }))
     };
     for (stage, said) in [
