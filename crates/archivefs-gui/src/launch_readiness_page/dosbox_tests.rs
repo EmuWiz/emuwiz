@@ -1219,6 +1219,95 @@ fn an_action_that_ends_while_another_game_is_shown_is_told_when_its_game_is_show
     assert!(texts.contains("Moved aside, not deleted."), "{texts}");
 }
 
+/// What happened to one game is not lost when something is done for another
+/// before the first is shown again.
+#[test]
+fn what_happened_to_two_games_is_told_for_each() {
+    let f = fixture(CLEAN);
+    let ctx = egui::Context::default();
+    let mut state = StandaloneLaunchState::default();
+    let second = f.game.with_file_name("Second game");
+    let third = f.game.with_file_name("Third game");
+    for folder in [&second, &third] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    state.dosbox.focus(Some(&third));
+    for (game, said) in [(&f.game, "The first one."), (&second, "The second one.")] {
+        state.dosbox.kept_job = Some(kept_changes::KeptJob::run(
+            &ctx,
+            game.clone(),
+            "Moving…",
+            move || said.into(),
+        ));
+        let texts = draw_until_done(&ctx, &mut state);
+        assert!(!texts.contains(said), "{texts}");
+    }
+    state.dosbox.focus(Some(&f.game));
+    let texts = card_texts(&ctx, &mut state);
+    assert!(texts.contains("The first one."), "{texts}");
+    assert!(!texts.contains("The second one."), "{texts}");
+    state.dosbox.focus(Some(&second));
+    let texts = card_texts(&ctx, &mut state);
+    assert!(texts.contains("The second one."), "{texts}");
+    assert!(!texts.contains("The first one."), "{texts}");
+}
+
+/// A worker that breaks off says so, and linked games can be started again.
+#[test]
+fn a_worker_that_breaks_off_does_not_hold_linked_games_back_for_good() {
+    let f = fixture(CLEAN);
+    let aliases = tempfile::tempdir().unwrap();
+    let (row, _, _) = two_rows(&f, &aliases);
+    let real_game = f.game.canonicalize().unwrap();
+    let overlays = overlays(&f);
+    let real = archivefs_core::launch::dosbox_overlay::RealFolder::inspect(&real_game).unwrap();
+    let DosBoxCheck::Ready(mut ready) = check_dosbox_game_in(
+        &real_game,
+        &dos(),
+        binding(&f),
+        DosBoxHostAccess::none(),
+        &f.bwrap_ok,
+        Ok(overlays.clone()),
+    ) else {
+        panic!("the game was refused");
+    };
+    ready.linked = Some(LinkedReady {
+        game: archivefs_core::launch::locate_linked_dosbox_game(&row)
+            .unwrap()
+            .unwrap(),
+        changes: overlays.existing(&row, &real, "other"),
+        replaced: None,
+        kept_by: KeptBy::Layer,
+        sizes: Vec::new(),
+        unfinished: Vec::new(),
+        removals: Vec::new(),
+        interrupted: None,
+    });
+    let ctx = egui::Context::default();
+    let mut state = StandaloneLaunchState::default();
+    state.dosbox.focus(Some(&row));
+    let shown = |state: &mut StandaloneLaunchState| {
+        state.dosbox.key = Some((row.clone(), dos()));
+        state.dosbox.job = None;
+        state.dosbox.result = Some(DosBoxCheck::Ready(ready.clone()));
+        assert!(state.dosbox.approve());
+    };
+    state.dosbox.kept_job = Some(kept_changes::KeptJob::run(
+        &ctx,
+        row.clone(),
+        "Moving…",
+        || panic!("the worker breaks off (this is the test)"),
+    ));
+    shown(&mut state);
+    assert!(state.dosbox.request().is_none());
+    // The link goes, so that the check of the real computer ends at once.
+    std::fs::remove_file(&row).unwrap();
+    let texts = draw_until_done(&ctx, &mut state);
+    assert!(texts.contains("stopped unexpectedly"), "{texts}");
+    shown(&mut state);
+    assert!(state.dosbox.request().is_some());
+}
+
 #[test]
 fn two_rows_of_one_folder_both_wait_while_its_changes_are_moved() {
     let f = fixture(CLEAN);
@@ -1323,7 +1412,7 @@ fn a_removal_that_was_cut_off_is_listed_and_finished_only_when_asked() {
     let linked = linked_of(&check_without_layering(&f, &row)).clone();
     assert_eq!(linked.removals, vec![(left.clone(), 1234)]);
     assert!(left.exists());
-    let (title, body) = finish_removal_question("Game One", &left, 1234);
+    let (title, body) = super::super::kept_disk::finish_removal_question("Game One", &left, 1234);
     assert!(title.contains("Game One"));
     assert!(body.contains("cannot be undone") && body.contains("did not finish"));
 
