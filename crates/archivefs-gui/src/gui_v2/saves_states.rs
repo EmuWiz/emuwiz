@@ -827,7 +827,13 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 ui.add_space(8.0);
             }
             if main_page {
-                if nothing_listed {
+                if nothing_listed && !app.library_ready_for_saves() {
+                    // Waiting for the library: the check starts by itself.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                        centre_buttons(ui, app, false);
+                    });
+                } else if nothing_listed {
                     // Nothing listed: a bright button with words comes first, so
                     // there is something to press; the row wraps if it must.
                     ui.horizontal_wrapped(|ui| {
@@ -961,6 +967,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 &format!("These are your saves {when}."),
                 app.saves_states.loading,
                 app.saves_states.error.as_deref(),
+                app.library_ready_for_saves(),
             ));
         });
         ui.add_enabled_ui(false, |ui| {
@@ -979,6 +986,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 "A save just changed since this list was made.",
                 app.saves_states.loading,
                 app.saves_states.error.as_deref(),
+                app.library_ready_for_saves(),
             ));
         });
         ui.add_enabled_ui(false, |ui| {
@@ -990,8 +998,15 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
 }
 
 /// What the note above a past list says: still checking, or why not.
-fn past_list_words(what: &str, loading: bool, error: Option<&str>) -> String {
-    if loading {
+pub(super) fn past_list_words(
+    what: &str,
+    loading: bool,
+    error: Option<&str>,
+    library_ready: bool,
+) -> String {
+    if !library_ready {
+        format!("{what} They are checked again as soon as your library is ready.")
+    } else if loading {
         format!("{what} EmuWiz is checking them again; buttons return when that is done.")
     } else if let Some(error) = error {
         format!(
@@ -1013,16 +1028,30 @@ fn show_records(
     )>,
 ) {
     let Some(inventory) = app.saves_states.inventory.as_ref() else {
-        if !app.saves_states.loading
-            && empty_state(
-                ui,
-                &mut app.imagery,
-                EmptyArt::Glyph("cartridge"),
-                "No saves checked yet",
-                "EmuWiz is ready to look for game saves, memory cards and save states in your configured emulator locations. Inspection never changes them.",
-                Some("Refresh save locations"),
-            )
-        {
+        // The check starts by itself once the library is there: say so,
+        // with no buttons that suggest the person has to do something.
+        if !app.library_ready_for_saves() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Waiting for your library…");
+            });
+            return;
+        }
+        if app.saves_states.loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Looking for your saves…");
+            });
+            return;
+        }
+        if empty_state(
+            ui,
+            &mut app.imagery,
+            EmptyArt::Glyph("cartridge"),
+            "No saves checked yet",
+            "EmuWiz is ready to look for game saves, memory cards and save states in your configured emulator locations. Inspection never changes them.",
+            Some("Refresh save locations"),
+        ) {
             app.start_saves_inventory();
         }
         return;
@@ -1806,10 +1835,11 @@ fn icon_button(ui: &mut egui::Ui, icon: NavIcon, label: &str, primary: bool) -> 
         blue::RAISED_SURFACE
     };
     // The text stays exactly the label (screen readers and tests read it);
-    // the wider side padding leaves room for the painted icon at the left.
+    // the side padding leaves room for the painted icon at the left: icon
+    // from 10 to 26 px, text from 34 px (it lay on the first letter).
     let response = ui
         .scope(|ui| {
-            ui.spacing_mut().button_padding.x = 24.0;
+            ui.spacing_mut().button_padding.x = ICON_BUTTON_PADDING;
             ui.add(
                 egui::Button::new(egui::RichText::new(label).size(page_kit::BODY))
                     .fill(fill)
@@ -1819,12 +1849,25 @@ fn icon_button(ui: &mut egui::Ui, icon: NavIcon, label: &str, primary: bool) -> 
             )
         })
         .inner;
-    let slot = egui::Rect::from_center_size(
-        egui::pos2(response.rect.left() + 20.0, response.rect.center().y),
-        egui::vec2(16.0, 16.0),
+    super::nav_groups::paint_icon(
+        ui.painter(),
+        icon,
+        icon_slot(response.rect),
+        blue::PRIMARY_TEXT,
     );
-    super::nav_groups::paint_icon(ui.painter(), icon, slot, blue::PRIMARY_TEXT);
     response
+}
+
+/// Side padding of an icon button: the text starts this far in.
+const ICON_BUTTON_PADDING: f32 = 34.0;
+
+/// Where an icon button's icon is painted: 16 px, ending 8 px before the
+/// text.
+fn icon_slot(button: egui::Rect) -> egui::Rect {
+    egui::Rect::from_center_size(
+        egui::pos2(button.left() + 18.0, button.center().y),
+        egui::vec2(16.0, 16.0),
+    )
 }
 
 /// A small square icon button; the name is its hover text.
@@ -3962,5 +4005,36 @@ mod tests {
         assert_eq!(games[0].members, ["Hero Quest (USA).sfc"]);
         assert!(games[1].members.is_empty());
         assert_eq!(match_state(state, &games), FilenameMatch::Unique(1));
+    }
+}
+
+#[cfg(test)]
+mod save_centre_note_tests {
+    use super::*;
+
+    /// ORACLE 2026-12-23: the note above a past list says what happens next
+    /// in each state; it never asks for Refresh while the check will start
+    /// by itself.
+    #[test]
+    fn the_past_list_note_says_what_happens_next() {
+        let what = "These are your saves from 2 minutes ago.";
+        assert_eq!(
+            past_list_words(what, false, None, false),
+            "These are your saves from 2 minutes ago. They are checked again as soon as your library is ready."
+        );
+        assert!(past_list_words(what, true, None, true).contains("checking them again"));
+        let failed = past_list_words(what, false, Some("drive gone"), true);
+        assert!(failed.contains("did not finish (drive gone)"));
+        assert!(past_list_words(what, false, None, true).contains("Press Refresh"));
+    }
+
+    /// The icon of an icon button ends before the text begins (it lay on
+    /// the first letter of every button in the row).
+    #[test]
+    fn an_icon_button_s_icon_never_covers_its_text() {
+        let button = egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(200.0, 40.0));
+        let icon = icon_slot(button);
+        assert!(icon.right() + 4.0 <= button.left() + ICON_BUTTON_PADDING);
+        assert!(icon.left() >= button.left() + 4.0);
     }
 }
