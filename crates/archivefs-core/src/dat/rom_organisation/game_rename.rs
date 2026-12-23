@@ -705,14 +705,13 @@ pub(crate) fn first_save_on_undo(
     let mut index = SaveSearchIndex::default();
     let mut libraries: std::collections::BTreeMap<PathBuf, Option<crate::Database>> =
         Default::default();
-    // Every file a save can be named after: the game, the disc set's
-    // playlist and each disc (with or without a library row), never a track
-    // that shares its sheet's name.
+    // Every file saves can be named after, a disc of a set moved by Folder
+    // platform check included; only a real track (named by a cue or gdi) is
+    // left out. is_game_entry is for counting games, not for this search.
     for entry in applied.iter().filter(|entry| {
         !entry.unknown.contains_key(SAVE_KEY)
             && can_own_saves(&transaction.entries, entry)
-            && (crate::database::organisation_paths::disc_set_of(entry).is_some()
-                || is_game_entry(entry))
+            && !is_sheet_track(&transaction.entries, entry)
     }) {
         // Already held with its group (another disc of the same set).
         if out.keep.contains(&entry.destination_path) {
@@ -852,6 +851,42 @@ fn can_own_saves(
     })
 }
 
+/// Whether `entry` is a track a cue or gdi of the same rename in its folder
+/// names (read where the sheet is now). An unreadable sheet names nothing, so
+/// the file is searched (a search finds nothing for a real track).
+fn is_sheet_track(
+    entries: &[crate::dat::rename_apply::model::TransactionEntry],
+    entry: &crate::dat::rename_apply::model::TransactionEntry,
+) -> bool {
+    use super::disc_sets::{SheetKind, read_references, sheet_kind};
+    if sheet_kind(&entry.source_path).is_some() {
+        return false;
+    }
+    let names = [&entry.original_basename, &entry.proposed_basename];
+    entries.iter().any(|sheet| {
+        let Some(kind @ (SheetKind::Cue | SheetKind::Gdi)) = sheet_kind(&sheet.source_path) else {
+            return false;
+        };
+        if sheet.source_path.parent() != entry.source_path.parent() {
+            return false;
+        }
+        let at = if sheet.destination_path.exists() {
+            &sheet.destination_path
+        } else {
+            &sheet.source_path
+        };
+        read_references(at, kind)
+            .unwrap_or_default()
+            .iter()
+            .any(|reference| {
+                Path::new(reference)
+                    .file_name()
+                    .map(|name| name.to_string_lossy())
+                    .is_some_and(|name| names.iter().any(|own| own.eq_ignore_ascii_case(&name)))
+            })
+    })
+}
+
 /// The game a save entry was renamed with (or carried back with).
 fn save_game_of(entry: &crate::dat::rename_apply::model::TransactionEntry) -> Option<&Path> {
     entry
@@ -870,17 +905,6 @@ pub(crate) fn game_group<'a>(
     entry: &crate::dat::rename_apply::model::TransactionEntry,
 ) -> Vec<&'a crate::dat::rename_apply::model::TransactionEntry> {
     use crate::database::organisation_paths::disc_set_of;
-    let lead = disc_set_of(entry);
-    let games: std::collections::BTreeSet<&Path> = entries
-        .iter()
-        .filter(|other| {
-            !other.unknown.contains_key(SAVE_ENTRY_KEY)
-                && (other.source_path == entry.source_path
-                    || (lead.is_some() && disc_set_of(other) == lead))
-        })
-        .map(|other| other.source_path.as_path())
-        .chain([entry.source_path.as_path()])
-        .collect();
     fn companion_of(other: &crate::dat::rename_apply::model::TransactionEntry) -> Option<&Path> {
         other
             .unknown
@@ -889,6 +913,22 @@ pub(crate) fn game_group<'a>(
             .and_then(serde_json::Value::as_str)
             .map(Path::new)
     }
+    let lead = disc_set_of(entry);
+    // A file moved as a member of a set (Folder platform check) belongs to
+    // the set's lead, with every other member of it.
+    let companion_lead = companion_of(entry);
+    let games: std::collections::BTreeSet<&Path> = entries
+        .iter()
+        .filter(|other| {
+            !other.unknown.contains_key(SAVE_ENTRY_KEY)
+                && (other.source_path == entry.source_path
+                    || (lead.is_some() && disc_set_of(other) == lead)
+                    || companion_lead.is_some_and(|own| other.source_path == own))
+        })
+        .map(|other| other.source_path.as_path())
+        .chain([entry.source_path.as_path()])
+        .chain(companion_lead)
+        .collect();
     entries
         .iter()
         .filter(|other| {
@@ -929,9 +969,20 @@ fn changed_saves(
         return Ok(Vec::new());
     }
     let game = file_name_of(&entry.destination_path);
+    // A 7z or RAR is never renamed by hand, so it is not advised.
+    let keeps_its_name = group.iter().any(|member| {
+        !member.unknown.contains_key(SAVE_ENTRY_KEY)
+            && crate::dat::rename_policy::name_policy(&member.destination_path)
+                == crate::dat::rename_policy::NamePolicy::KeepsItsName
+    });
+    let advice = if keeps_its_name {
+        "Undo stays available for it in History: press Undo again once this is resolved. (A 7z or RAR file keeps its name, so it cannot be renamed back by hand.)"
+    } else {
+        "To give it its old name now, rename the game again; its saves go with it."
+    };
     let kept = |why: String| {
         Kept::from(format!(
-            "{game} keeps its new name or place with its saves: {why} Nothing was changed for it, and this stays in History. To give it its old name now, rename the game again; its saves go with it."
+            "{game} keeps its new name or place with its saves: {why} Nothing was changed for it, and this stays in History. {advice}"
         ))
     };
     let mut changed = Vec::new();
@@ -967,7 +1018,7 @@ fn changed_saves(
         .join(", ");
     let played = |why: String| {
         Kept::from(format!(
-            "{game} keeps its new name or place: {why} Its save ({names}) changed since the rename (it was played) and stays with it; nothing is overwritten, and this stays in History. To give it its old name now, rename the game again; its saves go with it."
+            "{game} keeps its new name or place: {why} Its save ({names}) changed since the rename (it was played) and stays with it; nothing is overwritten, and this stays in History. {advice}"
         ))
     };
     if locations.retroarch_running {

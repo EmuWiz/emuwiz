@@ -4444,14 +4444,14 @@ fn a_cue_with_three_bins_moved_together_counts_as_one_game() {
     assert_eq!(super::game_rename::games_back(&transaction), (1, 1));
 }
 
-/// Owner/ORACLE: a journal written by dev.10.5 (f858b014). The journal model
-/// and the single-game Apply path are unchanged since then (read: model.rs
-/// has no diff; the executor only gained Bulk Rename's hold-back gate, which
-/// a single rename never enters), so this Apply writes exactly that form;
-/// every key is checked against the fields f858b014 writes. Undo from it,
-/// with the save played since, brings the game and that save back.
+/// What this shows: a journal this branch writes for a one-game rename uses
+/// only keys that dev.10.5 (f858b014) writes too (the list is read from
+/// f858b014's source: model.rs and APPROVAL_SURFACE_KEY), and its Undo with
+/// a save played since brings the game and that save back. It does NOT prove
+/// that a journal written by dev.10.5's own code undoes: no journal from
+/// f858b014's code is stored here, and dev.10.5 was not started.
 #[test]
-fn a_journal_in_the_dev_10_5_form_undoes_with_its_played_save() {
+fn a_journal_with_only_dev_10_5_keys_undoes_with_its_played_save() {
     const DEV_10_5_KEYS: &[&str] = &[
         // RenameTransaction at f858b014
         "transaction_id",
@@ -4754,4 +4754,160 @@ fn a_7z_under_another_name_is_refused_with_the_reason_and_nothing_moves() {
     );
     assert!(lib.game.exists());
     assert!(!lib.root.join("nes").join("New Name (USA).nes").exists());
+}
+
+/// A save-entry binding of a real rename in `lib` (for a hand-made journal).
+fn binding_of(lib: &Lib) -> serde_json::Value {
+    let preview = preview_game_rename(&lib.db, &lib.game, "Bound (USA)", 1, &none()).unwrap();
+    let id = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+        .unwrap()
+        .transaction
+        .transaction_id;
+    let journal = crate::dat::rename_apply::read_journal(
+        &crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap(),
+    )
+    .unwrap();
+    journal.entries[0].unknown["organisation_catalogue_v1"].clone()
+}
+
+/// Reviewer C B1 (f4494845): a set moved by Folder platform check carries
+/// only COMPANION_KEY (lead = the playlist). Disc 1, played directly, got a
+/// save at the new place: Undo carries it back with the set. With another
+/// save in the way the WHOLE set is held, not Disc 1 alone.
+#[test]
+fn a_set_moved_by_folder_check_takes_the_save_of_a_disc_played_directly() {
+    use crate::dat::rename_apply::model::RenameTransaction;
+    let lib = Lib::new("Other.nes", Some("nes"));
+    let binding = binding_of(&lib);
+    let old = lib.root.join("psx-old");
+    let new = lib.root.join("psx");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&new).unwrap();
+    let names = [
+        "Game.m3u",
+        "Game (Disc 1).cue",
+        "Game (Disc 1).bin",
+        "Game (Disc 2).cue",
+        "Game (Disc 2).bin",
+    ];
+    for name in names {
+        let text = match name {
+            "Game.m3u" => "Game (Disc 1).cue\nGame (Disc 2).cue\n".to_string(),
+            cue if cue.ends_with(".cue") => format!(
+                "FILE \"{}.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n",
+                cue.trim_end_matches(".cue")
+            ),
+            bin => format!("track data of {bin}"),
+        };
+        std::fs::write(new.join(name), text).unwrap();
+    }
+    let lead = old.join("Game.m3u");
+    let entries: Vec<serde_json::Value> = names
+        .iter()
+        .map(|name| {
+            let mut entry = serde_json::json!({
+                "source_path": old.join(name),
+                "destination_path": new.join(name),
+                "original_basename": name,
+                "proposed_basename": name,
+                "identity": crate::dat::rename_apply::identity::capture_identity(&new.join(name)).unwrap(),
+                "state": "applied",
+                "organisation_catalogue_v1": binding,
+            });
+            if *name != "Game.m3u" {
+                entry[crate::database::organisation_paths::COMPANION_KEY] =
+                    serde_json::json!({"lead": lead});
+            }
+            entry
+        })
+        .collect();
+    let transaction: RenameTransaction = serde_json::from_value(serde_json::json!({
+        "transaction_id": "folder-check-set",
+        "plan_generation": 0,
+        "created_at_unix": 0,
+        "source_scan_root": lib.root,
+        "state": "applied",
+        "entries": entries,
+    }))
+    .unwrap();
+    assert_eq!(super::game_rename::games_back(&transaction), (0, 1));
+
+    // Played directly since the move: Disc 1's save is carried back.
+    std::fs::write(new.join("Game (Disc 1).srm"), b"played disc 1").unwrap();
+    let found = super::game_rename::first_save_on_undo(&transaction, &none()).unwrap();
+    assert!(found.held.is_empty(), "{:?}", found.held);
+    let carried: Vec<_> = found
+        .carry
+        .iter()
+        .map(|e| (e.source_path.clone(), e.destination_path.clone()))
+        .collect();
+    assert_eq!(
+        carried,
+        vec![(old.join("Game (Disc 1).srm"), new.join("Game (Disc 1).srm"))]
+    );
+
+    // Another save in the way at the old place: the whole set is held.
+    std::fs::write(old.join("Game (Disc 1).srm"), b"another save").unwrap();
+    let found = super::game_rename::first_save_on_undo(&transaction, &none()).unwrap();
+    assert_eq!(
+        found.held.len(),
+        1,
+        "one reason for the set: {:?}",
+        found.held
+    );
+    let kept: Vec<_> = found.keep.iter().cloned().collect();
+    let mut every: Vec<_> = names.iter().map(|name| new.join(name)).collect();
+    every.sort();
+    assert!(
+        every.iter().all(|path| kept.contains(path)),
+        "every file of the set stays: {kept:?}"
+    );
+    assert!(found.carry.is_empty());
+}
+
+/// Reviewer C R1: a held 7z is not told to rename the game again (a 7z or
+/// RAR is never renamed by hand); it is told that Undo stays available.
+#[test]
+fn a_held_7z_is_told_undo_stays_available_not_to_rename_it() {
+    use crate::dat::rename_apply::model::RenameTransaction;
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path().join("New.7z");
+    let save = dir.path().join("New.srm");
+    std::fs::write(&game, [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 1]).unwrap();
+    std::fs::write(&save, b"save").unwrap();
+    let entry = |from: &str, to: &Path, extra: serde_json::Value| {
+        let mut entry = serde_json::json!({
+            "source_path": dir.path().join(from),
+            "destination_path": to,
+            "original_basename": from,
+            "proposed_basename": to.file_name().unwrap().to_string_lossy(),
+            "identity": crate::dat::rename_apply::identity::capture_identity(to).unwrap(),
+            "state": "applied",
+        });
+        if let serde_json::Value::Object(map) = extra {
+            entry.as_object_mut().unwrap().extend(map);
+        }
+        entry
+    };
+    let transaction: RenameTransaction = serde_json::from_value(serde_json::json!({
+        "transaction_id": "dev105-7z",
+        "plan_generation": 0,
+        "created_at_unix": 0,
+        "source_scan_root": dir.path(),
+        "state": "applied",
+        "entries": [
+            entry("Old.7z", &game, serde_json::json!({})),
+            entry("Old.srm", &save, serde_json::json!({
+                "organisation_retroarch_save_v1": {"game": dir.path().join("Old.7z")}
+            })),
+        ],
+    }))
+    .unwrap();
+    // The archive changed since the rename: the game is held with its save.
+    std::fs::write(&game, [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 2, 9]).unwrap();
+    let found = super::game_rename::first_save_on_undo(&transaction, &none()).unwrap();
+    assert_eq!(found.held.len(), 1);
+    let why = &found.held[0].reason;
+    assert!(why.contains("Undo stays available"), "{why}");
+    assert!(!why.contains("rename the game again"), "{why}");
 }
