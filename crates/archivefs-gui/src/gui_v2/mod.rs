@@ -3436,6 +3436,7 @@ impl App {
                                         self.review.knowledge_job = None;
                                         self.review.knowledge = knowledge;
                                         self.review.knowledge_for = Some(archive_id);
+                                        self.review.knowledge_failed = None;
                                     }
                                     self.activity.settle(
                                         id,
@@ -3475,6 +3476,24 @@ impl App {
                                     self.activity.settle(id, note, activity::Settled::Done);
                                     self.finish_library_folders(Ok(found));
                                 }
+                                Payload::TitleChosen { archive_id } => {
+                                    self.activity.settle(
+                                        id,
+                                        "Your choice of title was saved as yours. Your game file was not changed."
+                                            .into(),
+                                        activity::Settled::Done,
+                                    );
+                                    self.finish_system_assignment(archive_id);
+                                }
+                                Payload::TitleChoiceUndone { archive_id } => {
+                                    self.activity.settle(
+                                        id,
+                                        "Your choice of title was undone. Your game file was not changed."
+                                            .into(),
+                                        activity::Settled::Done,
+                                    );
+                                    self.finish_system_assignment(archive_id);
+                                }
                                 Payload::SystemAssigned { archive_id } => {
                                     self.activity.settle(
                                         id,
@@ -3498,10 +3517,9 @@ impl App {
                             if self.review.knowledge_job == Some(id) {
                                 self.review.knowledge_job = None;
                                 self.review.knowledge_for = None;
-                                self.review.knowledge_failed = match self.router.current {
-                                    Route::ReviewIdentity(game) => Some(game),
-                                    _ => None,
-                                };
+                                // The game this read was for, wherever it was started
+                                // (Game Details too), not the page open now.
+                                self.review.knowledge_failed = self.review.knowledge_requested;
                             }
                             if self.review.assign_job.is_some_and(|(job, _)| job == id) {
                                 self.review.assign_job = None;

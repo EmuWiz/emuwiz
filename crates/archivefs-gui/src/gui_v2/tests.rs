@@ -9533,6 +9533,7 @@ fn knowledge(
         candidates: vec!["Amidar (USA)".into(), "Amidar (Europe)".into()],
         technical: "SHA-1 abc".into(),
         header: Default::default(),
+        saved: None,
     }
 }
 

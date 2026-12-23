@@ -110,6 +110,7 @@ impl Fixture {
             disc_member_hashes: Vec::new(),
             audit_file: FileFingerprint::observe(path),
             raw_disks_as_dim: false,
+            person_choice: None,
         };
         self.database
             .persist_library_dat_identity(id, &persisted)

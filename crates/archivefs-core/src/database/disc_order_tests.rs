@@ -757,3 +757,46 @@ fn a_filename_only_result_from_another_source_never_contests_the_order() {
     assert_eq!(sets[0].state, MediaSetState::CompleteSet);
     assert_eq!(Library::order(&sets[0]), ["1.iso", "2.iso", "3.iso"]);
 }
+
+/// A title a person chose among entries that fit the same bytes never orders a
+/// set and never gives it a total: which release the disk belongs to is the
+/// very thing that was open.
+#[test]
+fn a_persons_chosen_disk_title_orders_nothing() {
+    let disks = [
+        (
+            "Orbit Quest (1989)(Acme)(Disk 1 of 2)",
+            "disc bytes for Orbit Quest (1989)(Acme)(Disk 1 of 2)",
+        ),
+        (
+            "Orbit Quest (1989)(Acme)(Disk 2 of 2)",
+            "disc bytes for Orbit Quest (1989)(Acme)(Disk 2 of 2)",
+        ),
+    ];
+    let mut amiga = library_in(
+        "amiga",
+        &disks,
+        &[
+            ("orbit-a.adf", "Orbit Quest (1989)(Acme)(Disk 2 of 2)"),
+            ("orbit-b.adf", "Orbit Quest (1989)(Acme)(Disk 1 of 2)"),
+        ],
+    );
+    // Without a choice the catalogue orders them (the same as the floppy test).
+    let outcome = amiga.audit_and_refresh();
+    assert_eq!(outcome.discs, 2, "{outcome:?}");
+
+    // Both saved results become the person's choice: no longer a claim.
+    let choice = r#"{"title":"x","offered":["x","y"],"chosen_at":"2026-12-23"}"#;
+    let changed = amiga
+        .database
+        .connection
+        .execute(
+            "UPDATE library_dat_identities \
+             SET facts_json = CAST(json_set(CAST(facts_json AS TEXT), '$.person_choice', json(?1)) AS BLOB)",
+            [choice],
+        )
+        .unwrap();
+    assert_eq!(changed, 2);
+    let outcome = amiga.database.refresh_dat_disc_order(2).unwrap();
+    assert_eq!(outcome.discs, 0, "{outcome:?}");
+}
