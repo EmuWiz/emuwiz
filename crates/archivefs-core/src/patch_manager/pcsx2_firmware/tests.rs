@@ -1831,8 +1831,9 @@ fn existing_read_write_access_never_becomes_a_read_only_argument() {
     // A writable PARENT of everything (the user-wide override, or a bigger
     // grant) covers the folder and the files the links lead to.
     let root_rw = fs::canonicalize(&root).unwrap();
+    let root_plain = root.clone();
     let rw = move |path: &std::path::Path| {
-        if path.starts_with(&root_rw) || path.starts_with(&root) {
+        if path.starts_with(&root_rw) || path.starts_with(&root_plain) {
             FlatpakAccess::ReadWrite
         } else {
             FlatpakAccess::None
