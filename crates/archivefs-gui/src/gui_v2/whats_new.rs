@@ -28,6 +28,8 @@ pub(super) struct Entry {
     pub card: Card,
     /// The page and button to look for, in the words on the screen.
     pub find: &'static str,
+    /// A screenshot of the feature working in the window (PNG bytes), when there is one.
+    pub picture: Option<&'static [u8]>,
 }
 
 /// What is new in dev.10.6, at most eight, newest first. Add an entry only
@@ -44,6 +46,7 @@ pub(super) fn entries() -> Vec<Entry> {
                 limit: "",
             },
             find: "Mods & Patches, then pick the Saturn game and the patch.",
+            picture: None,
         },
         Entry {
             card: Card {
@@ -55,6 +58,7 @@ pub(super) fn entries() -> Vec<Entry> {
                 limit: "The settings belong to the emulator and are shared by every game in it. EmuWiz cannot tell which physical pad is which number.",
             },
             find: "Game Library, open a PlayStation 1 or 2 game, then the Controller section.",
+            picture: None,
         },
         Entry {
             card: Card {
@@ -66,17 +70,7 @@ pub(super) fn entries() -> Vec<Entry> {
                 limit: "",
             },
             find: "Game Library, open a PlayStation 2 game, then Can I play it?",
-        },
-        Entry {
-            card: Card {
-                title: "Less repeated work at start-up and when identifying",
-                icon: NavIcon::Magnifier,
-                line: "EmuWiz now does less of the same work again when it starts and when it identifies your games.",
-                button: "Open Identify Games",
-                route: Route::Section(Section::Check),
-                limit: "The first games still take about eight seconds to appear.",
-            },
-            find: "Identify Games, and the first screen after you open EmuWiz.",
+            picture: None,
         },
         Entry {
             card: Card {
@@ -88,6 +82,7 @@ pub(super) fn entries() -> Vec<Entry> {
                 limit: "",
             },
             find: "Game Library, open a DOS game, then Can I play it?",
+            picture: None,
         },
         Entry {
             card: Card {
@@ -99,6 +94,7 @@ pub(super) fn entries() -> Vec<Entry> {
                 limit: "",
             },
             find: "Game Library, open a game, then Can I play it?",
+            picture: None,
         },
         Entry {
             card: Card {
@@ -110,6 +106,7 @@ pub(super) fn entries() -> Vec<Entry> {
                 limit: "",
             },
             find: "All Tools, then ROSETTA Museum.",
+            picture: None,
         },
         Entry {
             card: Card {
@@ -121,6 +118,7 @@ pub(super) fn entries() -> Vec<Entry> {
                 limit: "",
             },
             find: "Shown on the game's page right after the emulator closes.",
+            picture: None,
         },
     ]
 }
@@ -139,7 +137,6 @@ pub(super) fn smaller_improvements() -> &'static [&'static str] {
 pub(super) fn what_to_know() -> &'static [&'static str] {
     &[
         "Nothing here changes your game files. Everything that changes a setting or a copy can be undone.",
-        "Starting EmuWiz and the first identification still take a while; this build does less repeated work but is not yet quick.",
     ]
 }
 
@@ -312,6 +309,9 @@ pub(super) fn show(ui: &mut egui::Ui) -> Option<Route> {
     let items = entries();
     page_kit::card_grid(ui, "whats-new-front", 380.0, items.len(), |ui, index| {
         let item = &items[index];
+        if let Some(bytes) = item.picture {
+            show_picture(ui, item.card.title, bytes);
+        }
         if card_body(ui, &item.card, item.find) {
             open = Some(item.card.route.clone());
         }
@@ -339,6 +339,31 @@ pub(super) fn show(ui: &mut egui::Ui) -> Option<Route> {
             }
         });
     open
+}
+
+/// A screenshot of the feature, decoded once and kept as a texture.
+fn show_picture(ui: &mut egui::Ui, name: &str, bytes: &'static [u8]) {
+    let id = egui::Id::new(("whats-new-picture", name));
+    let texture: Option<egui::TextureHandle> = ui.ctx().data_mut(|d| d.get_temp(id));
+    let texture = texture.or_else(|| {
+        let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            rgba.as_raw(),
+        );
+        let handle = ui.ctx().load_texture(
+            format!("whats-new-{name}"),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        ui.ctx().data_mut(|d| d.insert_temp(id, handle.clone()));
+        Some(handle)
+    });
+    if let Some(texture) = texture {
+        let width = ui.available_width().min(520.0);
+        let height = width * texture.size()[1] as f32 / texture.size()[0] as f32;
+        ui.add(egui::Image::new((texture.id(), egui::vec2(width, height))));
+    }
 }
 
 /// One card: icon and title, the sentence, where to find it, its limit and
