@@ -1220,6 +1220,23 @@ impl App {
             && std::mem::take(&mut self.library_reload_wanted)
     }
 
+    /// The start-up check gave catalogues a new verdict after the library
+    /// read the list (it is never waited for long): read it again, once,
+    /// when no load is running and nothing the person is looking through
+    /// would be thrown away by it. True when the library should be read.
+    fn take_later_catalogue_verdicts(&mut self) -> bool {
+        let verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
+        if verdicts > self.catalogue_verdicts_seen
+            && self.load_job.is_none()
+            && !self.reviewing_library_results()
+        {
+            self.catalogue_verdicts_seen = verdicts;
+            self.quiet_reload = true;
+            return true;
+        }
+        false
+    }
+
     /// Whether a review a fresh library would throw away is open: missing
     /// games, duplicate results or a duplicate-move preview.
     fn reviewing_library_results(&self) -> bool {
@@ -3933,19 +3950,7 @@ impl eframe::App for App {
                 reload_library = true;
             }
         }
-        // The start-up check gave catalogues a new verdict after the library
-        // read the list (it is never waited for long): read it again, once,
-        // when no load is running and nothing the person is looking through
-        // would be thrown away by it.
-        let verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
-        if verdicts > self.catalogue_verdicts_seen
-            && self.load_job.is_none()
-            && !self.reviewing_library_results()
-        {
-            self.catalogue_verdicts_seen = verdicts;
-            self.quiet_reload = true;
-            reload_library = true;
-        }
+        reload_library |= self.take_later_catalogue_verdicts();
         if self.library_reload_due(reload_library) {
             self.load(false);
         } else if self.library_reload_wanted {

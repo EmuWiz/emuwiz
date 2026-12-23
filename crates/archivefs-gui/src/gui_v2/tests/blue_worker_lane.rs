@@ -426,18 +426,17 @@ fn the_database_part_of_the_setup_check_follows_on_the_queue() {
 fn a_catalogue_verdict_saved_after_the_load_reads_the_library_again() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
-    // Connected, so a load can really start (a disconnected backend never
-    // starts one, and the test would pass without checking anything).
+    // Connected, so a load that starts is really sent.
     let (requests, _seen) = std::sync::mpsc::channel();
     let (_answers, events) = std::sync::mpsc::channel();
     app.backend = super::backend::Backend::with_channels(requests, events);
     app.load_job = None;
     app.catalogue_verdicts_seen = 0;
     crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(Some(0));
-    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    later_verdicts_step(&mut app);
     assert!(app.load_job.is_none(), "nothing changed, nothing is read");
     crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(Some(1));
-    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    later_verdicts_step(&mut app);
     crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(None);
     assert!(app.load_job.is_some(), "the library is read again");
     assert_eq!(app.catalogue_verdicts_seen, 1);
@@ -565,8 +564,7 @@ fn only_the_lists_own_failure_ends_its_wait() {
 fn verdicts_the_load_already_had_do_not_read_the_library_again() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
-    // Connected, so a load can really start (a disconnected backend never
-    // starts one, and the test would pass without checking anything).
+    // Connected, so a load that starts is really sent.
     let (requests, _seen) = std::sync::mpsc::channel();
     let (_answers, events) = std::sync::mpsc::channel();
     app.backend = super::backend::Backend::with_channels(requests, events);
@@ -577,7 +575,7 @@ fn verdicts_the_load_already_had_do_not_read_the_library_again() {
     app.load_job = Some(5);
     app.library_loaded(5, Arc::new(library));
     app.load_job = None;
-    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    later_verdicts_step(&mut app);
     crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(None);
     assert!(app.load_job.is_none(), "one load, not two");
 }
@@ -588,8 +586,7 @@ fn verdicts_the_load_already_had_do_not_read_the_library_again() {
 fn a_later_verdict_waits_until_the_open_review_is_closed() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
-    // Connected, so a load can really start (a disconnected backend never
-    // starts one, and the test would pass without checking anything).
+    // Connected, so a load that starts is really sent.
     let (requests, _seen) = std::sync::mpsc::channel();
     let (_answers, events) = std::sync::mpsc::channel();
     app.backend = super::backend::Backend::with_channels(requests, events);
@@ -597,11 +594,11 @@ fn a_later_verdict_waits_until_the_open_review_is_closed() {
     app.catalogue_verdicts_seen = 0;
     app.duplicate_report = Some(Default::default());
     crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(Some(1));
-    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    later_verdicts_step(&mut app);
     assert!(app.load_job.is_none(), "the review stays as it is");
     assert!(app.duplicate_report.is_some());
     app.duplicate_report = None;
-    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    later_verdicts_step(&mut app);
     crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(None);
     assert!(app.load_job.is_some(), "read once the review is closed");
 }
@@ -646,4 +643,14 @@ fn a_quiet_reload_keeps_the_shelf_where_it_was_when_the_games_are_the_same() {
         app.browse_play.reset_scroll_pending(),
         "a different list starts at the top"
     );
+}
+
+/// The part of a frame (`App::ui`, which tests cannot call without an
+/// `eframe::Frame`) that takes a later catalogue verdict and starts the load.
+/// `frame` draws through `App::show` and never reaches it.
+fn later_verdicts_step(app: &mut App) {
+    let wanted = app.take_later_catalogue_verdicts();
+    if app.library_reload_due(wanted) {
+        app.load(false);
+    }
 }
