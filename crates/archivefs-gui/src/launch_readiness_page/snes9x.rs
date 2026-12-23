@@ -486,7 +486,9 @@ pub(crate) fn start_answer(
             .ok();
         context.data_mut(|data| match fresh {
             Some(items) => data.insert_temp(fresh_id(&rom), items),
-            None => data.remove::<Vec<BesideItem>>(fresh_id(&rom)),
+            None => {
+                data.remove::<Vec<BesideItem>>(fresh_id(&rom));
+            }
         });
         Outcome::Said(result)
     })
