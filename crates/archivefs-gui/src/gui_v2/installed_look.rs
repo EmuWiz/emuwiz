@@ -117,11 +117,11 @@ pub(super) fn record_look(path: &Path, reports: Option<Vec<InstalledFolderReport
     let newest = answered.then(|| super::installed_retry::RETRIER.begin_look());
     if super::installed_retry::needs_repair(path) {
         log::info!("gui_v2 installed games: not recorded, the library needs its repair first");
-        return;
+        return false;
     }
     if super::library_repair::holds_automatic_changes_to(path) {
         log::info!("gui_v2 installed games: not recorded, the repair can still be undone");
-        return;
+        return false;
     }
     // Nothing installed and nothing known: the database is not opened for
     // writing at all.
