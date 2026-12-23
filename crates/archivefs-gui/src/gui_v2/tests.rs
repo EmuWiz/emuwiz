@@ -13612,8 +13612,7 @@ fn the_cheats_centre_renders_at_every_size_and_scale_without_clipping_panics() {
 }
 
 /// At 1280x720 the readiness choices and Big Picture are two separate
-/// buttons: the text of "Not checked" ends before the text of "Big Picture"
-/// begins (the drawn text, not an estimate of it).
+/// buttons with a real gap between the FRAMES (not just between the texts).
 #[test]
 fn gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280() {
     let context = egui::Context::default();
@@ -13631,13 +13630,38 @@ fn gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280() {
     let size = [1280.0, 720.0];
     frame(&context, &mut app, size);
     let output = frame(&context, &mut app, size);
-    let not_checked = text_bounds(&output, "Not checked");
-    let big_picture = text_bounds(&output, "Big Picture");
-    let (Some(left), Some(right)) = (not_checked.first(), big_picture.first()) else {
-        panic!("both labels are drawn: {not_checked:?} {big_picture:?}");
+    // The smallest drawn rectangle around a text: its button frame.
+    let frame_of = |label: &str| {
+        let text = text_bounds(&output, label)
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("{label} is drawn"));
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if shape.rect.contains(text.center())
+                        && shape.rect.height() >= 20.0
+                        && shape.rect.height() <= 60.0
+                        && shape.rect.width() < 400.0 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .unwrap_or_else(|| text.expand2(egui::vec2(6.0, 4.0)))
     };
+    let left = frame_of("Not checked");
+    let right = frame_of("Big Picture");
     assert!(
-        right.min.x - left.max.x >= 8.0,
-        "Not checked {left:?} runs into Big Picture {right:?}"
+        right.min.x - left.max.x >= 10.0,
+        "Not checked {left:?} is too close to Big Picture {right:?}"
+    );
+    // The search keeps a usable width: its hint is whole.
+    assert!(
+        !text_bounds(&output, "Search by title or system").is_empty(),
+        "the search hint is shown whole"
     );
 }

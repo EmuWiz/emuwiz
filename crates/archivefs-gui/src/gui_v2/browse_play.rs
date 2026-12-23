@@ -115,7 +115,9 @@ const BIG_PICTURE: &str = "Big Picture";
 /// List/Grid switch moves to its own row.
 const SEARCH_MIN_WIDTH: f32 = 140.0;
 /// Width the search leaves free in the toolbar row for what the estimate misses.
-const TOOLBAR_RESERVE: f32 = 28.0;
+const TOOLBAR_RESERVE: f32 = 36.0;
+/// The search width the artwork label may not take away.
+const SEARCH_COMFORT_WIDTH: f32 = 200.0;
 /// The button at the end of the systems row that opens the Surprise Me picker.
 pub(super) const SURPRISE_ME: &str = "Surprise me";
 /// The Library's way into the existing read-only Check Games workflow.
@@ -1270,7 +1272,15 @@ impl App {
         let stacked = search < SEARCH_MIN_WIDTH;
         // On one row a longer artwork label may take width from the search,
         // never below the search's minimum.
-        let artwork_in_row = artwork_label_for(room, full_extra, medium_extra, SEARCH_MIN_WIDTH);
+        // The label is chosen so the search keeps a comfortable width after
+        // the reserve: at 1280 wide that is the short "Artwork", not a
+        // search squeezed to a stub.
+        let artwork_in_row = artwork_label_for(
+            room - TOOLBAR_RESERVE,
+            full_extra,
+            medium_extra,
+            SEARCH_COMFORT_WIDTH,
+        );
         let search = if stacked {
             search
         } else {
