@@ -59,9 +59,6 @@ pub enum SavedChecks {
     NotCopied,
     /// The copy of an interrupted change cannot be read. It is left as it is.
     DamagedCopy(PathBuf),
-    /// The library could not read or change all of them; the others are as they
-    /// were.
-    NotUpdated,
 }
 
 /// The filesystem id Linux gives a filesystem without an identity of its own

@@ -3,8 +3,8 @@ use super::checks_follow_drive::Carried;
 use super::*;
 use crate::catalogue_health::{
     BoundRoot, CatalogueHealthReport, NestedBoundaryObservation, NestedState, REBIND_REVIEW_AGAIN,
-    RebindReason, SavedChecks, ScanCoverageState, SourceHealth, SourceHealthState,
-    SourceRebindReview, SourceRootBinding, SourceScanCoverage, source_root_identity,
+    RebindReason, ScanCoverageState, SourceHealth, SourceHealthState, SourceRebindReview,
+    SourceRootBinding, SourceScanCoverage, source_root_identity,
 };
 
 impl Database {
@@ -695,8 +695,8 @@ impl Database {
     }
 
     /// After it.
-    pub(crate) fn finish_saved_checks(&self, source: i64, checks: &SavedChecks) {
-        super::checks_follow_drive::finish(&self.path, source, checks);
+    pub(crate) fn finish_saved_checks(&self, source: i64, carried: &Carried) {
+        super::checks_follow_drive::finish(&self.path, source, carried);
     }
 
     /// Commits a reviewed rebind. Every part of the review is checked again

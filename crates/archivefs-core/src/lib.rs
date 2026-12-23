@@ -3879,10 +3879,9 @@ pub fn rebind_source_after_review_at(
     review: &catalogue_health::SourceRebindReview,
 ) -> Result<catalogue_health::SavedChecks> {
     let mut database = Database::open_or_create(database_path)?;
-    let carried = database.carry_saved_checks(review);
-    let again = || ArchiveFsError::Database(catalogue_health::REBIND_REVIEW_AGAIN.into());
-    let confirmed = if carried.stopped {
-        Err(again())
+    let mut carried = database.carry_saved_checks(review);
+    let confirmed = if let Some(error) = carried.not_now.take() {
+        Err(error)
     } else {
         match database.confirm_source_rebind(review) {
             Err(error)
@@ -3900,7 +3899,7 @@ pub fn rebind_source_after_review_at(
     };
     match confirmed {
         Ok(()) => {
-            database.finish_saved_checks(review.source_id, &carried.checks);
+            database.finish_saved_checks(review.source_id, &carried);
             Ok(carried.checks)
         }
         Err(error) if carried.games > 0 => Err(ArchiveFsError::Database(format!(

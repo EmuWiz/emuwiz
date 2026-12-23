@@ -36,8 +36,16 @@
 //!
 //! Interrupted, the folder still has its old number on record: the next
 //! confirmation adds what is new to the unfinished file and changes the rest.
-//! Without a copy (no space, or an unfinished file that cannot be read) no
-//! check is changed; the folder is confirmed and its games are checked again.
+//! Should the drive have yet another number by then, the unfinished file tells
+//! which one the first part got. So a record can be in the file twice; the
+//! later line is the newer value.
+//!
+//! The old number stands only in the folder's record, and confirming replaces
+//! it. So whatever may pass (a busy library, another EmuWiz at the same work,
+//! a folder that changed) stops the confirmation, to be tried again. Without
+//! a copy (no space, a file that cannot be written, an unfinished file that
+//! cannot be read) or without proof, no check is changed; the folder is
+//! confirmed and its games are checked again.
 use super::*;
 use crate::catalogue_health::{SavedChecks, SourceRebindReview, SourceRootBinding};
 use crate::identity_source::hashing::FileFingerprint;
@@ -68,12 +76,46 @@ const SPARE_BYTES: u64 = 512 * 1024 * 1024;
 
 type Hash = [u8; 32];
 
-/// A record that names a file by the old number.
+/// A record that names a file by an old number.
 struct Found {
-    /// Index in [`FACTS`] and the hash of the value; `None` for [`IDENTITY`].
-    facts: Option<(usize, Hash)>,
+    was: Was,
     key: i64,
     archive: i64,
+}
+
+/// Its value when it was copied.
+enum Was {
+    /// In the table of this index in [`FACTS`].
+    Facts(usize, Hash),
+    /// The number in [`IDENTITY`].
+    Device(u64),
+}
+
+/// Why no check can be changed.
+enum Failure {
+    /// It stays that way: the folder is confirmed, its games checked again.
+    Answer(SavedChecks),
+    /// It may pass: the folder is not confirmed.
+    TryAgain(ArchiveFsError),
+}
+
+impl From<SavedChecks> for Failure {
+    fn from(answer: SavedChecks) -> Self {
+        Self::Answer(answer)
+    }
+}
+
+fn review_again() -> Failure {
+    Failure::TryAgain(ArchiveFsError::Database(
+        crate::catalogue_health::REBIND_REVIEW_AGAIN.into(),
+    ))
+}
+
+fn try_again(error: &dyn std::fmt::Display) -> Failure {
+    Failure::TryAgain(ArchiveFsError::Database(format!(
+        "The saved checks of this folder could not be carried over just now, so it was not \
+         confirmed. Try again in a moment ({error})"
+    )))
 }
 
 /// What became of the checks before the folder is confirmed.
@@ -81,64 +123,100 @@ pub(crate) struct Carried {
     pub(crate) checks: SavedChecks,
     /// Games whose checks have the new number now.
     pub(crate) games: usize,
-    /// The drive or the folder's record changed meanwhile: do not confirm.
-    pub(crate) stopped: bool,
+    /// Do not confirm, for this reason.
+    pub(crate) not_now: Option<ArchiveFsError>,
+    /// Held until the folder is confirmed: nobody else does this work.
+    lock: Option<fs::File>,
 }
 
-impl Carried {
-    fn nothing(checks: SavedChecks) -> Self {
-        Self {
-            checks,
-            games: 0,
-            stopped: false,
-        }
-    }
-}
-
-/// Steps 1 and 2 for a folder the person confirmed. Never an error: what
-/// cannot be done leaves games to be checked again, and the answer says so.
+/// Steps 1 and 2 for a folder the person confirmed.
 pub(crate) fn carry(database: &mut Database, review: &SourceRebindReview) -> Carried {
+    let mut carried = Carried {
+        checks: SavedChecks::None,
+        games: 0,
+        not_now: None,
+        lock: None,
+    };
+    let mut games = BTreeSet::new();
+    match carry_locked(database, review, &mut carried.lock, &mut games) {
+        Ok(()) if games.is_empty() => {}
+        Ok(()) => carried.checks = SavedChecks::Kept(games.len()),
+        Err(Failure::Answer(checks)) => carried.checks = checks,
+        Err(Failure::TryAgain(error)) => carried.not_now = Some(error),
+    }
+    carried.games = games.len();
+    carried
+}
+
+fn carry_locked(
+    database: &mut Database,
+    review: &SourceRebindReview,
+    lock: &mut Option<fs::File>,
+    games: &mut BTreeSet<i64>,
+) -> std::result::Result<(), Failure> {
     let Some(recorded) = review
         .recorded
         .as_ref()
         .filter(|known| known.device != review.current.device)
     else {
-        return Carried::nothing(SavedChecks::None);
+        return Ok(());
     };
     // Before that there were no such records.
-    if !schema_version(&database.connection).is_ok_and(|version| version >= 29) {
-        return Carried::nothing(SavedChecks::None);
+    if schema_version(&database.connection).map_err(|error| try_again(&error))? < 29 {
+        return Ok(());
     }
-    // A review that is out of date is refused by the confirmation itself.
+    let library = database.path.clone();
+    // A file of its own that is never renamed. Where it cannot be made, the
+    // copy cannot either.
+    *lock = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lock_path(&library))
+        .ok();
+    if let Some(file) = lock {
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(try_again(&"another EmuWiz window is confirming a folder"));
+            }
+            Err(fs::TryLockError::Error(_)) => *lock = None,
+        }
+    }
+    // Looked at again under the lock. The confirmation itself would accept a
+    // folder in which only fewer of the games are found than was shown.
     if !database
         .review_source_rebind(review.source_id)
         .is_ok_and(|again| again.says_the_same_as(review))
     {
-        return Carried::nothing(SavedChecks::None);
+        return Err(review_again());
     }
-    let drive = match Drive::of(&database.connection, review, recorded) {
-        Ok(drive) => drive,
-        Err(_) => return Carried::nothing(SavedChecks::NotUpdated),
-    };
+    let mut drive =
+        Drive::of(&database.connection, review, recorded).map_err(|error| try_again(&error))?;
     if !recorded.same_storage(&review.current) {
         // One is enough to know.
-        let read = drive.read(&database.connection, |_, _| {
-            Err(SavedChecks::DriveNotProven)
+        return drive.read(&database.connection, |_, _| {
+            Err(SavedChecks::DriveNotProven.into())
         });
-        return Carried::nothing(read.err().unwrap_or(SavedChecks::None));
     }
-    let library = database.path.clone();
-    match drive.copy_beside(&database.connection, &library) {
-        Ok(found) if found.is_empty() => Carried::nothing(SavedChecks::None),
-        Ok(found) => drive.change(&mut database.connection, &found),
-        Err(reason) => Carried::nothing(reason),
+    if lock.is_none() {
+        return Err(SavedChecks::NotCopied.into());
     }
+    let found = drive.copy_beside(&database.connection, &library)?;
+    drive.change(&mut database.connection, &found, games)
 }
 
 /// Step 3, after the folder was confirmed: the copy is complete and has its
 /// final name. Should this fail, the next change adds to the unfinished one.
-pub(crate) fn finish(library: &Path, source: i64, checks: &SavedChecks) {
-    if !matches!(checks, SavedChecks::NotCopied | SavedChecks::DamagedCopy(_)) {
+pub(crate) fn finish(library: &Path, source: i64, carried: &Carried) {
+    if carried.lock.is_some()
+        && !matches!(
+            carried.checks,
+            SavedChecks::NotCopied | SavedChecks::DamagedCopy(_)
+        )
+    {
         let _ = fs::rename(unfinished_path(library, source), copy_path(library, source));
     }
 }
@@ -152,7 +230,8 @@ struct Drive<'a> {
     current: &'a SourceRootBinding,
     /// Other drives mounted inside the folder: never part of it.
     nested: Vec<PathBuf>,
-    old: u64,
+    /// The number on record, and those an interrupted change gave since.
+    old: Vec<u64>,
     now: u64,
 }
 
@@ -180,7 +259,7 @@ impl<'a> Drive<'a> {
                 .map_err(|e| ArchiveFsError::Database(e.to_string()))?,
             current: &review.current,
             nested,
-            old: recorded.device,
+            old: vec![recorded.device],
             now: review.current.device,
         })
     }
@@ -190,9 +269,9 @@ impl<'a> Drive<'a> {
     fn read(
         &self,
         connection: &Connection,
-        mut each: impl FnMut(Found, String) -> std::result::Result<(), SavedChecks>,
-    ) -> std::result::Result<(), SavedChecks> {
-        let failed = |_| SavedChecks::NotUpdated;
+        mut each: impl FnMut(Found, String) -> std::result::Result<(), Failure>,
+    ) -> std::result::Result<(), Failure> {
+        let failed = |error: rusqlite::Error| try_again(&error);
         for (table, (name, key)) in FACTS.iter().enumerate() {
             // CROSS JOIN: by the key, so that every part starts where the last ended.
             let sql = format!(
@@ -227,7 +306,7 @@ impl<'a> Drive<'a> {
                     });
                     each(
                         Found {
-                            facts: Some((table, hash)),
+                            was: Was::Facts(table, hash),
                             key,
                             archive,
                         },
@@ -236,41 +315,42 @@ impl<'a> Drive<'a> {
                 }
             }
         }
-        let mut last = i64::MIN;
-        loop {
-            let rows: Vec<(i64, i64, Vec<u8>)> = connection
-                .prepare_cached(
-                    "SELECT f.id,f.archive_id,a.absolute_path_cached \
+        for &old in &self.old {
+            let mut last = i64::MIN;
+            loop {
+                let rows: Vec<(i64, i64, Vec<u8>)> = connection
+                    .prepare_cached(
+                        "SELECT f.id,f.archive_id,a.absolute_path_cached \
                      FROM verified_identity_facts f CROSS JOIN archives a ON a.id=f.archive_id \
                      WHERE a.source_folder_id=?1 AND f.file_device=?2 AND f.id>?3 \
                      ORDER BY f.id LIMIT ?4",
-                )
-                .and_then(|mut statement| {
-                    statement
-                        .query_map(
-                            params![self.source, self.old as i64, last, READ_RECORDS],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )?
-                        .collect()
-                })
-                .map_err(failed)?;
-            let Some(row) = rows.last() else { break };
-            last = row.0;
-            for (key, archive, path) in rows {
-                if !self.holds(Path::new(OsStr::from_bytes(&path))) {
-                    continue;
+                    )
+                    .and_then(|mut statement| {
+                        statement
+                            .query_map(params![self.source, old as i64, last, READ_RECORDS], |r| {
+                                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                            })?
+                            .collect()
+                    })
+                    .map_err(failed)?;
+                let Some(row) = rows.last() else { break };
+                last = row.0;
+                for (key, archive, path) in rows {
+                    if !self.holds(Path::new(OsStr::from_bytes(&path))) {
+                        continue;
+                    }
+                    let line = serde_json::json!({
+                        "table": IDENTITY, "key": key, "archive_id": archive, "file_device": old
+                    });
+                    each(
+                        Found {
+                            was: Was::Device(old),
+                            key,
+                            archive,
+                        },
+                        line.to_string(),
+                    )?;
                 }
-                let line = serde_json::json!({
-                    "table": IDENTITY, "key": key, "archive_id": archive, "file_device": self.old
-                });
-                each(
-                    Found {
-                        facts: None,
-                        key,
-                        archive,
-                    },
-                    line.to_string(),
-                )?;
             }
         }
         Ok(())
@@ -279,28 +359,22 @@ impl<'a> Drive<'a> {
     /// Step 1. Nothing in the library was changed when this fails. The records
     /// it returns are all in the unfinished file, written and read back.
     fn copy_beside(
-        &self,
+        &mut self,
         connection: &Connection,
         library: &Path,
-    ) -> std::result::Result<Vec<Found>, SavedChecks> {
-        let failed = |_| SavedChecks::NotCopied;
+    ) -> std::result::Result<Vec<Found>, Failure> {
         let folder = library.parent().ok_or(SavedChecks::NotCopied)?;
         // One name, so that an interrupted one is written over and not left.
         let part = beside(library, self.source, ".part");
         let file = fs::OpenOptions::new()
             .create(true)
             .write(true)
-            .truncate(false)
+            .truncate(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&part)
-            .map_err(failed)?;
-        // Another EmuWiz at the same folder.
-        file.try_lock().map_err(|_| SavedChecks::NotCopied)?;
-        let written = file
-            .set_len(0)
-            .map_err(failed)
-            .and_then(|()| self.write_copy(connection, library, folder, &part, &file));
+            .map_err(|_| SavedChecks::NotCopied)?;
+        let written = self.write_copy(connection, library, folder, &part, &file);
         if !matches!(written, Ok((_, true))) {
             let _ = fs::remove_file(&part);
         }
@@ -310,13 +384,13 @@ impl<'a> Drive<'a> {
     /// The records, and whether `part` became the unfinished file (it does not
     /// when that one already has them all).
     fn write_copy(
-        &self,
+        &mut self,
         connection: &Connection,
         library: &Path,
         folder: &Path,
         part: &Path,
         file: &fs::File,
-    ) -> std::result::Result<(Vec<Found>, bool), SavedChecks> {
+    ) -> std::result::Result<(Vec<Found>, bool), Failure> {
         let failed = |_| SavedChecks::NotCopied;
         let unfinished = unfinished_path(library, self.source);
         let mut out = Copy {
@@ -331,7 +405,8 @@ impl<'a> Drive<'a> {
             &serde_json::json!({
                 "folder": self.root.to_string_lossy(),
                 "source_folder_id": self.source,
-                "old_number": self.old,
+                "recorded": self.recorded,
+                "old_number": self.old[0],
                 "new_number": self.now,
             })
             .to_string(),
@@ -363,7 +438,7 @@ impl<'a> Drive<'a> {
             again.consume(read);
         }
         if Hash::from(hash.finalize()) != expected {
-            return Err(SavedChecks::NotCopied);
+            return Err(SavedChecks::NotCopied.into());
         }
         fs::rename(part, &unfinished).map_err(failed)?;
         fs::File::open(folder)
@@ -374,9 +449,10 @@ impl<'a> Drive<'a> {
 
     /// Copies the unfinished file of an interrupted change to `out`, line by
     /// line. The hashes of its lines; an error when it is not one of this
-    /// folder in every line, or damaged.
+    /// folder in every line, or damaged. What the same change had already
+    /// carried has the number it gave, so that is an old number too.
     fn take_over(
-        &self,
+        &mut self,
         unfinished: &Path,
         out: &mut Copy<'_>,
     ) -> std::result::Result<HashSet<Hash>, SavedChecks> {
@@ -406,6 +482,12 @@ impl<'a> Drive<'a> {
             if !(heading || record && !first) {
                 return Err(damaged());
             }
+            if heading && value["recorded"].as_str() == Some(&self.recorded) {
+                let gave = value["new_number"].as_u64().ok_or_else(damaged)?;
+                if gave != self.now && !self.old.contains(&gave) {
+                    self.old.push(gave);
+                }
+            }
             first = false;
             known.insert(hash_of(text.as_bytes()));
             out.line(text)?;
@@ -418,38 +500,31 @@ impl<'a> Drive<'a> {
         Ok(known)
     }
 
-    /// Step 2.
-    fn change(&self, connection: &mut Connection, found: &[Found]) -> Carried {
-        let mut games = BTreeSet::new();
+    /// Step 2. `games` are those that were changed, also when it ends early.
+    fn change(
+        &self,
+        connection: &mut Connection,
+        found: &[Found],
+        games: &mut BTreeSet<i64>,
+    ) -> std::result::Result<(), Failure> {
         let mut done = 0;
-        let answer = |checks, games: &BTreeSet<i64>, stopped| Carried {
-            checks,
-            games: games.len(),
-            stopped,
-        };
         while done < found.len() {
             if done > 0 {
                 std::thread::sleep(OTHERS_TURN);
             }
             if SourceRootBinding::inspect(self.root).as_ref() != Some(self.current) {
-                return answer(SavedChecks::NotUpdated, &games, true);
+                return Err(review_again());
             }
-            match self.batch(connection, &found[done..]) {
-                Ok(Some((records, changed))) => {
-                    done += records;
-                    games.extend(changed);
-                }
-                Ok(None) => return answer(SavedChecks::NotUpdated, &games, true),
-                Err(_) => return answer(SavedChecks::NotUpdated, &games, false),
-            }
+            let (records, changed) = self
+                .batch(connection, &found[done..])
+                .map_err(|error| try_again(&error))?
+                .ok_or_else(review_again)?;
+            done += records;
+            games.extend(changed);
             #[cfg(test)]
             test_after_batch();
         }
-        let checks = match games.len() {
-            0 => SavedChecks::None,
-            kept => SavedChecks::Kept(kept),
-        };
-        answer(checks, &games, false)
+        Ok(())
     }
 
     /// One small transaction: how many of `found` were looked at, and the
@@ -494,19 +569,22 @@ impl<'a> Drive<'a> {
 
     /// Whether the record was still what was copied, and has the new number now.
     fn change_one(&self, tx: &Connection, record: &Found) -> rusqlite::Result<bool> {
-        let Some((table, hash)) = &record.facts else {
-            return Ok(tx
-                .prepare_cached(
-                    "UPDATE verified_identity_facts SET file_device=?1 \
-                     WHERE id=?2 AND archive_id=?3 AND file_device=?4",
-                )?
-                .execute(params![
-                    self.now as i64,
-                    record.key,
-                    record.archive,
-                    self.old as i64
-                ])?
-                == 1);
+        let (table, hash) = match &record.was {
+            Was::Facts(table, hash) => (table, hash),
+            Was::Device(old) => {
+                return Ok(tx
+                    .prepare_cached(
+                        "UPDATE verified_identity_facts SET file_device=?1 \
+                         WHERE id=?2 AND archive_id=?3 AND file_device=?4",
+                    )?
+                    .execute(params![
+                        self.now as i64,
+                        record.key,
+                        record.archive,
+                        *old as i64
+                    ])?
+                    == 1);
+            }
         };
         let (name, key) = FACTS[*table];
         let stored: Option<Vec<u8>> = tx
@@ -550,7 +628,9 @@ impl<'a> Drive<'a> {
             let Ok(known) = serde_json::from_value::<FileFingerprint>(file.clone()) else {
                 continue;
             };
-            let old = known.object.is_some_and(|object| object.device == self.old);
+            let old = known
+                .object
+                .is_some_and(|object| self.old.contains(&object.device));
             if old && self.holds(&known.path) {
                 file["object"]["device"] = self.now.into();
                 changed = true;
@@ -612,6 +692,13 @@ pub(super) fn copy_path(library: &Path, source: i64) -> PathBuf {
 /// Where the copy lies until the folder is confirmed.
 pub(super) fn unfinished_path(library: &Path, source: i64) -> PathBuf {
     beside(library, source, ".unfinished")
+}
+
+/// One for the library: held by the EmuWiz that carries checks over.
+pub(super) fn lock_path(library: &Path) -> PathBuf {
+    let mut name = library.file_name().unwrap_or_default().to_os_string();
+    name.push(".before-drive-number.lock");
+    library.with_file_name(name)
 }
 
 fn free_bytes(folder: &Path) -> std::result::Result<u64, String> {

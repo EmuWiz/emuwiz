@@ -1182,12 +1182,9 @@ fn saved_checks_text(checks: &archivefs_core::catalogue_health::SavedChecks) -> 
             .into(),
         SavedChecks::DamagedCopy(file) => format!(
             "EmuWiz could not read its safety copy {}, left by an interrupted confirmation, so \
-             the games are only checked again. Nothing is lost. ",
+             the games are only checked again. Nothing is lost, and you may move that file away. ",
             file.display()
         ),
-        SavedChecks::NotUpdated => "EmuWiz could not update all of the saved checks, so some \
-                                    of its games are checked again. "
-            .into(),
     }
 }
 
