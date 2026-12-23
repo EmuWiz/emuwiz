@@ -3384,11 +3384,13 @@ fn record_states_of(
                         // Recorded first, without reading the game; its
                         // SHA-1 is read afterwards in a thread of its own,
                         // so a slow or hung game drive never holds this one.
-                        if state_origin::record_retroarch_run(&root, &run, &folder, unix_now())
-                            .is_ok()
-                        {
-                            state_origin::link_game_sha1_in_background(root, &run, &GAME_SHA1_READ);
-                        }
+                        let _ = state_origin::record_then_link(
+                            &root,
+                            &run,
+                            &folder,
+                            unix_now(),
+                            &GAME_SHA1_READ,
+                        );
                     }
                 }
             })
