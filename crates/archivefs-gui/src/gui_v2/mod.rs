@@ -991,14 +991,13 @@ impl App {
         app
     }
     fn send(&mut self, id: u64, command: Command) -> bool {
-        let changes_saves = command.changes_saves();
-        if changes_saves {
-            self.saves_states.change_started(id);
+        match command.save_change() {
+            backend::SaveChange::WhileRunning => self.saves_states.change_started(id),
+            backend::SaveChange::OnceFinished => self.saves_states.quiet_change_started(id),
+            backend::SaveChange::None => {}
         }
         if let Err(error) = self.backend.send(id, command) {
-            if changes_saves {
-                self.saves_states.change_finished(id);
-            }
+            self.saves_states.change_finished(id);
             self.activity.finish(
                 id,
                 "This action could not start. Reopen GUI v2 to retry.".into(),
@@ -3284,15 +3283,14 @@ impl App {
                                     }
                                     if self.saves_states.accepts_check(generation, change_epoch) {
                                         // A fresh check replaces the kept one whole.
-                                        self.saves_states.kept_from = None;
-                                        self.saves_states.kept_read = None;
-                                        self.saves_states.recheck_after_change = false;
+                                        self.saves_states.fresh_list_shown();
                                         // Kept for the next opening: only a check
                                         // that was shown, written off this thread.
                                         #[cfg(not(test))]
                                         save_centre_kept::keep_in_background(
                                             inventory.clone(),
                                             modified.clone(),
+                                            name_matches.clone(),
                                         );
                                         self.saves_states.inventory = Some(inventory);
                                         self.saves_states.state_names = state_names;
@@ -3737,6 +3735,9 @@ impl App {
                             if self.saves_states.job == Some(id) {
                                 self.saves_states.job = None;
                                 self.saves_states.loading = false;
+                                self.saves_states.cancel = None;
+                                // Said beside the list, which stays as it was.
+                                self.saves_states.error = Some(error.clone());
                             }
                             if self.saves_states.snapshots.history_job == Some(id) {
                                 self.saves_states.snapshots.history_job = None;

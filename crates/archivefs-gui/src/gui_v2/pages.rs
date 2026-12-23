@@ -995,6 +995,17 @@ impl App {
         self.vmu_entry(ui);
         let library = self.library_number;
         self.saves_states.take_kept_check(&self.library.games);
+        // The kept list's game names, once for each library (it may arrive
+        // before the library has loaded; then it had no games to name).
+        if self.saves_states.kept_from.is_some()
+            && self.library_ready_for_saves()
+            && self.saves_states.kept_rows_for != Some(library)
+            && let Some(inventory) = &self.saves_states.inventory
+        {
+            self.saves_states.row_games =
+                super::save_centre_rows::confirmed_games(&inventory.records, &self.library.games);
+            self.saves_states.kept_rows_for = Some(library);
+        }
         // Another library arrived while a check runs: that check stops early
         // and the next frame starts one for the new library.
         if self.saves_states.loading

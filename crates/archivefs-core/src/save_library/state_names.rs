@@ -97,7 +97,7 @@ impl Candidate {
 }
 
 /// What a state's file name matches.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilenameMatch {
     /// Exactly one game.
     Unique(i64),

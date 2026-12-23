@@ -1021,6 +1021,18 @@ fn a_save_check_from_before_a_restore_is_never_taken_as_the_state_after_it() {
     );
     assert!(saves.accepts_check(saves.generation, saves.change_epoch));
 
+    // A copy or a remembered choice: checks go on while it runs; when it
+    // ends the running check is dropped and the list checked again quietly.
+    saves.started_epoch = Some(saves.change_epoch);
+    saves.quiet_change_started(52);
+    assert!(saves.accepts_check(saves.generation, saves.change_epoch));
+    let before_copy = saves.change_epoch;
+    saves.change_finished(52);
+    assert!(!saves.accepts_check(saves.generation, before_copy));
+    assert!(saves.wants_recheck());
+    assert!(!saves.showing_past_list(), "buttons stay for a copy (R5)");
+    saves.fresh_list_shown();
+    assert!(!saves.recheck_quietly);
     // A finished command that was not a save change moves nothing.
     let epoch = saves.change_epoch;
     saves.change_finished(99);
@@ -1046,9 +1058,29 @@ fn a_superseded_save_check_stops_and_is_not_shown() {
 #[test]
 fn only_commands_that_change_saves_hold_up_the_save_check() {
     use super::backend::Command;
-    assert!(!Command::EnvironmentCheck.changes_saves());
-    assert!(!Command::XboxSaves(Box::new(xbox_saves::Job::Read)).changes_saves());
-    assert!(!Command::DatabaseFacts.changes_saves());
+    use super::backend::SaveChange;
+    use super::xbox_saves::Job as Xbox;
+    assert_eq!(Command::EnvironmentCheck.save_change(), SaveChange::None);
+    assert_eq!(Command::DatabaseFacts.save_change(), SaveChange::None);
+    // Reading an Xbox drive, or listing its backups, changes nothing (B3).
+    assert_eq!(
+        Command::XboxSaves(Box::new(Xbox::Read)).save_change(),
+        SaveChange::None
+    );
+    // A card's restore records are only read (B3).
+    let records = Command::CardRestore(Box::new(card_restore::Job::Panel(
+        card_restore::panel::PanelJob::Records {
+            journal_dir: std::path::PathBuf::from("/journal"),
+        },
+    )));
+    assert_eq!(records.save_change(), SaveChange::None);
+    // Recovering an interrupted card restore writes the card.
+    let recover = Command::CardRestore(Box::new(card_restore::Job::Panel(
+        card_restore::panel::PanelJob::Recover {
+            journal_dir: std::path::PathBuf::from("/journal"),
+        },
+    )));
+    assert_eq!(recover.save_change(), SaveChange::WhileRunning);
 }
 
 /// A read started from Game Details that fails marks the game it was for, not

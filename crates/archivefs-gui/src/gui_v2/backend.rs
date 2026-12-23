@@ -142,6 +142,19 @@ impl Default for Preferences {
     }
 }
 
+/// How a command changes what the Save Centre lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SaveChange {
+    /// Nothing listed changes.
+    None,
+    /// Saves change while it runs: no check starts, a running one is
+    /// dropped, and the list is checked again (disabled meanwhile).
+    WhileRunning,
+    /// The list changes once it has finished: a running check is dropped
+    /// then and the list checked again, buttons kept.
+    OnceFinished,
+}
+
 pub(super) enum Command {
     ReconcileLibrary {
         library: SharedLibrary,
@@ -499,25 +512,56 @@ impl Command {
         }
     }
 
-    /// Changes a save, a memory card or what the Save Centre lists for one
-    /// (restore, Undo, a copy, a remembered choice). A save check that
-    /// overlaps one is dropped and made again after it (ORACLE 2026-12-23).
-    pub(super) fn changes_saves(&self) -> bool {
+    /// How this command changes what the Save Centre lists (review C B2,
+    /// B3): every save job is named, so a new one must be placed here.
+    pub(super) fn save_change(&self) -> SaveChange {
         use super::card_restore::Job as Card;
+        use super::card_restore::panel::PanelJob as Panel;
+        use super::single_file_restore::Job as Single;
         use super::xbox_saves::Job as Xbox;
         match self {
-            Command::SingleFileRestore(..)
-            | Command::SaveLocalCopy { .. }
-            | Command::SaveTracking(..) => true,
-            Command::CardRestore(job) => matches!(
-                **job,
-                Card::Panel(..) | Card::Prepare { .. } | Card::Apply { .. }
-            ),
-            Command::XboxSaves(job) => !matches!(
-                **job,
-                Xbox::Read | Xbox::Export { .. } | Xbox::Preview { .. }
-            ),
-            _ => false,
+            Command::CardRestore(job) => match &**job {
+                // Writes to a memory card.
+                Card::Apply { .. } | Card::Undo { .. } => SaveChange::WhileRunning,
+                Card::Panel(panel) => match panel {
+                    // Finishes or undoes an interrupted restore on a card.
+                    Panel::Recover { .. } | Panel::Undo { .. } => SaveChange::WhileRunning,
+                    // Records, reviews and the backup store only.
+                    Panel::Records { .. }
+                    | Panel::Review { .. }
+                    | Panel::MarkReviewed { .. }
+                    | Panel::Storage { .. }
+                    | Panel::Retire { .. } => SaveChange::None,
+                },
+                // Reads cards, or writes a backup of one.
+                Card::History { .. }
+                | Card::Create { .. }
+                | Card::Inspect { .. }
+                | Card::Prepare { .. } => SaveChange::None,
+            },
+            Command::XboxSaves(job) => match &**job {
+                // Writes into the console's drive.
+                Xbox::Restore { .. } | Xbox::Undo(..) => SaveChange::WhileRunning,
+                // Reads the drive, or writes or removes a backup of it.
+                Xbox::Read
+                | Xbox::Export { .. }
+                | Xbox::Backup { .. }
+                | Xbox::Preview { .. }
+                | Xbox::Delete { .. }
+                | Xbox::MeasureGame { .. }
+                | Xbox::BackupGame { .. }
+                | Xbox::ListGameBackups { .. } => SaveChange::None,
+            },
+            Command::SingleFileRestore(job) => match &**job {
+                Single::Apply { .. } | Single::Undo { .. } | Single::UndoKeepingNewer { .. } => {
+                    SaveChange::WhileRunning
+                }
+                Single::Prepare { .. } => SaveChange::None,
+            },
+            // A new copy, or a remembered choice: listed once finished. A
+            // copy from a drive that hangs never holds up the checks (R3).
+            Command::SaveLocalCopy { .. } | Command::SaveTracking(..) => SaveChange::OnceFinished,
+            _ => SaveChange::None,
         }
     }
 

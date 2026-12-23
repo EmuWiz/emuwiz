@@ -8,7 +8,7 @@ use archivefs_core::persistent_state_inventory::PersistentStateInventory;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 /// A larger file is not read (a kept list is a few MB at most).
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -19,6 +19,9 @@ pub(super) struct KeptCheck {
     pub taken_unix: i64,
     pub inventory: PersistentStateInventory,
     pub modified: super::save_centre_rows::Modified,
+    /// Each listed state's file-name match, as the check found it: the kept
+    /// list never works one out on the window thread (review C B1).
+    pub name_matches: super::saves_states::NameMatches,
 }
 
 /// Where the last check is kept, in EmuWiz's own data folder.
@@ -32,6 +35,7 @@ pub(super) fn keep(
     taken_unix: i64,
     inventory: &PersistentStateInventory,
     modified: &super::save_centre_rows::Modified,
+    name_matches: &super::saves_states::NameMatches,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -41,6 +45,7 @@ pub(super) fn keep(
         taken_unix,
         inventory: inventory.clone(),
         modified: modified.clone(),
+        name_matches: name_matches.clone(),
     };
     archivefs_core::save_library::state_origin::save_json(path, &kept)
 }
@@ -48,9 +53,11 @@ pub(super) fn keep(
 /// Keeps an accepted check on a short thread of its own. Checks are kept in
 /// the order they were accepted: a slower write of an older one never
 /// replaces a newer one.
+#[cfg(not(test))]
 pub(super) fn keep_in_background(
     inventory: PersistentStateInventory,
     modified: super::save_centre_rows::Modified,
+    name_matches: super::saves_states::NameMatches,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static ACCEPTED: AtomicU64 = AtomicU64::new(0);
@@ -69,7 +76,7 @@ pub(super) fn keep_in_background(
                 return;
             }
             if let Some(path) = default_path()
-                && let Err(error) = keep(&path, taken, &inventory, &modified)
+                && let Err(error) = keep(&path, taken, &inventory, &modified, &name_matches)
             {
                 log::debug!("save centre: the last check was not kept: {error}");
                 return;
@@ -139,7 +146,12 @@ mod tests {
         let path = dir.path().join("data").join("save-centre-last-check.json");
         let mut modified = super::super::save_centre_rows::Modified::new();
         modified.insert(PathBuf::from("/saves/a.srm"), 1_700_000_000);
-        keep(&path, 1_766_500_000, &inventory(), &modified).unwrap();
+        let mut matches = super::super::saves_states::NameMatches::new();
+        matches.insert(
+            PathBuf::from("/states/a.state"),
+            archivefs_core::save_library::state_names::FilenameMatch::Unique(7),
+        );
+        keep(&path, 1_766_500_000, &inventory(), &modified, &matches).unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -149,6 +161,10 @@ mod tests {
         assert_eq!(kept.taken_unix, 1_766_500_000);
         assert_eq!(kept.inventory, inventory());
         assert_eq!(kept.modified, modified);
+        assert_eq!(
+            kept.name_matches, matches,
+            "matches are kept, not worked out again"
+        );
 
         let link = dir.path().join("link.json");
         std::os::unix::fs::symlink(&path, &link).unwrap();

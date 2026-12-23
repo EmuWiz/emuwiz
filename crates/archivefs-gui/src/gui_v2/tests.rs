@@ -13646,9 +13646,10 @@ fn the_save_centre_checks_a_new_library_again_but_not_the_completed_first_rows()
     // A partial first page (games still arriving) does not start a check.
     app.loaded = true;
     assert!(app.library_ready_for_saves());
-    let mut partial = Library::default();
-    partial.arriving = true;
-    app.first_rows_completed(Arc::new(partial));
+    app.first_rows_completed(Arc::new(Library {
+        arriving: true,
+        ..Library::default()
+    }));
     assert!(
         !app.library_ready_for_saves(),
         "not before every row is known"

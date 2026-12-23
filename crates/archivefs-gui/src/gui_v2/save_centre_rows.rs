@@ -231,6 +231,31 @@ mod tests {
         }
     }
 
+    /// Review C B1: a state the worker did not match is "not known yet" on
+    /// the page; nothing builds a candidate for every library game while the
+    /// page draws (that froze the window with the kept last check: 81% of
+    /// the window thread at 2,994 saves and 146,952 games).
+    #[test]
+    fn the_page_never_works_out_a_name_match_itself() {
+        use super::super::saves_states::{NameMatches, listed_name_match, matched_by_name};
+        use archivefs_core::save_library::state_names::{Associations, FilenameMatch};
+        let state = record(
+            std::path::Path::new("/states/Some Game.state"),
+            PersistentStateType::SaveState,
+        );
+        assert!(matched_by_name(&state));
+        // The library is not needed: an empty one is passed, and a game of
+        // the same name would not be looked for either.
+        let none = listed_name_match(&state, &[], &Associations::default(), &NameMatches::new());
+        assert_eq!(none, None, "not known yet, never worked out here");
+        let mut found = NameMatches::new();
+        found.insert(state.path.clone(), FilenameMatch::Unique(5));
+        assert_eq!(
+            listed_name_match(&state, &[], &Associations::default(), &found),
+            Some(FilenameMatch::Unique(5))
+        );
+    }
+
     /// ORACLE 2026-12-23: the Save Centre lists the newest save first; one
     /// whose time is unknown goes last, and equal times keep their order.
     #[test]

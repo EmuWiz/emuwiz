@@ -77,6 +77,14 @@ pub(super) struct SavesStatesState {
     /// Commands changing saves that have not finished (restore, Undo, a
     /// copy, a remembered choice): no check starts while one runs.
     pub(super) changing: std::collections::BTreeSet<u64>,
+    /// Commands that change what is listed only once they finish (a local
+    /// copy, a remembered choice): checks go on while they run; when one
+    /// ends, a running check is dropped and the list is checked again
+    /// quietly, buttons kept (review C R3, R5).
+    pub(super) quiet_changes: std::collections::BTreeSet<u64>,
+    pub(super) recheck_quietly: bool,
+    /// The library number the kept list's game names were worked out for.
+    pub(super) kept_rows_for: Option<u64>,
     /// Goes up when such a command starts and again when it ends, and when
     /// a running check is stopped: a result asked for under another number
     /// is never shown or kept.
@@ -114,12 +122,39 @@ impl SavesStatesState {
         self.recheck_after_change = true;
     }
 
+    /// A command that changes the list only once it finishes is starting.
+    pub(super) fn quiet_change_started(&mut self, id: u64) {
+        self.quiet_changes.insert(id);
+    }
+
     /// A command that changed saves has ended (whatever its outcome).
     pub(super) fn change_finished(&mut self, id: u64) {
         if self.changing.remove(&id) {
             self.supersede_running_check();
             self.recheck_after_change = true;
+        } else if self.quiet_changes.remove(&id) {
+            self.supersede_running_check();
+            self.recheck_quietly = true;
         }
+    }
+
+    /// The list on screen is from before (the kept last check, or before a
+    /// save changed): nothing that decides from it (backups, restore points)
+    /// is read for it, and no action is offered on it.
+    pub(super) fn showing_past_list(&self) -> bool {
+        self.kept_from.is_some() || (self.recheck_after_change && self.changing.is_empty())
+    }
+
+    /// A fresh check was shown: what was read for the list before it (backup
+    /// history, restore points, untied saves) is read again for this one.
+    pub(super) fn fresh_list_shown(&mut self) {
+        self.kept_from = None;
+        self.kept_read = None;
+        self.recheck_after_change = false;
+        self.recheck_quietly = false;
+        self.snapshots.loaded_for = None;
+        self.snapshots.untied.for_key = None;
+        self.card_restore.loaded_for = None;
     }
 
     /// Whatever check runs now is from before: it stops at its next step
@@ -142,7 +177,7 @@ impl SavesStatesState {
     /// A save changed since the list was checked, and no check has been
     /// started for that yet.
     pub(super) fn wants_recheck(&self) -> bool {
-        self.recheck_after_change
+        (self.recheck_after_change || self.recheck_quietly)
             && self.changing.is_empty()
             && self.started_epoch != Some(self.change_epoch)
     }
@@ -178,7 +213,9 @@ impl SavesStatesState {
                     self.row_games =
                         super::save_centre_rows::confirmed_games(&kept.inventory.records, library);
                     self.modified = kept.modified;
+                    self.name_matches = kept.name_matches;
                     self.inventory = Some(kept.inventory);
+                    self.kept_rows_for = None;
                     self.kept_from = Some(kept.taken_unix);
                 }
             }
@@ -809,9 +846,11 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             if app.saves_states.loading {
                 ui.spinner();
             }
-            ui.label(format!(
-                "These are your saves {}. EmuWiz is checking them again; buttons return when that is done.",
-                super::save_centre_kept::from_words(taken, now)
+            let when = super::save_centre_kept::from_words(taken, now);
+            ui.label(past_list_words(
+                &format!("These are your saves {when}."),
+                app.saves_states.loading,
+                app.saves_states.error.as_deref(),
             ));
         });
         ui.add_enabled_ui(false, |ui| {
@@ -826,7 +865,11 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             if app.saves_states.loading {
                 ui.spinner();
             }
-            ui.label("A save just changed. EmuWiz is checking the list again; buttons return when that is done.");
+            ui.label(past_list_words(
+                "A save just changed since this list was made.",
+                app.saves_states.loading,
+                app.saves_states.error.as_deref(),
+            ));
         });
         ui.add_enabled_ui(false, |ui| {
             show_records(app, ui, &selected_game, &state_target);
@@ -834,6 +877,19 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         return;
     }
     show_records(app, ui, &selected_game, &state_target);
+}
+
+/// What the note above a past list says: still checking, or why not.
+fn past_list_words(what: &str, loading: bool, error: Option<&str>) -> String {
+    if loading {
+        format!("{what} EmuWiz is checking them again; buttons return when that is done.")
+    } else if let Some(error) = error {
+        format!(
+            "{what} The new check did not finish ({error}). Press Refresh save locations to try again."
+        )
+    } else {
+        format!("{what} Press Refresh save locations to check them again.")
+    }
 }
 
 /// The listed saves, and everything that acts on them.
@@ -896,8 +952,10 @@ fn show_records(
             &app.saves_states.name_matches,
         );
         let key = super::save_snapshots::pre_cheat_key(game);
-        super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
-        super::save_snapshots::ensure_untied(app, game.archive.id, untied);
+        if !app.saves_states.showing_past_list() {
+            super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
+            super::save_snapshots::ensure_untied(app, game.archive.id, untied);
+        }
         snapshot_overview(ui, &app.saves_states.snapshots);
         super::save_snapshots::show_pre_cheat_backups(ui, app);
         super::save_compatibility::show(app, ui, game);
@@ -993,6 +1051,11 @@ fn show_records(
                 "No saves match these filters",
                 "This does not mean your saves are missing. Clear the search and filters to see all records in this view.",
             )
+        } else if selected_game.is_some() && app.saves_states.showing_past_list() {
+            (
+                "Checking this game's saves…",
+                "EmuWiz is checking your save locations again. Saves for this game appear here when that is done.",
+            )
         } else if selected_game.is_some() {
             (
                 "No saves found for this game",
@@ -1055,7 +1118,9 @@ fn show_records(
                 super::card_restore::card_location(record, &inventory.records).ok()
             })
             .collect();
-        super::card_restore::ensure_history(app, locations);
+        if !app.saves_states.showing_past_list() {
+            super::card_restore::ensure_history(app, locations);
+        }
         // Restore records and storage come after the person's own saves
         // (at 1280x720 they hid every save, 2026-12-23), unless a record
         // needs attention: restores are paused then, and that is seen first.
@@ -1740,7 +1805,9 @@ pub(super) fn fill_member_names(
 }
 
 /// For an existing RetroArch save state with no recorded identity: the game
-/// its file name (or the person's remembered choice) points to.
+/// its file name (or the person's remembered choice) points to. Tests only:
+/// it builds a candidate for every library game, so the page never calls it.
+#[cfg(test)]
 pub(super) fn state_name_match(
     record: &PersistentStateRecord,
     library: &[Game],
@@ -1751,18 +1818,20 @@ pub(super) fn state_name_match(
     matched_by_name(record).then(|| names.game_for_listed(&record.path, &name_candidates(library)))
 }
 
-/// As [`state_name_match`], from what the inventory worker already found;
-/// worked out here only for a record it did not see.
+/// A state's file-name match, as the inventory worker found it. A record it
+/// did not match has none here ("not known yet"): working it out on the
+/// window thread built a candidate for every library game, per save and per
+/// frame (the dev.10.3 hang; again with the kept last check, review C B1).
 pub(super) fn listed_name_match(
     record: &PersistentStateRecord,
-    library: &[Game],
-    names: &archivefs_core::save_library::state_names::Associations,
+    _library: &[Game],
+    _names: &archivefs_core::save_library::state_names::Associations,
     found: &NameMatches,
 ) -> Option<archivefs_core::save_library::state_names::FilenameMatch> {
-    match found.get(&record.path) {
-        Some(found) if matched_by_name(record) => Some(found.clone()),
-        _ => state_name_match(record, library, names),
-    }
+    found
+        .get(&record.path)
+        .filter(|_| matched_by_name(record))
+        .cloned()
 }
 
 /// The association, if any, that lists `record` on `game`'s page.
@@ -1773,7 +1842,12 @@ pub(super) fn game_association(
     library: &[Game],
     names: &archivefs_core::save_library::state_names::Associations,
 ) -> Option<GameAssociation> {
-    game_association_listed(record, game, library, names, &NameMatches::new())
+    // What the worker would have found for this record.
+    let found: NameMatches = state_name_match(record, library, names)
+        .map(|found| (record.path.clone(), found))
+        .into_iter()
+        .collect();
+    game_association_listed(record, game, library, names, &found)
 }
 
 /// As [`game_association`], taking a state's file-name match from what the
