@@ -117,6 +117,15 @@ fn accepted_action(folder: PathBuf, search: bool) -> FolderAction {
     }
 }
 
+/// The message of the search that stopped at `folder`, and says nothing else:
+/// once the folder is accepted, it is about a problem that is gone.
+fn only_about(message: &str, folder: &Path) -> bool {
+    message.starts_with("1 game folder was not fully scanned.")
+        && message.contains(&format!("{}: ", folder.display()))
+        && !message.contains("mounted folder")
+        && !message.contains("\n\n")
+}
+
 fn named(folders: &[PathBuf]) -> String {
     let names: Vec<_> = folders
         .iter()
@@ -281,6 +290,13 @@ impl App {
                 if !self.library_scan_running()
                     && let Some((folder, search)) = self.library_folders.checking.take()
                 {
+                    if self
+                        .notice
+                        .as_ref()
+                        .is_some_and(|notice| only_about(&notice.message, &folder))
+                    {
+                        self.notice = None;
+                    }
                     self.start_library_folders(accepted_action(folder, search));
                 }
             }
@@ -470,6 +486,27 @@ mod tests {
             FolderAction::Rescan(folders) if folders == [folder.clone()]
         ));
         assert!(matches!(accepted_action(folder, false), FolderAction::Load));
+    }
+
+    #[test]
+    fn an_accepted_folder_takes_only_its_own_message_away() {
+        let warning = |folders: &[&str]| {
+            crate::gui_v2::backend::scan_warning_text(&archivefs_core::ScanPersistSummary {
+                folder_errors: folders
+                    .iter()
+                    .map(|folder| (PathBuf::from(folder), "on another drive".to_string()))
+                    .collect(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let games = Path::new("/nowhere/games");
+        let one = warning(&["/nowhere/games"]);
+        assert!(only_about(&one, games));
+        assert!(!only_about(&one, Path::new("/nowhere/other")));
+        assert!(!only_about(&one, Path::new("/nowhere/game")));
+        assert!(!only_about(&warning(&["/nowhere/games", "/b"]), games));
+        assert!(!only_about(&format!("{one}\n\nAnother problem"), games));
     }
 
     #[test]

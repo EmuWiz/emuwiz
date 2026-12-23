@@ -491,6 +491,11 @@ pub(crate) fn show_rebind_dialog(
             .max_height((screen.y - 260.0).max(120.0))
             .show(ui, |ui| {
                 ui.set_width(width);
+                // The line below cuts a long path off at its end, which is
+                // the part that says which folder it is.
+                if let Some(name) = path.file_name() {
+                    ui.strong(name.to_string_lossy());
+                }
                 if widgets::path_value(ui, "Folder", &path) {
                     ui.ctx().copy_text(path.display().to_string());
                 }
@@ -1252,7 +1257,8 @@ mod tests {
             last = Some(output);
         }
         let last = last.unwrap();
-        for label in [ACCEPT_FOLDER, "Cancel", "Copy"] {
+        // "games" is the end of the long path, which its own line cuts off.
+        for label in [ACCEPT_FOLDER, "Cancel", "Copy", "games"] {
             let (before, _) = painted(&first, label).expect(label);
             let (after, visible) = painted(&last, label).expect(label);
             assert!(visible, "{label} is on screen: {after:?}");

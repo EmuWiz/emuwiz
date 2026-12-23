@@ -466,6 +466,50 @@ fn a_review_cannot_be_replayed_and_a_matching_source_needs_no_review() {
     assert!(error.contains("nothing to review"), "{error}");
 }
 
+/// EmuWiz's own work on the library in the background is no reason to refuse
+/// a yes; anything the player was shown that is different now is.
+#[test]
+fn a_confirmed_review_survives_only_writes_that_change_nothing_shown() {
+    let confirm = |f: &Fixture, review: &_| {
+        archivefs_core::rebind_source_after_review_at(f.db.path(), review)
+    };
+    let prepared = || {
+        let mut f = Fixture::new(&["games", "other"]);
+        f.add(0, "game.zip");
+        f.add(1, "elsewhere.zip");
+        f.scan();
+        f.replace_root(0, "former");
+        fs::write(f.roots[0].join("game.zip"), b"fixture bytes").unwrap();
+        let review = f.db.review_source_rebind(f.source_id(0)).unwrap();
+        assert_eq!((review.games_looked_for, review.games_found), (1, 1));
+        (f, review)
+    };
+
+    // Another folder's games were worked on: the strict check refuses, the
+    // player's yes still counts.
+    let (mut f, review) = prepared();
+    f.add(1, "new.zip");
+    refused(f.db.confirm_source_rebind(&review));
+    confirm(&f, &review).unwrap();
+    assert_eq!(f.health(0).generation, review.generation + 1);
+    // Once only.
+    assert!(confirm(&f, &review).is_err());
+
+    // The games shown as found are gone since.
+    let (mut f, review) = prepared();
+    f.add(1, "new.zip");
+    fs::remove_file(f.roots[0].join("game.zip")).unwrap();
+    refused(confirm(&f, &review));
+    assert_eq!(f.health(0).generation, review.generation);
+
+    // The drive was changed once more.
+    let (f, review) = prepared();
+    f.replace_root(0, "former-again");
+    fs::write(f.roots[0].join("game.zip"), b"fixture bytes").unwrap();
+    refused(confirm(&f, &review));
+    assert_eq!(f.health(0).generation, review.generation);
+}
+
 #[test]
 fn a_wrong_recorded_binding_in_a_review_refuses() {
     let mut f = Fixture::new(&["games"]);

@@ -203,6 +203,16 @@ impl SourceRebindReview {
     pub fn most_games_absent(&self) -> bool {
         self.games_looked_for > 0 && self.games_found * 2 < self.games_looked_for
     }
+
+    /// Everything the player was shown is as it was; only the library was
+    /// written to in between.
+    pub(crate) fn says_the_same_as(&self, other: &Self) -> bool {
+        *self
+            == Self {
+                epoch: self.epoch,
+                ..other.clone()
+            }
+    }
 }
 
 /// Prefix of every refusal caused by a source that changed after review.
