@@ -60,6 +60,7 @@ pub mod dim_contents;
 pub mod disk_audit;
 pub mod divergence;
 pub mod duel;
+mod entry_parts;
 pub mod expected_inventory;
 pub mod extras_lists;
 pub mod firmware_evidence;

@@ -27,10 +27,17 @@ pub(super) struct State {
     /// Chosen while other folder work was running; added when that ends.
     add_next: Option<PathBuf>,
     pub loaded: bool,
+    /// The library changed while the folders were being read: that answer is
+    /// outdated and they are read again.
+    pub library_changed_during_read: bool,
     pub folders: Vec<FolderOverview>,
     /// What the last single-folder rescan or add found.
     pub report: Option<(String, RescanReport)>,
     pub error: Option<String>,
+    /// The error is about something the person asked for: the page reading
+    /// itself again does not wipe it.
+    error_from_action: bool,
+    last_was_load: bool,
 }
 
 /// What the background job does.
@@ -191,14 +198,18 @@ impl App {
             self.activity
                 .queue_with(&label, Route::LibraryFolders, CancelPolicy::NotCancellable);
         self.library_folders.job = Some(job);
-        self.library_folders.error = None;
+        self.library_folders.last_was_load = matches!(action, FolderAction::Load);
+        if !(self.library_folders.last_was_load && self.library_folders.error_from_action) {
+            self.library_folders.error = None;
+            self.library_folders.error_from_action = false;
+        }
         self.send(job, Command::LibraryFolders { action });
     }
 
     pub(super) fn finish_library_folders(&mut self, result: Result<LibraryFolders, String>) {
         let state = &mut self.library_folders;
         state.job = None;
-        state.loaded = true;
+        state.loaded = !std::mem::take(&mut state.library_changed_during_read);
         match result {
             Ok(found) => {
                 let scanned = found.report.is_some();
@@ -211,7 +222,10 @@ impl App {
                     self.load(false);
                 }
             }
-            Err(error) => state.error = Some(error),
+            Err(error) => {
+                state.error = Some(error);
+                state.error_from_action = !state.last_was_load;
+            }
         }
         if let Some(folder) = self.library_folders.add_next.take() {
             self.start_library_folders(FolderAction::Add(folder));
@@ -364,6 +378,54 @@ mod tests {
         }));
         assert!(app.library_folders.add_next.is_none());
         assert!(app.library_folders.job.is_some_and(|job| job != u64::MAX));
+    }
+
+    /// The page may read beside a scan: what it read before the scan was saved
+    /// ("Not scanned yet") must not stay.
+    #[test]
+    fn the_folders_are_read_again_when_the_library_changed() {
+        let context = egui::Context::default();
+        let mut app = crate::gui_v2::tests::fixture(&context);
+        let (requests, taken) = std::sync::mpsc::channel();
+        let (answers, events) = std::sync::mpsc::channel();
+        app.backend = crate::gui_v2::backend::Backend::with_channels(requests, events);
+        let read = || {
+            Ok(LibraryFolders {
+                folders: Vec::new(),
+                report: None,
+            })
+        };
+        let library_arrives = |app: &mut App| {
+            let library = app.library.clone();
+            answers
+                .send(crate::gui_v2::backend::Event::Finished {
+                    id: u64::MAX - 7,
+                    outcome: Ok(crate::gui_v2::backend::Payload::Library(library)),
+                })
+                .unwrap();
+            app.poll(&context);
+        };
+        // The library changes after the page was read ...
+        app.start_library_folders(FolderAction::Load);
+        app.finish_library_folders(read());
+        assert!(app.library_folders.loaded);
+        library_arrives(&mut app);
+        assert!(!app.library_folders.loaded);
+        // ... and while it is being read.
+        app.start_library_folders(FolderAction::Load);
+        library_arrives(&mut app);
+        app.finish_library_folders(read());
+        assert!(!app.library_folders.loaded);
+        app.start_library_folders(FolderAction::Load);
+        app.finish_library_folders(read());
+        assert!(app.library_folders.loaded);
+        // What a person asked for and failed stays said.
+        app.start_library_folders(FolderAction::Rescan(vec!["/a".into()]));
+        app.finish_library_folders(Err("not connected".into()));
+        app.start_library_folders(FolderAction::Load);
+        app.finish_library_folders(read());
+        assert_eq!(app.library_folders.error.as_deref(), Some("not connected"));
+        drop(taken);
     }
 
     #[test]
