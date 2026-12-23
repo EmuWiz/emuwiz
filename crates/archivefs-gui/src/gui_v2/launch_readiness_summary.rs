@@ -2170,11 +2170,21 @@ pub(crate) fn show(
                 }
             }
         });
-        for warning in summary.warnings.iter().take(2) {
+        // The short note replaces the one-line warning it expands (said once).
+        let said_in_note = summary.note.is_some();
+        for warning in summary
+            .warnings
+            .iter()
+            .filter(|warning| {
+                !(said_in_note
+                    && warning.as_str() == archivefs_core::patch_manager::PCSX2_CHOOSES_WORDS)
+            })
+            .take(2)
+        {
             ui.colored_label(crate::ui::theme::warning(ui), warning);
         }
-        if !brief && let Some(note) = &summary.note {
-            ui.label(note);
+        if let Some(note) = &summary.note {
+            ui.colored_label(crate::ui::theme::warning(ui), note);
         }
         // Before Play: another route plays this game while the chosen copy
         // stops its own emulator; that refusal's fixes are offered here.

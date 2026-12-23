@@ -900,7 +900,7 @@ pub use pcsx2::{
     Pcsx2InstallationCandidate, ReadOnlyFilesystem, ReadOnlyPcsx2Adapter,
 };
 pub use pcsx2_firmware::{
-    FlatpakAccess, Pcsx2BiosAnswer, Pcsx2BiosFinding, Pcsx2BiosSelection,
+    FlatpakAccess, PCSX2_CHOOSES_WORDS, Pcsx2BiosAnswer, Pcsx2BiosFinding, Pcsx2BiosSelection,
     Pcsx2BiosVerificationOutcome, Pcsx2GameInspectionWithFirmware, Pcsx2VerifiedBios,
     flatpak_app_id_of, flatpak_existing_access, flatpak_own_folder,
     inspect_pcsx2_game_with_firmware_evidence, lexical_normal, pcsx2_bios_read_grants,

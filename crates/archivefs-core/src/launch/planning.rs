@@ -368,7 +368,7 @@ fn firmware_condition(
             None,
             Some(LaunchWarning::new(
                 LaunchWarningKind::Pcsx2ChoosesBios,
-                "PCSX2 will choose a BIOS itself",
+                crate::patch_manager::PCSX2_CHOOSES_WORDS,
             )),
         ),
         FirmwareReadiness::Missing => (
