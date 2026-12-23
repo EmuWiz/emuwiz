@@ -125,6 +125,9 @@ pub(super) fn remembered_play_step(
     }
 }
 
+/// Under the remembered cards, until the whole list is read.
+pub(super) const START_PAGE_NOTE: &str = "Showing your first games while the rest of your list loads. Search, letters and systems are ready in a moment.";
+
 /// The shared "still checking" line for a game whose catalogue results are
 /// being read, on every page that would otherwise show its readiness.
 pub(super) fn pending_answer(ui: &mut egui::Ui) {
@@ -319,6 +322,14 @@ pub(super) struct BrowsePlayState {
     /// order): the shelf keeps drawing its list until the new filter answer,
     /// never emptying in between.
     pub(super) keep_list_until_answer: bool,
+    /// The cards remembered from the last complete list, shown by the shelf
+    /// (and nowhere else) until this start's first rows arrive.
+    pub(super) start_page: Option<Arc<super::start_page::StartPage>>,
+    /// The remembered total, shown while the list drawn is still the
+    /// remembered cards (until the first filter answer).
+    pub(super) start_total: Option<usize>,
+    /// The last view remembered for the next start, so it is written once.
+    pub(super) remembered_for: Option<(super::start_page::Stamp, super::start_page::View, usize)>,
     /// Play pressed on this game while its catalogue results were still being
     /// read, and when: it starts once they are in, by the usual rules.
     pub(super) play_after_checks: Option<RememberedPlay>,
@@ -626,7 +637,29 @@ fn two_line_title(text: &str, width: f32) -> egui::text::LayoutJob {
 
 impl App {
     pub(super) fn browse_play(&mut self, ui: &mut egui::Ui, selected_id: Option<i64>) {
-        let library = self.library.clone();
+        // Before this start's first rows: the remembered cards, while the
+        // shelf still opens with the view they were for (a search or another
+        // system shows "Loading…" instead).
+        if !self.loaded
+            && self.browse_play.start_page.as_ref().is_some_and(|page| {
+                super::start_page::view_of(
+                    &self.filter,
+                    self.one_per_game.view.enabled,
+                    self.collections.scoped().is_some(),
+                )
+                .as_ref()
+                    != Some(&page.view)
+            })
+        {
+            self.browse_play.start_page = None;
+        }
+        let preview = (!self.loaded)
+            .then(|| self.browse_play.start_page.clone())
+            .flatten();
+        let library = match &preview {
+            Some(page) => page.library.clone(),
+            None => self.library.clone(),
+        };
         let selected_game = selected_id.and_then(|id| library.game(id).cloned());
         // Decided before anything is drawn: a widget that overflows widens the
         // parent, and the layout below must not be sized from that.
@@ -636,7 +669,9 @@ impl App {
 
         let sort_in_toolbar = self.browse_play_toolbar(ui);
         let short = ui.ctx().screen_rect().height() < VIEW_MENU_BELOW;
-        if library_compact(ui.ctx()) {
+        if preview.is_some() {
+            // Systems, batches and collections wait for the whole list.
+        } else if library_compact(ui.ctx()) {
             self.batch_selection
                 .retain(|id| library.by_id.contains_key(&id));
             self.browse_play_batch_controls(ui, &library);
@@ -657,14 +692,21 @@ impl App {
             ui.add_space(theme::SPACE_XS);
             self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
         }
-        let indices = self.browse_play_indices();
-        let before_grouping = indices.len();
-        let indices = self.one_per_game_rows(ui.ctx(), indices);
-        self.browse_play.list_counts = Some((before_grouping, indices.len()));
-        self.library_selection_shortcuts(ui.ctx(), &indices);
-        self.browse_play_sort_note(ui, &library, &indices);
-        self.library_selection_bar(ui, &indices);
-        self.library_selection_claim_escape(ui.ctx());
+        let indices = if let Some(page) = &preview {
+            self.browse_play.start_total = Some(page.total);
+            page.indices.clone()
+        } else {
+            let indices = self.browse_play_indices();
+            let before_grouping = indices.len();
+            let indices = self.one_per_game_rows(ui.ctx(), indices);
+            self.browse_play.list_counts = Some((before_grouping, indices.len()));
+            self.library_selection_shortcuts(ui.ctx(), &indices);
+            self.browse_play_sort_note(ui, &library, &indices);
+            self.library_selection_bar(ui, &indices);
+            self.library_selection_claim_escape(ui.ctx());
+            self.remember_start_page(&indices);
+            indices
+        };
         let blue = theme::blue_profile(ui);
         self.browse_play_background(ui.ctx(), blue);
         ui.add_space(theme::SPACE_XS);
@@ -1122,7 +1164,10 @@ impl App {
             if !only_library_changed {
                 self.browse_play.place = None;
             }
-            self.browse_play.reset_scroll |= !only_members_changed && !only_library_changed;
+            // The remembered cards handed over: the same games, same place.
+            let from_start_page = self.browse_play.start_total.is_some();
+            self.browse_play.reset_scroll |=
+                !only_members_changed && !only_library_changed && !from_start_page;
             if self
                 .browse_play
                 .key
@@ -1148,9 +1193,11 @@ impl App {
                     self.change_filter();
                 }
             } else if self.library.games.len() <= IMMEDIATE_FILTER_LIMIT {
+                self.browse_play.keep_list_until_answer = false;
+                self.browse_play.start_total = None;
                 self.browse_play.indices = Arc::new(self.library.filter(&self.filter));
                 self.browse_play_check_place();
-            } else if only_library_changed
+            } else if (only_library_changed || from_start_page)
                 && self.browse_play.keep_list_until_answer
                 && (self.browse_play.indices.iter()).all(|&i| i < self.library.games.len())
             {
@@ -1160,6 +1207,7 @@ impl App {
                 self.change_filter();
             } else {
                 self.browse_play.keep_list_until_answer = false;
+                self.browse_play.start_total = None;
                 self.browse_play.indices = Arc::default();
                 self.browse_play.applied_generation = None;
                 self.change_filter();
@@ -1174,6 +1222,7 @@ impl App {
             self.browse_play.indices = Arc::new(self.indices.clone());
             self.browse_play.applied_generation = Some(self.filter_generation);
             self.browse_play.keep_list_until_answer = false;
+            self.browse_play.start_total = None;
             self.browse_play_check_place();
         }
         let base = self.browse_play.indices.clone();
@@ -1880,7 +1929,17 @@ impl App {
             ui.label("Updating results…");
             return;
         }
-        self.browse_play_summary(ui, indices.len());
+        // Until the first answer, the remembered total: the list drawn is
+        // the first of the remembered cards.
+        let shown = self.browse_play.start_total.unwrap_or(indices.len());
+        self.browse_play_summary(ui, shown);
+        if self.browse_play.start_total.is_some() {
+            ui.label(
+                RichText::new(START_PAGE_NOTE)
+                    .size(theme::METADATA_SIZE)
+                    .color(theme::SECONDARY_TEXT),
+            );
+        }
         if indices.is_empty() && self.collection_empty(ui) {
             return;
         }
@@ -1889,7 +1948,10 @@ impl App {
             return;
         }
 
-        self.browse_play_alpha_strip(ui, library, indices);
+        // Letters need the whole list.
+        if self.browse_play.start_total.is_none() {
+            self.browse_play_alpha_strip(ui, library, indices);
+        }
         let reset = std::mem::take(&mut self.browse_play.reset_scroll);
         let list = self.filter.list;
         let scroll_height = ui.available_height().max(160.0);
@@ -2376,6 +2438,12 @@ impl App {
     /// and Shift change the multi-select set; a plain click opens the game
     /// exactly as before and empties the set.
     fn browse_play_row_clicked(&mut self, ui: &egui::Ui, id: i64, list: &[usize]) {
+        // A remembered card is opened, never put in a selection: the list
+        // it belongs to is not read yet.
+        if !self.loaded {
+            self.go(Route::BrowsePlayGame(id));
+            return;
+        }
         let modifiers = ui.input(|input| input.modifiers);
         if !self.library_selection_click(id, modifiers, list) {
             self.go(Route::BrowsePlayGame(id));
@@ -2733,6 +2801,54 @@ impl App {
                     )
                 });
         }
+    }
+
+    /// Remembers the first cards of the list shown, for the next start,
+    /// once the list is complete and answered for a view a start opens with.
+    /// Written once per library read and view, off this thread.
+    fn remember_start_page(&mut self, indices: &Arc<Vec<usize>>) {
+        let library = &self.library;
+        let Some(stamp) = library.start_stamp.clone() else {
+            return;
+        };
+        let answered = self.browse_play.start_total.is_none()
+            && !self.browse_play.keep_list_until_answer
+            && (library.games.len() <= IMMEDIATE_FILTER_LIMIT
+                || (self.filter_dirty.is_none()
+                    && !self.filter_inflight
+                    && self.browse_play.applied_generation == Some(self.filter_generation)));
+        if !answered || !library.settled() || library.results_failed() {
+            return;
+        }
+        let Some(view) = super::start_page::view_of(
+            &self.filter,
+            self.one_per_game.view.enabled,
+            self.collections.scoped().is_some(),
+        ) else {
+            return;
+        };
+        let key = (stamp.clone(), view.clone(), indices.len());
+        if self.browse_play.remembered_for.as_ref() == Some(&key) {
+            return;
+        }
+        self.browse_play.remembered_for = Some(key);
+        let remembered = super::start_page::Remembered {
+            stamp,
+            view,
+            total: indices.len(),
+            ids: (indices.iter())
+                .take(super::start_page::PAGE)
+                .filter_map(|&index| library.games.get(index))
+                .map(|game| game.archive.id)
+                .collect(),
+        };
+        let _ = std::thread::Builder::new()
+            .name("start-page".into())
+            .spawn(move || {
+                if let Err(error) = super::start_page::write(&remembered) {
+                    log::debug!("gui_v2 library: the start page was not remembered: {error}");
+                }
+            });
     }
 
     /// The one answer for a game whose catalogue results are still being

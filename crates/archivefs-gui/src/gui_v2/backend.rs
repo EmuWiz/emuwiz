@@ -752,6 +752,12 @@ pub(super) enum Event {
         id: u64,
         outcome: Result<Payload, String>,
     },
+    /// Before a load's first part: the cards remembered from the last
+    /// complete list, for the Library shelf only (see `start_page`).
+    StartPage {
+        id: u64,
+        page: Box<super::start_page::StartPage>,
+    },
     /// A library load's first part: every game, its catalogue results still
     /// to come. The same load then finishes with the whole library.
     FirstRows {
@@ -1461,9 +1467,35 @@ pub(super) fn execute(
                 safety_copies.as_millis(),
                 (before.elapsed() - safety_copies).as_millis(),
             );
+            // The cards remembered from the last complete list, when it was
+            // written for the library exactly as it is now.
+            let looked = Instant::now();
+            let stamp = Database::open_read_only(&path)
+                .ok()
+                .and_then(|database| super::start_page::stamp(&path, &database));
+            if stamp.is_some()
+                && let Some(page) = super::start_page::for_start(&path)
+            {
+                log::debug!(
+                    "gui_v2 library: remembered start page, {} of {} games, {} ms",
+                    page.indices.len(),
+                    page.total,
+                    looked.elapsed().as_millis()
+                );
+                let _ = answers.send(Event::StartPage {
+                    id,
+                    page: Box::new(page),
+                });
+            } else {
+                log::debug!(
+                    "gui_v2 library: no remembered start page for this library ({} ms)",
+                    looked.elapsed().as_millis()
+                );
+            }
             // The games first: the window can show them while their saved
             // catalogue results are read.
-            let (first, rest) = library_first_rows(&path)?;
+            let (mut first, rest) = library_first_rows(&path)?;
+            first.start_stamp = stamp.clone();
             // What RPCS3 has installed now: looked at after the rows are on
             // screen (off this thread, a few seconds at most). A look that
             // changed what is listed has the rows read again, so the complete

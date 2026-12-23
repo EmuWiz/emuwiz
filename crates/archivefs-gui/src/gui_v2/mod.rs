@@ -242,6 +242,7 @@ mod source_impact;
 mod sources_providers;
 #[cfg(test)]
 mod stale_inspection_tests;
+mod start_page;
 mod storage_recompress;
 mod storage_review;
 mod surprise_me;
@@ -1183,6 +1184,21 @@ impl App {
         self.loaded = true;
         self.indices.clear();
         self.refilter();
+        // The remembered cards hand over to the same games here: the shelf
+        // keeps drawing them, in their order, until the filter answers.
+        if let Some(page) = self.browse_play.start_page.take() {
+            let seeded = (page.indices.iter())
+                .map(|&index| {
+                    let id = page.library.games[index].archive.id;
+                    self.library.by_id.get(&id).copied()
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(seeded) = seeded {
+                self.browse_play.indices = Arc::new(seeded);
+                self.browse_play.keep_list_until_answer = true;
+                self.browse_play.start_total = Some(page.total);
+            }
+        }
         self.review.verification_guidance.invalidate();
         self.detail_failed = None;
         if let Some(index) = self.artwork.index.take() {
@@ -3205,6 +3221,22 @@ impl App {
                 // dropped), and only while no library is shown: a reload keeps
                 // the rows and verdicts on screen until the whole one is read,
                 // never turning verified games back into "Checking…".
+                Event::StartPage { id, page } => {
+                    // Only for the start the window waits for, and only if
+                    // the shelf opens with the view the cards were for.
+                    let view = start_page::view_of(
+                        &self.filter,
+                        self.one_per_game.view.enabled,
+                        self.collections.scoped().is_some(),
+                    );
+                    if self.load_job == Some(id)
+                        && !self.loaded
+                        && self.first_rows_of.is_none()
+                        && view.as_ref() == Some(&page.view)
+                    {
+                        self.browse_play.start_page = Some(Arc::from(page));
+                    }
+                }
                 Event::FirstRows { id, library } => {
                     if self.load_job == Some(id) && !self.loaded {
                         self.first_rows_arrived(id, library);
@@ -3218,6 +3250,8 @@ impl App {
                 Event::Finished { id, outcome } => {
                     let was_load_job = self.load_job == Some(id);
                     if was_load_job {
+                        // Remembered cards never outlive their start.
+                        self.browse_play.start_page = None;
                         self.load_job = None;
                         self.scan_job = None;
                     }

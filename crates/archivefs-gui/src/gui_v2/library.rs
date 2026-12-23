@@ -354,6 +354,9 @@ pub(super) struct Game {
     /// The library is still reading this game's saved catalogue results:
     /// nothing about them is known yet (never "verified", never "no match").
     pub checks_pending: bool,
+    /// A remembered card shown before this start has looked at storage:
+    /// whether its file is there is not known yet.
+    pub storage_pending: bool,
     /// An installed game whose installer's folder could not be read at the
     /// last look: it stays listed, and is not offered for play until it can.
     pub installed_unchecked: bool,
@@ -410,6 +413,7 @@ pub(super) const LOOKUP_AFTER_CHECKS: &str =
     "Checking which games are already verified. The lookup list appears as soon as that is done.";
 pub(super) const LOOKUP_AFTER_FAILED_CHECKS: &str = "EmuWiz could not read which games are verified, so nothing is offered for a lookup. Try loading the library again.";
 pub(super) const DETAILS_UNAVAILABLE: &str = "Descriptions and pictures from ScreenScraper could not be read this time; verification is complete and nothing was changed.";
+pub(super) const CHECKING_STORAGE: &str = "Checking storage…";
 pub(crate) const APPLY_AFTER_LOADING: &str =
     "Your library is being read. This can start as soon as that is done.";
 pub(super) const DUPLICATES_AFTER_FAILED_CHECKS: &str = "Comparing needs the catalogue matches, which could not be read. It starts once the library loads completely.";
@@ -515,6 +519,7 @@ impl Game {
             storage: None,
             screenscraper: None,
             checks_pending: false,
+            storage_pending: false,
             installed_unchecked: false,
             search,
         }
@@ -542,6 +547,9 @@ impl Game {
     }
     /// Why it is not there now, if it is not.
     pub fn not_here(&self) -> Option<&'static str> {
+        if self.storage_pending {
+            return Some(CHECKING_STORAGE);
+        }
         match self.storage {
             Some(FolderState::Away) => Some("Storage not connected"),
             Some(FolderState::NotResponding) => Some("Storage not responding"),
@@ -790,6 +798,9 @@ pub(super) struct Library {
     /// The catalogue results could not be read for this list: no game is
     /// verified by it, and none waits for it any longer.
     pub results_failed: bool,
+    /// What the library was read from (see `start_page`): set by a load,
+    /// so a complete list can be remembered for the next start.
+    pub start_stamp: Option<super::start_page::Stamp>,
     /// The saved ScreenScraper details could not be read: verification is
     /// complete, only descriptions and pictures from it are left out.
     pub details_unavailable: bool,

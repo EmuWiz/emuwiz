@@ -89,6 +89,10 @@ pub(super) fn short_window(context: &egui::Context) -> bool {
     context.content_rect().height() < SHORT_GAME_WINDOW
 }
 
+/// Game details opened before the game list is read.
+const DETAILS_AFTER_LOADING: &str =
+    "Loading your game list. This game's details open as soon as it is ready.";
+
 impl App {
     fn romm_library_page(&mut self, ui: &mut egui::Ui) {
         ui.label("Read-only provider browsing. Local EmuWiz evidence is never replaced by RomM metadata.");
@@ -2972,6 +2976,16 @@ impl App {
 
     fn game_detail(&mut self, ui: &mut egui::Ui, id: i64) {
         let library = self.library.clone();
+        if !self.loaded && library.game(id).is_none() {
+            // Opened from a remembered card: its details open with the list.
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(DETAILS_AFTER_LOADING);
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        }
         let Some(game) = library.game(id) else {
             ui.label("This game is not in the current game list. It may have moved or its folder may be disconnected.");
             if primary(ui, "Return to games") {
