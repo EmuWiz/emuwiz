@@ -1107,6 +1107,8 @@ fn the_page_offers_the_cores_once_retroarch_has_been_scanned() {
         offered.contains(&CheatRouteTarget::retroarch(Some("pcsx_rearmed"))),
         "{offered:?}"
     );
+    // Nothing the player had seen or chosen changed, so nothing is said.
+    assert_eq!(workflow.transaction_notice, None);
     assert!(!app.refresh_cheat_workflow_after_target_change(&ctx, None));
 }
 
