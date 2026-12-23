@@ -1859,8 +1859,9 @@ fn earlier_timeouts(database_path: &Path) -> HashMap<i64, u32> {
 }
 
 /// While the result is alive, an archive of `rows` that takes long is noted as
-/// tried before it is done: closing EmuWiz in the middle is a try as well. The
-/// result or the reason of a finished read replaces the note.
+/// tried before it is done: closing EmuWiz in the middle is a try as well. Once
+/// the read is over, or was stopped for a pause, a game or another check, the
+/// earlier note is back; only one that took too long stays noted.
 fn note_long_reads(
     database_path: &Path,
     rows: &BTreeMap<i64, PathBuf>,
@@ -1877,15 +1878,45 @@ fn note_long_reads(
         })
         .collect();
     let (database_path, source_id) = (database_path.to_path_buf(), source_id.to_string());
-    super::sources::archive_reads::NotingLongReads::begin(move |path| {
-        let Some((id, reason)) = notes.get(path) else {
-            return;
-        };
-        let note = [(*id, path.to_path_buf(), reason.clone())];
-        // Without the note the archive is only tried again sooner.
-        let _ = Database::open_existing(&database_path)
-            .and_then(|mut db| db.record_dat_recheck_attempts(&source_id, Some(&digest), &note));
-    })
+    // What each note replaced, by game.
+    type Replaced = HashMap<i64, Option<crate::database::DatRecheckAttempt>>;
+    let replaced = std::sync::Arc::new(std::sync::Mutex::new(Replaced::new()));
+    let notes = std::sync::Arc::new(notes);
+    let back = (
+        database_path.clone(),
+        source_id.clone(),
+        notes.clone(),
+        replaced.clone(),
+    );
+    super::sources::archive_reads::NotingLongReads::begin(
+        move |path| {
+            let Some((id, reason)) = notes.get(path) else {
+                return;
+            };
+            let note = [(*id, path.to_path_buf(), reason.clone())];
+            // Without the note the archive is only tried again sooner.
+            let _ = Database::open_existing(&database_path).and_then(|mut db| {
+                let mut before = db.dat_recheck_attempts()?;
+                before.retain(|note| note.archive_id == *id && note.dat_source_id == source_id);
+                if let Ok(mut replaced) = replaced.lock() {
+                    replaced.insert(*id, before.pop());
+                }
+                db.record_dat_recheck_attempts(&source_id, Some(&digest), &note)
+            });
+        },
+        move |path| {
+            let (database_path, source_id, notes, replaced) = &back;
+            let Some((id, reason)) = notes.get(path) else {
+                return;
+            };
+            let earlier = replaced.lock().ok().and_then(|mut all| all.remove(id));
+            if let Some(earlier) = earlier {
+                let _ = Database::open_existing(database_path).and_then(|mut db| {
+                    db.take_back_dat_recheck_attempt(*id, source_id, reason, earlier.as_ref())
+                });
+            }
+        },
+    )
 }
 
 /// What an earlier check that saved nothing means for reading a game again.

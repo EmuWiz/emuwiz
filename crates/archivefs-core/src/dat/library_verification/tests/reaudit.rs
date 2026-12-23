@@ -2992,24 +2992,27 @@ mod first_matching {
             assert!(note_of(&c, 51).unwrap().reason.ends_with("took too long"));
         }
 
-        /// EmuWiz is closed in the middle of the archive: nothing is saved, but
-        /// the next session does not begin with it again.
-        #[test]
-        fn a_long_read_that_was_stopped_counts_as_a_try() {
+        /// Reads slow.rar, which is noted while it is read; what is noted then
+        /// is what stays when EmuWiz ends in the middle of it. The read itself
+        /// is stopped in good order, as for a pause or a started game.
+        fn stopped_in_the_middle(c: &C64Library) -> crate::database::DatRecheckAttempt {
             use crate::dat::archive::ArchiveMemberSourceError;
             use crate::dat::sources::archive_reads::{LONG_IN_TESTS, PRETEND};
-            let c = c64();
-            c.f.add(51, "slow.rar", Some(b"never read"), Some(C64));
+            let before = note_of(c, 51).map(|note| note.reason);
+            let meanwhile = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let kept = meanwhile.clone();
             let database = c.f.db.clone();
             PRETEND.with_borrow_mut(|pretend| {
                 *pretend = Some(Box::new(move |path| {
                     path.ends_with("slow.rar").then(|| {
                         let started = std::time::Instant::now();
-                        let noted = || {
+                        while kept.borrow().is_none() && started.elapsed().as_secs() < 30 {
                             let db = Database::open_read_only(&database).unwrap();
-                            !db.dat_recheck_attempts().unwrap().is_empty()
-                        };
-                        while !noted() && started.elapsed().as_secs() < 30 {
+                            let mut notes = db.dat_recheck_attempts().unwrap();
+                            notes.retain(|note| {
+                                note.archive_id == 51 && Some(&note.reason) != before.as_ref()
+                            });
+                            *kept.borrow_mut() = notes.pop();
                             std::thread::sleep(std::time::Duration::from_millis(20));
                         }
                         Err(ArchiveMemberSourceError::Cancelled)
@@ -3029,8 +3032,54 @@ mod first_matching {
             LONG_IN_TESTS.with(|long| long.set(None));
             PRETEND.with_borrow_mut(|pretend| *pretend = None);
             assert_eq!(report.verified + report.no_match, 0);
-            assert!(note_of(&c, 51).unwrap().reason.ends_with("took too long"));
-            assert_eq!(c.plan().for_automatic_run().1, 1);
+            let noted = meanwhile.borrow_mut().take();
+            noted.expect("noted while it was read")
+        }
+
+        /// EmuWiz ended in the middle: the next session does not begin with
+        /// the same archive again.
+        #[test]
+        fn a_long_read_in_which_emuwiz_ended_counts_as_a_try() {
+            let c = c64();
+            c.f.add(51, "slow.rar", Some(b"never read"), Some(C64));
+            let left = stopped_in_the_middle(&c);
+            assert!(left.reason.ends_with("took too long"));
+            let note = [(51, left.path.clone(), left.reason.clone())];
+            let mut db = Database::open_existing(&c.f.db).unwrap();
+            db.record_dat_recheck_attempts(
+                &left.dat_source_id,
+                left.catalogue_sha256.as_deref(),
+                &note,
+            )
+            .unwrap();
+            assert_eq!(c.plan().for_automatic_run().1, 1, "held back for a day");
+        }
+
+        /// A pause, a game or another check stopped it: that says nothing
+        /// about the archive. What was noted before stays as it was.
+        #[test]
+        fn a_long_read_that_was_stopped_for_a_pause_is_no_try() {
+            let c = c64();
+            c.f.add(51, "slow.rar", Some(b"never read"), Some(C64));
+            stopped_in_the_middle(&c);
+            assert!(note_of(&c, 51).is_none());
+            assert_eq!(c.plan().for_automatic_run().1, 0, "read again at once");
+
+            {
+                let _slow = SlowArchives::begin();
+                let mut plan = c.plan();
+                only(&mut plan, &[51]);
+                c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+            }
+            let once = note_of(&c, 51).unwrap();
+            assert!(once.reason.ends_with("took too long"));
+            let meanwhile = stopped_in_the_middle(&c);
+            assert!(meanwhile.reason.ends_with("(tried 2 times)"));
+            let still = note_of(&c, 51).unwrap();
+            assert_eq!(
+                (still.reason, still.attempted_at),
+                (once.reason, once.attempted_at)
+            );
         }
 
         /// What failed before may fail again, and slowly: everything else goes

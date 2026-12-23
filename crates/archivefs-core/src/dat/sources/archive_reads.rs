@@ -218,7 +218,7 @@ pub(crate) fn timed_out(detail: &str) -> bool {
 }
 
 /// Whether the unpacking was given up because it took too long.
-fn cut_by_a_timeout(pass: &ArchivePassOutcome) -> bool {
+pub(super) fn cut_by_a_timeout(pass: &ArchivePassOutcome) -> bool {
     match &pass.completion {
         ArchivePassCompletion::Incomplete {
             reason: ArchivePassStopReason::SourceError { detail },
@@ -230,22 +230,38 @@ fn cut_by_a_timeout(pass: &ArchivePassOutcome) -> bool {
 /// How long one archive may take before that is noted while it still runs.
 const LONG: std::time::Duration = std::time::Duration::from_secs(20);
 
-type Note = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+/// What to do about an archive that takes long.
+#[derive(Clone)]
+struct Note {
+    /// While it is still being read.
+    write: std::sync::Arc<dyn Fn(&Path) + Send + Sync>,
+    /// Its read is over, and it was not given up for taking too long.
+    take_back: std::sync::Arc<dyn Fn(&Path) + Send + Sync>,
+}
 
 thread_local! {
     static NOTE: RefCell<Option<Note>> = const { RefCell::new(None) };
 }
 
-/// While alive, tells `note` about every archive on this thread that takes
+/// While alive, tells `write` about every archive on this thread that takes
 /// [`LONG`], while it is still being read: EmuWiz closed in the middle would
-/// otherwise start with the same archive again every time.
+/// otherwise start with the same archive again every time. A read that ended,
+/// or was stopped in good order for a pause or a game, is no such try:
+/// `take_back` is told.
 pub(crate) struct NotingLongReads {
     _same_thread: std::marker::PhantomData<*const ()>,
 }
 
 impl NotingLongReads {
-    pub(crate) fn begin(note: impl Fn(&Path) + Send + Sync + 'static) -> Self {
-        NOTE.with_borrow_mut(|slot| *slot = Some(std::sync::Arc::new(note)));
+    pub(crate) fn begin(
+        write: impl Fn(&Path) + Send + Sync + 'static,
+        take_back: impl Fn(&Path) + Send + Sync + 'static,
+    ) -> Self {
+        let note = Note {
+            write: std::sync::Arc::new(write),
+            take_back: std::sync::Arc::new(take_back),
+        };
+        NOTE.with_borrow_mut(|slot| *slot = Some(note));
         Self {
             _same_thread: std::marker::PhantomData,
         }
@@ -258,8 +274,13 @@ impl Drop for NotingLongReads {
     }
 }
 
-/// Runs `read` of the archive at `path`; see [`NotingLongReads`].
-pub(super) fn noted_when_long<T>(path: &Path, read: impl FnOnce() -> T) -> T {
+/// Runs `read` of the archive at `path`; see [`NotingLongReads`]. `given_up`
+/// says whether it took too long.
+pub(super) fn noted_when_long<T>(
+    path: &Path,
+    given_up: impl FnOnce(&T) -> bool,
+    read: impl FnOnce() -> T,
+) -> T {
     let Some(note) = NOTE.with_borrow(Clone::clone) else {
         return read();
     };
@@ -267,16 +288,25 @@ pub(super) fn noted_when_long<T>(path: &Path, read: impl FnOnce() -> T) -> T {
     let long = LONG;
     #[cfg(test)]
     let long = LONG_IN_TESTS.with(std::cell::Cell::get).unwrap_or(LONG);
-    std::thread::scope(|scope| {
+    let write = note.write.as_ref();
+    let (result, noted) = std::thread::scope(|scope| {
         // Dropped when the read is over, also when it panics.
-        let (_reading, over) = std::sync::mpsc::channel::<()>();
-        scope.spawn(move || {
-            if over.recv_timeout(long) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                note(path);
+        let (reading, over) = std::sync::mpsc::channel::<()>();
+        let noting = scope.spawn(move || {
+            let long = over.recv_timeout(long) == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            if long {
+                write(path);
             }
+            long
         });
-        read()
-    })
+        let result = read();
+        drop(reading);
+        (result, noting.join().unwrap_or(true))
+    });
+    if noted && !given_up(&result) {
+        (note.take_back)(path);
+    }
+    result
 }
 
 /// Keeps `pass`, made from the content `identity` proves, for this screening.
@@ -585,22 +615,41 @@ mod tests {
     fn a_long_read_is_noted_while_it_runs_and_a_short_one_never() {
         let noted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let to = noted.clone();
-        let noting = NotingLongReads::begin(move |path| to.lock().unwrap().push(path.to_owned()));
-        noted_when_long(Path::new("short.rar"), || {});
+        let taken_back = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let back = taken_back.clone();
+        let noting = NotingLongReads::begin(
+            move |path| to.lock().unwrap().push(path.to_owned()),
+            move |path| back.lock().unwrap().push(path.to_owned()),
+        );
+        noted_when_long(Path::new("short.rar"), |()| false, || {});
         LONG_IN_TESTS.with(|long| long.set(Some(std::time::Duration::ZERO)));
-        noted_when_long(Path::new("long.rar"), || {
-            let started = std::time::Instant::now();
-            while noted.lock().unwrap().is_empty() {
-                assert!(started.elapsed().as_secs() < 30, "not noted while it runs");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        });
+        for (number, (name, given_up)) in [("long.rar", true), ("sound.rar", false)]
+            .into_iter()
+            .enumerate()
+        {
+            noted_when_long(
+                Path::new(name),
+                |()| given_up,
+                || {
+                    let started = std::time::Instant::now();
+                    while noted.lock().unwrap().len() <= number {
+                        assert!(started.elapsed().as_secs() < 30, "not noted while it runs");
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    assert_eq!(taken_back.lock().unwrap().len(), 0, "not before it is over");
+                },
+            );
+        }
         drop(noting);
-        noted_when_long(Path::new("nobody asks.rar"), || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        });
+        noted_when_long(
+            Path::new("nobody asks.rar"),
+            |()| false,
+            || std::thread::sleep(std::time::Duration::from_millis(50)),
+        );
         LONG_IN_TESTS.with(|long| long.set(None));
-        assert_eq!(*noted.lock().unwrap(), [PathBuf::from("long.rar")]);
+        let both = [PathBuf::from("long.rar"), PathBuf::from("sound.rar")];
+        assert_eq!(*noted.lock().unwrap(), both);
+        assert_eq!(*taken_back.lock().unwrap(), both[1..], "it was read whole");
     }
 
     /// Every list would wait as long again.

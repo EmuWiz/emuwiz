@@ -61,7 +61,7 @@ impl GameCheck {
                 "Not checked yet. A catalogue is ready, so it can be checked now.".into()
             }
             CheckWhy::TriedAgainLater => {
-                "Not checked yet: the last try could not read it. EmuWiz tries it again by itself."
+                "Not checked yet: the last try did not finish. EmuWiz tries it again by itself."
                     .into()
             }
             CheckWhy::NoMatch => {

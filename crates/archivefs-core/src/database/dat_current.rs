@@ -948,6 +948,41 @@ impl Database {
             .map_err(|error| db_error("failed to commit DAT re-check notes", error))
     }
 
+    /// Puts back what the note `reason` replaced: `earlier`, or no note. A
+    /// note that says something else by now stays.
+    pub(crate) fn take_back_dat_recheck_attempt(
+        &mut self,
+        archive_id: i64,
+        dat_source_id: &str,
+        reason: &str,
+        earlier: Option<&DatRecheckAttempt>,
+    ) -> Result<()> {
+        let ours = "archive_id = ?1 AND dat_source_id = ?2 AND reason = ?3";
+        let done = match earlier {
+            None => self.connection.execute(
+                &format!("DELETE FROM dat_recheck_attempts WHERE {ours}"),
+                params![archive_id, dat_source_id, reason],
+            ),
+            Some(earlier) => self.connection.execute(
+                &format!(
+                    "UPDATE dat_recheck_attempts SET archive_path = ?4, attempted_at = ?5, \
+                     reason = ?6, catalogue_sha256 = ?7 WHERE {ours}"
+                ),
+                params![
+                    archive_id,
+                    dat_source_id,
+                    reason,
+                    earlier.path.as_os_str().as_bytes(),
+                    earlier.attempted_at,
+                    earlier.reason,
+                    earlier.catalogue_sha256
+                ],
+            ),
+        };
+        done.map(|_| ())
+            .map_err(|error| db_error("failed to take back a DAT re-check note", error))
+    }
+
     /// Every recorded reason a re-check saved nothing. A note is returned only
     /// while the library row it names still has the path it had then.
     pub fn dat_recheck_attempts(&self) -> Result<Vec<DatRecheckAttempt>> {

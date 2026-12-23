@@ -3056,7 +3056,14 @@ fn audit_archives(
                 // Only these two are unpacked by a program that is given up
                 // on when it takes too long.
                 let unpacked = if is_rar_path(path) || is_lha_path(path) {
-                    super::archive_reads::noted_when_long(path, unpack)
+                    super::archive_reads::noted_when_long(
+                        path,
+                        |read| match read {
+                            Ok((_, pass)) => super::archive_reads::cut_by_a_timeout(pass),
+                            Err(error) => super::archive_reads::timed_out(&open_failure(error)),
+                        },
+                        unpack,
+                    )
                 } else {
                     unpack()
                 };

@@ -645,7 +645,7 @@ impl WorkflowStatus {
             ),
             (
                 why.tried,
-                "the last try could not read them (tried, will be tried again)".to_string(),
+                "the last try did not finish (tried, will be tried again)".to_string(),
             ),
         ];
         parts.sort_by_key(|(games, _)| std::cmp::Reverse(*games));
