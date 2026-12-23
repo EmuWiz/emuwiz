@@ -2155,6 +2155,10 @@ impl NativeWorkflows {
             // Emulator Setup opens at that emulator's card, once.
             self.app.emulator_readiness.emulator_setup_focus =
                 Some(crate::EmulatorSetupFocus::Emulator(card.to_owned()));
+        } else if action == ReadinessAction::SetUpEmulator
+            && let Some(emulator) = super::setup_target::for_game(&self.shown_launch_input().input)
+        {
+            super::setup_target::request(context, emulator);
         }
         // An ordinary Play never inherits an earlier "Play once": that
         // one-time choice is dropped before it runs (and before the card is
@@ -3293,6 +3297,39 @@ impl NativeWorkflows {
             .take_doctor_refresh_request()
         {
             self.app.start_doctor_scan(ui.ctx().clone());
+        }
+    }
+
+    /// Opens the shared check of one folder's drive for a page that searches
+    /// the folder once the person has accepted it.
+    pub(super) fn start_folder_check(&mut self, context: &egui::Context, folder: PathBuf) {
+        self.app.start_rebind_review(context.clone(), folder);
+        if let Some(dialog) = self.app.sources_ui.sources_rebind_dialog.as_mut() {
+            dialog.searches_after = true;
+        }
+    }
+
+    /// Shows that check and answers where it stands.
+    pub(super) fn show_folder_check(
+        &mut self,
+        context: &egui::Context,
+    ) -> super::library_folders_page::FolderCheck {
+        use super::library_folders_page::FolderCheck;
+        if self.app.show_rebind_dialog_and_apply(context) {
+            return FolderCheck::Closed;
+        }
+        // Saving the answer closes the dialog; a refusal keeps it open.
+        if let Some(dialog) = &self.app.sources_ui.sources_rebind_dialog {
+            FolderCheck::Open(match &dialog.stage {
+                crate::catalogue_health_ui::RebindStage::Review { review, .. } => {
+                    Some(!review.most_games_absent())
+                }
+                _ => None,
+            })
+        } else if self.source_action_available() {
+            FolderCheck::Accepted
+        } else {
+            FolderCheck::Open(None)
         }
     }
 
@@ -5612,6 +5649,15 @@ impl NativeWorkflows {
                 return Some(Route::Section(super::routes::Section::History));
             }
             A::OpenEmulatorSetup => {
+                let emulator = super::setup_target::for_cheats(
+                    self.app
+                        .cheat_workflow
+                        .as_ref()
+                        .and_then(|workflow| workflow.platform.as_deref()),
+                );
+                if let Some(emulator) = emulator {
+                    super::setup_target::request(context, emulator);
+                }
                 return Some(Route::Section(super::routes::Section::Emulators));
             }
             A::MatchCandidates => self.app.start_cheat_candidate_match(context.clone()),
@@ -8067,9 +8113,21 @@ fn lifecycle_setup_installations(
     app: &mut ArchiveFsApp,
 ) -> bool {
     let (view, pending) = lifecycle_setup_view_checked(projections, choices, checked);
+    if let Some(emulator) = super::setup_target::take_not_installed(ui, |wanted| {
+        view.iter()
+            .find(|projection| wanted(&projection.emulator_id))
+            .map(|projection| !projection.installations.is_empty())
+    }) {
+        // The card below, where its program is chosen, whatever was filtered.
+        let readiness = &mut app.emulator_readiness;
+        readiness.emulator_setup_page.platform_filter.clear();
+        readiness.emulator_setup_page.search.clear();
+        readiness.emulator_setup_focus =
+            Some(crate::EmulatorSetupFocus::Emulator(emulator.to_owned()));
+    }
     for projection in &view {
         ui.push_id(("emulator", &projection.emulator_id), |ui| {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
+            let card = egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&projection.emulator_id);
                 ui.label(lifecycle_primary_state_label(
@@ -8226,6 +8284,7 @@ fn lifecycle_setup_installations(
                 },
             );
             });
+            super::setup_target::reveal(ui, &projection.emulator_id, card.response.rect);
         });
     }
     ui.separator();
