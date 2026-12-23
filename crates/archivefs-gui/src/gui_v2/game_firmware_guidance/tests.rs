@@ -286,7 +286,7 @@ fn blue_check_button_completes_read_only_journey_at_1024x600() {
 }
 
 #[test]
-fn delayed_ready_report_keeps_worker_observation_time_and_is_expired() {
+fn delayed_ready_report_keeps_worker_observation_time_and_its_answer() {
     let f = Fixture::new();
     let readiness = inspection::inspect(f.request).unwrap();
     let (tx, rx) = mpsc::channel();
@@ -304,7 +304,9 @@ fn delayed_ready_report_keeps_worker_observation_time_and_is_expired() {
         ..Default::default()
     };
     s.poll();
-    assert_eq!(s.displayed_state(), Some(GameFirmwareState::Stale));
+    // An old answer is still the answer: only its age is shown beside it.
+    assert_eq!(s.displayed_state(), Some(GameFirmwareState::Ready));
+    assert!(s.completed.is_some_and(|at| at.elapsed() >= Duration::from_secs(60)));
 }
 fn core_request(mut r: Request, platform: &'static str, name: &str, system: PathBuf) -> Request {
     use archivefs_core::emulator_environment::retroarch::{

@@ -117,17 +117,10 @@ impl State {
             ctx.request_repaint();
         });
     }
+    /// The answer exactly as the worker found it. Its age is shown beside it,
+    /// never by rewriting it: the sentence above and the Details must agree.
     fn displayed_state(&self) -> Option<GameFirmwareState> {
-        self.result.as_ref().map(|r| {
-            if self
-                .completed
-                .is_none_or(|at| at.elapsed() > Duration::from_secs(30))
-            {
-                GameFirmwareState::Stale
-            } else {
-                r.state.clone()
-            }
-        })
+        self.result.as_ref().map(|r| r.state.clone())
     }
     fn show(
         &mut self,
@@ -240,7 +233,9 @@ impl State {
                     ui.small("This is an older snapshot. Press Check again to refresh it.");
                 }
                 ui.small("Observed snapshot only; Launch performs its own checks.");
-                ui.label(freshness_words(if expired { FirmwareFreshnessState::Stale } else { r.freshness.state }));
+                if !expired {
+                    ui.label(freshness_words(r.freshness.state));
+                }
                 for item in r.evidence.iter().take(12) {
                     if let Some(path) = &item.path {
                         ui.label(path.display().to_string());
