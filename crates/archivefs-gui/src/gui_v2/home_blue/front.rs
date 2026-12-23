@@ -564,22 +564,36 @@ impl App {
         }
         found.sort_by_key(|(_, games)| std::cmp::Reverse(*games));
         let mut open = false;
+        let toggle = ui.id().with("home_storage_folders");
+        let mut listed = ui.data_mut(|data| data.get_persisted::<bool>(toggle).unwrap_or(false));
         neon::panel(ui, Some(neon::GOLD), |ui| {
-            ui.label(
-                RichText::new(storage_title(&found))
-                    .size(page_kit::H3)
-                    .strong()
-                    .color(blue::PRIMARY_TEXT),
-            );
+            // One line: what is away, the button, and where the folders are.
             ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(storage_title(&found))
+                        .size(page_kit::BODY)
+                        .strong()
+                        .color(blue::PRIMARY_TEXT),
+                );
                 open = neon::outline_button(ui, None, "Review game folders").clicked();
+                if ui
+                    .small_button(if listed {
+                        "Hide folders"
+                    } else {
+                        "Show folders"
+                    })
+                    .on_hover_text("Nothing has been removed from your library.")
+                    .clicked()
+                {
+                    listed = !listed;
+                }
+            });
+            if listed {
                 ui.label(
                     RichText::new("Nothing has been removed from your library.")
                         .size(page_kit::SMALL)
                         .color(blue::SECONDARY_TEXT),
                 );
-            });
-            ui.collapsing("Show folders", |ui| {
                 for (finding, games) in found.iter().take(MAX_STORAGE_LINES) {
                     ui.label(
                         RichText::new(storage_line(finding, *games))
@@ -594,8 +608,9 @@ impl App {
                         RichText::new(format!("And {more} more {folders}.")).size(page_kit::BODY),
                     );
                 }
-            });
+            }
         });
+        ui.data_mut(|data| data.insert_persisted(toggle, listed));
         ui.add_space(GAP);
         if open {
             self.go(Route::Section(Section::Sources));
