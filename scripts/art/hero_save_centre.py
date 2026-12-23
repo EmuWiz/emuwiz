@@ -44,7 +44,8 @@ def im(a):
 
 Y = np.arange(H)[:, None]
 X = np.arange(W)[None, :]
-CX, CY = 1240, 250  # the card
+MODE = sys.argv[2] if len(sys.argv) > 2 else "save"
+CX, CY = (1300, 280) if MODE == "handheld" else (1240, 250)  # the subject
 # sky: deep indigo to violet haze at the horizon
 sky = np.zeros((H, W, 3))
 stops = [0, 0.45, 0.8, 1.0]
@@ -112,7 +113,7 @@ img = im(a * (1 - wm) + wm * water)
 # stone plinth, lit from the card
 pm = Image.new("L", (W * S, H * S))
 g = ImageDraw.Draw(pm)
-for w, y0, y1 in ((340, 478, 530), (250, 446, 478), (160, 418, 446)):
+for w, y0, y1 in (() if MODE == "handheld" else ((340, 478, 530), (250, 446, 478), (160, 418, 446))):
     g.rounded_rectangle([v * S for v in (CX - w / 2, y0, CX + w / 2, y1)], 8, fill=255)
 pm = pm.resize((W, H), Image.LANCZOS)
 m = arr(pm) / 255
@@ -134,7 +135,6 @@ for i in range(10):
     g.polygon([(CX, CY), (CX + math.cos(t - w) * L, CY + math.sin(t - w) * L), (CX + math.cos(t + w) * L, CY + math.sin(t + w) * L)], fill=(200, 150, 255))
 fade = np.exp(-((np.sqrt((X - CX) ** 2 + (Y - CY) ** 2)) / 150) ** 2)[..., None]
 img = scr(img, im(arr(ry.filter(ImageFilter.GaussianBlur(14))) * fade * 0.9))
-MODE = sys.argv[2] if len(sys.argv) > 2 else "save"
 # the floating card(s): tilted, original shape (cut corner, label, gold contacts)
 LOOKS = {  # body, top band, glow
     "violet": ((112, 86, 214), (150, 124, 240), (190, 140, 255)),
@@ -180,7 +180,56 @@ def float_card(cx, cy, cw, ch, tilt, look):
     return layer, glow_c
 
 
-if MODE == "cards":
+def float_handheld(cx, cy, hw, hh, tilt):
+    """An original purple landscape handheld: rounded body, a lit screen with a little
+    night landscape in the middle, a d-pad on the left and two buttons on the right.
+    No brand, no real model."""
+    k = hh / 230.0
+    layer = Image.new("RGBA", (W * S, H * S))
+    g = ImageDraw.Draw(layer)
+    l, t, r, b = cx - hw / 2, cy - hh / 2, cx + hw / 2, cy + hh / 2
+    rr = 46 * k
+    g.rounded_rectangle([(l + 14 * k) * S, (t + 16 * k) * S, (r + 14 * k) * S, (b + 16 * k) * S], rr * S, fill=(36, 24, 84, 255))
+    g.rounded_rectangle([l * S, t * S, r * S, b * S], rr * S, fill=(104, 78, 206, 255))
+    g.rounded_rectangle([(l + 6 * k) * S, (t + 6 * k) * S, (r - 6 * k) * S, (b - 6 * k) * S], (rr - 6 * k) * S, fill=(128, 100, 228, 255))
+    g.rounded_rectangle([l * S, t * S, r * S, b * S], rr * S, outline=(226, 210, 255, 255), width=int(3 * k * S))
+    sw_, sh_ = hw * 0.56, hh * 0.78
+    sl, st = cx - sw_ / 2, cy - sh_ / 2
+    sr, sb = sl + sw_, st + sh_
+    g.rounded_rectangle([sl * S, st * S, sr * S, sb * S], 14 * k * S, fill=(28, 20, 70, 255))
+    il, it, ir, ib = sl + 10 * k, st + 10 * k, sr - 10 * k, sb - 10 * k
+    sw, sh = int((ir - il) * S), int((ib - it) * S)
+    scr_img = Image.new("RGB", (sw, sh))
+    sd = ImageDraw.Draw(scr_img)
+    for y in range(sh):
+        f = y / sh
+        sd.line([0, y, sw, y], fill=(int(40 + 200 * f ** 2), int(30 + 80 * f), int(120 + 110 * (1 - f))))
+    sd.ellipse([sw * 0.66, sh * 0.14, sw * 0.66 + sh * 0.2, sh * 0.14 + sh * 0.2], fill=(255, 240, 255))
+    for base, col, amp in ((0.60, (70, 46, 140), 0.14), (0.78, (30, 22, 90), 0.11)):
+        pts = [(0, sh)] + [(x, sh * base - amp * sh * math.sin(x / sw * 6 + base * 9)) for x in range(0, sw + 8, 8)] + [(sw, sh)]
+        sd.polygon(pts, fill=col)
+    mask = Image.new("L", (sw, sh), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, sw, sh], 8 * k * S, fill=255)
+    layer.paste(scr_img, (int(il * S), int(it * S)), mask)
+    gl = Image.new("RGBA", layer.size, (0, 0, 0, 0))
+    ImageDraw.Draw(gl).polygon([(il * S, it * S), (ir * S, it * S), (il * S, (it + (ib - it) * 0.6) * S)], fill=(255, 255, 255, 34))
+    layer.alpha_composite(gl)
+    g = ImageDraw.Draw(layer)
+    dx, dy = l + (sl - l) / 2, cy
+    for (a0, a1, a2, a3) in ((-8, -26, 8, 26), (-26, -8, 26, 8)):
+        g.rounded_rectangle([(dx + a0 * k) * S, (dy + a1 * k) * S, (dx + a2 * k) * S, (dy + a3 * k) * S], 4 * k * S, fill=(36, 26, 92, 255))
+    bx0 = sr + (r - sr) / 2
+    for bx, by, col in ((bx0 + 20 * k, dy - 22 * k, (255, 110, 190, 255)), (bx0 - 20 * k, dy + 22 * k, (90, 220, 255, 255))):
+        g.ellipse([(bx - 16 * k) * S, (by - 16 * k) * S, (bx + 16 * k) * S, (by + 16 * k) * S], fill=col, outline=(40, 24, 96, 255), width=int(2 * k * S))
+    for i in range(3):
+        g.line([(cx - 30 + i * 14) * S, (b - 22 * k) * S, (cx - 18 + i * 14) * S, (b - 12 * k) * S], fill=(60, 44, 130, 255), width=int(3 * k * S))
+    layer = layer.rotate(tilt, resample=Image.BICUBIC, center=(cx * S, cy * S)).resize((W, H), Image.LANCZOS)
+    return layer, (150, 130, 255)
+
+
+if MODE == "handheld":
+    placed = [float_handheld(CX, CY, 470, 260, -6)]
+elif MODE == "cards":
     placed = [float_card(1010, 300, 104, 136, 8, "grey"), float_card(1240, 235, 128, 168, -6, "violet"), float_card(1470, 305, 104, 136, 10, "teal")]
 else:
     placed = [float_card(CX, CY, 150, 196, -9, "violet")]
