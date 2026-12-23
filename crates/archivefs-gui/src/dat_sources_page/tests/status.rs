@@ -1104,11 +1104,20 @@ fn a_system_without_a_catalogue_has_a_way_on() {
     let waits = |system: &str, games| SystemWithoutCatalogue {
         system: system.into(),
         games,
+        ..Default::default()
     };
     let status = WorkflowStatus::new(StatusFacts {
         catalogues: Some(Default::default()),
         games: Some(Default::default()),
-        systems_without_catalogue: vec![waits("Sharp X68000", 5892), waits("ScummVM", 155)],
+        systems_without_catalogue: vec![
+            waits("Sharp X68000", 1234),
+            waits("GameCube", 7),
+            waits("ScummVM", 5),
+            SystemWithoutCatalogue {
+                has_normal_list: true,
+                ..waits("Amiga", 3)
+            },
+        ],
         ready_pack: Some(ReadyPack {
             pack_id: "pack".into(),
             catalogues: 1,
@@ -1137,9 +1146,13 @@ fn a_system_without_a_catalogue_has_a_way_on() {
         });
     });
     for words in [
-        "5,892 games",
+        "1,257 games in 4 systems have no normal game list that covers them yet.",
+        "1,234 games",
         "The TOSEC pack that is ready has more catalogues for it.",
-        "no catalogue here that names the other games",
+        "Its normal game list comes from Redump.",
+        "Open its download page",
+        "The game list in use does not name this kind of file.",
+        "The games can be played without it",
     ] {
         assert!(rendered_text_contains(&drawn, words), "{words}");
     }

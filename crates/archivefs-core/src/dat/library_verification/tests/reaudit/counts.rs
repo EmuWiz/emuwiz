@@ -65,6 +65,41 @@ fn checking_moves_games_out_of_ready_and_the_parts_still_add_up() {
     assert_eq!(c.unchecked(), 2, "the NES game and the unknown system wait");
 }
 
+/// A list of applications says nothing about a system's games: the one it
+/// does not name still waits for a normal list, also once it was compared.
+#[test]
+fn a_special_list_is_no_normal_list_for_its_system() {
+    let f = library();
+    let waits = |c: &CollectionCounts| {
+        let systems = crate::dat::workflow_status::systems_without_catalogue(c);
+        let one = systems.iter().find(|one| one.system == "ZX Spectrum");
+        one.map(|one| (one.games, one.has_normal_list))
+    };
+    let c = counts(&f);
+    assert_eq!(c.normal_list("ZX Spectrum"), Some(true));
+    assert_eq!(c.normal_list("NES"), None);
+    assert_eq!(waits(&c), None);
+
+    let text = std::fs::read_to_string(&f.dat).unwrap();
+    std::fs::write(&f.dat, text.replace(" - Games - ", " - Applications - ")).unwrap();
+    let c = counts(&f);
+    assert_eq!(c.normal_list("ZX Spectrum"), Some(false));
+    assert_eq!(waits(&c), Some((3, false)));
+    let registry = f.registry();
+    verify_games(
+        &f.db,
+        &BTreeSet::from([1, 2, 3]),
+        inputs_for(&registry, &f),
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+    .unwrap();
+    let c = counts(&f);
+    assert_eq!(c.verified, 2, "what it does name is verified");
+    assert_eq!(waits(&c), Some((1, false)));
+}
+
 /// 286 such games were "verified" on Home and "checked without a match" on the
 /// catalogue page: an audit by sets of an ordinary list had them as well.
 #[test]

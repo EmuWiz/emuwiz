@@ -537,6 +537,45 @@ pub fn list_installed_catalogues(
     rows
 }
 
+/// The systems checks have a catalogue for, and whether one of them is a normal
+/// game list. A list whose header does not say what it is counts as one: only
+/// what is known to be special (updates, demos, discs outside Redump) is not.
+pub fn systems_with_lists(inputs: CatalogueInventoryInputs<'_>) -> BTreeMap<String, bool> {
+    use super::catalogue_recognition::{CatalogueRecognition as Is, recognise_catalogue};
+    let special = |id: &str| {
+        let entry = inputs.local_registry.get(id);
+        entry
+            .and_then(|entry| entry.health.current_header())
+            .is_some_and(|header| {
+                matches!(
+                    recognise_catalogue(header.name.as_deref(), header.ecosystem),
+                    Is::Extras { .. } | Is::NeedsReview { .. }
+                )
+            })
+    };
+    let special: HashSet<CatalogueRef> = inputs
+        .local_registry
+        .entries()
+        .iter()
+        .filter(|entry| special(&entry.id))
+        .map(|entry| CatalogueRef::local(&entry.id))
+        .collect();
+    let mut systems = BTreeMap::new();
+    for row in list_installed_catalogues(inputs) {
+        if !row.capabilities.single_catalogue_1g1r {
+            continue;
+        }
+        if let EvidenceValue::Assigned(system) | EvidenceValue::Confirmed(system) = row.platform {
+            let system = match crate::canonical_platform_for_alias(&system) {
+                Some(known) => known.to_string(),
+                None => system,
+            };
+            *systems.entry(system).or_insert(false) |= !special.contains(&row.reference);
+        }
+    }
+    systems
+}
+
 /// Which of several ready catalogues for one system to use without asking:
 /// the one from the system's primary provider (No-Intro for cartridges,
 /// Redump for discs, TOSEC for the older computers) that is not a special

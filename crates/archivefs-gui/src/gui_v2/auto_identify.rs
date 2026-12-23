@@ -759,6 +759,7 @@ impl State {
         let waits = |system: &&str| SystemWithoutCatalogue {
             system: (*system).into(),
             games: 3,
+            ..Default::default()
         };
         self.status_counts = Some(LastCount {
             systems_without_catalogue: systems.iter().map(waits).collect(),

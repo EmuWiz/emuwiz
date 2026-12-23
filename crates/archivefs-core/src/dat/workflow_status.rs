@@ -252,7 +252,7 @@ pub struct GameParts {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WhyWaiting {
-    /// No catalogue in use lists their system or their kind of file.
+    /// No normal game list in use covers their system or their kind of file.
     pub no_catalogue: usize,
     pub system_unknown: usize,
     pub file_away: usize,
@@ -285,6 +285,19 @@ impl GameCounts {
     pub fn from_collection(counts: &CollectionCounts) -> Self {
         let all = &counts.all;
         let wait = |why| all.waiting.get(&why).copied().unwrap_or(0);
+        // Games that special lists do not name wait for a normal one, whether
+        // those were compared with them already or not.
+        let (mut compared, mut to_compare, mut tried) = (0, 0, 0);
+        for (system, part) in &counts.by_system {
+            if counts.normal_list(system) == Some(false) {
+                compared += part.checked_no_match + part.checked_unsettled;
+                to_compare += part.ready_to_check + part.needs_checking_again;
+                tried += part.tried_again_later;
+            }
+        }
+        let checked = all.checked_no_match + all.checked_unsettled;
+        let to_check = all.ready_to_check + all.needs_checking_again;
+        let waiting = all.waiting_total() + all.tried_again_later + all.unplaced;
         Self {
             // An old place of a file is no game: it would be in the total and
             // in none of the parts shown beside it.
@@ -294,16 +307,16 @@ impl GameCounts {
             matched_before: all.verified_unconfirmed,
             arcade_sets: all.arcade_sets_checked,
             arcade_complete: all.arcade_sets_complete,
-            checked_without_match: all.checked_no_match + all.checked_unsettled,
+            checked_without_match: checked.saturating_sub(compared),
             need_choice: all.needs_choice,
-            to_check: all.ready_to_check + all.needs_checking_again,
-            waiting: all.waiting_total() + all.tried_again_later + all.unplaced,
+            to_check: to_check.saturating_sub(to_compare),
+            waiting: waiting + compared + to_compare,
             why_waiting: WhyWaiting {
-                no_catalogue: wait(WaitingFor::Catalogue),
+                no_catalogue: wait(WaitingFor::Catalogue) + compared + to_compare + tried,
                 system_unknown: wait(WaitingFor::SystemKnown),
                 file_away: wait(WaitingFor::FileAccess),
                 on_network: wait(WaitingFor::NetworkStorage),
-                tried: all.tried_again_later,
+                tried: all.tried_again_later.saturating_sub(tried),
             },
             moved: all.file_moved,
             checked_now: 0,
@@ -357,11 +370,22 @@ impl LastCount {
     }
 }
 
-/// A system in the library that no installed catalogue covers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A system in the library with games that no normal game list covers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemWithoutCatalogue {
     pub system: String,
     pub games: usize,
+    /// One is in use for the system, but does not name this kind of file.
+    #[serde(default)]
+    pub has_normal_list: bool,
+}
+
+/// Who publishes the normal game list of `system`, and where.
+pub fn normal_list_from(system: &str) -> Option<(&'static str, &'static str)> {
+    let nothing = crate::identity_attention::ReferenceInventory::default();
+    let support =
+        super::catalogue_support::platform_catalogue_support(system, &nothing, &Default::default());
+    Some((support.ecosystems.first()?.label(), support.source_link?))
 }
 
 /// The systems whose games wait for a catalogue, most games first.
@@ -370,10 +394,20 @@ pub fn systems_without_catalogue(counts: &CollectionCounts) -> Vec<SystemWithout
         .by_system
         .iter()
         .filter_map(|(system, part)| {
-            let games = *part.waiting.get(&WaitingFor::Catalogue)?;
-            (games > 0).then(|| SystemWithoutCatalogue {
+            let normal_list = counts.normal_list(system);
+            let mut games = part.waiting.get(&WaitingFor::Catalogue).copied();
+            if normal_list == Some(false) {
+                *games.get_or_insert(0) += part.checked_no_match
+                    + part.checked_unsettled
+                    + part.ready_to_check
+                    + part.needs_checking_again
+                    + part.tried_again_later;
+            }
+            let games = games.filter(|games| *games > 0)?;
+            Some(SystemWithoutCatalogue {
                 system: system.clone(),
                 games,
+                has_normal_list: normal_list == Some(true),
             })
         })
         .collect();
@@ -691,7 +725,7 @@ impl WorkflowStatus {
             let headline = match could {
                 0 => "Everything is ready.".to_string(),
                 n => format!(
-                    "Ready, but games on {} have no catalogue in use.",
+                    "Ready, but games on {} have no normal game list yet.",
                     counted(n, "system", "systems")
                 ),
             };
@@ -971,7 +1005,7 @@ impl WorkflowStatus {
             (
                 why.no_catalogue,
                 format!(
-                    "no catalogue in use lists {} system or kind of file{named}",
+                    "no normal game list covers {} system or kind of file{named}",
                     of(why.no_catalogue)
                 ),
             ),
@@ -1426,9 +1460,9 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
                 counted(games, "game", "games"),
                 counted(facts.systems_without_catalogue.len(), "system", "systems"),
                 if games == 1 {
-                    "has no catalogue in use that lists it"
+                    "has no normal game list that covers it yet"
                 } else {
-                    "have no catalogue in use that lists them"
+                    "have no normal game list that covers them yet"
                 }
             ),
             Step::GetCatalogues,
@@ -1626,6 +1660,7 @@ mod tests {
         facts.systems_without_catalogue = vec![SystemWithoutCatalogue {
             system: "GameBoy".into(),
             games: 5,
+            ..Default::default()
         }];
         let [line, _] = WorkflowStatus::new(facts.clone()).count_lines();
         // 179 + 1 + 278 + 8 = 466.
@@ -1682,10 +1717,11 @@ mod tests {
         facts.systems_without_catalogue = vec![SystemWithoutCatalogue {
             system: "PC-88".into(),
             games: 9,
+            ..Default::default()
         }];
         assert_eq!(
             WorkflowStatus::new(facts.clone()).headline,
-            "Ready, but games on 1 system have no catalogue in use."
+            "Ready, but games on 1 system have no normal game list yet."
         );
 
         facts.downloads.updates = 4;
@@ -1718,6 +1754,7 @@ mod tests {
         facts.systems_without_catalogue = vec![SystemWithoutCatalogue {
             system: "GameBoy".into(),
             games: 5,
+            ..Default::default()
         }];
         let status = WorkflowStatus::new(facts.clone());
         // Everything works without them: an offer.
@@ -1796,6 +1833,61 @@ mod tests {
             need.or.as_ref().map(Step::label).as_deref(),
             Some("Choose the folder again")
         );
+    }
+
+    /// Special lists alone (updates, discs outside Redump) are no reason to
+    /// say that a system has its catalogue: its games still wait for one.
+    #[test]
+    fn a_system_with_only_special_lists_still_waits_for_a_normal_one() {
+        let checked = Buckets {
+            current_games: 10,
+            verified: 1,
+            checked_unsettled: 4,
+            checked_no_match: 3,
+            ready_to_check: 1,
+            tried_again_later: 1,
+            ..Default::default()
+        };
+        let mut all = checked.clone();
+        all.current_games += 10;
+        all.verified += 1;
+        all.checked_unsettled += 4;
+        all.checked_no_match += 3;
+        all.ready_to_check += 1;
+        all.tried_again_later += 1;
+        let mut counts = CollectionCounts {
+            archive_records: 20,
+            all,
+            by_system: [
+                ("GameCube".to_string(), checked.clone()),
+                ("NES".into(), checked),
+            ]
+            .into(),
+            lists: [("GameCube".to_string(), false), ("NES".into(), true)].into(),
+            ..Default::default()
+        };
+        assert!(counts.is_consistent());
+        let waits = SystemWithoutCatalogue {
+            system: "GameCube".into(),
+            games: 9,
+            has_normal_list: false,
+        };
+        assert_eq!(systems_without_catalogue(&counts), [waits]);
+        let parts = |of: &GameCounts| (of.checked_without_match, of.to_check, of.waiting);
+        let games = GameCounts::from_collection(&counts);
+        assert_eq!(parts(&games), (7, 1, 10));
+        let why = &games.why_waiting;
+        assert_eq!((why.no_catalogue, why.tried), (9, 1), "the same number");
+        assert_eq!(games.verified + 7 + 1 + 10, games.games);
+
+        // With a normal list they count as before.
+        counts.lists.insert("GameCube".into(), true);
+        assert!(systems_without_catalogue(&counts).is_empty());
+        assert_eq!(parts(&GameCounts::from_collection(&counts)), (14, 2, 2));
+
+        let from = |system| normal_list_from(system).map(|(who, _)| who);
+        assert_eq!(from("GameCube"), Some("Redump"));
+        assert_eq!(from("NES"), Some("No-Intro"));
     }
 
     /// 55 catalogues in use and not one more verified game: it has to say why.
@@ -1878,11 +1970,12 @@ mod tests {
         facts.systems_without_catalogue = vec![SystemWithoutCatalogue {
             system: "Game Boy".into(),
             games: 1,
+            ..Default::default()
         }];
         let status = WorkflowStatus::new(facts);
         assert_eq!(
             status.headline,
-            "Ready, but games on 1 system have no catalogue in use."
+            "Ready, but games on 1 system have no normal game list yet."
         );
         let shown: Vec<_> = status
             .needs
@@ -1903,7 +1996,7 @@ mod tests {
         assert_eq!(shown[0].step.label(), "Switch it on");
         assert_eq!(
             shown[1].sentence,
-            "1 game in 1 system has no catalogue in use that lists it."
+            "1 game in 1 system has no normal game list that covers it yet."
         );
     }
 
@@ -1918,11 +2011,12 @@ mod tests {
             .map(|(system, games)| SystemWithoutCatalogue {
                 system: system.into(),
                 games,
+                ..Default::default()
             })
             .into();
         assert_eq!(
             WorkflowStatus::new(facts).waiting_line().unwrap(),
-            "Waiting: 5,073 because no catalogue in use lists their system or kind of file, \
+            "Waiting: 5,073 because no normal game list covers their system or kind of file, \
              such as Sharp X68000 and Amiga; 3 because their file can\u{2019}t be reached now."
         );
         let one = GameCounts {

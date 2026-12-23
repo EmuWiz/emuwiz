@@ -9,7 +9,7 @@ use archivefs_core::dat::catalogue_overview::ProblemKind;
 use archivefs_core::dat::collection_counts::Buckets;
 use archivefs_core::dat::workflow_status::{
     CountAt, GameCounts, GamePart, GameParts, HoldReason, Need, Step, SystemWithoutCatalogue, Work,
-    WorkKind, WorkflowStatus, number,
+    WorkKind, WorkflowStatus, normal_list_from, number,
 };
 use eframe::egui;
 
@@ -413,7 +413,7 @@ fn show_need(
     });
     if matches!(need.step, Step::UseForNamedSystems { .. }) {
         ui.weak(format!(
-            "Each is used for the system it names; \u{201c}Review these lists\u{201d} shows which. {} No game is moved, renamed or changed, and Undo takes it back.",
+            "They mostly name updates, demos or rare discs, so they verify few ordinary games. Each is used for the system it names; \u{201c}Review these lists\u{201d} shows which. {} No game is moved, renamed or changed, and Undo takes it back.",
             then_checked(status.hold.as_ref())
         ));
     }
@@ -500,6 +500,28 @@ pub(crate) fn show_not_added(ui: &mut egui::Ui, not_added: &[String]) {
         });
 }
 
+/// Where the normal game list of a system comes from.
+fn show_way_to_a_list(ui: &mut egui::Ui, system: &SystemWithoutCatalogue) {
+    if system.has_normal_list {
+        ui.label("The game list in use does not name this kind of file.");
+        return;
+    }
+    let Some((who, link)) = normal_list_from(&system.system) else {
+        ui.label("EmuWiz knows of no game list for it.");
+        return;
+    };
+    ui.label(format!("Its normal game list comes from {who}."));
+    if ui
+        .push_id(("list-for", &system.system), |ui| {
+            ui.button("Open its download page")
+        })
+        .inner
+        .clicked()
+    {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(link));
+    }
+}
+
 /// The list behind a step, drawn row by row as far as it can be seen.
 fn show_list(ui: &mut egui::Ui, status: &WorkflowStatus, step: &Step) -> Option<Ask> {
     let catalogues = status.catalogues.as_ref();
@@ -542,7 +564,6 @@ fn show_list(ui: &mut egui::Ui, status: &WorkflowStatus, step: &Step) -> Option<
                 }
             }
             Step::GetCatalogues => {
-                let mut others = 0;
                 for (index, system) in status.systems_without_catalogue.iter().enumerate() {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(&system.system);
@@ -552,7 +573,7 @@ fn show_list(ui: &mut egui::Ui, status: &WorkflowStatus, step: &Step) -> Option<
                             format!("{} games", number(system.games))
                         });
                         let Some(step) = status.pack_for(&system.system) else {
-                            others += 1;
+                            show_way_to_a_list(ui, system);
                             return;
                         };
                         ui.label("The TOSEC pack that is ready has more catalogues for it.");
@@ -564,16 +585,7 @@ fn show_list(ui: &mut egui::Ui, status: &WorkflowStatus, step: &Step) -> Option<
                         }
                     });
                 }
-                if others > 0 {
-                    ui.label(format!(
-                        "EmuWiz has no catalogue here that names {}. If you have one, \u{201c}Add catalogues\u{2026}\u{201d} on the DAT Catalogues page takes it. The games can be played without it; they are only not verified.",
-                        if others < status.systems_without_catalogue.len() {
-                            "the other games"
-                        } else {
-                            "these games"
-                        }
-                    ));
-                }
+                ui.label("When you have a list, \u{201c}Add catalogues\u{2026}\u{201d} on the DAT Catalogues page takes it. The games can be played without it; they are only not verified.");
             }
             _ => {}
         });

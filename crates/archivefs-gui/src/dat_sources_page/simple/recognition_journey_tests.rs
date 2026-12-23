@@ -1060,6 +1060,7 @@ fn a_catalogue_without_its_certain_system_is_told_and_one_press_sets_it() {
             systems_without_catalogue: vec![SystemWithoutCatalogue {
                 system: "Game Boy Color".into(),
                 games: 3,
+                ..Default::default()
             }],
             ..Default::default()
         })

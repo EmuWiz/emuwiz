@@ -137,6 +137,10 @@ pub struct CollectionCounts {
     pub all: Buckets,
     /// The same, for each system (`"(no system)"` for games without one).
     pub by_system: BTreeMap<String, Buckets>,
+    /// The systems with a catalogue in use, and whether one of those is a
+    /// normal game list. Without one most of their games stay unverified,
+    /// however many are checked.
+    pub lists: BTreeMap<String, bool>,
     /// Installed extras lists that name games the person has but are not
     /// used for their system yet; a proposal only.
     pub extras: Vec<super::extras_lists::ExtrasProposal>,
@@ -159,6 +163,12 @@ impl std::ops::Deref for CollectionCounts {
 }
 
 impl CollectionCounts {
+    /// Whether a normal game list is in use for `system`. `None`: no list is.
+    pub fn normal_list(&self, system: &str) -> Option<bool> {
+        let known = crate::canonical_platform_for_alias(system).unwrap_or(system);
+        self.lists.get(known).copied()
+    }
+
     /// Whether the parts add up to the current games, for the collection and
     /// for every system.
     pub fn is_consistent(&self) -> bool {
@@ -396,6 +406,7 @@ fn count_gathered(
     let mut counts = CollectionCounts {
         archive_records: archives.len(),
         installed_games: *installed_games,
+        lists: super::catalogue_selection::systems_with_lists(inputs),
         ..Default::default()
     };
     for archive in archives {
