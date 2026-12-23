@@ -453,6 +453,27 @@ fn settled(context: &egui::Context, app: &mut App) -> egui::FullOutput {
     frame(context, app, DAT_WINDOW)
 }
 
+/// High enough for the whole page, wherever it was scrolled to: for what the
+/// page says, not for what is in view.
+const WHOLE_PAGE: [f32; 2] = [1280.0, 12000.0];
+
+fn whole_page(context: &egui::Context, app: &mut App) -> egui::FullOutput {
+    for _ in 0..90 {
+        frame(context, app, WHOLE_PAGE);
+    }
+    frame(context, app, WHOLE_PAGE)
+}
+
+/// Draws until a worker has brought about what `done` looks for.
+fn draw_until(context: &egui::Context, app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !done(app) {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        frame(context, app, DAT_WINDOW);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn still_jumps(app: &mut App) -> bool {
     *app.native_workflows.as_mut().unwrap().jump_to_catalogues()
 }
@@ -505,12 +526,12 @@ fn a_system_chosen_far_down_is_confirmed_where_the_row_was() {
             .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
     };
     // Down until the row and its button are well inside the window.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let both = |output: &egui::FullOutput| {
         let row = seen(output, ROW)?;
         let button = below(output, row.min.y, "Use it for Nintendo Game Boy")?;
         (button.max.y < DAT_WINDOW[1] - 120.0).then_some((row, button))
     };
+    let mut turns = 0;
     let (row, button) = loop {
         // Enough pictures for one turn of the wheel to roll out.
         for _ in 0..12 {
@@ -522,11 +543,12 @@ fn a_system_chosen_far_down_is_confirmed_where_the_row_was() {
         {
             break found;
         }
-        assert!(std::time::Instant::now() < deadline, "{:#?}", text(&output));
+        turns += 1;
+        assert!(turns < 100, "{:#?}", text(&output));
         let middle = egui::pos2(DAT_WINDOW[0] / 2.0, DAT_WINDOW[1] / 2.0);
         let down = egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, -150.0),
+            delta: egui::vec2(0.0, -300.0),
             phase: egui::TouchPhase::Move,
             modifiers: egui::Modifiers::NONE,
         };
@@ -624,12 +646,9 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
             .flat_map(|asked| asked.keys().cloned())
             .collect::<Vec<_>>()
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while asked(&app) != ["0", "2"] {
-        assert!(std::time::Instant::now() < deadline, "{:?}", asked(&app));
-        frame(&context, &mut app, DAT_WINDOW);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    draw_until(&context, &mut app, "2 left to ask", |app| {
+        asked(app) == ["0", "2"]
+    });
     let output = settled(&context, &mut app);
     let texts = text(&output);
     assert!(
@@ -650,12 +669,10 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
         "{texts:#?}"
     );
     press(&context, &mut app, "Undo");
-    while asked(&app).len() != 3 {
-        assert!(std::time::Instant::now() < deadline, "{:?}", asked(&app));
-        frame(&context, &mut app, DAT_WINDOW);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert_eq!(listed(&settled(&context, &mut app)), three);
+    draw_until(&context, &mut app, "all three asked again", |app| {
+        asked(app).len() == 3
+    });
+    assert_eq!(listed(&whole_page(&context, &mut app)), three);
 
     assert!(!saved().contains("platform = \"Dreamcast\""));
     assert!(
@@ -671,11 +688,11 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
     }
     list(&mut app).show_all_local_dat_sources = false;
     list(&mut app).show_unassigned_local_dat_sources = false;
-    assert_eq!(listed(&settled(&context, &mut app)), three);
+    assert_eq!(listed(&whole_page(&context, &mut app)), three);
     list(&mut app).needs_system = None;
-    assert_eq!(listed(&settled(&context, &mut app)), three);
+    assert_eq!(listed(&whole_page(&context, &mut app)), three);
     list(&mut app).local_source_query = "Catalogue 2".into();
-    let output = settled(&context, &mut app);
+    let output = whole_page(&context, &mut app);
     assert_eq!(listed(&output), ["Catalogue 2"]);
     let texts = text(&output);
     let line = "Showing 1 of the 3 catalogues that need a system.";
@@ -685,7 +702,6 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
     // Those that name one system can be set at once, after a look at what that
     // does; the one that names two stays. One Undo takes all back, also after
     // a restart.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let from_top = |app: &mut App, label: &str| {
         for _ in 0..30 {
             input(&context, app, DAT_WINDOW, vec![key(egui::Key::PageUp)]);
@@ -696,38 +712,33 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
         &mut app,
         "Use the suggested system for 2 catalogues\u{2026}",
     );
-    let texts = text(&settled(&context, &mut app));
+    let texts = text(&whole_page(&context, &mut app));
     for line in ["Nintendo Game Boy: 1", "Sega Dreamcast: 1"] {
         assert!(texts.iter().any(|one| one == line), "{line}: {texts:#?}");
     }
     assert!(!saved().contains("platform = \"Dreamcast\""), "only shown");
     press(&context, &mut app, "Set the system for all 2");
-    while asked(&app) != ["2"] {
-        assert!(std::time::Instant::now() < deadline, "{:?}", asked(&app));
-        frame(&context, &mut app, DAT_WINDOW);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    draw_until(&context, &mut app, "1 left to ask", |app| {
+        asked(app) == ["2"]
+    });
     assert!(saved().contains("platform = \"Dreamcast\""));
     app.native_workflows
         .as_mut()
         .unwrap()
         .app
         .load_dat_sources_page(folder.path().join("dat_sources.toml"));
-    settled(&context, &mut app);
+    whole_page(&context, &mut app);
     from_top(&mut app, "Undo for all 2");
-    while asked(&app).len() != 3 {
-        assert!(std::time::Instant::now() < deadline, "{:?}", asked(&app));
-        frame(&context, &mut app, DAT_WINDOW);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    draw_until(&context, &mut app, "all three asked again", |app| {
+        asked(app).len() == 3
+    });
     assert!(!saved().contains("platform = \"Dreamcast\""));
     assert!(!saved().contains("platform_automatic_declined"));
-    assert_eq!(listed(&settled(&context, &mut app)), three);
+    assert_eq!(listed(&whole_page(&context, &mut app)), three);
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     // Saved before another edit: only the choice is taken back, at once.
     press(&context, &mut app, "Use it for Sega Dreamcast");
-    settled(&context, &mut app);
+    whole_page(&context, &mut app);
     assert!(saved().contains("platform = \"Dreamcast\""));
     app.catalogue_page().unwrap().apply(
         crate::dat_sources_page::DatSourcesPageAction::SetEnabled {
@@ -735,15 +746,13 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
             enabled: false,
         },
     );
-    settled(&context, &mut app);
+    whole_page(&context, &mut app);
     let undo = |app: &mut App| {
         press(&context, app, "Undo");
-        while asked(app).len() != 3 {
-            assert!(std::time::Instant::now() < deadline, "{:?}", asked(app));
-            frame(&context, app, DAT_WINDOW);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert_eq!(listed(&settled(&context, app)), three);
+        draw_until(&context, app, "all three asked again", |app| {
+            asked(app).len() == 3
+        });
+        assert_eq!(listed(&whole_page(&context, app)), three);
         assert!(!saved().contains("platform = \"Dreamcast\""));
         assert!(!saved().contains("platform_automatic_declined"));
         let page = app.catalogue_page().unwrap();
@@ -755,16 +764,16 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
 
     // Chosen beside the edit: not saved, and taken back the same way.
     press(&context, &mut app, "Use it for Sega Dreamcast");
-    let output = settled(&context, &mut app);
+    let output = whole_page(&context, &mut app);
     assert_eq!(listed(&output), ["Catalogue 0", "Catalogue 2"]);
     undo(&mut app);
 
     // Or both are saved where the line says so.
     press(&context, &mut app, "Use it for Sega Dreamcast");
-    settled(&context, &mut app);
+    whole_page(&context, &mut app);
     assert!(app.catalogue_page().unwrap().is_dirty());
     press(&context, &mut app, "Save now");
-    settled(&context, &mut app);
+    whole_page(&context, &mut app);
     let page = app.catalogue_page().unwrap();
     assert!(!page.is_dirty());
     let rows = page.view().rows;
@@ -773,7 +782,7 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
     assert!(!row("6").enabled);
 
     press(&context, &mut app, "Show all");
-    let output = settled(&context, &mut app);
+    let output = whole_page(&context, &mut app);
     assert_eq!(listed(&output), Vec::<String>::new());
     let ui = &app.native_workflows.as_ref().unwrap().app.sources_ui;
     let ui = &ui.dat_sources_ui;
