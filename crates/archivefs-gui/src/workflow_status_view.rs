@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use archivefs_core::dat::catalogue_change::ChangeTally;
 use archivefs_core::dat::catalogue_overview::ProblemKind;
 use archivefs_core::dat::workflow_status::{
-    CountAt, GameCounts, GameParts, HoldReason, Need, Step, SystemWithoutCatalogue, Work, WorkKind,
-    WorkflowStatus,
+    CountAt, GameCounts, GamePart, GameParts, HoldReason, Need, Step, SystemWithoutCatalogue, Work,
+    WorkKind, WorkflowStatus,
 };
 use eframe::egui;
 
@@ -220,32 +220,59 @@ fn show_parts(ui: &mut egui::Ui, parts: &GameParts) {
             ui.weak(&parts.note);
         }
     });
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-        for part in &parts.parts {
-            let tone = match part.what {
-                "Verified" => widgets::StatusTone::Success,
-                "For you to choose" => widgets::StatusTone::Warning,
-                _ => widgets::StatusTone::Pending,
-            };
-            egui::Frame::new()
-                .stroke(egui::Stroke::new(1.0_f32, tone.color(ui)))
-                .corner_radius(8)
-                .inner_margin(egui::Margin::symmetric(14, 8))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(&part.games).size(20.0).strong());
-                        ui.label(part.what);
-                        if let Some(short) = &part.short {
-                            ui.weak(short);
-                        }
-                    });
-                })
-                .response
-                .on_hover_text(&part.why);
-        }
+    // All as wide as the widest needs: one that is given what is left of a
+    // row breaks its words into single letters.
+    const MARGIN: egui::Margin = egui::Margin::symmetric(14, 8);
+    const GAP: f32 = 10.0;
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let large = egui::FontId::proportional(20.0);
+    let measure = |text: &str, font: &egui::FontId| {
+        let color = egui::Color32::PLACEHOLDER;
+        let laid_out = ui
+            .painter()
+            .layout_no_wrap(text.to_string(), font.clone(), color);
+        laid_out.size().x.ceil() + 1.0
+    };
+    let widest = parts.parts.iter().fold(0.0_f32, |widest, part| {
+        widest
+            .max(measure(&part.games, &large))
+            .max(measure(part.what, &body))
+            .max(part.short.as_ref().map_or(0.0, |it| measure(it, &body)))
     });
+    let whole = widest + MARGIN.sum().x + 2.0;
+    let in_a_row = (((ui.available_width() + GAP) / (whole + GAP)) as usize).max(1);
+    for row in parts.parts.chunks(in_a_row) {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for part in row {
+                show_part(ui, part, widest, MARGIN);
+            }
+        });
+    }
     ui.add_space(4.0);
+}
+
+fn show_part(ui: &mut egui::Ui, part: &GamePart, width: f32, margin: egui::Margin) {
+    let tone = match part.what {
+        "Verified" => widgets::StatusTone::Success,
+        "For you to choose" => widgets::StatusTone::Warning,
+        _ => widgets::StatusTone::Pending,
+    };
+    egui::Frame::new()
+        .stroke(egui::Stroke::new(1.0_f32, tone.color(ui)))
+        .corner_radius(8)
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                ui.label(egui::RichText::new(&part.games).size(20.0).strong());
+                ui.label(part.what);
+                // Also without words, so that all are equally high.
+                ui.weak(part.short.as_deref().unwrap_or_default());
+            });
+        })
+        .response
+        .on_hover_text(&part.why);
 }
 
 /// The numbers, and what nobody has to do anything about, at the top of

@@ -1,7 +1,7 @@
 //! The one status as this page makes it, and as it is drawn.
 use super::super::*;
 use super::{Fixture, rendered_text_contains};
-use crate::workflow_status_view::{Identification, StatusPart, StatusUi, show};
+use crate::workflow_status_view::{Identification, StatusPart, StatusUi, show, show_details};
 use archivefs_core::dat::workflow_status::{
     GameCounts, HoldReason, Overall, Step, Work, WorkKind, WorkflowStatus,
 };
@@ -874,6 +874,60 @@ fn a_pack_that_only_adds_is_used_by_itself_and_can_be_undone() {
     page.wait_tosec_job();
     assert_eq!(page.view().rows.len(), 1, "{:?}", page.tosec_action_error);
     assert_eq!(use_step(&page), None);
+}
+
+/// The last ones of a row got what was left of it: their words were broken
+/// into letters, with an empty gap below all of them.
+#[test]
+fn every_number_is_whole_and_inside_the_window() {
+    const WIDTH: f32 = 520.0;
+    let fixture = Fixture::new();
+    let status = fixture.page().workflow_status(Identification {
+        games: Some(GameCounts {
+            games: 140_986,
+            verified: 90_164,
+            checked_without_match: 9_269,
+            to_check: 1_670,
+            waiting: 10_921,
+            need_choice: 20,
+            arcade_sets: 28_899,
+            arcade_complete: 26_424,
+            matched_before: 26,
+            installed: 17,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let context = egui::Context::default();
+    let draw = || {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(WIDTH, 900.0),
+            )),
+            ..Default::default()
+        };
+        context.run(input, |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                show_details(ui, &status, &mut StatusUi::default());
+            });
+        })
+    };
+    draw();
+    let mut found = 0;
+    for clipped in draw().shapes {
+        if let egui::Shape::Text(text) = clipped.shape {
+            let says = text.galley.text();
+            let bounds = egui::Rect::from_min_size(text.pos, text.galley.size());
+            assert!(bounds.right() <= WIDTH, "{bounds:?}: {says}");
+            assert!(bounds.bottom() < 500.0, "{bounds:?}: {says}");
+            if ["Matched before", "For you to choose", "Arcade files"].contains(&says) {
+                assert_eq!(text.galley.rows.len(), 1, "{says}");
+                found += 1;
+            }
+        }
+    }
+    assert_eq!(found, 3);
 }
 
 /// The row with the most in it went past the right edge at 1280 points.
