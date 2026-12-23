@@ -1,12 +1,16 @@
-//! One library with games that are here, one whose file is gone and some on a
-//! drive that is away: every page names the same number of games.
+//! One library with games that are here, one whose file is gone, some on a
+//! drive that is away and one an emulator installed: every page names the same
+//! number of games.
 use super::App;
 use super::identity_review_page::summarize_platform;
 use super::tests::{fixture, text};
 use archivefs_core::dat::catalogue_selection::CatalogueInventoryInputs;
 use archivefs_core::dat::collection_counts::collection_counts;
-use archivefs_core::dat::workflow_status::GameCounts;
-use archivefs_core::{Config, Database, scan_and_persist};
+use archivefs_core::dat::workflow_status::{GameCounts, StatusFacts, WorkflowStatus};
+use archivefs_core::launch::installed_game::{
+    InstalledGameIdentity, InstalledGameRecord, InstallerKind,
+};
+use archivefs_core::{Config, Database, InstalledInventory, scan_and_persist};
 use eframe::egui;
 use std::fs;
 use std::path::Path;
@@ -71,15 +75,37 @@ fn every_page_names_the_same_number_of_games() {
         .counts
         .archives_missing;
     assert_eq!(missing, 2);
+    let installed = root.join("dev_hdd0/game");
+    let one = InstalledGameRecord {
+        identity: InstalledGameIdentity {
+            installer: InstallerKind::Rpcs3,
+            platform: "PS3".into(),
+            stable_id: "NPEB00747".into(),
+        },
+        title: Some("An installed game".into()),
+        version: None,
+        install_folder: installed.join("NPEB00747"),
+        startable: Ok(()),
+    };
+    fs::create_dir_all(&one.install_folder).unwrap();
+    db.sync_installed_games(
+        &installed,
+        InstallerKind::Rpcs3,
+        InstalledInventory::Read(&[one]),
+    )
+    .unwrap();
     drop(db);
     fs::rename(&away, root.join("unplugged")).unwrap();
     fs::write(&away, b"not a folder").unwrap();
 
     let library = super::backend::load_library_with_catalogues(&path, &Default::default()).unwrap();
-    assert_eq!(library.games.len(), 9);
-    assert_eq!(library.platforms.len(), 1, "{:?}", library.platforms);
-    let system = library.platforms.keys().next().unwrap().clone();
-    const GAMES: usize = 8;
+    assert_eq!(library.games.len(), 10);
+    assert_eq!(library.platforms.len(), 2, "{:?}", library.platforms);
+    let ps3 = "PS3".to_string();
+    let system = library.platforms.keys().find(|one| **one != ps3).unwrap();
+    let system = system.clone();
+    const OF_THE_SYSTEM: usize = 8;
+    const GAMES: usize = OF_THE_SYSTEM + 1;
     assert_eq!(library.total(), GAMES);
     let counts = collection_counts(
         &path,
@@ -91,17 +117,38 @@ fn every_page_names_the_same_number_of_games() {
         },
     )
     .unwrap();
-    assert_eq!(GameCounts::from_collection(&counts).games, GAMES, "status");
+    let status = GameCounts::from_collection(&counts);
+    assert_eq!((status.games, status.installed), (GAMES, 1), "status");
+    let parts = status.verified
+        + status.checked_without_match
+        + status.need_choice
+        + status.to_check
+        + status.waiting
+        + status.installed;
+    assert_eq!(parts, GAMES, "the status: its parts");
+    let says = "1 installed game, not checked against catalogues";
+    let line = WorkflowStatus::new(StatusFacts {
+        games: Some(status),
+        ..Default::default()
+    })
+    .count_lines()[1]
+        .clone();
+    assert!(line.starts_with(&format!("{GAMES} games: ")), "{line}");
+    assert!(line.contains(says), "{line}");
+    let line = super::auto_identify::counts_text(&counts);
+    assert!(line.contains(&format!("{GAMES} current games")), "{line}");
+    assert!(line.contains(says), "{line}");
     app.library = Arc::new(library);
 
-    let of_the_system = vec![(system.clone(), GAMES)];
+    let by_size = vec![(system.clone(), OF_THE_SYSTEM), (ps3.clone(), 1)];
     for with_missing in [false, true] {
         app.filter.show_missing = with_missing;
         // What the person has: never with the missing one.
         assert_eq!(app.home_figures()[0].value, GAMES.to_string());
-        assert_eq!(app.largest_systems(4), of_the_system, "Home's cards");
-        let systems: Vec<_> = app.library.totals().collect();
-        assert_eq!(systems, [(&system, GAMES)], "Systems");
+        assert_eq!(app.largest_systems(4), by_size, "Home's cards");
+        let mut systems: Vec<_> = app.library.totals().collect();
+        systems.sort_by_key(|(_, games)| std::cmp::Reverse(*games));
+        assert_eq!(systems, [(&system, OF_THE_SYSTEM), (&ps3, 1)], "Systems");
         let parts = summarize_platform(&app.library, &system);
         let sum = parts.verified
             + parts.matched
@@ -109,25 +156,35 @@ fn every_page_names_the_same_number_of_games() {
             + parts.not_checked
             + parts.no_data
             + parts.no_match;
-        assert_eq!(sum, GAMES, "Identify Games: its parts");
+        assert_eq!(sum, OF_THE_SYSTEM, "Identify Games: its parts");
         let shown = draw(&mut app, |app, ui| app.identify_system_cards(ui));
-        assert!(shown.contains(&format!("{GAMES} games")), "{shown:?}");
+        assert!(
+            shown.contains(&format!("{OF_THE_SYSTEM} games")),
+            "{shown:?}"
+        );
 
         // A list, and the numbers over it: as the person chose.
         let listed = GAMES + usize::from(with_missing);
         assert_eq!(app.library.filter(&app.filter).len(), listed, "Games");
-        let rows = [(String::new(), listed), (system.clone(), listed)];
-        assert_eq!(app.platform_rows(), rows, "Big Picture");
+        let here = OF_THE_SYSTEM + usize::from(with_missing);
+        let mut rows = app.platform_rows();
+        rows.sort_by_key(|(_, games)| std::cmp::Reverse(*games));
+        let expected = [
+            (String::new(), listed),
+            (system.clone(), here),
+            (ps3.clone(), 1),
+        ];
+        assert_eq!(rows, expected, "Big Picture");
         app.filter.platform = system.clone();
         let shown = draw(&mut app, |app, ui| app.games(ui)).join("\n");
-        let says = format!("{system}: {listed} catalogued games");
+        let says = format!("{system}: {here} catalogued games");
         assert!(shown.contains(&says), "{shown}");
         let shown = draw(&mut app, |app, ui| app.museum(ui)).join("\n");
         for says in [
             format!("{listed} catalogued games"),
             format!("All systems ({listed})"),
-            format!("{system} ({listed})"),
-            format!("{listed} title(s)"),
+            format!("{system} ({here})"),
+            format!("{here} title(s)"),
         ] {
             assert!(shown.contains(&says), "{says}: {shown}");
         }

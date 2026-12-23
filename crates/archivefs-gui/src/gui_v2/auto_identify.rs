@@ -1201,6 +1201,11 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     if a.unplaced > 0 {
         parts.push(format!("{} not placed", count(a.unplaced)));
     }
+    if c.installed_games > 0 {
+        parts.push(archivefs_core::dat::workflow_status::installed_games(
+            c.installed_games,
+        ));
+    }
     let history = if c.historical_records > 0 {
         format!(
             " {} old locations kept from renames and moves are not counted.",
@@ -1219,7 +1224,7 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     };
     format!(
         "Your collection: {} current games: {}.{history}{moved}",
-        count(a.current_games.saturating_sub(a.file_moved)),
+        count(a.current_games.saturating_sub(a.file_moved) + c.installed_games),
         parts.join(", ")
     )
 }

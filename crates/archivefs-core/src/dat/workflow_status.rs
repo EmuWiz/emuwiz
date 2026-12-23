@@ -173,6 +173,9 @@ impl HoldReason {
 #[serde(default)]
 pub struct GameCounts {
     pub games: usize,
+    /// Of `games`: installed by an emulator itself, which no catalogue lists.
+    /// The other games are each in one of the parts that follow.
+    pub installed: usize,
     pub verified: usize,
     /// Checked, and no catalogue settles them.
     pub checked_without_match: usize,
@@ -213,7 +216,8 @@ impl GameCounts {
         Self {
             // An old place of a file is no game: it would be in the total and
             // in none of the parts shown beside it.
-            games: all.current_games.saturating_sub(all.file_moved),
+            games: all.current_games.saturating_sub(all.file_moved) + counts.installed_games,
+            installed: counts.installed_games,
             verified: all.verified,
             checked_without_match: all.arcade_sets_checked
                 + all.checked_no_match
@@ -233,6 +237,14 @@ impl GameCounts {
             verified_now: 0,
         }
     }
+}
+
+/// "12 installed games, not checked against catalogues".
+pub fn installed_games(games: usize) -> String {
+    format!(
+        "{}, not checked against catalogues",
+        counted(games, "installed game", "installed games")
+    )
 }
 
 /// The last count, kept so that a start shows it at once.
@@ -582,6 +594,9 @@ impl WorkflowStatus {
                 );
                 if g.need_choice > 0 {
                     line.push_str(&format!(", {} to choose for", number(g.need_choice)));
+                }
+                if g.installed > 0 {
+                    line.push_str(&format!(", {}", installed_games(g.installed)));
                 }
                 line.push('.');
                 if self.games_unreadable {

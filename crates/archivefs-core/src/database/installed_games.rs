@@ -34,6 +34,14 @@ use crate::launch::installed_game::{
 
 /// The stored `archive_kind` of an installed game's Library row.
 pub const INSTALLED_GAME_ARCHIVE_KIND: &str = "installed_game";
+
+/// The installed games that are shown: installed, or not checkable just now,
+/// and not hidden by the player.
+const SHOWN_INSTALLED_GAMES: &str = "FROM installed_games g \
+     WHERE g.last_check <> 'not_installed' \
+       AND NOT EXISTS (SELECT 1 FROM installed_game_hidden h \
+         WHERE h.installer = g.installer AND h.platform = g.platform \
+           AND h.stable_id = g.stable_id)";
 /// The stored `source_role` of an installer's game folder.
 pub const INSTALLED_GAMES_SOURCE_ROLE: &str = "installed_games";
 /// The `platform_assignments.source` of an installed game's platform.
@@ -134,11 +142,7 @@ impl Database {
             .connection
             .prepare(&format!(
                 "{ARCHIVE_SELECT} WHERE a.archive_kind <> '{INSTALLED_GAME_ARCHIVE_KIND}' \
-                 OR EXISTS (SELECT 1 FROM installed_games g WHERE g.archive_id = a.id \
-                   AND g.last_check <> 'not_installed' \
-                   AND NOT EXISTS (SELECT 1 FROM installed_game_hidden h \
-                     WHERE h.installer = g.installer AND h.platform = g.platform \
-                       AND h.stable_id = g.stable_id)) \
+                 OR EXISTS (SELECT 1 {SHOWN_INSTALLED_GAMES} AND g.archive_id = a.id) \
                  ORDER BY a.id"
             ))
             .map_err(|error| db_error("failed to prepare the Library rows", error))?;
@@ -147,6 +151,18 @@ impl Database {
             .map_err(|error| db_error("failed to query the Library rows", error))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| db_error("failed to read the Library rows", error))
+    }
+
+    /// How many installed games [`Self::load_library_archives`] returns.
+    pub fn shown_installed_games(&self) -> Result<usize> {
+        self.connection
+            .query_row(
+                &format!("SELECT COUNT(*) {SHOWN_INSTALLED_GAMES}"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|games| usize::try_from(games).unwrap_or(0))
+            .map_err(|error| db_error("failed to count the installed games", error))
     }
 
     /// The ids of the sources that are installers' game folders. The Library

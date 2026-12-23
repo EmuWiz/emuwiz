@@ -90,6 +90,7 @@ fn installed_games_are_library_rows_that_the_planners_loader_never_returns() {
     // The Library asks for them explicitly.
     let rows = database.load_library_archives().unwrap();
     assert_eq!(rows.len(), 2);
+    assert_eq!(database.shown_installed_games().unwrap(), 2);
     for row in &rows {
         assert!(row.is_installed_game());
         assert_eq!(row.archive_kind, INSTALLED_GAME_ARCHIVE_KIND);

@@ -80,6 +80,9 @@ pub struct Buckets {
     pub file_moved: usize,
     /// An earlier result is no longer current (file or catalogue changed).
     pub needs_checking_again: usize,
+    /// Of `needs_checking_again`: the last try did not finish, and the next
+    /// one waits as in `tried_again_later`.
+    pub checked_again_later: usize,
     /// No result yet; accessible, with a catalogue that can check it now.
     pub ready_to_check: usize,
     /// No result yet: the last try could not read the file. Tried again by
@@ -124,7 +127,10 @@ impl Buckets {
 pub struct CollectionCounts {
     pub archive_records: usize,
     pub historical_records: usize,
-    /// The whole collection.
+    /// Games an emulator installed itself. They are the person's games, but no
+    /// catalogue lists them, so they are in none of the parts below.
+    pub installed_games: usize,
+    /// The whole collection, without those.
     pub all: Buckets,
     /// The same, for each system (`"(no system)"` for games without one).
     pub by_system: BTreeMap<String, Buckets>,
@@ -290,6 +296,9 @@ struct Gathered {
     historical: HashSet<i64>,
     rows_by_game: HashMap<i64, Vec<SavedDatEvidenceRow>>,
     reasons: HashMap<i64, String>,
+    /// Games with an earlier result whose next try waits.
+    later: HashSet<i64>,
+    installed_games: usize,
     arcade_sets: HashSet<i64>,
     plan: super::reaudit::FirstMatchPlan,
 }
@@ -321,9 +330,10 @@ fn gather(
     {
         rows_by_game.entry(row.archive_id).or_default().push(row);
     }
-    let reasons: HashMap<i64, String> = db
-        .dat_recheck_attempts()
-        .map_err(|e| e.to_string())?
+    let attempts = db.dat_recheck_attempts().map_err(|e| e.to_string())?;
+    let later = super::reaudit::next_try_waits(&attempts, &rows_by_game, configured);
+    let installed_games = db.shown_installed_games().map_err(|e| e.to_string())?;
+    let reasons: HashMap<i64, String> = attempts
         .into_iter()
         .map(|attempt| (attempt.archive_id, attempt.reason))
         .collect();
@@ -347,6 +357,8 @@ fn gather(
         historical,
         rows_by_game,
         reasons,
+        later,
+        installed_games,
         arcade_sets,
         plan,
     })
@@ -365,6 +377,8 @@ fn count_gathered(
         historical,
         rows_by_game,
         reasons,
+        later,
+        installed_games,
         arcade_sets,
         plan,
     } = gathered;
@@ -378,6 +392,7 @@ fn count_gathered(
 
     let mut counts = CollectionCounts {
         archive_records: archives.len(),
+        installed_games: *installed_games,
         ..Default::default()
     };
     for archive in archives {
@@ -407,6 +422,7 @@ fn count_gathered(
                 missing_is_known(found.map(|(_, state)| state))
             },
             reason: reasons.get(&archive.id).map(String::as_str),
+            later: later.contains(&archive.id),
             ext: archive
                 .absolute_path
                 .extension()
@@ -436,6 +452,8 @@ struct Facts<'a> {
     /// A scan found the file gone from this place, and its storage is there.
     missing: bool,
     reason: Option<&'a str>,
+    /// The next try to check it again waits.
+    later: bool,
     /// The game file's extension, lower case.
     ext: String,
 }
@@ -523,6 +541,7 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         arcade,
         missing,
         reason,
+        later,
         ext,
     } = facts;
     let (id, rows, ready, plan, arcade, reason) = (*id, *rows, *ready, *plan, *arcade, *reason);
@@ -562,6 +581,7 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         )
     }) {
         buckets.needs_checking_again += 1;
+        buckets.checked_again_later += usize::from(*later);
     } else if rows.iter().any(|row| row.status == S::FileUnavailable) {
         *buckets.waiting.entry(WaitingFor::FileAccess).or_insert(0) += 1;
     } else if rows.iter().any(|row| row.status == S::CatalogueUnavailable) {

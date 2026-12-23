@@ -1999,6 +1999,43 @@ pub fn prior_attempt(
     })
 }
 
+/// The games whose saved result no longer applies and that no automatic run
+/// reads again yet: for each such result [`prior_attempt`] says to wait.
+pub(super) fn next_try_waits(
+    attempts: &[crate::database::DatRecheckAttempt],
+    rows_by_game: &HashMap<i64, Vec<crate::database::SavedDatEvidenceRow>>,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+) -> std::collections::HashSet<i64> {
+    let now_unix = crate::retroachievements::now_unix_seconds();
+    let waiting = attempts.iter().filter_map(|note| {
+        let row = rows_by_game
+            .get(&note.archive_id)?
+            .iter()
+            .find(|row| row.dat_source_id == note.dat_source_id)?;
+        let sha = catalogues
+            .get(&note.dat_source_id)
+            .and_then(|catalogue| catalogue.sha256.as_deref())
+            .map(|sha| match row.platform.as_deref() {
+                Some(platform) => super::dim_contents::answer_digest(platform, sha),
+                None => sha.to_string(),
+            });
+        (prior_attempt(note, sha.as_deref(), &note.path, now_unix)
+            == Some(PriorAttempt::RetryLater))
+        .then_some((note.archive_id, note.dat_source_id.as_str()))
+    });
+    let waiting: std::collections::HashSet<(i64, &str)> = waiting.collect();
+    waiting
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| {
+            rows_by_game[id]
+                .iter()
+                .filter(|row| row.status != SavedDatEvidenceStatus::Current)
+                .all(|row| waiting.contains(&(*id, row.dat_source_id.as_str())))
+        })
+        .collect()
+}
+
 /// The last check of a game that saved no result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckedWithoutResult {

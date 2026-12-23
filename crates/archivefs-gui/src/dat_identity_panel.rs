@@ -762,7 +762,7 @@ pub(crate) fn show_dat_identity_section(
         if every_one_verified && compatible {
             widgets::status_badge(
                 ui,
-                &format!("Confirmed by {} catalogues", summaries.len()),
+                format!("Confirmed by {} catalogues", summaries.len()),
                 widgets::StatusTone::Success,
             );
             if names.len() > 1 {

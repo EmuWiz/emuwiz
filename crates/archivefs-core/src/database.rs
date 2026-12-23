@@ -149,7 +149,7 @@ mod disc_order;
 #[cfg(test)]
 pub(crate) use dat_current::verified_content_sha256;
 pub use dat_current::{
-    CatalogueSet, CurrentLibraryDatEvidence, DatName, DatNameDecision, DatRecheckAttempt,
+    CatalogueSet, CurrentLibraryDatEvidence, DatNameDecision, DatRecheckAttempt,
     SavedDatEvidenceRow, SavedDatEvidenceStatus, VerifiedDatEvidence, VerifiedDatName,
     VerifiedSystem, WeakStorageMatch, WeakStorageOutcome,
 };

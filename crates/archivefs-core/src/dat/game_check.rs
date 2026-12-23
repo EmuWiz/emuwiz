@@ -25,9 +25,14 @@ pub enum CheckWhy {
     FileMoved,
     /// An earlier result no longer applies (the file or a catalogue changed).
     NeedsCheckingAgain,
+    /// The same, and the last try did not finish; tried again by itself.
+    CheckedAgainLater,
     /// Cannot be checked yet, for a stated reason.
     Waiting(WaitingFor),
 }
+
+/// When a game whose last try did not finish is read again.
+const NEXT_TRY: &str = "EmuWiz tries it again by itself, a day after that try, or a week when it took too long several times. You can also check it now.";
 
 /// The existing action that fixes it. The page maps each to its own button;
 /// none of them acts by itself.
@@ -61,8 +66,7 @@ impl GameCheck {
                 "Not checked yet. A catalogue is ready, so it can be checked now.".into()
             }
             CheckWhy::TriedAgainLater => {
-                "Not checked yet: the last try did not finish. EmuWiz tries it again by itself."
-                    .into()
+                format!("Not checked yet: the last try did not finish. {NEXT_TRY}")
             }
             CheckWhy::NoMatch => {
                 "Checked against your catalogues: none of them lists this file.".into()
@@ -79,6 +83,9 @@ impl GameCheck {
                 "An earlier check no longer applies because the file or a catalogue changed. It needs checking again."
                     .into()
             }
+            CheckWhy::CheckedAgainLater => format!(
+                "An earlier check no longer applies because the file or a catalogue changed, and the last try to check it again did not finish. {NEXT_TRY}"
+            ),
             CheckWhy::Waiting(WaitingFor::SystemKnown) => {
                 "Not checked yet: EmuWiz does not know which system this game is for.".into()
             }
@@ -103,6 +110,7 @@ impl GameCheck {
             CheckWhy::Ready
             | CheckWhy::TriedAgainLater
             | CheckWhy::NeedsCheckingAgain
+            | CheckWhy::CheckedAgainLater
             | CheckWhy::Waiting(WaitingFor::NetworkStorage) => Some(CheckFix::CheckNow),
             CheckWhy::NeedsChoice => Some(CheckFix::ChooseMatch),
             // Only two unsettled reasons leave entries to choose between.
@@ -140,6 +148,8 @@ pub fn check_of(one: &Buckets) -> Option<GameCheck> {
         CheckWhy::NeedsChoice
     } else if one.file_moved > 0 {
         CheckWhy::FileMoved
+    } else if one.checked_again_later > 0 {
+        CheckWhy::CheckedAgainLater
     } else if one.needs_checking_again > 0 {
         CheckWhy::NeedsCheckingAgain
     } else if one.tried_again_later > 0 {
@@ -230,6 +240,13 @@ mod tests {
     fn ready_and_changed_games_point_at_the_one_game_check() {
         let ready = check_of(&one(|b| b.ready_to_check = 1)).unwrap();
         let again = check_of(&one(|b| b.needs_checking_again = 1)).unwrap();
+        let later = check_of(&one(|b| {
+            b.needs_checking_again = 1;
+            b.checked_again_later = 1;
+        }))
+        .unwrap();
+        assert!(later.sentence().contains("a day after that try"));
+        assert_eq!(later.fix(), Some(CheckFix::CheckNow));
         assert_eq!(ready.fix(), Some(CheckFix::CheckNow));
         assert_eq!(again.fix(), Some(CheckFix::CheckNow));
     }
