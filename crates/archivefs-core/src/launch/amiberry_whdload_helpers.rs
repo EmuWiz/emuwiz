@@ -89,11 +89,12 @@ impl AmiberryStart {
     }
 }
 
-/// `settings` is the profile's `amiberry.conf`; `slave` the game's own
-/// start-up file, which may name a Kickstart. Reads files: not for the
+/// `settings` is the profile's `amiberry.conf`; `package` the packed game;
+/// `slave` its own start-up file, which may name a Kickstart. Reads files: not for the
 /// window's thread.
 pub fn check_amiberry_helpers(
     settings: &Path,
+    package: &Path,
     slave: &ParsedWHDLoadSlave,
     executable: Option<&Path>,
     places: &KickstartPlaces,
@@ -157,6 +158,8 @@ pub fn check_amiberry_helpers(
             );
         }
     }
+    let (own_settings, unsure) = own_settings(settings.configurations.as_deref(), package);
+    unknown = unknown.or(unsure);
     let kickstarts = amiberry_kickstarts::look(&amiberry_kickstarts::Start {
         settings: configuration,
         roms: settings.roms.as_deref(),
@@ -164,6 +167,7 @@ pub fn check_amiberry_helpers(
         executable,
         slave,
         places,
+        own_settings,
     });
     said.extend(kickstarts.missing);
     probably.extend(kickstarts.probably);
@@ -249,13 +253,33 @@ fn not_checked(why: &str) -> HelperCheck {
     ))
 }
 
+/// The settings file Amiberry uses for this one game, if there is one:
+/// `<game>.uae` in its configurations folder (`build_uae_config_filename`).
+/// The second value says why that is not known.
+fn own_settings(folder: Option<&Path>, package: &Path) -> (Option<String>, Option<String>) {
+    let (Some(folder), Some(game)) = (folder, package.file_stem()) else {
+        return (None, None);
+    };
+    let mut name = game.to_os_string();
+    name.push(".uae");
+    match std::fs::metadata(folder.join(&name)) {
+        Ok(_) => (Some(name.to_string_lossy().into_owned()), None),
+        Err(error) if error.kind() == ErrorKind::NotFound => (None, None),
+        Err(_) => (
+            None,
+            Some("Amiberry's configurations folder could not be read".into()),
+        ),
+    }
+}
+
 struct Settings {
     folder: Option<PathBuf>,
+    configurations: Option<PathBuf>,
     roms: Option<PathBuf>,
     jst_instead: bool,
 }
 
-/// Only these three settings are taken from the file.
+/// Only these four settings are taken from the file.
 fn read_settings(path: &Path) -> Result<Settings, String> {
     let unreadable = || "Amiberry's settings file could not be read".to_string();
     let metadata = std::fs::metadata(path).map_err(|_| unreadable())?;
@@ -269,6 +293,7 @@ fn read_settings(path: &Path) -> Result<Settings, String> {
     let text = String::from_utf8_lossy(&bytes);
     let mut settings = Settings {
         folder: None,
+        configurations: None,
         roms: None,
         jst_instead: false,
     };
@@ -280,6 +305,10 @@ fn read_settings(path: &Path) -> Result<Settings, String> {
         match key.trim() {
             "whdboot_path" => {
                 settings.folder = Some(PathBuf::from(value)).filter(|path| path.is_absolute());
+            }
+            "config_path" => {
+                settings.configurations =
+                    Some(PathBuf::from(value)).filter(|path| path.is_absolute());
             }
             "rom_path" => {
                 settings.roms = Some(PathBuf::from(value)).filter(|path| path.is_absolute());
@@ -461,6 +490,7 @@ mod tests {
         fn start(&self) -> AmiberryStart {
             check_amiberry_helpers(
                 &self.root.path().join("amiberry.conf"),
+                Path::new("/games/My Game v1.2.lha"),
                 &self.slave,
                 Some(Path::new(self.program)),
                 &self.places,
@@ -725,10 +755,19 @@ mod tests {
     fn amiberrys_own_list_decides_about_its_rom_folder() {
         let mut lab = Lab::new();
         lab.add("WHDLoad");
-        // In the folder, but Amiberry does not look there again by itself.
+        // In the folder, but Amiberry does not look there again by itself: a
+        // version that takes files for one start is given it.
         lab.list(&[]);
-        assert!(lab.missing().contains("has not listed it yet"));
         let file = lab.roms().join("any name.bin");
+        let start = lab.start();
+        assert_eq!(start.check, HelperCheck::Present);
+        assert_eq!(
+            start.arguments(),
+            ["-s", &format!("kickstart_rom_file={}", file.display())]
+        );
+        lab.program = "/apps/Amiberry-8.2.0-x86_64.AppImage";
+        assert!(lab.missing().contains("has not listed it yet"));
+        lab.program = "/apps/Amiberry-8.5.0-x86_64.AppImage";
         lab.list(&[(15, file.to_str().unwrap())]);
         assert_eq!(lab.check(), HelperCheck::Present);
         assert!(lab.start().arguments().is_empty());
@@ -743,6 +782,87 @@ mod tests {
         )
         .unwrap();
         assert!(lab.not_checked().contains("a form EmuWiz does not know"));
+    }
+
+    /// Amiberry takes the Kickstart named in the game's own settings file.
+    #[test]
+    fn a_game_with_its_own_settings_in_amiberry_is_never_said_to_be_ready() {
+        let lab = Lab::new();
+        lab.add("WHDLoad");
+        let folder = lab.root.path().join("Configurations");
+        std::fs::create_dir(&folder).unwrap();
+        lab.settings(&format!(
+            "config_path={}/\nwhdboot_path={}/\nrom_path={}/",
+            folder.display(),
+            lab.boot().display(),
+            lab.roms().display()
+        ));
+        std::fs::write(folder.join("Another Game.uae"), b"").unwrap();
+        assert_eq!(lab.check(), HelperCheck::Present);
+        std::fs::write(folder.join("My Game v1.2.uae"), b"").unwrap();
+        let said = lab.not_checked();
+        assert!(said.contains("My Game v1.2.uae"), "{said}");
+        // Not refused either: that file may name one EmuWiz does not see.
+        std::fs::remove_file(lab.roms().join("any name.bin")).unwrap();
+        lab.not_checked();
+        assert!(lab.start().arguments().is_empty());
+    }
+
+    /// Amiberry's A1200 also starts with Kickstart 3.1.4 to 3.2.2.
+    #[test]
+    fn a_newer_kickstart_counts_where_amiberry_is_known_to_know_it() {
+        let mut lab = Lab::new();
+        lab.add("WHDLoad");
+        std::fs::remove_file(lab.roms().join("any name.bin")).unwrap();
+        for (id, crc32) in [
+            (276, 0xf17f_a97f),
+            (281, 0xb875_06a7),
+            (286, 0xbd1f_f75e),
+            (291, 0x2b65_3371),
+            (304, 0x5c40_328a),
+        ] {
+            let rom = super::super::amiberry_kickstarts::made_up_rom(512 * 1024, crc32);
+            lab.rom("newer.rom", &rom);
+            assert_eq!(lab.check(), HelperCheck::Present, "{id}");
+            let file = lab.roms().join("newer.rom");
+            lab.list(&[(id, file.to_str().unwrap())]);
+            assert_eq!(lab.check(), HelperCheck::Present, "{id} in the list");
+            // Another file under that number is not it.
+            lab.rom("newer.rom", &vec![id as u8; 512 * 1024]);
+            assert!(lab.missing().contains("is gone or has changed"));
+            std::fs::remove_file(lab.root.path().join("amiberry.ini")).unwrap();
+        }
+        let rom = super::super::amiberry_kickstarts::made_up_rom(512 * 1024, 0x5c40_328a);
+        lab.rom("newer.rom", &rom);
+        for program in ["/apps/Amiberry-6.3.4-x86_64.AppImage", "/usr/bin/amiberry"] {
+            lab.program = program;
+            assert!(lab.not_checked().contains("newer than this Amiberry"));
+        }
+        // 3.1 is known to all of them.
+        lab.rom("old.rom", &a1200());
+        assert_eq!(lab.check(), HelperCheck::Present);
+    }
+
+    /// Beside WHDLoad's tables: "wrong" is only what was read.
+    #[test]
+    fn a_kickstart_that_cannot_be_judged_is_not_called_the_wrong_one() {
+        let mut lab = Lab::new();
+        lab.add("WHDLoad");
+        lab.add("save-data/Kickstarts/kick34005.A500.RTB");
+        lab.slave.kick_name = Some("kick34005.A500".into());
+        lab.slave.kick_size = Some(256 * 1024);
+        lab.slave.kick_crc = Some(1);
+        let beside = lab.boot().join("save-data/Kickstarts/kick34005.A500");
+        std::fs::write(&beside, vec![3_u8; 256 * 1024]).unwrap();
+        assert!(lab.missing().contains("Move it out of that folder"));
+        std::fs::write(&beside, b"short").unwrap();
+        assert!(lab.missing().contains("Move it out of that folder"));
+        let mut encrypted = b"AMIROMTYPE1".to_vec();
+        encrypted.resize(256 * 1024 + 11, 1);
+        std::fs::write(&beside, &encrypted).unwrap();
+        let said = lab.not_checked();
+        assert!(said.contains("is encrypted"), "{said}");
+        assert!(!said.contains("Move it out"), "{said}");
     }
 
     #[test]

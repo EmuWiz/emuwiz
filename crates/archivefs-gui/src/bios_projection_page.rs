@@ -266,9 +266,10 @@ impl BiosProjectionPageState {
 
     fn remember(&mut self, ctx: &egui::Context, folder: Option<PathBuf>) {
         self.read(ctx, move || {
-            PageAnswer::Remembered(
-                bios_folder::remember(folder.as_deref()).map(|()| folder.map(|it| (it, true))),
-            )
+            let done = bios_folder::remember(folder.as_deref());
+            // The games that wait for a file from it are looked at anew.
+            crate::launch_readiness_page::amiga_boot::look_again();
+            PageAnswer::Remembered(done.map(|()| folder.map(|it| (it, true))))
         });
     }
 

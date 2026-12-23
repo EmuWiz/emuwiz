@@ -1,13 +1,21 @@
 //! Project the existing FS-UAE boot planner's refusal into both Blue entry points.
+use super::held_look::{Held, Looker};
 use super::*;
+use crate::emulator_setup::media_checks::Checked;
+use archivefs_core::identity_source::whdload::SlaveArtifact;
 use archivefs_core::launch::SelectedWHDLoadSlave;
+use archivefs_core::launch::WHDLoadProfileInput;
 use archivefs_core::launch::amiberry_whdload_helpers::{
     HelperCheck, KickstartPlaces, check_amiberry_helpers,
 };
-use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use archivefs_core::launch::fsuae_whdload_boot::{BootApproval, inspect_boot};
+use archivefs_core::patch_manager::{
+    AmigaGameRequest, AmigaProfileDiscoveryRoots, discover_amiga_profiles,
+    inspect_amiga_whdload_game,
+};
 use std::path::Path;
-use std::sync::{LazyLock, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::LazyLock;
 
 pub(crate) fn apply(plan: &mut LaunchPlan, context: &AmigaWHDLoadLaunchContext) {
     for candidate in &mut plan.candidates {
@@ -97,92 +105,186 @@ pub(crate) fn apply(plan: &mut LaunchPlan, context: &AmigaWHDLoadLaunchContext) 
         .count();
 }
 
-/// How long an answer stands before it is looked at again.
-const LOOK_AGAIN: Duration = Duration::from_secs(30);
-/// After this long a drive is said not to answer.
-const NOT_ANSWERING: Duration = Duration::from_secs(10);
-
-/// Looks at Amiberry's and the player's own folders. One look at a time, on
-/// its own thread: a drive that does not answer holds up only this.
-#[derive(Default)]
-struct Looks {
-    answers: HashMap<u64, (Option<Instant>, HelperCheck)>,
-    running: Option<Instant>,
-}
-static LOOKS: LazyLock<Mutex<Looks>> = LazyLock::new(Mutex::default);
-
-fn looks() -> std::sync::MutexGuard<'static, Looks> {
-    LOOKS.lock().unwrap_or_else(PoisonError::into_inner)
-}
+/// Amiberry's and the player's own folders.
+static HELPERS: LazyLock<Looker<HelperCheck>> = LazyLock::new(Looker::new);
+/// The Amiberry and FS-UAE set-ups on this computer. Their settings may name
+/// files on any drive.
+static SETUPS: LazyLock<Looker<Vec<WHDLoadProfileInput>>> = LazyLock::new(Looker::new);
+/// FS-UAE's start-up set: its files are read whole, the game's package too.
+#[cfg(target_os = "linux")]
+static BOOT_SETS: LazyLock<Looker<Result<BootApproval, String>>> = LazyLock::new(Looker::new);
 
 /// "Check again": every answer is looked at anew, and stands until then.
 pub(crate) fn look_again() {
-    for (at, _) in looks().answers.values_mut() {
-        *at = None;
+    HELPERS.look_again();
+    SETUPS.look_again();
+    #[cfg(target_os = "linux")]
+    BOOT_SETS.look_again();
+}
+
+fn roots() -> Option<AmigaProfileDiscoveryRoots> {
+    #[cfg(test)]
+    if let Some(roots) = TEST_ROOTS.with_borrow(Clone::clone) {
+        return Some(roots);
+    }
+    AmigaProfileDiscoveryRoots::from_environment()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ROOTS: std::cell::RefCell<Option<AmigaProfileDiscoveryRoots>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A test's own made-up computer, for the thread of that test.
+#[cfg(test)]
+pub(crate) fn use_roots(roots: AmigaProfileDiscoveryRoots) {
+    TEST_ROOTS.with_borrow_mut(|held| *held = Some(roots));
+}
+
+/// Every set-up this WHDLoad game could be started with.
+pub(crate) fn setups(game_key: &str, slave: &SlaveArtifact) -> Checked<Vec<WHDLoadProfileInput>> {
+    let Some(roots) = roots() else {
+        return Checked::Known(Vec::new());
+    };
+    // Another chosen program is another question, answered at once.
+    let key = crate::storage_gate::also(&(format!("{roots:?}"), &slave.hashes.sha256, game_key));
+    let (game_key, slave) = (game_key.to_string(), slave.clone());
+    let look = move || {
+        let discovery = discover_amiga_profiles(&roots);
+        discovery
+            .profiles
+            .iter()
+            .filter_map(|profile| {
+                let setups = discovery.setups(profile.emulator);
+                if !setups.iter().any(|setup| std::ptr::eq(*setup, profile)) {
+                    return None;
+                }
+                let inspection = inspect_amiga_whdload_game(
+                    profile,
+                    &AmigaGameRequest {
+                        verified_amiga_identity: Some(game_key.clone()),
+                        bare_slaves: vec![slave.clone()],
+                        ..Default::default()
+                    },
+                );
+                Some(WHDLoadProfileInput {
+                    emulator: profile.emulator,
+                    profile_id: profile.profile_id.clone(),
+                    executable: match profile.executable_candidates.as_slice() {
+                        [executable] => Some(executable.path.clone()),
+                        _ => None,
+                    },
+                    configuration: profile.global_config_path.clone(),
+                    candidate_count: setups.len(),
+                    eligible: profile.eligible,
+                    kickstart: inspection.health.kickstart.state,
+                    verified_identity: game_key.clone(),
+                })
+            })
+            .collect()
+    };
+    let found = if crate::storage_gate::may_wait() {
+        SETUPS.anew(key, look)
+    } else {
+        SETUPS.held(key, look)
+    };
+    match found {
+        Held::Known(setups) => Checked::Known(setups),
+        Held::Looking => Checked::Checking,
+        Held::NotAnswering => Checked::Failed("the disk has not answered yet"),
+        Held::BrokeOff => Checked::Failed("the check stopped unexpectedly"),
     }
 }
 
-fn helpers(settings: &Path, slave: &SelectedWHDLoadSlave, program: Option<&Path>) -> HelperCheck {
+fn helpers(
+    settings: &Path,
+    package: &Path,
+    slave: &SelectedWHDLoadSlave,
+    program: Option<&Path>,
+) -> HelperCheck {
+    let key = crate::storage_gate::also(&(settings, package, &slave.sha256, program));
     let look = {
-        let (settings, program) = (settings.to_path_buf(), program.map(Path::to_path_buf));
+        let (settings, package) = (settings.to_path_buf(), package.to_path_buf());
+        let program = program.map(Path::to_path_buf);
         let slave = slave.parsed.clone();
+        let places = KickstartPlaces::reader();
         move || {
-            let places = KickstartPlaces::read();
-            check_amiberry_helpers(&settings, &slave, program.as_deref(), &places).check
+            check_amiberry_helpers(&settings, &package, &slave, program.as_deref(), &places()).check
         }
     };
-    if crate::storage_gate::may_wait() {
-        return look();
-    }
-    let key = crate::storage_gate::also(&(settings, &slave.sha256, program));
-    let mut held = looks();
-    let answer = held.answers.get(&key).cloned();
-    if let Some((Some(at), answer)) = &answer
-        && at.elapsed() < LOOK_AGAIN
-    {
-        return answer.clone();
-    }
-    if held.running.is_none() {
-        let started = std::thread::Builder::new()
-            .name("amiberry-files".into())
-            .spawn(move || {
-                let answer = look();
-                let mut held = looks();
-                held.running = None;
-                if held.answers.len() >= 64 {
-                    held.answers.clear();
-                }
-                held.answers.insert(key, (Some(Instant::now()), answer));
-                drop(held);
-                super::row_link::draw_again(Duration::ZERO);
-            });
-        if started.is_ok() {
-            held.running = Some(Instant::now());
-            super::row_link::draw_again(NOT_ANSWERING);
-        }
-    }
-    if let Some((_, answer)) = answer {
-        return answer;
-    }
+    let found = if crate::storage_gate::may_wait() {
+        HELPERS.anew(key, look)
+    } else {
+        HELPERS.held(key, look)
+    };
     HelperCheck::NotChecked(
-        if held
-            .running
-            .is_some_and(|since| since.elapsed() >= NOT_ANSWERING)
-        {
-            "Not checked: the drive with your BIOS folder or Amiberry's files is not answering."
-        } else {
-            "Not checked: EmuWiz is still looking whether Amiberry has WHDLoad and its Kickstart \
-             files."
+        match found {
+            Held::Known(answer) => return answer,
+            Held::NotAnswering => {
+                "Not checked: the drive with your BIOS folder or Amiberry's files is not answering."
+            }
+            Held::BrokeOff => {
+                "Not checked: EmuWiz could not finish looking at Amiberry's files. Press Check \
+                 again."
+            }
+            Held::Looking => {
+                "Not checked: EmuWiz is still looking whether Amiberry has WHDLoad and its \
+                 Kickstart files."
+            }
         }
         .into(),
     )
 }
 
+/// What [`inspect_boot`] says, without the window waiting for it. The start
+/// itself inspects everything again.
+#[cfg(target_os = "linux")]
+pub(crate) fn boot_set(request: &WHDLoadLaunchInput) -> Result<BootApproval, String> {
+    let key = crate::storage_gate::also(&(
+        request.target.as_ref().map(|target| &target.package_path),
+        request.slave.as_ref().map(|slave| &slave.sha256),
+        &request.profile.profile_id,
+        &request.profile.configuration,
+        &request.profile.executable,
+    ));
+    let look = {
+        let request = request.clone();
+        move || inspect_boot(&request)
+    };
+    let found = if crate::storage_gate::may_wait() {
+        BOOT_SETS.anew(key, look)
+    } else {
+        BOOT_SETS.held(key, look)
+    };
+    Err(match found {
+        Held::Known(answer) => return answer,
+        Held::NotAnswering => {
+            "The drive with FS-UAE's start-up set for WHDLoad games is not answering."
+        }
+        Held::BrokeOff => {
+            "EmuWiz could not finish checking FS-UAE's start-up set for WHDLoad games. Press Check \
+             again."
+        }
+        Held::Looking => "EmuWiz is still checking FS-UAE's start-up set for WHDLoad games.",
+    }
+    .into())
+}
+
 /// What would stop an Amiberry start at Play is said before Play: first the
 /// Amiga helper files, then the start's own conditions.
 fn apply_amiberry(candidate: &mut LaunchCandidate, request: &WHDLoadLaunchInput) {
-    if let (Some(settings), Some(slave)) = (&request.profile.configuration, &request.slave) {
-        let found = helpers(settings, slave, request.profile.executable.as_deref());
+    if let (Some(settings), Some(target), Some(slave)) = (
+        &request.profile.configuration,
+        &request.target,
+        &request.slave,
+    ) {
+        let found = helpers(
+            settings,
+            &target.package_path,
+            slave,
+            request.profile.executable.as_deref(),
+        );
         match found {
             HelperCheck::Present => {}
             HelperCheck::NotChecked(detail) => {

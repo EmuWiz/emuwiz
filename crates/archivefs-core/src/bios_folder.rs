@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 const FILE_NAME: &str = "bios_folder.json";
+/// It holds one path; a longer file is not EmuWiz's.
+const MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -20,7 +22,7 @@ struct Saved {
 /// `None` when nothing was picked yet; an error when the file is there and
 /// cannot be read.
 pub fn load_at(file: &Path) -> Result<Option<PathBuf>, String> {
-    let text = match std::fs::read_to_string(file) {
+    let text = match read_small(file) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -39,12 +41,36 @@ pub fn load_at(file: &Path) -> Result<Option<PathBuf>, String> {
         })
 }
 
+/// The text of an ordinary, small file; anything else is refused unread.
+fn read_small(file: &Path) -> std::io::Result<String> {
+    use std::io::{Error, Read};
+    // Not opened when it is something other than a file, which could block.
+    if !std::fs::metadata(file)?.is_file() {
+        return Err(Error::other("it is not an ordinary file"));
+    }
+    let mut text = String::new();
+    std::fs::File::open(file)?
+        .take(MAX_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err(Error::other("it is too large"));
+    }
+    Ok(text)
+}
+
 /// Replaces the file whole, flushed first, so a crash leaves the old one or
 /// the new one. A file that cannot be read is copied aside before that.
 pub fn save_at(file: &Path, folder: Option<&Path>) -> Result<(), String> {
     use std::io::Write;
     let failed =
         |error: std::io::Error| format!("EmuWiz could not remember this BIOS folder: {error}.");
+    // Something other than a file could block, and no copy of it can be kept.
+    if std::fs::metadata(file).is_ok_and(|facts| !facts.is_file()) {
+        return Err(failed(std::io::Error::other(format!(
+            "{} is not an ordinary file",
+            file.display()
+        ))));
+    }
     if load_at(file).is_err()
         && crate::emulator_install_choice::keep_unreadable_copy(file).is_none()
     {
@@ -118,6 +144,18 @@ mod tests {
         assert_eq!(load_at(&file), Ok(Some(gone)));
         save_at(&file, None).unwrap();
         assert_eq!(load_at(&file), Ok(None));
+    }
+
+    #[test]
+    fn only_a_small_ordinary_file_is_read() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(FILE_NAME);
+        std::fs::create_dir(&file).unwrap();
+        assert!(load_at(&file).unwrap_err().contains("ordinary file"));
+        assert!(save_at(&file, Some(root.path())).is_err());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, vec![b' '; MAX_BYTES as usize + 1]).unwrap();
+        assert!(load_at(&file).unwrap_err().contains("too large"));
     }
 
     #[test]

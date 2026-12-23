@@ -74,15 +74,17 @@ fn amiberry_kickstart_arguments(
     let refused = |detail: &str| AmigaWHDLoadLaunchError {
         detail: detail.into(),
     };
-    let places = KickstartPlaces::read();
-    let (settings, slave, executable) = (
+    let places = KickstartPlaces::reader();
+    let (settings, package, slave, executable) = (
         command.profile_configuration.clone(),
+        command.target.clone(),
         command.slave.clone(),
         command.executable.clone(),
     );
     let (sender, answer) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let start = check_amiberry_helpers(&settings, &slave, Some(&executable), &places);
+        let start =
+            check_amiberry_helpers(&settings, &package, &slave, Some(&executable), &places());
         let same = start.still_the_same();
         let _ = sender.send((start, same));
     });

@@ -8,7 +8,8 @@
 //! source: `read_rom_list`, `configure_rom`, `symlink_roms`, `bip_a1200`.)
 //!
 //! From 8.3.0 on, `-s kickstart_rom_file=<file>` before `--autoload` adds a
-//! file to that list for the one start, without writing it down anywhere. So a
+//! file to that list for the one start, without writing it down anywhere (read
+//! in `main.cpp` of 8.3.0, 8.4.0, 8.4.1, 8.4.2, 8.5.0 and 8.6.0). So a
 //! Kickstart the player already has in the BIOS folder is handed over that
 //! way. Files are read only, and count by checksum, never by name. Their paths
 //! are given to Amiberry and to nothing else: no sentence, preview or log.
@@ -59,8 +60,27 @@ const fn known(name: &'static str, id: u16, crc32: u32, role: &'static str) -> K
 
 /// Any of these in its list gives Amiberry its Amiga 1200, first one first.
 const A1200_IDS: [u16; 7] = [11, 15, 276, 281, 286, 291, 304];
-/// The two of them EmuWiz looks for: Kickstart 3.1, else 3.0.
-const A1200_WANTED: [u32; 2] = [0x1483_a091, 0x6c9b_07d2];
+/// The same ones by checksum, as EmuWiz looks for them: Kickstart 3.1, else
+/// 3.0, else a newer one.
+const A1200_WANTED: [u32; 7] = [
+    0x1483_a091,
+    0x6c9b_07d2,
+    NEWER_A1200[0].1,
+    NEWER_A1200[1].1,
+    NEWER_A1200[2].1,
+    NEWER_A1200[3].1,
+    NEWER_A1200[4].1,
+];
+/// 3.1.4 (two makes), 3.2, 3.2.1 and 3.2.2: number in the list and CRC32.
+const NEWER_A1200: [(u16, u32); 5] = [
+    (276, 0xf17f_a97f),
+    (281, 0xb875_06a7),
+    (286, 0xbd1f_f75e),
+    (291, 0x2b65_3371),
+    (304, 0x5c40_328a),
+];
+/// Whether an older version than this knows them was not read.
+const NEWER_A1200_SINCE: (u32, u32, u32) = (7, 0, 0);
 /// With one of these Amiberry may choose an Amiga 600 instead.
 const A600_IDS: [u16; 2] = [9, 10];
 const A1200_NAME: &str = "the Kickstart 3.1 for the Amiga 1200 (kick40068.A1200)";
@@ -85,11 +105,21 @@ pub struct KickstartPlaces {
 }
 
 impl KickstartPlaces {
-    /// Reads EmuWiz's own setting, and RetroArch's when there is none. Not for
-    /// the window's thread.
-    #[must_use]
-    pub fn read() -> Self {
-        match crate::bios_folder::remembered() {
+    /// Reads EmuWiz's own setting, and RetroArch's when there is none, once it
+    /// is called: on the thread that may wait for a drive.
+    pub fn reader() -> impl FnOnce() -> Self + Send + 'static {
+        // A test's own choice belongs to the thread of that test.
+        #[cfg(any(test, feature = "test-support"))]
+        let picked = crate::bios_folder::remembered();
+        move || {
+            #[cfg(not(any(test, feature = "test-support")))]
+            let picked = crate::bios_folder::remembered();
+            Self::from_choice(picked)
+        }
+    }
+
+    fn from_choice(picked: Result<Option<PathBuf>, String>) -> Self {
+        match picked {
             Ok(Some(folder)) => Self {
                 remembered: Some(folder),
                 ..Self::default()
@@ -142,6 +172,8 @@ pub(super) struct Start<'a> {
     pub executable: Option<&'a Path>,
     pub slave: &'a ParsedWHDLoadSlave,
     pub places: &'a KickstartPlaces,
+    /// The name of the settings file Amiberry has for this one game.
+    pub own_settings: Option<String>,
 }
 
 /// One Kickstart this start needs.
@@ -196,6 +228,21 @@ pub(super) fn look(start: &Start<'_>) -> Kickstarts {
         size_and_crc16: None,
         probably: false,
     }];
+    if let Some(file) = &start.own_settings {
+        // Amiberry takes that file's Kickstart, whichever it is.
+        needs.clear();
+        out.unknown = Some(format!(
+            "Amiberry has its own settings for this game ({file}), and they name the Kickstart it \
+             starts with"
+        ));
+    }
+    let version = start.executable.and_then(version_of);
+    // Only a version that knows a newer Kickstart takes it from its folder.
+    let may_not_know = |file: &HandedOver| {
+        NEWER_A1200.iter().any(|(_, crc32)| *crc32 == file.crc32)
+            && version.is_none_or(|version| version < NEWER_A1200_SINCE)
+    };
+    let newer = "the Kickstart in Amiberry's ROM folder is newer than this Amiberry may know";
     if let (Some(name), Some(size), Some(crc16)) = (
         start.slave.kick_name.as_deref().map(str::trim),
         start.slave.kick_size,
@@ -210,6 +257,7 @@ pub(super) fn look(start: &Start<'_>) -> Kickstarts {
         match beside_whdload(start.whdboot, name, right) {
             Beside::Right => {}
             Beside::Wrong(place) => out.missing.push(in_the_way(name, &place)),
+            Beside::Unknown(why) => out.unknown = out.unknown.take().or(Some(why)),
             Beside::Absent => match known {
                 Some(known) => needs.push(Need {
                     name: format!("{}, which this game needs", known.name),
@@ -218,7 +266,12 @@ pub(super) fn look(start: &Start<'_>) -> Kickstarts {
                     size_and_crc16: Some(wanted),
                     probably: false,
                 }),
-                None => out.unknown = Some(format!("Amiberry does not hand {name} on by itself")),
+                None => {
+                    out.unknown = out
+                        .unknown
+                        .take()
+                        .or(Some(format!("Amiberry does not hand {name} on by itself")));
+                }
             },
         }
     }
@@ -232,6 +285,7 @@ pub(super) fn look(start: &Start<'_>) -> Kickstarts {
         match beside_whdload(start.whdboot, name, |rom| rom.crc32 == known.crc32) {
             Beside::Right => {}
             Beside::Wrong(place) => out.probably.push(in_the_way(name, &place)),
+            Beside::Unknown(why) => out.unknown = out.unknown.take().or(Some(why)),
             Beside::Absent => needs.push(Need {
                 name: format!("{name}, which this game probably needs"),
                 ids: vec![known.id],
@@ -267,8 +321,12 @@ pub(super) fn look(start: &Start<'_>) -> Kickstarts {
         List::NotMade => {
             let own = in_rom_folder(start.roms, &needs);
             for (need, found) in needs.into_iter().zip(own.found) {
-                if found.is_none() {
-                    open.push(need);
+                match found {
+                    Some(file) if may_not_know(&file) => {
+                        out.unknown = out.unknown.take().or(Some(newer.into()));
+                    }
+                    Some(_) => {}
+                    None => open.push(need),
                 }
             }
         }
@@ -283,16 +341,27 @@ pub(super) fn look(start: &Start<'_>) -> Kickstarts {
         return out;
     }
 
-    let version = start.executable.and_then(version_of);
     let hands_over = version.is_some_and(|version| version >= HANDED_OVER_SINCE);
     let searched = hands_over.then(|| search_places(start.places, &open));
     let waiting = in_rom_folder(start.roms, &open);
     for (index, need) in open.iter().enumerate() {
-        if let Some(file) = searched.as_ref().and_then(|it| it.found[index].clone()) {
+        // One in Amiberry's own folder that it has not listed goes the same way.
+        let listed_late = waiting.found[index]
+            .clone()
+            .filter(|file| hands_over && can_be_an_argument(&file.path));
+        if let Some(file) = searched
+            .as_ref()
+            .and_then(|it| it.found[index].clone())
+            .or(listed_late)
+        {
             // One file may be both the Amiga's own and the one the game names.
             if !out.hand_over.contains(&file) {
                 out.hand_over.push(file);
             }
+            continue;
+        }
+        if waiting.found[index].as_ref().is_some_and(may_not_know) {
+            out.unknown = out.unknown.take().or(Some(newer.into()));
             continue;
         }
         if waiting.found[index].is_some() {
@@ -403,7 +472,10 @@ pub(super) fn version_of(executable: &Path) -> Option<(u32, u32, u32)> {
 
 enum Beside {
     Right,
+    /// Its content was read, or its size alone says so.
     Wrong(PathBuf),
+    /// The reason, for "Not checked: ...".
+    Unknown(String),
     Absent,
 }
 
@@ -411,8 +483,12 @@ enum Beside {
 /// own and is made anew at each start.
 fn beside_whdload(whdboot: &Path, name: &str, right: impl Fn(&Rom) -> bool) -> Beside {
     let folder = whdboot.join("save-data/Kickstarts");
-    let Ok(entries) = std::fs::read_dir(&folder) else {
-        return Beside::Absent;
+    let entries = match std::fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Beside::Absent,
+        Err(_) => {
+            return Beside::Unknown(format!("{} could not be read", folder.display()));
+        }
     };
     for entry in entries.take(4096).flatten() {
         let same = entry
@@ -420,9 +496,19 @@ fn beside_whdload(whdboot: &Path, name: &str, right: impl Fn(&Rom) -> bool) -> B
             .to_str()
             .is_some_and(|held| held.eq_ignore_ascii_case(name));
         if same && entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            return match rom_facts(&entry.path()) {
+            let path = entry.path();
+            let unknown = |why: &str| {
+                Beside::Unknown(format!("the file {name} in {} {why}", folder.display()))
+            };
+            return match rom_facts(&path) {
                 Ok(Some(rom)) if right(&rom) => Beside::Right,
-                _ => Beside::Wrong(folder),
+                Ok(Some(_)) => Beside::Wrong(folder),
+                Ok(None) => match closed(&path) {
+                    Some(why) => unknown(&format!("is {why}")),
+                    None if std::fs::File::open(&path).is_ok() => Beside::Wrong(folder),
+                    None => unknown("cannot be read"),
+                },
+                Err(_) => unknown("cannot be read"),
             };
         }
     }
@@ -517,10 +603,14 @@ fn listed(need: &Need, list: &BTreeMap<u16, PathBuf>) -> Listed {
     let Some((id, path)) = need.ids.iter().find_map(|id| Some((*id, list.get(id)?))) else {
         return Listed::No;
     };
-    let expected = KNOWN.iter().find(|known| known.id == id);
+    let expected = KNOWN
+        .iter()
+        .map(|known| (known.id, known.crc32))
+        .chain(NEWER_A1200)
+        .find(|(known, _)| *known == id);
     match rom_facts(path) {
         Ok(Some(rom)) => match expected {
-            Some(known) if rom.crc32 == known.crc32 => {
+            Some((_, crc32)) if rom.crc32 == crc32 => {
                 if need.crc32.len() > 1 || need.is(&rom) {
                     Listed::There
                 } else {
@@ -788,8 +878,10 @@ fn role_of(path: &Path) -> &'static str {
         .and_then(|held| held.get(path).map(|(_, rom)| rom.crc32));
     KNOWN
         .iter()
-        .find(|known| Some(known.crc32) == crc32)
-        .map_or("a Kickstart file", |known| known.role)
+        .map(|known| (known.crc32, known.role))
+        .chain(NEWER_A1200.map(|(_, crc32)| (crc32, "Kickstart 3.1.4 or newer (A1200)")))
+        .find(|(known, _)| Some(*known) == crc32)
+        .map_or("a Kickstart file", |(_, role)| role)
 }
 
 /// `None` for a file that is not there or not the size of a Kickstart. A file

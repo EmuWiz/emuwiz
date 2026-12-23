@@ -12,6 +12,9 @@
 
 use crate::gui_v2::launch_readiness_summary::known_unplayable::{self, KnownUnplayable};
 use archivefs_core::ArchiveKind;
+use archivefs_core::amiga_whdload_archive::{
+    ArchiveSlaveCandidate, discover_whdload_slaves_in_archive,
+};
 use archivefs_core::launch::planning::ResolvedIdentity;
 use archivefs_core::launch::unverified_media::{
     MediaSystemEvidence, media_system_evidence, media_system_evidence_cached,
@@ -75,6 +78,8 @@ enum Question {
     Unplayable,
     /// What a CUE sheet's disc offers to start; inspects its tracks and folder.
     Cue,
+    /// The one start-up file (`.slave`) in a packed Amiga game; unpacks it.
+    Whdload,
     /// The file's size, date and kind; asked by path alone.
     Facts,
     /// [`archivefs_core::confirmed_folders::still_applies`]: the folder
@@ -102,6 +107,9 @@ enum Answer {
     Fits(Option<bool>),
     Unplayable(Option<KnownUnplayable>),
     Content(Option<Box<LaunchContentRef>>),
+    Whdload(Option<Box<ArchiveSlaveCandidate>>),
+    /// The file could not be looked into this time.
+    Unread,
     Facts(Option<Facts>),
 }
 
@@ -304,6 +312,21 @@ pub(crate) fn loose_content(kind: ArchiveKind, path: &Path) -> Checked<Option<La
     })
 }
 
+/// The start-up file of a packed WHDLoad game; `None` unless `path` is such a
+/// package holding exactly one. Judged by name first: nothing else is read.
+pub(crate) fn whdload(path: &Path) -> Checked<Option<ArchiveSlaveCandidate>> {
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lha") || e.eq_ignore_ascii_case("lzh"))
+    {
+        return Checked::Known(None);
+    }
+    about(path, "", Question::Whdload, None, |answer| match answer {
+        Answer::Whdload(found) => Some(found.map(|found| *found)),
+        _ => None,
+    })
+}
+
 fn fits(path: &Path, platform: &str, question: Question) -> Checked<Option<bool>> {
     about(
         path,
@@ -436,6 +459,14 @@ fn read(path: &Path, platform: &str, question: Question) -> Answer {
         Question::Cue => Answer::Content(
             launch_content_ref_for_unmounted(ArchiveKind::DirectGameImage, path).map(Box::new),
         ),
+        Question::Whdload => {
+            match discover_whdload_slaves_in_archive(path, &AtomicBool::new(false)) {
+                Ok(mut found) => Answer::Whdload(
+                    (found.candidates.len() == 1).then(|| Box::new(found.candidates.remove(0))),
+                ),
+                Err(_) => Answer::Unread,
+            }
+        }
         Question::Facts => Answer::Facts(Facts::read(path)),
         Question::Confirmed => Answer::Fits(Some(confirmed_store().is_some_and(|store| {
             archivefs_core::confirmed_folders::still_applies(&store, path, platform)
@@ -482,6 +513,8 @@ impl Answers {
 
     fn retry(&mut self, path: &Path) {
         self.failed.retain(|key| key.0.0 != path);
+        self.known
+            .retain(|key, (answer, _)| key.0.0 != path || *answer != Answer::Unread);
         let now = Instant::now();
         for (stamp, waiting) in &mut self.waiting {
             if stamp.0 == path {

@@ -1097,36 +1097,26 @@ impl ReadinessSources<'_> {
         // WHDLoad is an additive, content-bound launch seam.  The package
         // and slave are accepted only after the existing bounded LHA
         // inspector found exactly one valid slave; ADF/HDF and arbitrary
-        // paths never enter this branch.
+        // paths never enter this branch. The package is the selected game's
+        // own path: Blue loads no live record of it.
         let mut amiga_whdload_profiles = Vec::new();
         let mut amiga_whdload_requests = Vec::new();
         let mut verified_whdload_content = None;
-        if let Some(record) = focused_record
-            && matches!(
-                identity_status,
-                archivefs_core::launch::CanonicalIdentityStatus::Resolved(_)
-            )
-            && record
-                .mount_plan
-                .archive
-                .path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    matches!(extension.to_ascii_lowercase().as_str(), "lha" | "lzh")
-                })
+        if let Some(package) = focused
+            && let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
+                &identity_status
+            && resolved.platform_id == "Amiga"
         {
-            let cancel = AtomicBool::new(false);
-            if let Ok(discovery) =
-                archivefs_core::amiga_whdload_archive::discover_whdload_slaves_in_archive(
-                    &record.mount_plan.archive.path,
-                    &cancel,
-                )
-                && discovery.candidates.len() == 1
-            {
-                let candidate = &discovery.candidates[0];
+            // Until the package has answered there is no plan, so "no
+            // emulator" is never said of a game nobody has looked at.
+            let found = match media_checks::whdload(package) {
+                Checked::Known(found) => found,
+                Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                Checked::Failed(why) => return not_checked(why),
+            };
+            if let Some(candidate) = found {
                 let mut artifact = candidate.artifact.clone();
-                artifact.path = record.mount_plan.archive.path.clone();
+                artifact.path = package.to_path_buf();
                 let selected_name = Path::new(&candidate.member_path)
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -1135,12 +1125,12 @@ impl ReadinessSources<'_> {
                 if let Some(selected_name) = selected_name {
                     artifact.name = selected_name.clone();
                     let target = archivefs_core::launch::VerifiedWHDLoadTarget {
-                        package_path: record.mount_plan.archive.path.clone(),
+                        package_path: package.to_path_buf(),
                         format: archivefs_core::launch::WhdloadPackageFormat::Lha,
                     };
                     let selected_slave = archivefs_core::launch::SelectedWHDLoadSlave {
                         sha256: artifact.hashes.sha256.clone(),
-                        artifact_path: record.mount_plan.archive.path.clone(),
+                        artifact_path: package.to_path_buf(),
                         name: selected_name.clone(),
                         parsed: artifact.parsed.clone(),
                     };
@@ -1149,87 +1139,50 @@ impl ReadinessSources<'_> {
                             target: target.clone(),
                             selected_slave: selected_slave.clone(),
                         });
-                    if let Some(roots) =
-                        archivefs_core::patch_manager::AmigaProfileDiscoveryRoots::from_environment(
-                        )
-                    {
-                        let discovery =
-                            archivefs_core::patch_manager::discover_amiga_profiles(&roots);
-                        let identity = match &identity_status {
-                            archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity) => {
-                                identity
-                            }
-                            _ => unreachable!(),
-                        };
-                        for profile in &discovery.profiles {
-                            let emulator = profile.emulator;
-                            let setups = discovery.setups(emulator);
-                            if !setups.iter().any(|setup| std::ptr::eq(*setup, profile)) {
-                                continue;
-                            }
-                            let candidate_count = setups.len();
-                            let inspection =
-                                archivefs_core::patch_manager::inspect_amiga_whdload_game(
-                                    profile,
-                                    &archivefs_core::patch_manager::AmigaGameRequest {
-                                        verified_amiga_identity: Some(identity.game_key.clone()),
-                                        bare_slaves: vec![artifact.clone()],
-                                        ..Default::default()
-                                    },
-                                );
-                            let executable = match profile.executable_candidates.as_slice() {
-                                [executable] => Some(executable.path.clone()),
-                                _ => None,
-                            };
-                            let mut request = archivefs_core::launch::WHDLoadLaunchInput {
-                                #[cfg(target_os = "linux")]
-                                boot: Err(
-                                    "No authorized WHDLoad boot template has been inspected."
-                                        .into(),
-                                ),
-                                identity: identity_status.clone(),
-                                target: Some(target.clone()),
-                                slave: Some(selected_slave.clone()),
-                                profile: archivefs_core::launch::WHDLoadProfileInput {
-                                    emulator,
-                                    profile_id: profile.profile_id.clone(),
-                                    executable,
-                                    configuration: profile.global_config_path.clone(),
-                                    candidate_count,
-                                    eligible: profile.eligible,
-                                    kickstart: inspection.health.kickstart.state,
-                                    verified_identity: identity.game_key.clone(),
-                                },
-                            };
+                    let setups = match launch_readiness_page::amiga_boot::setups(
+                        &resolved.game_key,
+                        &artifact,
+                    ) {
+                        Checked::Known(setups) => setups,
+                        Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                        Checked::Failed(why) => return not_checked(why),
+                    };
+                    for profile in setups {
+                        let emulator = profile.emulator;
+                        let mut request = archivefs_core::launch::WHDLoadLaunchInput {
                             #[cfg(target_os = "linux")]
-                            if emulator == archivefs_core::patch_manager::AmigaEmulatorKind::FsUae {
-                                request.boot =
-                                    archivefs_core::launch::fsuae_whdload_boot::inspect_boot(
-                                        &request,
-                                    );
-                            }
-                            let adapter_id = match emulator {
-                                archivefs_core::patch_manager::AmigaEmulatorKind::Amiberry => {
-                                    "amiberry"
-                                }
-                                archivefs_core::patch_manager::AmigaEmulatorKind::FsUae => "fsuae",
-                            };
-                            amiga_whdload_profiles.push(
-                                archivefs_core::launch::StandaloneProfileInput {
-                                    adapter_id,
-                                    profile_id: profile.profile_id.clone(),
-                                    profile_path: profile.global_config_path.clone(),
-                                    eligible: profile.eligible,
-                                    firmware:
-                                        archivefs_core::launch::FirmwareReadiness::NotRequired,
-                                },
-                            );
-                            amiga_whdload_requests.push((
-                                adapter_id.to_string(),
-                                profile.profile_id.clone(),
-                                request,
-                            ));
+                            boot: Err(
+                                "No authorized WHDLoad boot template has been inspected.".into()
+                            ),
+                            identity: identity_status.clone(),
+                            target: Some(target.clone()),
+                            slave: Some(selected_slave.clone()),
+                            profile: profile.clone(),
+                        };
+                        #[cfg(target_os = "linux")]
+                        if emulator == archivefs_core::patch_manager::AmigaEmulatorKind::FsUae {
+                            request.boot = launch_readiness_page::amiga_boot::boot_set(&request);
                         }
+                        let adapter_id = match emulator {
+                            archivefs_core::patch_manager::AmigaEmulatorKind::Amiberry => {
+                                "amiberry"
+                            }
+                            archivefs_core::patch_manager::AmigaEmulatorKind::FsUae => "fsuae",
+                        };
+                        amiga_whdload_profiles.push(
+                            archivefs_core::launch::StandaloneProfileInput {
+                                adapter_id,
+                                profile_id: profile.profile_id.clone(),
+                                profile_path: profile.configuration.clone(),
+                                eligible: profile.eligible,
+                                firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
+                            },
+                        );
+                        amiga_whdload_requests.push((
+                            adapter_id.to_string(),
+                            profile.profile_id.clone(),
+                            request,
+                        ));
                     }
                 }
             }
@@ -3601,6 +3554,10 @@ mod xemu_profile_input_tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "readiness_input_whdload_tests.rs"]
+mod whdload_tests;
 
 #[cfg(test)]
 #[path = "readiness_input_arcade_tests.rs"]
