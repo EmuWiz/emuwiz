@@ -1020,7 +1020,7 @@ impl App {
         // nothing and was done again at once (cold start, 2026-12-23).
         if self.library_ready_for_saves()
             && !self.saves_states.loading
-            && (self.saves_states.inventory.is_none()
+            && ((self.saves_states.inventory.is_none() && self.saves_states.error.is_none())
                 || (self.saves_states.kept_from.is_some() && self.saves_states.error.is_none())
                 || self.saves_states.wants_recheck()
                 || self

@@ -1128,3 +1128,35 @@ fn a_failed_read_started_from_game_details_marks_its_own_game_and_reads_again_on
     assert_eq!(reads(&mut app).len(), 1);
     assert_eq!(app.review.knowledge_failed, None);
 }
+
+/// Review C N1: a remembered choice (A) is written whole from what the page
+/// holds. A check that read the choices before A must not be taken over
+/// while A is written, or the next choice (B) would write the file without
+/// A. Checks still run meanwhile (a choice never holds them up, R3/R5).
+#[test]
+fn a_check_from_before_a_remembered_choice_is_not_taken_over_while_it_is_written() {
+    let mut saves = saves_states::SavesStatesState::default();
+    saves.started_epoch = Some(saves.change_epoch);
+    let asked = saves.change_epoch;
+    // Choice A is being written; the old check arrives.
+    saves.choices_write_started(61);
+    assert!(
+        !saves.accepts_check(saves.generation, asked),
+        "old choices never replace A"
+    );
+    assert!(!saves.showing_past_list(), "the list keeps its buttons");
+    // A finishes: the old check is still from before, and a new one is due.
+    saves.change_finished(61);
+    assert!(!saves.accepts_check(saves.generation, asked));
+    assert!(saves.wants_recheck());
+    // The new check (it read A) is taken over; choice B then starts from it.
+    saves.started_epoch = Some(saves.change_epoch);
+    assert!(saves.accepts_check(saves.generation, saves.change_epoch));
+    assert_eq!(
+        super::backend::Command::SaveTracking(save_tracking::Job::RememberStateChoices(
+            Default::default()
+        ))
+        .save_change(),
+        super::backend::SaveChange::WritesChoices
+    );
+}

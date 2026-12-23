@@ -83,6 +83,13 @@ pub(super) struct SavesStatesState {
     /// quietly, buttons kept (review C R3, R5).
     pub(super) quiet_changes: std::collections::BTreeSet<u64>,
     pub(super) recheck_quietly: bool,
+    /// Remembered-choice jobs still writing the choices file: a check that
+    /// read the file before is never taken over meanwhile, or the next
+    /// choice would write the file without this one (review C N1).
+    pub(super) choices_writing: std::collections::BTreeSet<u64>,
+    /// "EmuWiz is finishing another save step": said on its own, never as a
+    /// failed check (review C L4).
+    pub(super) step_busy: Option<String>,
     /// The library number the kept list's game names were worked out for.
     pub(super) kept_rows_for: Option<u64>,
     /// Goes up when such a command starts and again when it ends, and when
@@ -127,14 +134,23 @@ impl SavesStatesState {
         self.quiet_changes.insert(id);
     }
 
+    /// A job writing the remembered choices is starting: checks may run,
+    /// but none is taken over until it has finished.
+    pub(super) fn choices_write_started(&mut self, id: u64) {
+        self.choices_writing.insert(id);
+        self.quiet_changes.insert(id);
+    }
+
     /// A command that changed saves has ended (whatever its outcome).
     pub(super) fn change_finished(&mut self, id: u64) {
         if self.changing.remove(&id) {
             self.supersede_running_check();
             self.recheck_after_change = true;
         } else if self.quiet_changes.remove(&id) {
+            self.choices_writing.remove(&id);
             self.supersede_running_check();
             self.recheck_quietly = true;
+            self.step_busy = None;
         }
     }
 
@@ -172,6 +188,7 @@ impl SavesStatesState {
         generation == self.generation
             && change_epoch == self.change_epoch
             && self.changing.is_empty()
+            && self.choices_writing.is_empty()
     }
 
     /// A save changed since the list was checked, and no check has been
@@ -814,6 +831,9 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         ui.spinner();
         ui.label("Checking save locations in the background. You can keep browsing; another check can start when this one finishes.");
     }
+    if let Some(busy) = &app.saves_states.step_busy {
+        ui.colored_label(theme::warning(ui), busy);
+    }
     if let Some(error) = &app.saves_states.error {
         ui.colored_label(theme::warning(ui), "Save locations could not be checked. Reconnect the drive or review Emulator Setup, then refresh. Your saves were not changed.");
         ui.collapsing("Save inspection details", |ui| {
@@ -1380,7 +1400,7 @@ fn suggest_game_for_save(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
         return;
     }
     if app.saves_states.tracking.job.is_some() {
-        app.saves_states.error =
+        app.saves_states.step_busy =
             Some("EmuWiz is finishing another save step. Try again in a moment.".into());
         return;
     }
@@ -1462,7 +1482,7 @@ fn choose_game_for_state(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
         return;
     }
     if app.saves_states.tracking.job.is_some() {
-        app.saves_states.error =
+        app.saves_states.step_busy =
             Some("EmuWiz is finishing another save step. Choose again in a moment.".into());
         return;
     }

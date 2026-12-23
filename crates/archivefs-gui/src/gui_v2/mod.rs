@@ -994,6 +994,7 @@ impl App {
         match command.save_change() {
             backend::SaveChange::WhileRunning => self.saves_states.change_started(id),
             backend::SaveChange::OnceFinished => self.saves_states.quiet_change_started(id),
+            backend::SaveChange::WritesChoices => self.saves_states.choices_write_started(id),
             backend::SaveChange::None => {}
         }
         if let Err(error) = self.backend.send(id, command) {

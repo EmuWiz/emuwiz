@@ -153,6 +153,10 @@ pub(super) enum SaveChange {
     /// The list changes once it has finished: a running check is dropped
     /// then and the list checked again, buttons kept.
     OnceFinished,
+    /// As `OnceFinished`, and it writes the remembered choices whole from
+    /// what the page holds: no check that read them before is taken over
+    /// while it runs (review C N1).
+    WritesChoices,
 }
 
 pub(super) enum Command {
@@ -513,7 +517,9 @@ impl Command {
     }
 
     /// How this command changes what the Save Centre lists (review C B2,
-    /// B3): every save job is named, so a new one must be placed here.
+    /// B3). Every card, Xbox, single-file and save-tracking job is named
+    /// (a new one must be placed here); the remaining commands do not touch
+    /// saves, memory cards or the remembered choices (`_ => None`, L3).
     pub(super) fn save_change(&self) -> SaveChange {
         use super::card_restore::Job as Card;
         use super::card_restore::panel::PanelJob as Panel;
@@ -560,7 +566,14 @@ impl Command {
             },
             // A new copy, or a remembered choice: listed once finished. A
             // copy from a drive that hangs never holds up the checks (R3).
-            Command::SaveLocalCopy { .. } | Command::SaveTracking(..) => SaveChange::OnceFinished,
+            Command::SaveLocalCopy { .. } => SaveChange::OnceFinished,
+            // Each writes the save-tracking or choices files whole from what
+            // the page holds.
+            Command::SaveTracking(job) => match job {
+                super::save_tracking::Job::Confirm { .. }
+                | super::save_tracking::Job::Withdraw { .. }
+                | super::save_tracking::Job::RememberStateChoices(..) => SaveChange::WritesChoices,
+            },
             _ => SaveChange::None,
         }
     }
