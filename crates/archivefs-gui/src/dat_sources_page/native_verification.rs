@@ -81,6 +81,9 @@ pub(super) struct Controller {
     /// After a check: look for its unmatched games in other systems'
     /// catalogues (on request only).
     pub(super) other_systems: other_systems::OtherSystems,
+    /// A confirmed check just ended: bring its result (or why there is none)
+    /// into view, once.
+    show_result: bool,
     /// The database the last poll was given, for the corrections worker.
     database: Option<PathBuf>,
 }
@@ -112,6 +115,7 @@ impl Controller {
             self.totals = None;
             self.error = None;
             self.assignable = None;
+            self.show_result = false;
         }
     }
     pub fn poll(&mut self) {
@@ -165,7 +169,8 @@ impl Controller {
         }
         if finished {
             self.receiver = None;
-            self.cancel = None;
+            // Only a confirmed check can be cancelled; a preview cannot.
+            self.show_result = self.cancel.take().is_some();
         }
         if self.other_systems.poll(self.database.as_deref()) {
             // A correction or its Undo: hosts reload the library.
@@ -253,6 +258,7 @@ impl Controller {
         enabled: bool,
     ) {
         self.database = database.clone();
+        let was_busy = self.busy();
         self.poll();
         if self.busy() {
             ui.label(&self.progress);
@@ -268,11 +274,30 @@ impl Controller {
                 .request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
+        // While a check runs the page shows only its progress, so it is short
+        // and stands at its top. The frame that sees the end is still that
+        // short page: the result is brought into view on the next, full one.
+        let mut show_result = false;
+        if self.show_result {
+            if was_busy {
+                ui.ctx().request_repaint();
+            } else {
+                self.show_result = false;
+                show_result = true;
+            }
+        }
         if let Some(error) = &self.error {
-            ui.colored_label(theme::WARNING, error);
+            let shown = ui.colored_label(theme::WARNING, error);
+            if std::mem::take(&mut show_result) {
+                shown.scroll_to_me(Some(egui::Align::TOP));
+            }
         }
         if let Some(t) = &self.totals {
-            ui.strong(if t.errors > 0 || t.not_checked > t.remote_skipped {
+            let shown = ui.strong(result_sentence(t));
+            if show_result {
+                shown.scroll_to_me(Some(egui::Align::TOP));
+            }
+            ui.label(if t.errors > 0 || t.not_checked > t.remote_skipped {
                 "Verification finished with unchecked content"
             } else {
                 "Verification complete"
@@ -456,6 +481,41 @@ impl Controller {
         if self.other_systems.busy() {
             ui.label("A new check can start when the other-systems search or the platform corrections have finished.");
         }
+    }
+}
+/// What one check came to, in plain words. It speaks of this check only: some
+/// of the games may have been verified before. Games skipped on network or
+/// archive-mounted storage have their own line below it.
+fn result_sentence(totals: &VerificationTotals) -> String {
+    let verified = match totals.verified {
+        0 => "This check verified no games.".to_owned(),
+        1 => "This check verified 1 game.".to_owned(),
+        n => format!("This check verified {n} games."),
+    };
+    let unchecked = totals.not_checked.saturating_sub(totals.remote_skipped);
+    let left: Vec<String> = [
+        (
+            totals.no_match,
+            "was not found in this catalogue",
+            "were not found in this catalogue",
+        ),
+        (
+            totals.ambiguous,
+            "has no clear match",
+            "have no clear match",
+        ),
+        (unchecked, "could not be checked", "could not be checked"),
+    ]
+    .into_iter()
+    .filter(|(count, ..)| *count > 0)
+    .map(|(count, one, more)| format!("{count} {}", if count == 1 { one } else { more }))
+    .collect();
+    if !left.is_empty() {
+        format!("{verified} {}.", left.join(", "))
+    } else if totals.verified > 0 && totals.remote_skipped == 0 {
+        format!("{verified} No game is left over.")
+    } else {
+        verified
     }
 }
 impl Drop for Controller {

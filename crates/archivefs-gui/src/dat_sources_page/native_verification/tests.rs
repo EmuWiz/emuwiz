@@ -228,9 +228,9 @@ fn confirm_button_accepts_keyboard_at_1024_by_600() {
     assert_eq!(c.totals.as_ref().unwrap().verified, 1);
 }
 
-#[test]
-fn full_blue_platform_page_keeps_confirm_visible_at_1024_by_600() {
-    let f = Fixture::new();
+/// The whole Check My Games page of the fixture's system, with a preview that
+/// waits for its confirmation.
+fn previewed_page(f: &Fixture) -> (DatSourcesPageState, DatSourcesPageUi) {
     let root = f._dir.path();
     let mut page = DatSourcesPageState::load_with_transaction_dir_and_managed_paths(
         root.join("sources.toml"),
@@ -288,6 +288,13 @@ fn full_blue_platform_page_keeps_confirm_visible_at_1024_by_600() {
         )
         .unwrap(),
     ));
+    (page, state)
+}
+
+#[test]
+fn full_blue_platform_page_keeps_confirm_visible_at_1024_by_600() {
+    let f = Fixture::new();
+    let (page, mut state) = previewed_page(&f);
     let ctx = egui::Context::default();
     let output = ctx.run(
         egui::RawInput {
@@ -540,4 +547,174 @@ fn a_mounted_game_is_skipped_until_it_is_included_and_confirmed() {
     );
     finish(&mut c);
     assert_eq!(c.totals.as_ref().unwrap().verified, 2);
+}
+
+/// One frame of the whole page in a low window, inside a scroller as in Blue.
+fn page_frame(
+    ctx: &egui::Context,
+    page: &DatSourcesPageState,
+    state: &mut DatSourcesPageUi,
+    f: &Fixture,
+    offset: Option<f32>,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 240.0),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                if let Some(offset) = offset {
+                    scroll = scroll.vertical_scroll_offset(offset);
+                }
+                scroll.show(ui, |ui| {
+                    super::super::simple::show_with_inputs(
+                        ui,
+                        &page.view(),
+                        state,
+                        Some(f.db.clone()),
+                        TrustedRoots::none(),
+                    );
+                });
+            });
+        },
+    )
+}
+
+/// Where a text that starts with `start` stands, if all of it can be seen.
+fn in_view(output: &egui::FullOutput, start: &str) -> Option<egui::Pos2> {
+    output.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text().starts_with(start) => {
+            let area = egui::Rect::from_min_size(t.pos, t.galley.size());
+            s.clip_rect.contains_rect(area).then(|| area.center())
+        }
+        _ => None,
+    })
+}
+
+/// Runs frames until the check has ended and the page has come to rest.
+fn page_after_check(
+    ctx: &egui::Context,
+    page: &DatSourcesPageState,
+    state: &mut DatSourcesPageUi,
+    f: &Fixture,
+) -> egui::FullOutput {
+    let until = Instant::now() + std::time::Duration::from_secs(10);
+    while state.simple.verification.busy() {
+        page_frame(ctx, page, state, f, None, vec![]);
+        assert!(Instant::now() < until, "worker timed out");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    for _ in 0..90 {
+        page_frame(ctx, page, state, f, None, vec![]);
+    }
+    page_frame(ctx, page, state, f, None, vec![])
+}
+
+/// After "Confirm verification" the page used to stand at its top again, with
+/// the result out of sight below.
+#[test]
+fn the_page_shows_the_result_of_a_confirmed_check_and_then_stays_put() {
+    let f = Fixture::new();
+    let (page, mut state) = previewed_page(&f);
+    let ctx = egui::Context::default();
+    page_frame(&ctx, &page, &mut state, &f, None, vec![]);
+    let top = page_frame(&ctx, &page, &mut state, &f, None, vec![]);
+    assert!(
+        in_view(&top, "Preview: ").is_none(),
+        "the result's place must be below the first screen for this test"
+    );
+    let pos = (1..60)
+        .find_map(|step| {
+            let offset = Some(step as f32 * 20.0);
+            page_frame(&ctx, &page, &mut state, &f, offset, vec![]);
+            let output = page_frame(&ctx, &page, &mut state, &f, None, vec![]);
+            in_view(&output, "Confirm verification")
+        })
+        .expect("scrolling reaches the button");
+    let press = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let down = vec![egui::Event::PointerMoved(pos), press(true)];
+    page_frame(&ctx, &page, &mut state, &f, None, down);
+    page_frame(&ctx, &page, &mut state, &f, None, vec![press(false)]);
+    assert!(state.simple.verification.busy(), "the check was confirmed");
+
+    let output = page_after_check(&ctx, &page, &mut state, &f);
+    assert_eq!(
+        state.simple.verification.totals.as_ref().unwrap().verified,
+        1
+    );
+    assert!(
+        in_view(&output, "This check verified 1 game. No game is left over.").is_some(),
+        "the result is in view"
+    );
+
+    // Once only: whoever scrolls up afterwards is not pulled back.
+    page_frame(&ctx, &page, &mut state, &f, Some(0.0), vec![]);
+    for _ in 0..30 {
+        page_frame(&ctx, &page, &mut state, &f, None, vec![]);
+    }
+    let output = page_frame(&ctx, &page, &mut state, &f, None, vec![]);
+    assert!(in_view(&output, "Check My Games").is_some());
+}
+
+#[test]
+fn a_cancelled_or_failed_check_brings_its_reason_into_view() {
+    let f = Fixture::new();
+    for reason in [
+        "Cancelled. No verification results saved.",
+        "Catalogue bytes changed. Preview again; no results saved.",
+    ] {
+        let (page, mut state) = previewed_page(&f);
+        let ctx = egui::Context::default();
+        page_frame(&ctx, &page, &mut state, &f, None, vec![]);
+        let (sender, receiver) = mpsc::channel();
+        let check = &mut state.simple.verification;
+        check.preview = None;
+        check.receiver = Some(receiver);
+        check.cancel = Some(Arc::new(AtomicBool::new(false)));
+        page_frame(&ctx, &page, &mut state, &f, None, vec![]);
+        sender.send(Message::Finished(Err(reason.into()))).unwrap();
+        let output = page_after_check(&ctx, &page, &mut state, &f);
+        assert!(in_view(&output, reason).is_some(), "{reason}");
+    }
+}
+
+#[test]
+fn the_result_sentence_says_what_is_left_and_never_calls_games_new() {
+    let say = |verified, no_match, ambiguous, not_checked, remote_skipped| {
+        result_sentence(&VerificationTotals {
+            verified,
+            no_match,
+            ambiguous,
+            not_checked,
+            remote_skipped,
+            ..Default::default()
+        })
+    };
+    assert_eq!(
+        say(3, 2, 0, 1, 0),
+        "This check verified 3 games. 2 were not found in this catalogue, 1 could not be checked."
+    );
+    assert_eq!(
+        say(1, 1, 2, 0, 0),
+        "This check verified 1 game. 1 was not found in this catalogue, 2 have no clear match."
+    );
+    assert_eq!(
+        say(3, 0, 0, 0, 0),
+        "This check verified 3 games. No game is left over."
+    );
+    // Skipped games are left, and have their own line.
+    assert_eq!(say(3, 0, 0, 2, 2), "This check verified 3 games.");
+    assert_eq!(say(0, 0, 0, 0, 0), "This check verified no games.");
 }
