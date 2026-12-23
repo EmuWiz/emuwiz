@@ -97,8 +97,14 @@ pub(super) struct Failure {
     pub copy_failed: bool,
     /// Checks that were cut off left these folders with unfinished copies, so
     /// no further copy is made without being asked for.
-    pub left_unfinished: Vec<PathBuf>,
+    pub left_unfinished: Option<Box<LeftUnfinished>>,
     pub technical: String,
+}
+
+/// Folders with copies that a check which was cut off left behind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LeftUnfinished {
+    pub folders: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -529,7 +535,7 @@ fn checked_copy(database: &Path, asked: bool) -> Result<PathBuf, Failure> {
             reason,
         }) => Err(stopped(Some(recovery_dir), true, reason)),
         Ok(JournalRecoveryCheck::LeftUnfinished { folders }) => Err(Failure {
-            left_unfinished: folders,
+            left_unfinished: Some(Box::new(LeftUnfinished { folders })),
             ..stopped(None, false, "Earlier checks were cut off.".into())
         }),
         Err(error) => Err(stopped(None, false, error.to_string())),
@@ -753,12 +759,11 @@ pub(super) fn words(phase: &Phase) -> Option<(&'static str, String)> {
                 NO_ROOM_TO_UNDO_HEADING,
                 no_room_to_undo_text(&failure.technical),
             ),
-            None if !failure.left_unfinished.is_empty() => (
-                LEFT_UNFINISHED_HEADING,
-                left_unfinished_text(&failure.left_unfinished),
-            ),
             None if failure.copy_failed => (COPY_FAILED_HEADING, copy_failed_text(failure)),
-            None => (STOPPED_HEADING, stopped_text(failure)),
+            None => match &failure.left_unfinished {
+                Some(left) => (LEFT_UNFINISHED_HEADING, left_unfinished_text(&left.folders)),
+                None => (STOPPED_HEADING, stopped_text(failure)),
+            },
         },
         Phase::Repaired(repaired) | Phase::ConfirmUndo(repaired) => {
             (REPAIRED_HEADING, repaired_text(repaired))
@@ -918,7 +923,7 @@ fn technical_of(phase: &Phase) -> Option<String> {
 fn stopped_action(failure: &Failure) -> Option<(&'static str, Choice)> {
     if failure.changed_since_repair {
         Some((DONE, Choice::Dismiss))
-    } else if failure.copy_failed || !failure.left_unfinished.is_empty() {
+    } else if failure.copy_failed || failure.left_unfinished.is_some() {
         Some((CHECK_AGAIN, Choice::CheckAgain))
     } else {
         Some(("Try again", Choice::Retry))
@@ -1038,19 +1043,22 @@ impl App {
             Some(Choice::CancelUndo) => self.library_repair.cancel_undo(),
             Some(Choice::Retry) => {
                 // A library that has become readable simply loads.
-                if self.library_repair.retry() {
+                let load = self.library_repair.retry();
+                if load {
                     self.retry_library_load();
                 }
             }
             Some(Choice::CheckAgain) => {
-                if self.library_repair.check_again() {
+                let load = self.library_repair.check_again();
+                if load {
                     self.retry_library_load();
                 }
             }
             Some(Choice::AskUndo) => self.library_repair.ask_undo(),
             Some(Choice::ConfirmUndo) => self.library_repair.confirm_undo(),
             Some(Choice::Dismiss) => {
-                if self.library_repair.dismiss() {
+                let held = self.library_repair.dismiss();
+                if held {
                     // Brings in what waited (newly installed games).
                     self.library_reload_wanted = true;
                 }

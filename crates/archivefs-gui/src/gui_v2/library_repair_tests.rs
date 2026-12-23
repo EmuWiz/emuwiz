@@ -419,7 +419,9 @@ fn what_the_player_reads_never_names_the_journal_or_a_command() {
             ..failure(None, true, None)
         }),
         Phase::Stopped(Failure {
-            left_unfinished: vec![folder.clone()],
+            left_unfinished: Some(Box::new(LeftUnfinished {
+                folders: vec![folder.clone()],
+            })),
             ..failure(None, true, None)
         }),
         Phase::Needed(Offer::FinishRepair(folder.clone())),
@@ -668,7 +670,7 @@ fn closing_during_the_check_again_and_again_does_not_fill_the_drive() {
         let Phase::Stopped(failure) = repair.phase().clone() else {
             panic!("{:?}", repair.phase());
         };
-        assert_eq!(failure.left_unfinished, left);
+        assert_eq!(failure.left_unfinished.as_ref().unwrap().folders, left);
         assert_eq!(
             stopped_action(&failure),
             Some((CHECK_AGAIN, Choice::CheckAgain))
