@@ -215,7 +215,7 @@ fn the_organise_hub_keeps_its_organisation_back_label() {
 /// so the card is only found once the page has scrolled.
 const DAT_PAGE_INTRO: &str =
     "Manage the trusted game identification data EmuWiz uses to check releases.";
-const DAT_PAGE_BELOW_FOLD: &str = "Saved catalogue inventory";
+const DAT_PAGE_BELOW_FOLD: &str = "Catalogues on this computer";
 
 /// A long page outside Check (DATs & Verification, the smoke's D5 page) pages
 /// with PageDown and PageUp, even while a button has keyboard focus.
@@ -272,6 +272,39 @@ fn page_down_and_page_up_scroll_ordinary_pages() {
     assert!(top_of(&focused_paged, DAT_PAGE_BELOW_FOLD).is_some());
 }
 
+/// The technical parts of the catalogue page are behind the entry at its end,
+/// each under a name of its own.
+#[test]
+fn the_technical_parts_of_the_catalogue_page_are_behind_one_entry_with_names() {
+    const PARTS: [&str; 3] = [
+        "Which catalogue each system should have",
+        "Game lists from your MAME and ScummVM programs",
+        "What you have and what is missing, by system",
+    ];
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, Vec::new());
+    app.router.current = Route::Section(Section::Dat);
+    let size = [1280.0, 16000.0];
+    frame(&context, &mut app, size);
+    let closed = frame(&context, &mut app, size);
+    for part in PARTS {
+        assert!(text_bounds(&closed, part).is_empty(), "{part}");
+    }
+    // Single catalogues further up have their own.
+    let entry = text_bounds(&closed, "Technical details")
+        .into_iter()
+        .max_by(|a, b| a.top().total_cmp(&b.top()))
+        .expect("the entry");
+    click(&context, &mut app, size, entry.center());
+    for _ in 0..30 {
+        frame(&context, &mut app, size);
+    }
+    let open = frame(&context, &mut app, size);
+    for part in PARTS {
+        assert_eq!(text_bounds(&open, part).len(), 1, "{part}");
+    }
+}
+
 /// A focused text field keeps PageUp/PageDown for itself.
 #[test]
 fn page_keys_are_left_to_a_focused_text_field() {
@@ -293,6 +326,519 @@ fn page_keys_are_left_to_a_focused_text_field() {
         None,
         "the page did not scroll"
     );
+}
+
+const DAT_WINDOW: [f32; 2] = [1280.0, 720.0];
+
+/// Sixty catalogues in a page whose Details are closed, as a person finds it
+/// (page tests start with them open). Number 40 has the wrong system, number
+/// 50 has none and is for a system whose games wait.
+fn long_dat_page(context: &egui::Context) -> (tempfile::TempDir, App) {
+    let lists: Vec<_> = (0..60)
+        .map(|number| match number {
+            40 => ("Nintendo - Virtual Boy", "platform = \"Sega Pico\""),
+            50 => ("Nintendo - Game Boy (Private)", ""),
+            _ => ("Nintendo - Virtual Boy", "platform = \"Virtual Boy\""),
+        })
+        .collect();
+    dat_page(context, &lists, &["Game Boy"])
+}
+
+/// A page with one read catalogue for each header name and setting, closed
+/// Details, and games of `waiting` systems without a catalogue.
+fn dat_page(
+    context: &egui::Context,
+    lists: &[(&str, &str)],
+    waiting: &[&str],
+) -> (tempfile::TempDir, App) {
+    use std::fmt::Write as _;
+    let folder = tempfile::tempdir().unwrap();
+    let mut registry = String::new();
+    for (number, (header, setting)) in lists.iter().enumerate() {
+        let file = folder.path().join(format!("{number}.dat"));
+        std::fs::write(
+            &file,
+            format!(
+                "<datafile><header><name>{header}</name></header><game name=\"A\">\
+                 <rom name=\"a.bin\" size=\"4\" crc=\"00000001\"/></game></datafile>"
+            ),
+        )
+        .unwrap();
+        let enabled = !setting.contains("enabled");
+        let setting = if enabled { setting } else { "" };
+        write!(
+            registry,
+            "[[sources]]\nid = \"{number}\"\ndisplay_name = \"Catalogue {number}\"\n\
+             path = \"{}\"\nkind = \"file\"\nenabled = {enabled}\npriority = 100\n{setting}\n\n",
+            file.display()
+        )
+        .unwrap();
+    }
+    let path = folder.path().join("dat_sources.toml");
+    std::fs::write(&path, registry).unwrap();
+    // What a catalogue is for is known once it has been read.
+    let read = archivefs_core::dat::sources::auto_validate::check_catalogues(
+        &path,
+        archivefs_core::dat::limits::DatLimits::default(),
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_, _, _| {},
+    )
+    .unwrap();
+    assert_eq!(read.failed.len(), 0);
+    let mut app = blue_app(context, Vec::new());
+    app.router.current = Route::Section(Section::Dat);
+    frame(context, &mut app, DAT_WINDOW);
+    app.auto_identify
+        .games_wait_for_a_catalogue_for_test(waiting);
+    app.native_workflows
+        .as_mut()
+        .unwrap()
+        .app
+        .load_dat_sources_page(path);
+    press(context, &mut app, "Details");
+    for _ in 0..30 {
+        input(context, &mut app, DAT_WINDOW, vec![key(egui::Key::PageUp)]);
+    }
+    (folder, app)
+}
+
+/// Where `label` is, when all of it can be seen.
+fn seen(output: &egui::FullOutput, label: &str) -> Option<egui::Rect> {
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                let bounds = egui::Rect::from_min_size(text.pos, text.galley.size());
+                clipped.clip_rect.contains_rect(bounds).then_some(bounds)
+            }
+            _ => None,
+        })
+}
+
+/// Goes down the page from its top until `label` is in view, and clicks it.
+fn press(context: &egui::Context, app: &mut App, label: &str) {
+    if seen(&frame(context, app, DAT_WINDOW), label).is_none() {
+        for _ in 0..30 {
+            input(context, app, DAT_WINDOW, vec![key(egui::Key::PageUp)]);
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let output = frame(context, app, DAT_WINDOW);
+        if let Some(bounds) = seen(&output, label) {
+            // Where it comes to rest: a page that still rolls moves it away
+            // from under the pointer.
+            let next = frame(context, app, DAT_WINDOW);
+            if seen(&next, label) == Some(bounds) {
+                return click(context, app, DAT_WINDOW, bounds.center());
+            }
+            assert!(std::time::Instant::now() < deadline, "{label} never rests");
+            continue;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no {label}: {:#?}",
+            text(&output)
+        );
+        input(context, app, DAT_WINDOW, vec![key(egui::Key::PageDown)]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn settled(context: &egui::Context, app: &mut App) -> egui::FullOutput {
+    for _ in 0..90 {
+        frame(context, app, DAT_WINDOW);
+    }
+    frame(context, app, DAT_WINDOW)
+}
+
+/// High enough for the whole page, wherever it was scrolled to: for what the
+/// page says, not for what is in view.
+const WHOLE_PAGE: [f32; 2] = [1280.0, 12000.0];
+
+fn whole_page(context: &egui::Context, app: &mut App) -> egui::FullOutput {
+    for _ in 0..90 {
+        frame(context, app, WHOLE_PAGE);
+    }
+    frame(context, app, WHOLE_PAGE)
+}
+
+/// Draws until a worker has brought about what `done` looks for.
+fn draw_until(context: &egui::Context, app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !done(app) {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        frame(context, app, DAT_WINDOW);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn still_jumps(app: &mut App) -> bool {
+    *app.native_workflows.as_mut().unwrap().jump_to_catalogues()
+}
+
+/// While Details slides open there is no page to go down yet.
+#[test]
+fn a_catalogue_opened_from_the_status_is_in_view_when_details_was_closed() {
+    let context = egui::Context::default();
+    let (_folder, mut app) = long_dat_page(&context);
+    press(&context, &mut app, "Show and repair them");
+    press(&context, &mut app, "Open it");
+    let output = settled(&context, &mut app);
+    assert!(
+        seen(&output, "Catalogue 40 · DAT file").is_some(),
+        "in view: {:#?}",
+        text(&output)
+    );
+    assert!(!still_jumps(&mut app));
+}
+
+#[test]
+fn choose_the_system_goes_to_the_list_when_details_was_closed() {
+    let context = egui::Context::default();
+    let (_folder, mut app) = long_dat_page(&context);
+    press(&context, &mut app, "Review these lists");
+    let output = settled(&context, &mut app);
+    assert!(
+        seen(&output, "Catalogue 50 · DAT file · no system set yet").is_some(),
+        "in view: {:#?}",
+        text(&output)
+    );
+    assert!(!still_jumps(&mut app));
+}
+
+/// Far down in a long list: what became of a choice, and Undo, are where the
+/// button was, and the page keeps its place.
+#[test]
+fn a_system_chosen_far_down_is_confirmed_where_the_row_was() {
+    let context = egui::Context::default();
+    let lists = [("Nintendo - Game Boy (Private)", ""); 60];
+    let (_folder, mut app) = dat_page(&context, &lists, &["Game Boy"]);
+    press(&context, &mut app, "Review these lists");
+    settled(&context, &mut app);
+    const ROW: &str = "Catalogue 40 · DAT file · no system set yet";
+    const CHOSEN: &str = "\u{201c}Catalogue 40\u{201d} is now used for Nintendo Game Boy.";
+    let below = |output: &egui::FullOutput, top: f32, label: &str| {
+        text_bounds(output, label)
+            .into_iter()
+            .filter(|bounds| bounds.min.y >= top)
+            .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+    };
+    // Down until the row and its button are well inside the window.
+    let both = |output: &egui::FullOutput| {
+        let row = seen(output, ROW)?;
+        let button = below(output, row.min.y, "Use it for Nintendo Game Boy")?;
+        (button.max.y < DAT_WINDOW[1] - 120.0).then_some((row, button))
+    };
+    let mut turns = 0;
+    let (row, button) = loop {
+        // Enough pictures for one turn of the wheel to roll out.
+        for _ in 0..12 {
+            frame(&context, &mut app, DAT_WINDOW);
+        }
+        let output = frame(&context, &mut app, DAT_WINDOW);
+        if both(&output).is_some()
+            && let Some(found) = both(&settled(&context, &mut app))
+        {
+            break found;
+        }
+        turns += 1;
+        assert!(turns < 100, "{:#?}", text(&output));
+        let middle = egui::pos2(DAT_WINDOW[0] / 2.0, DAT_WINDOW[1] / 2.0);
+        let down = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -300.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let events = vec![egui::Event::PointerMoved(middle), down];
+        input(&context, &mut app, DAT_WINDOW, events);
+    };
+    // Go there first, press then: a pointer that is far away and presses in one
+    // picture drags the page by the way it came.
+    let there = vec![egui::Event::PointerMoved(button.center())];
+    input(&context, &mut app, DAT_WINDOW, there);
+    click(&context, &mut app, DAT_WINDOW, button.center());
+    let output = settled(&context, &mut app);
+    let line = seen(&output, CHOSEN).unwrap_or_else(|| panic!("{:#?}", text(&output)));
+    assert!(
+        (line.center().y - row.center().y).abs() < 20.0,
+        "{line:?} {row:?}"
+    );
+    assert_eq!(seen(&output, ROW), None);
+
+    // Its games are found to have a catalogue now, so the others are no longer
+    // asked about: a long list becomes one row, which stays where it was.
+    app.auto_identify.games_wait_for_a_catalogue_for_test(&[]);
+    let output = settled(&context, &mut app);
+    let alone = seen(&output, CHOSEN).unwrap_or_else(|| panic!("{:#?}", text(&output)));
+    assert!((alone.min.y - line.min.y).abs() < 1.0, "{line:?} {alone:?}");
+
+    // Another change starts to wait while the pointer is on Undo: that adds
+    // lines above the list, and the button stays under the pointer.
+    let undo = below(&output, line.min.y - 10.0, "Undo").unwrap();
+    let over = vec![egui::Event::PointerMoved(undo.center())];
+    input(&context, &mut app, DAT_WINDOW, over);
+    app.catalogue_page().unwrap().apply(
+        crate::dat_sources_page::DatSourcesPageAction::SetEnabled {
+            id: "3".into(),
+            enabled: false,
+        },
+    );
+    let output = settled(&context, &mut app);
+    assert!(app.catalogue_page().unwrap().is_dirty());
+    let after = below(&output, undo.min.y - 10.0, "Undo").unwrap();
+    assert!((after.min.y - undo.min.y).abs() < 1.0, "{undo:?} {after:?}");
+    click(&context, &mut app, DAT_WINDOW, undo.center());
+    let output = settled(&context, &mut app);
+    let back = seen(&output, ROW).unwrap_or_else(|| panic!("{:#?}", text(&output)));
+    assert!((back.min.y - row.min.y).abs() < 20.0, "{back:?} {row:?}");
+    assert_eq!(seen(&output, CHOSEN), None);
+}
+
+/// The button speaks of a number, and the list shows exactly those. One of
+/// each kind: only the first three can be settled by a choice.
+#[test]
+fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
+    let context = egui::Context::default();
+    let lists = [
+        ("Nintendo - Game Boy (Private)", ""),
+        ("Non-Redump - Sega - Dreamcast", ""),
+        ("IBM - PC and Compatibles", ""),
+        // Certain, so EmuWiz sets it itself.
+        ("Nintendo - Game Boy", ""),
+        ("Nobody - Never Heard Of It", ""),
+        ("Nintendo - Wallpapers", ""),
+        ("", ""),
+        // None of its games waits.
+        ("Nintendo - Virtual Boy (Private)", ""),
+        ("Nintendo - Game Boy (Private)", "platform = \"Game Boy\""),
+        ("Nintendo - Game Boy (Private)", "enabled = false"),
+    ];
+    let (folder, mut app) = dat_page(&context, &lists, &["Game Boy", "Dreamcast", "DOS"]);
+    let saved = || std::fs::read_to_string(folder.path().join("dat_sources.toml")).unwrap();
+    let listed = |output: &egui::FullOutput| {
+        let texts = text(output);
+        let rows = texts
+            .iter()
+            .filter_map(|one| one.strip_suffix(" · DAT file · no system set yet"));
+        rows.map(str::to_string).collect::<Vec<_>>()
+    };
+    // It counts on a worker.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let top = text(&frame(&context, &mut app, DAT_WINDOW));
+        if top
+            .iter()
+            .any(|one| one.starts_with("3 catalogues for games you have are not in use yet"))
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{top:#?}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    press(&context, &mut app, "Review these lists");
+    let output = settled(&context, &mut app);
+    let line = "Showing the 3 catalogues that need a system.";
+    assert!(seen(&output, line).is_some(), "{:#?}", text(&output));
+    let three = ["Catalogue 0", "Catalogue 1", "Catalogue 2"];
+    assert_eq!(listed(&output), three);
+
+    // A choice is saved at once. The status counts anew, and its list, which
+    // the page takes over in each frame, has lost the catalogue too.
+    press(&context, &mut app, "Use it for Sega Dreamcast");
+    let asked = |app: &App| {
+        let ui = &app.native_workflows.as_ref().unwrap().app.sources_ui;
+        ui.dat_sources_ui
+            .needs_system
+            .iter()
+            .flat_map(|asked| asked.keys().cloned())
+            .collect::<Vec<_>>()
+    };
+    draw_until(&context, &mut app, "2 left to ask", |app| {
+        asked(app) == ["0", "2"]
+    });
+    let output = settled(&context, &mut app);
+    let texts = text(&output);
+    assert!(
+        texts
+            .iter()
+            .any(|one| one == "Showing the 2 catalogues that need a system."),
+        "{texts:#?}"
+    );
+    assert_eq!(listed(&output), ["Catalogue 0", "Catalogue 2"]);
+
+    // A wrong choice is taken back where it was made.
+    assert!(
+        seen(
+            &output,
+            "\u{201c}Catalogue 1\u{201d} is now used for Sega Dreamcast."
+        )
+        .is_some(),
+        "{texts:#?}"
+    );
+    press(&context, &mut app, "Undo");
+    draw_until(&context, &mut app, "all three asked again", |app| {
+        asked(app).len() == 3
+    });
+    assert_eq!(listed(&whole_page(&context, &mut app)), three);
+
+    assert!(!saved().contains("platform = \"Dreamcast\""));
+    assert!(
+        !saved().contains("platform_automatic_declined"),
+        "EmuWiz may still set it by itself"
+    );
+
+    // The switches of the whole list do not hide those that need a system,
+    // whichever way it was opened.
+    fn list(app: &mut App) -> &mut crate::dat_sources_page::DatSourcesPageUi {
+        let native = app.native_workflows.as_mut().unwrap();
+        &mut native.app.sources_ui.dat_sources_ui
+    }
+    list(&mut app).show_all_local_dat_sources = false;
+    list(&mut app).show_unassigned_local_dat_sources = false;
+    assert_eq!(listed(&whole_page(&context, &mut app)), three);
+    list(&mut app).needs_system = None;
+    assert_eq!(listed(&whole_page(&context, &mut app)), three);
+    list(&mut app).local_source_query = "Catalogue 2".into();
+    let output = whole_page(&context, &mut app);
+    assert_eq!(listed(&output), ["Catalogue 2"]);
+    let texts = text(&output);
+    let line = "Showing 1 of the 3 catalogues that need a system.";
+    assert!(texts.iter().any(|one| one == line), "{texts:#?}");
+    list(&mut app).local_source_query.clear();
+
+    // Those that name one system can be set at once, after a look at what that
+    // does; the one that names two stays. One Undo takes all back, also after
+    // a restart.
+    let from_top = |app: &mut App, label: &str| {
+        for _ in 0..30 {
+            input(&context, app, DAT_WINDOW, vec![key(egui::Key::PageUp)]);
+        }
+        press(&context, app, label);
+    };
+    from_top(
+        &mut app,
+        "Use the suggested system for 2 catalogues\u{2026}",
+    );
+    let texts = text(&whole_page(&context, &mut app));
+    for line in ["Nintendo Game Boy: 1", "Sega Dreamcast: 1"] {
+        assert!(texts.iter().any(|one| one == line), "{line}: {texts:#?}");
+    }
+    assert!(!saved().contains("platform = \"Dreamcast\""), "only shown");
+    press(&context, &mut app, "Set the system for all 2");
+    draw_until(&context, &mut app, "1 left to ask", |app| {
+        asked(app) == ["2"]
+    });
+    assert!(saved().contains("platform = \"Dreamcast\""));
+    app.native_workflows
+        .as_mut()
+        .unwrap()
+        .app
+        .load_dat_sources_page(folder.path().join("dat_sources.toml"));
+    whole_page(&context, &mut app);
+    from_top(&mut app, "Undo for all 2");
+    draw_until(&context, &mut app, "all three asked again", |app| {
+        asked(app).len() == 3
+    });
+    assert!(!saved().contains("platform = \"Dreamcast\""));
+    assert!(!saved().contains("platform_automatic_declined"));
+    assert_eq!(listed(&whole_page(&context, &mut app)), three);
+
+    // Saved before another edit: only the choice is taken back, at once.
+    press(&context, &mut app, "Use it for Sega Dreamcast");
+    whole_page(&context, &mut app);
+    assert!(saved().contains("platform = \"Dreamcast\""));
+    app.catalogue_page().unwrap().apply(
+        crate::dat_sources_page::DatSourcesPageAction::SetEnabled {
+            id: "6".into(),
+            enabled: false,
+        },
+    );
+    whole_page(&context, &mut app);
+    let undo = |app: &mut App| {
+        press(&context, app, "Undo");
+        draw_until(&context, app, "all three asked again", |app| {
+            asked(app).len() == 3
+        });
+        assert_eq!(listed(&whole_page(&context, app)), three);
+        assert!(!saved().contains("platform = \"Dreamcast\""));
+        assert!(!saved().contains("platform_automatic_declined"));
+        let page = app.catalogue_page().unwrap();
+        assert!(page.is_dirty(), "the other edit still waits");
+        let rows = page.view().rows;
+        assert!(!rows.iter().find(|row| row.id == "6").unwrap().enabled);
+    };
+    undo(&mut app);
+
+    // Chosen beside the edit: not saved, and taken back the same way.
+    press(&context, &mut app, "Use it for Sega Dreamcast");
+    let output = whole_page(&context, &mut app);
+    assert_eq!(listed(&output), ["Catalogue 0", "Catalogue 2"]);
+    undo(&mut app);
+
+    // Or both are saved where the line says so.
+    press(&context, &mut app, "Use it for Sega Dreamcast");
+    whole_page(&context, &mut app);
+    assert!(app.catalogue_page().unwrap().is_dirty());
+    press(&context, &mut app, "Save now");
+    whole_page(&context, &mut app);
+    let page = app.catalogue_page().unwrap();
+    assert!(!page.is_dirty());
+    let rows = page.view().rows;
+    let row = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row("1").platform_id.as_deref(), Some("Dreamcast"));
+    assert!(!row("6").enabled);
+
+    press(&context, &mut app, "Show all");
+    let output = whole_page(&context, &mut app);
+    assert_eq!(listed(&output), Vec::<String>::new());
+    let ui = &app.native_workflows.as_ref().unwrap().app.sources_ui;
+    let ui = &ui.dat_sources_ui;
+    assert!(ui.show_all_local_dat_sources);
+    assert!(ui.local_source_status == crate::dat_sources_page::LocalDatStatusFilter::All);
+}
+
+/// Nothing keeps the window drawing for a list that is not going to be shown.
+#[test]
+fn details_closed_on_the_way_ends_the_jump() {
+    let context = egui::Context::default();
+    let (_folder, mut app) = long_dat_page(&context);
+    // High enough for what is inside Details to be in view, whatever the
+    // status above it says.
+    const TALL: [f32; 2] = [1280.0, 4000.0];
+    let settled = |app: &mut App| {
+        for _ in 0..90 {
+            frame(&context, app, TALL);
+        }
+        frame(&context, app, TALL)
+    };
+    let press_details = |app: &mut App| {
+        let details = seen(&settled(app), "Details").expect("in view");
+        click(&context, app, TALL, details.center());
+    };
+    press_details(&mut app);
+    let open = |output: &egui::FullOutput| top_of(output, "Verify library games…").is_some();
+    assert!(open(&settled(&mut app)));
+    // Sent to the list while Details slides shut.
+    press_details(&mut app);
+    assert!(open(&frame(&context, &mut app, TALL)), "half open");
+    *app.native_workflows.as_mut().unwrap().jump_to_catalogues() = true;
+    let closed = |output: &egui::FullOutput, app: &mut App| {
+        assert!(top_of(output, "Verify library games…").is_none(), "closed");
+        assert!(!still_jumps(app));
+        let wait = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(wait > std::time::Duration::ZERO, "draws on and on");
+    };
+    let output = settled(&mut app);
+    closed(&output, &mut app);
+
+    // Asked for without opening Details at all.
+    *app.native_workflows.as_mut().unwrap().jump_to_catalogues() = true;
+    let output = settled(&mut app);
+    closed(&output, &mut app);
 }
 
 // ------------------------------------------------- D3 Review identity

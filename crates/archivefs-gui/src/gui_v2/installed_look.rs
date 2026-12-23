@@ -66,13 +66,14 @@ pub(super) fn bounded_look(
 /// thread and within [`PATIENCE`]; the one thing written is EmuWiz's own
 /// library database, and only when something changed. A problem here never
 /// stops the Library from loading: entries already known simply stay.
-pub(super) fn sync_installed_games(path: &Path) {
+/// True when the look changed what the library lists as installed.
+pub(super) fn sync_installed_games(path: &Path) -> bool {
     if !path.exists() {
-        return;
+        return false;
     }
     let Ok(roots) = archivefs_core::patch_manager::Rpcs3ProfileDiscoveryRoots::from_environment()
     else {
-        return;
+        return false;
     };
     let reports = bounded_look(&LOOKING, PATIENCE, move || {
         // Each game folder is read under a permit of the one shared reader
@@ -92,12 +93,13 @@ pub(super) fn sync_installed_games(path: &Path) {
             })
             .collect()
     });
-    record_look(path, reports);
+    record_look(path, reports)
 }
 
 /// Records what a look found. `None` (no answer in time) leaves every
 /// known entry, marked "could not be checked".
-pub(super) fn record_look(path: &Path, reports: Option<Vec<InstalledFolderReport>>) {
+/// True when something was written that changes what the library lists.
+pub(super) fn record_look(path: &Path, reports: Option<Vec<InstalledFolderReport>>) -> bool {
     if reports.is_none() {
         log::warn!(
             "gui_v2 installed games: RPCS3's game folders did not answer within {}s; \
@@ -115,11 +117,11 @@ pub(super) fn record_look(path: &Path, reports: Option<Vec<InstalledFolderReport
     let newest = answered.then(|| super::installed_retry::RETRIER.begin_look());
     if super::installed_retry::needs_repair(path) {
         log::info!("gui_v2 installed games: not recorded, the library needs its repair first");
-        return;
+        return false;
     }
     if super::library_repair::holds_automatic_changes_to(path) {
         log::info!("gui_v2 installed games: not recorded, the repair can still be undone");
-        return;
+        return false;
     }
     // Nothing installed and nothing known: the database is not opened for
     // writing at all.
@@ -128,10 +130,17 @@ pub(super) fn record_look(path: &Path, reports: Option<Vec<InstalledFolderReport
         .and_then(|database| database.installed_game_roots())
         .is_ok_and(|known| known.is_empty());
     if nothing_found && nothing_known {
-        return;
+        return false;
     }
     let result = Database::open_existing(path).and_then(|mut database| {
         database.sync_installed_game_folders(InstallerKind::Rpcs3, &reports)
+    });
+    let changed = result.as_ref().is_ok_and(|outcome| {
+        outcome.added
+            + outcome.refreshed
+            + outcome.no_longer_installed
+            + outcome.could_not_be_checked
+            > 0
     });
     match result {
         Ok(outcome) => log::debug!("gui_v2 installed games: {outcome:?}"),
@@ -145,6 +154,7 @@ pub(super) fn record_look(path: &Path, reports: Option<Vec<InstalledFolderReport
         Err(error) => log::warn!("gui_v2 installed games were not refreshed: {error}"),
     }
     drop(newest);
+    changed
 }
 
 #[cfg(test)]

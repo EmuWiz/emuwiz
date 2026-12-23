@@ -18,6 +18,7 @@ fn guidance(action: VerificationAction) -> Guidance {
         reason: "Saved fixture state",
         explanation: "Review the existing preview before confirming a check.".into(),
         action,
+        checked: None,
     }
 }
 

@@ -697,6 +697,19 @@ pub(super) fn play_source_from(
     }
 }
 
+/// The catalogues the status asks a system for, with the systems they name.
+/// `None` before catalogues and games are counted.
+fn needs_system(
+    status: &archivefs_core::dat::workflow_status::WorkflowStatus,
+) -> Option<BTreeMap<String, Vec<String>>> {
+    (status.catalogues.is_some() && status.games.is_some()).then(|| {
+        let choices = status.systems_to_choose();
+        let ids = choices.iter();
+        ids.map(|one| (one.id.clone(), one.systems.clone()))
+            .collect()
+    })
+}
+
 impl NativeWorkflows {
     /// After [`Self::note_catalogue_row`]: what this game's current verified
     /// catalogue match says its system is, when `verified` (the caller's own
@@ -3862,6 +3875,11 @@ impl NativeWorkflows {
         self.app.ensure_dat_sources_page_loaded().ok()?;
         let page = self.app.sources_ui.dat_sources_page.as_mut()?;
         let status = page.workflow_status(identification);
+        let list = &mut self.app.sources_ui.dat_sources_ui;
+        if list.local_source_status == crate::dat_sources_page::LocalDatStatusFilter::NeedsSystem {
+            // While it counts anew, the list stays.
+            list.needs_system = needs_system(&status).or(list.needs_system.take());
+        }
         let ui_state = &mut self.status_ui;
         let ask = if details {
             crate::workflow_status_view::show_details(ui, &status, ui_state)
@@ -3884,22 +3902,26 @@ impl NativeWorkflows {
             }
             Ask::Step(step) => {
                 let done = page.take_status_step(step);
-                if matches!(step, Step::ChooseSystems | Step::ShowUnused) {
+                if *step == Step::ChooseSystems {
+                    let list = &mut self.app.sources_ui.dat_sources_ui;
+                    list.needs_system = needs_system(&status);
+                    list.show_needs_system();
+                    self.open_dat_details = true;
+                }
+                if *step == Step::ShowUnused {
                     let list = &mut self.app.sources_ui.dat_sources_ui;
                     list.local_source_query.clear();
                     list.local_source_status =
                         crate::dat_sources_page::LocalDatStatusFilter::Unassigned;
                     list.show_unassigned_local_dat_sources = true;
+                    list.go_to_local_source = true;
                     self.open_dat_details = true;
                 }
                 // Reading again also counts the library again.
                 (!done || *step == Step::ReadAgain).then_some(ask)
             }
-            Ask::FindCatalogue(name) => {
-                let list = &mut self.app.sources_ui.dat_sources_ui;
-                list.local_source_query = name.clone();
-                list.local_source_status = crate::dat_sources_page::LocalDatStatusFilter::All;
-                list.show_all_local_dat_sources = true;
+            Ask::FindCatalogue(id) => {
+                self.app.sources_ui.dat_sources_ui.show_entry(id);
                 self.open_dat_details = true;
                 Some(ask)
             }
@@ -3934,6 +3956,11 @@ impl NativeWorkflows {
         std::mem::take(&mut self.open_dat_details)
     }
 
+    /// Whether the catalogue page goes to its list when it is drawn next.
+    pub(super) fn jump_to_catalogues(&mut self) -> &mut bool {
+        &mut self.app.sources_ui.dat_sources_ui.go_to_local_source
+    }
+
     pub(super) fn show_dat_sources(
         &mut self,
         ui: &mut egui::Ui,
@@ -3954,27 +3981,18 @@ impl NativeWorkflows {
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
         let inventory = if picker.loading {
-            "Reading the saved catalogue inventory…".to_owned()
+            "Counting your catalogues…".to_owned()
         } else if let Some(error) = &picker.error {
-            format!("Catalogue inventory unavailable: {error}")
+            format!("Your catalogues could not be counted: {error}")
         } else {
-            let rows = picker.summaries();
-            let ready = rows
-                .iter()
-                .filter(|row| row.enabled && row.availability.is_ready())
-                .count();
-            let disabled = rows.iter().filter(|row| !row.enabled).count();
-            format!(
-                "{} catalogue files on this computer: {ready} usable, {disabled} switched off",
-                rows.len()
-            )
+            crate::dat_catalogue_picker::in_plain_words(picker.summaries())
         };
         self.app.show_dat_sources_with_duel(ui);
         self.observe_dat_activity(activity);
         crate::ui::components::card(ui, |ui| {
-            ui.strong("Saved catalogue inventory");
+            ui.strong("Catalogues on this computer");
             ui.label(inventory);
-            ui.label("These counts describe catalogue files, not compatible selections or Verified games. Choose a platform in Identify Games, select compatible data, Preview, then confirm verification. Installing a catalogue does not check your games.");
+            ui.label("This counts catalogues, not games. EmuWiz checks your games against them in the background while automatic identification is on. To check one system yourself, open Identify Games.");
         });
         ui.heading("Import a catalogue");
         crate::ui::components::card(ui, |ui| {
@@ -4221,6 +4239,13 @@ impl NativeWorkflows {
         // (also when it was reached from the Cheats centre, not Game
         // details), and Play's pick is read from the one launch input the
         // window already remembers: no plan is built here every frame.
+        // Its catalogue results are still being read: no plan without them.
+        if game.checks_pending {
+            super::browse_play::pending_answer(ui);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+            return None;
+        }
         let shown = self.readiness_for_cheats(ui.ctx(), game);
         self.app
             .take_play_pick(&game.archive.absolute_path, Some(&*shown));

@@ -19,13 +19,18 @@ pub(super) enum CardLook {
     N64Pak,
     Saturn,
     Xbox,
+    /// 3DS game cards.
     Handheld,
+    Psp,
+    Vita,
+    /// Amiga / Atari save disks.
+    Floppy,
 }
 
 impl CardLook {
     /// Every look, for tests.
     #[cfg(test)]
-    pub(super) const ALL: [CardLook; 9] = [
+    pub(super) const ALL: [CardLook; 12] = [
         Self::Ps1,
         Self::Ps2,
         Self::Vmu,
@@ -35,6 +40,9 @@ impl CardLook {
         Self::Saturn,
         Self::Xbox,
         Self::Handheld,
+        Self::Psp,
+        Self::Vita,
+        Self::Floppy,
     ];
 
     /// The look for a console named the way the Save Centre names it
@@ -44,6 +52,12 @@ impl CardLook {
         let has = |word: &str| name.contains(word);
         Some(if has("playstation 2") || has("ps2") {
             Self::Ps2
+        } else if has("playstation portable") || has("psp") {
+            Self::Psp
+        } else if has("vita") {
+            Self::Vita
+        } else if has("amiga") || has("atari") {
+            Self::Floppy
         } else if has("playstation") || has("ps1") || has("psx") {
             Self::Ps1
         } else if has("dreamcast") {
@@ -56,7 +70,7 @@ impl CardLook {
             Self::Saturn
         } else if has("xbox") {
             Self::Xbox
-        } else if has("3ds") || has("vita") {
+        } else if has("3ds") {
             Self::Handheld
         } else {
             return None;
@@ -88,7 +102,10 @@ impl CardLook {
             Self::N64Pak => "Nintendo 64 Controller Pak",
             Self::Saturn => "Saturn backup cartridge",
             Self::Xbox => "Xbox memory unit",
-            Self::Handheld => "3DS / Vita game card",
+            Self::Handheld => "3DS game card",
+            Self::Psp => "PSP memory card",
+            Self::Vita => "PS Vita memory card",
+            Self::Floppy => "Save disk",
         }
     }
 }
@@ -130,8 +147,72 @@ fn contacts(painter: &Painter, body: Rect) {
     }
 }
 
-/// Paints `look` filling `rect` (square or taller).
+/// The original picture of each kind of card (drawn for EmuWiz, transparent,
+/// 256 pixels square; the `@2x` files serve every size).
+fn artwork_bytes(look: CardLook) -> &'static [u8] {
+    match look {
+        CardLook::Ps1 => include_bytes!("../../assets/cards/card_ps1@2x.png"),
+        CardLook::Ps2 => include_bytes!("../../assets/cards/card_ps2@2x.png"),
+        CardLook::Vmu => include_bytes!("../../assets/cards/card_vmu@2x.png"),
+        CardLook::GameCube => include_bytes!("../../assets/cards/card_gamecube@2x.png"),
+        CardLook::N64Pak => include_bytes!("../../assets/cards/card_n64pak@2x.png"),
+        CardLook::Saturn => include_bytes!("../../assets/cards/card_saturn@2x.png"),
+        CardLook::Xbox => include_bytes!("../../assets/cards/card_xbox@2x.png"),
+        CardLook::Handheld => include_bytes!("../../assets/cards/card_handheld@2x.png"),
+        CardLook::Psp => include_bytes!("../../assets/cards/card_psp@2x.png"),
+        CardLook::Vita => include_bytes!("../../assets/cards/card_vita@2x.png"),
+        CardLook::Floppy => include_bytes!("../../assets/cards/card_floppy@2x.png"),
+        CardLook::Other => include_bytes!("../../assets/cards/card_neutral@2x.png"),
+    }
+}
+
+/// The picture of `look` as a texture, decoded once per window (nine small
+/// files). `None` only if a file could not be decoded: the drawn shapes
+/// below are then used, so a card is never left blank.
+fn texture(ctx: &egui::Context, look: CardLook) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new(("card-artwork", look));
+    if let Some(handle) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
+        return handle;
+    }
+    let handle = image::load_from_memory(artwork_bytes(look))
+        .ok()
+        .map(|decoded| {
+            let rgba = decoded.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            ctx.load_texture(
+                format!("card-artwork-{look:?}"),
+                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+    ctx.data_mut(|d| d.insert_temp(id, handle.clone()));
+    handle
+}
+
+/// Paints `look` filling `rect` (square or taller): the card's own picture,
+/// or the plain drawn shapes if it cannot be loaded.
 pub(super) fn paint(painter: &Painter, rect: Rect, look: CardLook) {
+    paint_tinted(painter, rect, look, Color32::WHITE);
+}
+
+/// [`paint`], dimmed by `tint` (white is full strength): a card with nothing
+/// on it is drawn quieter than one with saves.
+pub(super) fn paint_tinted(painter: &Painter, rect: Rect, look: CardLook, tint: Color32) {
+    if let Some(handle) = texture(painter.ctx(), look) {
+        let side = rect.width().min(rect.height());
+        painter.image(
+            handle.id(),
+            Rect::from_center_size(rect.center(), Vec2::splat(side)),
+            Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)),
+            tint,
+        );
+        return;
+    }
+    paint_shapes(painter, rect, look);
+}
+
+/// The fallback: the card drawn from plain shapes.
+fn paint_shapes(painter: &Painter, rect: Rect, look: CardLook) {
     match look {
         CardLook::Ps1 => {
             // Light grey card: cut corner, finger grip, white label, contacts.
@@ -264,7 +345,7 @@ pub(super) fn paint(painter: &Painter, rect: Rect, look: CardLook) {
             painter.line_segment([inset.left_top(), inset.right_bottom()], green);
             painter.line_segment([inset.right_top(), inset.left_bottom()], green);
         }
-        CardLook::Handheld => {
+        CardLook::Handheld | CardLook::Psp | CardLook::Vita | CardLook::Floppy => {
             // A tiny game card: dark, one cut corner, a label dot.
             let body = fit(rect, 0.8);
             cut_corner_body(
@@ -372,8 +453,45 @@ mod tests {
         }
         // Each look draws something, and no two looks draw the same thing.
         let mut drawn = Vec::new();
-        for look in CardLook::ALL {
+        // PSP, Vita and the save disk share the plain fallback shape (their own
+        // pictures are told apart in the test below); the rest each draw their own.
+        for look in CardLook::ALL
+            .into_iter()
+            .filter(|look| !matches!(look, CardLook::Psp | CardLook::Vita | CardLook::Floppy))
+        {
             let ctx = egui::Context::default();
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_shapes(
+                        ui.painter(),
+                        Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(64.0)),
+                        look,
+                    );
+                });
+            });
+            let text = format!("{:?}", output.shapes);
+            assert!(
+                text.contains("Polygon") || text.contains("Rect") || text.contains("Mesh"),
+                "{look:?} drew nothing"
+            );
+            drawn.push(text);
+        }
+        for (i, a) in drawn.iter().enumerate() {
+            for b in &drawn[i + 1..] {
+                assert_ne!(a, b, "two card looks drew the same picture");
+            }
+        }
+    }
+
+    #[test]
+    fn every_look_has_its_own_picture_that_loads_and_is_painted() {
+        let mut seen = Vec::new();
+        for look in CardLook::ALL {
+            let bytes = artwork_bytes(look);
+            assert!(!seen.contains(&bytes), "{look:?} shares a picture");
+            seen.push(bytes);
+            let ctx = egui::Context::default();
+            assert!(texture(&ctx, look).is_some(), "{look:?} did not decode");
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     paint(
@@ -383,17 +501,7 @@ mod tests {
                     );
                 });
             });
-            let text = format!("{:?}", output.shapes);
-            assert!(
-                text.contains("Polygon") || text.contains("Rect"),
-                "{look:?} drew nothing"
-            );
-            drawn.push(text);
-        }
-        for (i, a) in drawn.iter().enumerate() {
-            for b in &drawn[i + 1..] {
-                assert_ne!(a, b, "two card looks drew the same picture");
-            }
+            assert!(format!("{:?}", output.shapes).contains("Mesh"), "{look:?}");
         }
     }
 
@@ -413,6 +521,19 @@ mod tests {
             CardLook::for_system("Nintendo 3DS"),
             Some(CardLook::Handheld)
         );
+        assert_eq!(
+            CardLook::for_system("Sony PlayStation Portable"),
+            Some(CardLook::Psp)
+        );
+        assert_eq!(
+            CardLook::for_system("PlayStation Vita"),
+            Some(CardLook::Vita)
+        );
+        assert_eq!(
+            CardLook::for_system("Commodore Amiga"),
+            Some(CardLook::Floppy)
+        );
+        assert_eq!(CardLook::for_system("Atari ST"), Some(CardLook::Floppy));
         assert_eq!(CardLook::for_system("ZX Spectrum"), None);
     }
 }

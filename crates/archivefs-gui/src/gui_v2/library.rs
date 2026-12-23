@@ -406,6 +406,13 @@ pub(super) const MATCHES_NOT_READ: &str = "Catalogue matches could not be read";
 /// The banner when the games loaded but their catalogue results did not.
 pub(super) const PART_LOADED: &str = "Only part of your library could be loaded.";
 pub(super) const PART_LOADED_DETAIL: &str = "Your games are listed, but their catalogue matches could not be read, so none is shown as verified. Your game files were not changed.";
+pub(super) const LOOKUP_AFTER_CHECKS: &str =
+    "Checking which games are already verified. The lookup list appears as soon as that is done.";
+pub(super) const LOOKUP_AFTER_FAILED_CHECKS: &str = "EmuWiz could not read which games are verified, so nothing is offered for a lookup. Try loading the library again.";
+pub(super) const DETAILS_UNAVAILABLE: &str = "Descriptions and pictures from ScreenScraper could not be read this time; verification is complete and nothing was changed.";
+pub(crate) const APPLY_AFTER_LOADING: &str =
+    "Your library is being read. This can start as soon as that is done.";
+pub(super) const DUPLICATES_AFTER_FAILED_CHECKS: &str = "Comparing needs the catalogue matches, which could not be read. It starts once the library loads completely.";
 pub(super) const DUPLICATES_AFTER_CHECKS: &str =
     "Comparing starts as soon as the catalogue matches are checked.";
 
@@ -783,6 +790,9 @@ pub(super) struct Library {
     /// The catalogue results could not be read for this list: no game is
     /// verified by it, and none waits for it any longer.
     pub results_failed: bool,
+    /// The saved ScreenScraper details could not be read: verification is
+    /// complete, only descriptions and pictures from it are left out.
+    pub details_unavailable: bool,
     pub scan_warning: Option<String>,
     pub verification: VerificationCounts,
     /// Informational scan detail (archive mounts read), not a warning.
@@ -849,6 +859,15 @@ impl Library {
     }
 
     /// The first part of a read: every game waits for its catalogue results.
+    /// The same games, by id, in the same order.
+    pub(super) fn same_games_as(&self, other: &Library) -> bool {
+        self.games.len() == other.games.len()
+            && self
+                .games
+                .iter()
+                .zip(&other.games)
+                .all(|(a, b)| a.archive.id == b.archive.id)
+    }
     pub(super) fn mark_checks_pending(&mut self) {
         self.pending_checks = true;
         for game in &mut self.games {
@@ -1019,6 +1038,19 @@ impl Library {
     }
     pub(super) fn has_title_twin(&self, id: i64) -> bool {
         self.title_twins.contains(&id)
+    }
+    /// The number of games the person has, the same on every page: without the
+    /// ones known to be missing, which are listed only on request.
+    pub fn total(&self) -> usize {
+        let missing: usize = self.known_missing.values().sum();
+        self.games.len().saturating_sub(missing)
+    }
+    /// [`Self::total`] system by system.
+    pub(super) fn totals(&self) -> impl Iterator<Item = (&String, usize)> {
+        self.platforms.iter().map(|(name, all)| {
+            let missing = self.known_missing.get(name).copied().unwrap_or(0);
+            (name, all.saturating_sub(missing))
+        })
     }
     /// Marks games on storage that cannot be relied on now.
     pub fn set_storage(&mut self, findings: &[FolderFinding]) {
@@ -1604,6 +1636,9 @@ mod tests {
             (0, 0, 0)
         );
         assert_eq!(listed.accounted(), listed.records);
+        // The number of games every page names is what is left of the records.
+        let kept_aside = hidden.missing_hidden + hidden.older_versions + hidden.removed_locations;
+        assert_eq!(library.total(), hidden.records - kept_aside);
         assert_eq!(listed.unreachable, 1);
         // Impossible inputs never make a line negative or break the sum.
         let odd = library.breakdown(99, 200, false);

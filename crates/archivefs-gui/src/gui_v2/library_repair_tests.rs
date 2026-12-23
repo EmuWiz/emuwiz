@@ -526,6 +526,52 @@ fn blue_shows_the_repair_in_place_of_the_load_failure_and_holds_loads_while_it_r
     assert_eq!(committed_games(&database), GAMES);
 }
 
+/// On a small window a finished repair leaves the games in reach without
+/// Done, also when the load after it failed; Home says that in one line.
+#[test]
+fn a_finished_repair_leaves_the_games_in_reach_on_a_small_window() {
+    use super::super::Route;
+    use super::super::library_failure::NOT_REFRESHED_ON_HOME;
+    use super::super::tests::{fixture, frame, text_bounds};
+    let temp = tempfile::tempdir().unwrap();
+    let database = killed_mid_write(temp.path());
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = true;
+    app.library_repair = LibraryRepair::pinned(&context, database);
+    app.library_repair.library_unavailable();
+    settle(&mut app.library_repair);
+    app.library_repair.repair();
+    settle(&mut app.library_repair);
+    let bottom = |output: &egui::FullOutput, said: &str| {
+        let found = text_bounds(output, said);
+        assert!(!found.is_empty(), "{said} is shown");
+        found.iter().map(|line| line.bottom()).fold(0.0, f32::max)
+    };
+    app.router.current = Route::BrowsePlay;
+    frame(&context, &mut app, [1280.0, 720.0]);
+    let output = frame(&context, &mut app, [1280.0, 720.0]);
+    assert!(bottom(&output, UNDO) < 360.0, "the card is short");
+    app.library_load_failed("database error: the disk could not be read");
+    // With the last list still shown, and with none at all.
+    for (loaded, on_home) in [
+        (true, NOT_REFRESHED_ON_HOME),
+        (false, "Your game library could not be loaded"),
+    ] {
+        app.loaded = loaded;
+        app.router.current = Route::BrowsePlay;
+        frame(&context, &mut app, [1280.0, 720.0]);
+        let output = frame(&context, &mut app, [1280.0, 720.0]);
+        assert!(bottom(&output, UNDO) < 360.0, "the card is short");
+        assert!(bottom(&output, "Retry") < 660.0, "Retry is in view");
+        app.router.current = Route::Home;
+        frame(&context, &mut app, [1280.0, 720.0]);
+        let output = frame(&context, &mut app, [1280.0, 720.0]);
+        assert!(bottom(&output, on_home) < 660.0, "Home says it");
+        assert!(bottom(&output, "Retry") < 660.0, "Retry is in view");
+    }
+}
+
 /// The check runs at every start: the same library is not copied again.
 #[test]
 fn checking_again_at_the_next_start_makes_no_second_copy() {
@@ -829,6 +875,29 @@ fn too_little_room_to_undo_is_said_plainly() {
         said.contains("needs about 900 MB, and 120 MB is free"),
         "{said}"
     );
+}
+
+/// While an undo is only half done, no message says the library works.
+#[test]
+fn a_half_undone_library_is_never_said_to_work() {
+    let failure = |refusal: &str, half: bool| Failure {
+        unchanged: !half,
+        folder: Some("/library/repair".into()),
+        next: half.then(|| Offer::FinishUndo("/library/repair".into())),
+        technical: format!("{refusal} 900 MiB free and only 120 MiB is free.").into(),
+        ..Failure::default()
+    };
+    for (refusal, expected) in [
+        (archivefs_core::UNDO_NEEDS_ROOM, NO_ROOM_TO_UNDO_HEADING),
+        (archivefs_core::UNDO_COPY_DAMAGED, COPY_DAMAGED_HEADING),
+    ] {
+        for half in [false, true] {
+            let (heading, said) = words(&Phase::Stopped(failure(refusal, half))).unwrap();
+            assert_eq!(heading, expected);
+            assert_eq!(said.contains("repaired and works"), !half, "{said}");
+            assert!(!said.contains("untouched"), "{said}");
+        }
+    }
 }
 
 /// When the check finds nothing to repair, the general message about the

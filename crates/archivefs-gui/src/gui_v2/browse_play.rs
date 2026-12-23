@@ -45,6 +45,9 @@ pub(super) const SELECT_FOR_ARTWORK_NAME: &str = "Select for artwork (up to 25 g
 /// Play while a game's saved catalogue results are still being read.
 pub(super) const PLAY_WAITS_FOR_CATALOGUE: &str =
     "Checking this game's catalogue match. You can press Play now.";
+/// Where a page waits for the catalogue results and has no Play of its own.
+pub(super) const CHECKING_THIS_GAME: &str =
+    "Checking catalogue matches. This part is ready in a few seconds.";
 /// Play pressed while the catalogue match is checked.
 pub(super) const PLAY_AFTER_CHECKS: &str = "Checking this game, then it starts.";
 /// The check took long: ask again rather than start out of the blue.
@@ -122,6 +125,23 @@ pub(super) fn remembered_play_step(
     }
 }
 
+/// The shared "still checking" line for a game whose catalogue results are
+/// being read, on every page that would otherwise show its readiness.
+pub(super) fn pending_answer(ui: &mut egui::Ui) {
+    pending_line(ui, CHECKING_THIS_GAME);
+}
+
+fn pending_line(ui: &mut egui::Ui, text: &str) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(text)
+                .size(theme::METADATA_SIZE)
+                .color(theme::SECONDARY_TEXT),
+        )
+        .wrap(),
+    );
+}
+
 /// Whether `ui`'s area is what the person sees: no modal dialog and no
 /// window over it.
 fn card_in_front(ui: &egui::Ui) -> bool {
@@ -193,7 +213,7 @@ pub(super) fn artwork_label_for(
 
 const PLATFORM_ICON_SIZE: f32 = 22.0;
 /// Largest systems shown as chips; the rest live in the dropdown.
-const TOP_SYSTEMS: usize = 7;
+const TOP_SYSTEMS: usize = 4;
 const CARD_WIDTH: f32 = 220.0;
 const CARD_MAX_WIDTH: f32 = 300.0;
 const CARD_PAD: f32 = 8.0;
@@ -209,6 +229,16 @@ const BIG_PICTURE: &str = "Big Picture";
 /// Narrowest the Library search field is allowed to become before the
 /// List/Grid switch moves to its own row.
 const SEARCH_MIN_WIDTH: f32 = 140.0;
+/// Width the search leaves free in the toolbar row for what the estimate misses.
+/// Do not "tidy" this down to 12: the measured text widths run a fixed amount
+/// short of the drawn buttons (probably the frames' own padding), and the
+/// 1280x720 picture of a 12-point reserve showed the frames of "Not checked"
+/// and "Big Picture" touching. 28 gives about 14 points between them, which
+/// the frame-to-frame test `gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280`
+/// requires (at least 10).
+const TOOLBAR_RESERVE: f32 = 28.0;
+/// The search width the artwork label may not take away.
+const SEARCH_COMFORT_WIDTH: f32 = 200.0;
 /// The button at the end of the systems row that opens the Surprise Me picker.
 pub(super) const SURPRISE_ME: &str = "Surprise me";
 /// The Library's way into the existing read-only Check Games workflow.
@@ -295,6 +325,10 @@ pub(super) struct BrowsePlayState {
     /// The games shown before a reload nobody asked for: the shelf stays
     /// where it was if the new list holds the same games, in the same order.
     pub(super) place: Option<Vec<i64>>,
+    /// The catalogue results just completed the rows shown (same games, same
+    /// order): the shelf keeps drawing its list until the new filter answer,
+    /// never emptying in between.
+    pub(super) keep_list_until_answer: bool,
     /// Play pressed on this game while its catalogue results were still being
     /// read, and when: it starts once they are in, by the usual rules.
     pub(super) play_after_checks: Option<RememberedPlay>,
@@ -541,6 +575,11 @@ fn status_line(
     let (status, colour) = status_text(game, blue);
     let status = match not_ready {
         Some(reason) => format!("Not ready · {reason}"),
+        // The card has room for a few words: the long form (platform known,
+        // game not yet identified) is in Game Details and the hover text.
+        None if status == "Platform recognised · Game not yet identified" => {
+            "Not verified".to_string()
+        }
         None => status.to_string(),
     };
     let colour = if not_ready.is_some() {
@@ -618,20 +657,12 @@ impl App {
             self.browse_play_batch_controls(ui, &library);
             self.library_filters_panel(ui, &library, sort_in_toolbar, short);
         } else {
-            self.collection_message(ui);
-            self.collection_journal_note(ui);
-            self.browse_play_scope_bar(ui, !short);
-            // A short window has no room for another row: the same choices are in a
-            // menu beside the systems.
-            if !short {
-                self.missing_games_bar(ui, &library);
-            }
-            self.edition_notices_bar(ui);
             self.batch_selection
                 .retain(|id| library.by_id.contains_key(&id));
             self.browse_play_batch_controls(ui, &library);
             ui.add_space(theme::SPACE_XS);
             self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
+            self.library_more_row(ui, &library, short);
         }
         let indices = self.browse_play_indices();
         let before_grouping = indices.len();
@@ -772,9 +803,8 @@ impl App {
         if !self.filter.platform.is_empty() {
             chosen.push(self.filter.platform.clone());
         }
-        if self.collections.scoped().is_some() {
-            chosen.push("collection".to_string());
-        }
+        // Every hidden choice is named, so a filter inside is never a surprise.
+        chosen.extend(self.library_more_marks());
         let title = if chosen.is_empty() {
             "Collections, systems and view".to_string()
         } else {
@@ -804,7 +834,8 @@ impl App {
             if header.clicked() && !working_in_collection {
                 self.browse_play.filters_open = !open;
             }
-            // Surprise me is a headline action: it keeps its place.
+            // Surprise me stays in this header; the wide layout has it (and
+            // Verify Games) in the Quick actions menu.
             self.browse_play_surprise_button(ui);
         });
         if open {
@@ -816,6 +847,92 @@ impl App {
             ui.add_space(theme::SPACE_XS);
             self.browse_play_systems(ui, library, !sort_in_toolbar, short);
         }
+    }
+
+    /// What the closed More row stands for: every choice inside it that is
+    /// not at its default, so nobody misses games because of a hidden filter.
+    fn library_more_marks(&self) -> Vec<String> {
+        let mut marks = Vec::new();
+        if let Some(view) = self.collections.scoped() {
+            marks.push(if view.favourites {
+                "Favourites".to_string()
+            } else {
+                view.name.clone()
+            });
+        }
+        if self.one_per_game.view.enabled {
+            marks.push("One per Game".into());
+        }
+        if self.filter.show_missing {
+            marks.push("missing games shown".into());
+        }
+        if self.filter.installed_only {
+            marks.push("installed only".into());
+        }
+        // Not a filter, but never to be hidden: games on storage that is not
+        // connected stay listed, and the way to check them is inside.
+        let unreachable: usize = self.library.unavailable.values().sum();
+        if unreachable > 0 && self.collections.scoped().is_none() {
+            marks.push(format!(
+                "{} on storage not connected",
+                thousands(unreachable)
+            ));
+        }
+        marks
+    }
+
+    /// The More button, at the end of the systems row: collections, views and
+    /// missing games, marked with whatever is chosen inside it.
+    fn library_more_toggle(&mut self, ui: &mut egui::Ui) {
+        let working_in_collection = self
+            .collections
+            .scoped()
+            .is_some_and(|view| !view.favourites);
+        let open = self.browse_play.filters_open || working_in_collection;
+        let marks = self.library_more_marks();
+        // The font has no down-pointing triangle: an open row says so in words.
+        let label = match (open, marks.is_empty()) {
+            (false, true) => "▶ More".to_string(),
+            (false, false) => format!("▶ More · {}", marks.join(" · ")),
+            (true, true) => "Fewer".to_string(),
+            (true, false) => format!("Fewer · {}", marks.join(" · ")),
+        };
+        let button = ui.button(label).on_hover_text(
+            "Collections, Favourites, One per Game, missing games and Library Views.",
+        );
+        if button.clicked() && !working_in_collection {
+            self.browse_play.filters_open = !open;
+        }
+    }
+
+    /// What the More button (see `library_more_toggle`) opens: collections,
+    /// views and missing games, the same controls the rows above the games
+    /// used to show.
+    fn library_more_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        library: &super::library::Library,
+        short: bool,
+    ) {
+        self.collection_message(ui);
+        self.collection_journal_note(ui);
+        // A collection being worked in keeps the row open: its sort, rename
+        // and delete controls are what the player is using.
+        let working_in_collection = self
+            .collections
+            .scoped()
+            .is_some_and(|view| !view.favourites);
+        let open = self.browse_play.filters_open || working_in_collection;
+        if open {
+            self.browse_play_scope_bar(ui, !short);
+            // A short window has no room for another row: the same choices
+            // are in a menu beside the systems.
+            if !short {
+                self.missing_games_bar(ui, library);
+            }
+        }
+        // Saved choices that do not apply, and settings that cannot be read.
+        self.edition_notices_bar(ui);
     }
 
     /// The view choices as one button, for a short window.
@@ -1126,7 +1243,16 @@ impl App {
             } else if self.library.games.len() <= IMMEDIATE_FILTER_LIMIT {
                 self.browse_play.indices = Arc::new(self.library.filter(&self.filter));
                 self.browse_play_check_place();
+            } else if only_library_changed
+                && self.browse_play.keep_list_until_answer
+                && (self.browse_play.indices.iter()).all(|&i| i < self.library.games.len())
+            {
+                // Same games in the same order: the list shown stays valid
+                // until the worker's answer replaces it.
+                self.browse_play.applied_generation = None;
+                self.change_filter();
             } else {
+                self.browse_play.keep_list_until_answer = false;
                 self.browse_play.indices = Arc::default();
                 self.browse_play.applied_generation = None;
                 self.change_filter();
@@ -1140,6 +1266,7 @@ impl App {
         {
             self.browse_play.indices = Arc::new(self.indices.clone());
             self.browse_play.applied_generation = Some(self.filter_generation);
+            self.browse_play.keep_list_until_answer = false;
             self.browse_play_check_place();
         }
         let base = self.browse_play.indices.clone();
@@ -1318,7 +1445,13 @@ impl App {
         let measure = |text: &str| super::title_fit::text_width(ui, text, &font) + pad;
         // The artwork toggle is laid out at its narrowest labels; a longer
         // one is shown only where the row has room left for it.
-        let toggle = measure("Done selecting").max(measure(SELECT_FOR_ARTWORK_SHORT));
+        // Counted at the label it really shows: "Done selecting" only while
+        // the picker is open, otherwise the short one.
+        let toggle = if self.batch_selecting {
+            measure("Done selecting").max(measure(SELECT_FOR_ARTWORK_SHORT))
+        } else {
+            measure(SELECT_FOR_ARTWORK_SHORT)
+        };
         let full_extra = (measure(SELECT_FOR_ARTWORK) - toggle).max(0.0);
         let medium_extra = (measure(SELECT_FOR_ARTWORK_MEDIUM) - toggle).max(0.0);
         let switch = measure("List") + measure("Grid") + toggle + measure(BIG_PICTURE) + 3.0 * gap;
@@ -1343,7 +1476,15 @@ impl App {
         let stacked = search < SEARCH_MIN_WIDTH;
         // On one row a longer artwork label may take width from the search,
         // never below the search's minimum.
-        let artwork_in_row = artwork_label_for(room, full_extra, medium_extra, SEARCH_MIN_WIDTH);
+        // The label is chosen so the search keeps a comfortable width after
+        // the reserve: at 1280 wide that is the short "Artwork", not a
+        // search squeezed to a stub.
+        let artwork_in_row = artwork_label_for(
+            room - TOOLBAR_RESERVE,
+            full_extra,
+            medium_extra,
+            SEARCH_COMFORT_WIDTH,
+        );
         let search = if stacked {
             search
         } else {
@@ -1357,7 +1498,12 @@ impl App {
             let menu = measure("View") + gap;
             (available - clear - menu - gap).clamp(SEARCH_MIN_WIDTH.min(available), 300.0)
         } else {
-            search
+            // Measured text runs narrower than the drawn buttons (frames,
+            // rounding): the search gives up a reserve so "Not checked" never
+            // touches Big Picture (seen at 1280 wide: 8 points touched, none
+            // overlapped by about 8). The labels above were chosen from the
+            // unreduced room, as before.
+            (search - TOOLBAR_RESERVE).max(SEARCH_MIN_WIDTH.min(search))
         };
         let attention_filter = |this: &mut Self, ui: &mut egui::Ui| {
             if !blue {
@@ -1405,12 +1551,14 @@ impl App {
             view_toggle(ui, &mut this.filter.list, true, "List");
         };
         ui.horizontal(|ui| {
-            let field = ui.add_sized(
-                [search, 34.0],
-                egui::TextEdit::singleline(&mut self.filter.search)
-                    .hint_text("Search by title or system")
-                    .desired_width(search),
-            );
+            let field = ui
+                .add_sized(
+                    [search, 34.0],
+                    egui::TextEdit::singleline(&mut self.filter.search)
+                        .hint_text("Search games")
+                        .desired_width(search),
+                )
+                .on_hover_text("Search by title or system name.");
             super::pad_shell::mark_suggestions(&field);
             if !self.filter.search.is_empty() && ui.button("Clear").clicked() {
                 self.filter.search.clear();
@@ -1715,12 +1863,16 @@ impl App {
             if short && with_sort {
                 self.view_menu(ui);
             }
-            self.browse_play_verify_button(ui);
-            if !library_compact(ui.ctx()) {
-                self.browse_play_surprise_button(ui);
+            if library_compact(ui.ctx()) {
+                self.browse_play_verify_button(ui);
             }
             if with_sort {
                 self.browse_play_sort_control(ui);
+            }
+            // The wide layout ends the row with More (Verify Games and
+            // Surprise me are in Quick actions).
+            if !library_compact(ui.ctx()) {
+                self.library_more_toggle(ui);
             }
         });
         if let Some(platform) = chosen {
@@ -1840,6 +1992,7 @@ impl App {
         if self.collections.scoped().is_none()
             && library.games.len() > IMMEDIATE_FILTER_LIMIT
             && (self.filter_dirty.is_some() || self.filter_inflight)
+            && !self.browse_play.keep_list_until_answer
         {
             ui.spinner();
             ui.label("Updating results…");
@@ -2023,10 +2176,13 @@ impl App {
             .map(|a| a.2)
             .unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+            // 28 letters fit one row in a 1280 window only with slim buttons.
+            ui.spacing_mut().button_padding.x = 3.0;
+            ui.spacing_mut().interact_size.x = 20.0;
             for (bucket, position) in first.iter().enumerate() {
                 let button = egui::Button::new(RichText::new(bucket_label(bucket)).strong())
-                    .min_size(egui::vec2(28.0, 28.0));
+                    .min_size(egui::vec2(20.0, 24.0));
                 let response = ui
                     .add_enabled(position.is_some(), button)
                     .on_hover_text(format!("Jump to {}", bucket_label(bucket)));
@@ -2043,14 +2199,24 @@ impl App {
     /// "392 games matching "005" in Arcade" with one-click removal of each part.
     fn browse_play_summary(&mut self, ui: &mut egui::Ui, count: usize) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{} {}",
+            // With One per Game the number says what it counts and how many
+            // files stand behind it, so it never reads as games gone missing.
+            let files = match self.browse_play.list_counts {
+                Some((before, after)) if self.one_per_game.view.enabled && before != after => {
+                    Some(before)
+                }
+                _ => None,
+            };
+            let noun = if count == 1 { "game" } else { "games" };
+            let text = match files {
+                Some(files) => format!(
+                    "{} {noun}, one per game ({} files)",
                     thousands(count),
-                    if count == 1 { "game" } else { "games" }
-                ))
-                .strong(),
-            );
+                    thousands(files)
+                ),
+                None => format!("{} {noun}", thousands(count)),
+            };
+            ui.label(RichText::new(text).strong());
             let search = self.filter.search.trim().to_owned();
             if !search.is_empty()
                 && ui
@@ -2700,6 +2866,89 @@ impl App {
         }
     }
 
+    /// The one answer for a game whose catalogue results are still being
+    /// read, wherever its Play is shown (Library card, Game details): Play
+    /// can be pressed now and is remembered; the usual rules decide once the
+    /// results are in. No readiness check starts without them.
+    pub(super) fn pending_play(this: &mut Self, ui: &mut egui::Ui, id: i64, width: f32) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        // Another game selected meanwhile drops its press; this one notes
+        // that its card is still in front.
+        remembered_play_step(
+            &mut this.browse_play.play_after_checks,
+            id,
+            false,
+            false,
+            std::time::Instant::now(),
+            pass,
+            card_in_front(ui),
+        );
+        if this.browse_play.play_after_checks.is_some() {
+            ui.horizontal(|ui| {
+                super::busy_symbol::show(ui);
+                ui.label(RichText::new(PLAY_AFTER_CHECKS).strong());
+            });
+            if ui
+                .add_sized([width, 34.0], egui::Button::new("Cancel"))
+                .clicked()
+            {
+                this.browse_play.play_after_checks = None;
+            }
+            return;
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Play").strong()).min_size(egui::vec2(width, 40.0)),
+            )
+            .clicked()
+        {
+            remember_play(
+                &mut this.browse_play.play_after_checks,
+                id,
+                std::time::Instant::now(),
+                pass,
+            );
+        }
+        pending_line(ui, PLAY_WAITS_FOR_CATALOGUE);
+    }
+
+    /// After the catalogue results: a Play remembered on this game starts
+    /// here, by the usual rules, or asks (see [`remembered_play_step`]).
+    /// The route to go to, if it starts.
+    pub(super) fn remembered_play_now(
+        this: &mut Self,
+        ui: &mut egui::Ui,
+        id: i64,
+        view: &super::launch_readiness_summary::CompactReadiness,
+    ) -> Option<Route> {
+        let step = remembered_play_step(
+            &mut this.browse_play.play_after_checks,
+            id,
+            !view.pending && !view.spinner,
+            view.play_enabled,
+            std::time::Instant::now(),
+            ui.ctx().cumulative_pass_nr(),
+            card_in_front(ui),
+        );
+        if step == RememberedStep::Ask {
+            this.browse_play.play_checked_note = Some((id, PLAY_AFTER_LONG_CHECK));
+        } else if (this.browse_play.play_checked_note).is_some_and(|(game, _)| game != id) {
+            this.browse_play.play_checked_note = None;
+        }
+        if let Some((_, note)) = this.browse_play.play_checked_note {
+            ui.label(RichText::new(note).strong());
+        }
+        (step == RememberedStep::Start)
+            .then(|| {
+                this.native_workflows.as_mut()?.readiness_action_route(
+                    ui.ctx(),
+                    super::launch_readiness_summary::ReadinessAction::Play,
+                    id,
+                )
+            })
+            .flatten()
+    }
+
     /// The game's real launch readiness with its one primary button (Play
     /// when the game is ready or not yet checked, otherwise the step that
     /// fixes the first problem), then Game details. Preservation-only media
@@ -2778,57 +3027,7 @@ impl App {
             ui.add_sized([width, 34.0], egui::Button::new("Game details"))
                 .clicked()
         } else if game.checks_pending {
-            // Its saved catalogue results are still being read: Play can be
-            // pressed now and is remembered; the usual rules decide once the
-            // results are in. Nothing starts without them.
-            let pass = ui.ctx().cumulative_pass_nr();
-            // Another game selected meanwhile drops its press; this one notes
-            // that its card is still in front.
-            remembered_play_step(
-                &mut this.browse_play.play_after_checks,
-                id,
-                false,
-                false,
-                std::time::Instant::now(),
-                pass,
-                card_in_front(ui),
-            );
-            let waiting = this.browse_play.play_after_checks.is_some();
-            if waiting {
-                ui.horizontal(|ui| {
-                    super::busy_symbol::show(ui);
-                    ui.label(RichText::new(PLAY_AFTER_CHECKS).strong());
-                });
-                if ui
-                    .add_sized([width, 34.0], egui::Button::new("Cancel"))
-                    .clicked()
-                {
-                    this.browse_play.play_after_checks = None;
-                }
-            } else {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Play").strong())
-                            .min_size(egui::vec2(width, 40.0)),
-                    )
-                    .clicked()
-                {
-                    remember_play(
-                        &mut this.browse_play.play_after_checks,
-                        id,
-                        std::time::Instant::now(),
-                        pass,
-                    );
-                }
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(PLAY_WAITS_FOR_CATALOGUE)
-                            .size(theme::METADATA_SIZE)
-                            .color(theme::SECONDARY_TEXT),
-                    )
-                    .wrap(),
-                );
-            }
+            Self::pending_play(this, ui, id, width);
             ui.add_sized([width, 34.0], egui::Button::new("Game details"))
                 .clicked()
         } else {
@@ -3014,7 +3213,7 @@ pub(super) fn retired_note(library: &super::library::Library) -> Option<(String,
     };
     Some((
         format!(
-            "{} older records not listed: their library location was removed and the files are no longer there.",
+            "{} older records not listed (their library location was removed).",
             thousands(library.retired.len())
         ),
         format!(
