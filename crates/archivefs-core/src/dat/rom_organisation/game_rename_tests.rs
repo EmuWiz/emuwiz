@@ -3580,3 +3580,74 @@ fn a_case_only_collision_between_two_windowed_renames_is_caught() {
     let dir = games[0].0.parent().unwrap();
     assert!(!dir.join("Same.nes").exists() && !dir.join("SAME.nes").exists());
 }
+
+/// A drive got another number since the rename. The save has no library row,
+/// so only the game's record can prove the drive; without that proof the game
+/// and its save both stay.
+#[test]
+fn a_game_and_its_save_go_back_together_after_a_drive_got_another_number() {
+    use crate::dat::rename_apply::drive_number::UNPROVEN;
+    use crate::dat::rename_apply::drive_number::testing::{record_another_number, recorded_roots};
+    use std::os::unix::fs::MetadataExt;
+    // (save on another drive than the game, game's number changed, save's
+    // number changed, the game's record proves its drive, all goes back)
+    for case in [
+        (false, true, true, true, true),
+        (false, true, true, false, false),
+        (true, true, false, true, true),
+        (true, false, true, true, false),
+        (true, true, true, true, false),
+    ] {
+        let (elsewhere, game_changed, save_changed, provable, goes_back) = case;
+        let lib = Lib::new("Zelda.nes", Some("nes"));
+        let other = tempfile::tempdir_in("/dev/shm").unwrap();
+        let saves = if elsewhere {
+            other.path().to_path_buf()
+        } else {
+            lib.temp.path().join("ra-saves")
+        };
+        std::fs::create_dir_all(&saves).unwrap();
+        let save = saves.join("Zelda.srm");
+        std::fs::write(&save, b"save").unwrap();
+        let drive = |path: &Path| std::fs::metadata(path).unwrap().dev();
+        if elsewhere {
+            assert_ne!(drive(&save), drive(&lib.game), "two drives are needed");
+        }
+        let locations = saves_in(&saves);
+        let preview =
+            preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &locations).unwrap();
+        let mut tx = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &locations)
+            .unwrap()
+            .transaction;
+        assert_eq!(tx.entries.len(), 2);
+        let mut proven = true;
+        for entry in &mut tx.entries {
+            let is_save = entry.unknown.contains_key(SAVE_ENTRY_KEY);
+            if is_save && save_changed {
+                // Far from any number in use, as another drive's would be.
+                record_another_number(entry, if elsewhere { 1 << 40 } else { 1 });
+            } else if !is_save && game_changed {
+                proven = record_another_number(entry, 1);
+                for root in recorded_roots(entry) {
+                    if !provable {
+                        root["filesystem_id"] = serde_json::json!([0, 0, 0, 0, 0, 0, 0, 0]);
+                    }
+                }
+            }
+        }
+        crate::dat::rename_apply::write_journal(&lib.journal(), &tx).unwrap();
+        let undone =
+            rollback_organisation_transaction(&mut tx, &lib.journal(), &no_cancel(), &lib.root);
+        let back = goes_back && proven;
+        assert_eq!(lib.game.exists(), back, "{case:?}: {undone:?}");
+        assert_eq!(save.exists(), back, "{case:?}: {undone:?}");
+        assert_eq!(saves.join("Zelda (USA).srm").exists(), !back, "{case:?}");
+        if back {
+            assert_eq!(std::fs::read(&save).unwrap(), b"save");
+            assert_eq!(lib.id_at(&lib.game), Some(lib.id));
+        } else {
+            let error = undone.unwrap_err();
+            assert!(error.contains(UNPROVEN), "{case:?}: {error}");
+        }
+    }
+}

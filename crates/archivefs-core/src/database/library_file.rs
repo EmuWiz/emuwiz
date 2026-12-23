@@ -50,7 +50,7 @@ impl LibraryFile {
         }
         let filesystem = crate::catalogue_health::filesystem(&file)
             .ok()
-            .filter(|(_, id)| id.iter().any(|byte| *byte != 0))
+            .filter(|(_, id)| crate::catalogue_health::own_filesystem_id(metadata.dev(), id))
             .map(|(filesystem_type, filesystem_id)| LibraryFilesystem {
                 filesystem_type,
                 filesystem_id,

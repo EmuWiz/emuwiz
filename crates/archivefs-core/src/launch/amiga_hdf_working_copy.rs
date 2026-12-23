@@ -279,11 +279,8 @@ fn ambiguous_identity(identity: &FolderIdentity) -> bool {
     if identity.fs_uuid.is_some() {
         return false;
     }
-    let dev = identity.dev;
-    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
-    let kernel_encoded = (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12);
-    identity.fsid == 0 || identity.fsid == kernel_encoded
+    identity.fsid == 0
+        || identity.fsid == crate::catalogue_health::device_number_as_filesystem_id(identity.dev)
 }
 
 const AMBIGUOUS_DRIVE: &str = "EmuWiz cannot verify which drive this folder is on. The drive reports no unique ID of its own (FAT and exFAT drives never do; XFS does only on newer Linux kernels), so it is recognised just by where it is plugged in, and a different drive plugged in there would look identical. Amiga hard-disk copies and their saves are not kept on such a drive, so they cannot end up split between two drives. Choose a folder on a drive that reports its own ID, such as an ext4 or btrfs drive.";

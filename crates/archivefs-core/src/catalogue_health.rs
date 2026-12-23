@@ -42,12 +42,30 @@ pub struct SourceRootBinding {
     pub filesystem_type: i64,
     pub filesystem_id: Vec<u8>,
 }
+/// The filesystem id Linux gives a filesystem without an identity of its own
+/// (FAT, exFAT, older XFS): the kernel's encoding of the device number.
+pub(crate) fn device_number_as_filesystem_id(device: u64) -> u64 {
+    let major = ((device >> 8) & 0xfff) | ((device >> 32) & !0xfff);
+    let minor = (device & 0xff) | ((device >> 12) & !0xff);
+    (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
+}
+
+/// Whether the filesystem id `id`, seen on `device`, is the filesystem's own.
+/// None at all, or only the device number again, tells no drive from another.
+pub(crate) fn own_filesystem_id(device: u64, id: &[u8]) -> bool {
+    let number = device_number_as_filesystem_id(device);
+    // Two 32-bit halves, the low one first.
+    let halves = [number as u32, (number >> 32) as u32].map(u32::to_ne_bytes);
+    id.iter().any(|byte| *byte != 0) && id != halves.concat()
+}
+
 impl SourceRootBinding {
     /// The same filesystem and folder. A disk's device number may change with a
     /// restart; its own identity does not.
     pub(crate) fn same_storage(&self, other: &Self) -> bool {
         self == other
-            || (self.filesystem_id.iter().any(|byte| *byte != 0)
+            || (own_filesystem_id(self.device, &self.filesystem_id)
+                && own_filesystem_id(other.device, &other.filesystem_id)
                 && (self.inode, self.filesystem_type, &self.filesystem_id)
                     == (other.inode, other.filesystem_type, &other.filesystem_id))
     }

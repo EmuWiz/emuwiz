@@ -355,6 +355,8 @@ fn sheet_holds_recorded_text(entry: &super::model::TransactionEntry) -> bool {
 pub(crate) fn disc_sets_to_keep_by_metadata(
     transaction: &RenameTransaction,
 ) -> std::collections::BTreeMap<String, String> {
+    #[cfg(unix)]
+    let transaction = &*super::drive_number::with_numbers_now(transaction);
     disc_sets_to_keep_by(transaction, |entry| {
         std::fs::symlink_metadata(&entry.destination_path).is_ok_and(|now| {
             let known = &entry.identity;
@@ -362,7 +364,7 @@ pub(crate) fn disc_sets_to_keep_by_metadata(
             let same = {
                 use std::os::unix::fs::MetadataExt;
                 now.ino() == known.ino
-                    && super::drive_number::on_recorded_drive(entry, now.dev())
+                    && now.dev() == known.dev
                     && now.mtime() == known.modified_unix
             };
             #[cfg(not(unix))]
@@ -399,6 +401,16 @@ fn disc_sets_to_keep_by(
             std::fs::symlink_metadata(&entry.source_path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
         );
+        #[cfg(unix)]
+        if !unchanged && super::drive_number::seems_only_renumbered(entry) {
+            let path = entry.destination_path.display();
+            let reason = format!(
+                "kept with its {what} ({lead}): {path}: {}. Nothing of this set was changed",
+                super::drive_number::UNPROVEN
+            );
+            held.insert(lead, reason);
+            continue;
+        }
         let why = if !unchanged {
             format!(
                 "{} has changed since it was moved",
@@ -584,6 +596,8 @@ fn split_disc_sets_on_disk(
             sets.entry(lead).or_default().push(entry);
         }
     }
+    #[cfg(unix)]
+    let numbers = super::drive_number::DriveNumbers::of(transaction);
     // Where a file is, from metadata only (device and inode): its content
     // is never read to locate it, and a file that cannot be read is still
     // where it is.
@@ -596,7 +610,7 @@ fn split_disc_sets_on_disk(
             use std::os::unix::fs::MetadataExt;
             std::fs::symlink_metadata(path).is_ok_and(|current| {
                 current.ino() == entry.identity.ino
-                    && super::drive_number::on_recorded_drive(entry, current.dev())
+                    && current.dev() == numbers.now(entry.identity.dev)
             })
         }
         #[cfg(not(unix))]
@@ -2108,7 +2122,12 @@ fn rollback_mutation(
             identity_matches(&entry.identity, &destination)
         };
         if !identity_matches(&entry.identity, &source) || !destination_matches {
-            return Err("rollback refused: hardlink identity changed".to_string());
+            return Err(
+                "rollback refused: hardlink identity changed, or its drive has another number \
+                 now, so EmuWiz cannot tell that this is the link it made. The link stays where \
+                 it is and can be used; if you no longer want it, check it and remove it yourself"
+                    .to_string(),
+            );
         }
         // Removed through a private quarantine (see `remove_recorded_hardlink`),
         // never by an unchecked unlink of the export name. Leftovers are

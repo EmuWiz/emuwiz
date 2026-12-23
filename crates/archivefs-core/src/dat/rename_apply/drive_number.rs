@@ -2,15 +2,17 @@
 //! number. Journals record files by that number, so an Undo from before would
 //! find every file on the drive "changed".
 //!
-//! The one rule: the number recorded for a file stands for the filesystem its
-//! source folder was on then. When that folder is still on the same filesystem
-//! (by the filesystem's own identity, which the journal records too), the
-//! recorded number means the number the filesystem has now. Nothing else is
-//! decided here: inode, size, time and SHA-256 are compared by the same checks
-//! as ever. No file is looked at, let alone read.
+//! The one rule: files recorded with the same number in one transaction were
+//! on the same filesystem then. When a source folder recorded with one of them
+//! is still on that filesystem (by the filesystem's own identity, which the
+//! journal records too), the recorded number means the number the filesystem
+//! has now, for all of them: a game's saves have no record of their own.
+//! Nothing else is decided here: inode, size, time and SHA-256 are compared by
+//! the same checks as ever. No game or save is looked at, let alone read.
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
-use super::model::{ObjectIdentity, RenameTransaction, TransactionEntry};
+use super::model::{ObjectIdentity, RenameTransaction, TransactionEntry, TransactionOperation};
 use crate::database::organisation_paths;
 
 /// Said when only the number differs and nothing recorded proves the drive.
@@ -18,50 +20,81 @@ pub(crate) const UNPROVEN: &str = "the drive this file is on has another number 
     rename, and the record of the rename does not prove that it is the same drive, so EmuWiz \
     leaves the file where it is. To go back to the old name, rename it again";
 
-/// The number the drive of `entry`'s file has now; the recorded one when it
-/// has not changed or nothing proves the drive.
-fn number_now(entry: &TransactionEntry) -> u64 {
-    organisation_paths::drive_number_now(entry).unwrap_or(entry.identity.dev)
-}
+/// The numbers the drives recorded in one transaction have now.
+pub(crate) struct DriveNumbers(BTreeMap<u64, u64>);
 
-/// Whether something with the device number `live` is on the drive recorded
-/// for `entry`. The journal's proof is looked at only when the numbers differ.
-pub(crate) fn on_recorded_drive(entry: &TransactionEntry, live: u64) -> bool {
-    entry.identity.dev == live || number_now(entry) == live
-}
-
-/// The identity recorded for `entry`, with the number its drive has now.
-pub(crate) fn identity_now(entry: &TransactionEntry) -> ObjectIdentity {
-    ObjectIdentity {
-        dev: number_now(entry),
-        ..entry.identity.clone()
+impl DriveNumbers {
+    pub(crate) fn of(transaction: &RenameTransaction) -> Self {
+        let mut proven = BTreeMap::new();
+        for entry in moves(transaction) {
+            if !proven.contains_key(&entry.identity.dev)
+                && let Some(now) = organisation_paths::drive_number_now(entry)
+            {
+                proven.insert(entry.identity.dev, now);
+            }
+        }
+        // A number that passed to another drive of this transaction, one that
+        // nothing proves: taking it over would mix the two up on record.
+        let taken = |now: &u64| {
+            !proven.contains_key(now) && moves(transaction).any(|entry| entry.identity.dev == *now)
+        };
+        if proven.values().any(taken) {
+            proven.clear();
+        }
+        Self(proven)
     }
+
+    /// The number now of the drive recorded as `recorded`; the same one when
+    /// it has not changed or nothing proves the drive.
+    pub(crate) fn now(&self, recorded: u64) -> u64 {
+        self.0.get(&recorded).copied().unwrap_or(recorded)
+    }
+
+    fn changed(&self) -> bool {
+        self.0.iter().any(|(recorded, now)| recorded != now)
+    }
+
+    fn put_into(&self, transaction: &mut RenameTransaction) {
+        for entry in &mut transaction.entries {
+            let now = self.now(entry.identity.dev);
+            if now != entry.identity.dev && is_move(entry) {
+                entry.identity.dev = now;
+                organisation_paths::take_drive_numbers_now(entry);
+            }
+        }
+    }
+}
+
+/// Links and copies are recorded in other ways, which this does not cover.
+fn is_move(entry: &TransactionEntry) -> bool {
+    matches!(entry.operation, TransactionOperation::RenameMove)
+}
+
+fn moves(transaction: &RenameTransaction) -> impl Iterator<Item = &TransactionEntry> {
+    transaction.entries.iter().filter(|entry| is_move(entry))
 }
 
 /// Puts the numbers the drives have now into `transaction`, so that every
 /// later check of this operation compares like with like. Whether anything
 /// changed.
 pub(crate) fn take_numbers_now(transaction: &mut RenameTransaction) -> bool {
-    let mut changed = false;
-    for entry in &mut transaction.entries {
-        let now = number_now(entry);
-        if now != entry.identity.dev {
-            entry.identity.dev = now;
-            organisation_paths::take_drive_numbers_now(entry);
-            changed = true;
-        }
+    let numbers = DriveNumbers::of(transaction);
+    let changed = numbers.changed();
+    if changed {
+        numbers.put_into(transaction);
     }
     changed
 }
 
 /// `transaction` as [`take_numbers_now`] would make it, for a look only.
 pub(crate) fn with_numbers_now(transaction: &RenameTransaction) -> Cow<'_, RenameTransaction> {
-    let mut current = transaction.clone();
-    if take_numbers_now(&mut current) {
-        Cow::Owned(current)
-    } else {
-        Cow::Borrowed(transaction)
+    let numbers = DriveNumbers::of(transaction);
+    if !numbers.changed() {
+        return Cow::Borrowed(transaction);
     }
+    let mut current = transaction.clone();
+    numbers.put_into(&mut current);
+    Cow::Owned(current)
 }
 
 /// Whether `current` is `recorded` in everything but the drive's number.
@@ -74,4 +107,50 @@ pub(crate) fn only_number_differs(recorded: &ObjectIdentity, current: &ObjectIde
             },
             current,
         )
+}
+
+/// As [`only_number_differs`] for the file at its new place, from metadata.
+pub(crate) fn seems_only_renumbered(entry: &TransactionEntry) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let known = &entry.identity;
+    std::fs::symlink_metadata(&entry.destination_path).is_ok_and(|now| {
+        now.is_file()
+            && now.dev() != known.dev
+            && (now.ino(), now.len(), now.mtime())
+                == (known.ino, known.size_bytes, known.modified_unix)
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use crate::catalogue_health::{SourceRootBinding, own_filesystem_id};
+
+    /// The source folders recorded with `entry`.
+    pub(crate) fn recorded_roots(entry: &mut TransactionEntry) -> Vec<&mut serde_json::Value> {
+        let sealed = entry
+            .unknown
+            .get_mut(organisation_paths::CATALOGUE_BINDING_KEY);
+        let Some(sealed) = sealed.and_then(|value| value.as_object_mut()) else {
+            return Vec::new();
+        };
+        sealed
+            .iter_mut()
+            .filter(|(side, _)| *side == "old" || *side == "new")
+            .map(|(_, association)| &mut association["root_identity"])
+            .collect()
+    }
+
+    /// Makes `entry` read as if its drive had another number (`by` higher) at
+    /// the rename. Whether a record of it proves the drive all the same.
+    pub(crate) fn record_another_number(entry: &mut TransactionEntry, by: u64) -> bool {
+        entry.identity.dev += by;
+        let mut proves = false;
+        for root in recorded_roots(entry) {
+            let known: SourceRootBinding = serde_json::from_value(root.clone()).unwrap();
+            proves = own_filesystem_id(known.device, &known.filesystem_id);
+            root["device"] = (known.device + by).into();
+        }
+        proves
+    }
 }

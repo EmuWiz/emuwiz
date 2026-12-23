@@ -945,7 +945,9 @@ impl Run<'_, '_, '_> {
             let folders: Vec<&Path> = folders.iter().map(PathBuf::as_path).collect();
             if SourceRootBinding::inspect(&root.path).as_ref() != Some(&root.binding) {
                 return refused(format!(
-                    "library root {} is unavailable or is no longer the same filesystem",
+                    "library root {} is unavailable or is no longer the same filesystem. If its \
+                     drive is not connected, connect it and try again. If it is, the \
+                     drive may have another number now: EmuWiz then leaves the files as they are",
                     root.path.display()
                 ));
             }

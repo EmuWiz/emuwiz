@@ -127,6 +127,8 @@ pub fn undo_can_wait_in_history(journal_dir: &Path, transaction_id: &str) -> boo
 /// metadata only and changes nothing.
 fn plain_renames_all_settled(transaction: &RenameTransaction) -> bool {
     use crate::dat::rename_apply::model::{EntryState, TransactionOperation, TransactionState};
+    #[cfg(unix)]
+    let transaction = &*crate::dat::rename_apply::drive_number::with_numbers_now(transaction);
     // Sheets, saves, moved folders and adopted links need their companions.
     let companions = [
         crate::database::organisation_paths::SAVE_KEY,
@@ -180,8 +182,7 @@ fn at_one_name_or_neither(entry: &crate::dat::rename_apply::model::TransactionEn
         #[cfg(unix)]
         let same_object = {
             use std::os::unix::fs::MetadataExt;
-            found.ino() == entry.identity.ino
-                && crate::dat::rename_apply::drive_number::on_recorded_drive(entry, found.dev())
+            found.ino() == entry.identity.ino && found.dev() == entry.identity.dev
         };
         #[cfg(not(unix))]
         let same_object = true;

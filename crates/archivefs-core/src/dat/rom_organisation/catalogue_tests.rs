@@ -2515,31 +2515,35 @@ fn a_new_drive_number_is_accepted_only_with_the_same_filesystem() {
     }
 }
 
+use crate::dat::rename_apply::drive_number::testing::{record_another_number, recorded_roots};
+
 /// The journal as it would be had the drive had another number at the rename.
 /// Whether the filesystem has an identity of its own, which decides.
 fn recorded_with_another_number(f: &mut Fixture) -> bool {
-    let entry = &mut f.tx.entries[0];
-    entry.identity.dev += 1;
-    let sealed = sealed_binding(entry);
-    for side in ["old", "new"] {
-        let device = &mut sealed[side]["root_identity"]["device"];
-        *device = (device.as_u64().unwrap() + 1).into();
-    }
-    let id = sealed["old"]["root_identity"]["filesystem_id"]
-        .as_array()
-        .unwrap();
-    let named = id.iter().any(|byte| byte.as_u64() != Some(0));
+    let proves = record_another_number(&mut f.tx.entries[0], 1);
     crate::dat::rename_apply::write_journal(&f.journal(), &f.tx).unwrap();
-    named
+    proves
 }
 
-fn sealed_binding(
-    entry: &mut crate::dat::rename_apply::model::TransactionEntry,
-) -> &mut serde_json::Value {
-    entry
-        .unknown
-        .get_mut(crate::database::organisation_paths::CATALOGUE_BINDING_KEY)
-        .unwrap()
+/// FAT and exFAT give the device number again as the filesystem's id: such
+/// an id proves no drive, also where it is the same.
+#[test]
+fn a_filesystem_id_that_is_only_the_device_number_proves_nothing() {
+    use crate::catalogue_health::{SourceRootBinding, own_filesystem_id};
+    let sdc1 = [0x21, 0x08, 0, 0, 0, 0, 0, 0];
+    let own = [7, 1, 9, 4, 2, 6, 5, 3];
+    assert!(!own_filesystem_id(0x0821, &sdc1));
+    assert!(!own_filesystem_id(0x0821, &[0; 8]));
+    assert!(own_filesystem_id(0x0821, &own));
+    let root = |device, filesystem_id: &[u8]| SourceRootBinding {
+        device,
+        inode: 1,
+        filesystem_type: 0x4d44,
+        filesystem_id: filesystem_id.to_vec(),
+    };
+    assert!(!root(0x0821, &sdc1).same_storage(&root(0x0831, &sdc1)));
+    assert!(!root(0x0831, &sdc1).same_storage(&root(0x0821, &sdc1)));
+    assert!(root(0x0821, &own).same_storage(&root(0x0831, &own)));
 }
 
 #[test]
@@ -2600,10 +2604,8 @@ fn another_number_alone_proves_nothing() {
                 .unwrap();
             file.set_modified(modified).unwrap();
         } else {
-            let sealed = sealed_binding(&mut f.tx.entries[0]);
-            for side in ["old", "new"] {
-                let id = &mut sealed[side]["root_identity"]["filesystem_id"];
-                for byte in id.as_array_mut().unwrap() {
+            for root in recorded_roots(&mut f.tx.entries[0]) {
+                for byte in root["filesystem_id"].as_array_mut().unwrap() {
                     *byte = if case == "no identity" {
                         0.into()
                     } else {
