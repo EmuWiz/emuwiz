@@ -301,7 +301,7 @@ fn a_games_folder_that_cannot_be_read_is_said_not_counted_as_none() {
 fn a_controller_on_every_button_is_set_up_with_keyboard_lines_kept_for_duckstation() {
     use crate::apollo::pcsx2::controller::{Mode, PadVerdict, analyze_for, plan_for};
     let text = "[Pad1]\nType = AnalogController\nCross = Keyboard/X\n";
-    let plan = plan_for(&ANALOG, text, 0, Mode::FillMissing).unwrap();
+    let plan = plan_for(&ANALOG, text, 0, Mode::BesideKeyboard).unwrap();
     assert!(!plan.is_empty());
     let mut after = String::from(text);
     for change in plan.iter() {
