@@ -23,18 +23,56 @@ pub(super) type FoundAtStart = (
 );
 
 impl DatSourcesPageState {
-    /// Starts the one look at Downloads, when allowed and nothing else runs.
+    /// The switch for automatic catalogues was turned: on, everything waits
+    /// for it that a start does with it on; off, nothing starts any more, and
+    /// nothing is undone.
+    pub(super) fn automatic_catalogues_turned(&mut self, turned: super::auto_card::Turned) {
+        self.automatic_turned_on = turned.on;
+        if turned.on && self.is_dirty() {
+            self.auto_card.waits();
+        }
+        self.pack_look_wanted = turned.on.then_some(turned.context);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn turn_automatic_for_test(&mut self, on: bool) {
+        self.automatic_catalogues_turned(super::auto_card::Turned {
+            on,
+            context: egui::Context::default(),
+        });
+    }
+
+    /// Whether the switch was turned on since this was last asked: the lists
+    /// EmuWiz downloads itself are the window's to start.
+    pub(crate) fn take_automatic_turned_on(&mut self) -> bool {
+        std::mem::take(&mut self.automatic_turned_on)
+    }
+
+    /// Starts the one look at Downloads, when allowed and nothing else runs,
+    /// and another one when the switch was turned on.
     pub(super) fn start_pack_detect_once(&mut self) {
         // Page tests must never read the real Downloads or the real settings.
-        if cfg!(test) || self.pack_detect_started || self.is_busy() || self.is_dirty() {
+        let at_start = !cfg!(test) && !self.pack_detect_started;
+        if !at_start && self.pack_look_wanted.is_none()
+            || self.pack_detect.is_some()
+            || self.pack_reconcile.is_some()
+            || self.catalogue_check.is_some()
+            || self.is_busy()
+            || self.is_dirty()
+        {
             return;
         }
         self.pack_detect_started = true;
-        let Ok(state_path) = auto_catalogues::default_state_path() else {
+        let context = self.pack_look_wanted.take();
+        let Some(state_path) = self.automatic_catalogues_path() else {
             return;
         };
         let enabled = AutoState::load(&state_path).is_ok_and(|state| state.enabled);
-        let folder = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Downloads"));
+        let folder = if cfg!(test) {
+            Some(self.config_path.with_file_name("Downloads"))
+        } else {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Downloads"))
+        };
         let packs_path = self.tosec_packs_path.clone();
         let database_path = self.database_path.clone();
         let registry_path = self.config_path.clone();
@@ -42,13 +80,19 @@ impl DatSourcesPageState {
         let spawned = std::thread::Builder::new()
             .name("catalogue-pack-detect".to_string())
             .spawn(move || {
-                tosec_job::clear_interrupted_imports(&packs_path);
-                let again = attempts::due_at_start(&packs_path, |source| {
-                    matches!(
-                        StorageWatch::shared().stat_waiting(source, true),
-                        Bounded::Answered(_)
-                    )
-                });
+                // An import cut off by the end of EmuWiz is taken up at a
+                // start alone; later one may be under way.
+                let again = if at_start {
+                    tosec_job::clear_interrupted_imports(&packs_path);
+                    attempts::due_at_start(&packs_path, |source| {
+                        matches!(
+                            StorageWatch::shared().stat_waiting(source, true),
+                            Bounded::Answered(_)
+                        )
+                    })
+                } else {
+                    None
+                };
                 // Also with automatic catalogues off: an unfinished import is
                 // one that was asked for.
                 let (packs, reconciled) = match folder.filter(|_| enabled) {
@@ -60,6 +104,9 @@ impl DatSourcesPageState {
                 };
                 note_not_imported(&state_path, &packs_path, &packs);
                 let _ = sender.send((again, packs, reconciled));
+                if let Some(context) = context {
+                    context.request_repaint();
+                }
             });
         if spawned.is_ok() {
             self.pack_detect = Some(receiver);
@@ -191,6 +238,8 @@ impl DatSourcesPageState {
         // The look at Downloads may have noted one that is not imported yet.
         self.update_all.attempts = attempts::load(&self.tosec_packs_path);
         let took = self.take_reconciled(&reconciled) | self.import_again(again);
+        self.auto_card
+            .looked(reconciled != Reconciled::default() || !found.is_empty());
         if self.is_busy() {
             // Try again on the next poll with the same answer.
             self.pack_detect_pending = found;
@@ -247,10 +296,17 @@ impl DatSourcesPageState {
     /// Acts on one TOSEC and one No-Intro pack at most, newest first, and
     /// remembers them so they are never acted on twice.
     pub(super) fn act_on_detected_packs(&mut self, found: Vec<DetectedPack>) -> bool {
-        let Ok(state_path) = auto_catalogues::default_state_path() else {
+        if found.is_empty() {
+            return false;
+        }
+        let Some(state_path) = self.downloads_state_path() else {
             return false;
         };
-        let Ok(state) = AutoState::load(&state_path) else {
+        // It may have been switched off since the look began.
+        let Some(state) = AutoState::load(&state_path)
+            .ok()
+            .filter(|state| state.enabled)
+        else {
             return false;
         };
         let mut seen_now = Vec::new();
@@ -309,12 +365,21 @@ impl DatSourcesPageState {
         self.remember_downloads(done.into_iter().collect());
     }
 
+    /// Where it is kept which downloads were dealt with.
+    fn downloads_state_path(&self) -> Option<PathBuf> {
+        self.automatic_catalogues_path()
+            .or_else(|| auto_catalogues::default_state_path().ok())
+    }
+
     /// `false`: that could not be saved, and the page says so.
     pub(super) fn remember_downloads(&mut self, keys: Vec<String>) -> bool {
         if keys.is_empty() {
             return true;
         }
-        let saved = auto_catalogues::default_state_path().and_then(|path| {
+        let path = self
+            .downloads_state_path()
+            .map_or_else(auto_catalogues::default_state_path, Ok);
+        let saved = path.and_then(|path| {
             AutoState::update(&path, |fresh| {
                 for list in [&mut fresh.packs_seen, &mut fresh.packs_settled] {
                     list.extend(keys.iter().cloned());
@@ -406,14 +471,17 @@ pub(super) fn reconcile_catalogues(
     database_path: Option<&Path>,
 ) -> Reconciled {
     let switched_on = reactivate_for_library(state_path, registry_path, database_path);
-    let automatic = AutoState::load(state_path).is_ok_and(|state| state.enabled);
-    let systems_set = if automatic && registry_path.exists() {
+    let automatic = || AutoState::load(state_path).is_ok_and(|state| state.enabled);
+    let systems_set = if automatic() && registry_path.exists() {
         // A refusal (the list changed meanwhile) changes nothing; the next
         // reconcile looks again.
-        archivefs_core::dat::sources::recognition::apply_automatic_matches(registry_path)
-            .ok()
-            .flatten()
-            .map_or(0, |applied| applied.applied.len())
+        archivefs_core::dat::sources::recognition::apply_automatic_matches(
+            registry_path,
+            &automatic,
+        )
+        .ok()
+        .flatten()
+        .map_or(0, |applied| applied.applied.len())
     } else {
         0
     };

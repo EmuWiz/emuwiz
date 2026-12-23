@@ -164,6 +164,60 @@ fn name_agrees(file_name: &str, entry: &str) -> bool {
     wanted.iter().all(|word| have.contains(word))
 }
 
+/// The catalogue's own file name for the chosen title: the one `<rom>` of the
+/// entry named `title` whose hash is the one this file matched. Read from the
+/// catalogue file the result was made from, and only if that file is still the
+/// very catalogue (same digest) the result recorded; otherwise `None` and the
+/// title simply has no file name (rename then says so). Never guessed from the
+/// title.
+pub fn catalogue_rom_name_for(saved: &PersistedLibraryDatIdentity, title: &str) -> Option<String> {
+    let digest = saved.source.catalogue_sha256.as_deref()?;
+    let value = saved.hash_evidence.matched_value.as_deref()?.to_lowercase();
+    let algorithm = saved.hash_evidence.matched_algorithm.as_deref()?;
+    let (parsed, bound) = super::parsers::parse_dat_file_bound(
+        std::path::Path::new(&saved.source.dat_path),
+        super::limits::DatLimits::default(),
+    )
+    .ok()?;
+    if !bound.eq_ignore_ascii_case(digest) {
+        return None;
+    }
+    let mut names = parsed
+        .dat
+        .games
+        .iter()
+        .filter(|game| game.name == title)
+        .flat_map(|game| game.roms.iter())
+        .filter(|rom| {
+            let held = match algorithm {
+                "SHA-256" => rom.sha256.as_deref(),
+                "SHA-1" => rom.sha1.as_deref(),
+                "MD5" => rom.md5.as_deref(),
+                _ => return false,
+            };
+            held.is_some_and(|held| held.to_lowercase() == value)
+        })
+        .map(|rom| rom.name.clone());
+    match (names.next(), names.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
+/// Several entries that are one title listed again: the only case where
+/// "the same title more than once" is true.
+pub fn is_one_title_listed_again(identity: &PersistedLibraryDatIdentity) -> bool {
+    matches!(
+        identity.verification_state,
+        DatVerificationState::AmbiguousMultipleCandidates { .. }
+    ) && identity
+        .ambiguous_candidates
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        == 1
+}
+
 /// Why a saved "evidence disagrees" result offers nothing to choose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoChoiceKind {

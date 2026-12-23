@@ -95,6 +95,14 @@ pub enum ProblemKind {
     WrongSystem,
 }
 
+/// A catalogue that would check games of `system` if it were switched on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchedOff {
+    pub id: String,
+    pub name: String,
+    pub system: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogueOverview {
     /// Catalogue files in the imported packs, used or not.
@@ -119,7 +127,12 @@ pub struct CatalogueOverview {
     pub problems: Vec<CatalogueProblem>,
     /// Of those without a system: the ones a person could settle.
     pub choices: Vec<SystemChoice>,
+    /// Of those without a system: the ones whose header names it for certain.
+    /// Not one whose system the person took away.
+    pub certain: Vec<SystemChoice>,
     pub old_entries: Vec<OldEntry>,
+    /// Switched off, with their file there and a known system.
+    pub switched_off: Vec<SwitchedOff>,
 }
 
 /// Whether this is one of No-Intro's lists: its own header says so, or it was
@@ -164,14 +177,37 @@ pub fn catalogue_overview(
         in_list: registry.entries().len(),
         ..Default::default()
     };
+    let mut off: HashMap<String, String> = HashMap::new();
     let uses: BTreeMap<String, (CatalogueUse, Option<String>)> = recognition_rows(registry)
         .into_iter()
         .map(|row| {
             let used = row.catalogue_use();
+            let recognised = match &row.state {
+                RecognitionState::Recognised(CatalogueRecognition::Games { platform }) => {
+                    Some((*platform).to_string())
+                }
+                _ => None,
+            };
+            if used == CatalogueUse::SwitchedOff
+                && let Some(system) = row.assigned.clone().or(recognised)
+            {
+                off.insert(row.source_id.clone(), system);
+            }
             if used == CatalogueUse::NoSystem
                 && row.assigned.is_none()
                 && let RecognitionState::Recognised(recognised) = &row.state
             {
+                if let CatalogueRecognition::Games { platform } = recognised
+                    && registry
+                        .get(&row.source_id)
+                        .is_some_and(|entry| !entry.automatic_system_declined)
+                {
+                    overview.certain.push(SystemChoice {
+                        id: row.source_id.clone(),
+                        name: row.display_name.clone(),
+                        systems: vec![(*platform).to_string()],
+                    });
+                }
                 let systems: Vec<String> = match recognised {
                     CatalogueRecognition::Extras { platform, .. }
                     | CatalogueRecognition::NeedsReview { platform, .. } => {
@@ -219,6 +255,12 @@ pub fn catalogue_overview(
         if !entry.enabled {
             if gone {
                 old.push(entry);
+            } else if let Some(system) = off.remove(&entry.id) {
+                overview.switched_off.push(SwitchedOff {
+                    id: entry.id.clone(),
+                    name: entry.display_name.clone(),
+                    system,
+                });
             }
             continue;
         }
@@ -412,11 +454,15 @@ mod tests {
             entry("old", &gone.join(name), false, None),
             entry("older", &gone.join("only here.dat"), false, None),
             entry("off", &here("off.dat"), false, None),
+            entry("off-gb", &here("off-gb.dat"), false, Some("GameBoy")),
         ] {
             registry.put_back(entry).unwrap();
         }
         let seen = catalogue_overview(&registry, &[pack], &|path| !path.exists());
-        assert_eq!((seen.in_packs, seen.in_list, seen.switched_on), (1, 6, 3));
+        assert_eq!((seen.in_packs, seen.in_list, seen.switched_on), (1, 7, 3));
+        // One without a system could not check a game, and an old one is gone.
+        assert_eq!(seen.switched_off.len(), 1, "{:?}", seen.switched_off);
+        assert_eq!(seen.switched_off[0].id, "off-gb");
         assert_eq!((seen.with_system, seen.without_system), (1, 2));
         assert_eq!(seen.checked + seen.to_check, seen.switched_on);
         assert_eq!(seen.no_intro.catalogues, 2);
