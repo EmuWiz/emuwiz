@@ -1680,6 +1680,59 @@ fn a_damaged_note_is_kept_and_said_once() {
     );
 }
 
+/// A note that is there and does not answer is not "nothing to undo", and
+/// nothing is written over it.
+#[test]
+fn a_note_that_cannot_be_read_is_said_and_never_written_over() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat"]);
+    page.apply(use_suggested(&["one", "two"]));
+    let note = fixture.config_path.with_file_name("suggested_systems.json");
+    let noted = std::fs::read(&note).unwrap();
+    let access = |mode| {
+        std::fs::set_permissions(&note, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    access(0o000);
+    // The administrator reads it all the same.
+    if std::fs::read(&note).is_ok() {
+        access(0o600);
+        let kept = note.with_file_name("kept.json");
+        std::fs::rename(&note, &kept).unwrap();
+        std::fs::create_dir(&note).unwrap();
+        let mut page = fixture.page();
+        refuses_without_the_note(&mut page);
+        assert!(note.is_dir());
+        std::fs::remove_dir(&note).unwrap();
+        std::fs::rename(&kept, &note).unwrap();
+    } else {
+        let mut page = fixture.page();
+        refuses_without_the_note(&mut page);
+        access(0o600);
+    }
+    assert_eq!(std::fs::read(&note).unwrap(), noted);
+    assert_eq!(fixture.page().view().suggested.undo, 2);
+}
+
+fn refuses_without_the_note(page: &mut DatSourcesPageState) {
+    let said = page.view().suggested.said.unwrap().unwrap_err();
+    assert!(said.contains("could not read"), "{said}");
+    page.apply(use_suggested(&["three"]));
+    let said = page.view().suggested.said.unwrap().unwrap_err();
+    assert!(said.ends_with("Nothing was changed."), "{said}");
+    assert_eq!(page.saved.get("three").unwrap().platform, None);
+}
+
+#[test]
+fn results_that_could_not_be_marked_are_said_with_what_follows() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat"]);
+    page.results_marked(Err("the library is busy".into()));
+    let said = page.view().action_error.unwrap();
+    assert!(said.contains("may still be shown as verified"), "{said}");
+    assert!(said.ends_with("again at the next start."), "{said}");
+}
+
 #[test]
 fn a_cleared_or_removed_list_can_be_put_back_on_the_page() {
     let fixture = Fixture::new();

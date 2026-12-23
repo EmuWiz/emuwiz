@@ -42,6 +42,11 @@ struct Record {
 #[derive(Debug, Default)]
 pub(super) struct Suggested {
     record: Record,
+    /// The note is there and could not be read: it is never written over.
+    unread: Option<String>,
+    /// The lists in `still_to_mark` could not be noted: only this run of
+    /// EmuWiz knows of them.
+    not_noted: bool,
     said: Option<Result<String, String>>,
 }
 
@@ -55,16 +60,51 @@ pub(crate) struct SuggestedView {
 
 impl Suggested {
     pub(super) fn load(config_path: &Path) -> Self {
-        let Ok(text) = std::fs::read(config_path.with_file_name(FILE)) else {
-            return Self::default();
+        let text = match std::fs::read(config_path.with_file_name(FILE)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(error) => {
+                return Self {
+                    said: Some(Err(format!(
+                        "EmuWiz could not read which systems were set in one step ({error}), so Undo for all of them is not offered now. Nothing was changed; EmuWiz reads it again at the next start."
+                    ))),
+                    unread: Some(error.to_string()),
+                    ..Self::default()
+                };
+            }
         };
         match serde_json::from_slice(&text) {
-            Ok(record) => Self { record, said: None },
+            Ok(record) => Self {
+                record,
+                ..Self::default()
+            },
             Err(_) => Self {
-                record: Record::default(),
                 said: Some(Err(damaged(config_path, &text))),
+                ..Self::default()
             },
         }
+    }
+
+    /// Writes `record` in place of the note, unless that one could not be read.
+    fn write(&self, config_path: &Path, record: &Record) -> Result<(), String> {
+        match &self.unread {
+            Some(error) => Err(format!(
+                "the note about earlier ones cannot be read ({error})"
+            )),
+            None => write(config_path, record),
+        }
+    }
+
+    /// What is said when results could not be marked.
+    pub(super) fn not_marked(&self, error: &str) -> String {
+        format!(
+            "The catalogue list was saved, but the results found with these catalogues could not be marked for another check: {error}. Until then such games may still be shown as verified. {}",
+            if self.not_noted || self.unread.is_some() {
+                "EmuWiz could not note that for the next start either: check these games again yourself."
+            } else {
+                "EmuWiz tries it again at the next start."
+            }
+        )
     }
 
     pub(super) fn still_to_mark(&self) -> Vec<String> {
@@ -77,14 +117,14 @@ impl Suggested {
         let before = self.record.still_to_mark.len();
         self.record.still_to_mark.extend(ids.iter().cloned());
         if self.record.still_to_mark.len() != before {
-            let _ = write(config_path, &self.record);
+            self.not_noted = self.write(config_path, &self.record).is_err();
         }
     }
 
     pub(super) fn marked(&mut self, config_path: &Path, done: impl Fn(&String) -> bool) {
         self.record.still_to_mark.retain(|id| !done(id));
         // Left behind it would only have those games checked once more.
-        let _ = write(config_path, &self.record);
+        let _ = self.write(config_path, &self.record);
     }
 
     pub(super) fn forget_said(&mut self) {
@@ -223,7 +263,8 @@ impl DatSourcesPageState {
         }
         // The way back first. Alone it does nothing: it counts only for a
         // catalogue that is set as it says.
-        write(&self.config_path, &record).map_err(|error| {
+        let prepared = self.suggested.write(&self.config_path, &record);
+        prepared.map_err(|error| {
             format!("Not saved, because Undo could not be prepared: {error}. Nothing was changed.")
         })?;
         if let Err(error) = self.save_checked(&next) {
@@ -297,7 +338,8 @@ impl DatSourcesPageState {
         if self.database_path.is_some() {
             record.still_to_mark.extend(ids.iter().cloned());
         }
-        write(&self.config_path, &record).map_err(|error| {
+        let noted = self.suggested.write(&self.config_path, &record);
+        noted.map_err(|error| {
             format!("Not saved, because it could not be noted: {error}. Nothing was changed.")
         })?;
         if let Err(error) = self.save_checked(&next) {

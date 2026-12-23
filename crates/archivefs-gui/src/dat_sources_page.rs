@@ -6257,7 +6257,7 @@ impl DatSourcesPageState {
                         .and_then(|_| database.mark_dat_set_results_stale_for_source(id))
                 {
                     self.action_error = Some(format!(
-                        "The DAT source was saved, but prior identity results could not be marked stale: {error}"
+                        "The catalogue was saved, but the results found with it could not be marked for another check: {error}. Until they are checked again, such games may still be shown as verified."
                     ));
                 }
             }
@@ -7859,9 +7859,7 @@ impl DatSourcesPageState {
 
     fn results_marked(&mut self, result: Result<(), String>) {
         if let Err(error) = result {
-            self.action_error = Some(format!(
-                "DAT sources were saved, but prior audit results could not be marked stale: {error}"
-            ));
+            self.action_error = Some(self.suggested.not_marked(&error));
         }
     }
 
