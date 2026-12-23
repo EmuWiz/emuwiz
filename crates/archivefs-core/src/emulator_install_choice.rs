@@ -202,6 +202,13 @@ pub fn choices_unreadable() -> Option<PathBuf> {
     unreadable_choices_file()
 }
 
+/// The words every card uses when the emulator copy the player chose cannot be
+/// started, so one problem never gets two explanations (the launch card's
+/// `CHOSEN_COPY_GONE` / `CHOSEN_COPY_NOT_READY` and the Amiga card).
+pub const CHOSEN_COPY_GONE_TITLE: &str = "The emulator copy you chose can't be found";
+pub const CHOSEN_COPY_NOT_READY_TITLE: &str = "The emulator copy you chose isn't ready to play yet";
+pub const CHOSEN_COPY_WHY: &str = "EmuWiz will not start a different copy by itself, because it may keep other saves and settings. Your game file was found and is unchanged.";
+
 fn key(emulator_id: &str) -> String {
     emulator_id.to_ascii_lowercase()
 }

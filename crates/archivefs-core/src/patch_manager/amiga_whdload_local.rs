@@ -748,20 +748,58 @@ fn discover_executables(roots: &AmigaProfileDiscoveryRoots) -> Vec<AmigaExecutab
     // FS-UAE away, and the other way round.
     let (amiberry, fs_uae): (Vec<_>, Vec<_>) = discover_executables_all(roots)
         .into_iter()
-        .partition(|executable| executable_kind(executable) == AmigaEmulatorKind::Amiberry);
+        .partition(|(_, executable)| executable_kind(executable) == AmigaEmulatorKind::Amiberry);
+    // Compared by the path the choice was saved under (a chosen link keeps its
+    // own name), while the program itself carries the real file.
     let mut executables =
-        crate::emulator_install_choice::prefer_chosen("Amiberry", amiberry, |executable| {
-            &executable.path
-        });
+        crate::emulator_install_choice::prefer_chosen("Amiberry", amiberry, |item| &item.0);
     executables.extend(crate::emulator_install_choice::prefer_chosen(
         "FS-UAE",
         fs_uae,
-        |executable| &executable.path,
+        |item| &item.0,
     ));
     executables
+        .into_iter()
+        .map(|(_, program)| program)
+        .collect()
 }
 
-fn discover_executables_all(roots: &AmigaProfileDiscoveryRoots) -> Vec<AmigaExecutable> {
+/// Why a program the player CHOSE cannot be started, or `None`. The one rule
+/// the finder and the card's sentence both use, so they cannot disagree.
+#[must_use]
+pub fn chosen_program_problem(path: &Path) -> Option<&'static str> {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(link) = fs::symlink_metadata(path) else {
+        return Some("it is not there any more");
+    };
+    let real = if link.file_type().is_symlink() {
+        match fs::canonicalize(path) {
+            Ok(real) => real,
+            Err(_) => return Some("the link it is leads nowhere"),
+        }
+    } else {
+        path.to_path_buf()
+    };
+    let Ok(meta) = fs::metadata(&real) else {
+        return Some("it is not there any more");
+    };
+    if !meta.is_file() {
+        return Some("it is not a program file");
+    }
+    (meta.permissions().mode() & 0o111 == 0).then_some("it is not allowed to run")
+}
+
+/// The real file a usable chosen program stands for (the program itself, or
+/// what its link leads to).
+fn chosen_real_path(path: &Path) -> Option<PathBuf> {
+    if chosen_program_problem(path).is_some() {
+        return None;
+    }
+    fs::canonicalize(path).ok()
+}
+
+/// `(the path to compare with the saved choice, the program)`.
+fn discover_executables_all(roots: &AmigaProfileDiscoveryRoots) -> Vec<(PathBuf, AmigaExecutable)> {
     let mut values = roots.explicit_executables.clone();
     if let Some(path) = env::var_os("PATH") {
         for directory in env::split_paths(&path).take(128) {
@@ -774,51 +812,98 @@ fn discover_executables_all(roots: &AmigaProfileDiscoveryRoots) -> Vec<AmigaExec
     values.sort_by(|a, b| a.1.cmp(&b.1));
     values.dedup_by(|a, b| a.1 == b.1);
     crate::path_alias::dedup_by_real_path(&mut values, |entry| entry.1.as_path());
-    values
+    let mut found: Vec<(AmigaEmulatorKind, PathBuf, PathBuf)> = values
         .into_iter()
         .filter_map(|(kind, path)| {
-            // A program the player chose is followed through a link to the
-            // real file (the same program), as the update code does; found
-            // programs stay regular files only.
             let chosen = roots
                 .explicit_executables
                 .iter()
                 .any(|(_, candidate)| candidate == &path);
-            if regular(&path) {
-                Some((kind, path))
-            } else if chosen {
-                usable_chosen_link(&path).map(|real| (kind, real))
+            if chosen {
+                // A program the player chose: the real file behind a link,
+                // and only one that can really be started.
+                chosen_real_path(&path).map(|real| (kind, path, real))
             } else {
-                None
+                regular(&path).then(|| (kind, path.clone(), path))
             }
         })
-        .map(|(kind, path)| AmigaExecutable {
-            kind,
-            // Only a program set by hand is `Explicit`; the chosen one keeps
-            // its location's type (see `emulator_install_choice::set_by_hand`),
-            // so a chosen FS-UAE still starts the ordinary FS-UAE settings.
-            installation_type: if roots.explicit_executables.iter().any(|(kind, candidate)| {
-                candidate == &path
-                    && crate::emulator_install_choice::set_by_hand(
-                        match kind {
-                            AmigaEmulatorKind::Amiberry => "Amiberry",
-                            AmigaEmulatorKind::FsUae => "FS-UAE",
-                        },
-                        &path,
-                        std::slice::from_ref(candidate),
-                    )
-            }) {
-                AmigaInstallationType::Explicit
-            } else {
-                AmigaInstallationType::Native
-            },
-            version: roots
-                .known_version_outputs
-                .get(&path)
-                .and_then(|value| parse_amiga_version(value)),
-            path,
+        .collect();
+    // Last resort, never second to anything: with no saved choice for an
+    // emulator and nothing found for it elsewhere, look in the person's own
+    // Applications folder. Two programs there are both offered (the person is
+    // asked), never guessed between.
+    for (kind, id, prefix) in [
+        (AmigaEmulatorKind::Amiberry, "Amiberry", "amiberry"),
+        (AmigaEmulatorKind::FsUae, "FS-UAE", "fs-uae"),
+    ] {
+        if found.iter().any(|(k, _, _)| *k == kind)
+            || crate::emulator_install_choice::chosen_program(id).is_some()
+        {
+            continue;
+        }
+        for program in applications_finds(&roots.home, prefix) {
+            found.push((kind, program.clone(), program));
+        }
+    }
+    found
+        .into_iter()
+        .map(|(kind, compare, path)| {
+            let program = AmigaExecutable {
+                kind,
+                // Only a program set by hand is `Explicit`; the chosen one keeps
+                // its location's type (see `emulator_install_choice::set_by_hand`),
+                // so a chosen FS-UAE still starts the ordinary FS-UAE settings.
+                installation_type: if roots.explicit_executables.iter().any(|(kind, candidate)| {
+                    candidate == &path
+                        && crate::emulator_install_choice::set_by_hand(
+                            match kind {
+                                AmigaEmulatorKind::Amiberry => "Amiberry",
+                                AmigaEmulatorKind::FsUae => "FS-UAE",
+                            },
+                            &path,
+                            std::slice::from_ref(candidate),
+                        )
+                }) {
+                    AmigaInstallationType::Explicit
+                } else {
+                    AmigaInstallationType::Native
+                },
+                version: roots
+                    .known_version_outputs
+                    .get(&compare)
+                    .and_then(|value| parse_amiga_version(value)),
+                path,
+            };
+            (compare, program)
         })
         .collect()
+}
+
+/// Programs in `<home>/Applications` whose name starts with `prefix` (any
+/// case): regular, allowed to run, bounded; never started by the search.
+fn applications_finds(home: &Path, prefix: &str) -> Vec<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(entries) = fs::read_dir(home.join("Applications")) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .take(500)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    lower.starts_with(prefix) && !lower.ends_with(".zsync")
+                })
+                && regular(path)
+                && fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+        })
+        .collect();
+    out.sort();
+    out.truncate(8);
+    out
 }
 
 fn inspect_config(path: &Path) -> AmigaConfig {
@@ -1092,16 +1177,6 @@ fn safe_regular(path: &Path, warnings: &mut Vec<AmigaWarning>) -> bool {
         }
     }
 }
-/// A chosen program that is a link to a regular file: the real file.
-pub fn usable_chosen_link(path: &Path) -> Option<PathBuf> {
-    let link = fs::symlink_metadata(path).ok()?;
-    if !link.file_type().is_symlink() {
-        return None;
-    }
-    let real = fs::canonicalize(path).ok()?;
-    regular(&real).then_some(real)
-}
-
 fn regular(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())

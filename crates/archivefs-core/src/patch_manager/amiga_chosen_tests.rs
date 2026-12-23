@@ -224,3 +224,89 @@ fn a_choice_saved_by_emuwiz_and_one_written_with_a_capital_letter_both_count() {
     .unwrap();
     assert!(choice::load_at(&file).contains_key("amiberry"));
 }
+
+#[test]
+fn a_chosen_file_that_may_not_run_is_not_a_candidate_and_the_card_text_agrees() {
+    let _guard = choice::test_guard();
+    let s = scratch();
+    let real = s.home.join("real/emu.AppImage");
+    program(&real);
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o644)).unwrap();
+    let link = s.home.join("Applications/emu-link");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    for chosen in [real.clone(), link] {
+        choose("Amiberry", &chosen);
+        assert!(candidates(&s, AmigaEmulatorKind::Amiberry).is_empty());
+        assert_eq!(
+            chosen_program_problem(&chosen),
+            Some("it is not allowed to run")
+        );
+    }
+    forget();
+}
+
+#[test]
+fn a_chosen_link_is_still_the_chosen_one_beside_a_second_amiberry() {
+    let _guard = choice::test_guard();
+    let s = scratch();
+    let real = program(&s.home.join("real/emulator.AppImage"));
+    let link = s.home.join("Applications/chosen-link");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let other = program(&s.home.join("bin/amiberry"));
+    choose("Amiberry", &link);
+    let mut roots = roots_for(&s);
+    roots
+        .explicit_executables
+        .push((AmigaEmulatorKind::Amiberry, other));
+    let found: Vec<AmigaExecutable> = discover_amiga_profiles(&roots)
+        .profiles
+        .into_iter()
+        .filter(|profile| profile.emulator == AmigaEmulatorKind::Amiberry)
+        .flat_map(|profile| profile.executable_candidates)
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].path, fs::canonicalize(&real).unwrap());
+    // The chosen program keeps the type its place gives it (never `Explicit`).
+    assert_eq!(found[0].installation_type, AmigaInstallationType::Native);
+    forget();
+}
+
+#[test]
+fn applications_is_the_last_resort_only() {
+    let _guard = choice::test_guard();
+    forget();
+    // Nothing found elsewhere, nothing chosen: the one AppImage there is found.
+    let s = scratch();
+    let alone = program(&s.home.join("Applications/Amiberry-8.5.0-x86_64.AppImage"));
+    assert_eq!(candidates(&s, AmigaEmulatorKind::Amiberry), vec![alone]);
+    // Something found elsewhere: Applications adds nothing, the setup is unchanged.
+    let s = scratch();
+    program(&s.home.join("Applications/Amiberry-8.5.0-x86_64.AppImage"));
+    let usual = program(&s.home.join("bin/amiberry"));
+    let mut roots = roots_for(&s);
+    roots
+        .explicit_executables
+        .push((AmigaEmulatorKind::Amiberry, usual.clone()));
+    let found: Vec<PathBuf> = discover_amiga_profiles(&roots)
+        .profiles
+        .into_iter()
+        .flat_map(|profile| profile.executable_candidates)
+        .filter(|e| e.kind == AmigaEmulatorKind::Amiberry)
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(found, vec![usual]);
+    // Two AppImages and nothing else: both are offered, the person is asked.
+    let s = scratch();
+    program(&s.home.join("Applications/Amiberry-8.5.0-x86_64.AppImage"));
+    program(&s.home.join("Applications/Amiberry-8.4.0-x86_64.AppImage"));
+    assert_eq!(candidates(&s, AmigaEmulatorKind::Amiberry).len(), 2);
+    // A file without the right to run, and a name that is not the emulator's,
+    // are not found, and the search never starts anything.
+    let s = scratch();
+    let idle = program(&s.home.join("Applications/Amiberry-old.AppImage"));
+    fs::set_permissions(&idle, fs::Permissions::from_mode(0o644)).unwrap();
+    program(&s.home.join("Applications/SomethingElse.AppImage"));
+    assert!(candidates(&s, AmigaEmulatorKind::Amiberry).is_empty());
+}

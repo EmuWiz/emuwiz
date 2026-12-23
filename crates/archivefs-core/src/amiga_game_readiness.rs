@@ -289,25 +289,17 @@ fn chosen_trouble() -> Vec<String> {
         let Some(path) = choice::chosen_program(name) else {
             continue;
         };
-        let why = match std::fs::symlink_metadata(&path) {
-            Err(_) => Some("it is not there any more"),
-            Ok(meta) if meta.file_type().is_symlink() => {
-                if crate::patch_manager::usable_chosen_link(&path).is_none() {
-                    Some("the link it is leads nowhere")
+        if let Some(why) = crate::patch_manager::chosen_program_problem(&path) {
+            let title =
+                if why.starts_with("it is not allowed") || why.starts_with("it is not a program") {
+                    choice::CHOSEN_COPY_NOT_READY_TITLE
                 } else {
-                    None
-                }
-            }
-            Ok(meta) if !meta.is_file() => Some("it is not a program file"),
-            Ok(meta) => {
-                use std::os::unix::fs::PermissionsExt;
-                (meta.permissions().mode() & 0o111 == 0).then_some("it is not allowed to run")
-            }
-        };
-        if let Some(why) = why {
+                    choice::CHOSEN_COPY_GONE_TITLE
+                };
             out.push(format!(
-                "The {name} you chose ({}) cannot be used: {why}. EmuWiz will not start another copy in its place. Fix it, or choose another {name} in Emulator Setup.",
-                path.display()
+                "{title} ({name}: {}): {why}. {} Fix it, or choose another {name} in Emulator Setup.",
+                path.display(),
+                choice::CHOSEN_COPY_WHY
             ));
         }
     }
@@ -474,6 +466,19 @@ pub fn assess_amiga_game(
                 format!(
                     "{} settings were found, but not the program itself.",
                     names(&eligible)
+                ),
+                Some(AmigaFixRoute::EmulatorSetup),
+            )
+        } else if !facts.chosen_trouble.is_empty() {
+            // Another emulator can run the game, but a program the person
+            // chose cannot be used: that is said here, never left out.
+            check(
+                K::Emulator,
+                Warning,
+                format!(
+                    "{} found. {}",
+                    names(&runnable),
+                    facts.chosen_trouble.join(" ")
                 ),
                 Some(AmigaFixRoute::EmulatorSetup),
             )

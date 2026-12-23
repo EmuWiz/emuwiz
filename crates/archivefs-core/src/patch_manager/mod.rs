@@ -238,8 +238,8 @@ pub use amiga_whdload_local::{
     AmigaHdfInspection, AmigaHdfPartitionInspection, AmigaHealth, AmigaInstallationType,
     AmigaKickstart, AmigaKickstartState, AmigaMachineProfile, AmigaProfile, AmigaProfileDiscovery,
     AmigaProfileDiscoveryRoots, AmigaProfileScope, AmigaSlaveCandidate, AmigaWarning,
-    AmigaWarningKind, discover_amiga_profiles, inspect_amiga_hdf, inspect_amiga_whdload_game,
-    parse_amiga_version, usable_chosen_link,
+    AmigaWarningKind, chosen_program_problem, discover_amiga_profiles, inspect_amiga_hdf,
+    inspect_amiga_whdload_game, parse_amiga_version,
 };
 pub use bsfree::{
     BSFREE_DATABASE_FILE, BSFREE_DATABASE_URL, BSFREE_DOWNLOAD_HOST, BSFREE_EXPECTED_SHA256,
