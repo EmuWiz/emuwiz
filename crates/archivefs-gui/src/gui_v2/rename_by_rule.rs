@@ -86,6 +86,18 @@ fn kept_files_line(kept: &[std::path::PathBuf]) -> String {
     format!("{} kept their file name{why}.", kept.len())
 }
 
+/// The result text with the "N kept their file name" line: appended, never
+/// replacing what was said about failures or games not started. Only when
+/// nothing else is to be said does it stand alone.
+fn with_kept_line(message: String, kept: &[std::path::PathBuf], nothing_else: bool) -> String {
+    let line = kept_files_line(kept);
+    if nothing_else {
+        format!("{line} Nothing was renamed.")
+    } else {
+        format!("{message} {line}")
+    }
+}
+
 fn apply_message(
     done: &archivefs_core::dat::rom_organisation::game_rename::RenameCounts,
     not_started_games: usize,
@@ -795,13 +807,11 @@ impl RuleState {
         let mut message =
             apply_message(&done_counts, not_started_games, not_started_files, &failed);
         if !kept_paths.is_empty() {
-            let line = kept_files_line(&kept_paths);
-            // Appended, never replacing: failures and "not started" stay said.
-            message = if done_counts.games == 0 && failed.is_empty() && not_started_games == 0 {
-                format!("{line} Nothing was renamed.")
-            } else {
-                format!("{message} {line}")
-            };
+            message = with_kept_line(
+                message,
+                &kept_paths,
+                done_counts.games == 0 && failed.is_empty() && not_started_games == 0,
+            );
         }
         if let Some(line) = self.apply_follow.get() {
             message = format!("{message} {line}");
@@ -1291,6 +1301,24 @@ pub(super) use view::{setup_open, show_rule_card};
 mod tests {
     use super::*;
     use archivefs_core::dat::rom_organisation::name_sources::CandidateStatus;
+
+    /// Reviewer B D3: the kept line is appended to failures and "not started",
+    /// never replacing them.
+    #[test]
+    fn the_kept_line_is_appended_and_never_swallows_failures() {
+        let kept = vec![std::path::PathBuf::from("/nonexistent/Game.7z")];
+        let said = with_kept_line(
+            "Renamed 0 games (0 files). 1 could not be renamed.".into(),
+            &kept,
+            false,
+        );
+        assert!(said.starts_with("Renamed 0 games"), "{said}");
+        assert!(said.contains("could not be renamed"), "{said}");
+        assert!(said.contains("1 kept their file name"), "{said}");
+        let alone = with_kept_line("ignored".into(), &kept, true);
+        assert!(alone.contains("Nothing was renamed."), "{alone}");
+        assert!(!alone.contains("ignored"), "{alone}");
+    }
 
     /// Find and replace previews and renames games with no catalogue match
     /// and no master ROM root, on the worker, and reports the outcome.
