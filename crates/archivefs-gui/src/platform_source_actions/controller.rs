@@ -636,6 +636,8 @@ impl ArchiveFsApp {
                     succeeded: false,
                     message: if gamer_add_failed {
                         GAMER_ADD_GAMES_FAILURE_MESSAGE.to_string()
+                    } else if matches!(action, SourceAction::Rebind { .. }) && busy.is_none() {
+                        crate::catalogue_health_ui::rebind_refusal_text(&message)
                     } else {
                         busy.clone().unwrap_or_else(|| message.clone())
                     },
@@ -1152,22 +1154,35 @@ pub(crate) fn source_action_success_message(outcome: &SourceActionOutcome) -> St
             "Folder confirmed: {}. No game was marked missing and no file was changed. {}Scan it \
              again to bring its catalogue up to date.",
             path.display(),
-            saved_checks_text(*checks)
+            saved_checks_text(checks)
         ),
     }
 }
 
 /// What the confirmation of a folder did with the saved checks of its games.
-fn saved_checks_text(checks: archivefs_core::catalogue_health::SavedChecks) -> String {
+fn saved_checks_text(checks: &archivefs_core::catalogue_health::SavedChecks) -> String {
     use archivefs_core::catalogue_health::SavedChecks;
     match checks {
         SavedChecks::None => String::new(),
         SavedChecks::Kept(1) => {
-            "It is the same drive as before, so the saved check of 1 game was kept. ".into()
+            "It is the same drive as before, so the saved check of 1 game was kept this time. "
+                .into()
         }
         SavedChecks::Kept(games) => format!(
-            "It is the same drive as before, so the saved checks of {games} games were kept. "
+            "It is the same drive as before, so the saved checks of {games} games were kept this time. "
         ),
+        SavedChecks::KeptReadable { games, unreadable } => {
+            let kept = match games {
+                0 => String::new(),
+                games => saved_checks_text(&SavedChecks::Kept(*games)),
+            };
+            match unreadable {
+                1 => format!("{kept}1 saved check could not be read; its game is checked again. "),
+                many => format!(
+                    "{kept}{many} saved checks could not be read; their games are checked again. "
+                ),
+            }
+        }
         SavedChecks::DriveNotProven => "EmuWiz could not prove that this is the same drive, so \
                                         its games are checked again. "
             .into(),
@@ -1177,9 +1192,11 @@ fn saved_checks_text(checks: archivefs_core::catalogue_health::SavedChecks) -> S
         SavedChecks::NotCopied => "EmuWiz could not make a safety copy of the saved checks, so \
                                    its games are checked again. "
             .into(),
-        SavedChecks::NotUpdated => "EmuWiz could not update the saved checks, so its games are \
-                                    checked again. "
-            .into(),
+        SavedChecks::DamagedCopy(file) => format!(
+            "EmuWiz could not read its safety copy {}, left by an interrupted confirmation, so \
+             the games are only checked again. Nothing is lost, and you may move that file away. ",
+            file.display()
+        ),
     }
 }
 

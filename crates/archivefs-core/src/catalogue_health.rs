@@ -44,20 +44,23 @@ pub struct SourceRootBinding {
 }
 /// What became of the saved checks of a folder's games when the folder was
 /// confirmed on a drive with another device number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SavedChecks {
     /// None named the old number, or it is the same number.
     None,
-    /// So many games keep theirs: it is proven to be the same drive.
+    /// So many games keep theirs through this confirmation (not those an
+    /// interrupted one had done): it is proven to be the same drive.
     Kept(usize),
+    /// The same, but some records could not be read and stay as they are.
+    KeptReadable { games: usize, unreadable: usize },
     /// Nothing proves that it is the same drive.
     DriveNotProven,
     /// No space for the safety copy.
     NoSpace,
     /// The safety copy could not be made.
     NotCopied,
-    /// The library could not read or change them; they are as they were.
-    NotUpdated,
+    /// The copy of an interrupted change cannot be read. It is left as it is.
+    DamagedCopy(PathBuf),
 }
 
 /// The filesystem id Linux gives a filesystem without an identity of its own
@@ -253,6 +256,11 @@ impl SourceRebindReview {
 
 /// Prefix of every refusal caused by a source that changed after review.
 pub const REBIND_REVIEW_AGAIN: &str = "the source changed since it was reviewed; review it again";
+
+/// Ends an error of a confirmation that had already carried saved checks over
+/// to the drive's new number; the number of games follows.
+pub const CHECKS_CARRIED_OVER: &str =
+    "Games whose saved checks were already carried over to the drive's new number: ";
 
 /// A nested mount root exactly as the scan walker saw it. Recording it as the
 /// accepted boundary requires the same mount to still be there.

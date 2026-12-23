@@ -1,7 +1,9 @@
 //! A drive with another device number: the saved checks under a confirmed
 //! folder. The "former" number is written into a disposable library; the
 //! files are real, so whether a check holds is decided by the real rule.
-use super::checks_follow_drive::{TEST_FREE_BYTES, copy_path};
+use super::checks_follow_drive::{
+    TEST_AFTER_BATCH, TEST_BATCH_RECORDS, TEST_FREE_BYTES, copy_path, lock_path, unfinished_path,
+};
 use super::*;
 use crate::catalogue_health::{
     SavedChecks, SourceRebindReview, SourceRootBinding, TEST_FILESYSTEM_ID,
@@ -12,6 +14,9 @@ use serde_json::{Value, json};
 
 const NO_MATCH: &str = "dat_catalogue_set_no_matches";
 const CHECKS: &str = "library_dat_identities";
+
+/// The last line was cut off.
+const DAMAGED: &[u8] = b"{\"source_folder_id\":1,\"old_number\":1}\n{\"table\":\"lib";
 
 struct Fixture {
     temp: tempfile::TempDir,
@@ -28,6 +33,8 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         TEST_FILESYSTEM_ID.set(None);
         TEST_FREE_BYTES.set(None);
+        TEST_BATCH_RECORDS.set(None);
+        TEST_AFTER_BATCH.set(None);
     }
 }
 
@@ -122,7 +129,15 @@ impl Fixture {
 
     /// The lines of the safety copy, or `None` without one.
     fn copy(&self) -> Option<Vec<Value>> {
-        let text = fs::read_to_string(copy_path(self.db.path(), self.source)).ok()?;
+        Self::lines(&copy_path(self.db.path(), self.source))
+    }
+
+    fn unfinished(&self) -> Option<Vec<Value>> {
+        Self::lines(&unfinished_path(self.db.path(), self.source))
+    }
+
+    fn lines(copy: &Path) -> Option<Vec<Value>> {
+        let text = fs::read_to_string(copy).ok()?;
         Some(
             text.lines()
                 .map(|line| serde_json::from_str(line).unwrap())
@@ -132,7 +147,10 @@ impl Fixture {
 
     /// Puts the records back from the safety copy alone.
     fn put_back(&self) {
-        for line in &self.copy().unwrap()[1..] {
+        for line in self.copy().unwrap() {
+            if line.get("table").is_none() {
+                continue;
+            }
             let table = line["table"].as_str().unwrap();
             let key = line["key"].as_i64().unwrap();
             let connection = &self.db.connection;
@@ -223,7 +241,7 @@ fn the_saved_checks_of_a_proven_drive_follow_its_new_number() {
     connection
         .execute(
             "INSERT INTO source_nested_boundaries VALUES(?1,?2,NULL)",
-            params![f.source, b"other-drive".as_slice()],
+            params![f.source, "other-drive"],
         )
         .unwrap();
     let before = f.saved(kept);
@@ -277,7 +295,7 @@ fn the_saved_checks_of_a_proven_drive_follow_its_new_number() {
     assert!(f.confirm(&review).is_err());
     let copy = f.copy().unwrap();
     assert_eq!(copy[0]["old_number"], former);
-    assert_eq!(copy[0]["records"], copy.len() - 1);
+    assert!(f.unfinished().is_none(), "it has its final name");
     assert_eq!(copy.len() - 1, 5, "four checks and one identity fact");
     assert_ne!(f.records(), all_before);
     f.put_back();
@@ -326,25 +344,35 @@ fn an_unproven_drive_keeps_no_check() {
 /// check is changed, and the person is told.
 #[test]
 fn a_folder_is_confirmed_without_a_copy_but_keeps_no_check() {
-    for (case, expected) in [
-        ("no space", SavedChecks::NoSpace),
-        ("no copy", SavedChecks::NotCopied),
-    ] {
+    for case in ["no space", "no copy", "no file"] {
         let mut f = Fixture::new();
         let former = f.former;
         let (game, file) = f.game("game.zip", former);
         f.check(game, json!({ "audit_file": file }));
         let review = f.review_after(|known| known.device = former);
-        if case == "no space" {
+        let expected = if case == "no space" {
             TEST_FREE_BYTES.set(Some(1024 * 1024));
+            SavedChecks::NoSpace
+        } else if case == "no file" {
+            // Something else is where it would be written.
+            let unfinished = unfinished_path(f.db.path(), f.source);
+            let part = unfinished.to_string_lossy().replace(".unfinished", ".part");
+            fs::create_dir(&part).unwrap();
+            SavedChecks::NotCopied
         } else {
-            // Something else is in the copy's place.
-            fs::create_dir(copy_path(f.db.path(), f.source)).unwrap();
-        }
+            // An unfinished copy that cannot be read is never written over.
+            let unfinished = unfinished_path(f.db.path(), f.source);
+            fs::write(&unfinished, DAMAGED).unwrap();
+            SavedChecks::DamagedCopy(unfinished)
+        };
         assert_eq!(f.confirm(&review).unwrap(), expected, "{case}");
         TEST_FREE_BYTES.set(None);
         assert_eq!(f.saved(game), json!({ "audit_file": file }), "{case}");
         assert!(f.copy().is_none(), "{case}");
+        if case == "no copy" {
+            let left = fs::read(unfinished_path(f.db.path(), f.source)).unwrap();
+            assert_eq!(left, DAMAGED);
+        }
         assert!(
             f.db.source_binding_current(f.source, &f.root).unwrap(),
             "{case}: the folder itself is confirmed"
@@ -353,25 +381,18 @@ fn a_folder_is_confirmed_without_a_copy_but_keeps_no_check() {
             .unwrap()
             .filter(|entry| {
                 let name = entry.as_ref().unwrap().file_name();
-                name.to_string_lossy().starts_with(".before-drive-number")
+                name.to_string_lossy().contains(".part")
             })
             .count();
         assert_eq!(left, 0, "{case}: no half copy stays");
     }
 }
 
-/// A library that refuses the change keeps every check as it was, also those
-/// changed before the refusal, and the folder is confirmed.
+/// The old number stands only in the folder's record. While a check cannot be
+/// changed the folder is therefore not confirmed, and a later try does it all.
 #[test]
-fn a_check_that_cannot_be_changed_does_not_stop_the_confirmation() {
-    let mut f = Fixture::new();
-    let former = f.former;
-    let mut games = Vec::new();
-    for name in ["one.zip", "two.zip"] {
-        let (game, file) = f.game(name, former);
-        f.check(game, json!({ "audit_file": file }));
-        games.push(game);
-    }
+fn a_check_that_cannot_be_changed_now_holds_the_confirmation_back() {
+    let (f, games, review) = one_game_a_batch(2);
     f.db.connection
         .execute_batch(&format!(
             "CREATE TRIGGER refuse BEFORE UPDATE ON library_dat_identities \
@@ -379,11 +400,135 @@ fn a_check_that_cannot_be_changed_does_not_stop_the_confirmation() {
             games[1]
         ))
         .unwrap();
-    let before = f.records();
-    let review = f.review_after(|known| known.device = former);
-    assert_eq!(f.confirm(&review).unwrap(), SavedChecks::NotUpdated);
-    assert_eq!(f.records(), before);
+    let why = f.confirm(&review).unwrap_err().to_string();
+    assert!(why.contains("Try again"), "{why}");
+    assert!(
+        why.contains(crate::catalogue_health::CHECKS_CARRIED_OVER),
+        "{why}"
+    );
+    assert_eq!(carried(&f, &games), 1);
+    assert!(!f.db.source_binding_current(f.source, &f.root).unwrap());
+    f.db.connection
+        .execute_batch("DROP TRIGGER refuse")
+        .unwrap();
+    assert_eq!(f.confirm(&review).unwrap(), SavedChecks::Kept(1));
+    assert_eq!(carried(&f, &games), 2);
+}
+
+/// One bad record blocks nothing: it stays as it is and is counted.
+#[test]
+fn a_record_that_cannot_be_read_does_not_hold_the_folder_back() {
+    let (mut f, games, _) = one_game_a_batch(1);
+    let bad = [
+        ("cut.zip", "CAST('{\"audit_file\":{\"pa' AS BLOB)"),
+        ("text.zip", "'{}'"),
+        ("odd.zip", "CAST('{\"audit_file\":{\"path\":5}}' AS BLOB)"),
+    ];
+    for (name, value) in bad {
+        let former = f.former;
+        let (game, _) = f.game(name, former);
+        f.check(game, json!({}));
+        f.db.connection
+            .execute(
+                &format!("UPDATE {CHECKS} SET facts_json={value} WHERE archive_id=?1"),
+                [game],
+            )
+            .unwrap();
+    }
+    let stored = |f: &Fixture| -> Vec<String> {
+        let sql = format!("SELECT quote(facts_json) FROM {CHECKS} WHERE archive_id<>?1");
+        let mut statement = f.db.connection.prepare(&sql).unwrap();
+        let rows = statement.query_map([games[0]], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let before = stored(&f);
+    assert_eq!(before.len(), 3);
+    let review = f.db.review_source_rebind(f.source).unwrap();
+    assert_eq!(
+        f.confirm(&review).unwrap(),
+        SavedChecks::KeptReadable {
+            games: 1,
+            unreadable: 3
+        }
+    );
+    assert_eq!(stored(&f), before);
     assert!(f.db.source_binding_current(f.source, &f.root).unwrap());
+}
+
+/// Another program keeps the library to itself for longer than EmuWiz waits.
+#[test]
+fn a_busy_library_holds_the_confirmation_back() {
+    let (f, games, review) = one_game_a_batch(3);
+    let library = f.db.path().to_path_buf();
+    let mut busy = None;
+    TEST_AFTER_BATCH.set(Some(Box::new(move || {
+        if busy.is_none() {
+            let other = Connection::open(&library).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            busy = Some(other);
+        }
+    })));
+    assert!(f.confirm(&review).is_err());
+    assert_eq!(carried(&f, &games), 1);
+    assert!(!f.db.source_binding_current(f.source, &f.root).unwrap());
+    // Closes the other connection.
+    TEST_AFTER_BATCH.set(None);
+    assert_eq!(f.confirm(&review).unwrap(), SavedChecks::Kept(2));
+    assert_eq!(carried(&f, &games), 3);
+}
+
+/// Two EmuWiz windows confirm at the same time: the second one waits its turn
+/// and touches neither the folder's record nor the first one's copy.
+#[test]
+fn a_second_emuwiz_at_the_same_work_is_told_to_try_again() {
+    let (f, games, review) = one_game_a_batch(2);
+    let first = fs::File::create(lock_path(f.db.path())).unwrap();
+    first.lock().unwrap();
+    let unfinished = unfinished_path(f.db.path(), f.source);
+    fs::write(&unfinished, "the first one's").unwrap();
+    let before = f.records();
+    let why = f.confirm(&review).unwrap_err().to_string();
+    assert!(why.contains("another EmuWiz window"), "{why}");
+    assert_eq!(f.records(), before);
+    assert_eq!(fs::read(&unfinished).unwrap(), b"the first one's");
+    assert!(!f.db.source_binding_current(f.source, &f.root).unwrap());
+    fs::remove_file(&unfinished).unwrap();
+    drop(first);
+    assert_eq!(f.confirm(&review).unwrap(), SavedChecks::Kept(2));
+    assert_eq!(carried(&f, &games), 2);
+}
+
+/// Interrupted, and yet another number before the next confirmation: the
+/// unfinished copy tells which number the first part got. One of another
+/// change does not.
+#[test]
+fn a_third_number_after_an_interruption_loses_nothing() {
+    for (same_change, kept) in [(true, 2), (false, 1)] {
+        let mut f = Fixture::new();
+        let former = f.former;
+        for (name, device) in [("left.zip", former), ("done.zip", former + 7)] {
+            let (game, file) = f.game(name, device);
+            f.check(game, json!({ "audit_file": file }));
+        }
+        let review = f.review_after(|known| known.device = former);
+        let recorded = if same_change {
+            serde_json::to_string(&review.recorded).unwrap()
+        } else {
+            "another".to_string()
+        };
+        let heading = json!({
+            "source_folder_id": f.source, "recorded": recorded,
+            "old_number": former, "new_number": former + 7,
+        });
+        fs::write(
+            unfinished_path(f.db.path(), f.source),
+            format!("{heading}\n"),
+        )
+        .unwrap();
+        assert_eq!(f.confirm(&review).unwrap(), SavedChecks::Kept(kept));
+        let headings = |line: &&Value| line.get("new_number").is_some();
+        assert_eq!(f.copy().unwrap().iter().filter(headings).count(), 2);
+    }
 }
 
 /// Every restart can bring another number: one copy per folder, the newest.
@@ -424,12 +569,193 @@ fn an_outdated_review_keeps_no_check() {
     let (game, file) = f.game("game.zip", former);
     f.check(game, json!({ "audit_file": file }));
     let review = f.review_after(|known| known.device = former);
-    f.game("added-since.zip", former);
     fs::remove_file(f.root.join("game.zip")).unwrap();
     assert!(
         f.confirm(&review).is_err(),
         "the game shown as found is gone"
     );
+    assert!(!f.db.source_binding_current(f.source, &f.root).unwrap());
     assert!(f.copy().is_none());
     assert_eq!(f.saved(game), json!({ "audit_file": file }));
+}
+
+/// `count` games with a check under the former number, one per batch.
+fn one_game_a_batch(count: usize) -> (Fixture, Vec<i64>, SourceRebindReview) {
+    let mut f = Fixture::new();
+    let former = f.former;
+    let games = (0..count)
+        .map(|n| {
+            let (game, file) = f.game(&format!("game-{n}.zip"), former);
+            f.check(game, json!({ "audit_file": file }));
+            game
+        })
+        .collect();
+    let review = f.review_after(|known| known.device = former);
+    TEST_BATCH_RECORDS.set(Some(1));
+    (f, games, review)
+}
+
+fn carried(f: &Fixture, games: &[i64]) -> usize {
+    let now = |game: &&i64| f.saved(**game)["audit_file"]["object"]["device"] == f.now;
+    games.iter().filter(now).count()
+}
+
+/// Between two batches whoever waits can write.
+#[test]
+fn others_can_write_between_the_batches() {
+    let (f, games, review) = one_game_a_batch(8);
+    let library = f.db.path().to_path_buf();
+    let running = std::sync::Arc::new(AtomicBool::new(true));
+    let (ready, started) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn({
+        let running = running.clone();
+        move || {
+            let other = Connection::open(library).unwrap();
+            other.busy_timeout(Duration::from_secs(5)).unwrap();
+            let (mut writes, mut longest) = (0, Duration::ZERO);
+            started.recv().unwrap();
+            while running.load(Ordering::SeqCst) {
+                let begun = Instant::now();
+                other
+                    .execute(
+                        "UPDATE library_dat_identities SET updated_at='another writer'",
+                        [],
+                    )
+                    .expect("never refused as busy");
+                longest = longest.max(begun.elapsed());
+                writes += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (writes, longest)
+        }
+    });
+    let mut ready = Some(ready);
+    TEST_AFTER_BATCH.set(Some(Box::new(move || {
+        if let Some(ready) = ready.take() {
+            ready.send(()).unwrap();
+        }
+    })));
+    let answer = f.confirm(&review);
+    running.store(false, Ordering::SeqCst);
+    let (writes, longest) = writer.join().unwrap();
+    assert_eq!(answer.unwrap(), SavedChecks::Kept(8));
+    assert_eq!(carried(&f, &games), 8);
+    eprintln!("another writer wrote {writes} times, the longest wait was {longest:?}");
+    assert!(writes >= 7, "one between any two batches: {writes}");
+}
+
+/// Not a test of its own: started, and ended in the middle, by the next one.
+#[test]
+#[ignore = "the interrupted EmuWiz of the test below"]
+fn an_emuwiz_that_ends_after_two_batches() {
+    let library = PathBuf::from(std::env::var_os("EMUWIZ_TEST_INTERRUPTED").unwrap());
+    TEST_FILESYSTEM_ID.set(Some(*b"emuwiz-1"));
+    TEST_BATCH_RECORDS.set(Some(1));
+    let mut batches = 0;
+    TEST_AFTER_BATCH.set(Some(Box::new(move || {
+        batches += 1;
+        if batches == 2 {
+            std::process::abort();
+        }
+    })));
+    let db = Database::open_or_create(&library).unwrap();
+    let source = db.list_source_folders().unwrap()[0].id;
+    let review = db.review_source_rebind(source).unwrap();
+    let _ = crate::rebind_source_after_review_at(&library, &review);
+}
+
+/// EmuWiz ends between two batches: the folder is not confirmed yet, and the
+/// next confirmation does the rest from the same copy.
+#[test]
+fn an_interrupted_change_is_finished_by_the_next_confirmation() {
+    let (mut f, games, _) = one_game_a_batch(4);
+    let before = f.records();
+    let ended = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "database::checks_follow_drive_tests::an_emuwiz_that_ends_after_two_batches",
+        ])
+        .env("EMUWIZ_TEST_INTERRUPTED", f.db.path())
+        .output()
+        .unwrap();
+    assert!(!ended.status.success(), "it was ended in the middle");
+    assert_eq!(carried(&f, &games), 2);
+    assert!(!f.db.source_binding_current(f.source, &f.root).unwrap());
+    assert!(f.copy().is_none());
+    assert_eq!(f.unfinished().unwrap().len(), 1 + 4);
+
+    // A game checked meanwhile, under the former number too.
+    let former = f.former;
+    let (new, file) = f.game("new.zip", former);
+    f.check(new, json!({ "audit_file": file }));
+    let all_before: Vec<_> = before
+        .into_iter()
+        .chain([(new, f.records()[4].1.clone())])
+        .collect();
+    let review = f.db.review_source_rebind(f.source).unwrap();
+    assert_eq!(
+        f.confirm(&review).unwrap(),
+        SavedChecks::Kept(3),
+        "the two that were left and the new one"
+    );
+    assert_eq!(carried(&f, &games), 4);
+    assert!(f.db.source_binding_current(f.source, &f.root).unwrap());
+    // Two headings, and every record once, with its value from the beginning.
+    assert!(f.unfinished().is_none());
+    assert_eq!(f.copy().unwrap().len(), 2 + 5);
+    f.put_back();
+    assert_eq!(f.records(), all_before);
+}
+
+/// Another drive in the middle, or a game gone at the end: not confirmed, and
+/// the answer says what was already done.
+#[test]
+fn a_refusal_says_which_checks_were_carried_over() {
+    for (case, expected) in [("another drive", 1), ("a game is gone", 3)] {
+        let (f, games, review) = one_game_a_batch(3);
+        let gone = f.root.join("game-1.zip");
+        let mut batches = 0;
+        TEST_AFTER_BATCH.set(Some(Box::new(move || {
+            batches += 1;
+            if case == "another drive" {
+                TEST_FILESYSTEM_ID.set(Some(*b"emuwiz-2"));
+            } else if batches == 3 {
+                fs::remove_file(&gone).unwrap();
+            }
+        })));
+        // Something else was written since the review, so it is looked at again.
+        f.db.connection
+            .execute("UPDATE catalogue_health_epoch SET revision=revision+1", [])
+            .unwrap();
+        let why = f.confirm(&review).unwrap_err().to_string();
+        let said = format!("{}{expected}", crate::catalogue_health::CHECKS_CARRIED_OVER);
+        assert!(why.ends_with(&said), "{case}: {why}");
+        assert_eq!(carried(&f, &games), expected, "{case}");
+        TEST_FILESYSTEM_ID.set(Some(*b"emuwiz-1"));
+        assert!(
+            !f.db.source_binding_current(f.source, &f.root).unwrap(),
+            "{case}"
+        );
+        assert!(f.copy().is_none() && f.unfinished().is_some(), "{case}");
+    }
+}
+
+/// A check made anew between the copy and its batch is not touched.
+#[test]
+fn a_check_changed_since_the_copy_is_left_alone() {
+    let (f, games, review) = one_game_a_batch(2);
+    let library = f.db.path().to_path_buf();
+    let second = games[1];
+    TEST_AFTER_BATCH.set(Some(Box::new(move || {
+        Connection::open(&library)
+            .unwrap()
+            .execute(
+                "UPDATE library_dat_identities SET facts_json=?1 WHERE archive_id=?2",
+                params![br#"{"made":"anew"}"#.as_slice(), second],
+            )
+            .unwrap();
+    })));
+    assert_eq!(f.confirm(&review).unwrap(), SavedChecks::Kept(1));
+    assert_eq!(f.saved(second), json!({"made": "anew"}));
 }
