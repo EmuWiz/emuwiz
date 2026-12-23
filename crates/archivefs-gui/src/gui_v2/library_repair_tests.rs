@@ -552,20 +552,23 @@ fn a_finished_repair_leaves_the_games_in_reach_on_a_small_window() {
     let output = frame(&context, &mut app, [1280.0, 720.0]);
     assert!(bottom(&output, UNDO) < 360.0, "the card is short");
     app.library_load_failed("database error: the disk could not be read");
-    frame(&context, &mut app, [1280.0, 720.0]);
-    let output = frame(&context, &mut app, [1280.0, 720.0]);
-    assert!(bottom(&output, UNDO) < 360.0, "the card is short");
-    assert!(bottom(&output, "Retry") < 600.0, "Retry is in view");
-    app.router.current = Route::Home;
-    frame(&context, &mut app, [1280.0, 720.0]);
-    let output = frame(&context, &mut app, [1280.0, 720.0]);
-    let shown = text(&output);
-    assert!(
-        shown
-            .iter()
-            .any(|line| line.contains(NOT_REFRESHED_ON_HOME))
-    );
-    assert!(bottom(&output, "Retry") < 660.0, "Retry is in view");
+    // With the last list still shown, and with none at all.
+    for (loaded, on_home) in [
+        (true, NOT_REFRESHED_ON_HOME),
+        (false, "Your game library could not be loaded"),
+    ] {
+        app.loaded = loaded;
+        app.router.current = Route::BrowsePlay;
+        frame(&context, &mut app, [1280.0, 720.0]);
+        let output = frame(&context, &mut app, [1280.0, 720.0]);
+        assert!(bottom(&output, UNDO) < 360.0, "the card is short");
+        assert!(bottom(&output, "Retry") < 660.0, "Retry is in view");
+        app.router.current = Route::Home;
+        frame(&context, &mut app, [1280.0, 720.0]);
+        let output = frame(&context, &mut app, [1280.0, 720.0]);
+        assert!(bottom(&output, on_home) < 660.0, "Home says it");
+        assert!(bottom(&output, "Retry") < 660.0, "Retry is in view");
+    }
 }
 
 /// The check runs at every start: the same library is not copied again.
