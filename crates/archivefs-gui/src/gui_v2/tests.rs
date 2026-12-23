@@ -6146,7 +6146,7 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
     };
     // Tall enough that the whole page is painted.
     let render = |entries: Vec<SourceHealth>| text(&render_at([1280.0, 2600.0], entries));
-    // Status badges carry a tone glyph ("× Review needed"), so match the label.
+    // Status badges carry a tone glyph ("× Check needed"), so match the label.
     let has = |texts: &[String], needle: &str| {
         texts
             .iter()
@@ -6157,7 +6157,7 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
         SourceHealthState::RebindRequired,
         Some(RebindReason::NeverBound),
     )]);
-    assert!(has(&legacy, "Review and rebind source"), "{legacy:?}");
+    assert!(has(&legacy, "Check this folder"), "{legacy:?}");
     // The review is reachable at the ordinary viewport without scrolling, even
     // with the full provider setup block on the same page.
     let ordinary = render_at(
@@ -6167,22 +6167,22 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
             Some(RebindReason::NeverBound),
         )],
     );
-    assert!(clip_visible(&ordinary, "Review and rebind source"));
+    assert!(clip_visible(&ordinary, "Check this folder"));
     assert!(clip_visible(&ordinary, "Artwork and metadata providers"));
-    assert!(has(&legacy, "Review needed"));
+    assert!(has(&legacy, "Check needed"));
     assert!(!has(&legacy, "Up to date"));
 
     let swapped = render(vec![health(
         SourceHealthState::RebindRequired,
         Some(RebindReason::BackingChanged),
     )]);
-    assert!(has(&swapped, "Review and rebind source"));
-    assert!(has(&swapped, "Review needed: different storage"));
+    assert!(has(&swapped, "Check this folder"));
+    assert!(has(&swapped, "Check needed: different drive"));
 
     // No backend answer for the source: unknown, no review button, never healthy.
     let unknown = render(Vec::new());
     assert!(has(&unknown, "Not checked yet"), "{unknown:?}");
-    assert!(!has(&unknown, "Review and rebind source"));
+    assert!(!has(&unknown, "Check this folder"));
     assert!(!has(&unknown, "Up to date"));
 
     // A stale-looking or incomplete state never offers review and never reads healthy.
@@ -6193,13 +6193,13 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
         SourceHealthState::SourceUnavailable,
     ] {
         let rendered = render(vec![health(state, None)]);
-        assert!(!has(&rendered, "Review and rebind source"), "{state:?}");
+        assert!(!has(&rendered, "Check this folder"), "{state:?}");
         assert!(!has(&rendered, "Up to date"), "{state:?}");
     }
 
     let healthy = render(vec![health(SourceHealthState::Healthy, None)]);
     assert!(has(&healthy, "Up to date"));
-    assert!(!has(&healthy, "Review and rebind source"));
+    assert!(!has(&healthy, "Check this folder"));
 }
 
 /// The Sources & Providers overview must not call the game folders "Ready" while
@@ -13479,6 +13479,100 @@ fn emulator_setup_opens_at_the_requested_native_card_in_blue() {
                 .iter()
                 .any(|rect| rect.min.y > 60.0 && rect.max.y < 660.0),
             "{card}'s card is not in view: {names:?}"
+        );
+    }
+}
+
+/// An emulator that isn't installed opens at the card where its program is
+/// chosen, opened, not at a card that only says "Not installed".
+#[test]
+fn set_up_for_a_missing_emulator_opens_where_its_program_is_chosen() {
+    use archivefs_core::emulator_lifecycle::LifecycleState::Missing;
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.environment = Some(super::environment::EnvironmentSnapshot {
+        lifecycle: vec![lifecycle_fixture("Cemu", Missing, 0)],
+        ..Default::default()
+    });
+    app.router.current = Route::Section(Section::Museum);
+    let window = [1280.0, 720.0];
+    frame(&context, &mut app, window);
+    super::setup_target::request(&context, "cemu");
+    app.go(Route::Section(Section::Emulators));
+    let mut output = frame(&context, &mut app, window);
+    for _ in 0..60 {
+        output = frame(&context, &mut app, window);
+    }
+    let seen = |text: &str| {
+        text_bounds(&output, text)
+            .iter()
+            .any(|rect| rect.min.y > 60.0 && rect.max.y < 700.0)
+    };
+    assert!(seen("Cemu"), "its card is not in view");
+    assert!(seen("WiiU"), "the card in view is not the one to set up");
+    // And what to do next is on the card itself.
+    assert!(seen("Look for it now"), "no way to look for the emulator");
+    assert!(seen("Official page"), "no way to get the emulator");
+}
+
+/// "Set up" on an emulator's tile opens Emulator Setup at that emulator's
+/// card, not at the top of the long page, and later draws leave the page alone.
+#[test]
+fn set_up_on_a_tile_opens_emulator_setup_at_that_emulator() {
+    use archivefs_core::emulator_lifecycle::LifecycleState::MultipleInstallations;
+    for wanted in ["Testemu02", "Testemu09", "Testemu14"] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.simple.enabled = true;
+        app.environment = Some(super::environment::EnvironmentSnapshot {
+            lifecycle: (1..=16)
+                .map(|n| lifecycle_fixture(&format!("Testemu{n:02}"), MultipleInstallations, 2))
+                .collect(),
+            ..Default::default()
+        });
+        app.router.current = Route::Section(Section::EmulatorsFamily);
+        let tall = [1280.0, 6000.0];
+        frame(&context, &mut app, tall);
+        let output = frame(&context, &mut app, tall);
+        let name = text_bounds(&output, wanted)[0];
+        let button = text_bounds(&output, "Set up")
+            .into_iter()
+            .filter(|rect| rect.min.y > name.max.y && rect.min.x > name.min.x - 10.0)
+            .min_by(|a, b| {
+                let far = |rect: &egui::Rect| rect.center().distance(name.center());
+                far(a).total_cmp(&far(b))
+            })
+            .expect("the tile's own button")
+            .center();
+        for pressed in [true, false] {
+            frame_with_events(
+                &context,
+                &mut app,
+                tall,
+                vec![
+                    egui::Event::PointerMoved(button),
+                    egui::Event::PointerButton {
+                        pos: button,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.router.current, Route::Section(Section::Emulators));
+        let window = [1280.0, 720.0];
+        let mut output = frame(&context, &mut app, window);
+        for _ in 0..60 {
+            output = frame(&context, &mut app, window);
+        }
+        let names = text_bounds(&output, wanted);
+        assert!(
+            names
+                .iter()
+                .any(|rect| rect.min.y > 60.0 && rect.max.y < 400.0),
+            "{wanted}'s card is not at the top of the view: {names:?}"
         );
     }
 }

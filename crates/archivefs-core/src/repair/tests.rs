@@ -1168,3 +1168,29 @@ fn post_build_duplicate_destination_refused_before_mutation() {
     assert!(source.exists() && other.exists());
     assert!(!dir.path().join("A.bin").exists());
 }
+
+/// Owner decision 26 Nov 2026: a 7z or RAR keeps its file name; the generic
+/// repair builder refuses to give one another name (a move under the same
+/// name stays allowed).
+#[test]
+fn the_builder_refuses_to_rename_a_7z_or_rar_but_moves_keep_the_name() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["old.7z", "old.rar"] {
+        let source = dir.path().join(name);
+        std::fs::write(&source, b"archive bytes").unwrap();
+        let destination = dir.path().join(format!("New Name.{}", &name[4..]));
+        let p = plan(1, vec![proposal("a", &source, &destination, true)]);
+        let error = build_repair_transaction(&p).unwrap_err();
+        assert!(
+            matches!(&error, RepairExecutionError::NotExecutable { detail } if detail.contains("another file name")),
+            "{error:?}"
+        );
+        assert!(source.exists());
+    }
+    let source = dir.path().join("keep.7z");
+    std::fs::write(&source, b"archive bytes").unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let destination = dir.path().join("sub").join("keep.7z");
+    let p = plan(1, vec![move_proposal("m", &source, &destination, true)]);
+    assert!(build_repair_transaction(&p).is_ok());
+}

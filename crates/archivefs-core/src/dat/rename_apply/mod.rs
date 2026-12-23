@@ -63,7 +63,7 @@ pub use exact_resume::{
 pub use executor::{
     ApplyError, ApplyExecution, ApplyOutcome, BuiltEntries, ChangedSource, HardConflictMode,
     SourceChangeReason, apply_transaction, build_transaction, build_transaction_entries,
-    is_approved,
+    build_transaction_reporting_kept, is_approved,
 };
 pub use history::{
     RECOVERY_HISTORY_STATE_FILE, RecoveryCleanupClassification, RecoveryHistoryState,

@@ -95,6 +95,7 @@ mod job_card;
 mod kept_cheat_files;
 mod known_discoveries_view;
 mod research_coverage;
+mod setup_target;
 mod untested_leads_view;
 // Placed on the cheats card by that page's own change (agreed with WIZZY).
 pub(crate) mod launch_readiness_summary;
@@ -3845,7 +3846,10 @@ impl App {
                                     notice.message.clone(),
                                     activity::Settled::Failed(error.clone()),
                                 );
-                                if !self.failure_stays_on_its_page(id) {
+                                if was_load_job && self.library_repair.takes_over_failure() {
+                                    // The repair card says it; only one message.
+                                    self.library_repair.keep_load_notice(notice);
+                                } else if !self.failure_stays_on_its_page(id) {
                                     self.notice = Some(notice);
                                 }
                             } else {
@@ -4070,6 +4074,7 @@ impl eframe::App for App {
         if std::mem::take(&mut self.pcsx2_controller.open_setup)
             | std::mem::take(&mut self.ps2_style.open_setup)
         {
+            setup_target::request(ui.ctx(), "PCSX2");
             self.go(Route::Section(Section::Emulators));
         }
         self.hold_exit_during_apt(ui.ctx());
