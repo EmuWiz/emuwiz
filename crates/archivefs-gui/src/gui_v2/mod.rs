@@ -684,6 +684,9 @@ pub(super) struct App {
     repair_confirm: bool,
     repair_job: Option<u64>,
     repair_history: Vec<DuplicateRepairRecord>,
+    /// The rename history has been read once: until then History shows
+    /// [`history_view::CHECKING_RENAME_HISTORY`] and offers no Undo.
+    repair_history_read: bool,
     undo_confirm: Option<usize>,
     undo_job: Option<duplicate_undo::DuplicateUndoJob>,
     undo_generation: u64,
@@ -890,6 +893,7 @@ impl App {
             repair_confirm: false,
             repair_job: None,
             repair_history: Vec::new(),
+            repair_history_read: false,
             undo_confirm: None,
             undo_job: None,
             undo_generation: 0,
@@ -987,8 +991,11 @@ impl App {
         app.environment_job = Some(environment_job);
         app.send(environment_job, Command::EnvironmentCheck);
         app.send(0, Command::Restore);
-        app.send(0, Command::LoadRepairHistory);
+        // The library first: reading the rename history looks at the folders
+        // it names, and the first games never wait for that. Until it has
+        // answered, History says so and offers no Undo.
         app.load(false);
+        app.send(0, Command::LoadRepairHistory);
         app
     }
     fn send(&mut self, id: u64, command: Command) -> bool {
@@ -3555,6 +3562,7 @@ impl App {
                                     evidence,
                                 } => {
                                     self.history_view.built_for = None;
+                                    self.repair_history_read = true;
                                     self.journal_evidence = evidence;
                                     self.repair_history = duplicates;
                                     self.playing_library_history = playing_libraries;

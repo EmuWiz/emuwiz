@@ -232,17 +232,19 @@ pub(super) fn live(path: &Path) -> Option<StartPage> {
     let database = Database::open_read_only(path).ok()?;
     let ids = database.library_first_page_ids(LIVE_READ).ok()?;
     let mut archives = database.load_library_archives_by_ids(&ids).ok()?;
-    // The old side of an applied rename is listed under its new name.
+    // The old side of a recorded rename is listed under its new name (no
+    // drive looked at; the whole list decides).
     let renamed: std::collections::HashSet<PathBuf> = path
         .parent()
         .map(|dir| {
-            archivefs_core::catalogue_supersession::applied_renames_from_journals(
+            archivefs_core::catalogue_supersession::applied_renames_recorded(
                 &dir.join(archivefs_core::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
             )
         })
         .unwrap_or_default()
-        .into_iter()
-        .map(|(old, _)| old)
+        .for_display()
+        .iter()
+        .map(|(old, _)| old.clone())
         .collect();
     archives.retain(|archive| !renamed.contains(&archive.absolute_path));
     // Sorted by the Library's own key (title, then id).
