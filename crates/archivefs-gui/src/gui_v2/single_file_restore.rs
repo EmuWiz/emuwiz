@@ -720,9 +720,24 @@ pub(super) fn begin_preview_into(
 /// Preview / Done / feedback for the record at `path`.
 pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
     let busy = app.saves_states.single_file.job.is_some();
-    // The history read runs beside the queue: while it reads (on a slow
-    // drive too), restoring or undoing could see the save as in use.
-    let reading = app.saves_states.snapshots.history_job.is_some();
+    // The history read runs beside the queue: while it reads, restoring or
+    // undoing could find the save in use. They wait for it a few seconds,
+    // never longer: a drive that does not answer never locks the way back.
+    let snapshots = &app.saves_states.snapshots;
+    let read_for = snapshots
+        .history_job
+        .and(snapshots.history_started)
+        .map(|started| started.elapsed());
+    let reading = read_for.is_some_and(|read_for| {
+        let left = super::save_snapshots::HISTORY_HOLDS_BUTTONS.saturating_sub(read_for);
+        if !left.is_zero() {
+            ui.ctx().request_repaint_after(left);
+        }
+        !left.is_zero()
+    });
+    if read_for.is_some() && !reading {
+        ui.weak("This save's history is still being read. Restore and Undo check the save themselves before changing anything.");
+    }
     if let Some((feedback_path, ok, message)) = &app.saves_states.single_file.feedback
         && feedback_path == path
     {

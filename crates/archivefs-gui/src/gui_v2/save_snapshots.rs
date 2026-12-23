@@ -137,6 +137,11 @@ pub(super) struct SnapshotReport {
         BTreeMap<PathBuf, Box<archivefs_core::save_snapshots::SaveRestoreReceipt>>,
 }
 
+/// How long Restore and Undo of a save wait for its history read. After
+/// that they are offered again: each checks the save itself before it
+/// changes anything, so a read that never ends never locks the way back.
+pub(super) const HISTORY_HOLDS_BUTTONS: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The drive check of the battery saves listed under the game only by their
 /// file name. Its own job, off the shared queue: a drive that never answers
 /// holds up nothing else on the page.
@@ -149,6 +154,9 @@ pub(super) struct UntiedState {
     /// ordinary drive). A save missing here has no answer (yet).
     pub(super) checked:
         BTreeMap<PathBuf, Option<archivefs_core::save_storage_guard::UnwatchableSave>>,
+    /// Why the last check for `for_key` failed: said on the page with
+    /// "Try again" (it is not asked again by itself).
+    pub(super) failed: Option<String>,
 }
 
 #[derive(Default)]
@@ -162,6 +170,9 @@ pub(super) struct SnapshotPanelState {
     pub(super) loaded_for: Option<(i64, u64)>,
     pub(super) report: Option<SnapshotReport>,
     pub(super) history_job: Option<u64>,
+    /// When the history read now running began: Restore and Undo wait for it
+    /// only [`HISTORY_HOLDS_BUTTONS`], never for a drive that does not answer.
+    pub(super) history_started: Option<std::time::Instant>,
     pub(super) create_job: Option<u64>,
     pub(super) feedback: Option<(bool, String)>,
 }
@@ -744,6 +755,7 @@ pub(super) fn ensure_untied(app: &mut App, game_id: i64, saves: Vec<(StateEmulat
     }
     untied.for_key = Some(key);
     untied.checked.clear();
+    untied.failed = None;
     untied.job = None;
     if !saves.is_empty() {
         app.start_untied_check(saves, key);
@@ -1148,7 +1160,21 @@ pub(super) fn show_untied(ui: &mut egui::Ui, app: &mut App, record: &PersistentS
         None if checking => {
             ui.weak("Checking this save\u{2026}");
         }
-        None => {}
+        None => {
+            if let Some(why) = panel.untied.failed.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!(
+                        "The drive this save is on could not be checked. Nothing was changed. {why}"
+                    ));
+                    if ui.button("Try again").clicked() {
+                        let untied = &mut app.saves_states.snapshots.untied;
+                        // Asked again on the next frame.
+                        untied.for_key = None;
+                        untied.failed = None;
+                    }
+                });
+            }
+        }
     }
 }
 /// A finished copy: kept for the page, and the line for Activity.

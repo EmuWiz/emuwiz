@@ -1680,6 +1680,7 @@ impl App {
             false,
         );
         self.saves_states.snapshots.history_job = Some(id);
+        self.saves_states.snapshots.history_started = Some(std::time::Instant::now());
         if !self.send(
             id,
             Command::SaveSnapshotHistory {
@@ -3822,7 +3823,9 @@ impl App {
                             // result is kept; it is asked again once another game
                             // was opened (at once could repeat a failure every frame).
                             if self.saves_states.snapshots.untied.job == Some(id) {
-                                self.saves_states.snapshots.untied.job = None;
+                                let untied = &mut self.saves_states.snapshots.untied;
+                                untied.job = None;
+                                untied.failed = Some(error.clone());
                             }
                             if self.saves_states.card_restore.job == Some(id) {
                                 card_restore::job_failed(self, &error);
