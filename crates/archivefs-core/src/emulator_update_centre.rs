@@ -117,6 +117,94 @@ fn download_page(emulator: InventoryEmulator) -> Option<&'static str> {
     emulator_download_spec(&emulator.label().to_ascii_lowercase()).map(|spec| spec.project_url)
 }
 
+/// Folders another program looks after: a program there is not taken over silently.
+const MANAGED_BY_OTHERS: [(&str, &str); 4] = [
+    ("appimagelauncher", "AppImageLauncher"),
+    ("appimagekit", "AppImageLauncher"),
+    ("gearlever", "Gear Lever"),
+    (
+        "/.local/share/applications/appimages",
+        "an AppImage manager",
+    ),
+];
+
+/// The real file an installation's executable stands for: a link is followed
+/// (the link itself stays), anything else is the path itself.
+#[must_use]
+pub fn real_executable(path: &std::path::Path) -> std::path::PathBuf {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Why this exact file cannot be exchanged by EmuWiz, in plain words, or `None`.
+/// A file that does not exist is left to the other checks.
+#[must_use]
+pub fn file_blocker(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let real = real_executable(path);
+    let Ok(meta) = std::fs::symlink_metadata(&real) else {
+        return None;
+    };
+    if !meta.is_file() {
+        return Some(format!(
+            "{} is not a plain file (or its link leads somewhere else), so EmuWiz will not replace it.",
+            real.display()
+        ));
+    }
+    let lower = real.to_string_lossy().to_ascii_lowercase();
+    if let Some((_, who)) = MANAGED_BY_OTHERS
+        .iter()
+        .find(|(key, _)| lower.contains(key))
+    {
+        return Some(format!(
+            "{who} looks after this file, so EmuWiz does not replace it behind its back. Update it there, or tell EmuWiz to use a copy of its own."
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Some("This file belongs to another user, so EmuWiz will not replace it.".into());
+    }
+    let Some(parent) = real.parent() else {
+        return None;
+    };
+    let writable = std::ffi::CString::new(parent.as_os_str().as_bytes()).is_ok_and(|c| {
+        // SAFETY: c is a valid NUL-terminated path.
+        unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+    });
+    if !writable {
+        return Some(format!(
+            "The folder {} is not writable for you, so the new version cannot be put beside the old one.",
+            parent.display()
+        ));
+    }
+    if let Ok(c) = std::ffi::CString::new(parent.as_os_str().as_bytes()) {
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: c is valid and st is a writable statvfs.
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0 {
+            let free = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
+            if free < meta.len().saturating_mul(2) {
+                return Some(format!(
+                    "There is not room for both versions in {}; free some space first.",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// The one decision: why EmuWiz cannot update this installation itself, or
+/// `None` when it can. The Update Centre row and the update plan both use this.
+#[must_use]
+pub fn update_blocker(installation: &EmulatorInstallation) -> Option<String> {
+    auto_unavailable_reason(installation).or_else(|| file_blocker(&installation.executable_path))
+}
+
 /// Why EmuWiz cannot update this installation itself, or `None` when it can.
 #[must_use]
 pub fn auto_unavailable_reason(installation: &EmulatorInstallation) -> Option<String> {
@@ -169,7 +257,7 @@ pub fn auto_unavailable_reason(installation: &EmulatorInstallation) -> Option<St
 #[must_use]
 pub fn row_for(installation: &EmulatorInstallation, result: UpdateResult) -> UpdateCentreRow {
     let method = InstallMethod::of(installation);
-    let reason = auto_unavailable_reason(installation);
+    let reason = update_blocker(installation);
     let manual = reason.as_ref().and_then(|_| {
         let url = download_page(installation.emulator)?;
         Some(ManualDownload {

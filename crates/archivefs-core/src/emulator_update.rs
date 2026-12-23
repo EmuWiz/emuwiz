@@ -453,6 +453,21 @@ pub fn plan_staged_update(
     artifact: UpdateArtifact,
     quiescence: QuiescenceEvidence,
 ) -> UpdateExecutionPlan {
+    // A link is followed: the real file is replaced and the link stays, so
+    // shortcuts and the chosen emulator keep working.
+    let real = crate::emulator_update_centre::real_executable(&installation.executable_path);
+    let followed;
+    let installation = if real != installation.executable_path {
+        let mut item = installation.clone();
+        if let Some(parent) = real.parent() {
+            item.installation_root = parent.to_path_buf();
+        }
+        item.executable_path = real;
+        followed = item;
+        &followed
+    } else {
+        installation
+    };
     let installed_version = installation.version.clone().unwrap_or_default();
     let verification = if artifact.sha256.is_some() {
         UpdateVerificationLevel::Sha256
@@ -474,10 +489,10 @@ pub fn plan_staged_update(
     } else if !matches!(
         installation.installation_type,
         InstallationType::AppImage | InstallationType::Portable | InstallationType::Managed
-    ) || installation.update_capability != UpdateCapability::PortableManaged
+    ) || crate::emulator_update_centre::update_blocker(installation).is_some()
     {
-        // Unsupported for either reason: the install kind cannot be updated
-        // in place, or this installation is not the portable/managed one.
+        // The same decision the Update Centre row shows: one function, so the
+        // page never offers what the plan refuses.
         UpdateExecutionEligibility::UnsupportedInstallType
     } else if installation.version.is_none() {
         UpdateExecutionEligibility::VersionUnknown
@@ -2810,6 +2825,119 @@ mod tests {
         item.installation_root = root.to_path_buf();
         item.update_capability = UpdateCapability::PortableManaged;
         item
+    }
+
+    fn existing_appimage(root: &Path, name: &str) -> EmulatorInstallation {
+        let mut item = executable_install(root);
+        let path = root.join(name);
+        fs::rename(&item.executable_path, &path).unwrap();
+        item.executable_path = path;
+        item.installation_type = InstallationType::AppImage;
+        item.update_capability = UpdateCapability::UpstreamRelease;
+        item.emulator = InventoryEmulator::Cemu;
+        item
+    }
+
+    fn plan_for(item: &EmulatorInstallation) -> UpdateExecutionPlan {
+        plan_staged_update(
+            item,
+            &update_result(item),
+            artifact(NEW),
+            QuiescenceEvidence::Stopped,
+        )
+    }
+
+    #[test]
+    fn an_appimage_the_person_already_had_is_updatable_at_its_own_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let item = existing_appimage(dir.path(), "Cemu-2.5-x86_64.AppImage");
+        let plan = plan_for(&item);
+        assert_eq!(plan.eligibility, UpdateExecutionEligibility::Ready);
+        assert_eq!(plan.target_path, item.executable_path);
+        assert!(crate::emulator_update_centre::update_blocker(&item).is_none());
+    }
+
+    #[test]
+    fn a_link_to_an_appimage_replaces_the_target_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("apps");
+        fs::create_dir(&real_dir).unwrap();
+        let mut item = existing_appimage(&real_dir, "Cemu.AppImage");
+        let link = dir.path().join("cemu");
+        std::os::unix::fs::symlink(&item.executable_path, &link).unwrap();
+        let real = fs::canonicalize(&item.executable_path).unwrap();
+        item.executable_path = link.clone();
+        let plan = plan_for(&item);
+        assert_eq!(plan.eligibility, UpdateExecutionEligibility::Ready);
+        assert_eq!(plan.target_path, real);
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn an_appimage_another_program_looks_after_is_not_taken_over_and_says_who() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed = dir.path().join("AppImageLauncher");
+        fs::create_dir(&managed).unwrap();
+        let item = existing_appimage(&managed, "Cemu.AppImage");
+        let plan = plan_for(&item);
+        assert_eq!(
+            plan.eligibility,
+            UpdateExecutionEligibility::UnsupportedInstallType
+        );
+        let why = crate::emulator_update_centre::update_blocker(&item).unwrap();
+        assert!(why.contains("AppImageLauncher"), "{why}");
+    }
+
+    #[test]
+    fn the_update_row_and_the_update_plan_always_agree() {
+        use InventoryEmulator as E;
+        let all = [
+            E::Mame,
+            E::Dolphin,
+            E::Rpcs3,
+            E::Pcsx2,
+            E::Ppsspp,
+            E::DuckStation,
+            E::Xemu,
+            E::ShadPs4,
+            E::Flycast,
+            E::Stella,
+            E::Hatari,
+            E::FsUae,
+            E::Azahar,
+            E::Vice,
+            E::Atari800,
+            E::ScummVm,
+            E::DosBox,
+            E::Caprice32,
+            E::Beebjit,
+            E::Cemu,
+            E::Amiberry,
+            E::Mesen,
+            E::Mgba,
+            E::Vita3k,
+            E::Xenia,
+            E::Eden,
+            E::Rmg,
+            E::MelonDs,
+        ];
+        for emulator in all {
+            for kind in [InstallationType::AppImage, InstallationType::Portable] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut item = existing_appimage(dir.path(), "x.AppImage");
+                item.emulator = emulator;
+                item.installation_type = kind;
+                let row_offers = crate::emulator_update_centre::update_blocker(&item).is_none();
+                let plan_allows = plan_for(&item).eligibility
+                    != UpdateExecutionEligibility::UnsupportedInstallType;
+                assert_eq!(row_offers, plan_allows, "{emulator:?} {kind:?}");
+            }
+        }
     }
 
     fn update_result(install: &EmulatorInstallation) -> UpdateResult {
