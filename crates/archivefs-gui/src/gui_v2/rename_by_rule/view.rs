@@ -604,6 +604,10 @@ fn confirm_rename(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions:
             "Their saves, artwork, manuals and lists follow the new names. You can Undo afterwards.",
         );
         let (label, may_rename) = permissions::show_check(ui, state, &files);
+        let may_rename = may_rename && !state.library_loading;
+        if state.library_loading {
+            ui.label(crate::gui_v2::library::APPLY_AFTER_LOADING);
+        }
         ui.horizontal(|ui| {
             let yes = ui
                 .add_enabled_ui(may_rename, |ui| neon::primary_button(ui, None, &label).clicked())
