@@ -3024,3 +3024,7 @@ pub fn recheck_game(
     };
     Ok(GameRecheck { plan, report })
 }
+
+#[cfg(test)]
+#[path = "reaudit_settle_tests.rs"]
+mod settle_tests;
