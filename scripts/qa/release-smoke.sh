@@ -47,9 +47,9 @@ validate_isolated_path() {
         return 1
     }
     case "$path" in
-        /home/davedap/.config|/home/davedap/.config/*|\
-        /home/davedap/.local/share|/home/davedap/.local/share/*|\
-        /home/davedap/.cache|/home/davedap/.cache/*)
+        "$HOME/.config"|"$HOME/.config"/*|\
+        "$HOME/.local/share"|"$HOME/.local/share"/*|\
+        "$HOME/.cache"|"$HOME/.cache"/*)
             echo "$label resolves to a real EmuWiz path: $path" >&2
             return 1
             ;;
@@ -61,10 +61,10 @@ external_snapshot() {
     : > "$output"
     local path
     for path in \
-        /home/davedap/.config \
-        /home/davedap/.local/share \
-        /home/davedap/.cache \
-        /home/davedap/.local/state; do
+        "$HOME/.config" \
+        "$HOME/.local/share" \
+        "$HOME/.cache" \
+        "$HOME/.local/state"; do
         if [[ -d "$path" ]]; then
             # These roots may contain unrelated large installations.  A
             # bounded inventory catches accidental top-level config/data,
@@ -202,7 +202,7 @@ self_test() {
         return 1
     fi
     echo "[self-test] unsafe path refusal"
-    if validate_isolated_path unsafe /home/davedap/.config 2>/dev/null; then
+    if validate_isolated_path unsafe "$HOME/.config" 2>/dev/null; then
         echo "self-test failed: unsafe path accepted" >&2
         return 1
     fi

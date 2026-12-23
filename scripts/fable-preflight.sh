@@ -4,12 +4,12 @@
 # the real library, touches RetroArch config, or performs network access.
 set -euo pipefail
 
-EXPECTED_DIR="/home/davedap/archivefs-fable"
+EXPECTED_DIR="${HOME}/archivefs-fable"
 EXPECTED_BRANCH="fable-archivefs-integration"
 EXPECTED_BASE_COMMIT="fd0b4b143d64d9f8d681054eb60e8b4b8a41edd6"
 PROTECTED_PATHS=(
-    "/home/davedap/archivefs"
-    "/home/davedap/archivefs-codex"
+    "${HOME}/archivefs"
+    "${HOME}/archivefs-codex"
 )
 
 pass_count=0

@@ -8,9 +8,9 @@ the legacy GUI and must not land on main before visual/user review.
 Build from the GUI-v2 worktree:
 
 ```sh
-CARGO_TARGET_DIR=/home/davedap/.cache/emuwiz-cargo-target CARGO_INCREMENTAL=0 \
+CARGO_TARGET_DIR=/home/user/.cache/emuwiz-cargo-target CARGO_INCREMENTAL=0 \
   cargo build --release -p archivefs-gui --bin emuwiz-v2
-/home/davedap/.cache/emuwiz-cargo-target/release/emuwiz-v2
+/home/user/.cache/emuwiz-cargo-target/release/emuwiz-v2
 ```
 
 Run the second command in a terminal in the desktop session being tested. Do not
@@ -154,7 +154,7 @@ network time. V2's decode/resize fields measure its delivered-thumbnail stages.
 Read-only real-library measurement (does not open a GUI or fetch pictures):
 
 ```sh
-/home/davedap/.cache/emuwiz-cargo-target/release/emuwiz-v2 --measure-library
+/home/user/.cache/emuwiz-cargo-target/release/emuwiz-v2 --measure-library
 ```
 
 Initial debug measurements on this host, not release promises:

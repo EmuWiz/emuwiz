@@ -100,7 +100,7 @@ The regression fixture is a 13-byte valid shared TZX/CDT containing only a pause
 has no machine or game evidence. Core analysis, discovery wording, and GUI analysis with
 no hint / CPC hint / Spectrum hint must all preserve that distinction. Pre-fix execution
 and final bounded regression results are retained in the external audit ledger:
-`/home/davedap/emuwiz-audit-ledger/2026-10-18-tape-identity/`.
+`/home/user/emuwiz-audit-ledger/2026-10-18-tape-identity/`.
 
 Validation also exercises retained tape parser tests, tape topology/equivalence/filename
 boundaries, filename-only DAT refusal, neutral CDT discovery and native Blue tape routing.
