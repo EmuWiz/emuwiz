@@ -1646,13 +1646,14 @@ impl App {
         // Finding the save locations, reading the person's remembered game
         // choices and matching states by file name all happen in the worker
         // (review of #780: no filesystem work on this thread).
+        let library_stamp = self.saves_states.library_number(&self.library);
         if !self.send(
             id,
             Command::PersistentStateInventory {
                 roots: Vec::new(),
                 snes9x_keys: saves_states::verified_cartridge_keys(&self.library.games),
                 queued_at: std::time::Instant::now(),
-                library_stamp: self.saves_states.library_number(&self.library),
+                library_stamp,
                 games: saves_states::name_candidates(&self.library.games),
                 titles: self
                     .library
