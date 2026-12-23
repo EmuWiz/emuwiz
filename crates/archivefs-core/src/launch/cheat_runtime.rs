@@ -2224,9 +2224,8 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
                     return;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.receipt.note(
-                        "The last step ended without an answer; the files are kept.".to_string(),
-                    );
+                    self.receipt
+                        .note("The last step ended without an answer; the files are kept.");
                     self.receipt.cleanup = CleanupOutcome::DeferredEmulatorRunning;
                     self.after_exit_answer = None;
                     return;
