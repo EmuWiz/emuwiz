@@ -37,7 +37,7 @@ fn page_text(workflows: &mut NativeWorkflows) -> String {
 fn collect(shape: &egui::Shape, text: &mut String) {
     match shape {
         egui::Shape::Text(shape) => {
-            text.push_str(&shape.galley.text());
+            text.push_str(shape.galley.text());
             text.push('\n');
         }
         egui::Shape::Vec(shapes) => shapes.iter().for_each(|inner| collect(inner, text)),
