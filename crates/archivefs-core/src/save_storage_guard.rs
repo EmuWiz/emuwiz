@@ -200,8 +200,21 @@ fn why_not_copyable(path: &Path) -> Option<&'static str> {
     }
 }
 
+thread_local! {
+    static STORAGE_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// For tests of the pages (any crate): how many times this thread has looked
+/// at a save's storage here, so a test can show a save on a drive that does
+/// not answer was not looked at.
+#[doc(hidden)]
+pub fn storage_looks_on_this_thread_for_tests() -> usize {
+    STORAGE_LOOKS.with(std::cell::Cell::get)
+}
+
 /// The save, or for a save that does not exist yet its folder.
 fn present_target(save_path: &Path) -> Option<PathBuf> {
+    STORAGE_LOOKS.with(|looks| looks.set(looks.get() + 1));
     if fs::symlink_metadata(save_path).is_ok() {
         return Some(save_path.to_path_buf());
     }

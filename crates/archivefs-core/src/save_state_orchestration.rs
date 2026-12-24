@@ -76,13 +76,20 @@ fn inventory_profiles(
             // A custom `[MemoryCards] Directory` that the shared folder rules
             // refuse is reported, never replaced by a silent scan of the
             // default folder DuckStation is not using.
-            if let Err(refusal) = crate::patch_manager::resolve_duckstation_memory_cards_folder(
+            let resolved = crate::patch_manager::resolve_duckstation_memory_cards_folder(
                 &profile.configuration_path,
-            ) && !matches!(
-                &refusal,
-                crate::patch_manager::DuckStationNativeRefusal::UnsafeCustomFolder { reason, .. }
+            );
+            let custom_silent = matches!(
+                &resolved,
+                Err(crate::patch_manager::DuckStationNativeRefusal::UnsafeCustomFolder { reason, .. })
                     if reason == crate::patch_manager::duckstation_native::FOLDER_NOT_ANSWERING
-            ) {
+            );
+            if custom_silent {
+                // The custom folder's drive did not answer: it is noted
+                // there (its cards kept, marked). The default folder is not
+                // scanned instead, or old cards there would look current
+                // (review).
+            } else if let Err(refusal) = resolved {
                 unavailable.push(UnavailableStateRoot {
                     emulator: StateEmulator::DuckStation,
                     profile: Some(profile.profile_id.clone()),

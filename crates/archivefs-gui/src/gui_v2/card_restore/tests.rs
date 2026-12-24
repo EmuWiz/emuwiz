@@ -552,7 +552,35 @@ fn a_card_on_a_silent_drive_is_not_opened_for_its_history() {
     let world = World::new();
     world.snapshot();
     archivefs_core::bounded_paths::pretend_not_answering_for_tests(&world.card);
+    let looks_before = archivefs_core::save_storage_guard::storage_looks_on_this_thread_for_tests();
     let history = load_card_history(&world.snapshots, &world.location, &CLOSED);
     assert_eq!(history.snapshots.len(), 1, "snapshots still listed");
     assert_eq!(history.emulator_use, Some(EmulatorUseStatus::Unknown));
+    assert!(history.not_answering);
+    // Review A0: no second look at the card's storage either.
+    assert_eq!(
+        archivefs_core::save_storage_guard::storage_looks_on_this_thread_for_tests(),
+        looks_before,
+        "the card's storage was looked at"
+    );
+}
+
+/// Review A0b: preparing a restore reads the live card; on a drive that
+/// does not answer it is refused before anything is read.
+#[test]
+fn preparing_a_restore_from_a_card_on_a_silent_drive_is_refused() {
+    let world = World::new();
+    let snapshot = world.snapshot();
+    archivefs_core::bounded_paths::pretend_not_answering_for_tests(&world.card);
+    let outcome = run(Job::Prepare {
+        snapshot: Box::new(snapshot),
+        location: world.location.clone(),
+        raw_name: b"BASLUS-00000".to_vec(),
+        dirs: world.dirs.clone(),
+    });
+    let Outcome::Prepared { result, .. } = outcome else {
+        panic!("not a prepare outcome");
+    };
+    let error = result.err().expect("refused");
+    assert!(error.contains("answer"), "{error}");
 }

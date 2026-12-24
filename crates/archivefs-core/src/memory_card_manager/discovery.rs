@@ -32,6 +32,10 @@ pub struct CardSearch {
     pub seen: Vec<super::seen_cards::SeenCard>,
 }
 
+/// The name the search for GameCube cards and N64 paks is given up under
+/// (see [`crate::bounded_paths::PathGate::jobs_not_answering`]).
+pub const SEEN_CARDS_JOB: &str = "GameCube cards and N64 paks";
+
 const PS1_CARD: u64 = ps1_memcard::CAPACITY as u64;
 
 /// Roots that make the persistent-state inventory (Save Centre) list the very
@@ -566,7 +570,14 @@ pub fn find_configured_cards() -> CardSearch {
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
                 .unwrap_or_else(|| home.join(".local/share"));
-            super::seen_cards::find_seen_cards(&home, &data)
+            // Backstop (review A1): a look inside that was missed gives up
+            // only this part, named; the page keeps the cards seen before.
+            match crate::bounded_paths::bounded_job(SEEN_CARDS_JOB, move || {
+                super::seen_cards::find_seen_cards(&home, &data)
+            }) {
+                crate::bounded_paths::Looked::Answered(seen) => seen,
+                crate::bounded_paths::Looked::NotAnswering => Vec::new(),
+            }
         })
         .unwrap_or_default();
     part("cards seen before", cards.len());

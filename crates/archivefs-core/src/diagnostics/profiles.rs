@@ -1563,12 +1563,16 @@ impl DiscoveredProfiles {
         });
         // The standard profile folder is added when Xenia has made it; with
         // no folder at all there is nothing to discover.
-        let xenia_roots = XeniaProfileDiscoveryRoots {
-            explicit_configuration_roots: explicit_xenia_roots,
-            chosen_executable: overrides.xenia_executable.clone(),
-        }
-        .with_standard_profile(crate::patch_manager::xenia_data_home_from_environment().as_deref());
+        let xenia_chosen = overrides.xenia_executable.clone();
         let xenia = match crate::bounded_paths::bounded_job("Xenia", move || {
+            // Looking for the standard folder is part of the job (review).
+            let xenia_roots = XeniaProfileDiscoveryRoots {
+                explicit_configuration_roots: explicit_xenia_roots,
+                chosen_executable: xenia_chosen,
+            }
+            .with_standard_profile(
+                crate::patch_manager::xenia_data_home_from_environment().as_deref(),
+            );
             (!xenia_roots.explicit_configuration_roots.is_empty())
                 .then(|| discover_xenia_profiles(&xenia_roots))
         }) {
