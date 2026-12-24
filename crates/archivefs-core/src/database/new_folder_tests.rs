@@ -209,15 +209,23 @@ fn without_a_complete_search_or_on_another_drive_nothing_is_marked_missing() {
     f.scan("games");
     assert_eq!(counts(&f), (2, 0));
 
-    // Switched off: its games stay listed. On again, only a new search counts.
+    // Switched off: its games stay listed.
     fs::rename(&copy, &kept).unwrap();
-    for on in [false, true] {
+    let switch = |on| {
         crate::set_source_folder_enabled_at(&f.config, &f.database, &games, on).unwrap();
-        assert!(unlist(&f, &copy).is_err(), "{on}");
-        assert_eq!(counts(&f), (2, 0));
-    }
+    };
+    switch(false);
+    assert!(unlist(&f, &copy).is_err());
+    assert_eq!(counts(&f), (2, 0));
+    // On again, the folder is searched at once: that search has already taken
+    // the copy off, and nothing is left to do here.
+    switch(true);
+    assert_eq!(counts(&f), (1, 1));
+    assert_eq!(unlist(&f, &copy).unwrap(), 0);
+    assert_eq!(counts(&f), (1, 1));
     fs::rename(&kept, &copy).unwrap();
     f.scan("games");
+    assert_eq!(counts(&f), (2, 0));
 
     // The drive is away, or another one answers at the same place.
     fs::rename(&games, f.root.join("first drive")).unwrap();
