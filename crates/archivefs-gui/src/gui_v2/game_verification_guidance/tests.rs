@@ -1241,6 +1241,34 @@ fn the_card_never_says_needs_setup_for_a_game_with_no_system() {
     }
 }
 
+#[test]
+fn a_known_bad_dump_shows_the_evidence_and_never_asks_for_another_check() {
+    let mut f = fixture("PS1", "cue");
+    f.game.dat_state = Some(LibraryDatState::KnownBadDump);
+    let result = explain(
+        &f.game,
+        true,
+        true,
+        1,
+        DatProvenanceFreshness::Unknown,
+        Ok(&f.catalogues),
+        None,
+    );
+    assert_eq!(
+        result.reason,
+        archivefs_core::dat::title_choice::KNOWN_BAD_DUMP
+    );
+    assert_eq!(
+        result.explanation,
+        archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE
+    );
+    assert_eq!(result.action, Action::Review);
+    assert_eq!(
+        result.action.route(&f.game),
+        super::super::routes::Route::ReviewIdentity(1)
+    );
+}
+
 /// A count from before the last check must not say "Not checked yet" over its
 /// answer, and the likely other version stands below the card with one button.
 /// Once a catalogue was added or updated, the check is that button again.

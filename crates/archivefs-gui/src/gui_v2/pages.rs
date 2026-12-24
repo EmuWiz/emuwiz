@@ -387,7 +387,16 @@ impl App {
                 let running = self.activity.running();
                 let queued = self.activity.queued();
                 if running == 0 && queued == 0 {
-                    ui.label("Ready · browsing does not change your game files");
+                    let note = self
+                        .native_workflows
+                        .as_ref()
+                        .and_then(|workflows| workflows.cancelled_note());
+                    if let Some(note) = note {
+                        ui.label(note);
+                        context.request_repaint_after(std::time::Duration::from_secs(31));
+                    } else {
+                        ui.label("Ready · browsing does not change your game files");
+                    }
                 } else {
                     if running > 0 {
                         super::busy_symbol::show(ui);
@@ -1006,9 +1015,36 @@ impl App {
 
     fn saves_states(&mut self, ui: &mut egui::Ui, game_id: Option<i64>) {
         self.vmu_entry(ui);
-        let library = std::sync::Arc::as_ptr(&self.library) as usize;
-        if !self.saves_states.loading
-            && (self.saves_states.inventory.is_none()
+        let library = self.library_number;
+        self.saves_states.take_kept_check(&self.library.games);
+        // The kept list's game names, once for each library (it may arrive
+        // before the library has loaded; then it had no games to name).
+        if self.saves_states.kept_from.is_some()
+            && self.library_ready_for_saves()
+            && self.saves_states.kept_rows_for != Some(library)
+            && let Some(inventory) = &self.saves_states.inventory
+        {
+            self.saves_states.row_games =
+                super::save_centre_rows::confirmed_games(&inventory.records, &self.library.games);
+            self.saves_states.kept_rows_for = Some(library);
+        }
+        // Another library arrived while a check runs: that check stops early
+        // and the next frame starts one for the new library.
+        if self.saves_states.loading
+            && self
+                .saves_states
+                .matched_library
+                .is_some_and(|seen| seen != library)
+        {
+            self.saves_states.supersede_running_check();
+        }
+        // Names need the game list: a check before it has loaded matched
+        // nothing and was done again at once (cold start, 2026-12-23).
+        if self.library_ready_for_saves()
+            && !self.saves_states.loading
+            && ((self.saves_states.inventory.is_none() && self.saves_states.error.is_none())
+                || (self.saves_states.kept_from.is_some() && self.saves_states.error.is_none())
+                || self.saves_states.wants_recheck()
                 || self
                     .saves_states
                     .matched_library

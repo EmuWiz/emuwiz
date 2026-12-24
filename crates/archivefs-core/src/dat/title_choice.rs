@@ -244,7 +244,27 @@ pub fn no_choice_kind(identity: &PersistedLibraryDatIdentity) -> Option<NoChoice
     let DatVerificationState::Conflicting { detail } = &identity.verification_state else {
         return None;
     };
-    Some(if detail.contains(super::audit::UNVERIFIABLE_MARK) {
+    Some(no_choice_kind_of_detail(detail))
+}
+
+/// The one word for the state "the catalogue knows this exact file, but only
+/// as a bad dump", shown in the Library, on the game's page and by Mr Wizzy.
+pub const KNOWN_BAD_DUMP: &str = "Known bad dump";
+
+/// The sentence that goes with [`KNOWN_BAD_DUMP`].
+pub const KNOWN_BAD_DUMP_SENTENCE: &str = "The catalogue knows this exact file, but lists it as a bad dump, so EmuWiz does not mark it as verified. You can still play it.";
+
+/// Whether a saved disagreement (its detail text) is that state.
+#[must_use]
+pub fn is_known_bad_dump(detail: &str) -> bool {
+    no_choice_kind_of_detail(detail) == NoChoiceKind::BadDump
+}
+
+/// [`no_choice_kind`] from the saved detail alone, for views that hold only
+/// that (the decision is made here and nowhere else).
+#[must_use]
+pub fn no_choice_kind_of_detail(detail: &str) -> NoChoiceKind {
+    if detail.contains(super::audit::UNVERIFIABLE_MARK) {
         // Each matched record ends with its own status label, from the
         // catalogue's `status` field (never from the name).
         let bad = format!("({})", super::audit::DumpStatus::BadDump.label());
@@ -260,7 +280,7 @@ pub fn no_choice_kind(identity: &PersistedLibraryDatIdentity) -> Option<NoChoice
         NoChoiceKind::PartOfDisc
     } else {
         NoChoiceKind::Other
-    })
+    }
 }
 
 /// Said when a MAME software list has several entries for one file.
@@ -279,7 +299,7 @@ pub fn no_choice_sentence(identity: &PersistedLibraryDatIdentity) -> Option<Stri
         return Some(SEVERAL_SHORT_CODES.into());
     }
     Some(match no_choice_kind(identity)? {
-        NoChoiceKind::BadDump => "The catalogue knows this exact file, but lists it as a bad dump, so EmuWiz does not mark it as verified. You can still play it.".to_string(),
+        NoChoiceKind::BadDump => KNOWN_BAD_DUMP_SENTENCE.to_string(),
         NoChoiceKind::NoDump => "The catalogue lists this file only as a placeholder: it has no good dump to compare with, so EmuWiz does not mark it as verified. You can still play it.".to_string(),
         NoChoiceKind::PartOfDisc => "Only the first track matches the disc in the catalogue; the others differ, so the disc is not verified. It may be another version of the game or an incomplete copy.".to_string(),
         NoChoiceKind::Other => match &identity.verification_state {

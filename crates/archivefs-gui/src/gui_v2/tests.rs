@@ -13973,6 +13973,37 @@ fn the_cheats_centre_renders_at_every_size_and_scale_without_clipping_panics() {
     }
 }
 
+/// The Save Centre follows the window's library number: a replacement
+/// (a scan, a rename: the same games) is checked again and its member names
+/// read again; the same load completing its first rows is not, so the save
+/// folders are read once per load (PANTHEON A, 2026-12-23).
+#[test]
+fn the_save_centre_checks_a_new_library_again_but_not_the_completed_first_rows() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.replace_library(Arc::new(Library::default()));
+    let first = app.library_number;
+    app.saves_states.matched_library = Some(first);
+    // First rows completed in place: same number.
+    app.first_rows_completed(Arc::new(Library::default()));
+    assert_eq!(app.library_number, first);
+    assert_eq!(app.saves_states.matched_library, Some(app.library_number));
+    // A partial first page (games still arriving) does not start a check.
+    app.loaded = true;
+    assert!(app.library_ready_for_saves());
+    app.first_rows_completed(Arc::new(Library {
+        arriving: true,
+        ..Library::default()
+    }));
+    assert!(
+        !app.library_ready_for_saves(),
+        "not before every row is known"
+    );
+    // A rescan or rename brings another library: another number.
+    app.replace_library(Arc::new(Library::default()));
+    assert_ne!(app.saves_states.matched_library, Some(app.library_number));
+}
+
 /// At 1280x720 the readiness choices and Big Picture are two separate
 /// buttons with a real gap between the FRAMES (not just between the texts).
 #[test]

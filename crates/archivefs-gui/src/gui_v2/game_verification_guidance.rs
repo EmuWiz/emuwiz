@@ -763,6 +763,14 @@ pub(super) fn explain(
             "An earlier check found this file in none of the catalogues it asked. This does not prove the file is corrupt. Since then the file or a catalogue changed, or there is a catalogue it was not compared with, so checking it again can find it now.",
             Action::Recheck,
         ),
+        // The catalogue already knows this exact file, and only as a bad dump:
+        // another check would find the same, so the person is shown the
+        // evidence, never sent to check again.
+        Some(LibraryDatState::KnownBadDump) => guidance(
+            archivefs_core::dat::title_choice::KNOWN_BAD_DUMP,
+            archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE,
+            Action::Review,
+        ),
         Some(
             LibraryDatState::Verified | LibraryDatState::Probable | LibraryDatState::Ambiguous,
         ) => guidance(

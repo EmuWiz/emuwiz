@@ -287,3 +287,30 @@ fn the_same_title_more_than_once_is_said_only_for_exactly_one_distinct_title() {
     let bad = conflicting("sizes differ");
     assert!(!is_one_title_listed_again(&bad));
 }
+
+#[test]
+fn a_known_bad_dump_has_one_word_and_one_sentence_and_only_for_that_state() {
+    let bad = conflicting(&format!(
+        "matched only records {} (baddump)",
+        crate::dat::audit::UNVERIFIABLE_MARK
+    ));
+    let DatVerificationState::Conflicting { detail } = &bad.verification_state else {
+        panic!("a disagreement");
+    };
+    assert!(is_known_bad_dump(detail));
+    assert_eq!(
+        no_choice_sentence(&bad).as_deref(),
+        Some(KNOWN_BAD_DUMP_SENTENCE)
+    );
+    assert_eq!(KNOWN_BAD_DUMP, "Known bad dump");
+    // A placeholder-only, part-of-disc and other disagreement are not it.
+    let no = format!(
+        "matched only records {} (nodump)",
+        crate::dat::audit::UNVERIFIABLE_MARK
+    );
+    assert!(!is_known_bad_dump(&no));
+    assert!(!is_known_bad_dump(
+        crate::dat::chd_track_audit::FIRST_TRACK_ONLY
+    ));
+    assert!(!is_known_bad_dump("sizes differ"));
+}
