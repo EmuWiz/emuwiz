@@ -532,7 +532,9 @@ impl KnownView {
     }
 
     /// The game whose "Open in Cheats" was pressed on the Museum page, once.
-    pub(super) fn take_open_cheats(&mut self) -> Option<(i64, bool)> {
+    pub(super) fn take_open_cheats(
+        &mut self,
+    ) -> Option<(i64, super::untested_leads_view::Destination)> {
         self.leads.take_open_cheats()
     }
 
