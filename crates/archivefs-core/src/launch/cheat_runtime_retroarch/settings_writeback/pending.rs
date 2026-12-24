@@ -417,6 +417,36 @@ pub struct WaitingItem {
 }
 
 impl WaitingItem {
+    /// The reason without the system's own error text: a refused write is
+    /// said in plain words (the error text is [`Self::technical`]).
+    fn plain_reason(&self) -> Option<String> {
+        let reason = self.reason.as_deref()?;
+        let Some(start) = reason.find(" (") else {
+            return Some(reason.to_string());
+        };
+        if !reason.starts_with("your settings file could not be written") {
+            return Some(reason.to_string());
+        }
+        let technical = &reason[start..];
+        Some(
+            if technical.contains("Permission denied") || technical.contains("Read-only") {
+                "your settings file or its folder is write-protected. EmuWiz tries again by itself"
+                    .to_string()
+            } else {
+                "your settings file could not be written. EmuWiz tries again by itself".to_string()
+            },
+        )
+    }
+
+    /// The system's own words for why it still waits, for details only.
+    #[must_use]
+    pub fn technical(&self) -> String {
+        match (&self.reason, self.plain_reason()) {
+            (Some(reason), Some(plain)) if *reason != plain => reason.clone(),
+            _ => String::new(),
+        }
+    }
+
     /// What the player is told.
     #[must_use]
     pub fn words(&self) -> String {
@@ -424,9 +454,8 @@ impl WaitingItem {
             WaitingState::Waiting => format!(
                 "Settings from {} are waiting to be saved: {}.",
                 self.game,
-                self.reason
-                    .as_deref()
-                    .unwrap_or("EmuWiz saves them once RetroArch has closed")
+                self.plain_reason()
+                    .unwrap_or_else(|| "EmuWiz saves them once RetroArch has closed".into())
             ),
             WaitingState::Saved => format!("Settings from {} were saved.", self.game),
             WaitingState::NothingChanged => {
@@ -445,6 +474,27 @@ impl WaitingItem {
             ),
         }
     }
+}
+
+/// After a recovered save (the launch's own EmuWiz was gone): the launch
+/// folder of a launch whose settings are saved, or needed no saving, is
+/// removed like at an ordinary run's end. Never while settings wait, and
+/// never when a choice is open (`KeptAside`) or the copy is gone.
+pub fn clear_settled_launch(approved_roots: &[PathBuf], item: &WaitingItem) -> bool {
+    if !matches!(
+        item.state,
+        WaitingState::Saved | WaitingState::NothingChanged
+    ) {
+        return false;
+    }
+    let Some(parent) = item.launch_root.parent() else {
+        return false;
+    };
+    approved_roots.iter().any(|approved| {
+        approved.as_path() == parent
+            && crate::launch::cheat_runtime::remove_settled_workspace(approved, &item.launch_root)
+                .is_ok()
+    })
 }
 
 const STILL_OPEN: &str = "RetroArch from that game is still open; they are saved when it closes";

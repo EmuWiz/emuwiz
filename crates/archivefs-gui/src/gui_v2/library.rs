@@ -666,8 +666,8 @@ impl Game {
         match self.dat_state {
             Some(LibraryDatState::Verified) | Some(LibraryDatState::Probable) => "Possible match",
             Some(LibraryDatState::Ambiguous) => AMBIGUOUS_MATCH,
-            Some(LibraryDatState::KnownBadDump) => {
-                archivefs_core::dat::title_choice::KNOWN_BAD_DUMP
+            Some(state @ (LibraryDatState::KnownBadDump | LibraryDatState::PartOfDisc)) => {
+                state.short_label().unwrap_or(AMBIGUOUS_MATCH)
             }
             Some(LibraryDatState::NoMatch) => "No catalogue match",
             None => match &self.weak_storage {

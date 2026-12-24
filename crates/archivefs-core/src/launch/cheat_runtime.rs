@@ -1753,6 +1753,19 @@ fn remove_keeping_player_data(
     }
 }
 
+/// A launch folder whose settings were saved (or needed no saving) after a
+/// restart: the folder goes, the game's own files first moved aside as at
+/// every removal. Never while settings still wait, and never while the
+/// EmuWiz that made it still runs (it clears its own). Ownership is
+/// verified again here.
+pub(crate) fn remove_settled_workspace(approved: &Path, root: &Path) -> Result<(), CleanupError> {
+    let marker = verify_owned(approved, root)?;
+    if settings_wait(&marker) || owner_is_alive(marker.owner_pid, marker.owner_start_ticks) {
+        return Err(CleanupError::WrongLaunch);
+    }
+    remove_keeping_player_data(approved, root).map(|_| ())
+}
+
 /// Receipt-driven rollback: removes only what was created, children first,
 /// without recursion. Returns whether everything was removed.
 fn rollback(created: &mut Vec<PathBuf>, root: &Path) -> bool {

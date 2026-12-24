@@ -63,6 +63,9 @@ pub(super) enum Stage {
     /// The report, with the plan that was run (for the totals).
     Finished(Box<ReauditReport>, Arc<ReauditPlan>),
     CouldNotComplete(String),
+    /// The library could not be read (it may be being checked or repaired);
+    /// the technical reason. Listed again by itself when the library loads.
+    LibraryAway(String),
 }
 
 #[derive(Default)]
@@ -274,6 +277,12 @@ impl State {
         }
     }
 
+    /// The list could not be made because the library could not be read: it is
+    /// made again when the library loads.
+    pub(super) fn waits_for_library(&self) -> bool {
+        matches!(self.stage, Stage::LibraryAway(_))
+    }
+
     pub(super) fn poll(&mut self) {
         loop {
             let message = match self.receiver.as_ref().map(Receiver::try_recv) {
@@ -298,6 +307,9 @@ impl State {
                     self.cancel = None;
                     self.stage = match result {
                         Ok(plan) => Stage::Listed(Arc::new(plan)),
+                        Err(error) if error.starts_with("database error") => {
+                            Stage::LibraryAway(error)
+                        }
                         Err(error) => Stage::CouldNotComplete(format!(
                             "The saved results could not be listed: {error} Nothing was checked."
                         )),
@@ -367,8 +379,9 @@ impl State {
         }
     }
 
-    /// The card. Returns nothing: every action it offers is its own.
-    pub(super) fn show(&mut self, ui: &mut egui::Ui) {
+    /// The card. Every action it offers is its own, except opening Home (where
+    /// an unreadable library is repaired): then it returns true.
+    pub(super) fn show(&mut self, ui: &mut egui::Ui) -> bool {
         // Listing reads the person's own library and catalogues, so a test
         // that merely draws the page never starts it; tests list explicitly.
         if matches!(self.stage, Stage::NotLoaded) && !cfg!(test) {
@@ -391,15 +404,16 @@ impl State {
                     if plan.not_applicable() == 1 { " does" } else { "s do" }
                 ));
             }
-            return;
+            return false;
         }
         if matches!(self.stage, Stage::NotLoaded | Stage::Listing) {
-            return;
+            return false;
         }
         let mut next: Option<Stage> = None;
         let mut start: Option<Arc<ReauditPlan>> = None;
         let mut relist = None;
         let mut stop = false;
+        let mut go_home = false;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(crate::ui::theme::card_title(TITLE));
@@ -505,6 +519,16 @@ impl State {
                         relist = Some(false);
                     }
                 }
+                Stage::LibraryAway(error) => {
+                    ui.label("Your library cannot be read right now. EmuWiz may still be checking it, or it needs a repair, which Home offers. This list follows by itself when the library is back.");
+                    ui.horizontal(|ui| {
+                        go_home = super::pages::primary(ui, "Open Home");
+                        if ui.button("Look again").clicked() {
+                            relist = Some(false);
+                        }
+                    });
+                    ui.collapsing("Details", |ui| ui.label(error));
+                }
                 Stage::CouldNotComplete(error) => {
                     ui.label(format!("Could not complete. {error}"));
                     if ui.button("Look again").clicked() {
@@ -525,6 +549,7 @@ impl State {
         if let Some(include_remote) = relist {
             self.list_scope(include_remote);
         }
+        go_home
     }
 }
 
