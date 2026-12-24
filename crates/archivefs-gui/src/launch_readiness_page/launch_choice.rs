@@ -46,6 +46,30 @@ pub(crate) enum StartPhase {
     Failed,
 }
 
+/// Successes reported by launch states that the application does not own
+/// (a page with a launch state of its own, such as the Playing Library). The
+/// application takes them every frame and ends the one-time choice in the
+/// same place as for its own launch states, so no start route can end it
+/// anywhere else or forget to.
+static REPORTED: std::sync::Mutex<Vec<UseClaim>> = std::sync::Mutex::new(Vec::new());
+
+/// Reports the claim of a start that has started (from a page's own state).
+pub(crate) fn report_success(claim: UseClaim) {
+    REPORTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(claim);
+}
+
+/// The successes reported since the last call.
+pub(crate) fn take_reported() -> Vec<UseClaim> {
+    std::mem::take(
+        &mut *REPORTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
 /// A launch state that holds the claim of its own start.
 ///
 /// The claim is OFFERED just before a button's start and adopted by the

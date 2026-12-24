@@ -28,10 +28,19 @@ pub(crate) fn poll_and_reconcile(app: &mut ArchiveFsApp, context: &egui::Context
             app.launch_amiga_whdload.take_success(),
             app.launch_standalone.take_success(),
         ];
-        for claim in successes.into_iter().flatten() {
+        let reported = crate::launch_readiness_page::launch_choice::take_reported();
+        for claim in successes.into_iter().flatten().chain(reported) {
+            let had_once = app.emulator_readiness.launch_choices.once.is_some();
             app.emulator_readiness
                 .launch_choices
                 .used_by_success(&claim);
+            // A one-time xemu program set up for this start goes with it.
+            if had_once
+                && app.emulator_readiness.launch_choices.once.is_none()
+                && claim.option_id.starts_with("standalone/xemu/")
+            {
+                app.emulator_readiness.xemu_once = None;
+            }
         }
     }
     // Only for what a refused standalone start says about the choice.

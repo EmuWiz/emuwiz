@@ -2166,6 +2166,14 @@ impl launch_choice::ClaimedStart for Pcsx2LaunchState {
     }
     fn start_phase(&self) -> launch_choice::StartPhase {
         use launch_choice::StartPhase::{Failed, Started, Starting};
+        // A start with cheats runs through its own state; the last start made
+        // (plain or with cheats) is the one that counts.
+        #[cfg(target_os = "linux")]
+        if self.tracked.is_none()
+            && let Some(phase) = self.cheats.start_phase()
+        {
+            return phase;
+        }
         phase_of(
             self.tracked.as_ref().map(|(_, stage)| stage),
             |stage| match stage {
@@ -2473,7 +2481,9 @@ impl StandaloneLaunchState {
         if self.is_active() {
             return;
         }
-        self.claim = None;
+        // The page that starts this offers the claim of its own start (or
+        // none, which clears the one of an earlier start).
+        launch_choice::ClaimedStart::adopt_offer(self);
         let (sender, receiver) = mpsc::channel();
         let storage = content.clone();
         thread::spawn(move || {
@@ -2508,7 +2518,9 @@ impl StandaloneLaunchState {
         if self.is_active() {
             return;
         }
-        self.claim = None;
+        // The page that starts this offers the claim of its own start (or
+        // none, which clears the one of an earlier start).
+        launch_choice::ClaimedStart::adopt_offer(self);
         let (sender, receiver) = mpsc::channel();
         let storage = content.clone();
         thread::spawn(move || {
@@ -5029,6 +5041,10 @@ impl Pcsx2LaunchState {
         if self.is_active() {
             return;
         }
+        // The cheat start has its own state: this start takes the claim
+        // offered for it, and the plain start's old stage no longer counts.
+        launch_choice::ClaimedStart::adopt_offer(self);
+        self.tracked = None;
         #[cfg(target_os = "linux")]
         self.cheats.start_library(request, evidence);
         #[cfg(not(target_os = "linux"))]

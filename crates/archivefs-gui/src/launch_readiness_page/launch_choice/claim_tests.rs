@@ -229,3 +229,112 @@ fn a_start_beside_a_running_one_uses_the_choice_up_alone() {
     }
     assert!(choices.once.is_none(), "the PCSX2 start used it up");
 }
+
+/// Every place that starts a launch, and how each one handles the one-time
+/// choice. A new start route that is not listed here fails this test, so it
+/// cannot be added without saying how its start ends the choice (the claim
+/// travels with the start and is ended in one place, the application's
+/// frame: `app_polling::poll_and_reconcile`, which also takes what a page's
+/// own state reports with `launch_choice::report_success`).
+#[test]
+fn every_start_route_is_listed_with_how_it_ends_the_one_time_choice() {
+    // (file, text of the call, how many, claim handling that must be there)
+    const ROUTES: &[(&str, &str, usize, &str)] = &[
+        // Gamer View Play: the claim of its own plan.
+        ("app_pages.rs", "request.start(", 1, "use_claim("),
+        // Library card / Game Details / Big Picture Play, from its own plan.
+        (
+            "gui_v2/native_workflows.rs",
+            "request.start(",
+            1,
+            "use_claim(",
+        ),
+        // RetroArch and PCSX2 starts with cheats: offered, adopted at start.
+        (
+            "gui_v2/native_workflows.rs",
+            ".start_library_cheats(",
+            2,
+            "offer_claim(",
+        ),
+        // A disc from its ZIP: no claim offered; xemu names its own game and
+        // program when it has started, which is what ends the choice.
+        (
+            "gui_v2/native_workflows.rs",
+            ".start_disc_zip(",
+            1,
+            "start_disc_zip(",
+        ),
+        // The Launch page's own buttons: the claim of the card.
+        (
+            "launch_readiness_page.rs",
+            "start_with_claim(",
+            3,
+            "offer_claim(card_claim",
+        ),
+        // The MAME Playing Library: the machine with that MAME, reported to
+        // the application's frame.
+        (
+            "gui_v2/mame_reconstruction/playing.rs",
+            ".start_mame_revalidated",
+            2,
+            "report_success(",
+        ),
+    ];
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src, &mut files);
+    let patterns = [
+        "request.start(",
+        ".start_library_cheats(",
+        ".start_disc_zip(",
+        "start_with_claim(",
+        ".start_mame_revalidated",
+    ];
+    for path in files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let relative = path
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        if name == "tests.rs" || name.ends_with("_tests.rs") || relative.contains("tests/") {
+            continue;
+        }
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        if let Some(at) = text.find("#[cfg(test)]\nmod tests") {
+            text.truncate(at);
+        }
+        for pattern in patterns {
+            let found = text.matches(pattern).count();
+            let listed = ROUTES
+                .iter()
+                .find(|(file, call, _, _)| *file == relative && *call == pattern);
+            match listed {
+                Some((_, _, count, handling)) => {
+                    assert_eq!(
+                        found, *count,
+                        "{relative}: {pattern} appears {found} times, listed {count}: say how the new start handles the one-time choice"
+                    );
+                    assert!(
+                        text.contains(handling),
+                        "{relative}: the {pattern} route must use {handling}"
+                    );
+                }
+                None => assert_eq!(
+                    found, 0,
+                    "{relative}: {pattern} is a start route that is not listed; say how it ends the one-time choice"
+                ),
+            }
+        }
+    }
+}
