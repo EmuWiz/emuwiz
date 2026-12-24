@@ -3848,7 +3848,11 @@ impl App {
             {
                 // No known system: Check Games opens on its system list, not
                 // on whichever system was chosen there last.
-                self.go_verification(check.route(game));
+                let route = check.route(game);
+                if super::game_verification_guidance::opens_catalogues_for(&route, game) {
+                    self.review.dat_context = Some((id, game.platform.clone()));
+                }
+                self.go_verification(route);
             }
             for (icon, label, section) in [
                 (NavIcon::Picture, "Artwork, Manuals & Extras", Section::Artwork),

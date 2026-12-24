@@ -5,6 +5,7 @@ use super::*;
 use archivefs_core::dat::catalogue_recognition::same_platform;
 use archivefs_core::dat::catalogue_status::{Family, FamilyAction, FamilyStatus, UpdateWay};
 use archivefs_core::dat::catalogue_support::CatalogueSupport;
+use archivefs_core::dat::model::DatEcosystem;
 
 /// Which part of the page is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +120,43 @@ fn show_buttons(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
     action
 }
 
+/// Said when EmuWiz knows no catalogue for the system at all.
+const NO_CATALOGUE_KNOWN: &str = "EmuWiz knows no catalogue for this system, so there is nothing to get here. The game can still be played.";
+
+/// What each provider's catalogues list, in a few plain words.
+fn covers(ecosystem: DatEcosystem) -> &'static str {
+    match ecosystem {
+        DatEcosystem::Redump => "discs",
+        DatEcosystem::NoIntro => "cartridges and downloadable games",
+        DatEcosystem::Tosec => "home-computer disks and tapes",
+        DatEcosystem::FBNeo => "arcade boards",
+        DatEcosystem::MAMESoftwareList | DatEcosystem::MAMEArcade => "MAME's own lists",
+        DatEcosystem::GenericLogiqx | DatEcosystem::GenericClrMamePro => "any system",
+    }
+}
+
+/// "Catalogue: Redump." or "Catalogues: Redump and No-Intro." for the system.
+fn catalogue_names(ecosystems: &[DatEcosystem]) -> Option<String> {
+    let names: Vec<&str> = ecosystems.iter().map(|e| e.label()).collect();
+    match names.as_slice() {
+        [] => None,
+        [one] => Some(format!("Catalogue: {one}.")),
+        many => Some(format!("Catalogues: {}.", many.join(" and "))),
+    }
+}
+
+/// One line on how several catalogues for a system differ.
+fn catalogue_difference(ecosystems: &[DatEcosystem]) -> Option<String> {
+    if ecosystems.len() < 2 {
+        return None;
+    }
+    let parts: Vec<String> = ecosystems
+        .iter()
+        .map(|e| format!("{} lists {}", e.label(), covers(*e)))
+        .collect();
+    Some(format!("{}.", parts.join("; ")))
+}
+
 /// The system of the game the person came from: what checks it now, and the
 /// next step when nothing does.
 pub(super) fn show_system(
@@ -153,12 +191,20 @@ pub(super) fn show_system(
         .find(|row| same_platform(&row.support.platform, &system));
     match known {
         Some(row) => {
+            if let Some(names) = catalogue_names(&row.support.ecosystems) {
+                ui.strong(names);
+            }
             ui.label(&row.support.explanation);
+            if let Some(difference) = catalogue_difference(&row.support.ecosystems) {
+                ui.label(difference);
+            }
         }
         None if view.coverage_loading => {
             ui.weak("Looking up what there is for this system\u{2026}");
         }
-        None => {}
+        None => {
+            ui.label(NO_CATALOGUE_KNOWN);
+        }
     }
     ui.horizontal_wrapped(|ui| {
         if there > 0
@@ -419,4 +465,43 @@ fn show_unsaved(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
         ui.add_space(8.0);
     }
     action
+}
+
+#[cfg(test)]
+mod system_catalogue_tests {
+    use super::*;
+    use archivefs_core::dat::catalogue_support::platform_catalogue_support;
+
+    #[test]
+    fn the_catalogue_is_named_and_several_are_told_apart_in_one_line() {
+        assert_eq!(catalogue_names(&[]), None);
+        assert_eq!(
+            catalogue_names(&[DatEcosystem::Redump]).as_deref(),
+            Some("Catalogue: Redump.")
+        );
+        assert_eq!(
+            catalogue_names(&[DatEcosystem::Redump, DatEcosystem::NoIntro]).as_deref(),
+            Some("Catalogues: Redump and No-Intro.")
+        );
+        assert_eq!(catalogue_difference(&[DatEcosystem::Redump]), None);
+        let line = catalogue_difference(&[DatEcosystem::Redump, DatEcosystem::NoIntro]).unwrap();
+        assert!(line.contains("Redump lists discs"), "{line}");
+        assert!(line.contains("No-Intro lists cartridges"), "{line}");
+    }
+
+    #[test]
+    fn a_system_with_no_known_catalogue_is_told_so_instead_of_an_empty_page() {
+        let support =
+            platform_catalogue_support("Thomson MO", &Default::default(), &Default::default());
+        assert!(support.ecosystems.is_empty());
+        assert!(catalogue_names(&support.ecosystems).is_none());
+        assert!(NO_CATALOGUE_KNOWN.contains("no catalogue"));
+    }
+
+    #[test]
+    fn the_names_shown_come_from_the_existing_assignment() {
+        let support = platform_catalogue_support("PSX", &Default::default(), &Default::default());
+        let names = catalogue_names(&support.ecosystems).unwrap();
+        assert!(names.contains("Redump"), "{names}");
+    }
 }

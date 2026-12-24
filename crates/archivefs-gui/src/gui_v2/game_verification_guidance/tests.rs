@@ -1458,3 +1458,18 @@ fn the_sentence_under_the_card_heading_does_not_repeat_it_and_says_what_to_do() 
     };
     assert_eq!(card_sentence(&other), other.sentence());
 }
+
+#[test]
+fn get_a_catalogue_opens_the_page_for_the_games_system_only_when_it_is_known() {
+    let known = fixture("PSX", "cue").game;
+    let route = Route::Section(Section::Dat);
+    assert!(opens_catalogues_for(&route, &known));
+    // Another page is never turned into the catalogues page.
+    assert!(!opens_catalogues_for(
+        &Route::ReviewIdentity(known.archive.id),
+        &known
+    ));
+    // A game with no known system has none to open the page for.
+    let unknown = fixture("Not a real system", "bin").game;
+    assert!(!opens_catalogues_for(&route, &unknown));
+}
