@@ -287,7 +287,7 @@ class Restart(R.Corrections):
         t, path, digest, journal = self.interrupted(SIGKILL_MID_ENTRY, "wt-restart-legacy")
         sha = hashlib.sha256(slurp(journal)).hexdigest()
         legacy = {"schema": 1, "journal": os.path.basename(journal), "journal_sha256": sha,
-                  "operator": "davedap (approved in test)", "accepted_uncertain": [], "note": "review record only",
+                  "operator": "user (approved in test)", "accepted_uncertain": [], "note": "review record only",
                   "host": os.uname().nodename}
         receipt = self.mod.resolution_path(journal)
         for bad in ({"journal_sha256": "0" * 64}, {"journal": "other.journal.jsonl"}, {"operator": " "},

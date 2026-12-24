@@ -5,7 +5,7 @@ Date: 2026-09-30. Starting main: `54d0503b8fa2eaa48f3cf5a0ca71fe935a126384`.
 worktree HEAD agreed. Tracked main was clean. Existing untracked research/cache
 files were left alone. Recent main changes concerned Browse & Play/catalogue
 and artwork. Branch: `fix/scummvm-trainer-launch-binding`; worktree:
-`/home/davedap/emuwiz-scummvm-launch-binding`.
+`/home/user/emuwiz-scummvm-launch-binding`.
 
 ## Current-tree inventory and selection
 

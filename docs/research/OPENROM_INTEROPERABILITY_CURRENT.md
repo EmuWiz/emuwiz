@@ -19,7 +19,7 @@ it does not invent an OpenROM schema.
 | Main/origin/main at final review; candidate parent | `1b7a467d7006d31ca7b25146aae0682cc2771693` |
 | EmuWiz tracked main tree | Clean; existing untracked research/cache files preserved |
 | Research branch | `feature/openrom-interoperability-foundation` |
-| Worktree | `/home/davedap/emuwiz-openrom-interoperability-foundation` |
+| Worktree | `/home/user/emuwiz-openrom-interoperability-foundation` |
 | Current upstream studied | [M5Devs/OpenROM main](https://github.com/M5Devs/OpenROM/tree/d9434b9385392d3a9e845b4f24082e543ee3c043), `d9434b9385392d3a9e845b4f24082e543ee3c043` |
 | Upstream head timestamp and subject | 2026-10-02 22:54:13 UTC; SSP patch-builder implementation, PR #118 |
 | Latest published non-prerelease | [v3.6.1](https://github.com/M5Devs/OpenROM/releases/tag/v3.6.1), published 2026-09-26 02:49:33 UTC |
@@ -373,9 +373,9 @@ them. Prospective shared provider registration/model files were already dirty:
 
 | File | Dirty worktrees observed |
 |---|---|
-| `crates/archivefs-core/src/identity_source/mod.rs` | `/home/davedap/archivefs`; `/home/davedap/emuwiz-082-batch2-media-dryrun`; `/home/davedap/emuwiz-082-batch2b-media-gui`; `/home/davedap/emuwiz-identity-providers-poc` |
+| `crates/archivefs-core/src/identity_source/mod.rs` | `/home/user/archivefs`; `/home/user/emuwiz-082-batch2-media-dryrun`; `/home/user/emuwiz-082-batch2b-media-gui`; `/home/user/emuwiz-identity-providers-poc` |
 | `crates/archivefs-core/src/identity_source/model.rs` | Same four worktrees |
-| `crates/archivefs-core/src/platform/mod.rs` | `/home/davedap/archivefs`; `/home/davedap/emuwiz-082-9f-tape-refactor`; `/home/davedap/emuwiz-082-batch1-dryrun`; `/home/davedap/emuwiz-082-batch1a-dryrun`; `/home/davedap/emuwiz-082-batch1b-dryrun`; `/home/davedap/emuwiz-082-batch3-launch`; `/home/davedap/emuwiz-082-batch4-dat-dryrun`; `/home/davedap/emuwiz-082-batch4-dat-v2`; `/home/davedap/emuwiz-082-first-wave-reapply-check`; `/home/davedap/emuwiz-082-integration` |
+| `crates/archivefs-core/src/platform/mod.rs` | `/home/user/archivefs`; `/home/user/emuwiz-082-9f-tape-refactor`; `/home/user/emuwiz-082-batch1-dryrun`; `/home/user/emuwiz-082-batch1a-dryrun`; `/home/user/emuwiz-082-batch1b-dryrun`; `/home/user/emuwiz-082-batch3-launch`; `/home/user/emuwiz-082-batch4-dat-dryrun`; `/home/user/emuwiz-082-batch4-dat-v2`; `/home/user/emuwiz-082-first-wave-reapply-check`; `/home/user/emuwiz-082-integration` |
 
 These files were read only. The research-only lane does not require editing
 them, so no concurrent work was overwritten. `patch_manager/mod.rs`, GUI,
