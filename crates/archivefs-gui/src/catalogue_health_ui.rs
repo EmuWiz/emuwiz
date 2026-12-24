@@ -423,6 +423,21 @@ pub(crate) enum DialogAction {
 /// "changed since it was reviewed" refusal is turned into plain language and
 /// the internal "database error:" prefix never reaches the screen.
 pub(crate) fn rebind_refusal_text(message: &str) -> String {
+    if let Some((refusal, games)) =
+        message.rsplit_once(archivefs_core::catalogue_health::CHECKS_CARRIED_OVER)
+    {
+        let why = if refusal.contains(archivefs_core::catalogue_health::REBIND_REVIEW_AGAIN) {
+            "The folder changed after you checked it, so it was not confirmed. Check it again to \
+             continue."
+                .to_string()
+        } else {
+            rebind_refusal_text(refusal.trim_end())
+        };
+        return format!(
+            "{why} The saved checks were already carried over to the drive's new number (games: \
+             {games}). They only count for files that have not changed."
+        );
+    }
     if message.contains(archivefs_core::catalogue_health::REBIND_REVIEW_AGAIN) {
         return "The folder changed after you checked it, so nothing was accepted. Check it \
                 again to continue."
@@ -1396,6 +1411,17 @@ mod tests {
         assert!(shown.contains("changed after you checked it"));
         assert!(shown.contains("nothing was accepted"));
         assert!(!shown.contains("database error"));
+        // Something was done already: never "nothing was accepted".
+        let carried = format!(
+            "database error: {stale}. {}12",
+            archivefs_core::catalogue_health::CHECKS_CARRIED_OVER
+        );
+        let shown = rebind_refusal_text(&carried);
+        assert!(shown.contains("was not confirmed"), "{shown}");
+        assert!(shown.contains("already carried over"), "{shown}");
+        assert!(shown.contains("(games: 12)"), "{shown}");
+        assert!(!shown.contains("nothing was accepted"), "{shown}");
+        assert!(!shown.contains("database error"), "{shown}");
         assert_eq!(
             rebind_refusal_text(
                 "database error: the source folder cannot be reached right now; reconnect it and try again"
