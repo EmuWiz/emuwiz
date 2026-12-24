@@ -3516,6 +3516,7 @@ impl App {
                                     suggestions,
                                     content_hints,
                                     modified,
+                                    card_looks,
                                     change_epoch,
                                     generation,
                                 } => {
@@ -3541,6 +3542,7 @@ impl App {
                                         self.saves_states.suggestions = suggestions;
                                         self.saves_states.content_hints = content_hints;
                                         self.saves_states.modified = modified;
+                                        self.saves_states.card_looks = card_looks;
                                         self.saves_states.row_games = self
                                             .saves_states
                                             .inventory
