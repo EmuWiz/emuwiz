@@ -49,9 +49,9 @@ None.
 ## Platforms claiming no extension
 
 - Apple IIGS
+- Daphne
 - Dragon / Tandy CoCo
 - VC 4000
-- Daphne
 - Sega Beena
 
 ## Matrix
