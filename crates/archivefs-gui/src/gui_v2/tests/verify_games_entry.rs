@@ -86,7 +86,9 @@ fn library_verify_games_keeps_the_chosen_system() {
     assert_eq!(app.check_platform.as_deref(), Some("SNES"));
     let strings = shown(&context, &mut app, DESKTOP);
     assert!(
-        strings.iter().any(|line| line == "SNES games"),
+        strings
+            .iter()
+            .any(|line| line == "Super Nintendo Entertainment System games"),
         "{strings:?}"
     );
     // The collection is not counted yet: the page says so and gives no
@@ -230,10 +232,10 @@ fn a_missing_catalogue_is_explained_and_links_dat_management() {
         action = game_dat_check::show(ui, &mut state, 1);
     });
     for wanted in [
-        "No ready catalogue covers SNES. Set one up first; nothing has been checked.",
+        "No ready catalogue covers Super Nintendo Entertainment System. Set one up first; nothing has been checked.",
         MISSING_CATALOGUE_HELP,
         "Set up verification",
-        "Choose a catalogue for SNES",
+        "Choose a catalogue for Super Nintendo Entertainment System",
         game_dat_check::NOT_NEEDED_TO_PLAY,
     ] {
         assert!(painted.contains(wanted), "{wanted}: {painted}");

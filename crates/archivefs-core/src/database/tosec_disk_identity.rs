@@ -116,7 +116,7 @@ impl Database {
                 continue;
             }
             ambiguous |= summary.is_ambiguous();
-            named.extend(summary.canonical.canonical_dat_name.clone());
+            named.extend(summary.title_name().map(str::to_string));
             let strong = matches!(&summary.verification_state,
                 DatVerificationState::VerifiedSingleMatch { algorithm }
                     if STRONG_HASHES.contains(&algorithm.as_str()));
@@ -130,7 +130,7 @@ impl Database {
                 continue;
             }
             if let (Some(name), Some(revision), Some(digest), Some(algorithm), Some(value)) = (
-                summary.canonical.canonical_dat_name.clone(),
+                summary.title_name().map(str::to_string),
                 summary.source.source_revision.clone(),
                 summary.source.catalogue_sha256.clone(),
                 summary.hash_evidence.matched_algorithm.clone(),

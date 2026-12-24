@@ -189,6 +189,28 @@ fn platform_counts(members: &HashMap<i64, Member>, library: &Library) -> Vec<(St
     ordered
 }
 
+/// How many members a collection has. The missing ones are among them: a
+/// person's own list never loses a game by itself.
+fn member_count(view: &View, library: &Library) -> String {
+    let missing = match library.known_missing.is_empty() {
+        true => 0,
+        false => view
+            .members
+            .keys()
+            .filter(|id| {
+                library
+                    .game(**id)
+                    .is_some_and(super::library::Game::known_missing)
+            })
+            .count(),
+    };
+    format!(
+        "{}{}",
+        thousands(view.members.len()),
+        super::library::including_missing(missing)
+    )
+}
+
 /// The members matching `filter`, in `sort` order. Costs the size of the
 /// collection, not of the library.
 pub(super) fn scoped_indices(
@@ -777,7 +799,7 @@ impl App {
             if let Some(view) = self.collections.favourites()
                 && scope_button(
                     ui,
-                    format!("{STAR} Favourites  {}", thousands(view.members.len())),
+                    format!("{STAR} Favourites  {}", member_count(view, &self.library)),
                     scope == Some(view.id),
                 )
             {
@@ -799,7 +821,8 @@ impl App {
                         .iter()
                         .filter(|view| !view.favourites)
                     {
-                        let text = format!("{}  ·  {}", view.name, thousands(view.members.len()));
+                        let text =
+                            format!("{}  ·  {}", view.name, member_count(view, &self.library));
                         if ui.selectable_label(scope == Some(view.id), text).clicked() {
                             chosen = Some(Some(view.id));
                         }

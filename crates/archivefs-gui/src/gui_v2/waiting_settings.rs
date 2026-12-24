@@ -62,6 +62,35 @@ pub(super) struct WaitingSettings {
 /// kept folder and in Activity).
 const SETTLED_STAYS: u64 = 24 * 60 * 60;
 
+/// The few RetroArch settings a person is likely to change while playing, in
+/// plain words. RetroArch's own word stays beside it so the line can still be
+/// matched with the settings file; any other setting is shown as it is.
+fn plain_setting_name(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "video_fullscreen" => "Full screen",
+        "video_vsync" => "Vertical sync",
+        "video_smooth" => "Smooth picture",
+        "video_scale_integer" => "Whole-number scaling",
+        "video_shader_enable" => "Shaders",
+        "video_aspect_ratio_index" => "Aspect ratio",
+        "audio_volume" => "Volume",
+        "audio_mute_enable" => "Mute",
+        "input_overlay_enable" => "On-screen overlay",
+        _ => return None,
+    })
+}
+
+/// "Full screen (video_fullscreen), some_other_setting".
+fn plain_setting_names(keys: &[String]) -> String {
+    keys.iter()
+        .map(|key| match plain_setting_name(key) {
+            Some(plain) => format!("{plain} ({key})"),
+            None => key.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Takes a line out of the page notice; the notice goes when nothing is left.
 pub(super) fn drop_line(notice: &mut Option<Notice>, line: &str) {
     let Some(shown) = notice.as_mut() else {
@@ -361,7 +390,7 @@ impl WaitingSettings {
             ));
             for kept in &open {
                 ui.separator();
-                let names = kept.settings.join(", ");
+                let names = plain_setting_names(&kept.settings);
                 match &kept.choice {
                     None => {
                         ui.label(format!(
@@ -433,6 +462,19 @@ impl WaitingSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn common_settings_get_a_plain_word_beside_retroarchs_own() {
+        let keys = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            plain_setting_names(&keys(&["video_fullscreen"])),
+            "Full screen (video_fullscreen)"
+        );
+        assert_eq!(
+            plain_setting_names(&keys(&["audio_volume", "netplay_nickname"])),
+            "Volume (audio_volume), netplay_nickname"
+        );
+        assert_eq!(plain_setting_names(&[]), "");
+    }
 
     #[test]
     fn nothing_waiting_says_nothing_and_shows_nothing() {

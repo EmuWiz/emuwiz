@@ -66,6 +66,24 @@ fn the_entry_the_file_name_agrees_with_comes_first_and_is_named() {
     );
 }
 
+/// "barb2" or "barb2a": choosing one would name nothing, so nobody is asked.
+#[test]
+fn the_short_codes_of_a_software_list_are_no_titles_to_choose() {
+    let mut codes = same_bytes();
+    codes.source.ecosystem = Some(crate::dat::model::DatEcosystem::MAMESoftwareList);
+    codes.ambiguous_candidates = vec!["barb2".into(), "barb2a".into()];
+    assert_eq!(match_case(&codes, "barb2.bin"), None);
+    assert_eq!(
+        codes.with_title_chosen("barb2", "2026-12-24T00:00:00Z"),
+        Err(ChoiceRefusal::NotSameBytes)
+    );
+    let said = no_choice_sentence(&codes).unwrap();
+    assert!(said.contains("nothing to choose"), "{said}");
+    // An arcade catalogue's short names are its titles.
+    codes.source.ecosystem = Some(crate::dat::model::DatEcosystem::MAMEArcade);
+    assert!(match_case(&codes, "barb2.bin").unwrap().can_choose());
+}
+
 #[test]
 fn a_name_that_fits_both_entries_is_not_taken_for_either() {
     let case = match_case(&same_bytes(), "Mid-Garts.dsk").expect("a case");

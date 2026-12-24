@@ -60,7 +60,11 @@ pub(super) enum TosecJobResult {
     Activated(Box<Result<Activated, String>>),
     /// An earlier release is in use again, and what that did to the list.
     RolledBack(Box<Result<tosec::TosecRegistrationOutcome, String>>),
-    NoIntroInspected(Box<Result<NoIntroPackInspection, String>>),
+    /// What the person chose to add is this.
+    Recognised {
+        path: PathBuf,
+        what: Result<super::add_any::Added, String>,
+    },
     NoIntroStaged(Box<NoIntroStagedParts>),
     /// With the systems in the library, read there: opening it can wait.
     NoIntroActivated(Box<Result<(NoIntroPackActivationReport, BTreeSet<String>), String>>),
@@ -234,7 +238,9 @@ impl DatSourcesPageState {
         self.start_pack_read(source, true, false);
     }
 
-    /// Imports an extracted release folder without ticking anything new.
+    /// Imports an extracted release folder without ticking anything new, as
+    /// an import noted by an earlier version is repeated.
+    #[cfg(test)]
     pub(super) fn start_pack_folder_import(&mut self, root: PathBuf) {
         self.start_pack_read(root, false, false);
     }
@@ -855,11 +861,11 @@ impl DatSourcesPageState {
         match result {
             TosecJobResult::Activated(result) => self.finish_tosec_activation(*result),
             TosecJobResult::RolledBack(result) => self.finish_tosec_rollback(*result),
-            TosecJobResult::NoIntroInspected(result) => match *result {
-                Ok(inspection) => self.no_intro_inspection = Some(inspection),
-                Err(error) => self.no_intro_action_error = Some(error),
-            },
-            TosecJobResult::NoIntroStaged(result) => self.finish_no_intro_stage(*result),
+            TosecJobResult::Recognised { path, what } => self.add_recognised(path, what),
+            TosecJobResult::NoIntroStaged(result) => {
+                self.finish_no_intro_stage(*result);
+                self.no_intro_pack_read();
+            }
             TosecJobResult::NoIntroActivated(result) => self.finish_no_intro_activation(*result),
             TosecJobResult::Refreshed(done) => self.finish_tosec_refresh(done),
             TosecJobResult::AlreadyHave {
@@ -1023,7 +1029,7 @@ impl DatSourcesPageState {
                         } else if from_import
                             && let Some(notice) = self.update_all.pack_notice.as_mut()
                         {
-                            notice.push_str(" Press \u{201c}Use them now\u{201d} in the status above to check your games against them.");
+                            notice.push_str(" Press \u{201c}Use it\u{201d} beside TOSEC to check your games against them.");
                         }
                         if use_it {
                             if self.ticks_changed || self.prepared_is_new() {
@@ -1050,7 +1056,7 @@ impl DatSourcesPageState {
 
     /// Whether "Add compatible catalogues automatically" is on.
     #[cfg(not(test))]
-    fn adds_by_itself(&self) -> bool {
+    pub(super) fn adds_by_itself(&self) -> bool {
         use archivefs_core::dat::auto_catalogues::{AutoState, default_state_path};
         default_state_path()
             .and_then(|path| AutoState::load(&path))
@@ -1059,7 +1065,7 @@ impl DatSourcesPageState {
 
     /// Tests never read the person's settings.
     #[cfg(test)]
-    fn adds_by_itself(&self) -> bool {
+    pub(super) fn adds_by_itself(&self) -> bool {
         self.adds_by_itself
     }
 

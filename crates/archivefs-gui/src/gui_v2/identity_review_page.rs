@@ -53,6 +53,10 @@ pub(super) struct SystemChoice {
 }
 
 /// A platform's identity tally, from the same state function every page uses.
+/// Its parts add up to the platform's number in [`Library::totals`]: games
+/// known to be missing are in none.
+///
+/// [`Library::totals`]: super::library::Library::totals
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct CheckSummary {
     pub verified: usize,
@@ -76,7 +80,7 @@ pub(super) fn summarize_platform(
     for game in library
         .games
         .iter()
-        .filter(|game| game.platform == platform)
+        .filter(|game| game.platform == platform && !game.may_be_missing())
     {
         let review = review_for(game, &library.identity_context, None);
         match review.state {
@@ -851,7 +855,14 @@ fn show_state(
                 let case = saved.and_then(|saved| {
                     archivefs_core::dat::title_choice::match_case(saved, &file_name(game))
                 });
+                // Several short codes of a MAME software list: nothing to choose.
+                let no_titles = saved
+                    .filter(|_| case.is_none())
+                    .and_then(archivefs_core::dat::title_choice::no_choice_sentence);
                 match (saved, case) {
+                    _ if no_titles.is_some() => {
+                        ui.add(egui::Label::new(no_titles.unwrap_or_default()).wrap());
+                    }
                     (
                         Some(saved),
                         Some(archivefs_core::dat::title_choice::MatchCase::SameBytes {

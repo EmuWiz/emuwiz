@@ -2057,9 +2057,13 @@ fn a_game_retroarch_has_open_without_a_save_yet_is_not_moved() {
     );
 
     // Every profile keeps saves in its own folder: a first save never lands
-    // beside the game, so a move never strands it.
+    // beside the game, so a move never strands it. Discovery lists only a
+    // save folder that is there (one gone by the move is refused as a drive
+    // that went away), so the folder is made.
+    let own_folder = set.fx.root_a.parent().unwrap().join("saves");
+    std::fs::create_dir_all(&own_folder).unwrap();
     let own = RetroArchSaveLocations {
-        directories: vec![set.fx.root_a.parent().unwrap().join("saves")],
+        directories: vec![own_folder],
         first_save_beside: false,
         ..loaded.clone()
     };

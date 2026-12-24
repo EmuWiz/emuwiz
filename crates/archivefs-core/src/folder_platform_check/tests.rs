@@ -571,6 +571,7 @@ fn cancelled_catalogue_load_is_reported_incomplete() {
             kind: crate::dat::sources::DatSourceKind::File,
             sha256: None,
             revision: None,
+            needs_system: false,
         },
     );
     let (list, complete) = load_cartridge_catalogues(&configured, &AtomicBool::new(true));

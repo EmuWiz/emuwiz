@@ -879,14 +879,10 @@ impl App {
         Some(Overlay::Platforms { grid, rows })
     }
 
-    fn platform_rows(&self) -> Vec<(String, usize)> {
-        let mut rows: Vec<(String, usize)> = self
+    pub(super) fn platform_rows(&self) -> Vec<(String, usize)> {
+        let mut rows = self
             .library
-            .platforms
-            .iter()
-            .map(|(name, count)| (name.clone(), *count))
-            .collect();
-        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            .systems_to_choose(self.filter.shows_missing(), &self.filter.platform);
         let total = rows.iter().map(|(_, count)| count).sum();
         rows.insert(0, (String::new(), total));
         rows

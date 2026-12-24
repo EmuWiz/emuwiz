@@ -131,6 +131,8 @@ pub(super) struct DatKnowledge {
     /// The saved catalogue header, used only to check which system the
     /// catalogue is for. Nothing stored is changed.
     pub header: CatalogueHeader,
+    /// The title is the person's own choice among entries for the same bytes.
+    pub chosen_by_person: bool,
     /// The saved result itself, kept only so the review page can offer a
     /// choice of title (see `archivefs_core::dat::title_choice`) and say when
     /// the title is the person's. Absent where the knowledge was not read from
@@ -284,7 +286,7 @@ impl DatKnowledge {
             state: summary.verification_state.clone(),
             trusted_source: summary.source.ecosystem.is_some(),
             stale: summary.provenance_freshness == DatProvenanceFreshness::Stale,
-            title: summary.canonical.canonical_dat_name.clone(),
+            title: summary.title_name().map(str::to_string),
             region: summary.canonical.region.clone(),
             revision: summary.canonical.revision.clone(),
             source_name: summary.source.source_name.clone(),
@@ -295,7 +297,19 @@ impl DatKnowledge {
                 names: summary.source.catalogue_names.clone(),
                 ecosystem: summary.source.ecosystem,
             },
+            chosen_by_person: summary.person_choice.is_some(),
             saved: None,
+        }
+    }
+
+    fn verified_as<'a>(&self, name: &'a str) -> archivefs_core::dat::release_names::VerifiedAs<'a> {
+        use archivefs_core::dat::model::DatEcosystem;
+        let provider = self.header.ecosystem;
+        let provider = provider.unwrap_or(DatEcosystem::GenericLogiqx);
+        archivefs_core::dat::release_names::VerifiedAs {
+            name,
+            rank: archivefs_core::dat::release_names::naming_rank(provider, &self.source_name),
+            exact: self.state.exact_match(),
         }
     }
 
@@ -312,12 +326,16 @@ impl DatKnowledge {
     }
 
     /// The most decisive of several sources' answers for one game. Of equally
-    /// trusted ones that verify it and name it alike but for a release number,
-    /// the plain name.
+    /// trusted ones that verify it, the one whose name a rename would use too.
+    /// A title the person chose goes before every catalogue's, as in a rename.
     pub(super) fn best(mut all: Vec<Self>) -> Option<Self> {
         all.retain(|knowledge| !knowledge.stale);
         let verifies =
             |one: &&Self| matches!(one.state, DatVerificationState::VerifiedSingleMatch { .. });
+        let chosen = |one: &Self| verifies(&one) && one.chosen_by_person;
+        if all.iter().any(chosen) {
+            all.retain(chosen);
+        }
         let trusted = all.iter().filter(verifies).any(|one| one.trusted_source);
         let verified: Vec<(usize, &str)> = all
             .iter()
@@ -325,11 +343,14 @@ impl DatKnowledge {
             .filter(|(_, one)| verifies(one) && one.trusted_source == trusted)
             .filter_map(|(index, one)| Some((index, one.title.as_deref()?)))
             .collect();
-        let names: Vec<&str> = verified.iter().map(|(_, name)| *name).collect();
-        if names.iter().any(|name| *name != names[0])
-            && let Some(plain) = archivefs_core::dat::release_names::plain_name(&names)
+        let names: Vec<_> = verified
+            .iter()
+            .map(|(index, name)| all[*index].verified_as(name))
+            .collect();
+        if names.iter().any(|one| one.name != names[0].name)
+            && let Ok(chosen) = archivefs_core::dat::release_names::one_name(&names)
         {
-            let index = verified[plain].0;
+            let index = verified[chosen].0;
             return Some(all.swap_remove(index));
         }
         all.into_iter().max_by_key(Self::rank)
