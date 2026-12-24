@@ -2091,6 +2091,7 @@ impl NativeWorkflows {
             path,
             self.filed_system(path),
         );
+        launch_readiness_summary::file_was_found::note(&mut summary, path, &input);
         launch_readiness_summary::text_damage::note(
             &mut summary,
             path,
@@ -2748,6 +2749,7 @@ impl NativeWorkflows {
             path,
             self.filed_system(path),
         );
+        launch_readiness_summary::file_was_found::note(&mut summary, path, &input);
         launch_readiness_summary::text_damage::note(
             &mut summary,
             path,

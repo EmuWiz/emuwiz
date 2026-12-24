@@ -78,6 +78,8 @@ enum Question {
     Identity,
     /// [`archivefs_core::archive_mount_stage::mounted_member_fits`].
     Mounted,
+    /// [`archivefs_core::archive_mount_stage::mount_refusal`].
+    MountRefusal,
     /// [`archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits`].
     Cartridge,
     /// [`known_unplayable::inspect`]; the platform is not part of it.
@@ -100,7 +102,12 @@ impl Question {
     fn refreshes(self) -> bool {
         matches!(
             self,
-            Self::Mounted | Self::Cartridge | Self::Cue | Self::Facts | Self::Confirmed
+            Self::Mounted
+                | Self::MountRefusal
+                | Self::Cartridge
+                | Self::Cue
+                | Self::Facts
+                | Self::Confirmed
         )
     }
 }
@@ -111,6 +118,7 @@ enum Answer {
     // Boxed: these two are far larger than the other answers.
     Identity(Option<Box<ResolvedIdentity>>),
     Fits(Option<bool>),
+    MountRefusal(Option<stage::MountRefusal>),
     Unplayable(Option<KnownUnplayable>),
     Content(Option<Box<LaunchContentRef>>),
     Whdload(Option<Box<ArchiveSlaveCandidate>>),
@@ -234,6 +242,23 @@ pub(crate) fn mounted(path: &Path, platform: &str) -> Checked<Option<bool>> {
         return Checked::Known(None);
     }
     fits(path, platform, Question::Mounted)
+}
+
+/// Why Play could not mount this archive for `platform`.
+pub(crate) fn mount_refusal(path: &Path, platform: &str) -> Checked<Option<stage::MountRefusal>> {
+    if !stage::is_archive_mount_request(path, platform) {
+        return Checked::Known(None);
+    }
+    about(
+        path,
+        platform,
+        Question::MountRefusal,
+        None,
+        |answer| match answer {
+            Answer::MountRefusal(refusal) => Some(refusal),
+            _ => None,
+        },
+    )
 }
 
 /// Whether the folder confirmed for `platform` above `path` still counts: its
@@ -458,6 +483,7 @@ fn read(path: &Path, platform: &str, question: Question) -> Answer {
             Answer::Identity(platform_media_identity(path, platform).map(Box::new))
         }
         Question::Mounted => Answer::Fits(stage::mounted_member_fits(path, platform)),
+        Question::MountRefusal => Answer::MountRefusal(stage::mount_refusal(path, platform)),
         Question::Cartridge => Answer::Fits(zip_cartridge_stage::zip_cartridge_member_fits(
             path, platform,
         )),

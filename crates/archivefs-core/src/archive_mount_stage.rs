@@ -289,6 +289,28 @@ pub fn mounted_member_shows_system(path: &Path, platform_id: &str) -> bool {
     shows && before.is_some() && observe() == before
 }
 
+/// Why Play cannot mount an archive for its system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountRefusal {
+    /// Ratarmount, which opens a zipped disc in place, cannot be run.
+    ToolMissing,
+    /// What the archive itself holds stops it, in [`mounted_member`]'s words.
+    Contents(String),
+}
+
+/// Why [`mounted_member_fits`] says no; `None` when it does not, or when this
+/// route is not the one for `path`. Reads the archive's directory: never on
+/// the drawing thread.
+pub fn mount_refusal(path: &Path, platform_id: &str) -> Option<MountRefusal> {
+    if mounted_member_fits(path, platform_id) != Some(false) {
+        return None;
+    }
+    match mounted_member(path, platform_id) {
+        Err(why) => Some(MountRefusal::Contents(why)),
+        Ok(_) => (!ratarmount_installed()).then_some(MountRefusal::ToolMissing),
+    }
+}
+
 /// Whether Ratarmount can be run; asked while drawing, so briefly remembered.
 pub(crate) fn ratarmount_installed() -> bool {
     static ANSWER: OnceLock<Mutex<Option<(bool, Instant)>>> = OnceLock::new();

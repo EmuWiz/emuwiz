@@ -24,6 +24,8 @@ pub(crate) enum Cause {
     /// nothing against the game, and Play may ask again.
     ArcadeCheckDidNotFinish,
     GameFileUnavailable,
+    /// The game file is there, but nothing here can start it as it is stored.
+    GameFileNotOpened,
     /// An arcade set that MAME cannot use because files of it are missing.
     ArcadeSetIncomplete,
     DiscSetProblem,
@@ -136,6 +138,11 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
             "The game file can't be found",
             "The library remembers this game, but its file or drive can't be reached right now. It may have moved, or its drive may be disconnected.",
             Some(ReadinessAction::CheckGamesFolder),
+        ),
+        Cause::GameFileNotOpened => (
+            "EmuWiz can't start this game file as it is stored",
+            "The file was found and is unchanged. None of the emulators set up here can start it in this form.",
+            Some(ReadinessAction::SetUpEmulator),
         ),
         Cause::DiscSetProblem => (
             "There is a problem with this game's disc set",
