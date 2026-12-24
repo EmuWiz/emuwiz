@@ -68,6 +68,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+/// How long the status bar keeps the line after Cancel at the save question.
+const CANCELLED_NOTE_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(super) struct NativeWorkflows {
     pub(super) app: ArchiveFsApp,
     /// Set by the readiness card's Hasheous shortcut; Game Details takes it.
@@ -173,6 +176,8 @@ pub(super) struct NativeWorkflows {
     disc_choice: Option<disc_save_choice::DiscChoice>,
     /// The game whose Play was refused because its BIOS check never answered.
     play_check_failed: Option<i64>,
+    /// The game whose Play was cancelled at the save question: nothing was started.
+    choice_cancelled: Option<(i64, std::time::Instant)>,
     /// The game whose "Use … instead" saved nothing, because the copies
     /// changed after the button was drawn.
     copies_changed: Option<i64>,
@@ -697,7 +702,28 @@ pub(super) fn play_source_from(
     }
 }
 
+/// The catalogues the status asks a system for, with the systems they name.
+/// `None` before catalogues and games are counted.
+fn needs_system(
+    status: &archivefs_core::dat::workflow_status::WorkflowStatus,
+) -> Option<BTreeMap<String, Vec<String>>> {
+    (status.catalogues.is_some() && status.games.is_some()).then(|| {
+        let choices = status.systems_to_choose();
+        let ids = choices.iter();
+        ids.map(|one| (one.id.clone(), one.systems.clone()))
+            .collect()
+    })
+}
+
 impl NativeWorkflows {
+    /// For half a minute after Cancel at the save question, the line the
+    /// status bar shows on whatever page the person is on.
+    pub(super) fn cancelled_note(&self) -> Option<&'static str> {
+        self.choice_cancelled
+            .filter(|(_, at)| at.elapsed() < CANCELLED_NOTE_FOR)
+            .map(|_| "Nothing was started: you cancelled at the save question. Your saves are unchanged.")
+    }
+
     /// After [`Self::note_catalogue_row`]: what this game's current verified
     /// catalogue match says its system is, when `verified` (the caller's own
     /// current answer) holds. Read for launch only; nothing is saved.
@@ -900,6 +926,7 @@ impl NativeWorkflows {
             disc_check: None,
             disc_choice: None,
             play_check_failed: None,
+            choice_cancelled: None,
             copies_changed: None,
             plain_next: false,
             play_once_for: None,
@@ -1350,6 +1377,17 @@ impl NativeWorkflows {
                     "No other RetroArch game can be started yet",
                     &self.app.launch_retroarch.busy_hint(),
                     crate::ui::components::StatusTone::Warning,
+                );
+            }
+            if self
+                .choice_cancelled
+                .is_some_and(|(game, _)| game == game_id)
+            {
+                crate::ui::components::banner(
+                    ui,
+                    "Nothing was started",
+                    "You cancelled at the save question. Your saves are unchanged. Press Play to be asked again.",
+                    crate::ui::components::StatusTone::Info,
                 );
             }
             if self.play_check_failed == Some(game_id) {
@@ -2194,6 +2232,10 @@ impl NativeWorkflows {
         // launch, as the Launch page's "Use once" does (kept in memory,
         // never saved), then the ordinary Play with all its checks.
         let play_once = action == ReadinessAction::PlayOnceInstead && self.start_play_once(game_id);
+        if action == ReadinessAction::Play || play_once {
+            // A new Play, for this or any game: "Nothing was started" no longer stands.
+            self.choice_cancelled = None;
+        }
         if action == ReadinessAction::Play && !play_was_offered {
             // Nothing is queued: the Launch page shows the checks, and Play
             // is pressed again once they pass.
@@ -2207,6 +2249,7 @@ impl NativeWorkflows {
             self.pending_on_card = false;
             self.play_asked = Some((game_id, std::time::Instant::now()));
             self.play_check_failed = None;
+            self.choice_cancelled = None;
             self.source_refused = false;
             let outcome = self.try_play(game_id);
             if outcome != PlayOutcome::Waiting {
@@ -3862,6 +3905,11 @@ impl NativeWorkflows {
         self.app.ensure_dat_sources_page_loaded().ok()?;
         let page = self.app.sources_ui.dat_sources_page.as_mut()?;
         let status = page.workflow_status(identification);
+        let list = &mut self.app.sources_ui.dat_sources_ui;
+        if list.local_source_status == crate::dat_sources_page::LocalDatStatusFilter::NeedsSystem {
+            // While it counts anew, the list stays.
+            list.needs_system = needs_system(&status).or(list.needs_system.take());
+        }
         let ui_state = &mut self.status_ui;
         let ask = if details {
             crate::workflow_status_view::show_details(ui, &status, ui_state)
@@ -3884,22 +3932,26 @@ impl NativeWorkflows {
             }
             Ask::Step(step) => {
                 let done = page.take_status_step(step);
-                if matches!(step, Step::ChooseSystems | Step::ShowUnused) {
+                if *step == Step::ChooseSystems {
+                    let list = &mut self.app.sources_ui.dat_sources_ui;
+                    list.needs_system = needs_system(&status);
+                    list.show_needs_system();
+                    self.open_dat_details = true;
+                }
+                if *step == Step::ShowUnused {
                     let list = &mut self.app.sources_ui.dat_sources_ui;
                     list.local_source_query.clear();
                     list.local_source_status =
                         crate::dat_sources_page::LocalDatStatusFilter::Unassigned;
                     list.show_unassigned_local_dat_sources = true;
+                    list.go_to_local_source = true;
                     self.open_dat_details = true;
                 }
                 // Reading again also counts the library again.
                 (!done || *step == Step::ReadAgain).then_some(ask)
             }
-            Ask::FindCatalogue(name) => {
-                let list = &mut self.app.sources_ui.dat_sources_ui;
-                list.local_source_query = name.clone();
-                list.local_source_status = crate::dat_sources_page::LocalDatStatusFilter::All;
-                list.show_all_local_dat_sources = true;
+            Ask::FindCatalogue(id) => {
+                self.app.sources_ui.dat_sources_ui.show_entry(id);
                 self.open_dat_details = true;
                 Some(ask)
             }
@@ -3934,6 +3986,11 @@ impl NativeWorkflows {
         std::mem::take(&mut self.open_dat_details)
     }
 
+    /// Whether the catalogue page goes to its list when it is drawn next.
+    pub(super) fn jump_to_catalogues(&mut self) -> &mut bool {
+        &mut self.app.sources_ui.dat_sources_ui.go_to_local_source
+    }
+
     pub(super) fn show_dat_sources(
         &mut self,
         ui: &mut egui::Ui,
@@ -3954,27 +4011,18 @@ impl NativeWorkflows {
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
         let inventory = if picker.loading {
-            "Reading the saved catalogue inventory…".to_owned()
+            "Counting your catalogues…".to_owned()
         } else if let Some(error) = &picker.error {
-            format!("Catalogue inventory unavailable: {error}")
+            format!("Your catalogues could not be counted: {error}")
         } else {
-            let rows = picker.summaries();
-            let ready = rows
-                .iter()
-                .filter(|row| row.enabled && row.availability.is_ready())
-                .count();
-            let disabled = rows.iter().filter(|row| !row.enabled).count();
-            format!(
-                "{} catalogue files on this computer: {ready} usable, {disabled} switched off",
-                rows.len()
-            )
+            crate::dat_catalogue_picker::in_plain_words(picker.summaries())
         };
         self.app.show_dat_sources_with_duel(ui);
         self.observe_dat_activity(activity);
         crate::ui::components::card(ui, |ui| {
-            ui.strong("Saved catalogue inventory");
+            ui.strong("Catalogues on this computer");
             ui.label(inventory);
-            ui.label("These counts describe catalogue files, not compatible selections or Verified games. Choose a platform in Identify Games, select compatible data, Preview, then confirm verification. Installing a catalogue does not check your games.");
+            ui.label("This counts catalogues, not games. EmuWiz checks your games against them in the background while automatic identification is on. To check one system yourself, open Identify Games.");
         });
         ui.heading("Import a catalogue");
         crate::ui::components::card(ui, |ui| {

@@ -161,7 +161,7 @@ Method:
 
 Environment actually observed on the research host (evidence for section 18):
 
-- `stat -f -c '%T'` on both `/home/davedap` and `/tmp` reports `ext2/ext3`. This matters:
+- `stat -f -c '%T'` on both `/home/user` and `/tmp` reports `ext2/ext3`. This matters:
   **the research host cannot reflink at all**, so any reflink path in EmuWiz must be
   exercised on btrfs/XFS/bcachefs/ZFS 2.2+ and must *fail closed* on this host by design.
 - `chdman` is present at `/usr/bin/chdman` and reports
@@ -1665,7 +1665,7 @@ Cited at the revision this document lands on (see the re-baseline note above):
 
 ### 20.5 Environment checks performed on the research host
 
-- `stat -f -c '%T'` → `ext2/ext3` for `/home/davedap` and `/tmp` (no reflink available here).
+- `stat -f -c '%T'` → `ext2/ext3` for `/home/user` and `/tmp` (no reflink available here).
 - `chdman --help` → `chdman - MAME Compressed Hunks of Data (CHD) manager 0.264`.
 - Tool presence: `7z`, `zip`, `unzip`, `filefrag`, `xfs_io`, `btrfs`, `du` present;
   `dolphin-tool`, `maxcso`, `dattool` absent.

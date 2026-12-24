@@ -85,6 +85,17 @@ fn a_game_whose_file_left_its_place_is_an_old_location_not_an_unchecked_game() {
         "it is not counted as unchecked"
     );
     assert_eq!(c.by_system["ZX Spectrum"].file_moved, 1);
+    // The status names a total and its parts, and they add up.
+    let shown = crate::dat::workflow_status::GameCounts::from_collection(&c);
+    assert_eq!((shown.games, shown.moved), (4, 1));
+    assert_eq!(
+        shown.games,
+        shown.verified
+            + shown.checked_without_match
+            + shown.need_choice
+            + shown.to_check
+            + shown.waiting
+    );
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! One-game DAT check and the Game Details verification panel, on the real
 //! verified-game fixture (production scan, audit and save; disposable profile).
 use super::super::game_verification_guidance::{
-    Action, Guidance, dat_verified_now, explain, file_state, freshness, saved_evidence,
+    Action, Guidance, Outcome, checked_already, dat_verified_now, explain, file_state, freshness,
+    saved_evidence,
 };
 use super::super::library::Game;
 use super::super::routes::Route;
@@ -10,14 +11,16 @@ use super::*;
 use archivefs_core::Database;
 use archivefs_core::dat::library_identity_summary::DatProvenanceFreshness;
 use archivefs_core::dat::sources::{DatSourceRegistry, load_dat_sources_config_from};
+use eframe::egui;
 use std::time::{Duration, Instant};
 
 /// The profile's catalogues, with the fixture DAT assigned to the game's
 /// system as a person does when registering it.
 fn inputs(f: &VerifiedGame) -> Inputs {
     let mut config = load_dat_sources_config_from(f.profile.join("dat_sources.toml")).unwrap();
-    let platform = f
-        .game()
+    // In a ZIP it is not at the fixture's own path.
+    let game = f.game().or_else(|| f.library().games.first().cloned());
+    let platform = game
         .and_then(|game| archivefs_core::canonical_platform_for_alias(&game.platform))
         .expect("fixture game has a known system")
         .to_string();
@@ -1370,6 +1373,17 @@ fn a_check_by_itself_that_no_catalogue_answers_says_why() {
                     "{:?}",
                     finished.finding
                 );
+                // The game's own page knows about this check afterwards.
+                let database = Database::open_read_only(&f.database).unwrap();
+                let said = checked_already(&game, &database, &[]).expect("it was checked");
+                let checked = said.checked.as_deref().unwrap_or_default();
+                assert!(checked.starts_with("Checked on 2"), "{checked}");
+                assert_eq!(
+                    Outcome::of(said.reason) == Outcome::CheckedWithoutMatch,
+                    finished.finding.not_in_this_catalogue(),
+                    "{:?}",
+                    finished.finding
+                );
             }
             _ => unreachable!(),
         }
@@ -1407,4 +1421,59 @@ fn a_check_by_itself_can_be_cancelled_while_it_is_prepared() {
     assert!(matches!(state.stage, Stage::Choose));
     assert_eq!(state.take_ended_by_itself(), None);
     assert!(!state.take_saved());
+}
+
+/// Checked again with a catalogue that does not list it: what another
+/// catalogue confirmed for the unchanged file stays, on both pages.
+#[test]
+fn a_check_that_settles_nothing_leaves_an_earlier_confirmed_result_standing() {
+    let (f, game) = zipped();
+    let mut loaded = catalogues_with_another_first(&f, "SNES", "Another Game.fig");
+    let first = loaded.clone();
+    let mut state = State::default();
+    assert!(state.check_by_itself(Target::of(&game), move || Ok(first)));
+    let ended = |stage: &Stage| matches!(stage, Stage::Finished(_) | Stage::Failed(_));
+    wait(&mut state, ended);
+    assert!(
+        matches!(&state.stage, Stage::Finished(done) if done.finding == Finding::Verified),
+        "confirmed first"
+    );
+    let saved = dat_rows(&f);
+    let listed = || {
+        f.library()
+            .games
+            .first()
+            .cloned()
+            .expect("the ZIP is listed")
+    };
+    let game = listed();
+    assert!(game.dat_exact.is_some());
+
+    let own = super::super::verified_game_fixture::DAT_SOURCE_ID;
+    let registry = &mut loaded.inventory.local_registry;
+    registry.get_mut(own).unwrap().enabled = false;
+    let mut state = State::default();
+    assert!(state.check_by_itself(Target::of(&game), move || Ok(loaded)));
+    wait(&mut state, ended);
+    let Stage::Finished(finished) = &state.stage else {
+        panic!("it was checked");
+    };
+    assert!(finished.finding.not_in_this_catalogue());
+    assert!(finished.still_confirmed);
+    assert_eq!(dat_rows(&f), saved, "the confirmed result is untouched");
+
+    state.confirmed = game.dat_exact.is_some();
+    // Drawn as in the program, whose card titles have a style of their own.
+    let context = egui::Context::default();
+    crate::ui::theme::apply(&context);
+    let output = context.run(egui::RawInput::default(), |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            let _ = show(ui, &mut state, game.archive.id);
+        });
+    });
+    let painted = crate::transaction_outcome::test_support::rendered_text(&output);
+    assert!(painted.contains(STILL_CONFIRMED), "{painted}");
+    let game = listed();
+    assert!(game.dat_exact.is_some());
+    assert_eq!(panel(&f, &game).reason, "Verified");
 }

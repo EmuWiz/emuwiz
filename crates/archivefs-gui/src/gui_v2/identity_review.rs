@@ -422,6 +422,11 @@ impl Review {
             ReviewState::Conflict { detail } if partly(detail) => {
                 "Only part of this game was matched"
             }
+            ReviewState::Conflict { detail }
+                if archivefs_core::dat::title_choice::is_known_bad_dump(detail) =>
+            {
+                archivefs_core::dat::title_choice::KNOWN_BAD_DUMP
+            }
             ReviewState::Conflict { .. } => "The evidence disagrees",
             ReviewState::Ambiguous { .. } => "We found more than one possible match",
             ReviewState::NoSystem => "This game needs a system",
@@ -457,6 +462,9 @@ impl Review {
                 "This set was checked against the MAME reference data.".to_string()
             }
             ReviewState::Conflict { detail } if partly(detail) => detail.clone(),
+            ReviewState::Conflict { detail } if archivefs_core::dat::title_choice::is_known_bad_dump(detail) => {
+                archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE.to_string()
+            }
             ReviewState::Conflict { detail } => format!(
                 "Trusted evidence disagrees about what this is ({detail}). EmuWiz will not pick one for you."
             ),
