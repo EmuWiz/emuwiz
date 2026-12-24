@@ -2529,10 +2529,14 @@ impl StandaloneLaunchState {
                 (!self.was_cancelled()).then(|| error.clone())
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xemu(process)))) => {
-                process.stopped_early()
+                process
+                    .stopped_early_report()
+                    .and_then(|report| exit_failure_text("xemu", report))
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xenia(process)))) => {
-                process.stopped_early()
+                process
+                    .stopped_early_report()
+                    .and_then(|report| exit_failure_text("Xenia", report))
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Mgba(process)))) => {
                 process.exit_report().and_then(mgba::exit_failure)
@@ -2592,21 +2596,10 @@ impl StandaloneLaunchState {
 
     /// What went wrong in words, where the particulars are long.
     pub(crate) fn failure_message(&self) -> Option<&'static str> {
-        let early = match &self.tracked {
-            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xemu(process)))) => {
-                process.stopped_early()
-            }
-            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xenia(process)))) => {
-                process.stopped_early()
-            }
-            _ => None,
-        };
-        early
-            .map(|_| "The emulator closed soon after starting.")
-            .or_else(|| {
-                self.crash_words()
-                    .map(|_| "The emulator stopped unexpectedly.")
-            })
+        // An early end of xemu or Xenia is worded by `ended_words` itself: its
+        // sentence comes with the failure text.
+        self.crash_words()
+            .map(|_| "The emulator stopped unexpectedly.")
     }
 
     /// How many standalone starts have been pressed so far.
@@ -3952,6 +3945,30 @@ impl RetroArchLaunchState {
                 Some(launch_error_message(error).1)
             }
             Some((_, RetroArchLaunchStage::FailedCheats { message })) => Some(message.clone()),
+            // RetroArch ended with an error that Daedalus names: the same words
+            // as the Launch page, its output only under Technical details.
+            Some((
+                _,
+                RetroArchLaunchStage::Exited {
+                    process,
+                    failure: Some(notice),
+                    ..
+                },
+            )) => Some(ended_words::failure_text_with(
+                &notice.plain_sentence(),
+                process.exit_report(),
+            )),
+            Some((
+                _,
+                RetroArchLaunchStage::ExitedCheats {
+                    session,
+                    failure: Some(notice),
+                    ..
+                },
+            )) => Some(ended_words::failure_text_with(
+                &notice.plain_sentence(),
+                session.process().and_then(|process| process.exit_report()),
+            )),
             _ => None,
         }
     }
@@ -4619,6 +4636,11 @@ impl DolphinLaunchState {
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
             Some((_, DolphinLaunchStage::Failed { error })) => Some(format!("{error:?}")),
+            // Dolphin ended almost at once with an error: said in plain words,
+            // what it printed only in the technical part.
+            Some((_, DolphinLaunchStage::Exited { process, .. })) => process
+                .stopped_early_report()
+                .and_then(|report| exit_failure_text("Dolphin", report)),
             _ => None,
         }
     }
@@ -4800,6 +4822,9 @@ impl Pcsx2LaunchState {
         }
         match &self.tracked {
             Some((_, Pcsx2LaunchStage::Failed { error })) => Some(format!("{error:?}")),
+            Some((_, Pcsx2LaunchStage::Exited { process })) => process
+                .stopped_early_report()
+                .and_then(|report| exit_failure_text("PCSX2", report)),
             _ => None,
         }
     }

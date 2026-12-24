@@ -632,6 +632,15 @@ impl LaunchedXemuProcess {
         )
     }
 
+    /// The exit report, when it closed almost at once (see
+    /// [`Self::stopped_early`]): for a caller that words it itself and keeps
+    /// the program's own text out of plain sentences.
+    pub fn stopped_early_report(&self) -> Option<&ProcessExitReport> {
+        let report = self.watched.exit_report()?;
+        crate::launch::process_spawn::early_exit_explanation("xemu", self.ran?, report)?;
+        Some(report)
+    }
+
     pub fn is_running(&self) -> bool {
         self.watched.is_running()
     }

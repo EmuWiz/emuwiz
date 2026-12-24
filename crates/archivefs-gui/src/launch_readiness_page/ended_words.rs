@@ -73,14 +73,11 @@ fn of_failed_exit_for(
     report: &ProcessExitReport,
     redactor: &Redactor,
 ) -> Option<EndedWords> {
-    let (how_it_ended, readable) = match &report.status {
+    let readable = match &report.status {
         Ok(status) if status.success() => return None,
         Ok(status) if asked_to_stop(status) => return None,
-        Ok(status) => (status.to_string(), true),
-        Err(error) => (
-            format!("EmuWiz could not read how it ended: {error}"),
-            false,
-        ),
+        Ok(_) => true,
+        Err(_) => false,
     };
     let sentence = if readable {
         match known_reason(emulator, &report.stderr) {
@@ -90,6 +87,18 @@ fn of_failed_exit_for(
     } else {
         format!("{emulator} ended, and EmuWiz could not tell how.")
     };
+    Some(EndedWords {
+        sentence,
+        technical: technical_of(report, redactor),
+    })
+}
+
+/// How it ended and the last lines it printed, redacted, for the technical box.
+fn technical_of(report: &ProcessExitReport, redactor: &Redactor) -> String {
+    let how_it_ended = match &report.status {
+        Ok(status) => status.to_string(),
+        Err(error) => format!("EmuWiz could not read how it ended: {error}"),
+    };
     let printed = if report.stderr.is_empty() {
         "It printed nothing.".to_string()
     } else {
@@ -97,10 +106,17 @@ fn of_failed_exit_for(
             .trim_end()
             .to_string()
     };
-    Some(EndedWords {
-        sentence,
-        technical: format!("How it ended: {}\n{printed}", redactor.text(&how_it_ended)),
-    })
+    format!("How it ended: {}\n{printed}", redactor.text(&how_it_ended))
+}
+
+/// A text for a launch state, with a sentence of Daedalus's own (the same
+/// words as the Launch page) and the technical part from the exit report.
+pub(crate) fn failure_text_with(sentence: &str, report: Option<&ProcessExitReport>) -> String {
+    let technical = match report {
+        Some(report) => technical_of(report, &Redactor::for_current_user()),
+        None => "How it ended: EmuWiz has no exit report for it.".to_string(),
+    };
+    format!("{sentence}\n{technical}")
 }
 
 /// Asked to close by the player, a launcher or EmuWiz: not a fault.
@@ -261,5 +277,23 @@ mod tests {
         assert_eq!(failure_text("mGBA", &exited(0, "")), None);
         assert_eq!(failure_text("mGBA", &exited(libc::SIGTERM, "")), None);
         assert!(failure_text("mGBA", &exited(256, "x\n")).is_some());
+    }
+
+    #[test]
+    fn a_sentence_of_daedalus_keeps_its_words_and_gets_the_technical_part_from_the_report() {
+        let text = failure_text_with("The launch failed.", Some(&exited(256, "oops\n")));
+        assert_eq!(sentence_of(&text), "The launch failed.");
+        assert!(text.contains("oops"), "{text}");
+        let without = failure_text_with("The launch failed.", None);
+        assert_eq!(sentence_of(&without), "The launch failed.");
+        let notice = super::super::failure_notice::FailureNotice {
+            headline: "The launch failed, and the evidence does not show why".into(),
+            lines: vec!["Exited with status 1 (as reported).".into()],
+            next_step: None,
+        };
+        assert_eq!(
+            notice.plain_sentence(),
+            "The launch failed, and the evidence does not show why. Exited with status 1 (as reported)."
+        );
     }
 }
