@@ -750,3 +750,70 @@ fn a_persons_chosen_title_does_not_back_a_saved_disk_order() {
         &revisions
     ));
 }
+
+#[test]
+fn a_catalogue_counted_set_says_how_many_discs_and_which_is_not_here() {
+    let root = temp_root("certain-line");
+    let (mut set, _paths) = verified_set(&root, 3);
+    assert_eq!(certain_disc_line(&set).as_deref(), Some("3 discs"));
+    set.members.remove(1);
+    set.state = MediaSetState::IncompleteSet;
+    assert_eq!(
+        certain_disc_line(&set).as_deref(),
+        Some("3 discs · disc 2 of 3 isn't here")
+    );
+    set.members.truncate(1);
+    assert_eq!(
+        certain_disc_line(&set).as_deref(),
+        Some("3 discs · disc 2 of 3, disc 3 of 3 aren't here")
+    );
+    // A lone disc of a catalogue-counted set is the card's main case.
+    let lines = disc_lines_of(std::slice::from_ref(&set));
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        lines.values().next().map(String::as_str),
+        Some("3 discs · disc 2 of 3, disc 3 of 3 aren't here")
+    );
+}
+
+#[test]
+fn file_names_alone_never_say_how_many_discs() {
+    let root = temp_root("names-only-line");
+    let names = ["Game (Disc 1 of 3).iso", "Game (Disc 3 of 3).iso"];
+    let paths: Vec<PathBuf> = names.iter().map(|name| root.join(name)).collect();
+    for path in &paths {
+        fs::write(path, [0u8; 16]).unwrap();
+    }
+    let archives = catalogue_archives(&paths);
+    let sets = sets_from(&[], &archives);
+    let context = MultiDiscLaunchContext::for_content(&sets, &paths[0], &archives).unwrap();
+    // The guidance may still show its name-based hint, but no sure line.
+    assert!(
+        certain_disc_line(&context.sets[0]).is_none(),
+        "{:?}",
+        certain_disc_line(&context.sets[0])
+    );
+    assert!(disc_lines_of(&context.sets).is_empty());
+}
+
+#[test]
+fn a_catalogue_set_without_a_known_total_says_nothing_sure() {
+    let root = temp_root("unknown-total-line");
+    let (set, _paths) = catalogue_set(
+        &root,
+        MediaFamily::Optical,
+        &["Orbit (USA) (Disc 1)", "Orbit (USA) (Disc 2)"],
+        None,
+    );
+    assert!(certain_disc_line(&set).is_none());
+}
+
+#[test]
+fn the_words_follow_the_count_and_the_gaps() {
+    assert_eq!(disc_words(1, "disc", &[]), "1 disc");
+    assert_eq!(disc_words(2, "disk", &[]), "2 disks");
+    assert_eq!(
+        disc_words(4, "disc", &["Disc 3 of 4".into()]),
+        "4 discs · disc 3 of 4 isn't here"
+    );
+}

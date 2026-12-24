@@ -715,6 +715,110 @@ pub(crate) struct DiscGuidance {
     pub(crate) launch: Option<String>,
 }
 
+/// What one medium of this set is called ("Disc", "Disk", "Tape", "Part", "Reel").
+fn medium_noun(set: &MediaSet) -> &'static str {
+    let unit = set
+        .expected_count
+        .as_ref()
+        .map(|(count, _)| count.unit)
+        .or_else(|| {
+            set.members
+                .iter()
+                .find_map(|m| Some(m.ordinal.as_ref()?.unit))
+        });
+    match (unit, set.family) {
+        (Some(OrdinalUnit::Part), _) => "Part",
+        (Some(OrdinalUnit::Reel), _) => "Reel",
+        (_, Some(MediaFamily::Floppy)) => "Disk",
+        (_, Some(MediaFamily::Tape)) => "Tape",
+        _ => "Disc",
+    }
+}
+
+/// "Disc 2 of 3" for each gap. An unnumbered game medium may be the very one a
+/// gap would name, so no number is called missing until each has one. Extras
+/// are never numbered.
+fn missing_labels(
+    set: &MediaSet,
+    gaps: &[archivefs_core::launch::topology::MediaTopologyMissingMedia],
+    noun: &str,
+) -> Vec<String> {
+    let numbered = set.members.iter().all(|member| {
+        member.ordinal.is_some()
+            || matches!(
+                member.role,
+                MediaRole::BonusMedia
+                    | MediaRole::ExtrasMedia
+                    | MediaRole::SaveMedia
+                    | MediaRole::DemoMedia
+                    | MediaRole::AudioMedia
+            )
+    });
+    if !numbered {
+        return Vec::new();
+    }
+    let total = set
+        .expected_count
+        .as_ref()
+        .map_or(set.members.len(), |(count, _)| usize::from(count.count));
+    gaps.iter()
+        .map(|missing| format!("{noun} {} of {total}", missing.number))
+        .collect()
+}
+
+/// "3 discs", or "3 discs · disc 2 of 3 isn't here": said only when the number
+/// of discs is known for certain, from a catalogue or from a disc list the
+/// player confirmed. A count worked out from file names alone says nothing.
+pub(crate) fn certain_disc_line(set: &MediaSet) -> Option<String> {
+    let count = match &set.expected_count {
+        Some((count, provenance)) if provenance.trusted() => usize::from(count.count),
+        _ if archivefs_core::media_set::player_confirmed::player_confirmed_launchable(set) => {
+            set.members.len()
+        }
+        _ => return None,
+    };
+    let noun = medium_noun(set);
+    let projection = project_media_set_for_launch(set, None);
+    let missing = missing_labels(set, &projection.missing_media, noun);
+    Some(disc_words(count, &noun.to_ascii_lowercase(), &missing))
+}
+
+/// The certain disc line of every file of every set that has one, by path.
+/// Pure and quick: it reads no file, so a large library costs only its sets.
+pub(crate) fn disc_lines_of(
+    sets: &[MediaSet],
+) -> std::collections::HashMap<std::path::PathBuf, String> {
+    let mut lines = std::collections::HashMap::new();
+    for set in sets {
+        let Some(line) = certain_disc_line(set) else {
+            continue;
+        };
+        for representation in set.members.iter().flat_map(|m| &m.representations) {
+            lines.insert(representation.record.source.path.clone(), line.clone());
+        }
+    }
+    lines
+}
+
+/// The wording of [`certain_disc_line`], from the count and the gaps.
+fn disc_words(count: usize, noun: &str, missing: &[String]) -> String {
+    let mut line = format!("{count} {noun}{}", if count == 1 { "" } else { "s" });
+    let gaps: Vec<String> = missing
+        .iter()
+        .map(|gap| {
+            let mut gap = gap.clone();
+            gap[..1].make_ascii_lowercase();
+            gap
+        })
+        .collect();
+    match gaps.as_slice() {
+        [] => {}
+        [one] => line.push_str(&format!(" · {one} isn't here")),
+        many => line.push_str(&format!(" · {} aren't here", many.join(", "))),
+    }
+    line
+}
+
 /// Built from the existing topology projection; never orders by filename.
 pub(crate) fn guidance(
     set: &MediaSet,
@@ -764,22 +868,7 @@ pub(crate) fn guidance(
         && projection.start_media.is_some()
         && duplicate.is_none();
     let order_usable = order_verified || order_confirmed;
-    let unit = set
-        .expected_count
-        .as_ref()
-        .map(|(count, _)| count.unit)
-        .or_else(|| {
-            set.members
-                .iter()
-                .find_map(|m| Some(m.ordinal.as_ref()?.unit))
-        });
-    let noun = match (unit, set.family) {
-        (Some(OrdinalUnit::Part), _) => "Part",
-        (Some(OrdinalUnit::Reel), _) => "Reel",
-        (_, Some(MediaFamily::Floppy)) => "Disk",
-        (_, Some(MediaFamily::Tape)) => "Tape",
-        _ => "Disc",
-    };
+    let noun = medium_noun(set);
     let mut discs = Vec::new();
     let mut this_index = None;
     for (index, step) in projection.media_sequence.iter().enumerate() {
@@ -820,32 +909,7 @@ pub(crate) fn guidance(
             .collect(),
         _ => Vec::new(),
     };
-    // An unnumbered game medium may be the very one a gap would name, so no
-    // number is called missing until each has one. Extras are never numbered.
-    let numbered = set.members.iter().all(|member| {
-        member.ordinal.is_some()
-            || matches!(
-                member.role,
-                MediaRole::BonusMedia
-                    | MediaRole::ExtrasMedia
-                    | MediaRole::SaveMedia
-                    | MediaRole::DemoMedia
-                    | MediaRole::AudioMedia
-            )
-    });
-    let gaps: &[_] = if numbered {
-        &projection.missing_media
-    } else {
-        &[]
-    };
-    let total = set
-        .expected_count
-        .as_ref()
-        .map_or(set.members.len(), |(count, _)| usize::from(count.count));
-    let missing_media: Vec<String> = gaps
-        .iter()
-        .map(|missing| format!("{noun} {} of {total}", missing.number))
-        .collect();
+    let missing_media = missing_labels(set, &projection.missing_media, noun);
     let mut conflicts = projection.conflicts.clone();
     conflicts.extend(set.conflicts.iter().map(|conflict| conflict.detail.clone()));
     if let Some(number) = duplicate {
@@ -889,6 +953,10 @@ pub(crate) fn guidance(
             ));
         }
     }
+    let total = set
+        .expected_count
+        .as_ref()
+        .map_or(set.members.len(), |(count, _)| usize::from(count.count));
     let count = total.max(set.members.len());
     let noun = noun.to_ascii_lowercase();
     let headline = if order_verified {

@@ -403,6 +403,12 @@ impl App {
                     if let Some(note) = note {
                         ui.label(note);
                         context.request_repaint_after(std::time::Duration::from_secs(31));
+                    } else if let Some(line) = self.library_work_line() {
+                        // Moves, an Undo or another change to the library are
+                        // running: never "Ready" then.
+                        super::busy_symbol::show(ui);
+                        ui.label(line);
+                        context.request_repaint_after(std::time::Duration::from_millis(500));
                     } else {
                         ui.label("Ready · browsing does not change your game files");
                     }
@@ -3426,7 +3432,12 @@ impl App {
                 discs: self
                     .game_detail_facts
                     .discs_for(id, &self.library)
-                    .map(|found| found.guidance.headline.as_str()),
+                    .map(|found| {
+                        found
+                            .certain
+                            .as_deref()
+                            .unwrap_or(found.guidance.headline.as_str())
+                    }),
                 // From the BIOS panel's worker; absent until it has answered,
                 // and then the row names the copy and says nothing about
                 // who chose it.
@@ -3837,7 +3848,11 @@ impl App {
             {
                 // No known system: Check Games opens on its system list, not
                 // on whichever system was chosen there last.
-                self.go_verification(check.route(game));
+                let route = check.route(game);
+                if super::game_verification_guidance::opens_catalogues_for(&route, game) {
+                    self.review.dat_context = Some((id, game.platform.clone()));
+                }
+                self.go_verification(route);
             }
             for (icon, label, section) in [
                 (NavIcon::Picture, "Artwork, Manuals & Extras", Section::Artwork),

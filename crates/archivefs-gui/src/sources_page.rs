@@ -1764,7 +1764,7 @@ pub(super) fn show_sources_page_with_mount_root_and_role(
         let mut open = true;
         let mut submit = false;
         let mut cancel = false;
-        egui::Window::new("Add Folder")
+        crate::ui::components::centered_window("Add Folder")
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
@@ -1837,7 +1837,7 @@ pub(super) fn show_sources_page_with_mount_root_and_role(
         let mut confirmed = false;
         let mut cancel = false;
         let mut keep_catalogue = dialog.keep_catalogue;
-        egui::Window::new("Remove this source from EmuWiz?")
+        crate::ui::components::centered_window("Remove this source from EmuWiz?")
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
@@ -1889,7 +1889,7 @@ pub(super) fn show_sources_page_with_mount_root_and_role(
         let mut open = true;
         let mut save = false;
         let mut cancel = false;
-        egui::Window::new("Change source role")
+        crate::ui::components::centered_window("Change source role")
             .collapsible(false)
             .resizable(false)
             .open(&mut open)

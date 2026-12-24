@@ -969,7 +969,7 @@ impl App {
         }
         if let Some((identity, title)) = self.tools.rpcs3_installed.confirm_remove.clone() {
             let mut answer = None;
-            egui::Window::new(remove_title(&title))
+            crate::ui::components::centered_window(remove_title(&title))
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {

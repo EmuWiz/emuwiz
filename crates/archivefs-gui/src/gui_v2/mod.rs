@@ -1782,7 +1782,7 @@ impl App {
         let shown =
             context.data(|d| d.get_temp::<bool>(held)).unwrap_or(false) || organise.close_when_done;
         if shown {
-            egui::Window::new("EmuWiz is changing your library")
+            crate::ui::components::centered_window("EmuWiz is changing your library")
                 .collapsible(false)
                 .resizable(false)
                 .show(context, |ui| {
@@ -1856,7 +1856,7 @@ impl App {
                 context.data_mut(|d| d.remove::<bool>(held));
             }
             AptStepState::WaitingForPassword => {
-                egui::Window::new("Waiting for your password")
+                crate::ui::components::centered_window("Waiting for your password")
                     .collapsible(false)
                     .resizable(false)
                     .show(context, |ui| {
@@ -1875,7 +1875,7 @@ impl App {
                     context.data_mut(|d| d.insert_temp(held, true));
                 }
                 if context.data(|d| d.get_temp::<bool>(held)).unwrap_or(false) {
-                    egui::Window::new("EmuWiz is finishing a package change")
+                    crate::ui::components::centered_window("EmuWiz is finishing a package change")
                         .collapsible(false)
                         .resizable(false)
                         .show(context, |ui| {

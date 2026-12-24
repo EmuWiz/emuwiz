@@ -1012,7 +1012,7 @@ fn show_psu_export_dialog(ui: &mut egui::Ui, advanced_mode: bool) {
         return;
     };
     let mut close = false;
-    egui::Window::new("Export PS2 save as PSU")
+    crate::ui::components::centered_window("Export PS2 save as PSU")
         .enabled(!background::busy(ui.ctx()))
         .id(id)
         .collapsible(false)
@@ -1113,7 +1113,7 @@ fn show_export_dialog(ui: &mut egui::Ui) {
         return;
     };
     let mut close = false;
-    egui::Window::new("Export one PS2 file")
+    crate::ui::components::centered_window("Export one PS2 file")
         .enabled(!background::busy(ui.ctx()))
         .id(id)
         .collapsible(false)
@@ -1281,7 +1281,7 @@ fn show_psu_restore_dialog(ui: &mut egui::Ui, advanced_mode: bool) {
     };
     let mut close = false;
     let mut next_state = None;
-    egui::Window::new("Restore PS2 save")
+    crate::ui::components::centered_window("Restore PS2 save")
         .enabled(!background::busy(ui.ctx()))
         .id(id)
         .collapsible(false)

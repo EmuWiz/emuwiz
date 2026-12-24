@@ -67,6 +67,9 @@ pub(super) struct DiscLookup {
     pub game: i64,
     pub library: usize,
     pub guidance: DiscGuidance,
+    /// "3 discs" / "3 discs · disc 2 of 3 isn't here", only when the number of
+    /// discs is certain (a catalogue or a confirmed list), never from names.
+    pub certain: Option<String>,
     /// Label and game of each other disc that has its own library entry.
     pub links: Vec<(String, i64)>,
 }
@@ -157,10 +160,12 @@ pub(super) fn look_up(library: &SharedLibrary, id: i64) -> Option<DiscLookup> {
             })
             .collect();
         let links = disc_links(&members, id, &guidance);
+        let certain = crate::multidisc_launch_view::certain_disc_line(set);
         return Some(DiscLookup {
             game: id,
             library: library_key(library),
             guidance,
+            certain,
             links,
         });
     }
@@ -186,10 +191,12 @@ pub(super) fn look_up(library: &SharedLibrary, id: i64) -> Option<DiscLookup> {
         .map(|set| {
             let guidance = crate::multidisc_launch_view::guidance(set, path, None);
             let links = disc_links(&neighbours, id, &guidance);
+            let certain = crate::multidisc_launch_view::certain_disc_line(set);
             DiscLookup {
                 game: id,
                 library: library_key(library),
                 guidance,
+                certain,
                 links,
             }
         });
