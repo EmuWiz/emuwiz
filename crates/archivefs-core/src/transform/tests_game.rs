@@ -2292,3 +2292,115 @@ fn a_carrying_move_undo_crashed_at_any_step_keeps_game_and_save_together() {
         assert!(!exists(gone), "step {step}: no second copy");
     }
 }
+
+fn history_of(fx: &Fx) -> PathBuf {
+    fx.db
+        .path()
+        .parent()
+        .unwrap()
+        .join(crate::dat::rename_apply::journal::RENAME_TRANSACTIONS_DIRECTORY)
+}
+
+/// Moving a game does not take a name an unfinished Undo needs: refused in
+/// the preview, and directly before the first write for an older preview.
+#[test]
+fn a_move_does_not_take_a_name_an_unfinished_undo_needs() {
+    use crate::dat::rom_organisation::rename_guard_tests::{finish_undo, unfinished_undo};
+    let fx = Fx::new(false);
+    let (plan, digest) = fx.plan();
+    let history = history_of(&fx);
+    let now = fx.root_b.join("nes").join("Renamed.nes");
+    let mut undo = unfinished_undo(&history, &plan.destination_path, &now);
+
+    let late = fx.preview(&fx.source, &fx.dest_dir);
+    assert!(late.plan.is_none());
+    assert!(
+        late.blockers
+            .iter()
+            .any(|why| why.contains("is the old name")),
+        "{:?}",
+        late.blockers
+    );
+    let refused = apply(&fx.ctx(), &plan, &digest);
+    assert!(
+        !matches!(refused, Ok(TxnState::Complete)),
+        "it has to refuse: {refused:?}"
+    );
+    assert_eq!(read(&fx.source).as_ref(), Some(&fx.content));
+    assert!(!exists(&plan.destination_path));
+
+    finish_undo(&history, &mut undo);
+    let (plan, digest) = fx.plan();
+    assert_eq!(
+        apply(&fx.ctx(), &plan, &digest).unwrap(),
+        TxnState::Complete
+    );
+}
+
+/// A damaged History record does not stop a move, but the preview says it;
+/// an Undo that starts after the first check still keeps its name.
+#[test]
+fn a_move_names_a_damaged_record_and_asks_again_before_the_rename() {
+    use crate::dat::rom_organisation::rename_guard_tests::unfinished_undo;
+    let fx = Fx::new(false);
+    let history = history_of(&fx);
+    std::fs::create_dir_all(&history).unwrap();
+    std::fs::write(history.join("zz-damaged.json"), b"{ not a journal").unwrap();
+    let preview = fx.preview(&fx.source, &fx.dest_dir);
+    let (plan, digest) = (preview.plan.unwrap(), preview.digest.unwrap());
+    assert!(
+        preview
+            .effects
+            .iter()
+            .any(|line| line.contains("could not be read")),
+        "{:?}",
+        preview.effects
+    );
+    let step = plan
+        .steps
+        .iter()
+        .position(|step| matches!(step, Step::Rename { to, .. } if *to == plan.destination_path))
+        .unwrap();
+    let (wanted, now) = (
+        plan.destination_path.clone(),
+        fx.root_b.join("nes/Renamed.nes"),
+    );
+    let mut ctx = fx.ctx();
+    ctx.fault = Some(FaultPlan::tracing().with_hook(
+        Point::Step {
+            step,
+            at: "before_rename",
+        },
+        move || {
+            unfinished_undo(&history, &wanted, &now);
+        },
+    ));
+    let state = apply(&ctx, &plan, &digest);
+    assert!(!matches!(state, Ok(TxnState::Complete)), "{state:?}");
+    assert!(!exists(&plan.destination_path));
+    assert_eq!(read(&fx.source).as_ref(), Some(&fx.content));
+}
+
+/// The kept originals of a move are not removed for good while an Undo that
+/// held this game back still needs it; other games' Undos do not matter, and
+/// it ends with that Undo.
+#[test]
+fn kept_originals_stay_while_an_unfinished_undo_needs_the_game() {
+    use super::super::release::unfinished_renames;
+    use crate::dat::rom_organisation::rename_guard_tests::{finish_undo, unfinished_undo};
+    let fx = Fx::new(false);
+    let history = history_of(&fx);
+    let catalogue = fx.db.path().to_path_buf();
+    let ours = [fx.source.clone()];
+    let nes = fx.root_a.join("nes");
+    unfinished_undo(&history, &nes.join("Else.nes"), &nes.join("Else now.nes"));
+    unfinished_renames(&catalogue, &ours).unwrap();
+    let mut undo = unfinished_undo(&history, &nes.join("Old Name.nes"), &fx.source);
+    let why = unfinished_renames(&catalogue, &ours).unwrap_err();
+    assert!(
+        why.contains("an earlier Undo still needs") && why.contains("nothing was removed"),
+        "{why}"
+    );
+    finish_undo(&history, &mut undo);
+    unfinished_renames(&catalogue, &ours).unwrap();
+}
