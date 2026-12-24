@@ -756,6 +756,8 @@ pub(super) enum Payload {
         mame_reconstructions: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
         evidence: Vec<archivefs_core::dat::rename_apply::seal::JournalEvidence>,
     },
+    /// The rename history could not be read at all (its folder unknown).
+    RepairHistoryFailed(String),
     LooseChecksums(archivefs_core::repair::loose_checksums::ChecksumReport),
     ZipLooseScan(Box<archivefs_core::repair::archive_loose_scan::ArchiveLooseScanReport>),
     EquivalentScan(Box<super::equivalent_duplicates::EquivalentScan>),
@@ -1936,11 +1938,16 @@ pub(super) fn execute(
             super::duplicate_undo::undo(*record, &cancel, generation),
         ))),
         Command::LoadRepairHistory => {
-            let journal_dir =
-                archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
-                    .map_err(|error| error.to_string())?;
-            let legacy_dirs = archivefs_core::dat::rename_apply::seal::recognised_legacy_dirs();
-            Ok(load_repair_history(&journal_dir, &legacy_dirs))
+            // Always answers: History must learn the read ended, also when
+            // it could not be done, never keep saying it is checking.
+            match archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir() {
+                Ok(journal_dir) => {
+                    let legacy_dirs =
+                        archivefs_core::dat::rename_apply::seal::recognised_legacy_dirs();
+                    Ok(load_repair_history(&journal_dir, &legacy_dirs))
+                }
+                Err(error) => Ok(Payload::RepairHistoryFailed(error.to_string())),
+            }
         }
         Command::CreateStarterConfig { expected } => {
             create_starter_config_at(&expected)?;

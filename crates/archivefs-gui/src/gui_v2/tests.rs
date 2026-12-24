@@ -185,6 +185,11 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         repair_confirm: false,
         repair_job: None,
         repair_history: Vec::new(),
+        // Tests start with the rename history read, as after the first answer.
+        repair_history_read: true,
+        history_looked_again: None,
+        history_asked_again: false,
+        repair_history_failed: None,
         undo_confirm: None,
         undo_job: None,
         undo_generation: 0,

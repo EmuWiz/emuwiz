@@ -34,14 +34,19 @@ use super::backend::DuplicateRepairRecord;
 use super::library::Library;
 use super::routes::{Route, Section};
 
-/// Entries examined per transaction for target/game evidence and for the
-/// preview's safety check. Larger receipts say how many were not examined.
 /// Until the rename history has answered once (it is read after the
 /// library, so a slow drive never holds the games back), History says so
 /// and offers no Undo from it.
 pub(super) const CHECKING_RENAME_HISTORY: &str =
     "Checking rename history\u{2026} Undo for renames is offered once it has been checked.";
 
+/// The rename history could not be read: said with the reason, no Undo for
+/// renames is offered from it.
+pub(super) const RENAME_HISTORY_NOT_READ: &str =
+    "The rename history could not be read, so Undo for renames is not offered.";
+
+/// Entries examined per transaction for target/game evidence and for the
+/// preview's safety check. Larger receipts say how many were not examined.
 pub(super) const MAX_EVIDENCE_ENTRIES: usize = 200;
 /// Rows painted before "Show more". Presentation only.
 pub(super) const PAGE_SIZE: usize = 50;
@@ -2002,7 +2007,21 @@ impl super::App {
         self.link_repair_history.ensure_fresh(ui.ctx(), false);
 
         ui.label("This is a record of what EmuWiz did earlier. It is history, not the current state of your files. Browsing it changes nothing.");
-        if !self.repair_history_read {
+        if let Some(error) = self.repair_history_failed.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("{RENAME_HISTORY_NOT_READ} ({error})"),
+                );
+                if ui.button("Try again").clicked() {
+                    self.repair_history_failed = None;
+                    if !self.send(0, super::Command::LoadRepairHistory) {
+                        self.repair_history_failed =
+                            Some("the rename history could not be asked for".into());
+                    }
+                }
+            });
+        } else if !self.repair_history_read {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.weak(CHECKING_RENAME_HISTORY);
@@ -2050,7 +2069,8 @@ impl super::App {
                     || self.organisation.r2.has_state()
                     || has_conversion_records => {}
             // Not "no history" before the rename history has answered.
-            Err(EmptyCause::NoHistory) if !self.repair_history_read => {}
+            Err(EmptyCause::NoHistory)
+                if !self.repair_history_read || self.repair_history_failed.is_some() => {}
             Err(cause) => {
                 let (title, body) = empty_copy(cause);
                 super::imagery::empty_state(
@@ -2666,7 +2686,7 @@ impl super::App {
 
     /// Journals held back because a drive they name did not answer are
     /// looked at again while History is open, at most every half minute.
-    fn look_again_at_unanswered_journals(&mut self) {
+    pub(super) fn look_again_at_unanswered_journals(&mut self) {
         const AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
         let unanswered = self.journal_evidence.iter().any(|item| {
             matches!(

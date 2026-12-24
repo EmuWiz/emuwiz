@@ -282,3 +282,106 @@ fn legacy_records_keep_their_facts_are_searchable_and_never_offer_undo() {
     );
     assert_eq!(undoable.len(), 2);
 }
+
+#[test]
+fn a_record_whose_drive_did_not_answer_never_offers_undo_and_is_asked_about_again_once() {
+    let estate = estate();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let super::super::backend::Payload::RepairHistory {
+        organisations,
+        mut evidence,
+        ..
+    } = loaded(&estate)
+    else {
+        panic!("history payload");
+    };
+    let held = evidence
+        .iter()
+        .position(|item| item.status.trusted() && item.transaction.is_some())
+        .expect("a sealed record");
+    let transaction_id = evidence[held]
+        .transaction
+        .as_ref()
+        .unwrap()
+        .transaction_id
+        .clone();
+    evidence[held].status =
+        seal::EvidenceStatus::Unavailable("the drive did not answer in time".into());
+    assert!(!evidence[held].status.trusted(), "never trusted");
+    app.canonical_organisation_history = organisations;
+    app.journal_evidence = evidence;
+    app.repair_history_read = true;
+    app.refresh_history_model();
+    for entry in (app.history_view.entries.iter())
+        .filter(|entry| entry.transaction.transaction_id == transaction_id)
+    {
+        assert!(
+            matches!(
+                entry.undo,
+                super::super::history_view::UndoStatus::Unavailable(_)
+            ),
+            "no Undo from a record that could not be read"
+        );
+    }
+    // Asked about again while History is open, once until it answers.
+    app.history_asked_again = false;
+    app.history_looked_again = None;
+    app.look_again_at_unanswered_journals();
+    let first = app.history_looked_again.expect("asked again");
+    app.look_again_at_unanswered_journals();
+    assert_eq!(app.history_looked_again, Some(first), "not asked twice");
+}
+
+#[test]
+fn before_the_rename_history_answers_history_says_it_is_checking_not_that_there_is_none() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.repair_history_read = false;
+    app.router.current = Route::Section(Section::History);
+    let strings = scrolled_text(&context, &mut app, [1280.0, 820.0]);
+    assert!(
+        strings
+            .iter()
+            .any(|s| s == super::super::history_view::CHECKING_RENAME_HISTORY),
+        "{strings:?}"
+    );
+    assert!(
+        !strings.iter().any(|s| s == "No history yet"),
+        "{strings:?}"
+    );
+    app.repair_history_read = true;
+    let strings = scrolled_text(&context, &mut app, [1280.0, 820.0]);
+    assert!(
+        !strings
+            .iter()
+            .any(|s| s == super::super::history_view::CHECKING_RENAME_HISTORY)
+    );
+}
+
+#[test]
+fn a_rename_history_that_could_not_be_read_says_so_offers_try_again_and_never_none() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.repair_history_read = false;
+    app.repair_history_failed = Some("no journal folder".into());
+    app.router.current = Route::Section(Section::History);
+    let strings = scrolled_text(&context, &mut app, [1280.0, 820.0]);
+    assert!(
+        strings
+            .iter()
+            .any(|s| s.starts_with(super::super::history_view::RENAME_HISTORY_NOT_READ)),
+        "{strings:?}"
+    );
+    assert!(strings.iter().any(|s| s == "Try again"), "{strings:?}");
+    assert!(
+        !strings
+            .iter()
+            .any(|s| s == super::super::history_view::CHECKING_RENAME_HISTORY),
+        "never 'checking' for ever"
+    );
+    assert!(
+        !strings.iter().any(|s| s == "No history yet"),
+        "{strings:?}"
+    );
+}
