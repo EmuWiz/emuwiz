@@ -14,8 +14,8 @@ use eframe::egui::{self, RichText};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 pub(super) const HEADING: &str = "System choices you made";
-pub(super) const LOOKING: &str = "Looking up your system choices…";
-const NONE_YET: &str = "You have not chosen a system for any game yourself. When you do, the choice is listed here with its Undo.";
+const LOOKING: &str = "Looking up your system choices…";
+pub(super) const NONE_YET: &str = "You have not chosen a system for any game yourself. When you do, the choice is listed here with its Undo.";
 pub(super) const UNDO_NOW: &str = "Undo now";
 pub(super) const SUPERSEDED: &str = "Undo is not offered: a later choice or change replaced this one. Undo the newest choice for this game instead.";
 pub(super) const REMOVED: &str =
@@ -169,7 +169,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App) {
         ui.colored_label(ui.visuals().warn_fg_color, notice);
     }
     if state.rows.is_empty() && state.error.is_none() {
-        // One line either way: nothing below moves when the list has loaded.
+        // A line either way, so the buttons below keep their identity.
         ui.label(if state.loading.is_some() {
             LOOKING
         } else {
