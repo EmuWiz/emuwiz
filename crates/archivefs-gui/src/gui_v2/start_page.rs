@@ -44,12 +44,16 @@ pub(super) struct View {
     one_per_game: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Remembered {
     pub stamp: Stamp,
     pub view: View,
     pub total: usize,
     pub ids: Vec<i64>,
+    /// The wide layout's systems rows: (page width, height) when the list was
+    /// complete, so the early cards leave that space and do not move down.
+    #[serde(default)]
+    pub systems: Option<(f32, f32)>,
 }
 
 /// The remembered cards, read for this start: shown by the Library shelf
@@ -61,6 +65,8 @@ pub(super) struct StartPage {
     /// The number of games the shelf will list; a live page does not know it.
     pub total: Option<usize>,
     pub view: View,
+    /// See [`Remembered::systems`]; a live page does not know it.
+    pub systems: Option<(f32, f32)>,
 }
 
 impl StartPage {
@@ -95,7 +101,14 @@ pub(super) fn view_of(filter: &Filter, one_per_game: bool, scoped: bool) -> Opti
         })
 }
 
+/// Where the remembered page is kept. A test's own data folder when it has
+/// one, as the library database is: tests run side by side in one process,
+/// and one shared file would be replaced by another test's page.
 pub(super) fn file() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(scope) = archivefs_core::test_environment::current_test_data_scope() {
+        return Some(scope.data_dir().join(FILE));
+    }
     archivefs_core::app_dirs::data_path(FILE).ok()
 }
 
@@ -171,9 +184,15 @@ pub(super) fn read() -> Option<Remembered> {
 }
 
 /// Writes `remembered` whole: a temporary file beside it, then a rename.
+#[cfg(test)]
 pub(super) fn write(remembered: &Remembered) -> Result<(), String> {
+    write_to(&file().ok_or("no data folder is known")?, remembered)
+}
+
+/// [`write`] to `target`, found by the caller: a writer thread of its own
+/// would not know a test's data folder.
+pub(super) fn write_to(target: &Path, remembered: &Remembered) -> Result<(), String> {
     use std::io::Write;
-    let target = file().ok_or("no data folder is known")?;
     let folder = target.parent().ok_or("no data folder is known")?;
     let bytes = serde_json::to_vec(remembered).map_err(|error| error.to_string())?;
     let mut temporary =
@@ -183,7 +202,7 @@ pub(super) fn write(remembered: &Remembered) -> Result<(), String> {
         .and_then(|()| temporary.as_file().sync_all())
         .map_err(|error| error.to_string())?;
     temporary
-        .persist(&target)
+        .persist(target)
         .map_err(|error| error.error.to_string())?;
     Ok(())
 }
@@ -216,6 +235,7 @@ pub(super) fn for_start(path: &Path) -> Option<StartPage> {
         indices: Arc::new(indices),
         total: Some(remembered.total),
         view: remembered.view,
+        systems: remembered.systems,
     })
 }
 
@@ -232,17 +252,19 @@ pub(super) fn live(path: &Path) -> Option<StartPage> {
     let database = Database::open_read_only(path).ok()?;
     let ids = database.library_first_page_ids(LIVE_READ).ok()?;
     let mut archives = database.load_library_archives_by_ids(&ids).ok()?;
-    // The old side of an applied rename is listed under its new name.
+    // The old side of a recorded rename is listed under its new name (no
+    // drive looked at; the whole list decides).
     let renamed: std::collections::HashSet<PathBuf> = path
         .parent()
         .map(|dir| {
-            archivefs_core::catalogue_supersession::applied_renames_from_journals(
+            archivefs_core::catalogue_supersession::applied_renames_recorded(
                 &dir.join(archivefs_core::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
             )
         })
         .unwrap_or_default()
-        .into_iter()
-        .map(|(old, _)| old)
+        .for_display()
+        .iter()
+        .map(|(old, _)| old.clone())
         .collect();
     archives.retain(|archive| !renamed.contains(&archive.absolute_path));
     // Sorted by the Library's own key (title, then id).
@@ -261,5 +283,6 @@ pub(super) fn live(path: &Path) -> Option<StartPage> {
             sort: SortOrder::TitleAsc,
             one_per_game: false,
         },
+        systems: None,
     })
 }

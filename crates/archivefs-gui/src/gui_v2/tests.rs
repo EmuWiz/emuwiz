@@ -186,6 +186,11 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         repair_confirm: false,
         repair_job: None,
         repair_history: Vec::new(),
+        // Tests start with the rename history read, as after the first answer.
+        repair_history_read: true,
+        history_looked_again: None,
+        history_asked_again: false,
+        repair_history_failed: None,
         undo_confirm: None,
         undo_job: None,
         undo_generation: 0,
@@ -8235,10 +8240,105 @@ fn failed_initial_load_shows_no_spinner_and_no_authoritative_zero_games() {
         assert!(!has(&strings, "No games have been added yet"), "{route:?}");
         assert!(!has(&strings, "Your games can go here"), "{route:?}");
         assert!(!has(&strings, "0 games"), "{route:?}");
+        // The reason stands there, never a count that goes on for ever.
+        assert!(
+            !has(&strings, super::browse_play::COUNTING_GAMES),
+            "{route:?}"
+        );
         assert!(!has(&strings, "no games in the catalogue"), "{route:?}");
         assert!(has(&strings, "Retry"), "{route:?}");
         assert!(has(&strings, "Technical details"), "{route:?}");
         assert!(!has(&strings, "Open upgrade tools"), "{route:?}");
+    }
+
+    // Home keeps its page; no part of it still says that it is loading.
+    let context = egui::Context::default();
+    let mut app = failed_load_app(&context, "disk I/O error");
+    app.simple.enabled = true;
+    app.router.current = Route::Home;
+    let home = |app: &mut App| {
+        frame(&context, app, [1672.0, 2600.0]);
+        text(&frame(&context, app, [1672.0, 2600.0]))
+    };
+    let strings = home(&mut app);
+    assert!(has(&strings, "Your game library could not be loaded"));
+    assert!(has(&strings, "Retry"));
+    assert!(has(&strings, "I couldn't read your library."));
+    assert!(!has(&strings, "Loading your game"), "{strings:?}");
+    let values: Vec<_> = app
+        .home_figures()
+        .into_iter()
+        .filter(|figure| figure.label != "Emulators")
+        .map(|figure| figure.value)
+        .collect();
+    assert_eq!(values, ["Not read"; 4], "neither loading nor 0");
+    // A new try is loading again.
+    app.load_job = Some(1);
+    assert!(app.home_figures().iter().all(|f| f.value != "Not read"));
+    let strings = home(&mut app);
+    assert!(has(&strings, "Loading your game list"));
+    assert!(has(&strings, "Loading your games"));
+}
+
+/// An empty library file: Home and the Library pages give the same useful
+/// advice as Detect Systems, and the button that follows it.
+#[test]
+fn an_empty_library_file_offers_search_for_games_on_home_and_in_the_library() {
+    use super::backend::{Backend, Event};
+    const EMPTY: &str =
+        "database error: the library database at /home/user/x is empty: it was never set up";
+    for route in [Route::Home, Route::BrowsePlay] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        let (requests, _seen) = std::sync::mpsc::channel();
+        let (answers, events) = std::sync::mpsc::channel();
+        app.backend = Backend::with_channels(requests, events);
+        app.loaded = false;
+        let id = app
+            .activity
+            .queue("Loading your library", Route::BrowsePlay, false);
+        app.activity.start(id);
+        app.load_job = Some(id);
+        answers
+            .send(Event::Finished {
+                id,
+                outcome: Err(EMPTY.into()),
+            })
+            .unwrap();
+        app.poll(&context);
+        assert!(app.notice.is_none(), "said once, on the page itself");
+        let strings = page_text(&context, &mut app, route.clone());
+        for words in [
+            "Your library file is empty.",
+            "restore a backup of it first",
+        ] {
+            assert!(has(&strings, words), "{route:?}: {words}: {strings:?}");
+        }
+        let button = |label: &str| strings.iter().any(|value| value == label);
+        assert!(button("Search for Games"), "{route:?}: {strings:?}");
+        assert!(!button("Retry"), "{route:?}");
+        assert!(!has(&strings, "Upgrade library"), "{route:?}");
+        assert!(!has(&strings, "does not mean you have no games"));
+
+        // Detect Systems says it in the page as well, so nothing of it is left
+        // on other pages once a scan has filled the file.
+        let id = app
+            .activity
+            .queue("Reading folder systems", Route::FolderSystems, false);
+        app.activity.start(id);
+        app.folder_systems.job = Some(id);
+        app.folder_systems.last_was_load = true;
+        answers
+            .send(Event::Finished {
+                id,
+                outcome: Err(EMPTY.into()),
+            })
+            .unwrap();
+        app.poll(&context);
+        assert!(app.notice.is_none(), "said once, on the page itself");
+        assert_eq!(app.activity.failed(), 2, "Activity keeps both");
+        let strings = page_text(&context, &mut app, Route::FolderSystems);
+        assert!(has(&strings, "Your library file is empty."), "{strings:?}");
     }
 }
 
@@ -8571,6 +8671,56 @@ fn applied_rename_history_links_a_renamed_file_to_its_new_name() {
         moved_row(2, "atari2600/A-Team, The (1984)(Atari).zip", 100, false),
     ]);
     assert_eq!(without.games.len(), 2);
+}
+
+#[test]
+fn a_rename_held_back_at_the_check_lists_its_row_again_exactly_once() {
+    // Row 1 is on a folder no longer configured (an old location), present:
+    // never "missing", so the number and the list count the same games.
+    let rows = || {
+        let mut old = moved_row(1, "atari2600/A-Team, The (USA) (Proto).zip", 100, false);
+        old.source_folder_id = 2;
+        vec![
+            old,
+            moved_row(2, "atari2600/A-Team, The (1984)(Atari).zip", 100, false),
+            moved_row(3, "atari2600/Other (USA).zip", 50, false),
+        ]
+    };
+    let configured: std::collections::HashSet<i64> = [1].into_iter().collect();
+    let recorded = [(
+        "/fixture/atari2600/A-Team, The (USA) (Proto).zip".into(),
+        "/fixture/atari2600/A-Team, The (1984)(Atari).zip".into(),
+    )];
+    // The first rows, split by what the journals record: row 1 is an older
+    // location of row 2.
+    let mut library =
+        Library::with_history_retiring(rows(), &recorded, Some(&configured), |_| false);
+    assert_eq!(library.games.len(), 2);
+    assert_eq!(library.resolve(1), 2);
+    // The check holds that journal back (its folder redirected, or its drive
+    // silent): the split is made again without it.
+    library.split_again(&[], Some(&configured), |_| false);
+    let mut listed: Vec<i64> = library.games.iter().map(|g| g.archive.id).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, vec![1, 2, 3], "row 1 listed again, exactly once");
+    assert_eq!(
+        library.total(),
+        library.games.len(),
+        "the number matches the list"
+    );
+    assert!(library.historical.is_empty() && library.retired.is_empty());
+    assert_eq!(library.by_id.len(), 3);
+    // Agreeing again hides it again: no game is lost either way.
+    library.split_again(&recorded, Some(&configured), |_| false);
+    assert_eq!(library.games.len(), 2);
+    let mut every: Vec<i64> = (library.games.iter())
+        .chain(&library.historical)
+        .chain(&library.retired)
+        .map(|g| g.archive.id)
+        .collect();
+    every.sort_unstable();
+    assert_eq!(every, vec![1, 2, 3], "none lost, none twice");
+    assert_eq!(library.total(), library.games.len());
 }
 
 #[test]

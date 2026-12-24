@@ -71,7 +71,7 @@ mod guidance;
 mod hackhash;
 mod hasheous_check;
 mod hdf_contents;
-mod hero_panel;
+pub(crate) mod hero_panel;
 mod hex_view;
 mod hex_workshop;
 mod hex_workshop_large;
@@ -512,6 +512,9 @@ fn add_to_notice(shown: &mut Option<Notice>, found: Notice) {
     }
 }
 
+/// The activity of reading the library.
+const LOADING_LIBRARY: &str = "Loading your library";
+
 fn notice_for_background_error(title: Option<&str>, error: &str) -> Option<Notice> {
     let title = title?;
     Some(Notice {
@@ -691,6 +694,16 @@ pub(super) struct App {
     repair_confirm: bool,
     repair_job: Option<u64>,
     repair_history: Vec<DuplicateRepairRecord>,
+    /// The rename history has been read once: until then History shows
+    /// [`history_view::CHECKING_RENAME_HISTORY`] and offers no Undo.
+    repair_history_read: bool,
+    /// When History last asked again for journals a drive did not answer for.
+    history_looked_again: Option<std::time::Instant>,
+    /// That read has been asked for and not answered yet.
+    history_asked_again: bool,
+    /// Why the rename history could not be read; History says so, offers
+    /// Try again and no Undo for renames.
+    repair_history_failed: Option<String>,
     undo_confirm: Option<usize>,
     undo_job: Option<duplicate_undo::DuplicateUndoJob>,
     undo_generation: u64,
@@ -910,6 +923,10 @@ impl App {
             repair_confirm: false,
             repair_job: None,
             repair_history: Vec::new(),
+            repair_history_read: false,
+            history_looked_again: None,
+            history_asked_again: false,
+            repair_history_failed: None,
             undo_confirm: None,
             undo_job: None,
             undo_generation: 0,
@@ -1013,8 +1030,13 @@ impl App {
         app.environment_job = Some(environment_job);
         app.send(environment_job, Command::EnvironmentCheck);
         app.send(0, Command::Restore);
-        app.send(0, Command::LoadRepairHistory);
+        // The library first: reading the rename history looks at the folders
+        // it names, and the first games never wait for that. Until it has
+        // answered, History says so and offers no Undo.
         app.load(false);
+        if !app.send(0, Command::LoadRepairHistory) {
+            app.repair_history_failed = Some("the rename history could not be asked for".into());
+        }
         app
     }
     fn send(&mut self, id: u64, command: Command) -> bool {
@@ -1354,7 +1376,16 @@ impl App {
         self.look_at_folder_names_if_due();
     }
 
+    /// The same reading went well after it had failed: its message goes by
+    /// itself. Every other message stays until it is dismissed.
+    fn reading_succeeded(&mut self, title: &str) {
+        if let Some(gone) = notice_for_background_error(Some(title), "") {
+            waiting_settings::drop_line(&mut self.notice, &gone.message);
+        }
+    }
+
     fn library_loaded(&mut self, id: u64, library: SharedLibrary) {
+        self.reading_succeeded(LOADING_LIBRARY);
         self.scan_pause
             .library_arrived(library.scan_stopped_at.as_ref());
         // One settle per job: a scan that skipped
@@ -1607,7 +1638,7 @@ impl App {
             if scan {
                 scan_history::SCAN_JOB_TITLE
             } else {
-                "Loading your library"
+                LOADING_LIBRARY
             },
             Route::Section(Section::Games),
             if scan {
@@ -3812,6 +3843,10 @@ impl App {
                                     self.duplicate_undo_done(id, *result);
                                     continue;
                                 }
+                                Payload::RepairHistoryFailed(error) => {
+                                    self.history_asked_again = false;
+                                    self.repair_history_failed = Some(error);
+                                }
                                 Payload::RepairHistory {
                                     duplicates,
                                     playing_libraries,
@@ -3820,6 +3855,9 @@ impl App {
                                     evidence,
                                 } => {
                                     self.history_view.built_for = None;
+                                    self.repair_history_read = true;
+                                    self.history_asked_again = false;
+                                    self.repair_history_failed = None;
                                     self.journal_evidence = evidence;
                                     self.repair_history = duplicates;
                                     self.playing_library_history = playing_libraries;
@@ -4201,7 +4239,14 @@ impl App {
                                     notice.message.clone(),
                                     activity::Settled::Failed(error.clone()),
                                 );
-                                if was_load_job && self.library_repair.takes_over_failure() {
+                                let reading = was_load_job
+                                    || title.as_deref()
+                                        == Some(confirmed_folders_page::READING_FOLDER_SYSTEMS);
+                                if reading && error_summary::is_empty_library(&error) {
+                                    // Home, the Library pages and Detect Systems say
+                                    // it themselves, with the way out; Retry would
+                                    // not be one.
+                                } else if was_load_job && self.library_repair.takes_over_failure() {
                                     // The repair card says it; only one message.
                                     self.library_repair.keep_load_notice(notice);
                                 } else if !self.failure_stays_on_its_page(id) {

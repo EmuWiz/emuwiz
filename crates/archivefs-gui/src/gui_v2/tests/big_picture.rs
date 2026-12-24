@@ -395,6 +395,15 @@ fn loading_and_empty_states_are_said_plainly() {
     app.enter_big_picture(&context);
     let strings = text(&settle(&context, &mut app));
     assert!(strings.iter().any(|s| s.contains("Loading your game list")));
+    app.library_load_failed("disk I/O error");
+    let strings = text(&settle(&context, &mut app));
+    assert!(
+        strings
+            .iter()
+            .any(|s| s.contains("Your game library could not be loaded"))
+    );
+    assert!(!strings.iter().any(|s| s.contains("Loading your game list")));
+    app.library_failure = None;
     app.loaded = true;
     let strings = text(&settle(&context, &mut app));
     assert!(
