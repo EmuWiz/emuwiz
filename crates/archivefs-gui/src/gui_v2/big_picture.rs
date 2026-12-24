@@ -1921,7 +1921,7 @@ mod tests {
             labels,
             [
                 "Choose emulator",
-                "Choose another",
+                "Fix DuckStation",
                 "Play once using PCSX2",
                 "Game details"
             ]

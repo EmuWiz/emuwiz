@@ -287,7 +287,7 @@ pub(crate) fn warn_unidentified_tries(
             let stopped = crate::emulator_setup::chosen_copy::stopped_by_chosen_copy(candidate);
             for blocker in &mut candidate.blockers {
                 if stopped {
-                    crate::emulator_setup::chosen_copy::say_why_not_used(
+                    crate::emulator_setup::chosen_copy::say_own_reason(
                         &mut blocker.detail,
                         &refused.reason,
                     );

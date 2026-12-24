@@ -53,8 +53,8 @@ pub(super) fn route(context: &egui::Context, emulator: &str) -> super::routes::R
     super::routes::Route::Section(super::routes::Section::Emulators)
 }
 
-/// The emulator a game's "Set up emulator" is about: its only option, or the
-/// first emulator for its system when nothing is installed. With several
+/// The emulator a game's "Set up emulator" is about: the chosen one a held
+/// game waits for ("Fix <emulator>"), else its only option, or the first emulator for its system when nothing is installed. With several
 /// options it can't be told, so the page opens as before.
 pub(super) fn for_game(
     input: &crate::launch_readiness_page::LaunchReadinessInput,
@@ -63,6 +63,9 @@ pub(super) fn for_game(
     let crate::launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = input else {
         return None;
     };
+    if let Some(held) = super::launch_readiness_summary::held_adapter(plan) {
+        return Some(held);
+    }
     let mut options = plan.candidates.iter().filter(|candidate| {
         !candidate
             .blockers
