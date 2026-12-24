@@ -417,33 +417,64 @@ pub fn write_journal(dir: &Path, transaction: &RenameTransaction) -> Result<(), 
     super::seal::commit(intent).map_err(ArchiveFsError::Config)
 }
 
+/// Why a journal could not be used, for a caller that has to tell a storage
+/// error (it may be readable a moment later) from a lasting problem.
+pub(crate) struct JournalFault {
+    pub(crate) kind: JournalFaultKind,
+    pub(crate) error: ArchiveFsError,
+}
+
+pub(crate) enum JournalFaultKind {
+    /// The record did not answer.
+    Unread,
+    /// Read, but its content is not a journal.
+    Damaged,
+    /// Read, but what it says about places on disk does not hold now (for
+    /// example a folder moved away and a link in its place).
+    Unchecked(Box<RenameTransaction>),
+}
+
 /// Reads a journal back, tolerating unknown fields written by a future build.
 pub fn read_journal(path: &Path) -> Result<RenameTransaction, ArchiveFsError> {
+    read_journal_or_fault(path).map_err(|fault| fault.error)
+}
+
+pub(crate) fn read_journal_or_fault(path: &Path) -> Result<RenameTransaction, JournalFault> {
+    let fault = |kind, error| JournalFault { kind, error };
+    let checked = |transaction: RenameTransaction| match verify_applied_containment(&transaction) {
+        Ok(()) => Ok(transaction),
+        Err(error) => Err(fault(
+            JournalFaultKind::Unchecked(Box::new(transaction)),
+            error,
+        )),
+    };
     #[cfg(target_os = "linux")]
     if let Some(result) = super::compact_recovery::enrolled_history_read(path) {
-        let (tx, verified_historical) = result.map_err(|e| ArchiveFsError::io(path, e))?;
+        let (tx, verified_historical) =
+            result.map_err(|e| fault(JournalFaultKind::Unread, ArchiveFsError::io(path, e)))?;
         // Only the compact reader's freshly authenticated, released settlement
         // can describe old names historically. No serialized flag grants this.
-        if !verified_historical {
-            verify_applied_containment(&tx)?;
-        }
-        return Ok(tx);
+        return if verified_historical {
+            Ok(tx)
+        } else {
+            checked(tx)
+        };
     }
 
-    let text = read_regular_journal(path)
-        .and_then(|bytes| {
-            String::from_utf8(bytes)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-        })
-        .map_err(|source| ArchiveFsError::io(path.to_path_buf(), source))?;
+    let bytes = read_regular_journal(path)
+        .map_err(|error| fault(JournalFaultKind::Unread, ArchiveFsError::io(path, error)))?;
+    let text = String::from_utf8(bytes).map_err(|error| {
+        let error = std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+        fault(JournalFaultKind::Damaged, ArchiveFsError::io(path, error))
+    })?;
     let transaction: RenameTransaction = serde_json::from_str(&text).map_err(|error| {
-        ArchiveFsError::Config(format!(
+        let error = ArchiveFsError::Config(format!(
             "failed to parse rename transaction journal {}: {error}",
             path.display()
-        ))
+        ));
+        fault(JournalFaultKind::Damaged, error)
     })?;
-    verify_applied_containment(&transaction)?;
-    Ok(transaction)
+    checked(transaction)
 }
 
 /// Said when a folder a journal names did not answer in time during a read
@@ -615,6 +646,19 @@ pub(super) fn verify_applied_containment(
 /// happened, and deleting it would destroy that record.
 pub fn list_journals(dir: &Path) -> (Vec<RenameTransaction>, Vec<String>) {
     let mut transactions = Vec::new();
+    let (files, mut problems) = journal_files(dir);
+    for path in files {
+        match read_journal(&path) {
+            Ok(transaction) => transactions.push(transaction),
+            Err(error) => problems.push(format!("{}: {error}", path.display())),
+        }
+    }
+    transactions.sort_by(|a, b| a.transaction_id.cmp(&b.transaction_id));
+    (transactions, problems)
+}
+
+/// The journal files of `dir`, sorted, and what stopped the listing.
+pub(crate) fn journal_files(dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
     let mut problems = Vec::new();
     let mut files = Vec::new();
     match super::lookup::read_dir(dir) {
@@ -647,14 +691,7 @@ pub fn list_journals(dir: &Path) -> (Vec<RenameTransaction>, Vec<String>) {
         }
     }
     files.sort();
-    for path in files {
-        match read_journal(&path) {
-            Ok(transaction) => transactions.push(transaction),
-            Err(error) => problems.push(format!("{}: {error}", path.display())),
-        }
-    }
-    transactions.sort_by(|a, b| a.transaction_id.cmp(&b.transaction_id));
-    (transactions, problems)
+    (files, problems)
 }
 
 /// The transactions in `dir` that an interrupted batch left behind: journals
