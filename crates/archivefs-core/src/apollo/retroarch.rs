@@ -293,6 +293,13 @@ pub struct AppliedStyle {
 pub struct PendingStyleWriteback {
     pub(crate) writeback: SettingsWriteback,
     scratch_dir: PathBuf,
+    /// The settings journal was written before RetroArch started, so a
+    /// save that cannot finish now waits (also after a restart).
+    recorded: bool,
+    /// The RetroArch this launch uses and when it started, for the checks
+    /// that its process has closed (set by [`Self::record`]).
+    program: Option<PathBuf>,
+    launched_at: Option<crate::cheat_finder::running_guard::LaunchMoment>,
 }
 
 /// Keys the style sets itself: never written back to the person's file.
@@ -457,8 +464,18 @@ fn prepare_copy(
             home: std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .filter(|home| home.is_absolute()),
+            // Beside the backups (EmuWiz's data folder), where Home offers
+            // the player's choice.
+            kept_dir: backup_dir
+                .parent()
+                .unwrap_or(backup_dir)
+                .join(settings_writeback::kept_aside::KEPT_DIR),
+            game: "this game".into(),
         },
         scratch_dir,
+        recorded: false,
+        program: None,
+        launched_at: None,
     })
 }
 
@@ -472,6 +489,31 @@ fn process_start_time(pid: u32) -> Option<String> {
 }
 
 impl PendingStyleWriteback {
+    /// The game's name, as the player is told about its settings.
+    #[must_use]
+    pub fn for_game(mut self, game: &str) -> Self {
+        game.clone_into(&mut self.writeback.game);
+        self
+    }
+
+    /// Just before RetroArch starts: the settings journal, so what is
+    /// changed during play is kept even when EmuWiz is closed first.
+    /// Never blocks Play: without it, changes are kept while EmuWiz runs.
+    pub fn record(
+        &mut self,
+        program: Option<&Path>,
+        launched_at: Option<crate::cheat_finder::running_guard::LaunchMoment>,
+    ) {
+        self.program = program.map(Path::to_path_buf);
+        self.launched_at = launched_at;
+        match settings_writeback::pending::record_style(&self.writeback, program, launched_at) {
+            Ok(()) => self.recorded = true,
+            Err(error) => log::warn!(
+                "APOLLO: settings changed during play are kept only while EmuWiz runs: {error}"
+            ),
+        }
+    }
+
     /// Removes the launch's private copy (also when the launch never started).
     pub fn discard(self) {
         self.cleanup();
@@ -496,7 +538,14 @@ impl PendingStyleWriteback {
     }
 
     /// Waits (on its own thread, so the interface is never held) for the
-    /// launched RetroArch to exit, then keeps what the person changed.
+    /// started process to end. That does not prove RetroArch closed (an
+    /// AppImage launcher ends first; the player's own RetroArch may be
+    /// open), so:
+    /// * with the settings journal: the launch is handed over and the look
+    ///   that finishes launches saves the settings once both are proven, and
+    ///   removes the folder. Nothing is written or removed here;
+    /// * without one: the same two checks are made here, repeatedly, before
+    ///   anything is written; when they never pass, the copy stays in place.
     pub fn watch(self, pid: u32) {
         let started = process_start_time(pid);
         let spawned = std::thread::Builder::new()
@@ -505,14 +554,89 @@ impl PendingStyleWriteback {
                 while started.is_some() && process_start_time(pid) == started {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                 }
-                let result = settings_writeback::write_back(&self.writeback);
-                log::info!("APOLLO: {}", result.words());
-                self.cleanup();
+                if self.recorded {
+                    self.hand_over();
+                } else {
+                    self.write_when_proven_closed();
+                }
             });
         if let Err(error) = spawned {
             // The copy is left in place: RetroArch is using it.
             log::warn!("APOLLO: settings changed during play will not be kept: {error}");
         }
+    }
+
+    fn hand_over(&self) {
+        for attempt in 0..5 {
+            match settings_writeback::pending::hand_over_style(&self.scratch_dir) {
+                Ok(()) => {
+                    log::info!(
+                        "APOLLO: the game's settings wait for RetroArch to be proven closed"
+                    );
+                    return;
+                }
+                Err(error) if attempt == 4 => log::warn!(
+                    "APOLLO: the settings journal could not be handed over ({error}); \
+                     the settings are kept and saved at the next look"
+                ),
+                Err(_) => std::thread::sleep(std::time::Duration::from_secs(2)),
+            }
+        }
+    }
+
+    /// No journal: checks like the resume pass, every few seconds for a
+    /// while, before the one write; never overwrites a RetroArch that may be
+    /// running. When it never passes the copy and folder stay.
+    fn write_when_proven_closed(self) {
+        use crate::cheat_finder::running_guard::{
+            launch_retroarch_running_now, retroarch_on_own_settings,
+        };
+        use crate::save_snapshots::tree_restore::safety::EmulatorQuiescence;
+        for _ in 0..120 {
+            let closed = launch_retroarch_running_now(
+                &self.scratch_dir,
+                self.program.as_deref(),
+                self.launched_at,
+            )
+            .state
+                == EmulatorQuiescence::Closed;
+            if closed
+                && retroarch_on_own_settings(
+                    &self.writeback.real,
+                    std::slice::from_ref(&self.scratch_dir),
+                )
+                .is_ok()
+            {
+                // Checked again once the lock is held (it may have waited).
+                let recheck = || {
+                    let still_closed = launch_retroarch_running_now(
+                        &self.scratch_dir,
+                        self.program.as_deref(),
+                        self.launched_at,
+                    )
+                    .state
+                        == EmulatorQuiescence::Closed;
+                    if !still_closed {
+                        return Err("RetroArch is open again".to_string());
+                    }
+                    retroarch_on_own_settings(
+                        &self.writeback.real,
+                        std::slice::from_ref(&self.scratch_dir),
+                    )
+                };
+                let result = settings_writeback::write_back_checked(&self.writeback, &recheck);
+                log::info!("APOLLO: {}", result.words());
+                if !matches!(result, settings_writeback::Writeback::NotSaved(_)) {
+                    self.cleanup();
+                }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+        log::warn!(
+            "APOLLO: RetroArch could not be proven closed, so the game's settings were not saved; \
+             the copy is kept"
+        );
     }
 }
 

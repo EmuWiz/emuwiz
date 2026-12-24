@@ -380,8 +380,10 @@ fn a_folder_is_confirmed_without_a_copy_but_keeps_no_check() {
         let left = fs::read_dir(f.temp.path())
             .unwrap()
             .filter(|entry| {
-                let name = entry.as_ref().unwrap().file_name();
-                name.to_string_lossy().contains(".part")
+                let entry = entry.as_ref().unwrap();
+                // Not the folder "no file" put there itself.
+                entry.file_type().unwrap().is_file()
+                    && entry.file_name().to_string_lossy().contains(".part")
             })
             .count();
         assert_eq!(left, 0, "{case}: no half copy stays");
@@ -555,7 +557,9 @@ fn a_second_new_number_replaces_the_copy() {
         .unwrap()
         .filter(|entry| {
             let name = entry.as_ref().unwrap().file_name();
-            name.to_string_lossy().contains("before-drive-number")
+            let name = name.to_string_lossy();
+            // Beside the copy there is the lock, which stays.
+            name.contains("before-drive-number") && name.ends_with(".jsonl")
         })
         .count();
     assert_eq!(copies, 1);

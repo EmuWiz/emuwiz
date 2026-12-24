@@ -189,6 +189,7 @@ pub(crate) fn adapter_name(adapter_id: &str) -> &'static str {
         "cemu" => "Cemu",
         "scummvm" => "ScummVM",
         "sameboy" => "SameBoy",
+        "mame_software" => "MAME",
         "dosbox" => "DOSBox",
         "dosbox-staging" => "DOSBox Staging",
         "stella" => "Stella",
@@ -237,6 +238,28 @@ fn candidate_from_mapping(
     findings: Option<&[Finding]>,
 ) -> EmulatorSetupCandidate {
     let name = adapter_name(adapter_id);
+    if adapter_id == "mame_software" {
+        // MAME plays these systems through one of its own machines plus the
+        // game as media; the machine's BIOS zip is the player's to supply.
+        let machine = archivefs_core::launch::mame_software::SOFTWARE_MACHINES
+            .iter()
+            .find(|machine| machine.platform == mapping.platform_id);
+        let reason = match machine {
+            Some(machine) => format!(
+                "MAME plays this system through its \"{}\" machine. It needs MAME installed and the machine's BIOS zip, \"{}.zip\", which you supply in a MAME ROM folder; EmuWiz does not include it. Opening a game here shows whether anything is still missing.",
+                machine.machine, machine.bios_set
+            ),
+            None => "MAME plays this system through one of its machines. Opening a game here shows whether anything is still missing.".to_string(),
+        };
+        return EmulatorSetupCandidate {
+            platform_id: mapping.platform_id,
+            adapter_id,
+            name,
+            state: CandidateState::NotChecked,
+            reason,
+            evidence: Vec::new(),
+        };
+    }
     if adapter_id == "shadps4" {
         return EmulatorSetupCandidate {
             platform_id: mapping.platform_id,
@@ -328,6 +351,9 @@ pub(crate) fn build_candidates(
         search.is_empty()
             || candidate.name.to_ascii_lowercase().contains(&search)
             || candidate.platform_id.to_ascii_lowercase().contains(&search)
+            || archivefs_core::platform::display_name_for(candidate.platform_id)
+                .to_ascii_lowercase()
+                .contains(&search)
             || candidate.adapter_id.to_ascii_lowercase().contains(&search)
     };
     let mut candidates = Vec::new();
@@ -365,7 +391,7 @@ pub(crate) fn build_candidates(
 const CANDIDATE_CARD_MIN_WIDTH: f32 = 320.0;
 const CANDIDATE_CARD_MAX_WIDTH: f32 = 360.0;
 const CANDIDATE_CARD_GAP: f32 = 16.0;
-const CANDIDATE_CARD_MAX_COLUMNS: usize = 3;
+const CANDIDATE_CARD_MAX_COLUMNS: usize = 6;
 
 /// The candidate grid deliberately has a modest maximum card width.  A setup
 /// card is explanatory copy rather than a dashboard tile, so stretching it
@@ -646,7 +672,7 @@ pub(crate) fn show(
                     "All platforms"
                 }
             } else {
-                &state.platform_filter
+                archivefs_core::platform::display_name_for(&state.platform_filter)
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(
@@ -662,7 +688,7 @@ pub(crate) fn show(
                     ui.selectable_value(
                         &mut state.platform_filter,
                         mapping.platform_id.to_string(),
-                        mapping.platform_id,
+                        archivefs_core::platform::display_name_for(mapping.platform_id),
                     );
                 }
             });
@@ -718,6 +744,10 @@ pub(crate) fn show(
     } else {
         candidate_grid_layout(ui.available_width(), candidates.len())
     };
+    // The opened emulator is brought into view once, at its first card: an
+    // emulator with a card per system (Amiberry: Amiga, CD32, CDTV) must not
+    // end with the view on the last of them.
+    let focus_scrolled = std::cell::Cell::new(false);
     for row in candidates.chunks(grid.columns) {
         // `ui.horizontal` centres its children on the cross (vertical) axis
         // by default - with cards of differing heights (a "Ready" card's
@@ -742,21 +772,26 @@ pub(crate) fn show(
             })
             .fold(96.0, f32::max);
         ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
-            // Centre each row, including a short final row, without forcing a
-            // single candidate to claim the entire content width.
-            let row_width = grid.card_width * row.len() as f32
-                + CANDIDATE_CARD_GAP * row.len().saturating_sub(1) as f32;
-            ui.add_space(((ui.available_width() - row_width) / 2.0).max(0.0));
+            // Rows start at the left, including a short last row. The gap
+            // between cards is exactly `CANDIDATE_CARD_GAP` (added after each
+            // card below): the theme's own item spacing is switched off here,
+            // because it was added on top of that gap and pushed the last
+            // column past the right edge.
+            let card_spacing = ui.spacing().item_spacing.x;
+            ui.spacing_mut().item_spacing.x = 0.0;
             for (index, candidate) in row.iter().enumerate() {
                 ui.allocate_ui_with_layout(
                     egui::vec2(grid.card_width, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
+                        // Inside a card the theme's spacing applies as usual
+                        // (name, badge, details); only the row had it off.
+                        ui.spacing_mut().item_spacing.x = card_spacing;
                         let focused = focused_emulator.is_some_and(|focus| {
                             focus.eq_ignore_ascii_case(candidate.name)
                                 || focus.eq_ignore_ascii_case(candidate.adapter_id)
                         });
-                        if focused {
+                        if focused && !focus_scrolled.replace(true) {
                             ui.scroll_to_rect(
                                 egui::Rect::from_min_size(
                                     ui.cursor().min,
@@ -777,7 +812,12 @@ pub(crate) fn show(
                                 if simple { ui.strong(label); }
                                 else { widgets::status_badge(ui, label, candidate.state.tone()); }
                             });
-                            ui.label(egui::RichText::new(candidate.platform_id).color(theme::muted(ui)));
+                            ui.label(
+                                egui::RichText::new(archivefs_core::platform::display_name_for(
+                                    candidate.platform_id,
+                                ))
+                                .color(theme::muted(ui)),
+                            );
                             if simple { ui.label("Open Change setup to see what is configured and what to do next. Your games are unchanged."); }
                             egui::CollapsingHeader::new(if simple { "Change setup" } else { "Setup details" })
                                 .id_salt(("candidate-setup", candidate.adapter_id, candidate.platform_id))
@@ -1180,6 +1220,53 @@ mod tests {
     }
 
     #[test]
+    fn mame_software_systems_are_named_mame_and_say_what_the_player_supplies() {
+        for (platform, machine) in [
+            ("Acorn Archimedes", "aa310"),
+            ("Acorn Electron", "electron"),
+            ("CasioLoopy", "casloopy"),
+        ] {
+            let candidates =
+                build_candidates(None, RetroArchSetupStatus::NotChecked, Some(platform), "");
+            let card = candidates
+                .iter()
+                .find(|c| c.adapter_id == "mame_software")
+                .unwrap_or_else(|| panic!("{platform}: no MAME card"));
+            assert_eq!(card.name, "MAME", "{platform}");
+            assert!(
+                card.reason.contains(&format!("\"{machine}\" machine"))
+                    && card.reason.contains(&format!("{machine}.zip"))
+                    && card.reason.contains("you supply"),
+                "{platform}: {}",
+                card.reason
+            );
+        }
+        // No card of any system falls back to the generic name.
+        for candidate in build_candidates(None, RetroArchSetupStatus::NotChecked, None, "") {
+            assert_ne!(
+                candidate.name, "Supported emulator",
+                "{} / {}",
+                candidate.platform_id, candidate.adapter_id
+            );
+        }
+    }
+
+    #[test]
+    fn systems_are_shown_and_searched_by_the_name_people_write() {
+        use archivefs_core::platform::display_name_for;
+        assert_eq!(display_name_for("WiiU"), "Nintendo Wii U");
+        assert_eq!(display_name_for("CasioLoopy"), "Casio Loopy");
+        // A search for the written name finds the card whose stored id differs.
+        let found = build_candidates(None, RetroArchSetupStatus::NotChecked, None, "wii u");
+        assert!(
+            found
+                .iter()
+                .any(|c| c.platform_id == "WiiU" && c.adapter_id == "cemu"),
+            "searching the written name finds the Wii U card"
+        );
+    }
+
+    #[test]
     fn dosbox_staging_candidate_uses_canonical_name() {
         let candidates = build_candidates(None, RetroArchSetupStatus::NotChecked, Some("DOS"), "");
         let dosbox = candidates
@@ -1359,12 +1446,16 @@ mod tests {
         assert!(desktop.row_width <= 1_100.0);
 
         let wide_desktop = candidate_grid_layout(1_440.0, 12);
-        assert_eq!(wide_desktop.columns, 3);
-        assert_eq!(wide_desktop.card_width, CANDIDATE_CARD_MAX_WIDTH);
-        assert!(wide_desktop.row_width < 1_440.0);
+        assert_eq!(wide_desktop.columns, 4);
+        assert!(
+            (CANDIDATE_CARD_MIN_WIDTH..=CANDIDATE_CARD_MAX_WIDTH)
+                .contains(&wide_desktop.card_width)
+        );
+        // Four cards that fill the width exactly are within it, not past it.
+        assert!(wide_desktop.row_width <= 1_440.0);
 
         let wide = candidate_grid_layout(1_920.0, 12);
-        assert_eq!(wide.columns, 3);
+        assert_eq!(wide.columns, 5);
         assert_eq!(wide.card_width, CANDIDATE_CARD_MAX_WIDTH);
         assert!(wide.row_width < 1_920.0);
     }
@@ -1444,6 +1535,124 @@ mod tests {
             "cards in the same row must have aligned top edges: VICE at {vice_top}, \
              RetroArch at {retroarch_top}"
         );
+    }
+
+    /// Every drawn card frame (rounded, filled, stroked, as tall as a card)
+    /// on a page of the given width, after two frames so the equal row
+    /// heights, measured on the first, have been applied.
+    fn drawn_cards(width: f32) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, found: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect)
+                    if rect.corner_radius == egui::CornerRadius::same(8)
+                        && rect.fill != egui::Color32::TRANSPARENT
+                        && rect.stroke.width > 0.0
+                        && rect.rect.height() >= 90.0
+                        && rect.rect.width() >= 200.0
+                        // The full-width "Frontends" box below the grid is
+                        // not one of the cards.
+                        && rect.rect.width() <= CANDIDATE_CARD_MAX_WIDTH + 1.0 =>
+                {
+                    found.push(rect.rect);
+                }
+                egui::Shape::Vec(nested) => nested.iter().for_each(|s| walk(s, found)),
+                _ => {}
+            }
+        }
+        let context = egui::Context::default();
+        let mut state = EmulatorSetupPageState::default();
+        let mut found = Vec::new();
+        for _ in 0..2 {
+            found.clear();
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 4_000.0),
+                    )),
+                    ..Default::default()
+                },
+                |context| {
+                    egui::CentralPanel::default().show(context, |ui| {
+                        let _ = show(
+                            ui,
+                            &mut state,
+                            None,
+                            false,
+                            RetroArchSetupStatus::Ready,
+                            None,
+                            &EmulatorPathOverrides::default(),
+                        );
+                    });
+                },
+            );
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut found);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn cards_stay_inside_the_window_start_at_the_left_and_match_heights_per_row() {
+        for width in [1_280.0_f32, 1_366.0, 1_920.0] {
+            let cards = drawn_cards(width);
+            assert!(
+                cards.len() >= 6,
+                "{width}: only {} cards drawn",
+                cards.len()
+            );
+            // Group by the row each card's top edge belongs to.
+            let mut rows: Vec<Vec<egui::Rect>> = Vec::new();
+            for card in &cards {
+                match rows.last_mut() {
+                    Some(row) if (row[0].min.y - card.min.y).abs() < 1.0 => row.push(*card),
+                    _ => rows.push(vec![*card]),
+                }
+            }
+            let left = rows[0][0].min.x;
+            let columns = rows[0].len();
+            for (number, row) in rows.iter().enumerate() {
+                for card in row {
+                    assert!(
+                        card.max.x <= width,
+                        "{width}: row {number} card ends at {} past the right edge",
+                        card.max.x
+                    );
+                }
+                for pair in row.windows(2) {
+                    assert!(
+                        pair[1].min.x >= pair[0].max.x,
+                        "{width}: row {number} cards overlap"
+                    );
+                }
+                assert!(
+                    (row[0].min.x - left).abs() < 1.0,
+                    "{width}: row {number} does not start at the left"
+                );
+                for card in row {
+                    assert!(
+                        (card.height() - row[0].height()).abs() < 1.0,
+                        "{width}: row {number} cards differ in height"
+                    );
+                }
+                if number + 1 < rows.len() {
+                    assert_eq!(row.len(), columns, "{width}: row {number} is not full");
+                } else {
+                    assert!(
+                        row.len() <= columns,
+                        "{width}: last row is wider than the rest"
+                    );
+                }
+            }
+            // As many columns as really fit: what is left after the last
+            // column is less than one more card and its gap.
+            let spare = width - rows[0].last().unwrap().max.x;
+            assert!(
+                spare < CANDIDATE_CARD_MIN_WIDTH + CANDIDATE_CARD_GAP + left,
+                "{width}: room for another column was left unused (spare {spare})"
+            );
+        }
     }
 
     // --- ES-DE frontend visibility (ES-DE INTEGRATION VISIBILITY + SETUP V1) ---

@@ -242,12 +242,12 @@ pub use database::{
     DatabaseHealthReport, DatabaseOpenOutcome, DatabaseRestorePlan, DatabaseRestoreReceipt,
     DatabaseRestoreResult, DatabaseRestoreState, DatabaseSidecarFinding, DatabaseSidecarKind,
     DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord, DiscoveryDetailsPage,
-    DiscoveryRunId, DiscoveryRunStatus, GameScanDisposition, InterruptedWrite,
-    JournalRecoveryCheck, JournalRecoveryReceipt, JournalRecoveryState, JournalRecoveryUndo,
-    LibraryAbsence, LibraryDatState, MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS,
-    ManualPlatformChoice, MissingArchiveRemovalResult, PersistedArchive,
-    PersistedSetAuditDependency, PersistedSetAuditResult, PlacedFile, PlatformAlias,
-    PlatformAssignmentChange, PlatformCorrectionCandidate, PlatformCorrectionGroup,
+    DiscoveryRunId, DiscoveryRunStatus, FOLDER_NAME_AUTO_SOURCE, GameScanDisposition,
+    InterruptedWrite, JournalRecoveryCheck, JournalRecoveryReceipt, JournalRecoveryState,
+    JournalRecoveryUndo, LibraryAbsence, LibraryDatState, MANUAL_PLATFORM_SOURCE,
+    MAX_RETAINED_DISCOVERY_RUNS, ManualPlatformChoice, MissingArchiveRemovalResult,
+    PersistedArchive, PersistedSetAuditDependency, PersistedSetAuditResult, PlacedFile,
+    PlatformAlias, PlatformAssignmentChange, PlatformCorrectionCandidate, PlatformCorrectionGroup,
     PlatformCorrectionPreview, PlatformCorrectionReceiptSummary, PlatformCorrectionRecordSummary,
     PlatformCorrectionRefusal, PlatformCorrectionReview, PlatformCorrections,
     PlatformCorrectionsApplied, PlatformCorrectionsUndone, PlatformIdentityApplyOutcome,
@@ -263,12 +263,12 @@ pub use database::{
     changed_since_journal_recovery, check_database_health, check_journal_recovery,
     cut_off_journal_recovery, default_database_path, diagnose_database, format_unix_timestamp_utc,
     inspect_upgrade_backup_evidence, inspect_upgrade_backups, interrupted_write,
-    journal_recoveries, latest_schema_version, library_absence, library_database_open_by,
-    own_processes_not_inspectable, pending_index_only_upgrade, pending_schema_migration_versions,
-    persisted_archive_has_unknown_platform, platform_source_vouches_for_disc_identity,
-    platform_source_words, prepare_database_restore, prepare_journal_recovery,
-    read_journal_recovery_receipt, restore_database, rollback_database_restore, scan_and_persist,
-    undo_journal_recovery, upgrade_library_database,
+    is_folder_confirmation, journal_recoveries, latest_schema_version, library_absence,
+    library_database_open_by, own_processes_not_inspectable, pending_index_only_upgrade,
+    pending_schema_migration_versions, persisted_archive_has_unknown_platform,
+    platform_source_vouches_for_disc_identity, platform_source_words, prepare_database_restore,
+    prepare_journal_recovery, read_journal_recovery_receipt, restore_database,
+    rollback_database_restore, scan_and_persist, undo_journal_recovery, upgrade_library_database,
 };
 pub use database::{
     ArchiveReport, BackupRow, KEEP_LATEST_UPGRADE_BACKUPS, archive_folder_for,
@@ -864,6 +864,7 @@ pub mod es_de_gamelist_relink;
 /// Renames ES-DE's downloaded artwork to follow games EmuWiz moved.
 pub mod es_de_media_follow;
 pub mod es_de_media_tags;
+pub mod folder_redetect;
 /// Game package boundaries (single file, CUE/GDI/M3U set, game folder).
 pub mod game_package;
 /// Manual system choices kept outside the database (survive rebuilds).

@@ -2379,12 +2379,19 @@ fn repair(library: &Path) -> PathBuf {
     folder
 }
 
+/// What the library file is now, with a second name kept for it, or the file
+/// that takes its place could get the number of the one that is gone.
+fn library_file_kept(f: &Fixture, library: &Path) -> crate::LibraryFile {
+    std::fs::hard_link(library, f.temp.path().join("the-first-library-file")).unwrap();
+    crate::LibraryFile::at(library).unwrap()
+}
+
 /// The library closed, repaired, the repair undone, and repaired again: from
 /// then on another file is the library.
 fn repair_undo_and_repair_again(f: &mut Fixture) -> PathBuf {
     let library = f.db.path().to_path_buf();
     f.db = crate::Database::open_or_create(f.temp.path().join("other.sqlite3")).unwrap();
-    let before = crate::LibraryFile::at(&library).unwrap();
+    let before = library_file_kept(f, &library);
     cut_off_a_write(&library, f.temp.path());
     let folder = repair(&library);
     crate::undo_journal_recovery(&library, &folder).unwrap();
@@ -2422,7 +2429,7 @@ fn renames_can_be_undone_after_a_restore_and_after_its_rollback() {
         f.apply().unwrap();
         let library = f.db.path().to_path_buf();
         f.db = crate::Database::open_or_create(f.temp.path().join("other.sqlite3")).unwrap();
-        let before = crate::LibraryFile::at(&library).unwrap();
+        let before = library_file_kept(&f, &library);
         let backup = crate::create_verified_library_backup(&library, "manual")
             .unwrap()
             .backup_path;

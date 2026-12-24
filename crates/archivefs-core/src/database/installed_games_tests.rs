@@ -491,9 +491,15 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // 4th: `games_found_in`, read-only: which listed games are in the folder as it is now;
     // installed games excluded.
     ("database/catalogue_health.rs", 4),
+    // The saved checks and the identity facts of one scanned source folder, neither of which an
+    // installed game has. Only the drive number recorded in them is changed, by their own key;
+    // no Library row and no file is.
+    ("database/checks_follow_drive.rs", 2),
     ("database/collection_records.rs", 2),
     ("database/collections.rs", 6),
-    ("database/confirmed_folders.rs", 1),
+    // The games of a folder (installed games excluded), and the read-only count of present games
+    // that tells Detect Systems whether the library changed since its last look.
+    ("database/confirmed_folders.rs", 2),
     ("database/dat_current.rs", 8),
     // Read-only, by archive id: the saved archive-member identity.
     ("database/member_key.rs", 1),
