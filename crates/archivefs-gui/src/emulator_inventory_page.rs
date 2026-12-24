@@ -49,12 +49,14 @@ pub(crate) struct EmulatorInventoryPageState {
 
 /// The source a new read really uses, and whether a search is still owed
 /// afterwards. A read that would not search does so when an earlier search
-/// has not delivered its list; a handed-in list pays the debt.
+/// has not delivered its list. A handed-in list is only the list already
+/// known: it never pays the debt, and the search is started again after that
+/// read has answered.
 fn source_for(source: InventorySource, search_out: bool) -> (InventorySource, bool) {
     match source {
         InventorySource::ReadOnly if search_out => (InventorySource::Discover, true),
         InventorySource::Discover => (InventorySource::Discover, true),
-        InventorySource::Given(list) => (InventorySource::Given(list), false),
+        InventorySource::SearchReadOnly => (InventorySource::SearchReadOnly, true),
         other => (other, search_out),
     }
 }
@@ -65,6 +67,9 @@ fn source_for(source: InventorySource, search_out: bool) -> (InventorySource, bo
 enum InventorySource {
     Given(EmulatorInventory),
     Discover,
+    /// The same search without running any program to read a version.
+    SearchReadOnly,
+    /// Looks beside the emulators for records only; the list is not kept.
     ReadOnly,
 }
 
@@ -89,6 +94,7 @@ impl EmulatorInventoryPageState {
         };
         // The search of the usual places runs on the worker with the read of
         // the records; until it answers the last known list stays.
+        self.blue.search_may_probe = true;
         self.start_records_read(InventorySource::Discover, remembered);
         self.review_journal = None;
         self.error = None;
@@ -103,6 +109,7 @@ impl EmulatorInventoryPageState {
     fn start_records_read(&mut self, source: InventorySource, roots: Vec<std::path::PathBuf>) {
         // Starting a read drops the one still running, and with it a search
         // whose list has not arrived: this one searches as well.
+        self.blue.last_roots.clone_from(&roots);
         let (source, search_out) = source_for(source, self.blue.search_out);
         self.blue.search_out = search_out;
         self.blue.records_seq += 1;
@@ -114,6 +121,10 @@ impl EmulatorInventoryPageState {
                 InventorySource::Given(inventory) => (inventory, None),
                 InventorySource::Discover => {
                     let found = emulator_inventory::discover_installed_emulators();
+                    (found.clone(), Some(found))
+                }
+                InventorySource::SearchReadOnly => {
+                    let found = emulator_inventory::discover_installed_emulators_read_only();
                     (found.clone(), Some(found))
                 }
                 InventorySource::ReadOnly => (
@@ -156,6 +167,16 @@ impl EmulatorInventoryPageState {
                     if let Some(found) = read.inventory {
                         self.inventory = Some(found);
                         self.blue.search_out = false;
+                    } else if self.blue.search_out {
+                        // A read that carried only the known list answered
+                        // while a search was owed: the search starts now.
+                        let source = if self.blue.search_may_probe {
+                            InventorySource::Discover
+                        } else {
+                            InventorySource::SearchReadOnly
+                        };
+                        let roots = self.blue.last_roots.clone();
+                        self.start_records_read(source, roots);
                     }
                     // The Undo review of an update just finished is taken
                     // from the answer that now includes it.
@@ -192,6 +213,25 @@ impl EmulatorInventoryPageState {
             self.poll_records();
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    /// Reads the records again beside the list already known. The list is
+    /// never replaced and never invented: without one the page keeps saying
+    /// it is looking. `probe`: whether a search still owed may run programs
+    /// to read versions (not on bytes just recovered).
+    fn reread_records(&mut self, roots: Vec<std::path::PathBuf>, probe: bool) {
+        if !probe {
+            self.blue.search_may_probe = false;
+        }
+        let source = match self.inventory.clone() {
+            Some(list) => InventorySource::Given(list),
+            None => InventorySource::ReadOnly,
+        };
+        self.start_records_read(source, roots);
+        #[cfg(test)]
+        self.wait_for_records();
+        self.review_journal = None;
+        self.error = None;
     }
 
     fn refresh_with_inventory(
@@ -338,8 +378,7 @@ impl EmulatorInventoryPageState {
         roots.push(root.to_path_buf());
         roots.sort();
         roots.dedup();
-        let inventory = self.inventory.clone().unwrap_or_default();
-        self.refresh_with_inventory(inventory, roots);
+        self.reread_records(roots, true);
         self.review = None;
         self.review_journal = None;
         self.confirmation.clear();
@@ -652,19 +691,17 @@ impl EmulatorInventoryPageState {
                 ));
                 // Refresh only saved evidence here; discovery must not execute
                 // version probes on bytes that were just recovered.
-                if let Some(inventory) = self.inventory.clone() {
-                    let roots = self
-                        .records
-                        .iter()
-                        .filter_map(|e| {
-                            e.path
-                                .parent()
-                                .and_then(std::path::Path::parent)
-                                .map(std::path::Path::to_path_buf)
-                        })
-                        .collect();
-                    self.refresh_with_inventory(inventory, roots);
-                }
+                let roots = self
+                    .records
+                    .iter()
+                    .filter_map(|e| {
+                        e.path
+                            .parent()
+                            .and_then(std::path::Path::parent)
+                            .map(std::path::Path::to_path_buf)
+                    })
+                    .collect();
+                self.reread_records(roots, false);
             }
             Err(e) => self.error = Some(update_error_message(&e)),
         }

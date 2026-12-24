@@ -190,6 +190,10 @@ pub(super) struct BlueUpdateState {
     /// brought the list yet: the next read must search too, since starting
     /// it drops the one still running.
     pub(super) search_out: bool,
+    /// Whether a search still owed may run programs to read versions.
+    pub(super) search_may_probe: bool,
+    /// The folders the last read looked in, for a search started after it.
+    pub(super) last_roots: Vec<PathBuf>,
     /// Folders that did not answer when the records were last read.
     pub(super) silent_folders: Vec<(PathBuf, super::Held)>,
     /// Stopped reads tried again by themselves, and whether the last one ended

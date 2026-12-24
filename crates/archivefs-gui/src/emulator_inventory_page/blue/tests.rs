@@ -736,7 +736,35 @@ fn a_read_started_while_a_search_is_out_searches_too() {
     assert!(matches!(source, InventorySource::Discover) && owed);
     let (source, owed) = source_for(InventorySource::Discover, false);
     assert!(matches!(source, InventorySource::Discover) && owed);
-    // A list handed in pays the debt.
+    // A list handed in is only the known one: the search is still owed.
     let (source, owed) = source_for(InventorySource::Given(Default::default()), true);
-    assert!(matches!(source, InventorySource::Given(_)) && !owed);
+    assert!(matches!(source, InventorySource::Given(_)) && owed);
+    let (_, owed) = source_for(InventorySource::Given(Default::default()), false);
+    assert!(!owed);
+}
+
+#[test]
+fn a_failed_operation_without_a_known_list_never_says_none_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut page = EmulatorInventoryPageState::default();
+    assert!(page.inventory.is_none());
+    page.reload_after_failed_operation(dir.path());
+    assert!(
+        page.inventory.is_none(),
+        "no empty list is made the known one"
+    );
+}
+
+#[test]
+fn a_read_answering_while_a_search_is_owed_starts_the_search() {
+    let mut page = EmulatorInventoryPageState::default();
+    page.blue.search_out = true;
+    page.blue.search_may_probe = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_job = Some(rx);
+    tx.send(read_answer(page.blue.records_seq, None)).unwrap();
+    page.poll_records();
+    // The search follows as a new read (read-only here: no program runs).
+    assert!(page.records_checking());
+    assert!(page.blue.search_out);
 }
