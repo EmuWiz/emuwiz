@@ -153,7 +153,16 @@ pub(super) fn load_card_history(
             .cmp(&a.snapshot.manifest.snapshot_unix_seconds)
             .then_with(|| b.snapshot.storage_path.cmp(&a.snapshot.storage_path))
     });
-    let emulator_use = snapshot_emulator_use(StateEmulator::Pcsx2, &location.path, observer);
+    // A card on a drive that does not answer is not opened (window
+    // 2026-12-24: opening it held this job until the drive came back).
+    // Whether its emulator is using it is then unknown, so a restore stays
+    // refused.
+    let emulator_use =
+        if archivefs_core::bounded_paths::refuse_unless_answering(&location.path).is_ok() {
+            snapshot_emulator_use(StateEmulator::Pcsx2, &location.path, observer)
+        } else {
+            EmulatorUseStatus::Unknown
+        };
     CardHistory {
         snapshots,
         emulator_use: Some(emulator_use),

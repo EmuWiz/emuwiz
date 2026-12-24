@@ -542,3 +542,17 @@ fn a_card_held_by_another_program_is_reported_as_in_use_not_as_pcsx2() {
 mod records_storage;
 
 mod acceptance;
+
+/// Window 2026-12-24: a card on a drive that does not answer is not opened
+/// to see whether its emulator uses it (that held the history job until the
+/// drive came back). Its snapshots are still listed; use is unknown, so a
+/// restore stays refused.
+#[test]
+fn a_card_on_a_silent_drive_is_not_opened_for_its_history() {
+    let world = World::new();
+    world.snapshot();
+    archivefs_core::bounded_paths::pretend_not_answering_for_tests(&world.card);
+    let history = load_card_history(&world.snapshots, &world.location, &CLOSED);
+    assert_eq!(history.snapshots.len(), 1, "snapshots still listed");
+    assert_eq!(history.emulator_use, Some(EmulatorUseStatus::Unknown));
+}
