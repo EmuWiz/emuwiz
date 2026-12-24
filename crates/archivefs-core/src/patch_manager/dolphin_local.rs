@@ -2785,10 +2785,8 @@ fn pick_native_executable(
     match valid.len() {
         0 => Err(last_error.expect("at least one candidate was inspected")),
         1 => Ok(valid.into_iter().next().expect("length checked above")),
-        _ if profile.installation_type == DolphinLocalInstallationType::AppImage => {
-            valid.sort();
-            Ok(valid.remove(0))
-        }
+        // Several copies fit and none is chosen: never the first by name.
+        // The player is asked (Emulator Setup lists each copy to choose).
         count => Err(launch_blocker(
             DolphinLaunchBlockerKind::AmbiguousExecutable,
             format!(
@@ -4554,8 +4552,14 @@ mod tests {
         );
         let b_binding = resolve_dolphin_native_launch_binding(&b, &roots).unwrap();
         assert_eq!(b_binding.executable, b_image);
-        let a_binding = resolve_dolphin_native_launch_binding(&a, &roots).unwrap();
-        assert!(a_binding.executable.starts_with(apps.join("Dolphin")));
+        // Two AppImages fit folder A and none is chosen: nobody is picked
+        // for the player (before, the first by name was started).
+        assert_eq!(
+            resolve_dolphin_native_launch_binding(&a, &roots)
+                .unwrap_err()
+                .kind,
+            DolphinLaunchBlockerKind::AmbiguousExecutable
+        );
         // The AppImage without a User folder uses the default folders, and
         // no AppImage that has its own User folder is started there.
         assert_eq!(
