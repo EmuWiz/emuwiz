@@ -86,6 +86,9 @@ pub enum Storage {
     NoPermission,
     /// The storage did not answer in time.
     NotAnswering,
+    /// The storage answered, but the place cannot be read as it is (a loop
+    /// of links, a name too long): an answer, never "not answering".
+    Unreadable,
 }
 
 impl Storage {
@@ -95,6 +98,7 @@ impl Storage {
         match error.raw_os_error() {
             Some(libc::ENOENT | libc::ENOTDIR) => Self::Missing,
             Some(libc::EACCES | libc::EPERM) => Self::NoPermission,
+            Some(libc::ELOOP | libc::ENAMETOOLONG | libc::EINVAL) => Self::Unreadable,
             Some(libc::ENOTCONN | libc::ESTALE | libc::ENODEV | libc::EHOSTDOWN | libc::ENXIO) => {
                 Self::Disconnected
             }
@@ -271,7 +275,7 @@ fn refuse_unless_answering_on(gate: &Arc<PathGate>, save: &Path) -> Result<(), S
             "The drive with {} is disconnected, so nothing was changed. Connect it and try again.",
             save.display()
         )),
-        Storage::Present | Storage::Missing | Storage::NoPermission => Ok(()),
+        Storage::Present | Storage::Missing | Storage::NoPermission | Storage::Unreadable => Ok(()),
     }
 }
 
@@ -548,6 +552,18 @@ impl PathGate {
             None => false,
         };
         bounded.then(|| (mount.to_path_buf(), local))
+    }
+
+    /// The mount point `path` is on, where it really is (links followed on
+    /// directly asked drives only).
+    pub fn mount_of(&self, path: &Path) -> Option<PathBuf> {
+        let real = self.real_spelling(path);
+        self.storage.mount_point_of(&real).map(Path::to_path_buf)
+    }
+
+    /// Whether `point` is a mount in this gate's mount table.
+    pub fn has_mount(&self, point: &Path) -> bool {
+        self.points.contains(point)
     }
 
     /// `path` as it really is spelt, its links followed on the drives asked
@@ -835,6 +851,12 @@ mod tests {
         assert_eq!(of(libc::ENOTCONN), Storage::Disconnected);
         assert_eq!(of(libc::ESTALE), Storage::Disconnected);
         assert_eq!(of(libc::EIO), Storage::NotAnswering);
+        assert_eq!(
+            of(libc::ELOOP),
+            Storage::Unreadable,
+            "a loop of links is an answer"
+        );
+        assert!(!Storage::Unreadable.keeps_last_known());
         assert!(!Storage::Missing.keeps_last_known());
         assert!(Storage::Disconnected.keeps_last_known());
         assert!(Storage::NotAnswering.keeps_last_known());

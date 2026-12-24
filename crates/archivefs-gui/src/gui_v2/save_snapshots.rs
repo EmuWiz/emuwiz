@@ -566,16 +566,20 @@ pub(super) fn load_history(
                 observer,
                 &patience,
             );
-            let working_copies = archivefs_core::save_storage_guard::working_copies_of(
-                &archivefs_core::save_storage_guard::working_copy_root_beside(root),
-                &target.location.path,
-            )
+            // Each look through the history's gate (review F3): the copies
+            // where EmuWiz keeps them, the receipts by the save's own bytes.
+            let copies_root = archivefs_core::save_storage_guard::working_copy_root_beside(root);
+            let save = target.location.path.clone();
+            let working_copies = gated(&copies_root.clone(), move || {
+                archivefs_core::save_storage_guard::working_copies_of(&copies_root, &save)
+            })
+            .unwrap_or_default()
             .into_iter()
             .map(|copy| CopyEntry {
                 undoable: receipt_roots
                     .filter(|_| super::single_file_restore::restorable(target))
                     .and_then(|(receipts, backups)| {
-                        super::single_file_restore::undoable_receipt(receipts, backups, &copy.copy)
+                        receipt_through_gate(receipts, backups, &copy.copy, false)
                     }),
                 copy,
             })
@@ -598,20 +602,12 @@ pub(super) fn load_history(
                     undoable: receipt_roots
                         .filter(|_| super::single_file_restore::restorable(target))
                         .and_then(|(receipts, backups)| {
-                            super::single_file_restore::undoable_receipt(
-                                receipts,
-                                backups,
-                                &target.location.path,
-                            )
+                            receipt_through_gate(receipts, backups, &target.location.path, false)
                         }),
                     played_since: receipt_roots
                         .filter(|_| super::single_file_restore::restorable(target))
                         .and_then(|(receipts, backups)| {
-                            super::single_file_restore::played_since_receipt(
-                                receipts,
-                                backups,
-                                &target.location.path,
-                            )
+                            receipt_through_gate(receipts, backups, &target.location.path, true)
                         }),
                 },
             )
@@ -625,6 +621,39 @@ pub(super) fn load_history(
         unreadable: None,
         unreadable_saves: BTreeMap::new(),
     }
+}
+
+/// `look` at `path` through the gate of the reading check on this thread
+/// (directly outside one); `None` when its drive did not answer.
+fn gated<T: Send + 'static>(
+    path: &std::path::Path,
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    archivefs_core::bounded_paths::look(path, look).answered()
+}
+
+/// The restore receipt that can be undone (or, `played`, the one played
+/// since) for the save at `save`: it hashes the save, so through the gate.
+/// A drive that does not answer offers no Undo now.
+fn receipt_through_gate(
+    receipts: &std::path::Path,
+    backups: &std::path::Path,
+    save: &std::path::Path,
+    played: bool,
+) -> Option<Box<archivefs_core::save_snapshots::SaveRestoreReceipt>> {
+    let (receipts, backups, asked) = (
+        receipts.to_path_buf(),
+        backups.to_path_buf(),
+        save.to_path_buf(),
+    );
+    gated(save, move || {
+        if played {
+            super::single_file_restore::played_since_receipt(&receipts, &backups, &asked)
+        } else {
+            super::single_file_restore::undoable_receipt(&receipts, &backups, &asked)
+        }
+    })
+    .flatten()
 }
 
 /// Whether the save's emulator is using it now: the check opens the save

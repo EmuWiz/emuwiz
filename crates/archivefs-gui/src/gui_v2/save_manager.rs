@@ -635,7 +635,16 @@ impl State {
                 },
                 None => SearchRoots::live(guard.clone()),
             };
-            let mut library = saves::load(&roots);
+            // Every look through one gate (owner 2026-12-24): a silent or
+            // disconnected drive holds up nothing and is named as skipped.
+            let gate = std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new());
+            let mut library =
+                archivefs_core::bounded_paths::with_gate(&gate, || saves::load(&roots));
+            archivefs_core::save_library::note_unreachable_as_skipped(
+                &gate,
+                &guard,
+                &mut library.skipped,
+            );
             let kept = kept_in(&folders, &guard, &mut library.skipped);
             Outcome::Loaded(Box::new(Loaded {
                 library,

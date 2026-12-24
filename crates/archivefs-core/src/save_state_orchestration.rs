@@ -11,7 +11,7 @@ use crate::persistent_state_inventory::{
     StateInstallation, StatePathOrigin, inventory_persistent_state,
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnavailableStateRoot {
@@ -328,7 +328,8 @@ fn root_or_unavailable(
             }
             crate::bounded_paths::Storage::Present => roots.push(root),
             crate::bounded_paths::Storage::Missing
-            | crate::bounded_paths::Storage::NoPermission => {
+            | crate::bounded_paths::Storage::NoPermission
+            | crate::bounded_paths::Storage::Unreadable => {
                 unavailable.push(UnavailableStateRoot {
                     emulator: root.emulator,
                     profile: Some(profile.into()),
@@ -415,6 +416,7 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::fs;
+    use std::path::Path;
 
     fn ps1_card() -> Vec<u8> {
         crate::memory_card_inventory::tests::fixture()

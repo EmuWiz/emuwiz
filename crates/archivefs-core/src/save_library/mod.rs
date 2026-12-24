@@ -328,6 +328,13 @@ fn answers(path: &Path) -> bool {
     }
 }
 
+/// [`answers`] for a path the mount table (by its spelling, no look) calls
+/// local; other storage is left to the guard's own rules (it is not read),
+/// so a silent share is never touched here.
+fn answers_where_local(guard: &Guard, path: &Path) -> bool {
+    guard.mounts().storage_as_spelt(path) != Storage::Local || answers(path)
+}
+
 /// What is in `folder`, listed through the reading check's gate.
 fn entries_of(folder: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
     match crate::bounded_paths::list_folder(folder) {
@@ -473,6 +480,37 @@ pub fn plain_code(code: &str) -> String {
 
 /// A save folder that was not looked into.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+/// Why a folder was skipped: its drive did not answer in time.
+pub const DID_NOT_ANSWER_NOW: &str =
+    "its drive did not answer in time, so it was not read now; nothing was changed";
+/// Why a folder was skipped: its drive is disconnected.
+pub const DISCONNECTED_NOW: &str =
+    "its drive is disconnected, so it was not read now; nothing was changed";
+
+/// The folders a reading under `gate` left unread because their drive did
+/// not answer or is disconnected, as skipped folders (each once).
+pub fn note_unreachable_as_skipped(
+    gate: &crate::bounded_paths::PathGate,
+    guard: &Guard,
+    skipped: &mut Vec<SkippedFolder>,
+) {
+    for (path, why) in gate.not_answering() {
+        if skipped.iter().any(|known| known.path == path) {
+            continue;
+        }
+        skipped.push(SkippedFolder {
+            storage: guard.mounts().storage_as_spelt(&path),
+            what: "Save or save folder".into(),
+            because: if why == crate::bounded_paths::Storage::Disconnected {
+                DISCONNECTED_NOW
+            } else {
+                DID_NOT_ANSWER_NOW
+            },
+            path,
+        });
+    }
+}
+
 pub struct SkippedFolder {
     pub path: PathBuf,
     /// Whose, for example `RetroArch save folder`.
@@ -487,9 +525,9 @@ impl SaveLibrary {
     /// there (`chosen` false, and no link leads there) is not worth a word.
     fn may_read(&mut self, guard: &Guard, path: &Path, what: &str, chosen: bool) -> bool {
         // Local drives can hang too: looked at through the reading check's
-        // gate before anything else asks of it (place() looks at every
-        // folder on the way), and one not answering is named and kept.
-        if !answers(path) {
+        // gate before place() looks at every folder on the way; one not
+        // answering is named and kept.
+        if !answers_where_local(guard, path) {
             return false;
         }
         let place = guard.place(path);
@@ -518,7 +556,7 @@ fn allowed_by<'a>(guard: &'a Guard, refused: &'a Refused) -> impl Fn(&Path) -> b
     move |path: &Path| {
         // Through the check's gate first: place() looks at every folder on
         // the way, and a local drive can hang too.
-        if !answers(path) {
+        if !answers_where_local(guard, path) {
             return false;
         }
         let place = guard.place(path);
@@ -691,6 +729,9 @@ fn search(roots: &SearchRoots, library: &mut SaveLibrary) -> Search {
         }
         // RetroArch's states are not read: named, never taken for "none".
         for folder in states_folders {
+            if !answers_where_local(guard, &folder) {
+                continue;
+            }
             let place = guard.place(&folder);
             if !place.absent && !library.not_read.iter().any(|known| known.path == folder) {
                 library.not_read.push(SkippedFolder {
@@ -809,6 +850,9 @@ fn profile_folders(
             let named = setting(&text, "MemoryCards", "Directory")?;
             let folder = profile.root.join(named.as_deref().unwrap_or("memcards"));
             library.save_folders.push(folder.clone());
+            if !answers_where_local(guard, &folder) {
+                return Ok(folders);
+            }
             let place = guard.place(&folder);
             // Looked at by the shared rules below, so only on local storage.
             if place.storage == Storage::Local || (place.absent && !place.through_link) {

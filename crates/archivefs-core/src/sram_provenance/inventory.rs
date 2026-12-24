@@ -231,7 +231,7 @@ pub(super) fn project_adopted(
         }) {
             let mut origin = adoption.origin();
             match &valid {
-                Err(why) if why == super::EVIDENCE_NOT_ANSWERING => {
+                Err(why) if super::evidence_unreachable(why) => {
                     origin.adopted = None;
                     origin.explanation =
                         format!("You confirmed this save belongs to this game. {why}");

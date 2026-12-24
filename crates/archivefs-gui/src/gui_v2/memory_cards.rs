@@ -351,19 +351,32 @@ impl State {
                 ));
                 unreachable.push(folder);
             }
-            let gists = search
-                .cards
-                .iter()
-                .take(GIST_LIMIT)
-                .map(|card| (card.path.clone(), gist_of(card)))
-                .collect();
+            // Each card's contents through the same gate: one whose drive
+            // stops answering gets no summary, never holds up the rest.
+            let gists = archivefs_core::bounded_paths::with_gate(&gate, || {
+                search
+                    .cards
+                    .iter()
+                    .take(GIST_LIMIT)
+                    .filter_map(|card| {
+                        let asked = card.clone();
+                        archivefs_core::bounded_paths::look(&card.path, move || gist_of(&asked))
+                            .answered()
+                            .map(|gist| (card.path.clone(), gist))
+                    })
+                    .collect()
+            });
             Outcome::Found {
                 search,
                 tools,
                 gists,
                 unreachable,
                 backups: backups
-                    .map(|root| backup::list_backups(&root))
+                    .map(|root| {
+                        archivefs_core::bounded_paths::with_gate(&gate, || {
+                            backup::list_backups(&root)
+                        })
+                    })
                     .unwrap_or_default(),
             }
         });

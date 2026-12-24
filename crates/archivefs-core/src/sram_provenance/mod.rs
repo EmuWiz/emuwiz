@@ -445,6 +445,15 @@ fn game_object(path: &Path) -> Result<(Object, File), String> {
 /// known to have changed, and a Refresh checks again.
 pub const EVIDENCE_NOT_ANSWERING: &str = "The drive with this game, its core, RetroArch or this save did not answer in time, so this was not checked now. Nothing was changed; Refresh checks again.";
 
+/// As [`EVIDENCE_NOT_ANSWERING`], for a drive that is disconnected.
+pub const EVIDENCE_DISCONNECTED: &str = "The drive with this game, its core, RetroArch or this save is disconnected, so this was not checked now. Nothing was changed; connect it and Refresh.";
+
+/// Whether `why` says a recorded file was not compared now because its
+/// drive was not there to answer (never that it changed).
+pub fn evidence_unreachable(why: &str) -> bool {
+    why == EVIDENCE_NOT_ANSWERING || why == EVIDENCE_DISCONNECTED
+}
+
 /// `read` (a look at the recorded file `path`) through the reading check's
 /// gate; [`EVIDENCE_NOT_ANSWERING`] when its drive does not answer.
 fn evidence_look<T: Send + 'static>(
@@ -452,6 +461,15 @@ fn evidence_look<T: Send + 'static>(
     read: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     match crate::bounded_paths::look_while_progressing(path, read) {
+        // An error may be a drive whose connection ended: looked at once
+        // more, so that is never taken for a changed file.
+        crate::bounded_paths::Looked::Answered(Err(why)) => {
+            match crate::bounded_paths::storage_of(path) {
+                crate::bounded_paths::Storage::Disconnected => Err(EVIDENCE_DISCONNECTED.into()),
+                crate::bounded_paths::Storage::NotAnswering => Err(EVIDENCE_NOT_ANSWERING.into()),
+                _ => Err(why),
+            }
+        }
         crate::bounded_paths::Looked::Answered(found) => found,
         crate::bounded_paths::Looked::NotAnswering => Err(EVIDENCE_NOT_ANSWERING.into()),
     }
@@ -711,14 +729,17 @@ pub(super) fn core_identity(library: &Path, launch_stem: &str) -> String {
 /// tracking (C2 acceptance 2026-12-05). Different bytes, bytes no restore
 /// record names there, a hard link or anything but a plain file are not
 /// the recorded save.
+/// The recorded file at `path` as it is now, through the check's gate.
+fn now_through_gate(path: &Path) -> Result<(Object, File), String> {
+    let asked = path.to_path_buf();
+    evidence_look(path, move || object(&asked))
+}
+
 pub(super) fn as_now(object_expected: &Object, put_back: &PutBack) -> Result<Object, String> {
     match current(object_expected) {
         Ok(()) => Ok(object_expected.clone()),
-        Err(changed) if changed == EVIDENCE_NOT_ANSWERING => Err(changed),
-        Err(changed) => match {
-            let path = object_expected.path.clone();
-            evidence_look(&object_expected.path, move || object(&path))
-        } {
+        Err(changed) if evidence_unreachable(&changed) => Err(changed),
+        Err(changed) => match now_through_gate(&object_expected.path) {
             Ok((now, _))
                 if now.sha256 == object_expected.sha256
                     && now.stamp.size == object_expected.stamp.size

@@ -2170,11 +2170,29 @@ pub(super) fn execute(
                 stage("EmuWiz Snes9x folders", keys);
                 // A folder on storage that hangs is named and left out; the rest
                 // are read (shared stuck-reader management, one gate per check).
-                let (answering, mut silent) = super::saves_states::roots_that_answer(
+                // Which mount each folder was on when it last answered: a
+                // folder gone with its whole mount (a drive pulled out) is
+                // disconnected, its saves kept; EmuWiz's own small file.
+                #[cfg(not(test))]
+                let mounts_file = super::saves_states::FolderMounts::default_path();
+                #[cfg(test)]
+                let mounts_file: Option<std::path::PathBuf> = None;
+                let mut known = mounts_file
+                    .as_deref()
+                    .map(super::saves_states::FolderMounts::read)
+                    .unwrap_or_default();
+                let (answering, mut silent) = super::saves_states::roots_that_answer_knowing(
                     roots,
                     gate,
                     super::saves_states::first_look,
+                    &known,
                 );
+                known.note(&answering, gate);
+                if let Some(path) = &mounts_file
+                    && let Err(error) = known.write(path)
+                {
+                    log::debug!("save centre: folder mounts not kept: {error}");
+                }
                 roots = answering;
                 stage("save folders answering", silent.folders.len());
                 stop_if_superseded!();
