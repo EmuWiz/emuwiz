@@ -770,7 +770,9 @@ pub(super) struct App {
     romm_library_job: Option<u64>,
     reset_page_scroll: bool,
     /// Set by Back: the next page change returns to where the page was left.
-    restore_page_scroll: bool,
+    came_back: bool,
+    /// The next page change opens the page at its top (set by the Museum card).
+    open_at_top: bool,
     /// The game the Museum was open on when it was left (see navigation_changed).
     parked_museum_game: Option<Box<library::Game>>,
     reset_all_tools_scroll: bool,
@@ -969,7 +971,8 @@ impl App {
             romm_library: romm_library::RommBrowserState::default(),
             romm_library_job: None,
             reset_page_scroll: false,
-            restore_page_scroll: false,
+            came_back: false,
+            open_at_top: false,
             parked_museum_game: None,
             reset_all_tools_scroll: false,
             last_screen_size: None,
@@ -2155,7 +2158,7 @@ impl App {
             if let Some(game) = self.cheats_centre.known.take_museum_game() {
                 self.parked_museum_game = Some(game);
             }
-        } else if self.restore_page_scroll {
+        } else if self.came_back {
             if let Some(game) = self.parked_museum_game.take() {
                 self.cheats_centre.known.set_museum_game(Some(&game));
             }
@@ -2201,8 +2204,9 @@ impl App {
             return;
         }
         self.router.back();
-        self.restore_page_scroll = true;
+        self.came_back = true;
         self.navigation_changed();
+        self.came_back = false;
     }
     /// Reads the Cheat Finder session's events (every frame) and gives a
     /// closing report to the Activity entry waiting for it, a kept folder
@@ -4368,6 +4372,8 @@ impl eframe::App for App {
         // takes), or to Cheats & Mods itself where the list is downloaded.
         if let Some((game, place)) = self.cheats_centre.known.take_open_cheats() {
             use untested_leads_view::Destination;
+            // The catalogue list and the game's codes are seen from the top.
+            self.open_at_top = true;
             if place == Destination::Catalogues {
                 self.mods.select_catalogues();
             } else {

@@ -246,7 +246,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         romm_library: super::romm_library::RommBrowserState::default(),
         romm_library_job: None,
         reset_page_scroll: false,
-        restore_page_scroll: false,
+        came_back: false,
+        open_at_top: false,
         parked_museum_game: None,
         reset_all_tools_scroll: false,
         last_screen_size: None,
@@ -4946,8 +4947,6 @@ fn gui_v2_check_games_scrolls_long_list_and_keeps_sidebar_fixed() {
     app.router.current = Route::Home;
     frame(&context, &mut app, [1024.0, 600.0]);
     app.router.current = Route::Section(Section::Check);
-    // Chosen again in the sidebar: back where it was left.
-    app.restore_page_scroll = true;
     let restored = frame(&context, &mut app, [1024.0, 600.0]);
     assert_eq!(position(&restored, "System 099"), Some(final_row));
     input_frame(&mut app, vec![key(egui::Key::Home)]);

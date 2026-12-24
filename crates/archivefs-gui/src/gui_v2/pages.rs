@@ -484,8 +484,6 @@ impl App {
             match chosen {
                 Some(super::nav_groups::NavChoice::Open(route)) => {
                     self.go(route);
-                    // The sidebar returns to where the page was left.
-                    self.restore_page_scroll = true;
                 }
                 Some(super::nav_groups::NavChoice::OpenTools) => self.open_all_tools(),
                 None => {}
@@ -511,7 +509,6 @@ impl App {
                             .clicked()
                         {
                             self.go(Route::BrowsePlay);
-                            self.restore_page_scroll = true;
                         }
                     });
                     super::simple_shell::show_focus_reveal_scroll(
@@ -569,7 +566,6 @@ impl App {
                                         } else {
                                             Route::Section(*section)
                                         });
-                                        self.restore_page_scroll = true;
                                     }
                                 });
                             }
@@ -585,8 +581,8 @@ impl App {
             // Going to a page and coming back returns to where the person was
             // (page_memory); only a view change inside one page starts at the top.
             self.reset_page_scroll = false;
-            let by_back = std::mem::take(&mut self.restore_page_scroll);
-            super::page_memory::apply(ui, &self.router.current, view_changed, by_back);
+            let at_top = std::mem::take(&mut self.open_at_top);
+            super::page_memory::apply(ui, &self.router.current, view_changed, at_top);
             if self.simple.all_tools_open() {
                 self.all_tools_page(ui);
                 return;

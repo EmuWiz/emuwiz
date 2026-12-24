@@ -1,6 +1,5 @@
-//! Remembers where the person was on each page, so going Back, or opening the
-//! page again from the sidebar, returns to the same place. A page opened from
-//! a link, a card or a button on another page starts at its top.
+//! Remembers where the person was on each page, so leaving a page and coming
+//! back (by the sidebar, a link or Back) returns to the same place.
 //!
 //! The search text, system and other filters already live in the app and
 //! survive navigation; the Library shelf keeps its own scroller. What was lost
@@ -52,10 +51,11 @@ fn scroller_id(ui: &egui::Ui, section: Section) -> egui::Id {
 
 /// Call once a frame, before the page scroller is drawn. When the page has
 /// changed, saves the position of the page just left and puts the new page's
-/// scroller back where it was last time when `by_back` (the person pressed
-/// Back or chose the page in the sidebar), and at its top otherwise. `to_top` forces the top, for a view change
-/// inside one page.
-pub(super) fn apply(ui: &egui::Ui, route: &Route, to_top: bool, by_back: bool) {
+/// scroller back where it was last time (the top if it is new). `to_top`
+/// forces the top, for a view change inside one page. `open_at_top` is for a
+/// place that opens a page which must be seen from its top: the page opens
+/// there now, and its remembered place is forgotten.
+pub(super) fn apply(ui: &egui::Ui, route: &Route, to_top: bool, open_at_top: bool) {
     let key = format!("{route:?}");
     let section = route.section();
     let ctx = ui.ctx().clone();
@@ -67,12 +67,12 @@ pub(super) fn apply(ui: &egui::Ui, route: &Route, to_top: bool, by_back: bool) {
             let offset = egui::scroll_area::State::load(&ctx, id).map_or(0.0, |s| s.offset.y);
             memory.remember(left, offset);
         }
-        let target = if by_back {
-            memory.offsets.get(&key).copied().unwrap_or(0.0)
-        } else {
+        let target = if open_at_top {
             memory.offsets.remove(&key);
             memory.order.retain(|k| *k != key);
             0.0
+        } else {
+            memory.offsets.get(&key).copied().unwrap_or(0.0)
         };
         set_offset(ui, section, target);
         memory.last = Some((key, section));
@@ -119,11 +119,11 @@ mod tests {
         let ctx = egui::Context::default();
         let a = Route::Section(Section::Storage);
         let b = Route::Section(Section::Check);
-        let frame = |route: &Route, scroll_to: Option<f32>, by_back: bool| {
+        let frame = |route: &Route, scroll_to: Option<f32>, at_top: bool| {
             let mut offset = 0.0;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    apply(ui, route, false, by_back);
+                    apply(ui, route, false, at_top);
                     let mut area = egui::ScrollArea::vertical()
                         .id_salt(super::super::simple_shell::page_scroll_salt(
                             route.section(),
@@ -144,25 +144,15 @@ mod tests {
         assert_eq!(frame(&b, None, false), 0.0, "a new page starts at the top");
         frame(&b, None, false);
         assert_eq!(
-            frame(&a, None, true),
-            300.0,
-            "Back returns to where the page was"
-        );
-        frame(&a, None, true);
-        assert_eq!(frame(&b, None, false), 0.0);
-        frame(&b, None, false);
-        assert_eq!(
             frame(&a, None, false),
-            0.0,
-            "a page opened from another page starts at its top"
+            300.0,
+            "the first page is where it was"
         );
-        // The sidebar behaves like Back: it returns to where the page was left.
-        frame(&a, Some(250.0), false);
+        // A place that asks for the top gets it, and the old place is forgotten.
+        frame(&a, Some(300.0), false);
         frame(&b, None, false);
-        assert_eq!(
-            frame(&a, None, true),
-            250.0,
-            "choosing the page in the sidebar returns to where it was"
-        );
+        assert_eq!(frame(&a, None, true), 0.0, "opened at the top on request");
+        frame(&b, None, false);
+        assert_eq!(frame(&a, None, false), 0.0, "the old place is forgotten");
     }
 }
