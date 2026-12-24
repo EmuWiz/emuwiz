@@ -99,6 +99,11 @@ pub struct SettingsWriteback {
     /// never over one that appeared meanwhile, and there is no earlier file
     /// to restore (the backup is empty).
     pub absent_at_launch: bool,
+    /// With no settings file at launch: the packaged settings RetroArch starts
+    /// a new file from (`/etc/retroarch.cfg` of a native install), which the
+    /// copy started from and the new file begins with; empty when there is
+    /// none (or it could not be used).
+    pub template: String,
 }
 
 /// The override files RetroArch applies to a start with this core (its
@@ -890,7 +895,10 @@ fn write_back_core(w: &SettingsWriteback, left: &mut LeftOut) -> Writeback {
                 }
             };
         }
-        let backup = match keep_backup(&w.backup_dir, &real_bytes) {
+        // A file that is not there has nothing to back up: the way back is
+        // an empty file.
+        let backed_up: &[u8] = if is_absent(&w.real) { &[] } else { &real_bytes };
+        let backup = match keep_backup(&w.backup_dir, backed_up) {
             Ok(p) => p,
             Err(why) => return Writeback::NotSaved(format!("no backup could be made ({why})")),
         };
@@ -1014,7 +1022,7 @@ fn keep_backup(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
 /// as empty only when it was not there at launch either.
 fn read_real(w: &SettingsWriteback) -> Result<Vec<u8>, String> {
     if w.absent_at_launch && is_absent(&w.real) {
-        return Ok(Vec::new());
+        return Ok(w.template.clone().into_bytes());
     }
     read_regular(&w.real)
 }

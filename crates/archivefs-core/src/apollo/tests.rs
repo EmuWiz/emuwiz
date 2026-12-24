@@ -722,6 +722,51 @@ mod retroarch {
         }
     }
 
+    /// With no settings file yet, the copy starts from the packaged settings
+    /// (a native RetroArch's `/etc/retroarch.cfg`) and the new file is kept
+    /// after play; without one the copy starts empty.
+    #[test]
+    fn no_settings_file_yet_starts_the_copy_from_the_packaged_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let play = Play::new(temp.path(), "true", "");
+        std::fs::remove_file(&play.config).unwrap();
+        // RetroArch's default driver (gl) loads GLSL presets.
+        let glsl = play.shaders.join("shaders_glsl/crt/crt-geom.glslp");
+        std::fs::create_dir_all(glsl.parent().unwrap()).unwrap();
+        std::fs::write(&glsl, "shaders = 1\n").unwrap();
+        let packaged = temp.path().join("packaged.cfg");
+        std::fs::write(
+            &packaged,
+            "# comments\nassets_directory = \"/usr/share/retroarch/assets\"\n",
+        )
+        .unwrap();
+        play.choose(VisualPreset::ClassicCrt);
+        for (with, expect_line) in [(Some(packaged.as_path()), true), (None, false)] {
+            let mut arguments: Vec<OsString> = vec!["game.hdf".into()];
+            let applied = apply_remembered_retroarch_style_with_packaged(
+                &play.store,
+                &play.out,
+                &play.backups,
+                "Amiga",
+                Some("dizzy"),
+                &play.config,
+                Some(&play.shaders),
+                &mut arguments,
+                with,
+            );
+            let pending = applied.unwrap().writeback.unwrap();
+            assert!(pending.writeback.absent_at_launch);
+            let text = std::fs::read_to_string(&pending.writeback.copy).unwrap();
+            assert_eq!(
+                text.contains("assets_directory = \"/usr/share/retroarch/assets\""),
+                expect_line,
+                "{text}"
+            );
+            assert_eq!(pending.writeback.template.is_empty(), !expect_line);
+            pending.discard();
+        }
+    }
+
     #[test]
     fn a_setting_changed_meanwhile_wins_and_the_value_from_play_is_kept_aside() {
         use crate::launch::cheat_runtime_retroarch::settings_writeback::write_back;

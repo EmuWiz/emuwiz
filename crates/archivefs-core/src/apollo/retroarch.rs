@@ -196,7 +196,20 @@ pub fn detect_retroarch_capabilities(
     real_config: &Path,
     configured_shader_dir: Option<&Path>,
 ) -> RetroArchDisplayCapabilities {
-    let (text, _) = crate::launch::cheat_runtime_retroarch::read_seed_config(real_config);
+    let (text, outcome) = crate::launch::cheat_runtime_retroarch::read_seed_config(real_config);
+    // No settings file yet (RetroArch makes one when it runs): its defaults
+    // apply, as for a file that does not name a driver.
+    let text = if text.is_none()
+        && matches!(
+            outcome,
+            crate::launch::cheat_runtime_retroarch::SeedOutcome::NoRealConfig
+        )
+        && real_config.parent().is_some_and(Path::is_dir)
+    {
+        Some(String::new())
+    } else {
+        text
+    };
     // RetroArch's default video driver on Linux builds is "gl".
     let video_driver = text.as_deref().map(|text| {
         config_value(text, "video_driver")
@@ -482,6 +495,11 @@ fn prepare_copy(
             // changes. An override's value may then end up in the main file.
             override_paths: Some(Vec::new()),
             absent_at_launch: absent,
+            template: if absent {
+                seed.to_string()
+            } else {
+                String::new()
+            },
         },
         scratch_dir,
         recorded: false,
@@ -722,6 +740,36 @@ pub fn apply_remembered_retroarch_style(
     configured_shader_dir: Option<&Path>,
     arguments: &mut Vec<OsString>,
 ) -> Option<AppliedStyle> {
+    apply_remembered_retroarch_style_with_packaged(
+        store,
+        output_dir,
+        backup_dir,
+        platform_id,
+        game_key,
+        real_config,
+        configured_shader_dir,
+        arguments,
+        None,
+    )
+}
+
+/// [`apply_remembered_retroarch_style`], with the packaged settings file a
+/// native RetroArch starts a new settings file from (`/etc/retroarch.cfg`),
+/// for a player who has no settings file yet: RetroArch reads it only when it
+/// makes the file itself, never when it is given `--config`, so the copy
+/// starts from it. `None` for Flatpak and AppImage (they have their own).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_remembered_retroarch_style_with_packaged(
+    store: &Path,
+    output_dir: &Path,
+    backup_dir: &Path,
+    platform_id: &str,
+    game_key: Option<&str>,
+    real_config: &Path,
+    configured_shader_dir: Option<&Path>,
+    arguments: &mut Vec<OsString>,
+    packaged: Option<&Path>,
+) -> Option<AppliedStyle> {
     let (preset, shader) = remembered_retroarch_shader(
         store,
         platform_id,
@@ -740,12 +788,22 @@ pub fn apply_remembered_retroarch_style(
             crate::launch::cheat_runtime_retroarch::SeedOutcome::NoRealConfig
         )
         && real_config.parent().is_some_and(Path::is_dir);
-    let seed = if absent { Some(String::new()) } else { seed };
+    // The new file RetroArch would make starts from the packaged settings,
+    // and saves on exit.
+    let seed = if absent {
+        Some(
+            packaged
+                .and_then(|path| crate::launch::cheat_runtime_retroarch::read_seed_config(path).0)
+                .unwrap_or_default(),
+        )
+    } else {
+        seed
+    };
     // Their settings are saved on exit: run on a copy and keep what they
     // change. A settings file with `#include`/`#reference` lines cannot be
     // copied faithfully, so it takes the guarded route below.
     if let Some(seed) = seed.as_deref()
-        && crate::launch::cheat_runtime_retroarch::saves_settings_on_exit(Some(seed))
+        && (absent || crate::launch::cheat_runtime_retroarch::saves_settings_on_exit(Some(seed)))
         && !directive_lines(seed)
     {
         let mut with_copy = arguments.clone();

@@ -443,6 +443,7 @@ fn the_journal_holds_no_value_and_the_copies_are_private() {
         game: "Game rec".into(),
         override_paths: None,
         absent_at_launch: false,
+        template: String::new(),
     };
     record(&w, None, None).unwrap();
     let journal = fs::read_to_string(root.join(WORKSPACE_MARKER_NAME)).unwrap();
@@ -484,6 +485,7 @@ fn style_launch(base: &Path, name: &str) -> (PathBuf, PathBuf, SettingsWriteback
         game: format!("Style {name}"),
         override_paths: None,
         absent_at_launch: false,
+        template: String::new(),
     };
     record_style(&w, None, None).unwrap();
     (style_root, root, w)

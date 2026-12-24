@@ -2043,7 +2043,15 @@ pub(super) fn add_picture_style(
     environment: &DiscoveryEnvironment,
 ) -> Option<crate::apollo::retroarch::PendingStyleWriteback> {
     let places = style_places(command, filesystem, environment)?;
-    crate::apollo::retroarch::apply_remembered_retroarch_style(
+    // A native RetroArch starts a new settings file from the packaged one;
+    // Flatpak and AppImage builds have their own.
+    let native = command
+        .executable
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name != "flatpak" && !name.to_ascii_lowercase().contains("appimage"));
+    let packaged = Path::new("/etc/retroarch.cfg");
+    crate::apollo::retroarch::apply_remembered_retroarch_style_with_packaged(
         &places.store,
         &places.output_dir,
         &places.backup_dir,
@@ -2052,6 +2060,7 @@ pub(super) fn add_picture_style(
         &places.config,
         places.shaders.as_deref(),
         &mut command.arguments,
+        native.then_some(packaged),
     )
     .and_then(|applied| applied.writeback)
     .map(|style| {

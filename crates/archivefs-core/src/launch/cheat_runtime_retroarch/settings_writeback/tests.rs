@@ -34,6 +34,7 @@ config_save_on_exit = \"true\"\n"
             game: "Contra (USA)".into(),
             override_paths: None,
             absent_at_launch: false,
+            template: String::new(),
         },
         _d: d,
     }
@@ -1036,4 +1037,31 @@ fn a_value_that_was_not_text_is_skipped_and_the_rest_is_saved() {
     );
     let now = fs::read_to_string(&c.w.real).unwrap();
     assert!(!now.contains("video_font_path"), "{now}");
+}
+
+/// RetroArch starts a new settings file from the packaged one: the file made
+/// here begins with it, and a setting changed during play is on top.
+#[test]
+fn a_new_settings_file_begins_with_the_packaged_settings() {
+    let mut c = absent_case();
+    c.w.template = "# packaged\nassets_directory = \"/usr/share/retroarch/assets\"\n\
+video_fullscreen = \"false\"\n"
+        .into();
+    c.w.launched = format!("{}{}", c.w.template, c.w.launched);
+    fs::write(&c.w.copy, &c.w.launched).unwrap();
+    played(&c, &[("video_fullscreen", "true")]);
+    let r = write_back(&c.w);
+    let Writeback::Saved { backup, .. } = &r else {
+        panic!("{r:?}");
+    };
+    let made = fs::read_to_string(&c.w.real).unwrap();
+    assert!(made.starts_with("# packaged\n"), "{made}");
+    assert!(
+        made.contains("assets_directory = \"/usr/share/retroarch/assets\""),
+        "{made}"
+    );
+    assert!(made.contains("video_fullscreen = \"true\""), "{made}");
+    assert!(!made.contains("video_fullscreen = \"false\""), "{made}");
+    // Still nothing to back up: the way back is an empty file.
+    assert_eq!(fs::read(backup).unwrap(), Vec::<u8>::new());
 }
