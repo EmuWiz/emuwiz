@@ -496,8 +496,8 @@ fn a_picked_copy_alone_does_not_change_what_plays_a_floppy() {
             card.chosen_copy_aside.map(|aside| aside.line).as_deref(),
             Some(
                 "FS-UAE plays this game. The Amiberry you picked in Emulator Setup can't start it yet: \
-                 No Amiberry .uae profile was found. Save one for an ordinary Amiga with your \
-                 Kickstart, then check again."
+                 No Amiberry .uae profile was found. In Amiberry, set up an ordinary Amiga with \
+                 your Kickstart and save it as a configuration, then check again."
             ),
             "known: {known}"
         );
@@ -545,11 +545,29 @@ fn a_floppy_is_held_when_the_chosen_amiberry_cannot_start_it() {
                     Some("Play once using FS-UAE"),
                     "{case}"
                 );
+                // The real reason, in the words of the card of a game FS-UAE
+                // plays, whichever way Amiberry was chosen.
                 assert!(
-                    !held.fixes.is_empty() && held.line.to_lowercase().contains("amiberry"),
+                    held.line.contains(
+                        "No Amiberry .uae profile was found. In Amiberry, set up an ordinary \
+                         Amiga with your Kickstart and save it as a configuration, then check \
+                         again."
+                    ) && !held.line.contains("never been opened")
+                        && !held.line.contains("plays them")
+                        && !held.line.contains('/'),
                     "{case}: {}",
                     held.line
                 );
+                // Put right in Amiberry itself, so the button checks again.
+                use crate::gui_v2::launch_readiness_summary::{ReadinessAction, setup_card_for};
+                assert_eq!(
+                    held.fixes,
+                    [(ReadinessAction::RecheckReadiness, "Check again".to_owned())],
+                    "{case}"
+                );
+                assert_eq!(held.name.as_deref(), Some("Amiberry"), "{case}");
+                // Emulator Setup opens at the chosen emulator, not at the top.
+                assert_eq!(setup_card_for(&input), Some("amiberry"), "{case}");
             }
         }
     }

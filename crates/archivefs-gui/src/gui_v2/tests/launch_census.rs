@@ -319,7 +319,9 @@ fn real_library_launch_census() {
         let play_shown = card
             .iter()
             .any(|t| t.as_str() == "Play" || t.starts_with("Play —"));
-        let choose_shown = card.iter().any(|t| t.contains("Choose emulator"));
+        let choose_shown = card
+            .iter()
+            .any(|t| t.contains("Choose emulator") || t.contains("Choose another emulator"));
         let (status, action, headline, identity, firmware, emulator, input) = match &last_summary {
             Some((s, input)) => (
                 format!("{:?}", s.status),
