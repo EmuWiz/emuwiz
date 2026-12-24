@@ -244,6 +244,7 @@ mod source_impact;
 mod sources_providers;
 #[cfg(test)]
 mod stale_inspection_tests;
+mod start_page;
 mod status_words;
 mod storage_recompress;
 mod storage_review;
@@ -771,8 +772,6 @@ pub(super) struct App {
     reset_page_scroll: bool,
     /// Set by Back: the next page change returns to where the page was left.
     came_back: bool,
-    /// The next page change opens the page at its top (set by the Museum card).
-    open_at_top: bool,
     /// The game the Museum was open on when it was left (see navigation_changed).
     parked_museum_game: Option<Box<library::Game>>,
     reset_all_tools_scroll: bool,
@@ -972,7 +971,6 @@ impl App {
             romm_library_job: None,
             reset_page_scroll: false,
             came_back: false,
-            open_at_top: false,
             parked_museum_game: None,
             reset_all_tools_scroll: false,
             last_screen_size: None,
@@ -1214,6 +1212,37 @@ impl App {
         self.loaded = true;
         self.indices.clear();
         self.refilter();
+        // The remembered cards hand over to the same games here: the shelf
+        // keeps drawing them, in their order, until the filter answers.
+        // Only while the shelf still shows the view the cards were made for.
+        let view = self.browse_play_start_view();
+        if let Some(page) = self
+            .browse_play
+            .start_page
+            .take()
+            .filter(|page| view.as_ref() == Some(&page.view))
+        {
+            // A card the whole library lists under another id (an older
+            // location) is shown as that game; one it does not list is left
+            // out, never the whole shelf.
+            let mut seen = std::collections::HashSet::new();
+            let seeded: Vec<usize> = (page.indices.iter())
+                .filter_map(|&index| {
+                    let id = self.library.resolve(page.library.games[index].archive.id);
+                    self.library.by_id.get(&id).copied()
+                })
+                .filter(|index| seen.insert(*index))
+                .collect();
+            if !seeded.is_empty() {
+                self.browse_play.indices = Arc::new(seeded);
+                self.browse_play.keep_list_until_answer = true;
+                self.browse_play.start_shown = Some(browse_play::StartShown {
+                    total: page.total,
+                    ids: page.ids(),
+                    view: page.view.clone(),
+                });
+            }
+        }
         self.review.verification_guidance.invalidate();
         self.detail_failed = None;
         if let Some(index) = self.artwork.index.take() {
@@ -1311,6 +1340,15 @@ impl App {
         self.send(job, Command::LookAtFolderNames);
     }
 
+    /// What waited for the complete library, however it was put in place.
+    fn complete_library_is_in(&mut self) {
+        self.library_repair.library_loaded();
+        if self.saved_recheck.waits_for_library() {
+            self.saved_recheck.list();
+        }
+        self.look_at_folder_names_if_due();
+    }
+
     fn library_loaded(&mut self, id: u64, library: SharedLibrary) {
         self.scan_pause
             .library_arrived(library.scan_stopped_at.as_ref());
@@ -1360,9 +1398,7 @@ impl App {
                 // Only now has the load really opened the library.
                 self.quiet_reload = false;
                 self.first_rows_completed(library);
-                self.library_repair.library_loaded();
-                // The complete library is in: only now is the look decided.
-                self.look_at_folder_names_if_due();
+                self.complete_library_is_in();
                 return;
             }
             // Different games (one was installed meanwhile): an ordinary
@@ -1398,8 +1434,7 @@ impl App {
         let after = self.router.current.game();
         self.moved_game = (before != after).then_some(after).flatten();
         self.library_failure = None;
-        self.library_repair.library_loaded();
-        self.look_at_folder_names_if_due();
+        self.complete_library_is_in();
         self.problem_summary = None;
         self.missing.plan = None;
         self.loaded = true;
@@ -1716,8 +1751,13 @@ impl App {
         root: std::path::PathBuf,
         targets: Vec<save_snapshots::SnapshotTarget>,
         game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
+        for_key: (i64, u64),
     ) {
         let generation = self.saves_states.generation;
+        // Every read says whose it is: its answer is listed only while that
+        // game is still the one shown.
+        self.saves_states.snapshots.history_for = Some(for_key);
+        self.saves_states.snapshots.history_started = Some(std::time::Instant::now());
         let id = self.activity.queue(
             "Checking save snapshots",
             Route::Section(Section::Saves),
@@ -1873,6 +1913,7 @@ impl App {
             .activity
             .queue(label, Route::Section(Section::Saves), false);
         self.saves_states.single_file.job = Some(id);
+        self.saves_states.single_file.started_for = self.saves_states.snapshots.wanted;
         if !self.send(id, Command::SingleFileRestore(Box::new(job))) {
             self.saves_states.single_file.job = None;
         }
@@ -3391,6 +3432,22 @@ impl App {
                 // dropped), and only while no library is shown: a reload keeps
                 // the rows and verdicts on screen until the whole one is read,
                 // never turning verified games back into "Checking…".
+                Event::StartPage { id, page } => {
+                    // Only for the start the window waits for, and only if
+                    // the shelf opens with the view the cards were for.
+                    let view = start_page::view_of(
+                        &self.filter,
+                        self.one_per_game.view.enabled,
+                        self.collections.scoped().is_some(),
+                    );
+                    if self.load_job == Some(id)
+                        && !self.loaded
+                        && self.first_rows_of.is_none()
+                        && view.as_ref() == Some(&page.view)
+                    {
+                        self.browse_play.start_page = Some(Arc::from(page));
+                    }
+                }
                 Event::FirstRows { id, library } => {
                     if self.load_job == Some(id) && !self.loaded {
                         self.first_rows_arrived(id, library);
@@ -3405,6 +3462,8 @@ impl App {
                     self.saves_states.change_finished(id);
                     let was_load_job = self.load_job == Some(id);
                     if was_load_job {
+                        // Remembered cards never outlive their start.
+                        self.browse_play.start_page = None;
                         self.load_job = None;
                         self.scan_job = None;
                     }
@@ -3551,15 +3610,11 @@ impl App {
                                     );
                                 }
                                 Payload::SaveSnapshotHistory { report, generation } => {
-                                    let panel = &mut self.saves_states.snapshots;
-                                    if panel.history_job == Some(id) {
-                                        panel.history_job = None;
-                                    }
-                                    if generation == self.saves_states.generation {
-                                        panel.report = Some(report);
-                                    } else {
-                                        panel.loaded_for = None;
-                                    }
+                                    save_snapshots::history_received(
+                                        self,
+                                        id,
+                                        Ok((report, generation)),
+                                    );
                                     self.activity.finish(
                                         id,
                                         "Save snapshots checked. No files were changed.".into(),
@@ -3905,6 +3960,15 @@ impl App {
                                     );
                                     self.finish_system_assignment(archive_id);
                                 }
+                                Payload::TitlesSaved(saved) => {
+                                    let settled = if saved.stayed.is_empty() {
+                                        activity::Settled::Done
+                                    } else {
+                                        activity::Settled::Failed(saved.sentence())
+                                    };
+                                    self.activity.settle(id, saved.sentence(), settled);
+                                    self.finish_titles(saved);
+                                }
                                 Payload::TitleChoiceUndone { archive_id } => {
                                     self.activity.settle(
                                         id,
@@ -3950,6 +4014,9 @@ impl App {
                                 // "The check changed, look again": the page reads
                                 // the saved check again instead of showing the old one.
                                 self.review.invalidate();
+                            }
+                            if self.identify_games.titles_job == Some(id) {
+                                self.identify_games.titles_job = None;
                             }
                             if self.folder_systems.job == Some(id) {
                                 self.finish_folder_systems(Err(error.clone()));
@@ -4004,7 +4071,7 @@ impl App {
                                 self.saves_states.error = Some(error.clone());
                             }
                             if self.saves_states.snapshots.history_job == Some(id) {
-                                self.saves_states.snapshots.history_job = None;
+                                save_snapshots::history_received(self, id, Err(error.clone()));
                             }
                             if self.saves_states.card_restore.job == Some(id) {
                                 card_restore::job_failed(self, &error);
@@ -4373,7 +4440,7 @@ impl eframe::App for App {
         if let Some((game, place)) = self.cheats_centre.known.take_open_cheats() {
             use untested_leads_view::Destination;
             // The catalogue list and the game's codes are seen from the top.
-            self.open_at_top = true;
+            page_memory::go_to_top(ui.ctx());
             if place == Destination::Catalogues {
                 self.mods.select_catalogues();
             } else {

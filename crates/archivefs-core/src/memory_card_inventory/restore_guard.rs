@@ -48,6 +48,8 @@ mod discovery;
 mod exchange;
 mod ownership;
 mod proc_scan;
+#[cfg(test)]
+pub(crate) use proc_scan::scan_in_progress;
 mod recovery_evidence;
 #[cfg(test)]
 pub(crate) use card_lease::LEASES_DISABLED;

@@ -33,16 +33,23 @@ struct World {
     root: PathBuf,
     request: RetroArchLaunchRequest,
     environment: DiscoveryEnvironment,
+    /// Whether the player's own RetroArch is open is answered from a process
+    /// list of this world: on the real one another test's stand-in named
+    /// `retroarch` rightly delays saving the settings.
+    settings_list: Option<OwnProcessList>,
 }
 
 impl World {
     fn new(label: &str, with_save_dirs: bool) -> Self {
-        Self::new_in(
+        let mut world = Self::new_in(
             &std::env::temp_dir(),
             label,
             with_save_dirs,
             b"synthetic mega drive rom bytes",
-        )
+        );
+        let list = OwnProcessList::new(&world, "for-settings", world.real_config());
+        world.settings_list = Some(list);
+        world
     }
 
     /// `base` lets a real-RetroArch probe place the whole fixture somewhere a
@@ -122,6 +129,7 @@ impl World {
             root,
             request,
             environment,
+            settings_list: None,
         }
     }
 
@@ -260,7 +268,7 @@ fn selected_installation_drives_plain_and_cheat_launches_and_protected_save_path
         &HostReadOnlyFilesystem,
         &world.environment,
         &selection(),
-        workspace(&unique("selected-facts")),
+        planned_workspace(&unique("selected-facts")),
     )
     .unwrap();
     assert_eq!(facts.real_config_path, Some(world.real_config()));
@@ -332,7 +340,7 @@ fn selected_shared_settings_appimage_uses_one_temporary_config_for_cheats() {
             &HostReadOnlyFilesystem,
             &world.environment,
             &selection(),
-            workspace(&unique("config-drift"))
+            planned_workspace(&unique("config-drift"))
         )
         .unwrap_err()
         .contains("settings scope changed")
@@ -373,7 +381,16 @@ fn launch(
     )
 }
 
+/// The folder of a launch made by [`launch`]: in EmuWiz's data folder, and
+/// in the temporary one only when that is unknown.
 fn workspace(id: &str) -> PathBuf {
+    approved_retroarch_data_launch_root()
+        .unwrap_or_else(|| CheatRuntimeRoots::default().approved_root)
+        .join(workspace_name(id))
+}
+
+/// A folder in the temporary root, for the planner asked directly.
+fn planned_workspace(id: &str) -> PathBuf {
     CheatRuntimeRoots::default()
         .approved_root
         .join(workspace_name(id))
@@ -1201,7 +1218,7 @@ fn snapshot_trainer_mode_refuses_a_script_frontend_before_materialising() {
     assert!(
         matches!(result, Err(RetroArchCheatLaunchError::Facts(ref why)) if why.contains("wrapper script"))
     );
-    assert!(!workspace(&id).exists());
+    assert!(!planned_workspace(&id).exists());
     assert!(!world.root.join("record").exists());
 }
 
@@ -1327,7 +1344,8 @@ fn a_successful_start_keeps_the_settings_journal_and_the_end_saves_and_leaves_no
         fs::read_to_string(world.real_config())
             .unwrap()
             .contains("video_driver = \"gl\""),
-        "the setting changed during play is saved"
+        "the setting changed during play is saved: {:?}",
+        receipt_of(&launched).unwrap().notes
     );
     assert!(!root.exists(), "nothing is left behind");
     let receipt = receipt_of(&launched).unwrap();
@@ -1381,6 +1399,112 @@ impl Drop for PretendOpen {
             open.retain(|path| path != &self.0);
         }
     }
+}
+
+/// Gives questions about `path` a process list of their own, with no
+/// RetroArch in it, until dropped.
+struct OwnProcessList {
+    path: PathBuf,
+    list: PathBuf,
+}
+
+impl OwnProcessList {
+    fn new(world: &World, name: &str, path: PathBuf) -> Self {
+        let list = world.root.join(name);
+        let process = list.join("900100");
+        fs::create_dir_all(process.join("fd")).unwrap();
+        fs::write(process.join("comm"), "bash").unwrap();
+        fs::write(process.join("cmdline"), "/bin/bash\0").unwrap();
+        fs::write(process.join("cgroup"), "0::/user.slice\n").unwrap();
+        crate::cheat_finder::running_guard::TEST_PROCESS_LISTS
+            .lock()
+            .unwrap()
+            .push((path.clone(), list.clone()));
+        Self { path, list }
+    }
+}
+
+impl Drop for OwnProcessList {
+    fn drop(&mut self) {
+        if let Ok(mut lists) = crate::cheat_finder::running_guard::TEST_PROCESS_LISTS.lock() {
+            lists.retain(|(path, _)| path != &self.path);
+        }
+    }
+}
+
+/// Another check reads the process list as the game ends. One that goes on
+/// leaves the settings waiting and the folder kept; one that ends in time
+/// changes nothing for the player.
+#[test]
+fn another_check_as_the_game_ends_delays_saving_the_settings_but_does_not_prevent_it() {
+    use crate::memory_card_inventory::restore_guard::scan_in_progress;
+    for goes_on in [true, false] {
+        let world = World::new(if goes_on { "busy-on" } else { "busy-ends" }, true);
+        let id = unique("busy");
+        let _gone = RemoveLaunch(workspace(&id));
+        let _folder = OwnProcessList::new(&world, "for-folder", workspace(&id));
+        let mut other = Some(scan_in_progress(
+            &world.settings_list.as_ref().unwrap().list,
+        ));
+        let mut launched = launch(&world, &selection(), &id).unwrap();
+        let ends = if goes_on {
+            None
+        } else {
+            let other = other.take();
+            Some(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(1));
+                drop(other);
+            }))
+        };
+        wait_finished(&mut launched);
+        let cleanup = receipt_of(&launched).unwrap().cleanup.clone();
+        if goes_on {
+            let CleanupOutcome::Failed { detail } = cleanup else {
+                panic!("the folder has to stay: {cleanup:?}")
+            };
+            assert!(
+                detail.contains(crate::launch::cheat_runtime::SETTINGS_WAIT),
+                "{detail}"
+            );
+            assert!(workspace(&id).exists());
+        } else {
+            assert_eq!(cleanup, CleanupOutcome::Completed);
+            assert!(!workspace(&id).exists());
+        }
+        if let Some(ends) = ends {
+            ends.join().unwrap();
+        }
+        drop(other);
+    }
+}
+
+/// While another check goes on, a launch is not taken for ended; it ends
+/// once that check has.
+#[test]
+fn a_launch_does_not_end_while_another_check_reads_the_process_list() {
+    use crate::memory_card_inventory::restore_guard::scan_in_progress;
+    let world = World::new("busy-end", true);
+    let id = unique("busy-end");
+    let _gone = RemoveLaunch(workspace(&id));
+    let folder = OwnProcessList::new(&world, "for-folder", workspace(&id));
+    let other = scan_in_progress(&folder.list);
+    let mut launched = launch(&world, &selection(), &id).unwrap();
+    let RetroArchCheatLaunch::WithCheats { session, .. } = &mut launched else {
+        panic!("no session")
+    };
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        session.poll();
+        assert!(!session.is_finished(), "nothing said it had closed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(workspace(&id).exists());
+    drop(other);
+    wait_finished(&mut launched);
+    assert_eq!(
+        receipt_of(&launched).unwrap().cleanup,
+        CleanupOutcome::Completed
+    );
 }
 
 /// The player's own RetroArch is open when the game ends: nothing is

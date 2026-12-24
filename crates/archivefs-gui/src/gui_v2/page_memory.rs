@@ -43,6 +43,15 @@ fn memory_id() -> egui::Id {
     egui::Id::new("v2_page_memory")
 }
 
+fn top_id() -> egui::Id {
+    egui::Id::new("v2_page_memory_to_top")
+}
+
+/// The page that is shown next starts at its top.
+pub(super) fn go_to_top(context: &egui::Context) {
+    context.data_mut(|d| d.insert_temp(top_id(), true));
+}
+
 fn scroller_id(ui: &egui::Ui, section: Section) -> egui::Id {
     ui.make_persistent_id(egui::Id::new(super::simple_shell::page_scroll_salt(
         section,
@@ -52,10 +61,12 @@ fn scroller_id(ui: &egui::Ui, section: Section) -> egui::Id {
 /// Call once a frame, before the page scroller is drawn. When the page has
 /// changed, saves the position of the page just left and puts the new page's
 /// scroller back where it was last time (the top if it is new). `to_top`
-/// forces the top, for a view change inside one page. `open_at_top` is for a
-/// place that opens a page which must be seen from its top: the page opens
-/// there now, and its remembered place is forgotten.
-pub(super) fn apply(ui: &egui::Ui, route: &Route, to_top: bool, open_at_top: bool) {
+/// forces the top, for a view change inside one page.
+pub(super) fn apply(ui: &egui::Ui, route: &Route, to_top: bool) {
+    // `go_to_top` asks for the top of the page shown next, also when the page
+    // changes now: it then opens at 0 and its old place is forgotten.
+    let asked = ui.data_mut(|d| d.remove_temp::<bool>(top_id())).is_some();
+    let to_top = asked || to_top;
     let key = format!("{route:?}");
     let section = route.section();
     let ctx = ui.ctx().clone();
@@ -67,7 +78,7 @@ pub(super) fn apply(ui: &egui::Ui, route: &Route, to_top: bool, open_at_top: boo
             let offset = egui::scroll_area::State::load(&ctx, id).map_or(0.0, |s| s.offset.y);
             memory.remember(left, offset);
         }
-        let target = if open_at_top {
+        let target = if asked {
             memory.offsets.remove(&key);
             memory.order.retain(|k| *k != key);
             0.0
@@ -119,11 +130,11 @@ mod tests {
         let ctx = egui::Context::default();
         let a = Route::Section(Section::Storage);
         let b = Route::Section(Section::Check);
-        let frame = |route: &Route, scroll_to: Option<f32>, at_top: bool| {
+        let frame = |route: &Route, scroll_to: Option<f32>| {
             let mut offset = 0.0;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    apply(ui, route, false, at_top);
+                    apply(ui, route, false);
                     let mut area = egui::ScrollArea::vertical()
                         .id_salt(super::super::simple_shell::page_scroll_salt(
                             route.section(),
@@ -138,21 +149,27 @@ mod tests {
             });
             offset
         };
-        frame(&a, None, false);
-        assert_eq!(frame(&a, Some(300.0), false), 300.0);
-        frame(&a, None, false);
-        assert_eq!(frame(&b, None, false), 0.0, "a new page starts at the top");
-        frame(&b, None, false);
+        frame(&a, None);
+        assert_eq!(frame(&a, Some(300.0)), 300.0);
+        frame(&a, None);
+        assert_eq!(frame(&b, None), 0.0, "a new page starts at the top");
+        frame(&b, None);
+        assert_eq!(frame(&a, None), 300.0, "the first page is where it was");
+        go_to_top(&ctx);
+        assert_eq!(frame(&a, None), 0.0, "asked for the top of this page");
+        assert_eq!(frame(&a, Some(300.0)), 300.0, "asked once, not for ever");
+        assert_eq!(frame(&a, None), 300.0);
+        // Asked for the top while the page CHANGES: it opens at 0 and the old
+        // place is forgotten.
+        frame(&a, Some(300.0));
+        frame(&b, None);
+        go_to_top(&ctx);
         assert_eq!(
-            frame(&a, None, false),
-            300.0,
-            "the first page is where it was"
+            frame(&a, None),
+            0.0,
+            "a page opened on request starts at the top"
         );
-        // A place that asks for the top gets it, and the old place is forgotten.
-        frame(&a, Some(300.0), false);
-        frame(&b, None, false);
-        assert_eq!(frame(&a, None, true), 0.0, "opened at the top on request");
-        frame(&b, None, false);
-        assert_eq!(frame(&a, None, false), 0.0, "the old place is forgotten");
+        frame(&b, None);
+        assert_eq!(frame(&a, None), 0.0, "the old place is forgotten");
     }
 }

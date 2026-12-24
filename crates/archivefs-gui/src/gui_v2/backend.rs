@@ -254,6 +254,11 @@ pub(super) enum Command {
         archive_id: i64,
         source_id: String,
     },
+    /// Several suggested titles at once, or their Undo.
+    TitleChoices {
+        choices: Vec<super::identify_games_page::TitleToSave>,
+        undo: bool,
+    },
     /// Remove the person's own system choice for one game.
     ClearSystem {
         archive_id: i64,
@@ -481,6 +486,7 @@ impl Command {
             Command::LookAtFolderNames => "LookAtFolderNames",
             Command::LibraryFolders { .. } => "LibraryFolders",
             Command::ClearSystem { .. } => "ClearSystem",
+            Command::TitleChoices { .. } => "TitleChoices",
             Command::PrepareDuplicateRepair { .. } => "PrepareDuplicateRepair",
             Command::ApplyDuplicateRepair { .. } => "ApplyDuplicateRepair",
             Command::UndoDuplicateRepair { .. } => "UndoDuplicateRepair",
@@ -571,12 +577,21 @@ impl Command {
                 | Xbox::BackupGame { .. }
                 | Xbox::ListGameBackups { .. } => SaveChange::None,
             },
-            Command::SingleFileRestore(job) => match &**job {
-                Single::Apply { .. } | Single::Undo { .. } | Single::UndoKeepingNewer { .. } => {
-                    SaveChange::WhileRunning
+            Command::SingleFileRestore(job) => {
+                // A step checked against the game shown counts as the step
+                // it carries.
+                let mut job = &**job;
+                while let Single::Checked { job: inner, .. } = job {
+                    job = inner;
                 }
-                Single::Prepare { .. } => SaveChange::None,
-            },
+                match job {
+                    Single::Apply { .. }
+                    | Single::Undo { .. }
+                    | Single::UndoKeepingNewer { .. }
+                    | Single::Checked { .. } => SaveChange::WhileRunning,
+                    Single::Prepare { .. } => SaveChange::None,
+                }
+            }
             // A new copy, or a remembered choice: listed once finished. A
             // copy from a drive that hangs never holds up the checks (R3).
             Command::SaveLocalCopy { .. } => SaveChange::OnceFinished,
@@ -719,6 +734,7 @@ pub(super) enum Payload {
     TitleChoiceUndone {
         archive_id: i64,
     },
+    TitlesSaved(super::identify_games_page::TitlesSaved),
     FolderSystems(super::confirmed_folders_page::FolderSystems),
     /// What the quiet look at folder names did, if anything.
     FolderNamesLooked(Option<String>),
@@ -881,6 +897,12 @@ pub(super) enum Event {
     Finished {
         id: u64,
         outcome: Result<Payload, String>,
+    },
+    /// Before a load's first part: the cards remembered from the last
+    /// complete list, for the Library shelf only (see `start_page`).
+    StartPage {
+        id: u64,
+        page: Box<super::start_page::StartPage>,
     },
     /// A library load's first part: every game, its catalogue results still
     /// to come. The same load then finishes with the whole library.
@@ -1591,9 +1613,44 @@ pub(super) fn execute(
                 safety_copies.as_millis(),
                 (before.elapsed() - safety_copies).as_millis(),
             );
+            // The cards remembered from the last complete list, when it was
+            // written for the library exactly as it is now.
+            let looked = Instant::now();
+            let stamp = Database::open_read_only(&path)
+                .ok()
+                .and_then(|database| super::start_page::stamp(&path, &database));
+            // Otherwise the first cards of the title view, read straight
+            // from the database. Either way the whole list follows.
+            let remembered = stamp
+                .is_some()
+                .then(|| super::start_page::for_start(&path))
+                .flatten();
+            let kind = if remembered.is_some() {
+                "remembered"
+            } else {
+                "live"
+            };
+            if let Some(page) = remembered.or_else(|| super::start_page::live(&path)) {
+                log::debug!(
+                    "gui_v2 library: {kind} start page, {} cards (total {:?}), {} ms",
+                    page.indices.len(),
+                    page.total,
+                    looked.elapsed().as_millis()
+                );
+                let _ = answers.send(Event::StartPage {
+                    id,
+                    page: Box::new(page),
+                });
+            } else {
+                log::debug!(
+                    "gui_v2 library: no start page for this library ({} ms)",
+                    looked.elapsed().as_millis()
+                );
+            }
             // The games first: the window can show them while their saved
             // catalogue results are read.
-            let (first, rest) = library_first_rows(&path)?;
+            let (mut first, rest) = library_first_rows(&path)?;
+            first.start_stamp = stamp.clone();
             // What RPCS3 has installed now: looked at after the rows are on
             // screen (off this thread, a few seconds at most). A look that
             // changed what is listed has the rows read again, so the complete
@@ -1765,6 +1822,12 @@ pub(super) fn execute(
             let path = default_database_path().map_err(|error| error.to_string())?;
             super::identity_review_page::undo_title_at(&path, archive_id, &source_id)?;
             Ok(Payload::TitleChoiceUndone { archive_id })
+        }
+        Command::TitleChoices { choices, undo } => {
+            let path = default_database_path().map_err(|error| error.to_string())?;
+            Ok(Payload::TitlesSaved(
+                super::identify_games_page::save_titles_at(&path, choices, undo),
+            ))
         }
         Command::FolderSystems { action } => {
             let path = default_database_path().map_err(|error| error.to_string())?;
@@ -2186,23 +2249,12 @@ pub(super) fn execute(
             game_content,
             generation,
         } => {
-            let restore_roots =
-                archivefs_core::save_snapshots::default_single_file_restore_roots().ok();
-            let receipt_roots = restore_roots
-                .as_ref()
-                .map(|(backups, receipts)| (receipts.as_path(), backups.as_path()));
-            let mut report = super::save_snapshots::load_history(
+            let report = super::save_snapshots::history_report(
                 &root,
                 &targets,
+                game_content.as_ref(),
                 &archivefs_core::save_snapshots::history::default_closure_observer(),
-                receipt_roots,
             );
-            if let Some(content) = &game_content {
-                report.pre_cheat =
-                    super::save_snapshots::pre_cheat_backups(&root, content, &targets);
-                report.pre_cheat_undo =
-                    super::save_snapshots::pre_cheat_undo(&report.pre_cheat, receipt_roots);
-            }
             Ok(Payload::SaveSnapshotHistory { report, generation })
         }
         Command::XboxSaves(job) => Ok(Payload::XboxSaves(Box::new(super::xbox_saves::run(*job)))),
@@ -2368,6 +2420,9 @@ pub(super) fn scan_warning_text(summary: &archivefs_core::ScanPersistSummary) ->
             first.detail.as_deref().unwrap_or("not read"),
             more_text(attention.len()),
         ));
+    }
+    if let Some(note) = &summary.arcade_check_note {
+        parts.push(note.clone());
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
@@ -2619,7 +2674,6 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
     if !path.exists() {
         return Ok((Library::default(), None));
     }
-    use archivefs_core::catalogue_health::{FolderFinding, FolderState};
     // A library from the version before is read as it is; the app asks
     // before upgrading it.
     parts.begin("upgrade check and open");
@@ -2692,18 +2746,10 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
         });
     // Unknown is never treated as missing: every mark then counts as unconfirmed.
     parts.mark("rows built and sorted");
-    parts.begin("storage");
-    library.set_storage(
-        &archivefs_core::catalogue_health::storage_findings(&database, &gate).unwrap_or_else(
-            |_| {
-                vec![FolderFinding {
-                    folder: "/".into(),
-                    state: FolderState::NotConfirmed,
-                }]
-            },
-        ),
-    );
-    parts.mark("storage");
+    // Storage is looked at in the second part: a drive or mount that is slow
+    // to answer never holds back the rows. Until then every row says
+    // "Checking storage…" and nothing about its file is decided.
+    library.mark_storage_pending();
     parts.begin("reference inventory");
     for game in &mut library.games {
         game.installed_unchecked = installed
@@ -2753,6 +2799,22 @@ pub(super) fn library_add_the_rest(
         gate,
         start,
     } = rest;
+    // First, and whatever follows: a later failure still knows its storage.
+    let looked = Instant::now();
+    library.set_storage(
+        &archivefs_core::catalogue_health::storage_findings(&database, &gate).unwrap_or_else(
+            |_| {
+                vec![archivefs_core::catalogue_health::FolderFinding {
+                    folder: "/".into(),
+                    state: archivefs_core::catalogue_health::FolderState::NotConfirmed,
+                }]
+            },
+        ),
+    );
+    log::debug!(
+        "gui_v2 library: storage looked at after the first rows, {} ms",
+        looked.elapsed().as_millis()
+    );
     // Every row the first part read (shown, older location, retired).
     let archives: Vec<archivefs_core::PersistedArchive> = library
         .games

@@ -1785,9 +1785,12 @@ impl Database {
         }
 
         let connection = open_read_only_connection(path)?;
-        let current_version = connection
+        let mut current_version = connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .map_err(|error| read_only_database_error(path, "read schema version", &error))?;
+        if current_version == 0 {
+            current_version = version_once_made(path, &connection)?;
+        }
         let expected_version = latest_known_version(MIGRATIONS);
         if current_version > expected_version {
             // Made by a newer EmuWiz: readable only if it says this build
@@ -2272,6 +2275,42 @@ enum ExistingDatabase {
     EmptyUnversioned,
 }
 
+/// Part of the answer for a library file without any content.
+const NEVER_SET_UP: &str = "is empty: it was never set up";
+
+/// The version of a library that was just read as version 0.
+///
+/// The first scan of a new profile makes the library while pages already read
+/// it. Until its one commit it looks like this, and it is not an older
+/// library: its creator is waited for, as every opener that may write does.
+/// With no creator at work nothing is waited for. A file that is still empty
+/// then is one whose creation was cut off; there is nothing to upgrade in it.
+fn version_once_made(path: &Path, connection: &Connection) -> Result<i64> {
+    drop(wait_for_upgrade_lock(path)?);
+    let version = schema_version(connection)?;
+    if version == 0 && is_empty_database(connection)? {
+        return Err(ArchiveFsError::Database(format!(
+            "the library database at {} {NEVER_SET_UP}",
+            path.display()
+        )));
+    }
+    Ok(version)
+}
+
+/// Holds no table or other object at all.
+fn is_empty_database(connection: &Connection) -> Result<bool> {
+    connection
+        .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map(|objects| objects == 0)
+        .map_err(|error| {
+            ArchiveFsError::Database(format!(
+                "could not inspect the unversioned library database: {error}"
+            ))
+        })
+}
+
 /// Read-only classification of an existing database file. Never writes.
 fn classify_existing_database(path: &Path, migrations: &[Migration]) -> Result<ExistingDatabase> {
     backup_ownership::SourceIdentity::capture(path)?;
@@ -2294,14 +2333,7 @@ fn classify_existing_database(path: &Path, migrations: &[Migration]) -> Result<E
         )));
     }
     if version == 0 {
-        let objects: i64 = connection
-            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
-            .map_err(|error| {
-                ArchiveFsError::Database(format!(
-                    "could not inspect the unversioned library database: {error}"
-                ))
-            })?;
-        if objects == 0 {
+        if is_empty_database(&connection)? {
             return Ok(ExistingDatabase::EmptyUnversioned);
         }
         return Err(ArchiveFsError::Database(format!(
@@ -2375,9 +2407,10 @@ fn open_or_create_with_migrations(path: &Path, migrations: &[Migration]) -> Resu
     let mut existing_lock = None;
     match fs::symlink_metadata(path) {
         Ok(_) => {
-            // A creator publishes intermediate per-migration commits while
-            // holding this lock. Wait before classifying that visible file;
-            // otherwise a fresh library can look like an outdated one.
+            // A creator's file is visible, and empty, before its one commit
+            // (an older EmuWiz commits each migration). It holds this lock:
+            // wait before classifying that file, or a fresh library can look
+            // like an outdated one.
             existing_lock = wait_for_upgrade_lock(path)?;
             if matches!(
                 classify_existing_database(path, migrations)?,
@@ -2425,7 +2458,7 @@ fn open_or_create_with_migrations(path: &Path, migrations: &[Migration]) -> Resu
             path.display()
         )));
     }
-    apply_migrations(&mut connection, migrations)?;
+    create_schema(&mut connection, migrations)?;
     Ok(Database {
         connection,
         path: path.to_path_buf(),
@@ -2525,6 +2558,15 @@ fn upgrade_library_database_with_migrations(
         return Err(ArchiveFsError::Database(format!(
             "Library database schema {from_version} is newer than this build supports \
              (schema {to_version}). Nothing was changed."
+        )));
+    }
+    if from_version == 0 {
+        // Every EmuWiz library has a version. A file without one is empty (a
+        // scan makes the library) or somebody else's: it is never migrated.
+        return Err(ArchiveFsError::Database(format!(
+            "The library database at {} is unversioned (schema 0), so it is not an older EmuWiz \
+             library. Refusing to upgrade it. Nothing was changed.",
+            path.display()
         )));
     }
     let applied_versions = pending_migration_versions(migrations, from_version);
@@ -3705,6 +3747,61 @@ fn apply_migrations(connection: &mut Connection, migrations: &[Migration]) -> Re
     apply_migrations_checked(connection, migrations, &mut |_| Ok(()))
 }
 
+/// Makes a new, empty library in ONE commit: everyone else sees no library
+/// yet or the finished one, never a step between that looks like an older
+/// library. An interrupted creation leaves the file empty, to be made again.
+fn create_schema(connection: &mut Connection, migrations: &[Migration]) -> Result<()> {
+    let whole = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| {
+            ArchiveFsError::Database(format!("failed to start creating the library: {error}"))
+        })?;
+    // Decided with the write lock held, not from an earlier look: nothing is
+    // ever made over content that is already there.
+    if schema_version(&whole)? != 0 || !is_empty_database(&whole)? {
+        return Err(ArchiveFsError::Database(
+            "the library database got content while it was being created; refusing to change it. \
+             Nothing was changed."
+                .into(),
+        ));
+    }
+    for migration in migrations {
+        run_migration(&whole, migration)?;
+    }
+    whole.commit().map_err(|error| {
+        ArchiveFsError::Database(format!("failed to finish creating the library: {error}"))
+    })
+}
+
+/// One migration and its record, inside the caller's transaction.
+fn run_migration(connection: &Connection, migration: &Migration) -> Result<()> {
+    connection.execute_batch(migration.sql).map_err(|error| {
+        ArchiveFsError::Database(format!(
+            "migration {} ({}) failed: {error}",
+            migration.version, migration.description
+        ))
+    })?;
+    connection
+        .execute(
+            "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![migration.version, migration.description, now_utc_string()],
+        )
+        .map_err(|error| {
+            ArchiveFsError::Database(format!(
+                "failed to record migration {}: {error}",
+                migration.version
+            ))
+        })?;
+    connection
+        .pragma_update(None, "user_version", migration.version)
+        .map_err(|error| {
+            ArchiveFsError::Database(format!(
+                "failed to update schema version to {}: {error}",
+                migration.version
+            ))
+        })
+}
+
 /// [`apply_migrations`] with a caller-supplied check run immediately before
 /// each migration step begins (used by the protected upgrade to re-verify the
 /// database file identity at every step boundary).
@@ -3736,31 +3833,7 @@ fn apply_migrations_checked(
             ArchiveFsError::Database(format!("failed to start migration transaction: {error}"))
         })?;
 
-        tx.execute_batch(migration.sql).map_err(|error| {
-            ArchiveFsError::Database(format!(
-                "migration {} ({}) failed: {error}",
-                migration.version, migration.description
-            ))
-        })?;
-
-        tx.execute(
-            "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
-            rusqlite::params![migration.version, migration.description, now_utc_string()],
-        )
-        .map_err(|error| {
-            ArchiveFsError::Database(format!(
-                "failed to record migration {}: {error}",
-                migration.version
-            ))
-        })?;
-
-        tx.pragma_update(None, "user_version", migration.version)
-            .map_err(|error| {
-                ArchiveFsError::Database(format!(
-                    "failed to update schema version to {}: {error}",
-                    migration.version
-                ))
-            })?;
+        run_migration(&tx, migration)?;
 
         tx.commit().map_err(|error| {
             ArchiveFsError::Database(format!(
@@ -3790,6 +3863,17 @@ pub struct DatabaseHealth {
     pub error: Option<String>,
 }
 
+impl DatabaseHealth {
+    /// The file is there but empty: its creation was cut off. The next scan
+    /// makes the library; there is nothing to upgrade or to back up.
+    #[must_use]
+    pub fn never_set_up(&self) -> bool {
+        self.error
+            .as_deref()
+            .is_some_and(|error| error.contains(NEVER_SET_UP))
+    }
+}
+
 /// Reports on the database at `path` without mutating it in any way.
 pub fn check_database_health(path: impl AsRef<Path>) -> DatabaseHealth {
     let path = path.as_ref().to_path_buf();
@@ -3817,7 +3901,12 @@ pub fn check_database_health(path: impl AsRef<Path>) -> DatabaseHealth {
             // pending migrations both leave `schema_version` as `None`/
             // stale, and a caller cannot tell them apart without this
             // error being carried through.
-            let schema_version_result = schema_version(&connection);
+            // A library that is being made, or was never made, is not one
+            // with pending migrations.
+            let schema_version_result = match schema_version(&connection) {
+                Ok(0) => version_once_made(&path, &connection),
+                read => read,
+            };
             let schema_version_value = schema_version_result.as_ref().ok().copied();
             let foreign_keys_value = foreign_keys_enabled(&connection).unwrap_or(false);
             let migrations_current = schema_version_value == Some(latest_known_version(MIGRATIONS));
@@ -4283,6 +4372,12 @@ pub struct ScanPersistSummary {
     /// this is in-memory detail for the caller of *this* scan only, exactly
     /// like `folder_errors`/`platform_assignment_warnings` above.
     pub skipped_files: Vec<crate::SkippedFile>,
+    /// One plain sentence when an arcade folder was scanned but its games
+    /// could not be checked against the MAME catalogue this time (catalogue
+    /// file missing or unusable, DAT settings unreadable). The scan itself
+    /// still succeeded and earlier arcade results are untouched. `None` for
+    /// every scan without arcade games.
+    pub arcade_check_note: Option<String>,
     /// The mixed-collection breakdown from
     /// [`crate::ingestion::discover_source`], run alongside (not instead
     /// of) the archive scanner above for every folder that scanned
@@ -5055,6 +5150,17 @@ fn enrichment_source(
     }
 }
 
+/// How a saved disagreement is named in the library: by what it really is.
+pub(crate) fn disagreement_state(detail: &str) -> LibraryDatState {
+    if crate::dat::title_choice::is_known_bad_dump(detail) {
+        LibraryDatState::KnownBadDump
+    } else if crate::dat::title_choice::is_part_of_disc(detail) {
+        LibraryDatState::PartOfDisc
+    } else {
+        LibraryDatState::Ambiguous
+    }
+}
+
 /// What a title choice was read from (see `Database::read_for_title_choice`).
 #[derive(Debug, Clone)]
 pub(crate) struct TitleChoiceRead {
@@ -5394,6 +5500,9 @@ pub enum LibraryDatState {
     /// [`crate::dat::title_choice::KNOWN_BAD_DUMP`]). Never verified; counted
     /// like an unsettled result wherever that matters.
     KnownBadDump,
+    /// A disc where only part of what the catalogue lists matched (see
+    /// [`crate::dat::title_choice::PART_OF_DISC`]). Never verified.
+    PartOfDisc,
     NoMatch,
 }
 
@@ -5404,6 +5513,7 @@ impl LibraryDatState {
     pub fn short_label(self) -> Option<&'static str> {
         match self {
             Self::KnownBadDump => Some(crate::dat::title_choice::KNOWN_BAD_DUMP),
+            Self::PartOfDisc => Some(crate::dat::title_choice::PART_OF_DISC),
             _ => None,
         }
     }
@@ -9193,6 +9303,22 @@ impl Database {
             .map_err(|error| db_error("failed to read archives", error))
     }
 
+    /// [`Self::load_archives`] without the saved identity reports, which are
+    /// most of what a large library holds: for a question about places.
+    pub(crate) fn load_archives_without_reports(&self) -> Result<Vec<PersistedArchive>> {
+        let select = ARCHIVE_SELECT.replace("a.identity_report_json", "NULL");
+        let mut stmt = self
+            .connection
+            .prepare(&format!(
+                "{select} WHERE a.archive_kind <> '{}' ORDER BY a.id",
+                installed_games::INSTALLED_GAME_ARCHIVE_KIND
+            ))
+            .map_err(|error| db_error("failed to prepare the list of places", error))?;
+        stmt.query_map([], persisted_archive_from_row)
+            .and_then(Iterator::collect)
+            .map_err(|error| db_error("failed to read the list of places", error))
+    }
+
     /// One archive, exactly as [`Self::load_archives`] would return it, or
     /// `None` when no row has this id.
     pub fn load_archive(&self, archive_id: i64) -> Result<Option<PersistedArchive>> {
@@ -9833,18 +9959,15 @@ impl Database {
                 "probable" => LibraryDatState::Probable,
                 "ambiguous_multiple_candidates" => LibraryDatState::Ambiguous,
                 "conflicting" => {
-                    let bad_dump = library_dat_identity_for_item_conn(&self.connection, archive_id, &source)?
-                        .is_some_and(|saved| {
-                            matches!(
-                                &saved.verification_state,
-                                crate::dat::library_identity_summary::DatVerificationState::Conflicting { detail }
-                                    if crate::dat::title_choice::is_known_bad_dump(detail)
-                            )
-                        });
-                    if bad_dump {
-                        LibraryDatState::KnownBadDump
-                    } else {
-                        LibraryDatState::Ambiguous
+                    match library_dat_identity_for_item_conn(&self.connection, archive_id, &source)?
+                        .map(|saved| saved.verification_state)
+                    {
+                        Some(
+                            crate::dat::library_identity_summary::DatVerificationState::Conflicting {
+                                detail,
+                            },
+                        ) => disagreement_state(&detail),
+                        _ => LibraryDatState::Ambiguous,
                     }
                 }
                 // `no_usable_evidence` had no hash to compare: not a "no match".
@@ -13373,6 +13496,7 @@ fn scan_and_persist_folders_transaction(
         platform_assignment_warnings,
         preservation_fingerprint_warnings,
         skipped_files,
+        arcade_check_note: None,
         ingestion_stats,
         ingestion_skip_reasons,
         ingestion_platform_counts,
@@ -26379,6 +26503,12 @@ echo "$out"
             let (_root, mut database) = open("known-bad-dump-state");
             let bad = seed_archive(&database, "Bad.gba");
             let other = seed_archive(&database, "Other.gba");
+            let disc = seed_archive(&database, "Disc.chd");
+            let track_disc = seed_archive(&database, "Track.chd");
+            // A saved result is only written for an item whose system the
+            // source covers; a disc needs its system and a Redump source.
+            set_system(&database, disc, Some("PlayStation"));
+            set_system(&database, track_disc, Some("PlayStation"));
             for (id, detail) in [
                 (
                     bad,
@@ -26388,21 +26518,52 @@ echo "$out"
                     ),
                 ),
                 (other, "sizes differ".to_string()),
+                (
+                    disc,
+                    crate::dat::chd_track_audit::FIRST_TRACK_ONLY.to_string(),
+                ),
+                (
+                    track_disc,
+                    crate::dat::chd_track_audit::TRACK_BAD_DUMP.to_string(),
+                ),
             ] {
+                let is_disc = id == disc || id == track_disc;
+                let (source_id, ecosystem) = if is_disc {
+                    ("redump-psx", DatEcosystem::Redump)
+                } else {
+                    ("no-intro-gba", DatEcosystem::NoIntro)
+                };
                 let mut row = verified(
-                    "no-intro-gba",
-                    DatEcosystem::NoIntro,
+                    source_id,
+                    ecosystem,
                     Some("20240501"),
                     "Game (Europe)",
                     DatAuditCompleteness::Exhaustive,
                 );
                 row.verification_state = DatVerificationState::Conflicting { detail };
                 row.canonical = DatCanonicalIdentity::default();
-                database.persist_library_dat_identity(id, &row).unwrap();
+                if is_disc {
+                    row.source.configured_platform = Some("PlayStation".into());
+                }
+                // A refused row must never pass silently: nothing would be stored.
+                let outcome = database.persist_library_dat_identity(id, &row).unwrap();
+                assert!(
+                    matches!(outcome, LibraryDatIdentityPersistOutcome::Inserted),
+                    "row {id} was not stored: {outcome:?}"
+                );
             }
             let states = database.library_dat_states().unwrap();
             assert_eq!(states.get(&bad), Some(&LibraryDatState::KnownBadDump));
             assert_eq!(states.get(&other), Some(&LibraryDatState::Ambiguous));
+            assert_eq!(states.get(&disc), Some(&LibraryDatState::PartOfDisc));
+            assert_eq!(
+                states.get(&track_disc),
+                Some(&LibraryDatState::KnownBadDump)
+            );
+            assert_eq!(
+                LibraryDatState::PartOfDisc.short_label(),
+                Some("Only part of the disc matched")
+            );
             assert_eq!(
                 LibraryDatState::KnownBadDump.short_label(),
                 Some("Known bad dump")

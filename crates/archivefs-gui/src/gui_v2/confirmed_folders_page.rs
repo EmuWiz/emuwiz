@@ -33,6 +33,10 @@ pub(super) struct State {
     /// A folder the Launch page asked to confirm, ticked once the preview
     /// arrives.
     pub wanted: Option<(PathBuf, String)>,
+    /// The folder Identify Games asked about: its question comes first.
+    pub first: Option<PathBuf>,
+    /// That question still has to be brought into view, once.
+    pub show_first: bool,
     /// Why the folder the Launch page asked for could not be ticked.
     pub wanted_why: Option<String>,
     /// Ticks taken off because their folder was no longer offered.
@@ -43,6 +47,8 @@ pub(super) struct State {
     pub last_was_load: bool,
     /// The error shown came from something the person asked for.
     pub error_from_action: bool,
+    /// The last read of the page failed: what it lists is not the answer.
+    pub read_failed: bool,
     pub result: Option<String>,
     pub error: Option<String>,
     /// Why a folder cannot be reached, in plain words, by folder.
@@ -227,7 +233,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         FolderAction::ChooseKind(paths, platform) => {
             let mut database = archivefs_core::Database::open_or_create(database_path)
                 .map_err(|error| error.to_string())?;
-            let done = unsystemed_folders::choose_system(&mut database, paths, platform)
+            let done = unsystemed_folders::choose_system(&mut database, &store, paths, platform)
                 .map_err(|error| error.to_string())?;
             Some(kind_chosen_text(
                 done.set,
@@ -261,16 +267,28 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         FolderAction::Undo(chosen) => {
             let mut database = archivefs_core::Database::open_or_create(database_path)
                 .map_err(|error| error.to_string())?;
+            // A folder set from its name was never confirmed by the person.
+            let by_name = folders::load(&store)
+                .map_err(|error| error.to_string())?
+                .rules
+                .iter()
+                .filter(|rule| chosen.contains(&rule.folder))
+                .all(|rule| rule.by_name);
+            let (removed, removing) = if by_name {
+                ("Folder's system removed", "Removing the folder's system")
+            } else {
+                ("Confirmation removed", "Removing the confirmation")
+            };
             match folders::undo(&mut database, &store, chosen) {
                 Ok(changed) => Some(format!(
-                    "Confirmation removed. {changed} game{} went back to the system EmuWiz had before. Your game files were not changed.",
+                    "{removed}. {changed} game{} went back to the system EmuWiz had before. Your game files were not changed.",
                     plural(changed)
                 )),
                 Err(error) => {
                     let error = error.to_string();
                     let error = error.trim_start_matches("database error: ").to_string();
                     let text = format!(
-                        "Removing the confirmation stopped part-way ({error}). Some games may have gone back; the list below shows which, and Undo can be pressed again. Your game files were not changed."
+                        "{removing} stopped part-way ({error}). Some games may have gone back; the list below shows which, and Undo can be pressed again. Your game files were not changed."
                     );
                     stopped_part_way = Some(error);
                     Some(text)
@@ -525,13 +543,34 @@ pub(super) fn state_text(state: RuleState) -> &'static str {
     }
 }
 
+/// Said where no confirmed folder is listed: "None yet." is an answer, so it
+/// waits for one.
+fn no_confirmed_folder(state: &State) -> &'static str {
+    if !state.loaded {
+        "Looking at your folders…"
+    } else if state.read_failed {
+        "Your folders could not be read. The reason is at the top of this page."
+    } else {
+        "None yet."
+    }
+}
+
 impl App {
     /// Opens the page, asking it to tick `folder` for `platform`.
     pub(super) fn open_folder_systems(&mut self, wanted: Option<(PathBuf, String)>) {
         self.folder_systems.wanted = wanted;
         self.folder_systems.loaded = false;
         self.folder_systems.postponed.clear();
+        self.folder_systems.first = None;
+        self.folder_systems.show_first = false;
         self.go(Route::FolderSystems);
+    }
+
+    /// Opens the page at the question about one folder.
+    pub(super) fn open_folder_question(&mut self, folder: PathBuf) {
+        self.open_folder_systems(None);
+        self.folder_systems.first = Some(folder);
+        self.folder_systems.show_first = true;
     }
 
     fn start_folder_action(&mut self, action: FolderAction) {
@@ -541,7 +580,7 @@ impl App {
         let label = match action {
             FolderAction::Load => "Reading folder systems",
             FolderAction::Confirm(_) => "Confirming folder systems",
-            FolderAction::Undo(_) => "Removing a folder confirmation",
+            FolderAction::Undo(_) => "Removing a folder's system",
             FolderAction::Review(..) => "Reading why some games stay as they are",
             FolderAction::ChooseKind(..) => "Setting a system for some games",
             FolderAction::UndoChoice(..) => "Taking back a system choice",
@@ -589,6 +628,7 @@ impl App {
         }
         match result {
             Ok(found) => {
+                state.read_failed = false;
                 if !state.error_from_action {
                     state.error = None;
                 }
@@ -606,6 +646,19 @@ impl App {
                     state.review = found.review;
                 }
                 state.result = found.note.or(state.result.take());
+                // The folder Identify Games asked about has its system by now:
+                // say so, and put no other folder in its place.
+                if !outdated
+                    && let Some(folder) = state.first.take_if(|first| {
+                        !state.unsystemed.folders.iter().any(|f| f.folder == *first)
+                    })
+                    && std::mem::take(&mut state.show_first)
+                {
+                    state.result = Some(format!(
+                        "'{}' no longer needs an answer.",
+                        folder_name(&folder)
+                    ));
+                }
                 let before = state.ticked.len();
                 if !outdated {
                     state.ticked.retain(|key| {
@@ -656,6 +709,7 @@ impl App {
                 // A failed count is asked again only when the person says so.
                 state.effect_failed = true;
                 state.error_from_action = !state.last_was_load;
+                state.read_failed |= state.last_was_load;
                 state.error = Some(error.trim_start_matches("database error: ").to_string())
             }
         }
@@ -973,7 +1027,7 @@ impl App {
                 }
                 page_kit::section_title(ui, "Folders you confirmed and folders recognised by their name");
                 if state.rules.is_empty() {
-                    ui.label("None yet.");
+                    ui.label(no_confirmed_folder(state));
                 }
                 let rules = state.rules.clone();
                 page_kit::card_grid(ui, "detect-confirmed", 340.0, rules.len(), |ui, index| {
@@ -1000,7 +1054,11 @@ impl App {
                                 !busy,
                                 egui::Button::new(if rule.by_name { "Remove" } else { "Undo" }),
                             )
-                            .on_hover_text("Removes this confirmation. Each game gets back the system EmuWiz had before; a system you chose for one game stays.")
+                            .on_hover_text(if rule.by_name {
+                                "Removes this folder's system. Each game gets back the system EmuWiz had before; a system you chose for one game stays."
+                            } else {
+                                "Removes this confirmation. Each game gets back the system EmuWiz had before; a system you chose for one game stays."
+                            })
                             .clicked()
                         {
                             action = Some(FolderAction::Undo(vec![rule.folder.clone()]));
@@ -1270,7 +1328,7 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
             ));
             if ui
                 .add_enabled(!busy, egui::Button::new("Undo"))
-                .on_hover_text("Puts all of those games back as they were, and takes back the folders EmuWiz confirmed from their names. A folder or game you set yourself stays. Nothing is renamed or moved.")
+                .on_hover_text("Puts all of those games back as they were, and takes back the folders EmuWiz set from their names. A folder or game you set yourself stays. Nothing is renamed or moved.")
                 .clicked()
             {
                 action = Some(FolderAction::UndoFolderNames);
@@ -1278,6 +1336,9 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
         });
     }
     let State {
+        first,
+        show_first,
+        loaded,
         unsystemed,
         picked,
         postponed,
@@ -1286,18 +1347,23 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
         effect_failed,
         ..
     } = state;
-    let visible: Vec<&UnsystemedFolder> = unsystemed
+    let mut visible: Vec<&UnsystemedFolder> = unsystemed
         .folders
         .iter()
         .filter(|folder| !postponed.contains(&folder.folder))
         .collect();
+    // Keeps the order of the others.
+    visible.sort_by_key(|folder| Some(&folder.folder) != first.as_ref());
     let postponed_count = unsystemed.folders.len() - visible.len();
     if visible.is_empty() && postponed_count == 0 {
         return action;
     }
     let hidden_by_limit = visible.len().saturating_sub(SHOWN_FOLDERS);
     let visible = &visible[..visible.len().min(SHOWN_FOLDERS)];
-    page_kit::section_title(ui, "Games with no system yet");
+    if *loaded && std::mem::take(show_first) {
+        ui.scroll_to_cursor(Some(egui::Align::TOP));
+    }
+    page_kit::section_title(ui, "Games with no system, or only a guess");
     ui.label(UNSYSTEMED_INTRO);
     if postponed_count > 0 {
         ui.horizontal_wrapped(|ui| {
@@ -1424,8 +1490,22 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
 
 /// What pressing "Confirm this folder" would change, in plain words.
 fn effect_text(effect: &ConfirmEffect) -> String {
+    let old = match effect.old_records {
+        0 => String::new(),
+        1 => {
+            " 1 old record from a game folder you removed gets it too; it is not counted as a game."
+                .to_string()
+        }
+        n => format!(
+            " {n} old records from a game folder you removed get it too; they are not counted as games."
+        ),
+    };
     if effect.changed() == 0 {
-        return "This would change no games.".to_string();
+        return if old.is_empty() {
+            "This would change no games.".to_string()
+        } else {
+            format!("This sets the system for no games.{old}")
+        };
     }
     let mut text = format!(
         "This sets the system for {} game{}: {} here and {} in folders below it.",
@@ -1446,7 +1526,7 @@ fn effect_text(effect: &ConfirmEffect) -> String {
             effect.kept
         ));
     }
-    text
+    text + &old
 }
 
 const UNSYSTEMED_INTRO: &str = "EmuWiz could not tell which system these games are for from where they are kept. Tell it once and EmuWiz uses that system for them. Nothing changes until you press a button, and what you choose can be undone afterwards.";
@@ -1460,17 +1540,26 @@ fn unsystemed_summary(folder: &UnsystemedFolder) -> String {
         .iter()
         .map(|kind| kind_label(kind.extension.as_deref(), kind.games))
         .collect();
-    let guessed = if folder.guessed > 0 {
-        format!(" {} only have a guess from their path.", folder.guessed)
+    let have = |n: usize| if n == 1 { "has" } else { "have" };
+    const GUESS: &str = "only a guess from their folder or file name";
+    const ONE_GUESS: &str = "only a guess from its folder or file name";
+    let guessed = folder.guessed;
+    let guess = if guessed == 1 { ONE_GUESS } else { GUESS };
+    // The first number is the one Home and Identify Games count.
+    let none = folder.games.saturating_sub(guessed);
+    let mut text = if none == 0 {
+        format!(
+            "{guessed} game{} {} {guess}.",
+            plural(guessed),
+            have(guessed)
+        )
     } else {
-        String::new()
+        format!("{none} game{} {} no system yet.", plural(none), have(none))
     };
-    format!(
-        "{} game{} with no system yet ({}).{guessed}",
-        folder.games,
-        plural(folder.games),
-        kinds.join(", ")
-    )
+    if none > 0 && guessed > 0 {
+        text.push_str(&format!(" {guessed} more {} {guess}.", have(guessed)));
+    }
+    format!("{text} Kinds of file: {}.", kinds.join(", "))
 }
 
 fn kind_label(extension: Option<&str>, games: usize) -> String {
@@ -1599,6 +1688,86 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_effect_names_an_old_record_and_never_counts_it_as_a_game() {
+        let mut effect = ConfirmEffect {
+            here: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            effect_text(&effect),
+            "This sets the system for 2 games: 2 here and 0 in folders below it."
+        );
+        effect.old_records = 1;
+        assert_eq!(
+            effect_text(&effect),
+            "This sets the system for 2 games: 2 here and 0 in folders below it. 1 old record from a game folder you removed gets it too; it is not counted as a game."
+        );
+    }
+
+    #[test]
+    fn the_first_number_is_only_the_games_without_any_system() {
+        let folder = |games, guessed| UnsystemedFolder {
+            folder: "/home/user/games/Disks".into(),
+            games,
+            guessed,
+            kinds: vec![unsystemed_folders::Kind {
+                extension: Some(".d64".into()),
+                games,
+                paths: Vec::new(),
+                systems: Vec::new(),
+            }],
+            together: Vec::new(),
+            suggested: None,
+            reach: None,
+        };
+        let says = |games, guessed| unsystemed_summary(&folder(games, guessed));
+        assert_eq!(
+            says(30, 20),
+            "10 games have no system yet. 20 more have only a guess from their folder or file name. Kinds of file: 30 .d64."
+        );
+        assert_eq!(
+            says(20, 20),
+            "20 games have only a guess from their folder or file name. Kinds of file: 20 .d64."
+        );
+        assert_eq!(
+            says(1, 0),
+            "1 game has no system yet. Kinds of file: 1 .d64."
+        );
+        assert_eq!(
+            says(2, 1),
+            "1 game has no system yet. 1 more has only a guess from its folder or file name. Kinds of file: 2 .d64."
+        );
+    }
+
+    /// A folder set from its name was never confirmed by the person, so taking
+    /// it back does not speak of a confirmation.
+    #[test]
+    fn taking_back_a_folder_says_whether_it_was_a_confirmation() {
+        for by_name in [true, false] {
+            let (dir, database, paths) = library_with_disks();
+            let store = folders::store_path(&database);
+            let folder = paths[0].parent().unwrap().to_path_buf();
+            let chosen = vec![(folder, "Commodore 64".to_string())];
+            let mut db = archivefs_core::Database::open_or_create(&database).unwrap();
+            if by_name {
+                folders::confirm_by_name(&mut db, &store, &chosen).unwrap();
+            } else {
+                folders::confirm(&mut db, &store, &chosen).unwrap();
+            }
+            drop(db);
+            let undo = FolderAction::Undo(vec![chosen[0].0.clone()]);
+            let note = run(&database, &undo).unwrap().note.unwrap();
+            let expected = if by_name {
+                "Folder's system removed."
+            } else {
+                "Confirmation removed."
+            };
+            assert!(note.starts_with(expected), "{note}");
+            drop(dir);
+        }
+    }
+
     fn candidate(games: usize, left_out: usize, conflicts: usize, mixed: usize) -> Candidate {
         Candidate {
             folder: PathBuf::from("/games/C64"),
@@ -1632,6 +1801,40 @@ mod tests {
         away.reach = folders::Reach::NotAnswering;
         assert!(!offerable(&away));
         assert!(offerable(&candidate(3, 0, 0, 0)));
+    }
+
+    #[test]
+    fn no_confirmed_folder_is_only_said_when_the_read_has_answered() {
+        let context = egui::Context::default();
+        let mut app = crate::gui_v2::tests::fixture(&context);
+        app.router.current = Route::FolderSystems;
+        let shown = |app: &mut App| {
+            let output = context.run(egui::RawInput::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| app.folder_systems_page(ui));
+            });
+            let text = crate::gui_v2::tests::text(&output).join("\n");
+            [
+                "Looking at your folders…",
+                "None yet.",
+                "could not be read.",
+            ]
+            .map(|words| text.contains(words))
+        };
+        let empty = || {
+            let nowhere = tempfile::tempdir().unwrap();
+            run(&nowhere.path().join("library.sqlite3"), &FolderAction::Load)
+        };
+        app.start_folder_action(FolderAction::Load);
+        assert_eq!(shown(&mut app), [true, false, false], "still reading");
+        app.finish_folder_systems(Err("the disk is busy".into()));
+        assert_eq!(shown(&mut app), [false, false, true], "the read failed");
+        app.start_folder_action(FolderAction::Load);
+        app.finish_folder_systems(empty());
+        assert_eq!(shown(&mut app), [false, true, false], "the answer is none");
+        // Something the person asked for failed: the answer stays.
+        app.start_folder_action(FolderAction::Undo(Vec::new()));
+        app.finish_folder_systems(Err("not now".into()));
+        assert_eq!(shown(&mut app), [false, true, false]);
     }
 
     #[test]
