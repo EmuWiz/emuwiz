@@ -1333,3 +1333,16 @@ fn a_verified_game_is_never_asked_to_set_up_a_catalogue() {
         "{unverified:?}"
     );
 }
+
+#[test]
+fn the_one_problem_card_does_not_ask_a_verified_game_for_a_game_list() {
+    use archivefs_core::dat::collection_counts::WaitingFor;
+    use archivefs_core::dat::game_check::CheckWhy;
+    let no_list = CheckWhy::Waiting(WaitingFor::Catalogue);
+    assert!(verified_needs_no_catalogue(&no_list, true));
+    // Not verified: it is still asked, and any other problem is still shown.
+    assert!(!verified_needs_no_catalogue(&no_list, false));
+    for other in [CheckWhy::Ready, CheckWhy::NoMatch, CheckWhy::NeedsChoice] {
+        assert!(!verified_needs_no_catalogue(&other, true), "{other:?}");
+    }
+}

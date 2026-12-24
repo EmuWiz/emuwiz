@@ -732,6 +732,10 @@ impl super::App {
                             super::routes::Route::ReviewIdentity(game.archive.id),
                         )),
                     ),
+                    // Verified by other proof: no list is needed, none is asked for.
+                    _ if verified_needs_no_catalogue(&check.why, identity_verified) => {
+                        (NOT_NEEDED, NOT_NEEDED_SENTENCE.to_string(), None)
+                    }
                     _ => (
                         card_headline(&check.why),
                         check.sentence(),
@@ -854,6 +858,17 @@ fn card_headline(why: &archivefs_core::dat::game_check::CheckWhy) -> &'static st
         CheckWhy::Waiting(WaitingFor::FileAccess) => "File not reachable",
         CheckWhy::Waiting(WaitingFor::NetworkStorage) => "Waiting to be read",
     }
+}
+
+/// A game the page already calls verified whose only problem is that no
+/// catalogue is in use: nothing to set up, so the card must not ask.
+fn verified_needs_no_catalogue(
+    why: &archivefs_core::dat::game_check::CheckWhy,
+    identity_verified: bool,
+) -> bool {
+    use archivefs_core::dat::collection_counts::WaitingFor;
+    use archivefs_core::dat::game_check::CheckWhy;
+    identity_verified && matches!(why, CheckWhy::Waiting(WaitingFor::Catalogue))
 }
 
 /// What the card offers for a game that fits several entries.
