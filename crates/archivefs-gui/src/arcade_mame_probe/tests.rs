@@ -1044,10 +1044,12 @@ fn a_second_lookup_joins_the_running_check_and_closing_stops_it() {
     // Only two checks run at a time: it starts once those of the tests beside
     // this one leave it a place.
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !calls.exists() && Instant::now() < deadline {
+    // The file is there a moment before its line is.
+    let said = || std::fs::read_to_string(&calls).unwrap_or_default();
+    while !said().contains('\n') && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    let started = std::fs::read_to_string(&calls).unwrap_or_default();
+    let started = said();
     assert_eq!(started.lines().count(), 1, "a second check was started");
     // Closing EmuWiz stops it, and leaves no answer behind. Only this test's
     // own check is stopped (as `cancel_all` stops every one, through the same
