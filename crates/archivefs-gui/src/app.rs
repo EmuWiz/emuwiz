@@ -930,7 +930,7 @@ impl ArchiveFsApp {
         }
     }
 
-    /// "Undo this batch": each game's last change is put back; a game that
+    /// "Undo this batch": what this batch applied is put back; a game that
     /// cannot be is left as it is and named on the batch page.
     pub(crate) fn undo_screenscraper_batch(
         &mut self,
