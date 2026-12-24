@@ -114,6 +114,8 @@ pub(super) struct SavesStatesState {
     pub(super) content_hints: super::save_content_hints::ContentHints,
     /// When each listed save last changed, as the inventory worker read it.
     pub(super) modified: super::save_centre_rows::Modified,
+    /// The console of each RetroArch memory card, read by the inventory worker.
+    pub(super) card_looks: super::save_centre_rows::CardLooks,
     /// The library game each listed save is verifiably tied to (the same
     /// identity rule as the per-game page), for its name and cover.
     pub(super) row_games: super::save_centre_rows::RowGames,
@@ -1295,6 +1297,8 @@ fn show_records(
                             game: app.saves_states.row_games.get(&record.path),
                             hint: app.saves_states.content_hints.get(&record.path),
                             modified: &app.saves_states.modified,
+                            card_look: app.saves_states.card_looks.get(&record.path).copied(),
+                            card_check_pending: app.saves_states.kept_from.is_some(),
                             now,
                             imagery: &mut app.imagery,
                             artwork: &mut app.artwork,
@@ -2437,14 +2441,36 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                 None => {
                     // A memory card with no game to show is drawn as the card
                     // it is (where the emulator has one kind only).
-                    if let (SaveKind::MemoryCard, Some(look)) = (
-                        kind,
-                        super::card_picture::CardLook::for_emulator(record.emulator),
-                    ) {
+                    // RetroArch keeps cards of several consoles: the worker read
+                    // the card's header; a card it could not tell gets the
+                    // neutral card picture, never a guess.
+                    let card_look = (kind == SaveKind::MemoryCard)
+                        .then(|| {
+                            super::card_picture::CardLook::for_emulator(record.emulator).or_else(
+                                || {
+                                    (record.emulator == StateEmulator::RetroArch).then(|| {
+                                        row.card_look
+                                            .unwrap_or(super::card_picture::CardLook::Other)
+                                    })
+                                },
+                            )
+                        })
+                        .flatten();
+                    if let Some(look) = card_look {
                         let (rect, response) =
                             ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
                         super::card_picture::paint(ui.painter(), rect, look);
-                        response.on_hover_text(look.label());
+                        if look == super::card_picture::CardLook::Other {
+                            response.on_hover_text(if row.card_check_pending {
+                                "This list is from your last check. The card's console is \
+                                 shown when it has been looked at again."
+                            } else {
+                                "EmuWiz cannot tell which console this card is for from the \
+                                 card itself, so it shows a plain memory card."
+                            });
+                        } else {
+                            response.on_hover_text(look.label());
+                        }
                     } else if let Some(platform) = emulator_platform_artwork(record.emulator) {
                         row.imagery.platform_icon(ui, platform, side);
                     }
@@ -2597,6 +2623,11 @@ pub(super) struct RowContext<'a> {
     pub game: Option<&'a super::save_centre_rows::RowGame>,
     pub hint: Option<&'a super::save_content_hints::ContentHint>,
     pub modified: &'a super::save_centre_rows::Modified,
+    /// The card's console, when the worker could tell it from the header.
+    pub card_look: Option<super::card_picture::CardLook>,
+    /// The list shown is the kept last check: no card has been looked at yet
+    /// in this session, so a plain card there says nothing about the console.
+    pub card_check_pending: bool,
     pub now: i64,
     pub imagery: &'a mut super::imagery::Imagery,
     pub artwork: &'a mut super::artwork::Artwork,
