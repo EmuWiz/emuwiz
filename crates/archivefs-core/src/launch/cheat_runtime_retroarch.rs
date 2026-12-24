@@ -1214,20 +1214,15 @@ pub fn launch_prepared_command(
                     &launch_roots,
                 )
             };
-            let launch_closed = || {
-                crate::save_snapshots::tree_restore::safety::EmulatorQuiescence::Closed
-                    == crate::cheat_finder::running_guard::launch_retroarch_running_now(
+            // Checked again once the lock is held (it may have waited).
+            let recheck = || {
+                still_closed(
+                    crate::cheat_finder::running_guard::launch_retroarch_running_now(
                         &w.launch_root,
                         step_program.as_deref(),
                         launched_at,
-                    )
-                    .state
-            };
-            // Checked again once the lock is held (it may have waited).
-            let recheck = || {
-                if !launch_closed() {
-                    return Err("RetroArch from this game is open again".to_string());
-                }
+                    ),
+                )?;
                 own_free()
             };
             // Never written while a RetroArch may be open on the player's
@@ -1369,6 +1364,24 @@ pub(crate) fn retroarch_closed_check(
                 log::warn!("Cheat launch: is RetroArch still running? {why}");
             }
             EmulatorClosedCheck::Unknown(RETROARCH_CLOSED_UNKNOWN.into())
+        }
+    }
+}
+
+/// The check made again just before the settings are written: `Ok` only when
+/// this launch's RetroArch is proven closed. Otherwise nothing is written,
+/// and "cannot tell" is not said as "open".
+fn still_closed(
+    check: crate::memory_card_inventory::restore_guard::RunningCheck,
+) -> Result<(), String> {
+    use crate::save_snapshots::tree_restore::safety::EmulatorQuiescence;
+    match check.state {
+        EmulatorQuiescence::Closed => Ok(()),
+        EmulatorQuiescence::Running | EmulatorQuiescence::CardInUse => {
+            Err("RetroArch from this game is open again".into())
+        }
+        EmulatorQuiescence::Unknown => {
+            Err("EmuWiz could not check whether RetroArch from this game has closed".into())
         }
     }
 }

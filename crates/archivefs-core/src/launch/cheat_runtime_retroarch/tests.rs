@@ -37,6 +37,9 @@ struct World {
     /// list of this world: on the real one another test's stand-in named
     /// `retroarch` rightly delays saving the settings.
     settings_list: Option<OwnProcessList>,
+    /// The same for whether a launch's RetroArch has closed, for each launch
+    /// folder (see [`World::own_folder_list`]).
+    folder_lists: std::cell::RefCell<Vec<OwnProcessList>>,
 }
 
 impl World {
@@ -50,6 +53,16 @@ impl World {
         let list = OwnProcessList::new(&world, "for-settings", world.real_config());
         world.settings_list = Some(list);
         world
+    }
+
+    /// Whether the RetroArch of the launch in `folder` has closed is answered
+    /// from a process list of this world too; returns that list. A list the
+    /// test registered for this folder before goes first.
+    fn own_folder_list(&self, folder: PathBuf) -> PathBuf {
+        let own = OwnProcessList::new(self, &unique("for-folder"), folder);
+        let list = own.list.clone();
+        self.folder_lists.borrow_mut().push(own);
+        list
     }
 
     /// `base` lets a real-RetroArch probe place the whole fixture somewhere a
@@ -130,6 +143,7 @@ impl World {
             request,
             environment,
             settings_list: None,
+            folder_lists: std::cell::RefCell::default(),
         }
     }
 
@@ -372,6 +386,9 @@ fn launch(
     cheats: &RetroArchCheatSelection,
     id: &str,
 ) -> Result<RetroArchCheatLaunch, RetroArchCheatLaunchError> {
+    if world.settings_list.is_some() {
+        world.own_folder_list(workspace(id));
+    }
     preflight_and_launch_retroarch_with_cheats(
         &world.request,
         &HostReadOnlyFilesystem,
@@ -686,6 +703,7 @@ impl FlatpakWorld {
     }
 
     fn launch(&self, id: &str) -> Result<RetroArchCheatLaunch, RetroArchCheatLaunchError> {
+        self.world.own_folder_list(self.workspace(id));
         launch_prepared_command(
             &self.world.request,
             self.prepared.clone(),
@@ -1241,6 +1259,7 @@ fn snapshot_trainer_mode_overrides_auto_state_loading_only_in_scratch() {
     command.executable = fs::canonicalize("/usr/bin/true").unwrap();
     let id = unique("snapshot-start");
     let roots = CheatRuntimeRoots::default();
+    world.own_folder_list(planned_workspace(&id));
     let mut launched = launch_prepared_command(
         &world.request,
         command,
@@ -1290,6 +1309,7 @@ fn quick_launch(world: &World, id: &str, roots: &CheatRuntimeRoots) -> RetroArch
     )
     .unwrap();
     command.executable = fs::canonicalize("/usr/bin/true").unwrap();
+    world.own_folder_list(roots.approved_root.join(workspace_name(id)));
     launch_prepared_command(
         &world.request,
         command,
@@ -1474,6 +1494,64 @@ fn another_check_as_the_game_ends_delays_saving_the_settings_but_does_not_preven
         if let Some(ends) = ends {
             ends.join().unwrap();
         }
+        drop(other);
+    }
+}
+
+/// RetroArch had closed, and just before the settings are written it is
+/// asked again. Open again, or not to be told: nothing is written either way,
+/// the settings wait, and the player reads which of the two it was.
+#[test]
+fn a_check_without_an_answer_is_not_said_as_retroarch_open_again() {
+    use crate::memory_card_inventory::restore_guard::scan_in_progress;
+    for open_again in [true, false] {
+        let world = World::new(if open_again { "again" } else { "no-answer" }, true);
+        let id = unique("asked-again");
+        let roots = own_roots(&world);
+        let root = roots.approved_root.join(workspace_name(&id));
+        let _gone = RemoveLaunch(root.clone());
+        let before = fs::read_to_string(world.real_config()).unwrap();
+        // Another save of the same settings goes on, so the write waits.
+        let data = crate::app_dirs::data_dir().unwrap();
+        let writing = settings_writeback::lock_settings_file(&data, &world.real_config()).unwrap();
+        let mut launched = quick_launch(&world, &id, &roots);
+        let list = world.folder_lists.borrow().last().unwrap().list.clone();
+        let copy = launch_copy(&roots, &id);
+        let text = fs::read_to_string(&copy).unwrap();
+        fs::write(&copy, text.replace("\"vulkan\"", "\"gl\"")).unwrap();
+        {
+            let RetroArchCheatLaunch::WithCheats { session, .. } = &mut launched else {
+                panic!("no session")
+            };
+            // The launch's comparisons are made once it is proven closed.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while session.receipt().state_checks.is_empty() {
+                session.poll();
+                assert!(Instant::now() < deadline, "the end was never reached");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let other = if open_again {
+            let process = list.join("900200");
+            fs::create_dir_all(process.join("fd")).unwrap();
+            fs::write(process.join("comm"), "retroarch").unwrap();
+            fs::write(process.join("cgroup"), "0::/user.slice\n").unwrap();
+            let line = format!("/usr/bin/retroarch\0--config\0{}\0", copy.display());
+            fs::write(process.join("cmdline"), line).unwrap();
+            None
+        } else {
+            Some(scan_in_progress(&list))
+        };
+        drop(writing);
+        wait_finished(&mut launched);
+        let notes = receipt_of(&launched).unwrap().notes.join("\n");
+        assert_eq!(notes.contains("open again"), open_again, "{notes}");
+        assert_eq!(notes.contains("could not check"), !open_again, "{notes}");
+        assert_eq!(fs::read_to_string(world.real_config()).unwrap(), before);
+        assert!(copy.exists(), "the settings are kept");
+        let marker =
+            crate::launch::cheat_runtime::read_journal(&roots.approved_root, &root).unwrap();
+        assert!(marker.settings_waiting.is_some_and(|part| part.waiting()));
         drop(other);
     }
 }
