@@ -829,6 +829,9 @@ pub(super) enum Payload {
         /// Save folders left out because their storage did not answer: the
         /// saves listed there before are kept, marked as not checked.
         silent: Vec<std::path::PathBuf>,
+        /// Emulators (by name) whose settings could not be read in time: the
+        /// saves listed for them before are kept the same way.
+        silent_emulators: Vec<String>,
         /// The console of each RetroArch memory card, read from its header by
         /// the worker, so its row can show the right card.
         card_looks: super::save_centre_rows::CardLooks,
@@ -2204,6 +2207,7 @@ pub(super) fn execute(
                 inventory.warnings.extend(cards_unread);
                 // Folders given up while being read: named and kept like the rest.
                 silent.add_noted(check_gate.not_answering());
+                silent.add_emulators(check_gate.jobs_not_answering());
                 if let Some(path) = &mounts_file
                     && let Err(error) =
                         super::saves_states::folder_mounts::write(path, &gate.remembered_mounts())
@@ -2292,6 +2296,7 @@ pub(super) fn execute(
                     change_epoch,
                     inventory,
                     silent: silent.folders,
+                    silent_emulators: silent.emulators,
                     cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
                     adoption_offers: archivefs_core::sram_provenance::adoption_offers(),
                     adopted: archivefs_core::sram_provenance::adopted_saves(),

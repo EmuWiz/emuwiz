@@ -569,11 +569,24 @@ pub(super) mod folder_mounts {
 #[derive(Debug, Default, Clone)]
 pub(super) struct Silent {
     pub(super) folders: Vec<std::path::PathBuf>,
+    /// Emulators whose settings discovery was given up (a look inside it
+    /// waited on a drive that does not answer): named, their saves kept.
+    pub(super) emulators: Vec<String>,
     /// One warning per folder, ending in [`DID_NOT_ANSWER`].
     pub(super) warnings: Vec<String>,
 }
 
 impl Silent {
+    pub(super) fn add_emulators(&mut self, names: Vec<String>) {
+        for name in names {
+            if !self.emulators.contains(&name) {
+                self.warnings
+                    .push(format!("{name}: {EMULATOR_DID_NOT_ANSWER}"));
+                self.emulators.push(name);
+            }
+        }
+    }
+
     /// Adds the save folders the check's later reading gave up on (their
     /// storage stopped answering after the first look), each once.
     pub(super) fn add_noted(
@@ -593,6 +606,9 @@ impl Silent {
         }
     }
 }
+
+/// Said of an emulator whose settings could not be read in time.
+pub(super) const EMULATOR_DID_NOT_ANSWER: &str = "its settings name a drive that did not answer in time, so its saves were not read now. The ones found last time stay listed, marked, and cannot be changed until it answers; nothing was changed.";
 
 /// The note on a save kept from the last check because its folder did not
 /// answer this time.
@@ -631,11 +647,12 @@ pub(super) fn keep_unanswered_saves(
         &NameMatches,
     )>,
     silent: &[std::path::PathBuf],
+    silent_emulators: &[String],
 ) {
     let Some((before, before_modified, before_matches)) = before else {
         return;
     };
-    if silent.is_empty() {
+    if silent.is_empty() && silent_emulators.is_empty() {
         return;
     }
     let listed: std::collections::BTreeSet<std::path::PathBuf> = fresh
@@ -646,7 +663,10 @@ pub(super) fn keep_unanswered_saves(
     let mut kept = false;
     for record in &before.records {
         if listed.contains(&record.path)
-            || !silent.iter().any(|folder| record.path.starts_with(folder))
+            || !(silent.iter().any(|folder| record.path.starts_with(folder))
+                || silent_emulators
+                    .iter()
+                    .any(|name| name == record.emulator.as_str()))
         {
             continue;
         }
@@ -926,30 +946,44 @@ fn configured_roots_from_environment(
     // RetroArch's settings are read inside the check's gate (the host
     // filesystem looks through it), so a folder they name on storage that
     // does not answer holds up nothing.
-    if let Ok(folder) = archivefs_core::save_library::state_origin::retroarch_state_folder_in(
-        native,
-        &archivefs_core::emulator_environment::HostReadOnlyFilesystem,
-    ) {
-        add_state_folder_with(&mut roots, folder, &|path| {
-            real_path_through(gate, path, |path| std::fs::canonicalize(path).ok())
-        });
-    }
-    // RetroArch's save folders (its own and the Flatpak's), named here so
-    // that one on storage that does not answer is named and its saves kept
-    // (the inventory adds them too, but only once they answer).
-    for kind in [
-        archivefs_core::emulator_environment::retroarch::ProfileKind::Native,
-        archivefs_core::emulator_environment::retroarch::ProfileKind::Flatpak,
-    ] {
-        let profile = archivefs_core::emulator_environment::retroarch::ProfileRef {
-            profile_kind: kind,
-            scope: archivefs_core::emulator_environment::retroarch::ProfileScope::User,
-        };
-        if let Ok(folder) = archivefs_core::save_library::state_origin::retroarch_folder_in(
-            profile,
-            archivefs_core::emulator_environment::retroarch::PathPurpose::Saves,
+    // RetroArch's settings, read as one bounded job (review backstop): a
+    // look inside that was missed holds up only RetroArch, which is named;
+    // its saves found last time stay listed.
+    let read = archivefs_core::bounded_paths::bounded_job("RetroArch", move || {
+        let states = archivefs_core::save_library::state_origin::retroarch_state_folder_in(
+            native,
             &archivefs_core::emulator_environment::HostReadOnlyFilesystem,
-        ) {
+        )
+        .ok();
+        let saves: Vec<std::path::PathBuf> = [
+            archivefs_core::emulator_environment::retroarch::ProfileKind::Native,
+            archivefs_core::emulator_environment::retroarch::ProfileKind::Flatpak,
+        ]
+        .into_iter()
+        .filter_map(|kind| {
+            archivefs_core::save_library::state_origin::retroarch_folder_in(
+                archivefs_core::emulator_environment::retroarch::ProfileRef {
+                    profile_kind: kind,
+                    scope: archivefs_core::emulator_environment::retroarch::ProfileScope::User,
+                },
+                archivefs_core::emulator_environment::retroarch::PathPurpose::Saves,
+                &archivefs_core::emulator_environment::HostReadOnlyFilesystem,
+            )
+            .ok()
+        })
+        .collect();
+        (states, saves)
+    });
+    if let archivefs_core::bounded_paths::Looked::Answered((states, saves)) = read {
+        if let Some(folder) = states {
+            add_state_folder_with(&mut roots, folder, &|path| {
+                real_path_through(gate, path, |path| std::fs::canonicalize(path).ok())
+            });
+        }
+        // RetroArch's save folders (its own and the Flatpak's), named here so
+        // that one on storage that does not answer is named and its saves kept
+        // (the inventory adds them too, but only once they answer).
+        for folder in saves {
             add_save_folder(
                 &mut roots,
                 real_path_through(gate, &folder, |path| std::fs::canonicalize(path).ok()),
@@ -4695,6 +4729,7 @@ mod tests {
             &mut matches,
             Some((&before, &before_modified, &NameMatches::default())),
             std::slice::from_ref(&share),
+            &[],
         );
         let paths: Vec<_> = fresh.records.iter().map(|r| r.path.clone()).collect();
         assert_eq!(
@@ -4724,6 +4759,7 @@ mod tests {
             &mut modified,
             &mut matches,
             Some((&before, &before_modified, &NameMatches::default())),
+            &[],
             &[],
         );
         assert_eq!(alone.records.len(), count);
@@ -4826,6 +4862,7 @@ mod tests {
                 &NameMatches::default(),
             )),
             &silent_found.folders,
+            &[],
         );
         let answered: Vec<_> = fresh
             .records
@@ -4915,6 +4952,7 @@ mod tests {
             &mut NameMatches::default(),
             Some((&before, &Default::default(), &NameMatches::default())),
             &silent.folders,
+            &[],
         );
         assert_eq!(fresh.records.len(), 1, "kept");
         assert!(not_checked_now(&fresh.records[0]), "marked: actions off");

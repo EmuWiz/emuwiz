@@ -220,6 +220,51 @@ pub fn note_answered(path: &Path) {
     }
 }
 
+/// How long one [`bounded_job`] may take from when it starts.
+const JOB_WAIT: Duration = Duration::from_secs(20);
+
+/// Runs `job` (named `name`, for example one emulator's settings discovery)
+/// as one bounded job of this thread's gate (directly outside one): on a
+/// thread of its own, given up after [`JOB_WAIT`] if a look inside it was
+/// missed and waits on a drive that does not answer. Its own looks still go
+/// through the gate. A job given up is not started again (by any gate)
+/// while it still hangs; its late answer is thrown away. The name is noted
+/// ([`PathGate::jobs_not_answering`]) so the check can say so.
+pub fn bounded_job<T: Send + 'static>(
+    name: &str,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Looked<T> {
+    bounded_job_within(name, JOB_WAIT, job)
+}
+
+/// [`bounded_job`] with its own limit (tests use a short one).
+pub fn bounded_job_within<T: Send + 'static>(
+    name: &str,
+    limit: Duration,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Looked<T> {
+    let Some(gate) = current_gate() else {
+        return Looked::Answered(job());
+    };
+    let inner = Arc::clone(&gate);
+    let key = PathBuf::from(format!("/ emuwiz job / {name}"));
+    match gate.run_on(key, false, Some(limit), None, true, move || {
+        with_gate(&inner, job)
+    }) {
+        Some(found) => Looked::Answered(found),
+        None => {
+            let mut given_up = gate
+                .jobs_given_up
+                .lock()
+                .unwrap_or_else(|held| held.into_inner());
+            if !given_up.iter().any(|known| known == name) {
+                given_up.push(name.to_string());
+            }
+            Looked::NotAnswering
+        }
+    }
+}
+
 pub fn note_not_answering(path: &Path) {
     note_unreachable(path, Storage::NotAnswering);
 }
@@ -358,6 +403,8 @@ pub struct PathGate {
     noted: Mutex<Vec<(PathBuf, Storage)>>,
     /// Which mount each save folder was on when it last answered.
     remembered: Mutex<std::collections::BTreeMap<PathBuf, PathBuf>>,
+    /// Jobs ([`bounded_job`]) given up because they did not answer.
+    jobs_given_up: Mutex<Vec<String>>,
 }
 
 impl PathGate {
@@ -388,7 +435,16 @@ impl PathGate {
             state: Mutex::default(),
             noted: Mutex::default(),
             remembered: Mutex::default(),
+            jobs_given_up: Mutex::default(),
         }
+    }
+
+    /// The jobs ([`bounded_job`]) of this gate given up, by name, each once.
+    pub fn jobs_not_answering(&self) -> Vec<String> {
+        self.jobs_given_up
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .clone()
     }
 
     /// Starts from what an earlier check remembered: folder → mount.
@@ -542,10 +598,17 @@ impl PathGate {
         if IN_LOOK.get() {
             return Some(look());
         }
-        let (mount, worker, wait) = {
+        // A test pretending filesystems does so on its own thread only.
+        #[cfg(test)]
+        if crate::recovery::prepared_media::filesystem_pretended() {
+            return Some(look());
+        }
+        let bounded = {
             let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
-            let Some((mount, local)) = self.bounded_mount(&mut state, path) else {
-                drop(state);
+            self.bounded_mount(&mut state, path)
+        };
+        {
+            let Some((mount, local)) = bounded else {
                 // Asked directly; a slow one is named (by its top folders
                 // only, never a file name).
                 let started = Instant::now();
@@ -559,6 +622,24 @@ impl PathGate {
                 }
                 return Some(answer);
             };
+            self.run_on(mount, local, None, progress, false, look)
+        }
+    }
+
+    /// One look (or, `job`, one bounded job) on the thread of `mount`,
+    /// given up after the wait (`fixed_wait`, or the gate's own: longer for
+    /// a local disk's first look). See [`Self::ask`].
+    fn run_on<T: Send + 'static>(
+        &self,
+        mount: PathBuf,
+        local: bool,
+        fixed_wait: Option<Duration>,
+        progress: Option<Progress>,
+        job: bool,
+        look: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (mount, worker, wait) = {
+            let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
             let spent = state.spent.get(&mount).copied().unwrap_or_default();
             if spent >= self.budget || stuck(|mounts| mounts.contains(&mount)) {
                 return None;
@@ -568,9 +649,10 @@ impl PathGate {
                 None => {
                     let (worker, looks) = channel::<Look>();
                     std::thread::Builder::new()
-                        .name("path-look".into())
+                        .name(if job { "path-job" } else { "path-look" }.into())
                         .spawn(move || {
-                            IN_LOOK.set(true);
+                            // A job's own looks go through the gate as usual.
+                            IN_LOOK.set(!job);
                             looks.into_iter().for_each(|look| look());
                         })
                         .ok()?;
@@ -580,11 +662,11 @@ impl PathGate {
             };
             // A local disk that sleeps takes seconds to spin up: its first
             // look in this gate gets that long, the rest the usual time.
-            let wait = if local && !state.answered.contains(&mount) {
+            let wait = fixed_wait.unwrap_or(if local && !state.answered.contains(&mount) {
                 self.wait.max(SPIN_UP)
             } else {
                 self.wait
-            };
+            });
             (mount, worker, wait.min(self.budget.saturating_sub(spent)))
         };
         // The clock starts when the look begins on the mount's thread, not
@@ -1241,5 +1323,64 @@ mod tests {
         // Never remembered: missing, as before.
         let fresh = gate("/net-u2-unused", 200);
         assert_eq!(fresh.judged(&link, Storage::Missing), Storage::Missing);
+    }
+
+    /// ORACLE backstop: one emulator's discovery that never answers (a look
+    /// inside it was missed) does not hold up the next emulator; it is
+    /// named, not started again while it still hangs, and its late answer
+    /// is thrown away.
+    #[test]
+    fn a_discovery_that_never_answers_does_not_hold_up_the_next_emulator() {
+        let gate = Arc::new(gate("/net-job-unused", 200));
+        let (release, held) = channel::<()>();
+        let started = Instant::now();
+        let (first, second, again) = with_gate(&gate, || {
+            let first = bounded_job_within("JobTestA", Duration::from_millis(300), move || {
+                held.recv().is_ok()
+            });
+            let second = bounded_job_within("JobTestB", Duration::from_millis(300), || 7);
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ran_again = Arc::clone(&ran);
+            let again = bounded_job_within("JobTestA", Duration::from_millis(300), move || {
+                ran_again.store(true, Ordering::SeqCst);
+            });
+            assert!(!ran.load(Ordering::SeqCst), "started again while it hangs");
+            (first, second, again)
+        });
+        assert!(started.elapsed() < Duration::from_secs(2), "held up");
+        assert_eq!(first, Looked::NotAnswering);
+        assert_eq!(second, Looked::Answered(7));
+        assert_eq!(again, Looked::NotAnswering);
+        assert_eq!(gate.jobs_not_answering(), ["JobTestA".to_string()]);
+        // Its late answer goes nowhere; once it has returned, it may run again.
+        let _ = release.send(());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            with_gate(&gate, || bounded_job_within(
+                "JobTestA",
+                Duration::from_millis(300),
+                || 1
+            )),
+            Looked::Answered(1)
+        );
+    }
+
+    /// A job's own looks go through the gate: one at a silent drive inside
+    /// it is given up and named by its place, and the job answers.
+    #[test]
+    fn looks_inside_a_job_still_go_through_the_gate() {
+        let gate = Arc::new(gate("/net-job-inner-test", 200));
+        let (release, held) = channel::<()>();
+        let _ = gate.ask(Path::new("/net-job-inner-test/x"), move || {
+            held.recv().is_ok()
+        });
+        let answer = with_gate(&gate, || {
+            bounded_job_within("JobTestC", Duration::from_secs(5), || {
+                storage_of(Path::new("/net-job-inner-test/cards"))
+            })
+        });
+        assert_eq!(answer, Looked::Answered(Storage::NotAnswering));
+        assert!(gate.jobs_not_answering().is_empty());
+        let _ = release.send(());
     }
 }
