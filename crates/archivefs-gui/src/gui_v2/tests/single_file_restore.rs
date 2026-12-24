@@ -1879,7 +1879,7 @@ fn a_gone_save_folder_never_blocks_the_games_healthy_save() {
         .join("drive-taken-away/saves/Synthetic.srm");
     let mut shown = app.saves_states.snapshots.shown.clone().unwrap();
     shown.targets.push(gone.clone());
-    let job = |target: &SnapshotTarget| Job::Checked {
+    let job = |target: &save_snapshots::SnapshotTarget| Job::Checked {
         shown: Some(Box::new(shown.clone())),
         job: Box::new(Job::Prepare {
             snapshot: Box::new(snapshot.clone()),
