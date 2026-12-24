@@ -3201,6 +3201,17 @@ fn a_folder_does_not_move_where_an_unfinished_undo_needs_a_name() {
         assert!(why.contains("Nothing was moved"), "{why}");
         assert!(game.exists() && !plan.destination.exists());
         finish_undo(&lib.journal, &mut undo);
+        // One that starts after the first check is met before the rename.
+        let (journal, renamed) = (lib.journal.clone(), lib.root.join("renamed.bin"));
+        folder_move::faults::hook_at("apply:planned", move || {
+            unfinished_undo(&journal, &place, &renamed);
+        });
+        let why = folder_move::apply(&plan, lib.db.path(), &lib.journal).unwrap_err();
+        assert!(why.contains("Finish that Undo first"), "{why}");
+        assert!(game.exists() && !plan.destination.exists());
+        for record in crate::dat::rename_apply::journal::list_journals(&lib.journal).0 {
+            finish_undo(&lib.journal, &mut record.clone());
+        }
         folder_move::apply(&plan, lib.db.path(), &lib.journal).unwrap();
         assert!(!game.exists() && plan.destination.exists());
     }

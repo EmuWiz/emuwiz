@@ -1313,18 +1313,20 @@ impl RomOrganisationPageState {
         // Read fresh, directly before the writes: a game (with its saves)
         // that would take a name an unfinished Undo still needs is held back
         // with the reason; the rest go on.
-        let reserved = match archivefs_core::dat::rom_organisation::game_rename::ReservedNames::read(
+        let opened = archivefs_core::dat::rom_organisation::game_rename::ReservedWatch::open(
             &self.applied_journal,
-        ) {
-            Ok(reserved) => reserved,
-            Err(reason) => {
-                self.error = Some(reason);
-                return;
+            &transaction.transaction_id,
+            false,
+        )
+        .and_then(|mut watch| {
+            let notice = watch.current()?.damaged_notice();
+            Ok((watch, notice))
+        });
+        let watch = match opened {
+            Ok((watch, notice)) => {
+                self.history_notice = notice;
+                watch
             }
-        };
-        self.history_notice = reserved.damaged_notice();
-        let held = match bulk_guard::games_on_reserved_names(&transaction.entries, &reserved) {
-            Ok(held) => held,
             Err(reason) => {
                 self.error = Some(reason);
                 return;
@@ -1334,7 +1336,8 @@ impl RomOrganisationPageState {
         // held back with the reason; the rest carry on.
         let _hold_back = archivefs_core::dat::rename_apply::executor::HoldBack::enter(
             bulk_guard::reserved_names_gate(
-                held,
+                watch,
+                &transaction.entries,
                 bulk_guard::mode_changes_real_files(self.mode).then(|| {
                     bulk_guard::first_save_gate(
                         save_locations.clone(),

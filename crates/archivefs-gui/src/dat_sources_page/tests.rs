@@ -6643,7 +6643,7 @@ fn the_older_rename_holds_a_file_on_a_name_an_unfinished_undo_needs() {
     let needed = roms.join("game0.bin");
     let loose = roms.join("loose.bin");
     assert!(
-        ReservedNames::read(&journal)
+        archivefs_core::dat::rom_organisation::game_rename::ReservedNames::read(&journal)
             .unwrap()
             .conflict(&loose, &needed)
             .is_some(),
@@ -6686,7 +6686,7 @@ fn the_older_rename_holds_a_file_on_a_name_an_unfinished_undo_needs() {
     let output = render(&page.view(), &mut DatSourcesPageUi::default());
     assert!(rendered_text_contains(
         &output,
-        "A History record could not be read"
+        "A History record needs a look"
     ));
     std::fs::remove_file(&damaged).unwrap();
     page.rename_plan_error = None;

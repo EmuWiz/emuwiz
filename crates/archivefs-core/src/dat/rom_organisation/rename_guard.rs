@@ -638,6 +638,10 @@ pub fn first_save_gate_with(
 ) -> crate::dat::rename_apply::executor::HoldBackGate {
     let mut read_at = std::time::Instant::now();
     Box::new(move |entry| {
+        // A disc set is never held back for this.
+        if crate::database::organisation_paths::disc_set_of(entry).is_some() {
+            return None;
+        }
         if read_at.elapsed() >= interval {
             (locations.retroarch_running, locations.retroarch_open) = scan();
             read_at = std::time::Instant::now();
@@ -720,43 +724,68 @@ pub fn block_reserved_proposals(
     reserved.ok()?.damaged_notice()
 }
 
-/// At Apply, directly before the writes: the games (by
-/// [`game_key_of`](super::game_rename::game_key_of)) whose file or save
-/// would take a name an unfinished Undo still needs, each with the reason.
-/// They are held back whole (game and saves) and the rest go on. A disc set
-/// cannot be held back alone, so one refuses the Apply instead.
-pub fn games_on_reserved_names(
-    entries: &[crate::dat::rename_apply::model::TransactionEntry],
-    reserved: &super::game_rename::ReservedNames,
-) -> Result<std::collections::BTreeMap<PathBuf, String>, String> {
-    let mut held = std::collections::BTreeMap::new();
-    for entry in entries {
-        if let Some(why) = reserved.conflict(&entry.source_path, &entry.destination_path) {
-            held.entry(super::game_rename::game_key_of(entry))
-                .or_insert(why);
-        }
-    }
-    if let Some(set) = entries.iter().find(|entry| {
-        crate::database::organisation_paths::disc_set_of(entry).is_some()
-            && held.contains_key(&super::game_rename::game_key_of(entry))
-    }) {
-        let why = &held[&super::game_rename::game_key_of(set)];
-        return Err(format!(
-            "{why} It belongs to a disc set, which is renamed whole, so nothing was changed."
-        ));
-    }
-    Ok(held)
-}
-
-/// The [`HoldBack`](crate::dat::rename_apply::executor::HoldBack) gate for
-/// [`games_on_reserved_names`], before `then` (another gate) is asked.
+/// The [`HoldBack`](crate::dat::rename_apply::executor::HoldBack) gate of
+/// every rename and move of `entries`: a game (with its saves; a disc set
+/// whole) that would take a name an unfinished Undo needs is held back with
+/// the reason and the rest go on. History is asked when the game's turn
+/// comes, so an Undo that starts during a long run counts; the answer then
+/// stays for all of that game's files, so it is never split. `then` is
+/// another gate, asked after it.
 pub fn reserved_names_gate(
-    held: std::collections::BTreeMap<PathBuf, String>,
+    mut watch: super::game_rename::ReservedWatch,
+    entries: &[crate::dat::rename_apply::model::TransactionEntry],
     mut then: Option<crate::dat::rename_apply::executor::HoldBackGate>,
 ) -> crate::dat::rename_apply::executor::HoldBackGate {
+    use super::game_rename::game_key_of;
+    use crate::database::organisation_paths::disc_set_of;
+    let sets: HashMap<PathBuf, PathBuf> = entries
+        .iter()
+        .filter_map(|entry| Some((entry.source_path.clone(), disc_set_of(entry)?.into())))
+        .collect();
+    // A save of one file of a set waits with the whole set.
+    let key_of = move |entry: &crate::dat::rename_apply::model::TransactionEntry| {
+        let key = game_key_of(entry);
+        sets.get(&key).cloned().unwrap_or(key)
+    };
+    let mut moves: HashMap<PathBuf, Vec<(PathBuf, PathBuf)>> = HashMap::new();
+    let mut leads = BTreeSet::new();
+    for entry in entries {
+        let key = key_of(entry);
+        if disc_set_of(entry).is_some() {
+            leads.insert(key.clone());
+        }
+        moves
+            .entry(key)
+            .or_default()
+            .push((entry.source_path.clone(), entry.destination_path.clone()));
+    }
+    let mut decided: HashMap<PathBuf, Option<String>> = HashMap::new();
     Box::new(move |entry| {
-        held.get(&super::game_rename::game_key_of(entry))
-            .cloned()
-            .or_else(|| then.as_mut().and_then(|gate| gate(entry)))
+        let key = key_of(entry);
+        let why = match decided.get(&key) {
+            Some(why) => why.clone(),
+            None => {
+                let why = match watch.current() {
+                    Ok(reserved) => moves
+                        .get(&key)
+                        .and_then(|moves| {
+                            moves
+                                .iter()
+                                .find_map(|(from, to)| reserved.conflict(from, to))
+                        })
+                        .map(|why| match key.file_name() {
+                            Some(lead) if leads.contains(&key) => format!(
+                                "{why} It belongs to the disc set {}, which stays together, so none of it was changed.",
+                                lead.to_string_lossy()
+                            ),
+                            _ => why,
+                        }),
+                    Err(why) => Some(why),
+                };
+                decided.insert(key, why.clone());
+                why
+            }
+        };
+        why.or_else(|| then.as_mut().and_then(|gate| gate(entry)))
     })
 }

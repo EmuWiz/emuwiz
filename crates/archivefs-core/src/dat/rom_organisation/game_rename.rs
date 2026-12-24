@@ -2703,13 +2703,16 @@ thread_local!(pub(crate) static FREE_LOOKS: std::cell::Cell<usize> = const { std
 pub fn names_an_undo_may_need(transaction: &RenameTransaction) -> Vec<(PathBuf, PathBuf)> {
     use crate::dat::rename_apply::model::{EntryState, TransactionOperation, TransactionState};
     let undo_started = match transaction.state {
-        TransactionState::RollbackFailed => true,
+        // `RollingBack`: cut off by a crash, or still running.
+        TransactionState::RollbackFailed | TransactionState::RollingBack => true,
         // A held game: the Undo put the others back and kept the
         // transaction Applied for it.
-        TransactionState::Applied => transaction
-            .entries
-            .iter()
-            .any(|entry| entry.state == EntryState::RolledBack),
+        TransactionState::Applied => transaction.entries.iter().any(|entry| {
+            matches!(
+                entry.state,
+                EntryState::RolledBack | EntryState::RollingBack
+            )
+        }),
         _ => false,
     };
     if !undo_started {
@@ -2722,7 +2725,7 @@ pub fn names_an_undo_may_need(transaction: &RenameTransaction) -> Vec<(PathBuf, 
             matches!(entry.operation, TransactionOperation::RenameMove)
                 && matches!(
                     entry.state,
-                    EntryState::Applied | EntryState::RollbackFailed
+                    EntryState::Applied | EntryState::RollbackFailed | EntryState::RollingBack
                 )
         })
         .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
@@ -2761,33 +2764,106 @@ pub struct ReservedNames {
     by_name: std::collections::BTreeMap<String, Vec<Reserved>>,
     /// History records that are damaged (do not parse), named once.
     pub damaged: Vec<String>,
+    /// Records whose places on disk could not be confirmed; the names in
+    /// them count all the same.
+    unchecked: Vec<String>,
+}
+
+/// What one History record says about reserved names.
+#[derive(Debug, Clone)]
+struct RecordNames {
+    reserved: Vec<Reserved>,
+    fault: Option<RecordFault>,
+}
+
+#[derive(Debug, Clone)]
+enum RecordFault {
+    Unread(String),
+    Damaged(String),
+    Unchecked(String),
+}
+
+impl RecordNames {
+    fn read(path: &Path) -> Self {
+        use crate::dat::rename_apply::journal::{JournalFaultKind, read_journal_or_fault};
+        let (transaction, fault) = match read_journal_or_fault(path) {
+            Ok(transaction) => (Some(Box::new(transaction)), None),
+            Err(found) => {
+                let why = format!("{}: {}", path.display(), found.error);
+                match found.kind {
+                    JournalFaultKind::Unread => (None, Some(RecordFault::Unread(why))),
+                    JournalFaultKind::Damaged => (None, Some(RecordFault::Damaged(why))),
+                    JournalFaultKind::Unchecked(transaction) => (
+                        Some(transaction),
+                        Some(RecordFault::Unchecked(file_name_of(path))),
+                    ),
+                }
+            }
+        };
+        Self {
+            reserved: transaction.map_or_else(Vec::new, |found| reserved_in(&found)),
+            fault,
+        }
+    }
+}
+
+/// In memory only: the disk is asked for a name really wanted.
+fn reserved_in(transaction: &RenameTransaction) -> Vec<Reserved> {
+    names_an_undo_may_need(transaction)
+        .into_iter()
+        .map(|(old, now)| Reserved {
+            old,
+            now,
+            history: transaction.transaction_id.clone(),
+        })
+        .collect()
 }
 
 fn fold_case(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
 }
 
-/// The marker of a History record that was read but does not parse.
-const DAMAGED_RECORD: &str = "failed to parse rename transaction journal";
-
 impl ReservedNames {
     pub fn from_journals(journals: &[RenameTransaction]) -> Self {
         let mut names = Self::default();
         for transaction in journals {
-            // In memory only: the disk is asked for a name really wanted.
-            for (old, now) in names_an_undo_may_need(transaction) {
-                names
-                    .by_name
-                    .entry(fold_case(&old))
-                    .or_default()
-                    .push(Reserved {
-                        old,
-                        now,
-                        history: transaction.transaction_id.clone(),
-                    });
-            }
+            names.reserve(reserved_in(transaction));
         }
         names
+    }
+
+    fn reserve(&mut self, reserved: Vec<Reserved>) {
+        for one in reserved {
+            self.by_name
+                .entry(fold_case(&one.old))
+                .or_default()
+                .push(one);
+        }
+    }
+
+    fn from_records<'a>(
+        records: impl Iterator<Item = &'a RecordNames>,
+        listing: &[String],
+    ) -> Result<Self, String> {
+        let unreachable = |problem: &str| {
+            format!(
+                "History could not be read ({problem}). It may hold an Undo that did not finish and still needs a name this would take, so nothing was changed. Check that the drive with your EmuWiz data is connected and try again."
+            )
+        };
+        if let Some(problem) = listing.first() {
+            return Err(unreachable(problem));
+        }
+        let mut names = Self::default();
+        for record in records {
+            match &record.fault {
+                Some(RecordFault::Unread(why)) => return Err(unreachable(why)),
+                Some(RecordFault::Damaged(why)) => names.damaged.push(why.clone()),
+                Some(RecordFault::Unchecked(name)) => names.unchecked.push(name.clone()),
+                None => (),
+            }
+            names.reserve(record.reserved.clone());
+        }
+        Ok(names)
     }
 
     /// Reads History once for this run. A damaged record is named in
@@ -2796,27 +2872,25 @@ impl ReservedNames {
     /// be read a moment later.
     pub fn read(journal_dir: &Path) -> Result<Self, String> {
         let listed = super::run_cache::journals(journal_dir);
-        let (journals, problems) = &*listed;
-        let mut names = Self::from_journals(journals);
-        for problem in problems {
-            if problem.contains(DAMAGED_RECORD) {
-                names.damaged.push(problem.clone());
-            } else {
-                return Err(format!(
-                    "History could not be read ({problem}). It may hold an Undo that did not finish and still needs a name this would take, so nothing was changed. Check that the drive with your EmuWiz data is connected and try again."
-                ));
-            }
+        if listed.1.is_empty() {
+            return Ok(Self::from_journals(&listed.0));
         }
-        Ok(names)
+        // Something is wrong with a record: read once more, by kind.
+        let (files, problems) = crate::dat::rename_apply::journal::journal_files(journal_dir);
+        let records: Vec<_> = files.iter().map(|path| RecordNames::read(path)).collect();
+        Self::from_records(records.iter(), &problems)
     }
 
     /// As [`read`](Self::read), for Organise and folder moves, which refuse
     /// while any History record cannot be read.
     pub fn read_whole(journal_dir: &Path) -> Result<Self, String> {
-        let names = Self::read(journal_dir)?;
-        match names.damaged_notice() {
+        Self::read(journal_dir)?.whole()
+    }
+
+    fn whole(self) -> Result<Self, String> {
+        match self.damaged_notice() {
             Some(notice) => Err(format!("{notice} Nothing was moved.")),
-            None => Ok(names),
+            None => Ok(self),
         }
     }
 
@@ -2865,14 +2939,98 @@ impl ReservedNames {
 
     /// One sentence for the whole run when a History record is damaged.
     pub fn damaged_notice(&self) -> Option<String> {
-        let first = self.damaged.first()?;
-        let more = match self.damaged.len() {
-            1 => String::new(),
-            n => format!(" and {} more", n - 1),
+        let named = |records: &[String]| {
+            let first = records.first()?;
+            Some(match records.len() {
+                1 => first.clone(),
+                n => format!("{first} and {} more", n - 1),
+            })
         };
-        Some(format!(
-            "A History record could not be read ({first}{more}). If it is an Undo that did not finish, a name it needs is not protected in this run. Open History to see it."
-        ))
+        let damaged = named(&self.damaged).map(|which| {
+            format!(
+                "A History record could not be read ({which}). If it is an Undo that did not finish, a name it needs is not protected in this run. Open History to see it."
+            )
+        });
+        let unchecked = named(&self.unchecked).map(|which| {
+            format!(
+                "A History record names a folder that is somewhere else now ({which}). Names its Undo needs are protected only at the place it names. Open History to see it."
+            )
+        });
+        match (damaged, unchecked) {
+            (Some(damaged), Some(unchecked)) => Some(format!("{damaged} {unchecked}")),
+            (damaged, unchecked) => damaged.or(unchecked),
+        }
+    }
+}
+
+/// When a file or folder last changed, and its size.
+type Stamp = Option<(std::time::SystemTime, u64)>;
+
+fn stamp_of(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// [`ReservedNames`] for a run that writes: History is looked at again when
+/// its folder changed (an Undo may start meanwhile), and then only the
+/// records that changed are read. The run's own record is left out: it
+/// changes with every step and reserves nothing for itself.
+#[derive(Debug)]
+pub struct ReservedWatch {
+    dir: PathBuf,
+    own: Option<PathBuf>,
+    whole: bool,
+    folder: Option<Stamp>,
+    records: std::collections::BTreeMap<PathBuf, (Stamp, RecordNames)>,
+    names: Result<ReservedNames, String>,
+}
+
+impl ReservedWatch {
+    /// `whole`: any record with a problem refuses, as
+    /// [`ReservedNames::read_whole`].
+    pub fn open(journal_dir: &Path, own_id: &str, whole: bool) -> Result<Self, String> {
+        let mut watch = Self {
+            dir: journal_dir.to_path_buf(),
+            own: crate::dat::rename_apply::journal_path(journal_dir, own_id),
+            whole,
+            folder: None,
+            records: std::collections::BTreeMap::new(),
+            names: Ok(ReservedNames::default()),
+        };
+        watch.current()?;
+        Ok(watch)
+    }
+
+    /// The names reserved now.
+    pub fn current(&mut self) -> Result<&ReservedNames, String> {
+        // Taken before reading: a change during it is seen next time.
+        let folder = stamp_of(&self.dir);
+        if self.names.is_err() || self.folder != Some(folder) {
+            let (files, problems) = crate::dat::rename_apply::journal::journal_files(&self.dir);
+            let mut before = std::mem::take(&mut self.records);
+            for path in files {
+                if self.own.as_ref() == Some(&path) {
+                    continue;
+                }
+                let stamp = stamp_of(&path);
+                let known = before.remove(&path).filter(|(was, names)| {
+                    stamp.is_some()
+                        && *was == stamp
+                        && !matches!(names.fault, Some(RecordFault::Unread(_)))
+                });
+                let names = known.map_or_else(|| RecordNames::read(&path), |(_, names)| names);
+                self.records.insert(path, (stamp, names));
+            }
+            let records = self.records.values().map(|(_, names)| names);
+            let names = ReservedNames::from_records(records, &problems);
+            self.names = if self.whole {
+                names.and_then(ReservedNames::whole)
+            } else {
+                names
+            };
+            self.folder = Some(folder);
+        }
+        self.names.as_ref().map_err(Clone::clone)
     }
 }
 

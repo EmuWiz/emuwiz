@@ -211,7 +211,7 @@ pub(super) fn unfinished_renames(catalogue: &Path, ours: &[PathBuf]) -> Result<(
             .find(|(old, now)| overlaps(old) || overlaps(now))
         {
             return Err(format!(
-                "an earlier Undo still needs {} (History: {}); nothing was removed. In History, undo this move first, then finish that Undo",
+                "an earlier Undo still needs {} (History: {}); nothing was removed. Finish that Undo first in History. If it cannot finish because the game was moved since, undo the move first; if the move can no longer be undone, the originals stay kept",
                 old.display(),
                 t.transaction_id
             ));

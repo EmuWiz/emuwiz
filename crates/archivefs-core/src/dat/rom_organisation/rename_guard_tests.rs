@@ -1706,6 +1706,18 @@ pub(crate) fn unfinished_undo(
     undo
 }
 
+/// Leaves `undo` as a crash in the middle of it does.
+pub(crate) fn cut_off_undo(journal: &Path, undo: &mut crate::dat::rename_apply::RenameTransaction) {
+    use crate::dat::rename_apply::model::EntryState;
+    undo.state = TransactionState::RollingBack;
+    for entry in &mut undo.entries {
+        if entry.state != EntryState::RolledBack {
+            entry.state = EntryState::RollingBack;
+        }
+    }
+    crate::dat::rename_apply::journal::write_journal(journal, undo).unwrap();
+}
+
 pub(crate) fn finish_undo(journal: &Path, undo: &mut crate::dat::rename_apply::RenameTransaction) {
     use crate::dat::rename_apply::model::EntryState;
     for entry in &mut undo.entries {
@@ -1720,8 +1732,8 @@ pub(crate) fn finish_undo(journal: &Path, undo: &mut crate::dat::rename_apply::R
 /// other games are renamed; and that Undo is never refused itself.
 #[test]
 fn bulk_rename_holds_the_game_that_would_take_a_name_an_unfinished_undo_needs() {
-    use super::game_rename::{ReservedNames, undo_rename_by_id};
-    use super::rename_guard::{block_reserved_names, games_on_reserved_names, reserved_names_gate};
+    use super::game_rename::{ReservedWatch, undo_rename_by_id};
+    use super::rename_guard::{block_reserved_names, reserved_names_gate};
     use crate::dat::rename_apply::model::EntryState;
     let mut lib = Lib::new();
     let held = lib.game("nes", "Quest.nes", "nes");
@@ -1749,11 +1761,11 @@ fn bulk_rename_holds_the_game_that_would_take_a_name_an_unfinished_undo_needs() 
 
     // The older preview applied now: held back with the reason, not done.
     let mut transaction = build_organisation_transaction(&plan, &approved, 1).unwrap();
-    let reserved = ReservedNames::read(&lib.journal()).unwrap();
-    let on_reserved = games_on_reserved_names(&transaction.entries, &reserved).unwrap();
+    let watch = ReservedWatch::open(&lib.journal(), &transaction.transaction_id, false).unwrap();
     let outcome = {
         let _hold = crate::dat::rename_apply::executor::HoldBack::enter(reserved_names_gate(
-            on_reserved,
+            watch,
+            &transaction.entries,
             None,
         ));
         apply_organisation_transaction(
@@ -1825,5 +1837,116 @@ fn a_disc_set_with_one_file_on_a_reserved_name_is_held_whole() {
             .all(|entry| entry.status == OrganisationStatus::Blocked),
         "{:?}",
         statuses(&plan)
+    );
+}
+
+/// An Undo cut off by a crash keeps its names, in the preview and at Apply.
+#[test]
+fn an_undo_cut_off_by_a_crash_keeps_the_names_it_needs() {
+    use super::game_rename::ReservedNames;
+    let mut lib = Lib::new();
+    let taker = lib.game("nes", "loose.nes", "nes");
+    let old = lib.root.join("nes/Quest.nes");
+    let now = lib.root.join("nes/Renamed.nes");
+    let mut undo = unfinished_undo(&lib.journal(), &old, &now);
+    cut_off_undo(&lib.journal(), &mut undo);
+    let mut plan = lib.plan(OrganisationMode::RenameInPlace, &[(&taker, "Quest.nes")]);
+    super::rename_guard::block_reserved_names(&mut plan, &lib.journal()).unwrap();
+    assert_eq!(statuses(&plan)["loose.nes"].0, OrganisationStatus::Blocked);
+    // A file it already put back keeps nothing reserved.
+    std::fs::write(&old, b"back").unwrap();
+    let names = ReservedNames::read(&lib.journal()).unwrap();
+    assert!(names.conflict(&taker, &old).is_none());
+}
+
+/// A record with bytes that are not text, and one whose folder moved away
+/// with a link left in its place, are named; neither stops every rename, and
+/// the names in the second still count. A record that cannot be opened does.
+#[cfg(unix)]
+#[test]
+fn a_lasting_problem_in_one_history_record_does_not_stop_every_rename() {
+    use super::game_rename::ReservedNames;
+    use crate::dat::rename_apply::model::EntryState;
+    let lib = Lib::new();
+    std::fs::create_dir_all(lib.journal()).unwrap();
+    let bytes = lib.journal().join("aa-not-text.json");
+    std::fs::write(&bytes, [0xff, 0xfe, 0x00]).unwrap();
+    let read = ReservedNames::read(&lib.journal()).unwrap();
+    assert!(read.damaged_notice().unwrap().contains("aa-not-text.json"));
+    std::fs::remove_file(&bytes).unwrap();
+
+    let here = lib.root.join("here");
+    std::fs::create_dir_all(&here).unwrap();
+    let old = here.join("Quest.nes");
+    let mut undo = unfinished_undo(&lib.journal(), &old, &here.join("Renamed.nes"));
+    for entry in &mut undo.entries {
+        if entry.source_path == old {
+            entry.state = EntryState::Applied;
+        }
+    }
+    crate::dat::rename_apply::journal::write_journal(&lib.journal(), &undo).unwrap();
+    assert_eq!(
+        ReservedNames::read(&lib.journal())
+            .unwrap()
+            .damaged_notice(),
+        None
+    );
+    std::fs::rename(&here, lib.root.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(lib.root.join("elsewhere"), &here).unwrap();
+    let read = ReservedNames::read(&lib.journal()).unwrap();
+    assert!(read.damaged_notice().unwrap().contains("somewhere else"));
+    assert!(
+        read.conflict(&lib.root.join("nes/loose.nes"), &old)
+            .is_some()
+    );
+    // Organise stays strict.
+    assert!(ReservedNames::read_whole(&lib.journal()).is_err());
+
+    std::fs::create_dir(lib.journal().join("zz-no-answer.json")).unwrap();
+    assert!(ReservedNames::read(&lib.journal()).is_err());
+}
+
+/// An Undo that starts during a long run counts from the next game on; a
+/// game already begun is not split, and a disc set waits whole, by name.
+#[test]
+fn an_undo_that_starts_during_a_run_holds_the_games_still_to_come() {
+    use super::game_rename::ReservedWatch;
+    let mut lib = Lib::new();
+    let games =
+        ["One", "Two", "Disc"].map(|name| lib.game("nes", &format!("{name} loose.nes"), "nes"));
+    let new = ["One", "Two", "Disc"].map(|name| lib.root.join(format!("nes/{name}.nes")));
+    let undo = unfinished_undo(&lib.journal(), &new[0], &lib.root.join("nes/x.nes"));
+    let mut entry = undo.entries[0].clone();
+    entry.unknown.clear();
+    let mut entries: Vec<_> = games
+        .iter()
+        .zip(&new)
+        .map(|(from, to)| {
+            entry.source_path = from.clone();
+            entry.destination_path = to.clone();
+            entry.clone()
+        })
+        .collect();
+    entries[2].unknown.insert(
+        crate::database::organisation_paths::DISC_SET_KEY.into(),
+        serde_json::json!({ "lead": games[2] }),
+    );
+    finish_undo(&lib.journal(), &mut undo.clone());
+    let watch = ReservedWatch::open(&lib.journal(), "this-run", false).unwrap();
+    let mut gate = super::rename_guard::reserved_names_gate(watch, &entries, None);
+    assert_eq!(gate(&entries[0]), None);
+    for name in &new {
+        unfinished_undo(&lib.journal(), name, &lib.root.join("nes/x.nes"));
+    }
+    assert_eq!(gate(&entries[0]), None, "a game already begun goes on");
+    assert!(
+        gate(&entries[1])
+            .unwrap()
+            .contains("Two.nes is the old name")
+    );
+    assert!(
+        gate(&entries[2])
+            .unwrap()
+            .contains("the disc set Disc loose.nes")
     );
 }

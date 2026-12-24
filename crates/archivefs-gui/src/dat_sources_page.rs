@@ -76,7 +76,7 @@ use archivefs_core::dat::rename_plan::{
     PortabilityAssessment, PortabilityTarget, ProposalState, RenamePlan, RenamePlanContext,
     ReviewDecision, assess_component, build_rename_plan,
 };
-use archivefs_core::dat::rom_organisation::{game_rename::ReservedNames, rename_guard};
+use archivefs_core::dat::rom_organisation::{game_rename::ReservedWatch, rename_guard};
 use archivefs_core::dat::sources::audit_run::{
     CombinedDatAuditRequest, CombinedDatAuditSource, DatAuditOutcome, DatAuditProgress,
     DatAuditRequest, run_combined_dat_audit_with_targets, run_dat_audit_with_targets,
@@ -5905,18 +5905,16 @@ impl DatSourcesPageState {
         std::thread::spawn(move || {
             // Read fresh, directly before the writes: a game that would take
             // a name an unfinished Undo still needs is held back.
-            let held = ReservedNames::read(&journal_dir).and_then(|reserved| {
-                rename_guard::games_on_reserved_names(&transaction.entries, &reserved)
-            });
-            let held = match held {
-                Ok(held) => held,
+            let watch = match ReservedWatch::open(&journal_dir, &transaction.transaction_id, false)
+            {
+                Ok(watch) => watch,
                 Err(why) => {
                     let _ = apply_sender.send(ApplyJobMessage::Failed(why));
                     return;
                 }
             };
             let _hold_back = archivefs_core::dat::rename_apply::executor::HoldBack::enter(
-                rename_guard::reserved_names_gate(held, None),
+                rename_guard::reserved_names_gate(watch, &transaction.entries, None),
             );
             let result = apply_transaction(&mut ApplyExecution {
                 transaction: &mut transaction,
@@ -17340,7 +17338,7 @@ fn show_rename_plan_section(
             let title = if plan.not_produced() {
                 "Plan not produced"
             } else {
-                "A History record could not be read"
+                "A History record needs a look"
             };
             widgets::banner(ui, title, error, widgets::StatusTone::Warning);
         }

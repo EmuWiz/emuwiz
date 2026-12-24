@@ -2337,6 +2337,50 @@ fn a_move_does_not_take_a_name_an_unfinished_undo_needs() {
     );
 }
 
+/// A damaged History record does not stop a move, but the preview says it;
+/// an Undo that starts after the first check still keeps its name.
+#[test]
+fn a_move_names_a_damaged_record_and_asks_again_before_the_rename() {
+    use crate::dat::rom_organisation::rename_guard_tests::unfinished_undo;
+    let fx = Fx::new(false);
+    let history = history_of(&fx);
+    std::fs::create_dir_all(&history).unwrap();
+    std::fs::write(history.join("zz-damaged.json"), b"{ not a journal").unwrap();
+    let preview = fx.preview(&fx.source, &fx.dest_dir);
+    let (plan, digest) = (preview.plan.unwrap(), preview.digest.unwrap());
+    assert!(
+        preview
+            .effects
+            .iter()
+            .any(|line| line.contains("could not be read")),
+        "{:?}",
+        preview.effects
+    );
+    let step = plan
+        .steps
+        .iter()
+        .position(|step| matches!(step, Step::Rename { to, .. } if *to == plan.destination_path))
+        .unwrap();
+    let (wanted, now) = (
+        plan.destination_path.clone(),
+        fx.root_b.join("nes/Renamed.nes"),
+    );
+    let mut ctx = fx.ctx();
+    ctx.fault = Some(FaultPlan::tracing().with_hook(
+        Point::Step {
+            step,
+            at: "before_rename",
+        },
+        move || {
+            unfinished_undo(&history, &wanted, &now);
+        },
+    ));
+    let state = apply(&ctx, &plan, &digest);
+    assert!(!matches!(state, Ok(TxnState::Complete)), "{state:?}");
+    assert!(!exists(&plan.destination_path));
+    assert_eq!(read(&fx.source).as_ref(), Some(&fx.content));
+}
+
 /// The kept originals of a move are not removed for good while an Undo that
 /// held this game back still needs it; other games' Undos do not matter, and
 /// it ends with that Undo.

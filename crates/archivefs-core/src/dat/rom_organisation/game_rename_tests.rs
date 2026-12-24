@@ -5637,8 +5637,10 @@ fn a_held_games_old_name_is_reserved_until_it_is_renamed_back_by_hand() {
 /// never refused and ends the reservation.
 #[test]
 fn a_held_game_keeps_its_old_name_on_every_route_until_its_undo_finishes() {
-    use super::game_rename::{ReservedNames, TEST_LIVE_LOCATIONS, names_an_undo_needs};
-    use super::rename_guard::{games_on_reserved_names, reserved_names_gate};
+    use super::game_rename::{
+        ReservedNames, ReservedWatch, TEST_LIVE_LOCATIONS, names_an_undo_needs,
+    };
+    use super::rename_guard::reserved_names_gate;
     let (lib, games, previews) = three_games();
     let refs: Vec<_> = previews.iter().collect();
     let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
@@ -5686,9 +5688,11 @@ fn a_held_game_keeps_its_old_name_on_every_route_until_its_undo_finishes() {
     let mut other = c_entry.clone();
     other.source_path = games[0].0.clone();
     other.destination_path = lib.root.join("nes/A free.nes");
-    let held = games_on_reserved_names(&[c_entry.clone(), other.clone()], &reserved).unwrap();
-    assert_eq!(held.keys().collect::<Vec<_>>(), vec![&games[2].0]);
-    let mut gate = reserved_names_gate(held, Some(Box::new(|_| Some("next gate".into()))));
+    let mut gate = reserved_names_gate(
+        ReservedWatch::open(&lib.journal(), "this-run", false).unwrap(),
+        &[c_entry.clone(), other.clone()],
+        Some(Box::new(|_| Some("next gate".into()))),
+    );
     assert!(gate(&c_entry).unwrap().contains("B.nes is the old name"));
     assert_eq!(gate(&other).as_deref(), Some("next gate"));
 

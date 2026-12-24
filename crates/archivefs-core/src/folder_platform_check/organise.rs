@@ -617,16 +617,18 @@ pub fn apply(
     // name an Undo that did not finish still needs is held back with the
     // reason; the rest go on. Organise stays strict: History it cannot read
     // completely refuses (checked above as well).
-    let reserved =
-        crate::dat::rom_organisation::game_rename::ReservedNames::read_whole(journal_dir)
-            .map_err(|e| (ApplyError::Journal(e), None))?;
-    let held = crate::dat::rom_organisation::rename_guard::games_on_reserved_names(
-        &transaction.entries,
-        &reserved,
+    let watch = crate::dat::rom_organisation::game_rename::ReservedWatch::open(
+        journal_dir,
+        &transaction.transaction_id,
+        true,
     )
     .map_err(|e| (ApplyError::Journal(e), None))?;
     let _hold_back = crate::dat::rename_apply::executor::HoldBack::enter(
-        crate::dat::rom_organisation::rename_guard::reserved_names_gate(held, None),
+        crate::dat::rom_organisation::rename_guard::reserved_names_gate(
+            watch,
+            &transaction.entries,
+            None,
+        ),
     );
     std::fs::create_dir_all(journal_dir).map_err(|e| (ApplyError::Journal(e.to_string()), None))?;
     let trusted =

@@ -137,8 +137,9 @@ fn plan_with(
                 )
             })
             .collect();
-        if let Err(why) = refuse_reserved_names(&plan.catalogue, &moves) {
-            preview.blockers.push(why);
+        match refuse_reserved_names(&plan.catalogue, &moves) {
+            Ok(notice) => preview.effects.extend(notice),
+            Err(why) => preview.blockers.push(why),
         }
     }
     match built {
@@ -708,11 +709,12 @@ pub(crate) fn saved_progress_is_current(db: &Database, plan: &Plan) -> Result<()
 
 /// Refuses when one of `moves` would take a name an Undo that did not
 /// finish still needs (History beside `catalogue`). A damaged History
-/// record does not stop a move; History that cannot be reached does.
+/// record does not stop a move (its notice is returned, for the preview);
+/// History that cannot be reached does.
 pub(crate) fn refuse_reserved_names(
     catalogue: &Path,
     moves: &[(PathBuf, PathBuf)],
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let Some(profile) = catalogue.parent() else {
         return Err("the catalogue has no folder".into());
     };
@@ -723,7 +725,7 @@ pub(crate) fn refuse_reserved_names(
             return Err(format!("{why} Nothing was moved."));
         }
     }
-    Ok(())
+    Ok(reserved.damaged_notice())
 }
 
 fn build(
