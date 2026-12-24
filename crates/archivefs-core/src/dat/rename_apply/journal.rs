@@ -446,6 +446,123 @@ pub fn read_journal(path: &Path) -> Result<RenameTransaction, ArchiveFsError> {
     Ok(transaction)
 }
 
+/// Said when a folder a journal names did not answer in time during a read
+/// for display: that journal is held back, never passed.
+pub const DRIVE_DID_NOT_ANSWER: &str = "the drive holding a folder of this rename did not answer";
+
+/// Whether a journal could not be read only because a drive it names did not
+/// answer (shown as unavailable, never as damaged; looked at again later).
+pub fn drive_did_not_answer(detail: &str) -> bool {
+    detail.contains(DRIVE_DID_NOT_ANSWER)
+}
+
+/// Reads for DISPLAY ONLY (History lists, the Library start): within a
+/// [`DisplayRead`], each folder's containment answer is looked up once and
+/// every look is bounded by the shared path gate. Outside one (every path that
+/// writes: Undo, Try again, Recovery, repair), each folder is looked at afresh
+/// directly, exactly as before.
+pub mod display_read {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    type Answer = Option<Result<PathBuf, std::io::ErrorKind>>;
+
+    struct Scope {
+        gate: crate::bounded_paths::PathGate,
+        answers: HashMap<PathBuf, Answer>,
+        /// No folder is looked at at all: only the journals' own records.
+        records_only: bool,
+    }
+
+    thread_local! {
+        static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
+    }
+
+    /// While held on this thread, journal reads are reads for display. The
+    /// answers are thrown away when it is dropped, so the next read (after a
+    /// drive is mounted again, say) looks again.
+    pub struct DisplayRead {
+        outer: bool,
+    }
+
+    impl DisplayRead {
+        /// Folders are looked at, once each, bounded.
+        pub fn begin() -> Self {
+            Self::open(false)
+        }
+
+        /// No folder is looked at: what the journals record, unchecked. Only
+        /// for [`crate::catalogue_supersession::RecordedRenames`].
+        pub(crate) fn records_only() -> Self {
+            Self::open(true)
+        }
+
+        fn open(records_only: bool) -> Self {
+            Self::open_with(crate::bounded_paths::PathGate::new(), records_only)
+        }
+
+        /// [`DisplayRead::begin`] with this gate (its own mount table), for
+        /// tests of storage that does not answer.
+        #[cfg(test)]
+        pub(crate) fn begin_with(gate: crate::bounded_paths::PathGate) -> Self {
+            Self::open_with(gate, false)
+        }
+
+        fn open_with(gate: crate::bounded_paths::PathGate, records_only: bool) -> Self {
+            let outer = SCOPE.with(|scope| {
+                let mut scope = scope.borrow_mut();
+                if scope.is_some() {
+                    return false;
+                }
+                *scope = Some(Scope {
+                    gate,
+                    answers: HashMap::new(),
+                    records_only,
+                });
+                true
+            });
+            Self { outer }
+        }
+
+        /// How many folders were looked at (each once) in this read.
+        pub fn folders_looked_at(&self) -> usize {
+            SCOPE.with(|scope| scope.borrow().as_ref().map_or(0, |s| s.answers.len()))
+        }
+    }
+
+    impl Drop for DisplayRead {
+        fn drop(&mut self) {
+            if self.outer {
+                SCOPE.with(|scope| scope.borrow_mut().take());
+            }
+        }
+    }
+
+    /// `path` canonicalized: `None` when, in a display read, it did not
+    /// answer in time. Outside a display read it is always asked directly.
+    pub(super) fn canonical(path: &Path) -> Answer {
+        SCOPE.with(|scope| {
+            let mut scope = scope.borrow_mut();
+            let Some(scope) = scope.as_mut() else {
+                return Some(std::fs::canonicalize(path).map_err(|error| error.kind()));
+            };
+            if scope.records_only {
+                return Some(Ok(path.to_path_buf()));
+            }
+            if let Some(answer) = scope.answers.get(path) {
+                return answer.clone();
+            }
+            let owned = path.to_path_buf();
+            let answer = scope.gate.ask(path, move || {
+                std::fs::canonicalize(owned).map_err(|e| e.kind())
+            });
+            scope.answers.insert(path.to_path_buf(), answer.clone());
+            answer
+        })
+    }
+}
+
 pub(super) fn verify_applied_containment(
     transaction: &RenameTransaction,
 ) -> Result<(), ArchiveFsError> {
@@ -467,12 +584,23 @@ pub(super) fn verify_applied_containment(
             .into_iter()
             .flatten()
             {
-                if path.is_absolute() && std::fs::canonicalize(path).is_ok_and(|real| real != path)
-                {
-                    return Err(ArchiveFsError::Config(format!(
-                        "journal records historical Applied but {} is redirected; current containment is unverified; preserve journal and review recovery",
-                        path.display()
-                    )));
+                if !path.is_absolute() {
+                    continue;
+                }
+                match display_read::canonical(path) {
+                    Some(Ok(real)) if real != path => {
+                        return Err(ArchiveFsError::Config(format!(
+                            "journal records historical Applied but {} is redirected; current containment is unverified; preserve journal and review recovery",
+                            path.display()
+                        )));
+                    }
+                    Some(_) => {}
+                    None => {
+                        return Err(ArchiveFsError::Config(format!(
+                            "{DRIVE_DID_NOT_ANSWER} ({}); current containment is unverified; Undo waits until it answers",
+                            path.display()
+                        )));
+                    }
                 }
             }
         }
