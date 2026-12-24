@@ -282,6 +282,13 @@ pub enum SaveRestoreRefusal {
     RollbackFailed,
     ReceiptWriteFailed,
     CrossFilesystemStaging,
+    /// Undo of a restore that a later restore of the same save has replaced
+    /// and that has not been undone: only the newest restore of a save can
+    /// be undone (owner 2026-12-24, stale Undo).
+    LaterRestoreStands,
+    /// The records of this save's restores could not all be read, so it
+    /// cannot be told whether this restore is still the newest one.
+    RestoreRecordsUnreadable,
 }
 
 impl std::fmt::Display for SaveRestoreRefusal {
@@ -333,6 +340,12 @@ impl std::fmt::Display for SaveRestoreRefusal {
             }
             Self::DestinationChanged => {
                 "the destination changed since preview; review the restore again"
+            }
+            Self::LaterRestoreStands => {
+                "a later restore of this save is still in place; undo that one first"
+            }
+            Self::RestoreRecordsUnreadable => {
+                "EmuWiz could not read every restore record of this save, so it cannot tell whether this is still the last restore"
             }
             Self::BackupFailed => "a verified backup could not be created",
             Self::StagingFailed => "the restore staging file could not be prepared",
@@ -1384,6 +1397,53 @@ pub fn list_single_file_restore_receipts(
     receipts
 }
 
+/// Stale Undo (owner 2026-12-24): read afresh from the receipts beside this
+/// one, a later restore of the same save that has not been undone means this
+/// restore is no longer the last one, so its Undo would skip that one.
+/// "Later" is the restore that published over this one: it started from the
+/// bytes this one wrote, at or after its time. Fails closed when the records
+/// cannot be read.
+fn refuse_unless_last_restore(receipt: &SaveRestoreReceipt) -> Result<(), SaveRestoreError> {
+    let unreadable = || SaveRestoreError::Refused(SaveRestoreRefusal::RestoreRecordsUnreadable);
+    let folder = receipt.receipt_path.parent().ok_or_else(unreadable)?;
+    let entries = fs::read_dir(folder).map_err(|_| unreadable())?;
+    for entry in entries {
+        let path = entry.map_err(|_| unreadable())?.path();
+        if path == receipt.receipt_path
+            || path.extension().is_none_or(|extension| extension != "json")
+        {
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            return Err(unreadable());
+        };
+        if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+            continue;
+        }
+        let bytes = fs::read(&path).map_err(|_| unreadable())?;
+        // Other records kept in this folder (not restore receipts) are not
+        // restores of this save.
+        let Ok(mut other) = serde_json::from_slice::<SaveRestoreReceipt>(&bytes) else {
+            continue;
+        };
+        if other.transaction_id == receipt.transaction_id
+            || other.target_binding.target_path != receipt.target_binding.target_path
+        {
+            continue;
+        }
+        other.receipt_path = path;
+        let later = other.applied_unix_seconds >= receipt.applied_unix_seconds
+            && other.pre_restore_target_sha256.as_deref()
+                == Some(receipt.post_restore_actual_sha256.as_str());
+        if later && !single_file_restore_undo_finished(&other) {
+            return Err(SaveRestoreError::Refused(
+                SaveRestoreRefusal::LaterRestoreStands,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Undo a completed generic single-file restore only while the destination
 /// still contains the bytes created by that transaction.
 pub fn undo_single_file_restore(
@@ -1504,6 +1564,9 @@ fn undo_single_file_restore_inner(
             SaveRestoreRefusal::DestinationChanged,
         ));
     }
+    // Before anything is written (the newer progress kept, the markers, the
+    // save): this restore must still be the last one of its save.
+    refuse_unless_last_restore(receipt)?;
     let target = &receipt.target_binding.target_path;
     if !safe_target_path(target)
         || target
@@ -2608,6 +2671,55 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), b"first");
         assert!(trusts(&both, b"first"), "what the Undo put back");
         assert!(!trusts(&both, b"second"), "an undone restore's bytes");
+    }
+
+    /// Stale Undo (owner 2026-12-24): the same backup restored twice leaves
+    /// the save holding the same bytes, so the checksum alone cannot tell the
+    /// first restore's Undo is late. It is refused while the later restore
+    /// stands, changes nothing, and works once that one is undone.
+    #[test]
+    fn a_late_undo_after_another_restore_of_the_same_save_is_refused() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("save.srm");
+        fs::write(&source, b"before").unwrap();
+        let snapshot = create_snapshot(&request(&source, &dir.path().join("snapshots"))).unwrap();
+        fs::write(&source, b"changed").unwrap();
+        let restore = |now: u64| {
+            let binding = SaveTargetBinding::from_snapshot(&snapshot);
+            let preflight = build_single_file_restore_preflight(
+                &snapshot,
+                &binding,
+                SaveQuiescenceRequirement::ConfirmedClosed,
+            );
+            let mut options = restore_options(dir.path());
+            options.now_unix_seconds = now;
+            apply_single_file_restore(&snapshot, &preflight, &options)
+                .unwrap()
+                .receipt
+        };
+        let first = restore(200);
+        let second = restore(300);
+        assert_eq!(
+            first.post_restore_actual_sha256,
+            second.post_restore_actual_sha256
+        );
+        let refused = undo_single_file_restore(&first, SaveQuiescenceRequirement::ConfirmedClosed)
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                SaveRestoreError::Refused(SaveRestoreRefusal::LaterRestoreStands)
+            ),
+            "{refused:?}"
+        );
+        assert!(refused.to_string().contains("later restore"), "{refused}");
+        assert_eq!(fs::read(&source).unwrap(), b"before", "nothing was changed");
+        assert!(!single_file_restore_undone(&first), "not even a marker");
+        // The later one first, then the earlier one.
+        undo_single_file_restore(&second, SaveQuiescenceRequirement::ConfirmedClosed).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"before");
+        undo_single_file_restore(&first, SaveQuiescenceRequirement::ConfirmedClosed).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"changed");
     }
 
     #[test]

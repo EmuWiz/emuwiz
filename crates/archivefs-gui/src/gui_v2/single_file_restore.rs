@@ -449,7 +449,8 @@ pub(super) fn run_with(job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
             }
         }
         Job::Undo { receipt, target } => {
-            let result = undo(&receipt, &target, observer);
+            let result = undo_is_for_this_save(&receipt, &target)
+                .and_then(|()| undo(&receipt, &target, observer));
             Outcome::Undone {
                 receipt,
                 target,
@@ -461,7 +462,8 @@ pub(super) fn run_with(job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
             target,
             dirs,
         } => {
-            let result = undo_keeping_newer(&receipt, &target, &dirs, observer);
+            let result = undo_is_for_this_save(&receipt, &target)
+                .and_then(|()| undo_keeping_newer(&receipt, &target, &dirs, observer));
             Outcome::UndoneKeepingNewer {
                 receipt,
                 target,
@@ -585,6 +587,29 @@ fn apply(
         refused_on_unwatchable(&error, &preview.target.location.path)
             .unwrap_or_else(|| format!("The save was not restored. {}", explain(&error)))
     })
+}
+
+/// Worker, directly before an Undo writes (stale Undo, owner 2026-12-24):
+/// the restore being undone must be one of exactly this save: the same file,
+/// the same kind of save and the same recorded game. A save state EmuWiz
+/// knows only by its file name records no game on either side, so its path
+/// and kind decide. That the restore is still the last one of the save, and
+/// that the save still holds what it wrote, the core checks next
+/// (`refuse_unless_last_restore` and the checksum check in
+/// `undo_single_file_restore_inner`).
+fn undo_is_for_this_save(
+    receipt: &SaveRestoreReceipt,
+    target: &SnapshotTarget,
+) -> Result<(), String> {
+    let binding = &receipt.target_binding;
+    let same = binding.target_path == target.location.path
+        && binding.artifact_type == target.location.artifact_type
+        && binding.game_identity == super::save_snapshots::recorded_identity(target);
+    if same {
+        Ok(())
+    } else {
+        Err("This Undo belongs to a restore of another save or another game, so it was not used. Nothing was changed.".into())
+    }
 }
 
 fn undo(
