@@ -86,6 +86,75 @@ pub struct SettingsWriteback {
     pub kept_dir: PathBuf,
     /// The game, in the words the person knows it by.
     pub game: String,
+    /// The override files RetroArch applies to THIS start (core, content
+    /// folder and game `.cfg`, and the matching remaps), also those that do not
+    /// exist yet: one the player saves during play lands on one of them. `None`
+    /// (a journal from an earlier build, a core not known): every override
+    /// under the configuration folder is looked at instead, which never writes
+    /// a wrong value but also keeps a setting out of the main file that only
+    /// another game overrides.
+    pub override_paths: Option<Vec<PathBuf>>,
+}
+
+/// The override files RetroArch applies to a start with this core (its
+/// library name) and content, from the settings the launch was given
+/// (`launched`): `<config folder>/<core>/<core|folder|game>.cfg` and
+/// `<remap folder>/<core>/<core|folder|game>.rmp`. A kind the launch's own
+/// settings switch off (`auto_overrides_enable`, `auto_remaps_enable`) is not
+/// applied, so it is not listed. `None` when the core is not known.
+#[must_use]
+pub fn override_paths_for(
+    real: &Path,
+    launched: &str,
+    core: &str,
+    content: &Path,
+    home: Option<&Path>,
+) -> Option<Vec<PathBuf>> {
+    let safe = |name: &str| !name.is_empty() && !name.contains('/') && name != "." && name != "..";
+    if !safe(core) {
+        return None;
+    }
+    let all = values(launched);
+    let get = |key: &str| {
+        all.iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| expanded(v, home))
+    };
+    let folder_of = |key: &str, fallback: PathBuf| match get(key) {
+        Some(v) if !v.is_empty() && v != "default" && Path::new(&v).is_absolute() => {
+            PathBuf::from(v)
+        }
+        _ => fallback,
+    };
+    let config_dir = folder_of("rgui_config_directory", real.parent()?.join("config"));
+    let remap_dir = folder_of("input_remapping_directory", config_dir.join("remaps"));
+    let off = |key: &str| get(key).is_some_and(|v| v == "false");
+    let names: Vec<String> = [
+        Some(core.to_string()),
+        content
+            .parent()
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned()),
+        content
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|n| safe(n))
+    .collect();
+    let mut paths = Vec::new();
+    if !off("auto_overrides_enable") {
+        for name in &names {
+            paths.push(config_dir.join(core).join(format!("{name}.cfg")));
+        }
+    }
+    if !off("auto_remaps_enable") {
+        for name in &names {
+            paths.push(remap_dir.join(core).join(format!("{name}.rmp")));
+        }
+    }
+    Some(paths)
 }
 
 /// A value with a leading `~/` (or a bare `~`) spelled out against `home`.
@@ -405,6 +474,13 @@ impl Overrides {
             keys: Vec::new(),
             unreadable: false,
         };
+        // This start's own files, when they are known.
+        if let Some(paths) = &w.override_paths {
+            for path in paths {
+                me.read_file(path);
+            }
+            return me;
+        }
         let mut dirs: Vec<PathBuf> = Vec::new();
         if let Some(parent) = w.real.parent() {
             dirs.push(parent.join("config"));
@@ -465,22 +541,39 @@ impl Overrides {
                 continue;
             }
             *seen += 1;
-            if *seen > Self::MAX_FILES || !meta.file_type().is_file() || meta.len() > Self::MAX_FILE
-            {
+            if *seen > Self::MAX_FILES {
                 self.unreadable = true;
                 continue;
             }
-            match fs::read(&path) {
-                Ok(bytes) => {
-                    for (k, v) in values(&String::from_utf8_lossy(&bytes)) {
-                        match self.keys.iter_mut().find(|(ok, _)| *ok == k) {
-                            Some(slot) => slot.1.push(v),
-                            None => self.keys.push((k, vec![v])),
-                        }
+            self.read_file(&path);
+        }
+    }
+
+    /// One override file: absent is fine (it may not exist), present but not
+    /// readable as a small plain file is "unreadable".
+    fn read_file(&mut self, path: &Path) {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                self.unreadable = true;
+                return;
+            }
+        };
+        if !meta.file_type().is_file() || meta.len() > Self::MAX_FILE {
+            self.unreadable = true;
+            return;
+        }
+        match fs::read(path) {
+            Ok(bytes) => {
+                for (k, v) in values(&String::from_utf8_lossy(&bytes)) {
+                    match self.keys.iter_mut().find(|(ok, _)| *ok == k) {
+                        Some(slot) => slot.1.push(v),
+                        None => self.keys.push((k, vec![v])),
                     }
                 }
-                Err(_) => self.unreadable = true,
             }
+            Err(_) => self.unreadable = true,
         }
     }
 

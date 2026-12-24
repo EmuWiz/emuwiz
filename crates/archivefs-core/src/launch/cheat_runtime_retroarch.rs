@@ -944,6 +944,7 @@ pub fn launch_prepared_command(
     }
     .map_err(RetroArchCheatLaunchError::Sandbox)?;
     let seed_path = facts.real_config_path.clone();
+    let core_library_name = facts.core_library_name.clone();
     let planner_request = CheatLaunchRequest {
         launch_id: launch_id.to_string(),
         target: CheatLaunchTarget {
@@ -1050,31 +1051,45 @@ pub fn launch_prepared_command(
         }
     }
     let writeback = match (&seed_path, &seed_text, &plan.retroarch) {
-        (Some(real), Some(seed), Some(settings)) if saves_on_exit => crate::app_dirs::data_dir()
-            .ok()
-            .map(|data| settings_writeback::SettingsWriteback {
-                copy: settings.base_config_path.clone(),
-                real: real.clone(),
-                launched: compose_base_config(Some(seed), &settings.base_config_contents).0,
-                real_sha256: settings_writeback::sha256(seed.as_bytes()),
-                owned: settings
-                    .base_config_contents
-                    .lines()
-                    .filter_map(config_key)
-                    .chain(style.iter().flat_map(|_| STYLE_OWNED_KEYS.iter().copied()))
-                    .map(str::to_string)
-                    .collect(),
-                launch_root: launch_root.clone(),
-                backup_dir: data.join("retroarch-settings-backups"),
-                home: std::env::var_os("HOME")
+        (Some(real), Some(seed), Some(settings)) if saves_on_exit => {
+            crate::app_dirs::data_dir().ok().map(|data| {
+                let launched = compose_base_config(Some(seed), &settings.base_config_contents).0;
+                let home = std::env::var_os("HOME")
                     .map(PathBuf::from)
-                    .filter(|home| home.is_absolute()),
-                kept_dir: data.join(settings_writeback::kept_aside::KEPT_DIR),
-                game: request
-                    .selected_content_path
-                    .file_stem()
-                    .map_or_else(|| "this game".into(), |n| n.to_string_lossy().into_owned()),
-            }),
+                    .filter(|home| home.is_absolute());
+                let override_paths = settings_writeback::override_paths_for(
+                    real,
+                    &launched,
+                    &core_library_name,
+                    &request.selected_content_path,
+                    home.as_deref(),
+                );
+                settings_writeback::SettingsWriteback {
+                    override_paths,
+                    copy: settings.base_config_path.clone(),
+                    real: real.clone(),
+                    launched,
+                    real_sha256: settings_writeback::sha256(seed.as_bytes()),
+                    owned: settings
+                        .base_config_contents
+                        .lines()
+                        .filter_map(config_key)
+                        .chain(style.iter().flat_map(|_| STYLE_OWNED_KEYS.iter().copied()))
+                        .map(str::to_string)
+                        .collect(),
+                    launch_root: launch_root.clone(),
+                    backup_dir: data.join("retroarch-settings-backups"),
+                    home: std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .filter(|home| home.is_absolute()),
+                    kept_dir: data.join(settings_writeback::kept_aside::KEPT_DIR),
+                    game: request
+                        .selected_content_path
+                        .file_stem()
+                        .map_or_else(|| "this game".into(), |n| n.to_string_lossy().into_owned()),
+                }
+            })
+        }
         _ => None,
     };
     let runtime = retroarch_runtime_plan(&plan, &launch_root, seed_text.as_deref())

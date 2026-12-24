@@ -32,6 +32,7 @@ config_save_on_exit = \"true\"\n"
             home: Some(d.path().join("home")),
             kept_dir: d.path().join("kept"),
             game: "Contra (USA)".into(),
+            override_paths: None,
         },
         _d: d,
     }
@@ -690,4 +691,131 @@ fn an_unreadable_override_stops_additions_and_is_said() {
     assert!(left.override_unreadable);
     assert!(!fs::read_to_string(&c.w.real).unwrap().contains("fps_show"));
     assert!(r.words().contains("override"), "{}", r.words());
+}
+
+/// This start's own override files (this core, folder and game).
+fn this_start(c: &Case) -> SettingsWriteback {
+    SettingsWriteback {
+        override_paths: override_paths_for(
+            &c.w.real,
+            &c.w.launched,
+            "Core",
+            Path::new("/games/Folder Name/This Game (World).zip"),
+            None,
+        ),
+        ..c.w.clone()
+    }
+}
+
+/// Another game's override lists the setting; the player changes it here:
+/// it IS saved. This game's override lists it: it is not, and said by name.
+#[test]
+fn only_this_starts_overrides_keep_a_setting_out_of_the_main_file() {
+    let c = case();
+    override_file(
+        &c,
+        "Core",
+        "Other Game (World).cfg",
+        "audio_volume = \"-12.000000\"\n",
+    );
+    let w = this_start(&c);
+    assert_eq!(
+        w.override_paths.as_ref().map(Vec::len),
+        Some(6),
+        "core, folder and game, for settings and for remaps"
+    );
+    played(&c, &[("audio_volume", "-3.000000")]);
+    let r = write_back(&w);
+    assert!(
+        matches!(&r, Writeback::Saved { keys, .. } if keys == &["audio_volume"]),
+        "{r:?}"
+    );
+    // The same, with this game's own override listing it.
+    let c = case();
+    override_file(
+        &c,
+        "Core",
+        "This Game (World).cfg",
+        "audio_volume = \"-12.000000\"\n",
+    );
+    let w = this_start(&c);
+    played(&c, &[("audio_volume", "-3.000000")]);
+    let r = write_back(&w);
+    let Writeback::Partly { left, .. } = &r else {
+        panic!("{r:?}");
+    };
+    assert_eq!(left.overridden, &["audio_volume"]);
+    assert_eq!(fs::read_to_string(&w.real).unwrap(), REAL);
+}
+
+/// The player saves a new override from RetroArch's menu during play: the
+/// file did not exist at launch, and is at one of this start's paths.
+#[test]
+fn an_override_created_during_play_is_found() {
+    let c = case();
+    let w = this_start(&c);
+    played(
+        &c,
+        &[("video_font_size", "61.000000"), ("fps_show", "true")],
+    );
+    override_file(
+        &c,
+        "Core",
+        "This Game (World).cfg",
+        "video_font_size = \"61.000000\"\n",
+    );
+    let r = write_back(&w);
+    assert!(
+        matches!(&r, Writeback::Saved { keys, .. } if keys == &["fps_show"]),
+        "{r:?}"
+    );
+    assert!(
+        !fs::read_to_string(&w.real)
+            .unwrap()
+            .contains("video_font_size")
+    );
+}
+
+/// A kind the launch switches off is not applied, so it is not looked at.
+#[test]
+fn overrides_the_launch_switches_off_are_not_looked_at() {
+    let c = case();
+    let launched = format!("{}auto_overrides_enable = \"false\"\n", c.w.launched);
+    let paths = override_paths_for(
+        &c.w.real,
+        &launched,
+        "Core",
+        Path::new("/games/F/G.zip"),
+        None,
+    )
+    .unwrap();
+    assert!(
+        paths.iter().all(|p| p.extension().unwrap() == "rmp"),
+        "{paths:?}"
+    );
+    assert!(override_paths_for(&c.w.real, "", "", Path::new("/g/G.zip"), None).is_none());
+}
+
+/// A journal from an earlier build has no list: every override is looked at
+/// (the careful rule), and it still reads.
+#[test]
+fn a_journal_without_override_paths_falls_back_to_every_override() {
+    let part = r#"{"game":"G","copy":"/c","real":"/r","owned":[],"launch_root":"/l",
+        "backup_dir":"/b","kept_dir":"/k","home":null,"boot_id":null,"launched_at_ms":null,
+        "program":null,"state":"waiting"}"#;
+    let parsed: pending::SettingsWaiting = serde_json::from_str(part).unwrap();
+    assert_eq!(parsed.override_paths, None);
+    let c = case();
+    override_file(
+        &c,
+        "Core",
+        "Other Game (World).cfg",
+        "audio_volume = \"-12.000000\"\n",
+    );
+    played(&c, &[("audio_volume", "-3.000000")]);
+    let r = write_back(&c.w);
+    assert!(
+        matches!(&r, Writeback::Partly { left, .. } if left.overridden == ["audio_volume"]),
+        "{r:?}"
+    );
 }

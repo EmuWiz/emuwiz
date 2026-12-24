@@ -471,6 +471,9 @@ fn prepare_copy(
                 .unwrap_or(backup_dir)
                 .join(settings_writeback::kept_aside::KEPT_DIR),
             game: "this game".into(),
+            // The core and content are not known here: every override under
+            // the configuration folder is looked at.
+            override_paths: None,
         },
         scratch_dir,
         recorded: false,

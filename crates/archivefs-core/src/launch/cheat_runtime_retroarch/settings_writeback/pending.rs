@@ -89,6 +89,12 @@ pub struct SettingsWaiting {
     pub reason: Option<String>,
     #[serde(default)]
     pub kept_file: Option<PathBuf>,
+    /// The override files this start applies (see
+    /// [`SettingsWriteback::override_paths`]); a journal from an earlier build
+    /// has none, and every override is looked at then. dev.10.5 has no
+    /// settings journal at all and ignores this part of a marker.
+    #[serde(default)]
+    pub override_paths: Option<Vec<PathBuf>>,
 }
 
 impl SettingsWaiting {
@@ -148,6 +154,7 @@ fn part_for(
         handed_over: false,
         reason: None,
         kept_file: None,
+        override_paths: w.override_paths.clone(),
     }
 }
 
@@ -754,6 +761,7 @@ pub(crate) fn resume_with(
             home: part.home.clone(),
             kept_dir: part.kept_dir.clone(),
             game: part.game.clone(),
+            override_paths: part.override_paths.clone(),
         };
         // Checked again with the lock held (it may have waited): RetroArch
         // from this launch, or the player's own, may be open by now.
