@@ -5032,76 +5032,6 @@ pub(crate) fn verified_and_choosing_inputs(
     )
 }
 
-/// RetroArch's Play waits while a kept disk is being moved, for a game that is
-/// played from one, and the refusal from any other page is said in words.
-#[test]
-fn retroarch_play_waits_while_a_kept_disk_is_being_moved() {
-    let ctx = egui::Context::default();
-    let texts = |state: &mut RetroArchLaunchState, request: &RetroArchLaunchRequest| {
-        let output = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                show_launch_action(ui, state, request.clone(), None);
-            });
-        });
-        format!("{:?}", output.shapes)
-    };
-    let mut disk = request_for("/made-up/Game.d64");
-    disk.expected_platform_id = "Commodore 64".into();
-    let other = request_for("/made-up/Game.bin");
-    let mut state = RetroArchLaunchState {
-        kept_disk_moving: true,
-        ..Default::default()
-    };
-    let shown = texts(&mut state, &disk);
-    assert!(shown.contains(kept_disk::PLAY_WAITS), "{shown}");
-    assert!(!shown.contains("Launch RetroArch"), "{shown}");
-    assert!(texts(&mut state, &other).contains("Launch RetroArch"));
-    state.kept_disk_moving = false;
-    assert!(texts(&mut state, &disk).contains("Launch RetroArch"));
-
-    let refused = archivefs_core::launch::kept_disk_turns::START_WAITS;
-    let error =
-        LaunchExecutionError::Spawn(LaunchSpawnError::Spawn(std::io::Error::other(refused)));
-    assert_eq!(launch_error_message(&error).0, refused);
-}
-
-/// The page that shows both tells each about the other, every frame.
-#[test]
-fn the_page_tells_retroarch_and_the_kept_disk_about_each_other() {
-    let key = RetroArchLaunchKey::from_request(&request_for("/made-up/Game.bin"));
-    let (_starting, receiver) = std::sync::mpsc::channel();
-    let mut retroarch = RetroArchLaunchState {
-        tracked: Some((key, RetroArchLaunchStage::Starting { receiver })),
-        ..Default::default()
-    };
-    let mut standalone = StandaloneLaunchState::default();
-    let input = LaunchReadinessInput::DosBoxReview;
-    let frame = |retroarch: &mut RetroArchLaunchState, standalone: &mut StandaloneLaunchState| {
-        render_with_states(
-            &input,
-            retroarch,
-            &mut DolphinLaunchState::default(),
-            &mut Pcsx2LaunchState::default(),
-            standalone,
-        );
-    };
-    frame(&mut retroarch, &mut standalone);
-    assert!(standalone.retroarch_busy && !retroarch.kept_disk_moving);
-
-    retroarch.tracked = None;
-    let (_moving, wait) = std::sync::mpsc::channel::<()>();
-    standalone.kept_disk.begin(
-        &egui::Context::default(),
-        PathBuf::from("/made-up/Game.adf"),
-        "Moving…",
-        move || {
-            let _ = wait.recv();
-            (None, kept_disk::Shown::unavailable("made up"))
-        },
-    );
-    frame(&mut retroarch, &mut standalone);
-    assert!(!standalone.retroarch_busy && retroarch.kept_disk_moving);
-
 /// The claim of a Play comes only from the plan the start is built from:
 /// the same game and a candidate of the chosen program. A plan for another
 /// game, another program, or no plan at all takes no claim, so such a start
@@ -5371,4 +5301,75 @@ fn a_slow_pcsx2_start_keeps_its_claim_until_it_succeeds() {
     state.poll();
     assert_eq!(state.take_success(), Some(claim_a()));
     assert_eq!(state.take_success(), None);
+}
+
+/// RetroArch's Play waits while a kept disk is being moved, for a game that is
+/// played from one, and the refusal from any other page is said in words.
+#[test]
+fn retroarch_play_waits_while_a_kept_disk_is_being_moved() {
+    let ctx = egui::Context::default();
+    let texts = |state: &mut RetroArchLaunchState, request: &RetroArchLaunchRequest| {
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_launch_action(ui, state, request.clone(), None);
+            });
+        });
+        format!("{:?}", output.shapes)
+    };
+    let mut disk = request_for("/made-up/Game.d64");
+    disk.expected_platform_id = "Commodore 64".into();
+    let other = request_for("/made-up/Game.bin");
+    let mut state = RetroArchLaunchState {
+        kept_disk_moving: true,
+        ..Default::default()
+    };
+    let shown = texts(&mut state, &disk);
+    assert!(shown.contains(kept_disk::PLAY_WAITS), "{shown}");
+    assert!(!shown.contains("Launch RetroArch"), "{shown}");
+    assert!(texts(&mut state, &other).contains("Launch RetroArch"));
+    state.kept_disk_moving = false;
+    assert!(texts(&mut state, &disk).contains("Launch RetroArch"));
+
+    let refused = archivefs_core::launch::kept_disk_turns::START_WAITS;
+    let error =
+        LaunchExecutionError::Spawn(LaunchSpawnError::Spawn(std::io::Error::other(refused)));
+    assert_eq!(launch_error_message(&error).0, refused);
+}
+
+/// The page that shows both tells each about the other, every frame.
+#[test]
+fn the_page_tells_retroarch_and_the_kept_disk_about_each_other() {
+    let key = RetroArchLaunchKey::from_request(&request_for("/made-up/Game.bin"));
+    let (_starting, receiver) = std::sync::mpsc::channel();
+    let mut retroarch = RetroArchLaunchState {
+        tracked: Some((key, RetroArchLaunchStage::Starting { receiver })),
+        ..Default::default()
+    };
+    let mut standalone = StandaloneLaunchState::default();
+    let input = LaunchReadinessInput::DosBoxReview;
+    let frame = |retroarch: &mut RetroArchLaunchState, standalone: &mut StandaloneLaunchState| {
+        render_with_states(
+            &input,
+            retroarch,
+            &mut DolphinLaunchState::default(),
+            &mut Pcsx2LaunchState::default(),
+            standalone,
+        );
+    };
+    frame(&mut retroarch, &mut standalone);
+    assert!(standalone.retroarch_busy && !retroarch.kept_disk_moving);
+
+    retroarch.tracked = None;
+    let (_moving, wait) = std::sync::mpsc::channel::<()>();
+    standalone.kept_disk.begin(
+        &egui::Context::default(),
+        PathBuf::from("/made-up/Game.adf"),
+        "Moving…",
+        move || {
+            let _ = wait.recv();
+            (None, kept_disk::Shown::unavailable("made up"))
+        },
+    );
+    frame(&mut retroarch, &mut standalone);
+    assert!(!standalone.retroarch_busy && retroarch.kept_disk_moving);
 }
