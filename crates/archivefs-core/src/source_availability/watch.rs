@@ -226,6 +226,8 @@ struct Shared {
     own_stat: OwnStat,
     /// A fresh gate for each run of a disk's thread.
     own_gate: Arc<dyn Fn() -> PathGate + Send + Sync>,
+    /// What one burst of redraws may wait in all ([`WAIT_BUDGET`]).
+    wait_budget: Duration,
 }
 
 /// See the module text. Cheap to clone; every clone is the same watch.
@@ -303,6 +305,7 @@ impl StorageWatch {
             waited: Mutex::new((Instant::now(), Duration::ZERO)),
             own_stat: Arc::new(SourceProber::stat_here),
             own_gate: Arc::new(PathGate::new),
+            wait_budget: WAIT_BUDGET,
         }))
     }
 
@@ -317,6 +320,13 @@ impl StorageWatch {
         let mut shared = Arc::into_inner(Self::new(prober, classify).0).expect("just made");
         shared.facts_refresh = facts_refresh;
         shared.job_overdue = job_overdue;
+        Self(Arc::new(shared))
+    }
+
+    /// For tests: what one burst of redraws may wait, in all.
+    pub fn with_wait_budget(self, budget: Duration) -> Self {
+        let mut shared = Arc::into_inner(self.0).expect("just made");
+        shared.wait_budget = budget;
         Self(Arc::new(shared))
     }
 
@@ -745,7 +755,7 @@ impl StorageWatch {
             if waited.0.elapsed() > WAIT_BURST {
                 *waited = (Instant::now(), Duration::ZERO);
             }
-            WAIT_BUDGET.saturating_sub(waited.1)
+            self.0.wait_budget.saturating_sub(waited.1)
         };
         if left.is_zero() {
             return None;

@@ -608,18 +608,21 @@ fn a_second_disk_that_answers_at_once_never_shows_checking() {
     let file = dir.path().join("game.bin");
     fs::write(&file, b"fine").unwrap();
     let watch = second_disk_watch(dir.path(), Duration::from_secs(5))
-        .with_second_disk_stat(gate_for(dir.path(), 500), SourceProber::stat_here);
-    // Answered within the caller's few milliseconds, or "checking" on a slow
-    // machine; never missing, never silent.
+        .with_second_disk_stat(gate_for(dir.path(), 500), SourceProber::stat_here)
+        .with_wait_budget(Duration::from_secs(5));
+    // An awake disk shows at once: the first question is already answered.
     let first = watch.stat(&file, true);
     assert!(
-        matches!(first, Held::Known(Bounded::Answered(_)) | Held::Pending),
+        matches!(first, Held::Known(Bounded::Answered(_))),
         "{first:?}"
     );
-    assert!(matches!(
-        settle(|| watch.stat(&file, true)),
-        Bounded::Answered(_)
-    ));
+}
+
+/// What the real caller may wait is a few milliseconds, no more.
+#[test]
+fn the_wait_for_a_second_disk_is_a_few_milliseconds_per_burst() {
+    assert!(WAIT_BUDGET <= Duration::from_millis(10));
+    assert!(WAIT_BURST >= WAIT_BUDGET * 5);
 }
 
 /// A disk that never answers: nothing waits for it. Thousands of paths asked
