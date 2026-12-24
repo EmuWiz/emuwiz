@@ -930,6 +930,45 @@ fn every_number_is_whole_and_inside_the_window() {
     assert_eq!(found, 3);
 }
 
+/// The catalogues that check no game are counted in one line, with the button
+/// beside it, and never a second time with another number.
+#[test]
+fn the_catalogues_that_check_no_game_are_said_once() {
+    use archivefs_core::dat::catalogue_overview::CatalogueOverview;
+    use archivefs_core::dat::workflow_status::StatusFacts;
+    let status = WorkflowStatus::new(StatusFacts {
+        catalogues: Some(CatalogueOverview {
+            in_list: 10,
+            switched_on: 9,
+            with_system: 4,
+            in_use: 4,
+            without_system: 5,
+            ..Default::default()
+        }),
+        games: counted().games,
+        ..Default::default()
+    });
+    let output = egui::Context::default().run(egui::RawInput::default(), |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            show_details(ui, &status, &mut StatusUi::default());
+        });
+    });
+    let said: Vec<String> = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+            _ => None,
+        })
+        .filter(|text| text.contains("not needed"))
+        .collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(rendered_text_contains(
+        &output,
+        "Show those without a system"
+    ));
+}
+
 /// The row with the most in it went past the right edge at 1280 points.
 fn no_row_is_wider_than_the_window(view: &DatSourcesPageView) {
     const WIDTH: f32 = 640.0;

@@ -1411,6 +1411,45 @@ fn a_system_chosen_and_then_saved_is_taken_back_as_if_never_chosen() {
     assert!(!saved.automatic_system_declined);
 }
 
+/// "Save" at the top of the page has the same way on as in the list, and the
+/// words name a button that is there.
+#[test]
+fn a_refused_save_names_the_button_that_helps() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat"]);
+    let switch_off = |id: &str| DatSourcesPageAction::SetEnabled {
+        id: id.into(),
+        enabled: false,
+    };
+    let mut other = fixture.page();
+    other.apply(switch_off("two"));
+    other.apply(DatSourcesPageAction::Save);
+    let on_disk = std::fs::read(&fixture.config_path).unwrap();
+
+    page.apply(switch_off("one"));
+    page.apply(DatSourcesPageAction::Save);
+
+    let output = render(&page.view(), &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(
+        &output,
+        "Nothing was saved. Read the list again"
+    ));
+    assert!(rendered_text_contains(
+        &output,
+        "Read the list again, without these changes"
+    ));
+    assert!(!rendered_text_contains(&output, "Reload"));
+    assert!(!rendered_text_contains(&output, "Try Save again"));
+    assert_eq!(std::fs::read(&fixture.config_path).unwrap(), on_disk);
+
+    // Another save still runs: waiting is enough, the changes stay.
+    let busy = DatSourcesSaveError::Busy.to_string();
+    page.save_state = DatSaveState::Failed(busy.clone());
+    let output = render(&page.view(), &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(&output, &busy));
+    assert!(!rendered_text_contains(&output, "Read the list again"));
+}
+
 /// Another program or a check wrote the file: nothing is overwritten, the
 /// refusal is said where the button was, and the button stays.
 #[test]
@@ -3311,7 +3350,7 @@ fn render_running_card(running: &RunningJobView) -> egui::FullOutput {
 }
 
 /// The same helper the shared widgets' own tests use.
-fn rendered_text_contains(output: &egui::FullOutput, needle: &str) -> bool {
+pub(super) fn rendered_text_contains(output: &egui::FullOutput, needle: &str) -> bool {
     fn shape_contains(shape: &egui::Shape, needle: &str) -> bool {
         match shape {
             egui::Shape::Text(text_shape) => text_shape.galley.text().contains(needle),
@@ -7120,10 +7159,30 @@ fn recovery_cleanup_is_checked_once_in_the_background_and_reused_by_every_frame(
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    // Listing an interrupted journal can rewrite it, so the page reads the
+    // folder once more at its next look, a second later. On a slow computer
+    // that look is this one: made to happen here on every computer.
+    page.recovery_stamp_checked = None;
     assert!(
         page.poll(),
         "the page repaints once the worker has delivered its answer"
     );
+    // Drawing the page never reads the folder again: once the answer for the
+    // list as it is now is there, nothing replaces it.
+    loop {
+        let _ = page.view();
+        {
+            let shared = page.recovery_cleanup.shared.lock().unwrap();
+            if shared.completed == Some(shared.epoch) {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the check of the list as read again never finished"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert_eq!(
         page.view().rename_apply.recovery[0].cleanup,
         archivefs_core::dat::rename_apply::classify_recovery_cleanup(
@@ -7136,6 +7195,17 @@ fn recovery_cleanup_is_checked_once_in_the_background_and_reused_by_every_frame(
     let first = page.recovery_cleanup.results(&page.recovery_transactions);
     let second = page.recovery_cleanup.results(&page.recovery_transactions);
     assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+    // The page has caught up with its own rewrite: a later look finds the
+    // folder unchanged and keeps the answer.
+    page.recovery_stamp_checked = None;
+    page.poll();
+    let third = page.recovery_cleanup.results(&page.recovery_transactions);
+    assert!(std::sync::Arc::ptr_eq(&first, &third));
+    {
+        let shared = page.recovery_cleanup.shared.lock().unwrap();
+        assert_eq!(shared.completed, Some(shared.epoch));
+    }
 
     // Re-reading the journals invalidates it, so the next look recomputes.
     page.refresh_recovery();

@@ -204,3 +204,25 @@ fn uncheckable(name: &str, file: &Path) -> impl Iterator<Item = SaveDirectoryFin
 
 #[cfg(test)]
 mod tests;
+
+/// The per-core settings folder a `retroarch.cfg` names in
+/// `rgui_config_directory`, resolved; `None` when it is not set (then the
+/// folder is inside the settings folder) or the file cannot be read (that
+/// is reported elsewhere).
+pub(crate) fn configured_override_folder(
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    config_file: &Path,
+    tilde_home: &Path,
+) -> Option<PathBuf> {
+    let BoundedReadResult::Ok(bytes) = filesystem.read_bounded(config_file, MAX_CONFIG_BYTES)
+    else {
+        return None;
+    };
+    let text = String::from_utf8(bytes).ok()?;
+    let parsed = super::parse_config(&text, &[OVERRIDE_DIRECTORY_KEY]);
+    let raw = parsed.values.get(OVERRIDE_DIRECTORY_KEY)?;
+    if unset(raw) {
+        return None;
+    }
+    resolve_configured_value(raw, tilde_home).filter(|path| path.is_absolute())
+}

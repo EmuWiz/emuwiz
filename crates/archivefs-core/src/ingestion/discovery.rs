@@ -3390,6 +3390,35 @@ mod r2_hygiene_tests {
             );
         }
     }
+
+    /// A patched copy that Undo took out is no game; a folder the player
+    /// named, however similar, is walked like any other.
+    #[test]
+    fn a_patched_copy_kept_by_undo_is_not_discovered() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            ".emuwiz-patch-tree-aB3xYz",
+            ".emuwiz-patch-tree-my games",
+            "Game",
+        ] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            std::fs::write(dir.path().join(name).join("game.bin"), b"game").unwrap();
+        }
+        let mut seen = Vec::new();
+        walk_source(dir.path(), |p| {
+            seen.push(p.strip_prefix(dir.path()).unwrap().to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                Path::new(".emuwiz-patch-tree-my games/game.bin"),
+                Path::new("Game/game.bin")
+            ]
+        );
+    }
 }
 
 #[cfg(test)]

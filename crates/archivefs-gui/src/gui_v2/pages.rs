@@ -4438,22 +4438,23 @@ impl App {
     }
 
     fn dat_sources(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Verify library games…").clicked() {
-            let platform = self
-                .review
-                .dat_context
-                .as_ref()
-                .map(|(_, platform)| platform.to_owned());
-            let route = super::identity_review_page::setup_verification_route(platform.as_deref());
-            if platform.is_some() {
-                // Opened for one game: a game whose system is unknown sees
-                // the system list, not a system chosen there earlier.
-                self.go_verification(route);
-            } else {
-                self.go(route);
-            }
-        }
         ui.horizontal_wrapped(|ui| {
+            if ui.button("Verify library games…").clicked() {
+                let platform = self
+                    .review
+                    .dat_context
+                    .as_ref()
+                    .map(|(_, platform)| platform.to_owned());
+                let route =
+                    super::identity_review_page::setup_verification_route(platform.as_deref());
+                if platform.is_some() {
+                    // Opened for one game: a game whose system is unknown sees
+                    // the system list, not a system chosen there earlier.
+                    self.go_verification(route);
+                } else {
+                    self.go(route);
+                }
+            }
             ui.label("Need to rename verified files to their trusted DAT names?");
             if ui.button("Quick Rename").clicked() {
                 self.go(Route::RenameGames);
@@ -4904,7 +4905,7 @@ impl App {
             .id_salt("activity-status-details")
             .default_open(cfg!(test))
             .show(ui, |ui| {
-                self.show_workflow_status(ui, StatusPart::Details);
+                self.show_workflow_status(ui, StatusPart::ActivityDetails);
                 self.show_auto_identify(ui);
             });
         self.show_unlisted_catalogues(ui);

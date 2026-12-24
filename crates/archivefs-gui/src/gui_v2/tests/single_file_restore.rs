@@ -1060,6 +1060,8 @@ fn a_save_on_a_drive_emuwiz_cannot_watch_explains_before_any_preview_and_offers_
         "Copy the save to a drive in this computer first",
         "Copy this save to this computer",
         "Advanced details",
+        // Beside the switched-off restore, not only in its hover.
+        save_snapshots::RESTORE_NOT_OFFERED_HERE,
     ] {
         assert!(has(&strings, expected), "missing {expected}: {strings:?}");
     }
