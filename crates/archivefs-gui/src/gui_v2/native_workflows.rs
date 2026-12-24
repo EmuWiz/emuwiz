@@ -2411,7 +2411,6 @@ impl NativeWorkflows {
     /// plays the disc, the BIOS answer the card showed, then the disc.
     fn try_play_zip(
         &mut self,
-        game_id: i64,
         input: &launch_readiness_page::LaunchReadinessInput,
         shown: Option<archivefs_core::launch::Pcsx2ExpectedFirmware>,
     ) -> PlayOutcome {
@@ -2589,7 +2588,7 @@ impl NativeWorkflows {
         if self.zip_play == Some(game_id)
             && self.pending_play.is_some_and(|(game, _)| game == game_id)
         {
-            return self.try_play_zip(game_id, &input, shown_firmware);
+            return self.try_play_zip(&input, shown_firmware);
         }
         match launch_readiness_page::gamer_play_action(&input) {
             GamerPlayAction::Launch(request)
