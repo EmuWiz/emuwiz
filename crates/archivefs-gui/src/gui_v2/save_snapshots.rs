@@ -135,6 +135,9 @@ pub(super) struct SnapshotReport {
     /// after the app restarts.
     pub(super) pre_cheat_undo:
         BTreeMap<PathBuf, Box<archivefs_core::save_snapshots::SaveRestoreReceipt>>,
+    /// Why this game's saves or backups could not be read (a save's folder
+    /// gone, the backups' folder unreadable): then nothing is listed.
+    pub(super) unreadable: Option<String>,
 }
 
 /// The drive check of the battery saves listed under the game only by their
@@ -358,12 +361,61 @@ pub(super) fn history_report_in(
     observer: &dyn QuiescenceProvider,
     receipt_roots: Option<(&std::path::Path, &std::path::Path)>,
 ) -> SnapshotReport {
+    if let Some(why) = unreadable_places(root, targets) {
+        return SnapshotReport {
+            unreadable: Some(why),
+            ..SnapshotReport::default()
+        };
+    }
     let mut report = load_history(root, targets, observer, receipt_roots);
     if let Some(content) = game_content {
         report.pre_cheat = pre_cheat_backups(root, content, targets);
         report.pre_cheat_undo = pre_cheat_undo(&report.pre_cheat, receipt_roots);
     }
     report
+}
+
+/// Worker: whether this game's save folders and the backups' folder can be
+/// read (one bounded look each). Says a drive is not answering only when
+/// that was found out.
+fn unreadable_places(root: &std::path::Path, targets: &[SnapshotTarget]) -> Option<String> {
+    use archivefs_core::source_availability::{Bounded, SourceProber};
+    let prober = SourceProber::live();
+    let not_answering = |folder: &std::path::Path| {
+        format!(
+            "the drive with {} is not answering. If it is disconnected, connect it",
+            folder.display()
+        )
+    };
+    for target in targets {
+        let Some(folder) = target.location.path.parent() else {
+            continue;
+        };
+        match prober.stat_bounded(folder, true) {
+            Bounded::Answered(_) => {}
+            Bounded::Absent => {
+                return Some(format!(
+                    "the folder of this save, {}, cannot be found. If it is on a drive that is not connected, connect it",
+                    folder.display()
+                ));
+            }
+            Bounded::Unreadable(why) => {
+                return Some(format!(
+                    "the folder of this save, {}, cannot be read ({why})",
+                    folder.display()
+                ));
+            }
+            _ => return Some(not_answering(folder)),
+        }
+    }
+    match prober.stat_bounded(root, true) {
+        Bounded::Answered(_) | Bounded::Absent => None,
+        Bounded::Unreadable(why) => Some(format!(
+            "the folder EmuWiz keeps backups in, {}, cannot be read ({why})",
+            root.display()
+        )),
+        _ => Some(not_answering(root)),
+    }
 }
 
 /// Worker: list, verify and compare snapshots and observe emulator closure.
@@ -851,6 +903,13 @@ pub(super) fn history_received(
     panel.history_job = None;
     let for_key = panel.history_for.take();
     let current = for_key.is_some() && for_key == panel.wanted;
+    // A read that found this game's places unreadable is a failed read.
+    let result = match result {
+        Ok((report, _)) if report.unreadable.is_some() => {
+            Err(report.unreadable.unwrap_or_default())
+        }
+        other => other,
+    };
     match result {
         Ok((report, of_generation)) if current && of_generation == generation => {
             panel.report = Some(report);
@@ -875,12 +934,18 @@ pub(super) const HISTORY_PATIENCE: std::time::Duration = std::time::Duration::fr
 /// not answer), this game's read waits for it: after a while the page says
 /// so instead of "Checking" for ever. Nothing of that other game is listed.
 pub(super) fn waiting_for_another_games_read(panel: &SnapshotPanelState) -> Option<&'static str> {
-    (panel.history_job.is_some()
-        && panel.history_for != panel.wanted
-        && panel
+    if panel.history_job.is_none()
+        || !panel
             .history_started
-            .is_some_and(|started| started.elapsed() >= HISTORY_PATIENCE))
-    .then_some("EmuWiz is still waiting for the saves of the game shown before: their drive is not answering. This game's saves are read as soon as that ends. Nothing of that game is listed here, and nothing was changed.")
+            .is_some_and(|started| started.elapsed() >= HISTORY_PATIENCE)
+    {
+        return None;
+    }
+    Some(if panel.history_for != panel.wanted {
+        "EmuWiz is still waiting for the saves of the game shown before: their drive is not answering. This game's saves are read as soon as that ends. Nothing of that game is listed here, and nothing was changed."
+    } else {
+        "This game's saves are taking unusually long to read: the drive they are on may not be answering. Nothing is listed until the read ends, so nothing can be restored by mistake, and nothing was changed."
+    })
 }
 
 /// Try again after a failed read: nothing listed until it succeeds.

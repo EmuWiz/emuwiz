@@ -1861,6 +1861,7 @@ impl App {
             .activity
             .queue(label, Route::Section(Section::Saves), false);
         self.saves_states.single_file.job = Some(id);
+        self.saves_states.single_file.started_for = self.saves_states.snapshots.wanted;
         if !self.send(id, Command::SingleFileRestore(Box::new(job))) {
             self.saves_states.single_file.job = None;
         }

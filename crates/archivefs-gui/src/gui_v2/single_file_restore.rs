@@ -136,6 +136,8 @@ pub(super) struct State {
     pub(super) dirs: Option<Dirs>,
     dirs_resolved: bool,
     pub(super) job: Option<u64>,
+    /// The page (game, inventory generation) shown when `job` started.
+    pub(super) started_for: Option<(i64, u64)>,
     pub(super) flow: Flow,
     /// The person ticked "replace it anyway" for a restore whose current file
     /// is not proved to be this game's save.
@@ -174,6 +176,7 @@ impl State {
     }
 }
 
+#[derive(Clone)]
 pub(super) enum Job {
     Prepare {
         snapshot: Box<SaveSnapshot>,
@@ -259,6 +262,30 @@ fn belongs_to_shown_game(
             .iter()
             .any(|(backup, _)| backup == snapshot)
     };
+    // A working copy restored into must be one of this game's own working
+    // copies, of the save the backup was taken from.
+    let copy_listed = |original: &Path, copy: &Path| {
+        report.records.values().any(|record| {
+            record
+                .working_copies
+                .iter()
+                .any(|entry| entry.copy.original == original && entry.copy.copy == copy)
+        })
+    };
+    // A multi-disc carry-over: onto one of this game's own save places, and
+    // still among the carry-overs read afresh.
+    let carried_listed = |receipt: &SaveRestoreReceipt| {
+        let path = &receipt.target_binding.target_path;
+        shown
+            .targets
+            .iter()
+            .any(|target| &target.location.path == path)
+            && shown.dirs.as_ref().is_some_and(|dirs| {
+                carried_receipts(&dirs.receipt_root, &dirs.backup_root)
+                    .iter()
+                    .any(|listed| listed.transaction_id == receipt.transaction_id)
+            })
+    };
     let receipt_listed = |receipt: &SaveRestoreReceipt| {
         let same = |listed: &SaveRestoreReceipt| listed.transaction_id == receipt.transaction_id;
         report.records.values().any(|record| {
@@ -271,11 +298,28 @@ fn belongs_to_shown_game(
         }) || report.pre_cheat_undo.values().any(|listed| same(listed))
     };
     let listed = match job {
-        Job::Prepare { snapshot, .. } => snapshot_listed(snapshot),
-        Job::Apply { preview, .. } => snapshot_listed(&preview.snapshot),
-        Job::Undo { receipt, .. } | Job::UndoKeepingNewer { receipt, .. } => {
-            receipt_listed(receipt)
+        Job::Prepare {
+            snapshot,
+            working_copy,
+            ..
+        } => {
+            snapshot_listed(snapshot)
+                && working_copy
+                    .as_deref()
+                    .is_none_or(|copy| copy_listed(&copy.original, &copy.copy))
         }
+        // The preview put the working copy's path into the backup's
+        // manifest; the backup is listed under the save it was taken from.
+        Job::Apply { preview, .. } => match &preview.working_copy_of {
+            Some(original) => {
+                let mut snapshot = preview.snapshot.clone();
+                snapshot.manifest.original_save_path = original.clone();
+                snapshot_listed(&snapshot) && copy_listed(original, &preview.target.location.path)
+            }
+            None => snapshot_listed(&preview.snapshot),
+        },
+        Job::Undo { receipt, .. } => receipt_listed(receipt) || carried_listed(receipt),
+        Job::UndoKeepingNewer { receipt, .. } => receipt_listed(receipt),
         Job::Checked { .. } => false,
     };
     if listed {
@@ -645,6 +689,22 @@ pub(super) fn undoable_receipt(
 /// the step succeeded: a refused or failed restore, Undo or preview must reach
 /// Activity as a failure, never as "Finished".
 pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (String, bool) {
+    // Pressed on a page that shows another game now: the confirmation or
+    // result is not opened on this one (the feedback stays with its save).
+    let moved = app
+        .saves_states
+        .single_file
+        .started_for
+        .take()
+        .is_some_and(|started| Some(started) != app.saves_states.snapshots.wanted);
+    let answer = receive_outcome(app, id, outcome);
+    if moved {
+        app.saves_states.single_file.flow = Flow::Idle;
+    }
+    answer
+}
+
+fn receive_outcome(app: &mut super::App, id: u64, outcome: Outcome) -> (String, bool) {
     let state = &mut app.saves_states.single_file;
     if state.job == Some(id) {
         state.job = None;
@@ -1063,7 +1123,7 @@ pub(super) fn carried_receipts(receipt_root: &Path, backup_root: &Path) -> Vec<S
 /// The Saves page's list of multi-disc saves carried over at Play, each with
 /// its Undo (owner 2026-12-06: "Ensure its Undo appears on the Saves page").
 /// Read again at most every few seconds and after each restore job.
-pub(super) fn show_carried(ui: &mut egui::Ui, app: &mut super::App) {
+pub(super) fn show_carried(ui: &mut egui::Ui, app: &mut super::App, game_id: Option<i64>) {
     let state = &mut app.saves_states.single_file;
     let stale = state
         .carried_read
@@ -1075,11 +1135,32 @@ pub(super) fn show_carried(ui: &mut egui::Ui, app: &mut super::App) {
             .map(|dirs| carried_receipts(&dirs.receipt_root, &dirs.backup_root))
             .unwrap_or_default();
     }
-    if state.carried.is_empty() {
+    // On a game page only this game's own carry-overs (onto one of the save
+    // places its page shows), and only once the page shows this game; the
+    // general Saves page lists them all.
+    let carried: Vec<SaveRestoreReceipt> = match game_id {
+        None => state.carried.clone(),
+        Some(game_id) => {
+            let snapshots = &app.saves_states.snapshots;
+            match (&snapshots.shown, snapshots.wanted) {
+                (Some(shown), Some((wanted, _))) if wanted == game_id => state
+                    .carried
+                    .iter()
+                    .filter(|receipt| {
+                        shown.targets.iter().any(|target| {
+                            target.location.path == receipt.target_binding.target_path
+                        })
+                    })
+                    .cloned()
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+    };
+    if carried.is_empty() {
         return;
     }
-    let busy = state.job.is_some();
-    let carried = state.carried.clone();
+    let busy = app.saves_states.single_file.job.is_some();
     let mut undo = None;
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.strong("Multi-disc saves carried over");
@@ -1113,13 +1194,16 @@ pub(super) fn show_carried(ui: &mut egui::Ui, app: &mut super::App) {
     if let Some(receipt) = undo {
         let target = carried_target(&receipt);
         app.saves_states.single_file.carried_read = None;
-        app.start_single_file_restore(
-            "Undoing a save carry-over",
-            Job::Undo {
-                receipt,
-                target: Box::new(target),
-            },
-        );
+        let job = Job::Undo {
+            receipt,
+            target: Box::new(target),
+        };
+        let job = if game_id.is_some() {
+            for_shown_game(app, job)
+        } else {
+            job
+        };
+        app.start_single_file_restore("Undoing a save carry-over", job);
     }
 }
 

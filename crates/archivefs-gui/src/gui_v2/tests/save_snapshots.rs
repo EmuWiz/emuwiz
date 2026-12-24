@@ -608,3 +608,57 @@ fn a_hanging_read_of_the_previous_game_is_named_and_lists_nothing() {
         Some((2, generation))
     );
 }
+
+/// ORACLE R2/R3: a save whose folder is gone is explained (not "no
+/// snapshots yet"), lists nothing and offers Try again; this game's own read
+/// that hangs is named too.
+#[test]
+fn a_save_folder_that_is_gone_is_explained_and_a_slow_own_read_is_named() {
+    use super::super::save_snapshots::{
+        HISTORY_PATIENCE, ensure_history, history_received, history_report_in,
+        waiting_for_another_games_read,
+    };
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("snapshots");
+    app.saves_states.snapshots.root = Some(root.clone());
+    app.saves_states.snapshots.root_resolved = true;
+    let generation = app.saves_states.generation;
+    let gone = dir.path().join("drive-taken-away/saves/Game A.srm");
+    let target = target_for(&gone, StateEmulator::RetroArch);
+    let report = history_report_in(
+        &root,
+        std::slice::from_ref(&target),
+        None,
+        &Observed(EmulatorQuiescence::Closed),
+        None,
+    );
+    let why = report.unreadable.clone().expect("the folder is gone");
+    assert!(
+        why.contains("cannot be found") && !why.contains("disconnected"),
+        "{why}"
+    );
+    ensure_history(&mut app, 1, vec![target.clone()], None);
+    app.saves_states.snapshots.history_job = Some(31);
+    // Own read slow: named.
+    app.saves_states.snapshots.history_started =
+        Some(std::time::Instant::now() - HISTORY_PATIENCE - std::time::Duration::from_secs(1));
+    let slow = waiting_for_another_games_read(&app.saves_states.snapshots).expect("named");
+    assert!(slow.contains("taking unusually long"), "{slow}");
+    history_received(&mut app, 31, Ok((report, generation)));
+    assert!(app.saves_states.snapshots.report.is_none());
+    let shown = render_backups(&context, &mut app);
+    assert!(
+        shown
+            .iter()
+            .any(|s| s.contains("cannot be found") && s.contains("Press Try again")),
+        "{shown:?}"
+    );
+    assert!(
+        !shown
+            .iter()
+            .any(|s| s.contains("No snapshots of this save yet")),
+        "{shown:?}"
+    );
+}

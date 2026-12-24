@@ -894,7 +894,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         }
     }
     if !app.saves_states.vault_open {
-        super::single_file_restore::show_carried(ui, app);
+        super::single_file_restore::show_carried(ui, app, game_id);
     }
     if app.saves_states.vault_open {
         ui.horizontal(|ui| {
