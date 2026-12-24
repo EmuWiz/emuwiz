@@ -458,12 +458,14 @@ pub(super) fn real_path_through(
 }
 
 /// The end of a warning for a save folder whose storage did not answer.
-pub(super) const DID_NOT_ANSWER: &str = "did not answer in time, so it was not read. Its saves are not listed here; nothing was changed.";
+pub(super) const DID_NOT_ANSWER: &str =
+    "did not answer in time, so it was not read now; nothing was changed.";
 
 /// The end of a warning naming a save folder whose storage is disconnected
 /// (a share or FUSE mount whose connection ended): kept apart from one that
 /// does not answer, and from one that is missing.
-pub(super) const DISCONNECTED: &str = "is on storage that is disconnected, so it was not read. Its saves are not listed here; nothing was changed.";
+pub(super) const DISCONNECTED: &str =
+    "is on storage that is disconnected, so it was not read now; nothing was changed.";
 
 /// Whether `warning` names a save place that was not read because its
 /// storage was not there to answer (not answering, or disconnected).
@@ -635,7 +637,16 @@ pub(super) fn first_look(path: std::path::PathBuf) -> archivefs_core::bounded_pa
 
 /// Says, above the list, that storage protections left places unread, so a
 /// shorter list is not mistaken for missing saves.
-fn storage_note(ui: &mut egui::Ui, warnings: &[String]) {
+/// `kept`: saves listed from the last check because their location was not
+/// read now. Only with none is a location's saves said to be not listed.
+fn storage_note(ui: &mut egui::Ui, warnings: &[String], kept: usize) {
+    let listed = if kept > 0 {
+        format!(
+            "The {kept} save(s) EmuWiz last found there stay listed, marked, and cannot be changed until the drive answers."
+        )
+    } else {
+        "So any saves there are not listed.".to_string()
+    };
     let disconnected = warnings
         .iter()
         .filter(|line| line.ends_with(DISCONNECTED))
@@ -644,7 +655,7 @@ fn storage_note(ui: &mut egui::Ui, warnings: &[String]) {
         ui.colored_label(
             theme::warning(ui),
             format!(
-                "{disconnected} save location(s) are on storage that is disconnected and were not read, so any saves there are not listed. Your files are unchanged; reconnect it and Refresh."
+                "{disconnected} save location(s) are on storage that is disconnected and were not read now. {listed} Your files are unchanged; reconnect it and Refresh."
             ),
         );
     }
@@ -656,7 +667,7 @@ fn storage_note(ui: &mut egui::Ui, warnings: &[String]) {
         ui.colored_label(
             theme::warning(ui),
             format!(
-                "{} save location(s) did not answer in time and were not read, so any saves there are not listed. The others are. Your files are unchanged; Refresh tries again.",
+                "{} save location(s) did not answer in time and were not read now. {listed} The other locations were read. Your files are unchanged; Refresh tries again.",
                 silent.len()
             ),
         );
@@ -1578,7 +1589,12 @@ fn show_records(
         })
         .collect();
     ui.separator();
-    storage_note(ui, &inventory.warnings);
+    let kept = inventory
+        .records
+        .iter()
+        .filter(|record| not_checked_now(record))
+        .count();
+    storage_note(ui, &inventory.warnings, kept);
     ui.horizontal_wrapped(|ui| {
         for (filter, label) in [
             (Filter::All, "All"),
