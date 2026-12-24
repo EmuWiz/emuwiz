@@ -6540,3 +6540,59 @@ fn an_unmarked_apply_and_undo_with_es_de_silent_are_marked_and_put_right_later()
     assert_eq!(listed(&list), [lib.game.to_string_lossy()], "put back");
     assert_eq!(pending_follow_count(&lib.journal()), 0);
 }
+
+#[test]
+fn the_catch_up_keeps_the_mark_while_the_games_drive_is_away() {
+    use super::playlist_follow::{
+        GAMES_AWAY, finish_follows, mark_follow_pending, pending_follow_count,
+    };
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let home = lib.temp.path().join("home");
+    let list = playlist(
+        &home.join(".config/retroarch/playlists"),
+        "Nintendo - NES.lpl",
+        &[&lib.game],
+    );
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    mark_follow_pending(&lib.journal(), &outcome.transaction.transaction_id);
+
+    // The games' own drive is silent: nothing is looked at for long, the
+    // list is untouched and the mark stays.
+    let games = lib.root.canonicalize().unwrap();
+    let gate = gate_with_silent(&games.to_string_lossy());
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    assert_eq!(gate.ask(&games, move || held.recv().is_ok()), None);
+    let started = std::time::Instant::now();
+    let said = crate::bounded_paths::with_gate(&gate, || {
+        finish_follows(Some(&home), &lib.journal(), None)
+    });
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(said.as_deref(), Some(GAMES_AWAY));
+    assert_eq!(
+        listed(&list),
+        [lib.game.to_string_lossy()],
+        "list untouched"
+    );
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "still noted");
+    release.send(()).unwrap();
+
+    // The games' folder is not there at all (a drive pulled out leaves an
+    // empty mount point): never taken as "nothing moved".
+    let plain = std::sync::Arc::new(crate::bounded_paths::PathGate::new());
+    let away = lib.root.with_file_name("games-away");
+    std::fs::rename(&lib.root, &away).unwrap();
+    let said = crate::bounded_paths::with_gate(&plain, || {
+        finish_follows(Some(&home), &lib.journal(), None)
+    });
+    assert_eq!(said.as_deref(), Some(GAMES_AWAY));
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "still noted");
+
+    // Back: the list follows and the mark is cleared.
+    std::fs::rename(&away, &lib.root).unwrap();
+    crate::bounded_paths::with_gate(&plain, || finish_follows(Some(&home), &lib.journal(), None));
+    assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}
