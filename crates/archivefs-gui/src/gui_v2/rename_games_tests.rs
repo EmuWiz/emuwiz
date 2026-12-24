@@ -67,6 +67,20 @@ fn rename_games_page_has_one_scope_card_and_no_second_apply() {
     assert!(action.is_none());
 }
 
+/// The chosen platform is named as people know it, not by its stored id.
+#[test]
+fn the_chosen_platform_is_named_as_on_every_other_page() {
+    let ctx = egui::Context::default();
+    let state = RomOrganisationPageState::default();
+    let mut page = RenameGamesUi {
+        platform_choice: "AmstradGX4000".into(),
+        ..Default::default()
+    };
+    let (output, _) = frame(&ctx, &state, &mut page, Vec::new());
+    assert!(shows(&output, "Amstrad GX4000"));
+    assert!(!shows(&output, "AmstradGX4000"));
+}
+
 #[test]
 fn rename_games_nav_entry_resolves_to_the_new_page() {
     let entry = nav_groups::ENTRIES

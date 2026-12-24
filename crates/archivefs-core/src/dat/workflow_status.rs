@@ -334,6 +334,47 @@ pub fn verified_of(verified: usize, games: usize) -> String {
     )
 }
 
+/// What the library on screen can say about its verified games.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VerifiedNow {
+    /// Still being read: no number is known yet.
+    #[default]
+    Reading,
+    /// The saved results could not be read: there is no number.
+    NotRead,
+    /// Read, and there is no game.
+    NoGames,
+    Known {
+        verified: usize,
+        games: usize,
+    },
+}
+
+impl VerifiedNow {
+    /// The sentence every page has. `last`: verified games and all games of
+    /// the last count, never shown as the state of now. `None` without games.
+    pub fn sentence(self, last: Option<(usize, usize)>) -> Option<String> {
+        let last = last.filter(|(_, games)| *games > 0);
+        let last = last.map(|(verified, games)| verified_of(verified, games));
+        Some(match (self, last) {
+            (Self::Known { verified, games }, _) => verified_of(verified, games),
+            (Self::NoGames, _) => return None,
+            (Self::Reading, Some(last)) => {
+                format!("{last} Last known: the saved results are still being read.")
+            }
+            (Self::Reading, None) => {
+                "Checking\u{2026} EmuWiz is reading which of your games are verified.".into()
+            }
+            (Self::NotRead, Some(last)) => {
+                format!("{last} Last known: the saved results could not be read just now.")
+            }
+            (Self::NotRead, None) => {
+                "EmuWiz could not read which of your games are verified.".into()
+            }
+        })
+    }
+}
+
 /// "12 installed games, not checked against catalogues".
 pub fn installed_games(games: usize) -> String {
     format!(
@@ -891,15 +932,17 @@ impl WorkflowStatus {
         }
     }
 
-    /// The one sentence about the games. `library`: verified games and all
-    /// games of the library that is loaded, the numbers of every other page;
-    /// without one, those of the last count.
-    pub fn verified_line(&self, library: Option<(usize, usize)>) -> String {
+    /// The one sentence about the games. `library`: what the library that is
+    /// loaded says, as on every other page.
+    pub fn verified_line(&self, library: VerifiedNow) -> String {
         let counted = self.games.as_ref().map(|g| (g.verified, g.games));
-        match library.or(counted).filter(|(_, games)| *games > 0) {
-            Some((verified, games)) => verified_of(verified, games),
-            None => self.count_lines()[1].clone(),
-        }
+        // Counted in this run, and there is none.
+        let none = counted.is_some_and(|(_, games)| games == 0) && !self.games_last_known;
+        let said = match library {
+            VerifiedNow::Reading if none => None,
+            library => library.sentence(counted),
+        };
+        said.unwrap_or_else(|| self.count_lines()[1].clone())
     }
 
     /// The games in parts that add up to all of them, for number tiles, and
@@ -2181,9 +2224,34 @@ mod tests {
         let line = WorkflowStatus::new(facts.clone()).count_lines()[1].clone();
         assert!(line.contains("15 verified"), "{line}");
         let status = WorkflowStatus::new(facts.clone());
-        assert_eq!(status.verified_line(None), "15 of 20 games verified.");
+        assert_eq!(
+            status.verified_line(VerifiedNow::Reading),
+            "15 of 20 games verified. Last known: the saved results are still being read."
+        );
+        assert_eq!(
+            status.verified_line(VerifiedNow::NotRead),
+            "15 of 20 games verified. Last known: the saved results could not be read just now."
+        );
+        // Without a last count there is no number at all, so never a 0.
+        let first = WorkflowStatus::new(StatusFacts::default());
+        let said = first.verified_line(VerifiedNow::Reading);
+        assert!(said.starts_with("Checking\u{2026}"), "{said}");
+        let failed = first.verified_line(VerifiedNow::NotRead);
+        assert!(failed.contains("could not read"), "{failed}");
+        for said in [said, failed] {
+            assert!(!said.chars().any(|c| c.is_ascii_digit()), "{said}");
+        }
+        // A 0 that was read stays one.
+        let none = VerifiedNow::Known {
+            verified: 0,
+            games: 20,
+        };
+        assert_eq!(status.verified_line(none), "0 of 20 games verified.");
         // The library that is loaded is newer than the last count.
-        let loaded = Some((1_200, 2_000));
+        let loaded = VerifiedNow::Known {
+            verified: 1_200,
+            games: 2_000,
+        };
         assert_eq!(
             status.verified_line(loaded),
             "1,200 of 2,000 games verified."

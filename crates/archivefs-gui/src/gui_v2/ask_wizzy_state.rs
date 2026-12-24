@@ -12,10 +12,9 @@ pub(super) fn collection_summary(library: &Library) -> CollectionSummary {
     if library.games.is_empty() && library.sources == 0 {
         return CollectionSummary::default();
     }
-    let v = &library.verification;
     CollectionSummary {
         games: Some(library.total()),
-        verified_games: Some(v.verified),
+        verified_games: library.verified_games(),
         // Not known before storage has been looked at.
         unavailable_games: (!library.games.iter().any(|game| game.storage_pending))
             .then(|| library.unavailable.values().sum()),

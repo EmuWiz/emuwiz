@@ -7,6 +7,7 @@
 //! preview/approval/apply path (`rename_by_rule`).
 use std::collections::BTreeSet;
 
+use archivefs_core::platform::display_name_for;
 use eframe::egui;
 
 use super::App;
@@ -132,14 +133,14 @@ fn scope_card(
                 .selected_text(if page.platform_choice.is_empty() {
                     "Choose a platform".to_string()
                 } else {
-                    page.platform_choice.clone()
+                    display_name_for(&page.platform_choice).to_string()
                 })
                 .show_ui(ui, |ui| {
                     for (name, count) in input.platforms {
                         ui.selectable_value(
                             &mut page.platform_choice,
                             name.clone(),
-                            format!("{name} ({count})"),
+                            format!("{} ({count})", display_name_for(name)),
                         );
                     }
                 });

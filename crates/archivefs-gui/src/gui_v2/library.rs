@@ -418,6 +418,8 @@ pub(super) struct VerificationCounts {
 
 /// A game whose saved catalogue results are still being read.
 pub(super) const CHECKING: &str = "Checking…";
+/// The place of a figure that could not be read: never 0.
+pub(super) const NOT_READ: &str = "Not read";
 pub(super) const CHECKING_CATALOGUE: &str = "Checking catalogue…";
 pub(super) const CHECKING_MATCHES: &str = "Checking catalogue matches…";
 pub(super) const MATCHES_NOT_READ: &str = "Catalogue matches could not be read";
@@ -904,6 +906,13 @@ impl Library {
     /// Everything is in: only now is a count of 0 final.
     pub fn settled(&self) -> bool {
         !self.still_loading() && !self.checks_pending()
+    }
+
+    /// How many games are verified. `None` while the catalogue results are
+    /// still being read or when they could not be: 0 would be wrong then.
+    pub(super) fn verified_games(&self) -> Option<usize> {
+        let known = self.settled() && !self.results_failed();
+        known.then_some(self.verification.verified)
     }
 
     /// The first part of a read: every game waits for its catalogue results.

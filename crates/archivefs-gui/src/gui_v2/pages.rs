@@ -4852,7 +4852,7 @@ impl App {
     fn show_workflow_status(&mut self, ui: &mut egui::Ui, shown: StatusPart) {
         use crate::workflow_status_view::Ask;
         use archivefs_core::dat::workflow_status::Step;
-        self.auto_identify.library_numbers = self.verified_and_all();
+        self.auto_identify.library_numbers = self.verified_now();
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),

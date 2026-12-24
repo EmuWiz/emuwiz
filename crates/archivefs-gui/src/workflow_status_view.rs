@@ -8,8 +8,8 @@ use archivefs_core::dat::catalogue_change::ChangeTally;
 use archivefs_core::dat::catalogue_overview::ProblemKind;
 use archivefs_core::dat::collection_counts::Buckets;
 use archivefs_core::dat::workflow_status::{
-    CountAt, GameCounts, GamePart, GameParts, HoldReason, Need, Step, SystemWithoutCatalogue, Work,
-    WorkKind, WorkflowStatus, normal_list_from, number,
+    CountAt, GameCounts, GamePart, GameParts, HoldReason, Need, Step, SystemWithoutCatalogue,
+    VerifiedNow, Work, WorkKind, WorkflowStatus, normal_list_from, number,
 };
 use eframe::egui;
 
@@ -40,9 +40,8 @@ pub(crate) struct Identification {
     pub(crate) by_system: Option<Arc<BTreeMap<String, Buckets>>>,
     pub(crate) unreadable: bool,
     pub(crate) change: Option<ChangeTally>,
-    /// Verified games and all games of the loaded library: the numbers Home
-    /// shows.
-    pub(crate) library: Option<(usize, usize)>,
+    /// What the loaded library says about its verified games, as on Home.
+    pub(crate) library: VerifiedNow,
 }
 
 /// What the person asked for.
@@ -109,7 +108,7 @@ pub(crate) fn show(
     status: &WorkflowStatus,
     state: &mut StatusUi,
     part: StatusPart,
-    library: Option<(usize, usize)>,
+    library: VerifiedNow,
 ) -> Option<Ask> {
     let mut ask = None;
     widgets::full_width_card(ui, |ui| {

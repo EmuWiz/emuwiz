@@ -17,7 +17,7 @@ use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts, WaitingF
 use archivefs_core::dat::configured_catalogues::same_catalogues;
 use archivefs_core::dat::reaudit::{ReauditCatalogues, ReauditProgress, show_progress_in};
 use archivefs_core::dat::workflow_status::{
-    CountAt, GameCounts, HoldReason, LastCount, Work, WorkKind,
+    CountAt, GameCounts, HoldReason, LastCount, VerifiedNow, Work, WorkKind,
 };
 use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui;
@@ -196,8 +196,8 @@ pub(super) struct State {
     /// The last count of an earlier run, read from its small file.
     last_count: Option<Receiver<Option<LastCount>>>,
     counts_error: Option<String>,
-    /// Verified games and all games of the loaded library, as Home has them.
-    pub(super) library_numbers: Option<(usize, usize)>,
+    /// What the loaded library says about its verified games, as on Home.
+    pub(super) library_numbers: VerifiedNow,
     counts_receiver: Option<Receiver<Result<CollectionCounts, String>>>,
     /// Raised by Pause: the count under way gives up.
     counts_cancel: Option<Arc<AtomicBool>>,
@@ -267,7 +267,7 @@ impl Default for State {
             status_counts: None,
             last_count: None,
             counts_error: None,
-            library_numbers: None,
+            library_numbers: VerifiedNow::default(),
             counts_receiver: None,
             counts_cancel: None,
             counts_progress: Arc::default(),
@@ -846,6 +846,11 @@ impl State {
     }
 
     #[cfg(test)]
+    pub(super) fn last_count_for_test(&mut self, last: Option<LastCount>) {
+        self.status_counts = last;
+    }
+
+    #[cfg(test)]
     pub(super) fn games_wait_for_a_catalogue_for_test(&mut self, systems: &[&str]) {
         use archivefs_core::dat::workflow_status::SystemWithoutCatalogue;
         let waits = |system: &&str| SystemWithoutCatalogue {
@@ -1113,13 +1118,15 @@ impl State {
             }
             ui.weak(self.status_line());
         });
-        if let Some((verified, games)) = self.library_numbers {
-            ui.label(archivefs_core::dat::workflow_status::verified_of(
-                verified, games,
-            ));
+        let last = self.status_counts.as_ref().map(|last| &last.games);
+        let verified = self
+            .library_numbers
+            .sentence(last.map(|games| (games.verified, games.games)));
+        if let Some(verified) = &verified {
+            ui.label(verified);
         }
         if let Some(line) = self.counts_line() {
-            if self.counts.is_some() && self.library_numbers.is_some() {
+            if self.counts.is_some() && verified.is_some() {
                 egui::CollapsingHeader::new("What about the others?")
                     .id_salt("identify-parts")
                     .default_open(cfg!(test))
@@ -1700,15 +1707,27 @@ impl super::App {
     }
 
     /// Verified games and all games: one place for every page that says so.
-    /// `None` until the library is loaded, or while it is empty.
-    pub(super) fn verified_and_all(&self) -> Option<(usize, usize)> {
-        let all = self.library.total();
-        (self.loaded && all > 0).then_some((self.library.verification.verified, all))
+    /// No number while the catalogue results are still being read, or when
+    /// they could not be.
+    pub(super) fn verified_now(&self) -> VerifiedNow {
+        if !self.loaded {
+            return if self.library_failure.is_some() && self.load_job.is_none() {
+                VerifiedNow::NotRead
+            } else {
+                VerifiedNow::Reading
+            };
+        }
+        match (self.library.verified_games(), self.library.total()) {
+            (None, _) if self.library.results_failed() => VerifiedNow::NotRead,
+            (None, _) => VerifiedNow::Reading,
+            (Some(_), 0) => VerifiedNow::NoGames,
+            (Some(verified), games) => VerifiedNow::Known { verified, games },
+        }
     }
 
     /// The card on Check Games.
     pub(super) fn show_auto_identify(&mut self, ui: &mut egui::Ui) {
-        self.auto_identify.library_numbers = self.verified_and_all();
+        self.auto_identify.library_numbers = self.verified_now();
         if self.auto_identify.show(ui, Instant::now()).is_some() {
             self.preferences_dirty = Some(Instant::now());
         }

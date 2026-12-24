@@ -10,7 +10,7 @@ fn draw(status: &WorkflowStatus) -> egui::FullOutput {
     egui::Context::default().run(egui::RawInput::default(), |context| {
         egui::CentralPanel::default().show(context, |ui| {
             let (whole, state) = (StatusPart::Whole, &mut StatusUi::default());
-            show(ui, status, state, whole, None);
+            show(ui, status, state, whole, Default::default());
         });
     })
 }

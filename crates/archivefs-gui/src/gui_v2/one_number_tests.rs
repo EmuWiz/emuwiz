@@ -6,7 +6,9 @@ use super::identity_review_page::summarize_platform;
 use super::tests::{fixture, text};
 use archivefs_core::dat::catalogue_selection::CatalogueInventoryInputs;
 use archivefs_core::dat::collection_counts::collection_counts;
-use archivefs_core::dat::workflow_status::{GameCounts, StatusFacts, WorkflowStatus};
+use archivefs_core::dat::workflow_status::{
+    GameCounts, LastCount, StatusFacts, VerifiedNow, WorkflowStatus,
+};
 use archivefs_core::launch::installed_game::{
     InstalledGameIdentity, InstalledGameRecord, InstallerKind,
 };
@@ -174,8 +176,11 @@ fn every_page_names_the_same_number_of_games() {
         app.filter.show_missing = with_missing;
         // What the person has: never with the missing one.
         assert_eq!(app.home_figures()[0].value, GAMES.to_string());
-        let numbers = app.verified_and_all();
-        assert_eq!(numbers, Some((0, GAMES)), "catalogues and Identify Games");
+        let read = VerifiedNow::Known {
+            verified: 0,
+            games: GAMES,
+        };
+        assert_eq!(app.verified_now(), read, "catalogues and Identify Games");
         assert_eq!(app.largest_systems(4), by_size, "Home's cards");
         let mut systems: Vec<_> = app.library.totals().collect();
         systems.sort_by_key(|(_, games)| std::cmp::Reverse(*games));
@@ -224,4 +229,82 @@ fn every_page_names_the_same_number_of_games() {
     }
     // Where all records are worked on, it says that a missing one is among them.
     assert_eq!(app.library.all_of(&system), "9, including 1 missing");
+}
+
+/// While the catalogue results are being read, and when they cannot be, no
+/// page says that none is verified. A 0 that was read is said.
+#[test]
+fn no_page_says_none_is_verified_before_that_is_known() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let read = app.library.as_ref().clone();
+    assert!(read.total() > 0 && read.settled());
+    let mut reading = read.clone();
+    reading.mark_checks_pending();
+    let mut failed = reading.clone();
+    failed.checks_failed();
+    let games = read.total();
+    let zero = format!("0 of {games} game");
+    const LAST: &str = "15 of 20 games verified. Last known:";
+    let last = LastCount {
+        games: GameCounts {
+            games: 20,
+            verified: 15,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (library, now, home, first, later) in [
+        (
+            reading,
+            VerifiedNow::Reading,
+            "Checking\u{2026}",
+            "Checking\u{2026} EmuWiz is reading",
+            LAST,
+        ),
+        (
+            failed,
+            VerifiedNow::NotRead,
+            "Not read",
+            "EmuWiz could not read which of your games are verified.",
+            LAST,
+        ),
+        (
+            read,
+            VerifiedNow::Known { verified: 0, games },
+            "0",
+            zero.as_str(),
+            zero.as_str(),
+        ),
+    ] {
+        app.library = Arc::new(library);
+        app.loaded = true;
+        assert_eq!(app.verified_now(), now);
+        let figures = app.home_figures();
+        let figure = figures.iter().find(|figure| figure.label == "Verified");
+        assert_eq!(figure.unwrap().value, home);
+        let told = super::ask_wizzy_state::collection_summary(&app.library).verified_games;
+        let known = matches!(now, VerifiedNow::Known { .. });
+        assert_eq!(told, known.then_some(0), "Mr Wizzy");
+        for (count, says) in [(None, first), (Some(last.clone()), later)] {
+            app.auto_identify.last_count_for_test(count.clone());
+            let card = draw(&mut app, |app, ui| app.show_auto_identify(ui));
+            let page = WorkflowStatus::new(StatusFacts {
+                games_last_known: count.is_some(),
+                games: count.map(|last| last.games),
+                ..Default::default()
+            })
+            .verified_line(app.verified_now());
+            assert!(card.iter().any(|line| line.starts_with(says)), "{card:?}");
+            assert!(page.starts_with(says), "{page}");
+            if !known {
+                assert!(
+                    !card.iter().any(|line| line.starts_with("0 of")),
+                    "{card:?}"
+                );
+            }
+        }
+    }
+    app.loaded = false;
+    assert_eq!(app.verified_now(), VerifiedNow::Reading, "a first start");
 }

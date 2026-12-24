@@ -505,6 +505,13 @@ fn the_scope_banner_names_the_platform_folder_or_games() {
         OrganisationScope::banner(Some(&platforms)),
         "Renaming platform Game Boy Color (2 games). Files stay in their folders; only their names change."
     );
+    let by_id = OrganisationScope::Platforms {
+        names: BTreeSet::from(["AmstradGX4000".to_string()]),
+        games: vec![game(1)],
+    };
+    assert_eq!(by_id.label(), "Amstrad GX4000 (1 game)");
+    let banner = OrganisationScope::banner(Some(&by_id));
+    assert!(banner.starts_with("Renaming platform Amstrad GX4000 (1 game)."));
     let folder = OrganisationScope::Folders(vec![PathBuf::from("/roms/gbc")]);
     assert!(OrganisationScope::banner(Some(&folder)).starts_with("Renaming the folder /roms/gbc."));
     let folders =

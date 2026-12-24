@@ -18,7 +18,7 @@ use super::super::{
     App,
     backend::SpawnWorkerThread as _,
     guidance::GuidanceCategory,
-    library::{CHECKING, UNKNOWN_PLATFORM},
+    library::{CHECKING, NOT_READ, UNKNOWN_PLATFORM},
     media_sources::Kind,
     nav_groups::{self, NavIcon, paint_icon},
     played_page::{Filter, did_not_start},
@@ -475,11 +475,12 @@ impl App {
             },
             Figure {
                 label: "Verified",
-                // Catalogue results still being read: no figure yet.
-                value: if self.loaded && self.library.checks_pending() {
-                    CHECKING.to_owned()
-                } else {
-                    library(self.library.verification.verified)
+                // Catalogue results still being read, or not readable: no figure.
+                value: match self.library.verified_games() {
+                    Some(verified) => library(verified),
+                    None if !self.loaded => known(None),
+                    None if self.library.results_failed() => NOT_READ.to_owned(),
+                    None => CHECKING.to_owned(),
                 },
                 route: Route::Section(Section::Check),
             },
