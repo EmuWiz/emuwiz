@@ -348,6 +348,9 @@ fn a_library_is_made_in_one_step_and_a_cut_off_one_is_not_an_older_library() {
     let error = Database::open_read_only(&path).unwrap_err().to_string();
     assert!(error.contains("is empty: it was never set up"), "{error}");
     assert!(!error.contains("not the required current version"));
+    let health = super::check_database_health(&path);
+    assert!(health.never_set_up(), "{health:?}");
+    assert_eq!(health.schema_version, None, "no older version is claimed");
 
     let made = Database::open_or_create(&path).unwrap();
     assert_eq!(
@@ -356,6 +359,8 @@ fn a_library_is_made_in_one_step_and_a_cut_off_one_is_not_an_older_library() {
     );
     drop(made);
     Database::open_read_only(&path).unwrap();
+    let health = super::check_database_health(&path);
+    assert!(health.migrations_current && !health.never_set_up());
 }
 
 /// A library that really is older keeps its answer, and is not waited for.
@@ -369,6 +374,8 @@ fn a_page_still_says_that_an_older_library_needs_the_upgrade() {
         error.contains("schema version 7 is not the required current version"),
         "{error}"
     );
+    let health = super::check_database_health(&db);
+    assert_eq!((health.schema_version, health.error), (Some(7), None));
     assert_eq!(user_version(&db), 7);
     let _ = fs::remove_dir_all(root);
 }

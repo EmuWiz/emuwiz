@@ -1781,27 +1781,11 @@ impl Database {
         }
 
         let connection = open_read_only_connection(path)?;
-        let read_version = || {
-            connection
-                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                .map_err(|error| read_only_database_error(path, "read schema version", &error))
-        };
-        let mut current_version = read_version()?;
+        let mut current_version = connection
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .map_err(|error| read_only_database_error(path, "read schema version", &error))?;
         if current_version == 0 {
-            // The first scan of a new profile makes the library while pages
-            // already read it. Until its one commit it looks like this, and it
-            // is not an older library: wait for its creator, as every opener
-            // that may write does. With no creator at work nothing is waited
-            // for.
-            drop(wait_for_upgrade_lock(path)?);
-            current_version = read_version()?;
-            if current_version == 0 && is_empty_database(&connection)? {
-                // Its creation was cut off. There is nothing to upgrade.
-                return Err(ArchiveFsError::Database(format!(
-                    "the library database at {} is empty: it was never set up",
-                    path.display()
-                )));
-            }
+            current_version = version_once_made(path, &connection)?;
         }
         let expected_version = latest_known_version(MIGRATIONS);
         if current_version > expected_version {
@@ -2285,6 +2269,28 @@ enum ExistingDatabase {
     Current,
     /// No schema objects and `user_version` 0: nothing to lose, may be built.
     EmptyUnversioned,
+}
+
+/// Part of the answer for a library file without any content.
+const NEVER_SET_UP: &str = "is empty: it was never set up";
+
+/// The version of a library that was just read as version 0.
+///
+/// The first scan of a new profile makes the library while pages already read
+/// it. Until its one commit it looks like this, and it is not an older
+/// library: its creator is waited for, as every opener that may write does.
+/// With no creator at work nothing is waited for. A file that is still empty
+/// then is one whose creation was cut off; there is nothing to upgrade in it.
+fn version_once_made(path: &Path, connection: &Connection) -> Result<i64> {
+    drop(wait_for_upgrade_lock(path)?);
+    let version = schema_version(connection)?;
+    if version == 0 && is_empty_database(connection)? {
+        return Err(ArchiveFsError::Database(format!(
+            "the library database at {} {NEVER_SET_UP}",
+            path.display()
+        )));
+    }
+    Ok(version)
 }
 
 /// Holds no table or other object at all.
@@ -3834,6 +3840,17 @@ pub struct DatabaseHealth {
     pub error: Option<String>,
 }
 
+impl DatabaseHealth {
+    /// The file is there but empty: its creation was cut off. The next scan
+    /// makes the library; there is nothing to upgrade or to back up.
+    #[must_use]
+    pub fn never_set_up(&self) -> bool {
+        self.error
+            .as_deref()
+            .is_some_and(|error| error.contains(NEVER_SET_UP))
+    }
+}
+
 /// Reports on the database at `path` without mutating it in any way.
 pub fn check_database_health(path: impl AsRef<Path>) -> DatabaseHealth {
     let path = path.as_ref().to_path_buf();
@@ -3861,7 +3878,12 @@ pub fn check_database_health(path: impl AsRef<Path>) -> DatabaseHealth {
             // pending migrations both leave `schema_version` as `None`/
             // stale, and a caller cannot tell them apart without this
             // error being carried through.
-            let schema_version_result = schema_version(&connection);
+            // A library that is being made, or was never made, is not one
+            // with pending migrations.
+            let schema_version_result = match schema_version(&connection) {
+                Ok(0) => version_once_made(&path, &connection),
+                read => read,
+            };
             let schema_version_value = schema_version_result.as_ref().ok().copied();
             let foreign_keys_value = foreign_keys_enabled(&connection).unwrap_or(false);
             let migrations_current = schema_version_value == Some(latest_known_version(MIGRATIONS));

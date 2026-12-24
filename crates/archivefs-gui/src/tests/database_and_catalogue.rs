@@ -3489,6 +3489,27 @@ fn directory_listing(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
     rows
 }
 
+/// An empty file is what a cut-off creation leaves: no upgrade is offered,
+/// and nothing says that games are lost.
+#[test]
+fn an_empty_library_file_is_not_an_outdated_library() {
+    let dir = database_test_dir("empty-library-file");
+    let empty = dir.join("library.sqlite3");
+    std::fs::File::create(&empty).unwrap();
+    let before = directory_listing(&dir);
+    match load_database_snapshot_at(&empty, &dir.join("config.toml"), None) {
+        Err(DatabaseLoadError::Failed { message }) => {
+            assert!(
+                message.contains("is empty: it was never set up"),
+                "{message}"
+            );
+        }
+        Err(DatabaseLoadError::Outdated { .. }) => panic!("the upgrade was offered"),
+        _ => panic!("an empty file is no library"),
+    }
+    assert_eq!(directory_listing(&dir), before);
+}
+
 #[test]
 fn plain_load_of_missing_or_outdated_databases_creates_and_changes_nothing() {
     let dir = database_test_dir("plain-load-no-side-effects");

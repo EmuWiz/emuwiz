@@ -248,7 +248,7 @@ pub(crate) fn load_database_snapshot_at(
         // The normal no-scan load below never reaches this branch.
         let upgrade = if database_path.is_file() {
             let health = check_database_health(database_path);
-            if health.migrations_current {
+            if health.migrations_current || health.never_set_up() {
                 None
             } else {
                 // Older backups are moved aside, never deleted, so a full
