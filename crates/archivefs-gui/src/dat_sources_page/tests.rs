@@ -4572,6 +4572,7 @@ fn a_cancelled_audit_never_appears_complete() {
             enrichment: None,
             corrections: None,
             plan: None,
+            plan_notice: None,
         })
         .unwrap();
     page.poll();
@@ -6669,10 +6670,26 @@ fn the_older_rename_holds_a_file_on_a_name_an_unfinished_undo_needs() {
         ),
     ];
     let mut shown = plan.clone();
-    rename_guard::block_reserved_proposals(&mut shown, &journal);
+    assert_eq!(
+        rename_guard::block_reserved_proposals(&mut shown, &journal),
+        None
+    );
     assert_eq!(shown.proposals[0].state, ProposalState::Blocked);
     assert!(shown.proposals[0].blockers[0].contains("finish that Undo first"));
     assert_eq!(shown.proposals[1].state, ProposalState::Suggested);
+
+    // A damaged record is named with the plan, and the plan stays.
+    let damaged = journal.join("zz-damaged.json");
+    std::fs::write(&damaged, b"{ not a journal").unwrap();
+    page.rename_plan_error = rename_guard::block_reserved_proposals(&mut plan.clone(), &journal);
+    page.rename_plan = Some(shown);
+    let output = render(&page.view(), &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(
+        &output,
+        "A History record could not be read"
+    ));
+    std::fs::remove_file(&damaged).unwrap();
+    page.rename_plan_error = None;
 
     // An older plan, applied now.
     page.rename_plan = Some(plan);

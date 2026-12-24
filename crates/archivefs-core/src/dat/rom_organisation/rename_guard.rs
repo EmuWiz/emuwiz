@@ -688,11 +688,12 @@ pub fn block_reserved_names(
 }
 
 /// As [`block_reserved_names`], for a plan of the older DAT rename page.
-/// History that cannot be reached blocks every row with that reason.
+/// History that cannot be reached blocks every row with that reason. Returns
+/// the one notice about damaged History records, if any.
 pub fn block_reserved_proposals(
     plan: &mut crate::dat::rename_plan::RenamePlan,
     journal_dir: &Path,
-) {
+) -> Option<String> {
     use crate::dat::rename_plan::{ProposalState, RenamePlanCounts};
     let reserved = super::game_rename::ReservedNames::read(journal_dir);
     for proposal in &mut plan.proposals {
@@ -716,6 +717,7 @@ pub fn block_reserved_proposals(
         }
     }
     plan.counts = RenamePlanCounts::from_proposals(&plan.proposals);
+    reserved.ok()?.damaged_notice()
 }
 
 /// At Apply, directly before the writes: the games (by

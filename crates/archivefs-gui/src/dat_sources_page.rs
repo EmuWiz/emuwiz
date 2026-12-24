@@ -1537,6 +1537,13 @@ pub(crate) struct RenamePlanView {
     pub(crate) error: Option<String>,
 }
 
+impl RenamePlanView {
+    /// Only the reason is shown: there is no plan behind it.
+    fn not_produced(&self) -> bool {
+        self.error.is_some() && self.scan_root.is_empty()
+    }
+}
+
 fn portability_target_label(target: PortabilityTarget) -> &'static str {
     match target {
         PortabilityTarget::Linux => "Linux",
@@ -3012,6 +3019,8 @@ enum JobMessage {
         /// The read-only rename plan derived from the audit, when one could be
         /// built (and was not cancelled).
         plan: Option<Box<RenamePlan>>,
+        /// Said with the plan when a History record is damaged.
+        plan_notice: Option<String>,
     },
     Failed(String),
     /// An audit found only files on remote storage and read none of them.
@@ -5158,6 +5167,7 @@ impl DatSourcesPageState {
                     enrichment,
                     corrections,
                     plan,
+                    plan_notice,
                 }) => {
                     if job.cancel_requested {
                         // A cancelled audit never appears complete - even when
@@ -5192,7 +5202,7 @@ impl DatSourcesPageState {
                         match plan {
                             Some(plan) => {
                                 self.rename_plan = Some(*plan);
-                                self.rename_plan_error = None;
+                                self.rename_plan_error = plan_notice;
                             }
                             None => {
                                 self.rename_plan = None;
@@ -8527,6 +8537,7 @@ impl DatSourcesPageState {
                         &sender,
                         JobMessage::Progress("Building rename plan…".to_string()),
                     );
+                    let mut plan_notice = None;
                     let plan = build_rename_plan(
                         &outcome,
                         &RenamePlanContext { generation },
@@ -8534,7 +8545,7 @@ impl DatSourcesPageState {
                     )
                     .ok()
                     .map(|mut plan| {
-                        rename_guard::block_reserved_proposals(&mut plan, &history);
+                        plan_notice = rename_guard::block_reserved_proposals(&mut plan, &history);
                         Box::new(plan)
                     });
                     sender.send(JobMessage::Audited {
@@ -8543,6 +8554,7 @@ impl DatSourcesPageState {
                         enrichment,
                         corrections,
                         plan,
+                        plan_notice,
                     })
                 }
                 Err(archivefs_core::dat::sources::audit_run::DatAuditError::Cancelled) => {
@@ -8655,6 +8667,7 @@ impl DatSourcesPageState {
                         &sender,
                         JobMessage::Progress("Building combined rename plan…".to_string()),
                     );
+                    let mut plan_notice = None;
                     let plan = build_rename_plan(
                         &outcome,
                         &RenamePlanContext { generation },
@@ -8662,7 +8675,7 @@ impl DatSourcesPageState {
                     )
                     .ok()
                     .map(|mut plan| {
-                        rename_guard::block_reserved_proposals(&mut plan, &history);
+                        plan_notice = rename_guard::block_reserved_proposals(&mut plan, &history);
                         Box::new(plan)
                     });
                     sender.send(JobMessage::Audited {
@@ -8671,6 +8684,7 @@ impl DatSourcesPageState {
                         enrichment: None,
                         corrections: None,
                         plan,
+                        plan_notice,
                     })
                 }
                 Err(archivefs_core::dat::sources::audit_run::DatAuditError::Cancelled) => {
@@ -12835,6 +12849,9 @@ pub(crate) fn show_quick_rename_page(
                         .color(theme::muted(ui))
                         .small(),
                     );
+                }
+                if let Some(notice) = &plan.error {
+                    ui.colored_label(theme::WARNING, notice);
                 }
                 if conflicts > 0 {
                     ui.label(
@@ -17319,7 +17336,13 @@ fn show_rename_plan_section(
         }
         if let Some(error) = &plan.error {
             ui.add_space(4.0);
-            widgets::banner(ui, "Plan not produced", error, widgets::StatusTone::Warning);
+            // With a plan it is the notice about a damaged History record.
+            let title = if plan.not_produced() {
+                "Plan not produced"
+            } else {
+                "A History record could not be read"
+            };
+            widgets::banner(ui, title, error, widgets::StatusTone::Warning);
         }
 
         ui.add_space(6.0);
