@@ -141,7 +141,11 @@ pub(super) fn offer(ui: &mut egui::Ui, state: &State, kept: &[&Path], checking: 
 /// Does what [`offer`] was asked last frame. Forget changes the list at
 /// once and the two record files on a short worker thread.
 pub(super) fn apply(context: &egui::Context, saves: &mut super::saves_states::SavesStatesState) {
-    let Some(request) = context.data_mut(|data| data.remove_temp::<Request>(request_id())) else {
+    let Some(request) = context.data_mut(|data| {
+        let request = data.get_temp::<Request>(request_id());
+        data.remove::<Request>(request_id());
+        request
+    }) else {
         return;
     };
     match request {
