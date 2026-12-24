@@ -335,7 +335,6 @@ impl DiscZipRequest {
     fn execute_ps1(&self, setup: &Ps1ZipSetup) -> Result<StandaloneProcess, String> {
         let set = archivefs_core::zip_disc_set::disc_set_in_zip(&self.zip)?;
         let folder = disc_zip_stage::disc_play_folder()?;
-        let settings = archivefs_core::disc_keep::DiscPlaySettings::load();
         archivefs_core::zip_disc_set::check_room_after_unpacking(
             &folder,
             set.copy_bytes(),
