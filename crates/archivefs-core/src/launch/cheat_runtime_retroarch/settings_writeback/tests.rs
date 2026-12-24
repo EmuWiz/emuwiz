@@ -874,6 +874,10 @@ fn the_players_own_file_is_not_an_override_of_itself() {
         format!("{copy}rgui_config_directory = \"{folder}\"\n"),
     )
     .unwrap();
+    // A full copy of the settings file lying beside the original lists every
+    // setting, and is not an override either: overrides are in the core's
+    // folder, never loose in the configuration folder.
+    fs::copy(&w.real, w.real.parent().unwrap().join("retroarch-old.cfg")).unwrap();
     played(&c, &[("audio_volume", "-3.000000")]);
     let r = write_back(&w);
     assert!(

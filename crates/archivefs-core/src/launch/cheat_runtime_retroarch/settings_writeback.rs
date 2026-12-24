@@ -545,7 +545,12 @@ impl Overrides {
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("cfg") || e.eq_ignore_ascii_case("rmp"));
-            if !is_override || self.own_file.as_deref() == Some(path.as_path()) {
+            // RetroArch's overrides are in a folder named after the core
+            // (`<config>/<core>/<name>.cfg`), never loose in the configuration
+            // folder itself: a copy of the settings file lying beside the
+            // original is not one. The player's own file is skipped too, also
+            // when it is reached another way.
+            if !is_override || depth == 0 || self.own_file.as_deref() == Some(path.as_path()) {
                 continue;
             }
             *seen += 1;
