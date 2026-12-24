@@ -1411,6 +1411,45 @@ fn a_system_chosen_and_then_saved_is_taken_back_as_if_never_chosen() {
     assert!(!saved.automatic_system_declined);
 }
 
+/// "Save" at the top of the page has the same way on as in the list, and the
+/// words name a button that is there.
+#[test]
+fn a_refused_save_names_the_button_that_helps() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat"]);
+    let switch_off = |id: &str| DatSourcesPageAction::SetEnabled {
+        id: id.into(),
+        enabled: false,
+    };
+    let mut other = fixture.page();
+    other.apply(switch_off("two"));
+    other.apply(DatSourcesPageAction::Save);
+    let on_disk = std::fs::read(&fixture.config_path).unwrap();
+
+    page.apply(switch_off("one"));
+    page.apply(DatSourcesPageAction::Save);
+
+    let output = render(&page.view(), &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(
+        &output,
+        "Nothing was saved. Read the list again"
+    ));
+    assert!(rendered_text_contains(
+        &output,
+        "Read the list again, without these changes"
+    ));
+    assert!(!rendered_text_contains(&output, "Reload"));
+    assert!(!rendered_text_contains(&output, "Try Save again"));
+    assert_eq!(std::fs::read(&fixture.config_path).unwrap(), on_disk);
+
+    // Another save still runs: waiting is enough, the changes stay.
+    let busy = DatSourcesSaveError::Busy.to_string();
+    page.save_state = DatSaveState::Failed(busy.clone());
+    let output = render(&page.view(), &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(&output, &busy));
+    assert!(!rendered_text_contains(&output, "Read the list again"));
+}
+
 /// Another program or a check wrote the file: nothing is overwritten, the
 /// refusal is said where the button was, and the button stays.
 #[test]
@@ -3311,7 +3350,7 @@ fn render_running_card(running: &RunningJobView) -> egui::FullOutput {
 }
 
 /// The same helper the shared widgets' own tests use.
-fn rendered_text_contains(output: &egui::FullOutput, needle: &str) -> bool {
+pub(super) fn rendered_text_contains(output: &egui::FullOutput, needle: &str) -> bool {
     fn shape_contains(shape: &egui::Shape, needle: &str) -> bool {
         match shape {
             egui::Shape::Text(text_shape) => text_shape.galley.text().contains(needle),

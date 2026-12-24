@@ -8,18 +8,18 @@
 //! file work never freezes the window.  Results are applied through the same
 //! `finish_*` functions Gold uses, so state transitions are identical.
 
+use super::discovery_roots;
 use super::{
     EmulatorInventoryPageState, UpdateReview, channel_label, eligibility_label,
     installation_type_label, rollback_confirmation_phrase, update_artifact,
     update_confirmation_phrase, update_status_label,
 };
-use super::{discover_records, discovery_roots};
 use archivefs_core::emulator_inventory;
 use archivefs_core::emulator_inventory::EmulatorInstallation;
 use archivefs_core::emulator_update::{
     self, HttpsUpdateDownloader, OfficialMetadataProvider, QuiescenceEvidence, UpdateArtifact,
     UpdateDownloader, UpdateExecutionEligibility, UpdateExecutionError, UpdateJournal,
-    UpdateReport, UpdateResult, UpdateStatus, actionable_undo, execute_staged_update,
+    UpdateRecordEntry, UpdateReport, UpdateResult, UpdateStatus, execute_staged_update,
     plan_staged_update, probe_executable_quiescence, probe_update_quiescence, recover_update,
     rollback_staged_update,
 };
@@ -151,6 +151,8 @@ enum JobDone {
         UpdateReport,
         Box<archivefs_core::emulator_inventory::EmulatorInventory>,
         Vec<PlannedUpdate>,
+        // The Update Centre rows, read from disk once here, never per frame.
+        Vec<update_centre::UpdateCentreRow>,
     ),
     /// A maintenance action finished: what to tell the player.
     Maintenance(Result<String, String>),
@@ -180,12 +182,29 @@ pub(super) struct BlueUpdateState {
     /// runs, so a launch started during a long download is still seen.
     tracked: Arc<AtomicBool>,
     backend: Option<Arc<dyn UpdateBackend>>,
+    /// The read of the saved records now under way on a worker, and the
+    /// number of the newest read asked for.
+    pub(super) records_job: Option<mpsc::Receiver<RecordsRead>>,
+    pub(super) records_seq: u64,
+    /// Folders that did not answer when the records were last read.
+    pub(super) silent_folders: Vec<(PathBuf, super::Held)>,
+    /// Stopped reads tried again by themselves, and whether the last one ended
+    /// for good ("Try again" is then offered).
+    pub(super) records_retries: u8,
+    pub(super) records_failed: bool,
+    /// After an update finished: the Undo review to take from the next read.
+    pub(super) undo_review_wanted: Option<PathBuf>,
     /// Saved update records have been read once for this page.
-    records_loaded: bool,
+    pub(super) records_loaded: bool,
+    /// The review's file facts, read once per review (never per frame):
+    /// (transaction, size words, why not).
+    review_notes: Option<(String, String, Option<String>)>,
     /// Automatic-maintenance preferences, read once and rewritten on change.
     prefs: Option<MaintenancePrefs>,
     /// What each pending update would use, worked out on the worker.
     plan: Vec<PlannedUpdate>,
+    /// The Update Centre rows of the last check, built on the worker.
+    rows: Vec<update_centre::UpdateCentreRow>,
     /// The newest Undo record per Flatpak.
     flatpak_records: Vec<FlatpakUpdateRecord>,
     /// A package update waiting for the player's confirmation.
@@ -201,6 +220,15 @@ pub(super) struct BlueUpdateState {
     apt_accept_no_rollback: bool,
 }
 
+/// One finished read of the saved update records.
+pub(super) struct RecordsRead {
+    pub(super) number: u64,
+    pub(super) records: Vec<UpdateRecordEntry>,
+    pub(super) assessment: archivefs_core::emulator_update::RecordAssessment,
+    /// Folders that did not answer in time: their records are not known.
+    pub(super) silent: Vec<(PathBuf, super::Held)>,
+}
+
 /// What the user asked for during one frame; applied after drawing.
 enum Intent {
     Check,
@@ -211,6 +239,7 @@ enum Intent {
     Undo,
     Recover(PathBuf, Box<UpdateJournal>),
     Maint(maintenance::MaintIntent),
+    ReadAgain,
 }
 
 impl EmulatorInventoryPageState {
@@ -225,6 +254,7 @@ impl EmulatorInventoryPageState {
     /// collects any finished operation even when the page is not on screen.
     pub(crate) fn sync_blue(&mut self, emulator_running: bool) {
         self.set_tracked(emulator_running);
+        self.poll_records();
         self.poll_blue();
     }
 
@@ -290,9 +320,10 @@ impl EmulatorInventoryPageState {
         let root = job.root.clone();
         self.blue.job = None;
         match done {
-            JobDone::Checked(report, resolved, plan) => {
+            JobDone::Checked(report, resolved, plan, rows) => {
                 self.inventory = Some(*resolved);
                 self.blue.plan = plan;
+                self.blue.rows = rows;
                 self.note_check_finished();
                 self.error = None;
                 self.feedback = None;
@@ -345,7 +376,9 @@ impl EmulatorInventoryPageState {
         match roots {
             Ok(roots) => {
                 let inventory = emulator_inventory::discover_installed_emulators_read_only();
-                self.records = discover_records(&inventory, &roots);
+                self.start_records_read(inventory, roots);
+                #[cfg(test)]
+                self.wait_for_records();
             }
             Err(e) => {
                 self.error = Some(format!("Update recovery discovery needs review: {e}"));
@@ -382,7 +415,17 @@ impl EmulatorInventoryPageState {
                 }
                 let report = backend.check(&installations);
                 let plan = backend.plan(&installations, &report);
-                JobDone::Checked(report, Box::new(resolved), plan)
+                let rows: Vec<_> = report
+                    .results
+                    .iter()
+                    .filter_map(|r| {
+                        let i = installations
+                            .iter()
+                            .find(|i| i.executable_path == r.executable_path)?;
+                        Some(update_centre::row_for(i, r.clone()))
+                    })
+                    .collect();
+                JobDone::Checked(report, Box::new(resolved), plan, rows)
             },
         );
     }
@@ -434,7 +477,12 @@ impl EmulatorInventoryPageState {
         }
         let backend = self.backend();
         let tracked = self.blue.tracked.clone();
-        let root = review.installation.installation_root.clone();
+        // The record lives beside the REAL file (a link's own folder is not
+        // where Recover looks for it).
+        let root = review.plan.target_path.parent().map_or_else(
+            || review.installation.installation_root.clone(),
+            Path::to_path_buf,
+        );
         self.error = None;
         self.spawn(
             ctx,
@@ -517,6 +565,7 @@ impl EmulatorInventoryPageState {
     /// the shared state and the background worker.
     pub(crate) fn show_blue(&mut self, ui: &mut egui::Ui, emulator_running: bool) {
         self.set_tracked(emulator_running);
+        self.poll_records();
         self.ensure_records_loaded();
         let busy = self.poll_blue();
         let ctx = ui.ctx().clone();
@@ -524,7 +573,7 @@ impl EmulatorInventoryPageState {
 
         ui.heading("Emulator updates");
         ui.label(
-            "EmuWiz replaces one standalone emulator program at a time. It only updates an install it can prove is its own, from the emulator's official release, after the download matches a published SHA-256 and the emulator is proven stopped. Package-manager and Flatpak installs are updated by their own tools.",
+            "EmuWiz replaces one standalone emulator program at a time, including an AppImage you downloaded yourself. It takes the update only from the emulator's official release, after the download matches a published SHA-256 and the emulator is proven stopped. It never replaces your own build, or a file another program looks after. Package-manager and Flatpak installs are updated by their own tools.",
         );
         ui.label("The previous program is always kept, and Undo puts it back. Nothing is deleted.");
 
@@ -580,6 +629,34 @@ impl EmulatorInventoryPageState {
                 self.review = None;
                 self.confirmation.clear();
             }
+            Some(Intent::ReadAgain) => {
+                self.blue.records_failed = false;
+                self.blue.records_retries = 0;
+                self.blue.records_loaded = false;
+            }
+            Some(Intent::Apply)
+                if self.review.as_ref().is_some_and(|review| {
+                    self.blue.silent_folders.iter().any(|(folder, _)| {
+                        review.plan.target_path.starts_with(folder)
+                            || review.installation.installation_root.starts_with(folder)
+                    })
+                }) =>
+            {
+                // Only the programs in a folder that does not answer are held
+                // back: an earlier unfinished update there cannot be seen.
+                self.error = Some(
+                    "The folder this emulator is in does not answer, so earlier updates there cannot be checked. Nothing was changed; try again when the drive is back."
+                        .into(),
+                );
+            }
+            Some(Intent::Apply | Intent::Undo | Intent::Recover(..) | Intent::ReviewUndo(_))
+                if self.records_checking() =>
+            {
+                // An earlier unfinished update may be among the records still
+                // being read: nothing that changes a program starts until the
+                // answer is in.
+                self.error = Some("Still checking earlier updates. Try again in a moment.".into());
+            }
             Some(Intent::Apply) => self.start_apply(&ctx),
             Some(Intent::ReviewUndo(target)) => self.review_undo_for(&target),
             Some(Intent::Undo) => self.start_undo(&ctx),
@@ -600,16 +677,7 @@ impl EmulatorInventoryPageState {
         if report.results.is_empty() {
             ui.label("No installed emulator was found to check.");
         }
-        let waiting = report
-            .results
-            .iter()
-            .filter(|r| r.status == UpdateStatus::UpdateAvailable)
-            .count();
-        ui.strong(match waiting {
-            0 => "Everything checked is up to date.".to_string(),
-            1 => "1 emulator has an update.".to_string(),
-            n => format!("{n} emulators have updates."),
-        });
+        ui.strong(check_summary(&report.results));
         for result in &report.results {
             let installation = inventory
                 .installations
@@ -617,7 +685,12 @@ impl EmulatorInventoryPageState {
                 .find(|i| i.executable_path == result.executable_path);
             // The same row the Update Centre uses: install method in words,
             // and the plain reason when EmuWiz cannot update it itself.
-            let row = installation.map(|i| update_centre::row_for(i, result.clone()));
+            let row = self
+                .blue
+                .rows
+                .iter()
+                .find(|r| r.result.executable_path == result.executable_path)
+                .cloned();
             ui.push_id(("blue_update", &result.executable_path), |ui| {
                 ui.group(|ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -724,6 +797,51 @@ impl EmulatorInventoryPageState {
                 ui.label(value);
             });
         }
+        {
+            if self
+                .blue
+                .review_notes
+                .as_ref()
+                .is_none_or(|(id, _, _)| *id != plan.transaction_id)
+            {
+                let size = std::fs::metadata(&plan.target_path)
+                    .map(|m| format!("{:.1} MiB", m.len() as f64 / 1_048_576.0))
+                    .unwrap_or_else(|_| "size unknown".into());
+                let why =
+                    archivefs_core::emulator_update_centre::update_blocker(&review.installation);
+                self.blue.review_notes = Some((plan.transaction_id.clone(), size, why));
+            }
+            let (_, size, why) = self.blue.review_notes.clone().unwrap_or_default();
+            ui.strong(format!(
+                "{} {} \u{2192} {}: the old program is kept ({size}) at {}.",
+                review.installation.emulator.label(),
+                plan.installed_version,
+                plan.new_version,
+                plan.rollback_path.display()
+            ));
+            ui.label(format!(
+                "The new program goes to {}; the old one is not deleted, and Undo puts it back.",
+                plan.target_path.display()
+            ));
+            let name = review
+                .installation
+                .executable_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !plan.installed_version.is_empty() && name.contains(&plan.installed_version) {
+                ui.label(format!(
+                    "The name {name} stays, though it now starts {}: shortcuts and your chosen emulator keep working, and this page shows the real version.",
+                    plan.new_version
+                ));
+            }
+            if let Some(why) = why {
+                ui.label(why);
+            }
+            if let Some(sentence) = &review.update.warning {
+                ui.colored_label(egui::Color32::from_rgb(235, 178, 76), sentence);
+            }
+        }
         if plan.save_state_warning {
             ui.colored_label(
                 egui::Color32::from_rgb(235, 178, 76),
@@ -763,6 +881,9 @@ impl EmulatorInventoryPageState {
     }
 
     fn blue_undo(&mut self, ui: &mut egui::Ui, busy: bool, intent: &mut Option<Intent>) {
+        if self.records_checking() {
+            return;
+        }
         let mut targets: Vec<PathBuf> = self
             .records
             .iter()
@@ -773,7 +894,7 @@ impl EmulatorInventoryPageState {
         targets.dedup();
         let mut heading = false;
         for target in targets {
-            if actionable_undo(&self.records, &target).is_none() {
+            if !self.undo_targets.contains(&target) {
                 continue;
             }
             if !heading {
@@ -794,10 +915,15 @@ impl EmulatorInventoryPageState {
         if let Some(journal) = self.review_journal.clone() {
             ui.group(|ui| {
                 ui.strong(format!("Undo {} update", journal.emulator.label()));
+                let earlier = if journal.old_version == archivefs_core::emulator_update::UNKNOWN_VERSION {
+                    "the earlier".to_string()
+                } else {
+                    journal.old_version.clone()
+                };
                 ui.label(format!(
                     "Restores {} {} at {}. Undo re-checks the installed program and the kept copy by hash and refuses if either changed. The newer program is kept beside it, not deleted.",
                     journal.emulator.label(),
-                    journal.old_version,
+                    earlier,
                     journal.target_path.display()
                 ));
                 let expected = rollback_confirmation_phrase(journal.emulator);
@@ -815,10 +941,38 @@ impl EmulatorInventoryPageState {
     }
 
     fn blue_recovery(&self, ui: &mut egui::Ui, busy: bool, intent: &mut Option<Intent>) {
+        if self.records_checking() {
+            ui.separator();
+            ui.label("Checking earlier updates…");
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        for (folder, why) in &self.blue.silent_folders {
+            ui.separator();
+            let words = match why {
+                super::Held::NoAnswer => "does not answer",
+                super::Held::CannotRead => "cannot be read",
+            };
+            ui.label(format!(
+                "The folder {} {words}, so earlier updates there could not be checked. Emulators in it cannot be updated until that is put right.",
+                folder.display()
+            ));
+        }
+        if self.blue.records_failed {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Reading the earlier updates stopped twice.");
+                if ui.button("Try again").clicked() {
+                    *intent = Some(Intent::ReadAgain);
+                }
+            });
+        }
         let attention: Vec<_> = self
             .records
             .iter()
-            .filter(|e| e.needs_attention())
+            .zip(self.attention.iter())
+            .filter(|(_, needs)| **needs)
+            .map(|(entry, _)| entry)
             .collect();
         if attention.is_empty() {
             return;
@@ -865,6 +1019,54 @@ impl EmulatorInventoryPageState {
 
 #[cfg(test)]
 mod tests;
+
+/// The one sentence above the results. "Up to date" is said only when every
+/// emulator was really checked: one that could not be checked is counted and
+/// its reason named, never folded into "up to date".
+fn check_summary(results: &[UpdateResult]) -> String {
+    if results.is_empty() {
+        // "No installed emulator was found to check." says it already.
+        return String::new();
+    }
+    let updates = results
+        .iter()
+        .filter(|r| r.status == UpdateStatus::UpdateAvailable)
+        .count();
+    let mut reasons: Vec<&'static str> = Vec::new();
+    let mut unchecked = 0;
+    for result in results {
+        let reason = match result.status {
+            UpdateStatus::Offline => "no internet connection",
+            UpdateStatus::LatestUnknown => "no release information could be read",
+            UpdateStatus::VersionUnknown => "the installed version could not be read",
+            UpdateStatus::ComparisonUnsupported | UpdateStatus::ChannelMismatch => {
+                "its version cannot be compared with the release"
+            }
+            _ => continue,
+        };
+        unchecked += 1;
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    let mut parts = Vec::new();
+    match updates {
+        0 => {}
+        1 => parts.push("1 emulator has an update.".to_string()),
+        n => parts.push(format!("{n} emulators have updates.")),
+    }
+    if unchecked > 0 {
+        parts.push(format!(
+            "{unchecked} could not be checked: {}.",
+            reasons.join("; ")
+        ));
+    }
+    if parts.is_empty() {
+        "Everything checked is up to date.".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
 
 fn status_colour(status: UpdateStatus) -> egui::Color32 {
     match status {

@@ -152,3 +152,110 @@ fn a_folder_that_is_listed_already_keeps_its_row() {
         before
     );
 }
+
+/// How many entries are listed, and how many are marked missing.
+fn counts(f: &Fixture) -> (usize, usize) {
+    let rows = f.rows();
+    let missing = rows
+        .iter()
+        .filter(|row| row.last_verified_missing_at.is_some())
+        .count();
+    (rows.len() - missing, missing)
+}
+
+fn unlist(f: &Fixture, folder: &Path) -> Result<usize> {
+    unlist_removed_folder_at(&f.config, &f.database, folder)
+}
+
+#[test]
+fn a_folder_taken_out_leaves_the_library_alone_and_at_once() {
+    let f = Fixture::new(&[("games", true)]);
+    f.copy("games/Copy 2");
+    let lost = f.copy("games/Lost");
+    f.scan("games");
+    // Listed after that search, as a new copy is.
+    let copy = f.copy("games/Copy");
+    f.list(&copy).unwrap();
+    assert_eq!(counts(&f), (3, 0));
+    assert!(unlist(&f, &copy).is_err(), "it is still there");
+    assert_eq!(counts(&f), (3, 0));
+
+    // Another game that went by itself is not this Undo's to judge.
+    fs::rename(&lost, f.root.join("lost")).unwrap();
+    fs::rename(&copy, f.root.join("kept")).unwrap();
+    assert_eq!(unlist(&f, &copy).unwrap(), 1);
+    assert_eq!(counts(&f), (2, 1));
+    let gone = f
+        .rows()
+        .into_iter()
+        .find(|row| row.last_verified_missing_at.is_some())
+        .unwrap();
+    assert!(gone.absolute_path.starts_with(&copy));
+    assert_eq!(unlist(&f, &copy).unwrap(), 0, "nothing is left to do");
+}
+
+#[test]
+fn without_a_complete_search_or_on_another_drive_nothing_is_marked_missing() {
+    // Listed, but the game folder was never searched.
+    let f = Fixture::new(&[("games", true)]);
+    let (games, kept) = (f.root.join("games"), f.root.join("kept"));
+    let copy = f.copy("games/Copy");
+    f.list(&copy).unwrap();
+    fs::rename(&copy, &kept).unwrap();
+    assert!(unlist(&f, &copy).is_err());
+    assert_eq!(counts(&f), (1, 0));
+    fs::rename(&kept, &copy).unwrap();
+    f.copy("games/Other");
+    f.scan("games");
+    assert_eq!(counts(&f), (2, 0));
+
+    // Switched off: its games stay listed.
+    fs::rename(&copy, &kept).unwrap();
+    let switch = |on| {
+        crate::set_source_folder_enabled_at(&f.config, &f.database, &games, on).unwrap();
+    };
+    switch(false);
+    assert!(unlist(&f, &copy).is_err());
+    assert_eq!(counts(&f), (2, 0));
+    // On again, the folder is searched at once: that search has already taken
+    // the copy off, and nothing is left to do here.
+    switch(true);
+    assert_eq!(counts(&f), (1, 1));
+    assert_eq!(unlist(&f, &copy).unwrap(), 0);
+    assert_eq!(counts(&f), (1, 1));
+    fs::rename(&kept, &copy).unwrap();
+    f.scan("games");
+    assert_eq!(counts(&f), (2, 0));
+
+    // The drive is away, or another one answers at the same place.
+    fs::rename(&games, f.root.join("first drive")).unwrap();
+    assert!(unlist(&f, &copy).is_err());
+    fs::create_dir(&games).unwrap();
+    assert!(unlist(&f, &copy).is_err());
+    assert_eq!(counts(&f), (2, 0));
+}
+
+/// A search that could not read everything is no proof, however recent.
+#[test]
+fn after_a_search_that_could_not_read_a_folder_nothing_is_marked_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(&[("games", true)]);
+    let copy = f.copy("games/Copy");
+    let locked = f.copy("games/Locked");
+    f.scan("games");
+    assert_eq!(counts(&f), (2, 0));
+    let games = f.root.join("games");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&locked).is_ok() {
+        eprintln!("NOT TESTED: these rights ignore folder permissions");
+        return;
+    }
+    let _ = crate::scan_source_folder_at(&f.config, &f.database, &games, "test");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&copy, f.root.join("kept")).unwrap();
+    assert!(unlist(&f, &copy).is_err());
+    assert_eq!(counts(&f), (2, 0));
+    // The next complete search takes it off, as the page says.
+    f.scan("games");
+    assert_eq!(counts(&f), (1, 1));
+}

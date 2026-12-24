@@ -1711,7 +1711,7 @@ impl super::App {
     pub(super) fn verified_now(&self) -> VerifiedNow {
         if self.loaded {
             self.library.verified_now()
-        } else if self.library_failure.is_some() && self.load_job.is_none() {
+        } else if self.library_read_failed() {
             VerifiedNow::NotRead
         } else {
             VerifiedNow::Reading

@@ -3932,9 +3932,10 @@ impl NativeWorkflows {
             list.needs_system = needs_system(&status).or(list.needs_system.take());
         }
         let ui_state = &mut self.status_ui;
+        ui_state.updates_on_page = part == StatusPart::Details;
         ui_state.unsaved = page.is_dirty();
         ui_state.counting = page.counting_catalogues();
-        let ask = if part == StatusPart::Details {
+        let ask = if matches!(part, StatusPart::Details | StatusPart::ActivityDetails) {
             crate::workflow_status_view::show_details(ui, &status, ui_state)
         } else if part == StatusPart::Offers {
             crate::workflow_status_view::show_offers(ui, &status, ui_state, part)
@@ -4035,10 +4036,10 @@ impl NativeWorkflows {
         self.app
             .navigate_to_sources_tab(crate::navigation::SourcesTab::Dats);
         app_polling::start_view_gated_work(&mut self.app, ui.ctx());
+        self.app.show_dat_sources_page_mode(ui, false, part);
         if part == DatPagePart::Details {
             self.app.sources_ui.dat_duel.show_section(ui);
         }
-        self.app.show_dat_sources_page_mode(ui, false, part);
         self.observe_dat_activity(activity);
         (self.app.view == crate::navigation::MainView::CheckGames).then(|| {
             self.app
