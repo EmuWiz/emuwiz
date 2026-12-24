@@ -386,6 +386,50 @@ fn what_is_left_is_given_as_the_least_it_can_be() {
     assert!(said.contains("What is left is in"), "{said}");
 }
 
+/// The same for the sizes in the lists: "at least" when a part could not be
+/// read, and never zero for what could not be read at all.
+#[test]
+fn a_size_that_could_not_be_counted_whole_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("made up");
+    let closed = folder.join("closed");
+    std::fs::create_dir_all(&closed).unwrap();
+    std::fs::write(folder.join("A.DAT"), [0u8; 1500]).unwrap();
+    std::fs::write(closed.join("B.DAT"), [0u8; 500]).unwrap();
+    assert_eq!(count(&folder), Counted::exact(2000));
+    assert_eq!(count(&folder).words(), "2.0 KB");
+
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let counted = count(&folder);
+    // An administrator (some test machines) reads it all the same.
+    let expected = if std::fs::read_dir(&closed).is_ok() {
+        Counted::exact(2000)
+    } else {
+        Counted {
+            bytes: 1500,
+            whole: false,
+        }
+    };
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(counted, expected);
+
+    let partly = Counted {
+        bytes: 1500,
+        whole: false,
+    };
+    assert_eq!(partly.words(), "at least 1.5 KB");
+    let nothing = count(&dir.path().join("not there"));
+    assert!(!nothing.is_known());
+    assert_eq!(nothing.words(), "size not known");
+    assert_eq!(
+        count(&dir.path().join("made up/A.DAT")).words(),
+        "size not known"
+    );
+    std::fs::create_dir(dir.path().join("empty")).unwrap();
+    assert_eq!(count(&dir.path().join("empty")).words(), "0 bytes");
+}
+
 /// Review R1 of #776: when the removal's journal line cannot be written,
 /// nothing is deleted and the folder is put back where it was.
 #[test]
