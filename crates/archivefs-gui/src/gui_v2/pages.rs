@@ -385,7 +385,16 @@ impl App {
                 let running = self.activity.running();
                 let queued = self.activity.queued();
                 if running == 0 && queued == 0 {
-                    ui.label("Ready · browsing does not change your game files");
+                    let note = self
+                        .native_workflows
+                        .as_ref()
+                        .and_then(|workflows| workflows.cancelled_note());
+                    if let Some(note) = note {
+                        ui.label(note);
+                        context.request_repaint_after(std::time::Duration::from_secs(31));
+                    } else {
+                        ui.label("Ready · browsing does not change your game files");
+                    }
                 } else {
                     if running > 0 {
                         super::busy_symbol::show(ui);

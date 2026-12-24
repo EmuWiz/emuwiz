@@ -68,6 +68,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+/// How long the status bar keeps the line after Cancel at the save question.
+const CANCELLED_NOTE_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(super) struct NativeWorkflows {
     pub(super) app: ArchiveFsApp,
     /// Set by the readiness card's Hasheous shortcut; Game Details takes it.
@@ -174,7 +177,7 @@ pub(super) struct NativeWorkflows {
     /// The game whose Play was refused because its BIOS check never answered.
     play_check_failed: Option<i64>,
     /// The game whose Play was cancelled at the save question: nothing was started.
-    choice_cancelled: Option<i64>,
+    choice_cancelled: Option<(i64, std::time::Instant)>,
     /// The game whose "Use … instead" saved nothing, because the copies
     /// changed after the button was drawn.
     copies_changed: Option<i64>,
@@ -713,6 +716,14 @@ fn needs_system(
 }
 
 impl NativeWorkflows {
+    /// For half a minute after Cancel at the save question, the line the
+    /// status bar shows on whatever page the person is on.
+    pub(super) fn cancelled_note(&self) -> Option<&'static str> {
+        self.choice_cancelled
+            .filter(|(_, at)| at.elapsed() < CANCELLED_NOTE_FOR)
+            .map(|_| "Nothing was started: you cancelled at the save question. Your saves are unchanged.")
+    }
+
     /// After [`Self::note_catalogue_row`]: what this game's current verified
     /// catalogue match says its system is, when `verified` (the caller's own
     /// current answer) holds. Read for launch only; nothing is saved.
@@ -1368,7 +1379,10 @@ impl NativeWorkflows {
                     crate::ui::components::StatusTone::Warning,
                 );
             }
-            if self.choice_cancelled == Some(game_id) {
+            if self
+                .choice_cancelled
+                .is_some_and(|(game, _)| game == game_id)
+            {
                 crate::ui::components::banner(
                     ui,
                     "Nothing was started",

@@ -225,7 +225,7 @@ impl NativeWorkflows {
             cancel = !working && ui.button("Cancel (don't start the game)").clicked();
         });
         if cancel {
-            self.choice_cancelled = Some(asked_for);
+            self.choice_cancelled = Some((asked_for, std::time::Instant::now()));
             self.save_choice = None;
             self.save_check = None;
             self.pending_play = None;
