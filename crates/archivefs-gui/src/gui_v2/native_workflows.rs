@@ -986,6 +986,10 @@ impl NativeWorkflows {
     pub(super) fn poll(&mut self, context: &egui::Context, activity: &mut Activity) {
         self.show_save_choice(context);
         self.show_disc_choice(context);
+        crate::ratarmount_install::show(context);
+        if crate::ratarmount_install::take_installed() {
+            self.recheck_readiness_in_place(context);
+        }
         self.scummvm_trainer.poll();
         self.poll_texture_jobs(context);
         self.poll_cheat_catalogues(context);
@@ -2153,6 +2157,11 @@ impl NativeWorkflows {
         }
         if action == ReadinessAction::PlayFromZip {
             self.play_from_zip(game_id);
+            return None;
+        }
+        if action == ReadinessAction::InstallRatarmount {
+            // Asks first; nothing is downloaded until the person says yes.
+            crate::ratarmount_install::start(context);
             return None;
         }
         if action == ReadinessAction::RecheckReadiness {
@@ -8713,6 +8722,7 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         | ReadinessAction::CancelCheck
         | ReadinessAction::LookUpOnline
         | ReadinessAction::PlayFromZip
+        | ReadinessAction::InstallRatarmount
         | ReadinessAction::UseOtherCopy(_) => None,
         ReadinessAction::PrepareCopy => Some(Route::Tool(super::routes::ToolPage::GameRecovery)),
         ReadinessAction::ReviewDiscSet => Some(Route::Section(Section::MultiDisc)),

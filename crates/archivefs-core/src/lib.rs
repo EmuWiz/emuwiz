@@ -1549,16 +1549,11 @@ fn complete_doctor_report(
         }
     }
 
-    if command_available(&config.ratarmount_bin) {
-        report.pass(
-            "ratarmount",
-            format!("{} is available", config.ratarmount_bin),
-        );
+    let ratarmount = emulator_download::ratarmount::resolved_ratarmount(&config.ratarmount_bin);
+    if command_available(&ratarmount) {
+        report.pass("ratarmount", format!("{ratarmount} is available"));
     } else {
-        report.fail(
-            "ratarmount",
-            format!("{} was not found", config.ratarmount_bin),
-        );
+        report.fail("ratarmount", ratarmount_not_found(&config.ratarmount_bin));
     }
 
     if command_available("fusermount3") || command_available("umount") {
@@ -1946,7 +1941,8 @@ fn run_setup_diagnostics_with_checks(
         .as_ref()
         .and_then(|fields| fields.ratarmount_bin.as_deref())
         .unwrap_or("ratarmount");
-    let ratarmount_ready = command_check(ratarmount_name);
+    let ratarmount_resolved = emulator_download::ratarmount::resolved_ratarmount(ratarmount_name);
+    let ratarmount_ready = command_check(&ratarmount_resolved);
     let unmount_ready = command_check("fusermount3") || command_check("umount");
     let ready_for_scanning = config_valid && sources_ready;
     // An unprobed mount root can never make actions "ready": EmuWiz has
@@ -2077,9 +2073,9 @@ fn run_setup_diagnostics_with_checks(
         "ratarmount is available",
         ratarmount_ready,
         if ratarmount_ready {
-            format!("{ratarmount_name} is available.")
+            format!("{ratarmount_resolved} is available.")
         } else {
-            format!("{ratarmount_name} was not found.")
+            format!("{}.", ratarmount_not_found(ratarmount_name))
         },
         "EmuWiz uses ratarmount to expose archive contents as read-only folders.",
         "Install ratarmount and ensure it is available on PATH, then refresh diagnostics.",
@@ -2545,16 +2541,11 @@ fn run_config_check_with_mount_root_creation(
     }
 
     let ratarmount_bin = fields.ratarmount_bin.as_deref().unwrap_or("ratarmount");
-    if command_available(ratarmount_bin) {
-        report.pass(
-            "ratarmount binary",
-            format!("{ratarmount_bin} is available"),
-        );
+    let ratarmount = emulator_download::ratarmount::resolved_ratarmount(ratarmount_bin);
+    if command_available(&ratarmount) {
+        report.pass("ratarmount binary", format!("{ratarmount} is available"));
     } else {
-        report.error(
-            "ratarmount binary",
-            format!("{ratarmount_bin} was not found"),
-        );
+        report.error("ratarmount binary", ratarmount_not_found(ratarmount_bin));
     }
 
     if command_available("fusermount3") || command_available("umount") {
@@ -6790,7 +6781,11 @@ pub struct RatarmountBackend {
 impl RatarmountBackend {
     pub fn new(ratarmount_bin: impl Into<String>) -> Self {
         Self {
-            ratarmount_bin: ratarmount_bin.into(),
+            // A Ratarmount the person chose always wins; EmuWiz's own is used
+            // only when the plain default command is not found.
+            ratarmount_bin: emulator_download::ratarmount::resolved_ratarmount(
+                &ratarmount_bin.into(),
+            ),
         }
     }
 
@@ -11793,6 +11788,20 @@ fn lazy_unmount_path(path: &Path) -> Result<LazyUnmountTool> {
             stderr: "no supported lazy-unmount command is available".to_string(),
         }),
     )
+}
+
+/// What is said when Ratarmount is not found. A path or name the person
+/// chose that does not exist is named as a wrong setting: EmuWiz does not
+/// quietly use another one instead.
+#[must_use]
+pub fn ratarmount_not_found(configured: &str) -> String {
+    if configured == "ratarmount" {
+        "ratarmount was not found".to_string()
+    } else {
+        format!(
+            "ratarmount_bin is set to {configured}, which was not found. Fix that setting; EmuWiz does not use another Ratarmount in its place"
+        )
+    }
 }
 
 pub fn command_available(command: &str) -> bool {

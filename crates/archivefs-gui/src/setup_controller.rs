@@ -642,6 +642,11 @@ pub(crate) fn show_setup_diagnostics(
                         ui.strong(&check.name);
                     });
                     ui.label(&check.detail);
+                    // The one place that says what EmuWiz installed itself, and
+                    // removes it (never a Ratarmount the person already had).
+                    if check.name == "ratarmount is available" {
+                        crate::ratarmount_install::show_entry(ui);
+                    }
                     if check.status != SetupDiagnosticStatus::Ready {
                         ui.label(format!("Why it matters: {}", check.why_it_matters));
                         ui.label(format!("Next step: {}", check.next_step));
