@@ -495,7 +495,10 @@ fn reordered_lines_then_remove_keyboard_then_undos_keep_the_controller_line() {
     let second = undo_for(spec, &f.stores, &f.ini, CLOSED).unwrap().unwrap();
     // The file was reordered by "DuckStation" between the two Applies, so the
     // second Undo is line by line and keeps the reordered text's own lines.
-    let _ = second;
+    // Not the exact file any more, so it is not claimed to be: the line Apply
+    // added is taken back where it now stands, and that is said.
+    assert!(!second.restored_exactly);
+    assert!(!second.restored.is_empty());
     let end = fs::read_to_string(&f.ini).unwrap();
     assert!(end.contains("Cross = Keyboard/K"));
     assert!(!end.contains("Cross = SDL-0/A"));
