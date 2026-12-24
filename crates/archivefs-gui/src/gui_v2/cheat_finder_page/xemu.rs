@@ -743,6 +743,21 @@ mod page_follows_the_decision_tests {
         );
         assert!(played(&Some(Err("bad".into()))).is_err(), "unreadable");
         assert!(played(&None).is_err(), "not loaded");
+        // X2: the program chosen in Emulator Setup is gone: no other program
+        // takes its place on the native settings.
+        let gone = home.join("Applications/xemu-gone");
+        set_in_memory_for_test("xemu", Some(Choice::Path { path: gone.clone() }));
+        let mut chosen_gone = roots.clone();
+        chosen_gone.explicit_executables = vec![gone];
+        stand_in(&home.join(".local/bin/xemu"));
+        let natives = Some(Ok(vec![LaunchPreference::system(
+            "Xbox",
+            &format!("standalone/xemu/{native_id}"),
+        )]));
+        assert!(
+            look_with(&chosen_gone, None, &natives, "4D530002").is_err(),
+            "the page asks the question the start asks"
+        );
         set_in_memory_for_test("xemu", None);
         archivefs_core::patch_manager::set_xemu_flatpak_launcher_for_test(None);
     }

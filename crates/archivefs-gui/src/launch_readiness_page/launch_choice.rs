@@ -26,6 +26,8 @@ pub(crate) struct LaunchChoiceState {
     path: Option<PathBuf>,
     /// Whether a RetroArch or Dolphin launch was active when last observed.
     launch_was_active: bool,
+    /// How many standalone starts had been pressed when last observed.
+    starts_seen: u64,
 }
 
 impl Default for LaunchChoiceState {
@@ -36,6 +38,7 @@ impl Default for LaunchChoiceState {
             save_error: None,
             path: None,
             launch_was_active: false,
+            starts_seen: 0,
         }
     }
 }
@@ -70,6 +73,7 @@ impl LaunchChoiceState {
             save_error: None,
             path: Some(path),
             launch_was_active: false,
+            starts_seen: 0,
         }
     }
 
@@ -89,6 +93,17 @@ impl LaunchChoiceState {
             self.once = None;
         }
         self.launch_was_active = launch_active;
+    }
+
+    /// Call once per frame with how many standalone starts have been pressed
+    /// so far. A start used the one-time choice made before it: it is used
+    /// up by the press itself, even when the start is then refused or fails
+    /// (never left behind unseen for the next Play).
+    pub(crate) fn observe_starts(&mut self, starts: u64) {
+        if starts != self.starts_seen {
+            self.once = None;
+            self.starts_seen = starts;
+        }
     }
 
     /// Applies one explicit user action. Saved changes are written atomically

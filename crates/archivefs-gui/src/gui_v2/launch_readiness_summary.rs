@@ -290,7 +290,19 @@ pub(crate) fn xemu_once_offer(
         candidate
             .blockers
             .iter()
-            .find_map(|blocker| crate::emulator_setup::chosen_copy::xemu_once_from(&blocker.detail))
+            .map(|blocker| blocker.detail.as_str())
+            // A refused game or system choice holds the card with a warning
+            // that carries the same words.
+            .chain(
+                candidate
+                    .warnings
+                    .iter()
+                    .filter(|warning| {
+                        warning.kind == LaunchWarningKind::PreferredLaunchChoiceUnavailable
+                    })
+                    .map(|warning| warning.detail.as_str()),
+            )
+            .find_map(crate::emulator_setup::chosen_copy::xemu_once_from)
     })
 }
 
@@ -362,6 +374,24 @@ pub(crate) fn held_choice_gated(
                 .iter()
                 .find(|warning| warning.kind == LaunchWarningKind::PreferredLaunchChoiceUnavailable)
         })?;
+        // An xemu that was asked or refused by the one xemu decision (a gone
+        // game or system choice, say): its own reason, Fix, and the one other
+        // xemu it names for Play once; never "can't be read".
+        let from_xemu = plan.candidates.iter().any(|candidate| {
+            matches!(&candidate.target, LaunchTarget::Standalone { adapter_id, .. } if *adapter_id == "xemu")
+                && candidate.warnings.iter().any(|w| std::ptr::eq(w, warning))
+        });
+        if from_xemu
+            && !crate::emulator_setup::chosen_copy::is_choices_unreadable_text(&warning.detail)
+        {
+            return Some(HeldChoice {
+                line: warning.detail.clone(),
+                fixes: vec![(ReadinessAction::SetUpEmulator, "Fix xemu".to_owned())],
+                unfixable: None,
+                play_once: xemu_once_offer(plan).map(|(_, label)| (label, "xemu-once".to_owned())),
+                saved_default: true,
+            });
+        }
         // Its Fix: Emulator Setup for the emulator it names, or the plain
         // line where nothing there helps.
         let (fixes, unfixable) = match saved_default_emulator(&warning.detail) {

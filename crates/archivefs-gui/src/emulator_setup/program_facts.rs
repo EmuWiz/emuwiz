@@ -85,6 +85,9 @@ pub(crate) struct XemuLook {
     /// What is wrong with the installation chosen in Emulator Setup (or the
     /// older program setting), read where the disk is read.
     pub(crate) chosen_problem: Option<ChosenCopyProblem>,
+    /// Other copies of xemu a renamed or moved one may be replaced by
+    /// ("Use ... instead"); read where the disk is read, never in a test.
+    pub(crate) other_copies: Vec<PathBuf>,
 }
 
 /// What starting one particular xemu, other than the decided one, needs.

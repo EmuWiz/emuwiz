@@ -51,6 +51,27 @@ impl XemuZipChoices {
         }
     }
 
+    /// The same choices after the disc is unpacked, read again from what is
+    /// saved now (`fresh`): a choice changed meanwhile decides, exactly as it
+    /// does directly before an .iso starts. A one-time choice made for this
+    /// start stays. `Err` when the saved choices cannot be read any more
+    /// (and no one-time choice stands for this start): nothing is started.
+    pub(crate) fn after_unpacking(
+        &self,
+        fresh: Result<Vec<archivefs_core::launch::launch_choice::LaunchPreference>, String>,
+    ) -> Result<Self, String> {
+        if let (Err(why), None) = (&fresh, &self.once) {
+            return Err(format!(
+                "EmuWiz could not read your saved emulator choices ({why}), so it will not \
+                 guess which xemu to start. Nothing was started"
+            ));
+        }
+        Ok(Self {
+            once: self.once.clone(),
+            preferences: fresh,
+        })
+    }
+
     /// Why the saved choices cannot be read, when they cannot: a ZIP then
     /// holds before it is unpacked, as an .iso does.
     pub(crate) fn unreadable(&self) -> Option<&str> {
@@ -145,6 +166,13 @@ impl DiscZipRequest {
         }
         match self.roots {
             DiscZipRoots::Xbox(roots, remembered, choice) => {
+                // Directly before the start, with the same rule as an .iso:
+                // what is saved now decides (a one-time choice excepted).
+                #[cfg(not(test))]
+                let choice = choice.after_unpacking(
+                    crate::launch_readiness_page::launch_choice::LaunchChoiceState::load_default()
+                        .preferences,
+                )?;
                 archivefs_core::launch::launch_xemu_from_zip(
                     staged,
                     &roots,

@@ -2110,6 +2110,8 @@ pub(crate) struct StandaloneLaunchState {
         Vec<archivefs_core::identity_source::hashing::FileFingerprint>,
     )>,
     tracked: Option<(PathBuf, String, StandaloneLaunchStage)>,
+    /// How many starts have been pressed (a refused or failed one counts).
+    starts: u64,
     disc_progress: Option<std::sync::Arc<disc_zip::DiscProgress>>,
     /// The user's optional melonDS cheat choice for the game on screen.
     melonds_cheats: Option<melonds_cheats::Choice>,
@@ -2236,6 +2238,7 @@ impl StandaloneLaunchState {
         if self.is_active() {
             return;
         }
+        self.starts += 1;
         let (sender, receiver) = mpsc::channel();
         let storage = content.clone();
         thread::spawn(move || {
@@ -2270,6 +2273,7 @@ impl StandaloneLaunchState {
         if self.is_active() {
             return;
         }
+        self.starts += 1;
         let (sender, receiver) = mpsc::channel();
         let storage = content.clone();
         thread::spawn(move || {
@@ -2553,7 +2557,13 @@ impl StandaloneLaunchState {
             })
     }
 
-    fn start(&mut self, request: StandaloneLaunchRequest) {
+    /// How many standalone starts have been pressed so far.
+    pub(crate) fn starts_pressed(&self) -> u64 {
+        self.starts
+    }
+
+    pub(crate) fn start(&mut self, request: StandaloneLaunchRequest) {
+        self.starts += 1;
         self.vice_trainers.cancel_approval();
         let (path, adapter) = request.key();
         let promise = media_checks::promise(&path);
@@ -2973,10 +2983,7 @@ impl StandaloneLaunchRequest {
                 // Directly before the start, once more: the choice stored now
                 // must still decide the xemu this card was drawn for. A
                 // one-time xemu the player pressed is its own decision.
-                #[cfg(not(test))]
                 crate::emulator_setup::readiness_input::xemu_still_decided(&r, by_player)?;
-                #[cfg(test)]
-                let _ = by_player;
                 preflight_and_launch_xemu(&r, &roots)
                     .map(StandaloneProcess::Xemu)
                     .map_err(|e: XemuLaunchExecutionError| format!("{e:?}"))

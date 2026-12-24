@@ -251,6 +251,36 @@ pub(crate) fn xemu_still_decided_with(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the saved choices "stored now" at the start.
+    pub(crate) static XEMU_TEST_SAVED: std::cell::RefCell<
+        Option<Result<Vec<archivefs_core::launch::launch_choice::LaunchPreference>, String>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// [`xemu_still_decided_with`] on what is stored on this computer now (in a
+/// test: what the test stored; nothing stored means nothing to compare).
+#[cfg(test)]
+pub(crate) fn xemu_still_decided(
+    request: &archivefs_core::launch::XemuLaunchRequest,
+    once_by_player: bool,
+) -> Result<(), String> {
+    let (Some(base), Some(saved)) = (
+        XEMU_TEST_ROOTS.with(|cell| cell.borrow().clone()),
+        XEMU_TEST_SAVED.with(|cell| cell.borrow().clone()),
+    ) else {
+        return Ok(());
+    };
+    xemu_still_decided_with(
+        request,
+        &base,
+        None,
+        saved.as_deref().map_err(String::as_str),
+        once_by_player,
+    )
+}
+
 /// [`xemu_still_decided_with`] on what is stored on this computer now.
 #[cfg(not(test))]
 pub(crate) fn xemu_still_decided(
@@ -271,13 +301,27 @@ pub(crate) fn xemu_still_decided(
     )
 }
 
+/// Other copies of xemu on this computer (Use ... instead). Reads the real
+/// installations, so a test gets none.
+fn xemu_other_copies() -> Vec<std::path::PathBuf> {
+    #[cfg(not(test))]
+    return crate::emulator_setup::chosen_copy::other_copies("xemu");
+    #[cfg(test)]
+    Vec::new()
+}
+
 /// What is wrong with the xemu chosen in Emulator Setup (a saved choice, or
 /// else nothing here: the older program setting is judged by the card).
-fn xemu_chosen_problem() -> Option<archivefs_core::emulator_install_choice::ChosenCopyProblem> {
-    (archivefs_core::emulator_install_choice::get("xemu").is_some()
-        || archivefs_core::emulator_install_choice::choices_unreadable().is_some())
-    .then(|| archivefs_core::emulator_install_choice::chosen_copy_problem("xemu"))
-    .flatten()
+fn xemu_chosen_problem(
+    older_setting: Option<&std::path::Path>,
+) -> Option<archivefs_core::emulator_install_choice::ChosenCopyProblem> {
+    if archivefs_core::emulator_install_choice::get("xemu").is_some()
+        || archivefs_core::emulator_install_choice::choices_unreadable().is_some()
+    {
+        return archivefs_core::emulator_install_choice::chosen_copy_problem("xemu");
+    }
+    // The older program setting is a choice too.
+    older_setting.map(archivefs_core::emulator_install_choice::program_problem)
 }
 
 /// What a worker works out about xemu for one Xbox game: the one decision,
@@ -288,6 +332,7 @@ pub(crate) fn xemu_look(
     roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
     choice_profile: Option<&str>,
     remembered: Option<&str>,
+    older_setting: Option<&std::path::Path>,
 ) -> program_facts::XemuLook {
     fn inputs_of<'a>(
         choice_profile: Option<&'a str>,
@@ -309,11 +354,15 @@ pub(crate) fn xemu_look(
     // Another xemu that could be chosen for this one game: what starting
     // exactly it needs (never automatic: the decision alone decides).
     let mut alternatives = Vec::new();
-    if let archivefs_core::launch::XemuDecision::Start { profile_id, .. } = &decision {
+    {
+        let decided_profile = match &decision {
+            archivefs_core::launch::XemuDecision::Start { profile_id, .. } => Some(profile_id),
+            _ => None,
+        };
         for profile in discovery
             .profiles
             .iter()
-            .filter(|profile| profile.eligible && &profile.profile_id != profile_id)
+            .filter(|profile| profile.eligible && Some(&profile.profile_id) != decided_profile)
         {
             let other = archivefs_core::launch::decide_xemu(
                 roots,
@@ -340,7 +389,8 @@ pub(crate) fn xemu_look(
         roots: decided,
         discovery,
         alternatives,
-        chosen_problem: xemu_chosen_problem(),
+        chosen_problem: xemu_chosen_problem(older_setting),
+        other_copies: xemu_other_copies(),
     }
 }
 
@@ -2081,6 +2131,7 @@ impl ReadinessSources<'_> {
         let mut xemu_chosen_problem: Option<
             archivefs_core::emulator_install_choice::ChosenCopyProblem,
         > = None;
+        let mut xemu_other_copies_found: Vec<PathBuf> = Vec::new();
         let mut xemu_asks: Option<String> = None;
         let mut xemu_cannot: Option<String> = None;
         let mut xemu_others: Vec<archivefs_core::patch_manager::XemuOnce> = Vec::new();
@@ -2164,16 +2215,18 @@ impl ReadinessSources<'_> {
                 )
             };
             let worked_out = {
-                let (roots, choice_profile, owned_remembered) = (
+                let (roots, choice_profile, owned_remembered, program) = (
                     roots.clone(),
                     choice_profile.clone(),
                     owned_remembered.clone(),
+                    program.clone(),
                 );
                 move || {
                     program_facts::ProgramFacts::Xemu(Box::new(xemu_look(
                         &roots,
                         choice_profile.as_deref(),
                         owned_remembered.as_deref(),
+                        program.as_deref(),
                     )))
                 }
             };
@@ -2194,6 +2247,7 @@ impl ReadinessSources<'_> {
             };
             xemu_decided = Some((look.roots, look.discovery, look.alternatives));
             xemu_chosen_problem = look.chosen_problem;
+            xemu_other_copies_found = look.other_copies;
             let decision = look.decision;
             let (mut inputs, default_profile) = (look.inputs, look.default_profile);
             xemu_default_profile = default_profile;
@@ -2694,11 +2748,10 @@ impl ReadinessSources<'_> {
                 if choice_id == "xemu"
                     && archivefs_core::emulator_install_choice::get("xemu").is_none()
                     && archivefs_core::emulator_install_choice::choices_unreadable().is_none()
-                    && let Some(program) = xemu_older_setting.as_deref()
+                    && xemu_older_setting.is_some()
                 {
-                    return Some(archivefs_core::emulator_install_choice::program_problem(
-                        program,
-                    ));
+                    // Worked out by the worker's look; never read here.
+                    return xemu_chosen_problem.clone();
                 }
                 // A remembered xemu whose settings folder is gone, nothing
                 // else chosen: the same words as a chosen copy that is gone.
@@ -2737,7 +2790,10 @@ impl ReadinessSources<'_> {
                 crate::emulator_setup::chosen_copy::chosen_copy_named(choice_id)
             },
             |choice_id| {
-                if !offered_here(choice_id) || choice_id == "xemu" {
+                if choice_id == "xemu" {
+                    return xemu_other_copies_found.clone();
+                }
+                if !offered_here(choice_id) {
                     return Vec::new();
                 }
                 match known(choice_id).as_deref() {
@@ -3012,9 +3068,20 @@ impl ReadinessSources<'_> {
         if self.readiness.xemu_once.is_none()
             && let Some(words) = xemu_asks.as_deref().or(xemu_cannot.as_deref())
         {
+            // The words are the decision's own, whatever its source; a
+            // refusal also names the one other xemu that can play once.
+            let chosen_flatpak = matches!(
+                archivefs_core::emulator_install_choice::get("xemu"),
+                Some(archivefs_core::emulator_install_choice::Choice::Flatpak { .. })
+            );
+            let once_words = if xemu_cannot.is_some() {
+                crate::emulator_setup::chosen_copy::xemu_once_sentence(&xemu_others, chosen_flatpak)
+            } else {
+                String::new()
+            };
             archivefs_core::launch::launch_choice::hold_for_new_choice(
                 &mut plan,
-                &xemu_card_words(words),
+                &format!("{}{once_words}", xemu_card_words(words)),
             );
         }
         // After the unverified lane's own warning step: an Amiberry try on
@@ -3076,7 +3143,11 @@ impl ReadinessSources<'_> {
         // above left usable, and never unblocks anything.
         // A one-time xemu ("Play once") is the choice for this start: a saved
         // choice for the game or system does not undo it.
-        if self.readiness.xemu_once.is_none() {
+        // And never when the xemu decision refused or asked: `apply` would
+        // find the chosen settings "usable" and lift the hold that decision
+        // set, so the card would read ready with nothing to start.
+        let xemu_held = xemu_asks.is_some() || xemu_cannot.is_some();
+        if self.readiness.xemu_once.is_none() && !xemu_held {
             archivefs_core::launch::launch_choice::apply(
                 &mut plan,
                 self.readiness.launch_choices.inputs(),

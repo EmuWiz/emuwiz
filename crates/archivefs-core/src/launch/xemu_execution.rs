@@ -781,6 +781,10 @@ pub struct XemuFacts {
     pub chosen_program: Option<PathBuf>,
     /// Whether the chosen copy is the Flatpak.
     pub chosen_flatpak: bool,
+    /// Every xemu that can start for Play once, whatever is chosen: what a
+    /// refused game or system choice offers (the chosen program is not
+    /// left out, as it is for an installation choice that cannot start).
+    pub all_startable: Vec<crate::patch_manager::XemuOnce>,
     /// The other xemus that could start once, each proved alone.
     pub others: Vec<crate::patch_manager::XemuOnce>,
 }
@@ -976,6 +980,7 @@ pub fn xemu_facts(roots: &XemuProfileDiscoveryRoots, inputs: XemuDecisionInputs<
         flatpak,
         chosen_problem,
         others: xemu_other_startables(roots, chosen_program.as_deref(), chosen_flatpak),
+        all_startable: xemu_other_startables(roots, None, false),
         chosen_program,
         chosen_flatpak,
     }
@@ -1034,6 +1039,11 @@ pub fn decide_xemu_from(facts: &XemuFacts) -> XemuDecision {
     }
     // 2. The choice for this game or its system.
     if let Some(id) = &facts.game_choice {
+        // A refusal here offers every xemu that can start once.
+        let cannot = |reason: String| XemuDecision::CannotStart {
+            reason,
+            others: facts.all_startable.clone(),
+        };
         let mut fits: Vec<XemuSetupFact> = facts
             .setups
             .iter()
@@ -1060,15 +1070,25 @@ pub fn decide_xemu_from(facts: &XemuFacts) -> XemuDecision {
                 .iter()
                 .filter(|one| crate::emulator_install_choice::same_program(chosen, &one.program));
             match (same.next(), same.next()) {
-                (Some(one), None) => Some(one),
+                (Some(one), None) => Some(one.clone()),
                 _ => None,
             }
         });
+        // A program chosen in Emulator Setup (saved or the older setting) is
+        // the only program that starts on native settings: when it is gone,
+        // no other program takes its place on the same folder; its own
+        // problem is said. A choice that names the Flatpak is independent.
+        if by_chosen_program.is_none() && facts.chosen_program.is_some() && !facts.chosen_flatpak {
+            fits.retain(|one| is_flatpak_launcher(&one.program));
+            if fits.is_empty() {
+                return cannot(chosen_problem_words(facts.chosen_problem.as_ref()));
+            }
+        }
         let one_program = fits
             .windows(2)
             .all(|pair| pair[0].program == pair[1].program);
         return match (by_chosen_program, fits.as_slice()) {
-            (Some(one), _) => start(one),
+            (Some(one), _) => start(&one),
             (None, []) => cannot("the xemu you chose for this game can't be started".into()),
             (None, [one]) => start(one),
             (None, _) if one_program => match pick_setup(&fits) {
