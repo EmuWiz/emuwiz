@@ -131,6 +131,25 @@ fn path_bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
 }
 
+/// The query of [`Database::library_first_page_ids`]. Schema 33's index on
+/// `archives(display_name COLLATE NOCASE, id)` lets it read only the first
+/// rows in that order instead of every row.
+fn first_page_sql() -> String {
+    format!(
+        "SELECT a.id FROM archives a \
+         WHERE a.last_verified_missing_at IS NULL \
+         AND ((a.archive_kind <> '{INSTALLED_GAME_ARCHIVE_KIND}' \
+           AND a.source_folder_id IN (SELECT id FROM source_folders \
+             WHERE removed_from_config_at IS NULL)) \
+         OR EXISTS (SELECT 1 FROM installed_games g WHERE g.archive_id = a.id \
+           AND g.last_check <> 'not_installed' \
+           AND NOT EXISTS (SELECT 1 FROM installed_game_hidden h \
+             WHERE h.installer = g.installer AND h.platform = g.platform \
+               AND h.stable_id = g.stable_id))) \
+         ORDER BY a.display_name COLLATE NOCASE, a.id LIMIT ?1"
+    )
+}
+
 impl Database {
     /// Every Library row the file-management side may plan with, plus the
     /// installed games that are to be shown: installed, or not checkable
@@ -202,25 +221,27 @@ impl Database {
     pub fn library_first_page_ids(&self, limit: usize) -> Result<Vec<i64>> {
         let mut statement = self
             .connection
-            .prepare(&format!(
-                "SELECT a.id FROM archives a \
-                 WHERE a.last_verified_missing_at IS NULL \
-                 AND ((a.archive_kind <> '{INSTALLED_GAME_ARCHIVE_KIND}' \
-                   AND a.source_folder_id IN (SELECT id FROM source_folders \
-                     WHERE removed_from_config_at IS NULL)) \
-                 OR EXISTS (SELECT 1 FROM installed_games g WHERE g.archive_id = a.id \
-                   AND g.last_check <> 'not_installed' \
-                   AND NOT EXISTS (SELECT 1 FROM installed_game_hidden h \
-                     WHERE h.installer = g.installer AND h.platform = g.platform \
-                       AND h.stable_id = g.stable_id))) \
-                 ORDER BY a.display_name COLLATE NOCASE, a.id LIMIT ?1"
-            ))
+            .prepare(&first_page_sql())
             .map_err(|error| db_error("failed to prepare the first page", error))?;
         let rows = statement
             .query_map([limit as i64], |row| row.get(0))
             .map_err(|error| db_error("failed to query the first page", error))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| db_error("failed to read the first page", error))
+    }
+
+    /// How SQLite reads [`Self::library_first_page_ids`]: one line per step.
+    #[cfg(test)]
+    pub(crate) fn first_page_plan(&self) -> Vec<String> {
+        let mut statement = self
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", first_page_sql()))
+            .unwrap();
+        statement
+            .query_map([400_i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
     }
 
     /// A number that changes whenever a row the Library lists, its system,
