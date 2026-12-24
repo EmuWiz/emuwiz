@@ -96,8 +96,6 @@ pub fn table_version() -> String {
     format!("{hash:016x}")
 }
 
-/// The record, or nothing yet. A record that exists but cannot be read is an
-/// error: nothing is done then, never started again from empty.
 /// The steps a look wrote since the record was last saved: one line per step
 /// (a list of items), appended, so a look of many games does not rewrite the
 /// whole record 600 times. Undo and the next load read them all.
@@ -105,34 +103,85 @@ fn steps_path(path: &Path) -> PathBuf {
     path.with_extension("steps")
 }
 
+fn database_error(error: impl std::fmt::Display) -> crate::ArchiveFsError {
+    crate::ArchiveFsError::Database(error.to_string())
+}
+
 fn append_step(path: &Path, items: &[Item]) -> crate::Result<()> {
     use std::io::Write;
-    let line = serde_json::to_string(items)
-        .map_err(|error| crate::ArchiveFsError::Database(error.to_string()))?;
+    let line = serde_json::to_string(items).map_err(database_error)?;
+    let steps = steps_path(path);
+    let created = !steps.exists();
+    if !created {
+        // A last line cut off by a crash was only planned (the library never
+        // followed): it is cut away before the next step is appended, so two
+        // steps never run together into one unreadable line.
+        let text = std::fs::read(&steps).map_err(database_error)?;
+        let keep = text
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |index| index + 1);
+        if keep < text.len() {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&steps)
+                .map_err(database_error)?;
+            file.set_len(keep as u64).map_err(database_error)?;
+            file.sync_data().map_err(database_error)?;
+        }
+    }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(steps_path(path))
-        .map_err(|error| crate::ArchiveFsError::Database(error.to_string()))?;
-    writeln!(file, "{line}").map_err(|error| crate::ArchiveFsError::Database(error.to_string()))?;
-    file.sync_data()
-        .map_err(|error| crate::ArchiveFsError::Database(error.to_string()))
+        .open(&steps)
+        .map_err(database_error)?;
+    writeln!(file, "{line}").map_err(database_error)?;
+    file.sync_data().map_err(database_error)?;
+    if created && let Some(folder) = steps.parent() {
+        // The new file's name is kept too, not only its content.
+        std::fs::File::open(folder)
+            .and_then(|folder| folder.sync_all())
+            .map_err(database_error)?;
+    }
+    Ok(())
 }
 
+/// The record with the steps appended since it was saved. A missing steps file
+/// is none, and so is a last line cut off by a crash (no line break at its
+/// end); anything else unreadable is an error: nothing is done and nothing is
+/// removed, as for an unreadable record.
 fn load(path: &Path) -> crate::Result<Record> {
     let mut record = load_file(path)?;
-    if let Ok(text) = std::fs::read_to_string(steps_path(path)) {
-        for line in text.lines() {
-            // A last line cut off by a crash is skipped: its step was only
-            // planned and the library never followed.
-            if let Ok(items) = serde_json::from_str::<Vec<Item>>(line) {
-                record.last.items.extend(items);
+    let steps = steps_path(path);
+    let text = match std::fs::read_to_string(&steps) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(record),
+        Err(error) => {
+            return Err(database_error(format!(
+                "the folder-name steps ({}) cannot be read: {error}",
+                steps.display()
+            )));
+        }
+    };
+    let ends_cleanly = text.ends_with('\n');
+    let lines: Vec<&str> = text.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        match serde_json::from_str::<Vec<Item>>(line) {
+            Ok(items) => record.last.items.extend(items),
+            Err(_) if index + 1 == lines.len() && !ends_cleanly => {}
+            Err(error) => {
+                return Err(database_error(format!(
+                    "the folder-name steps ({}) have an unreadable line: {error}",
+                    steps.display()
+                )));
             }
         }
     }
     Ok(record)
 }
 
+/// The record, or nothing yet. A record that exists but cannot be read is an
+/// error: nothing is done then, never started again from empty.
 fn load_file(path: &Path) -> crate::Result<Record> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|error| {

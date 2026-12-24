@@ -863,3 +863,44 @@ fn steps_are_appended_not_rewritten_and_undo_reads_them_all() {
     assert!(!journal.exists());
     assert_eq!(undoable(&lib.db, &lib.db_path), games);
 }
+
+#[test]
+fn a_cut_last_line_is_cut_away_before_the_next_step_and_nothing_is_lost() {
+    let mut lib = Lib::new();
+    let games = crate::database::confirmed_folders::WRITE_BATCH + 20;
+    for index in 0..games {
+        lib.game(&format!("amiga/Game{index}.iso"), None);
+    }
+    let journal = steps_path(&record_path(&lib.db_path));
+    // A crash left half a line (planned, never applied).
+    std::fs::write(&journal, b"[{\"archive_id\":1,\"platform\":\"Am").unwrap();
+    look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| false).unwrap();
+    assert_eq!(undoable(&lib.db, &lib.db_path), games);
+}
+
+#[test]
+fn an_unreadable_line_in_the_middle_is_an_error_and_the_file_stays() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Game.iso", None);
+    let journal = steps_path(&record_path(&lib.db_path));
+    std::fs::write(&journal, b"[]\nnot json\n[]\n").unwrap();
+    assert!(look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| false).is_err());
+    assert!(journal.exists());
+    assert_eq!(std::fs::read(&journal).unwrap(), b"[]\nnot json\n[]\n");
+}
+
+#[test]
+fn steps_left_after_the_record_was_saved_count_twice_but_undo_once() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Game.iso", None);
+    let journal = steps_path(&record_path(&lib.db_path));
+    look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| false).unwrap();
+    let record = load(&record_path(&lib.db_path)).unwrap();
+    // A crash between saving the record and removing the steps file.
+    let line = serde_json::to_string(&record.last.items).unwrap();
+    std::fs::write(&journal, format!("{line}\n")).unwrap();
+    assert_eq!(undoable(&lib.db, &lib.db_path), 1);
+    let undone = undo_counted(&mut lib.db, &lib.db_path, &lib.store).unwrap();
+    assert_eq!((undone.back, undone.left), (1, 0));
+    assert_eq!(lib.system_of("amiga/Game.iso"), None);
+}
