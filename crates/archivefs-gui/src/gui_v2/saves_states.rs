@@ -758,7 +758,6 @@ pub(super) fn name_matches(
 }
 
 #[cfg(not(test))]
-#[cfg(not(test))]
 fn configured_roots_from_environment(
     gate: &archivefs_core::bounded_paths::PathGate,
 ) -> Vec<PersistentStateRoot> {
@@ -4424,7 +4423,7 @@ mod tests {
                 .iter()
                 .map(|root| root.path.clone())
                 .collect::<Vec<_>>(),
-            [hanging.clone()],
+            std::slice::from_ref(&hanging),
             "kept as written, once"
         );
         let (answering, silent) = roots_that_answer(roots, &gate, |_| {
