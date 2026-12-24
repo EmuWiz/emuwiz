@@ -1566,13 +1566,37 @@ impl App {
     fn hold_exit_during_undo(&mut self, context: &egui::Context) {
         let organise = &mut self.folder_check.organise;
         let held = egui::Id::new("undo_exit_held_notice");
+        let seen = egui::Id::new("undo_progress_seen");
         if !organise.changing() {
-            context.data_mut(|d| d.remove::<bool>(held));
+            context.data_mut(|d| {
+                d.remove::<bool>(held);
+                d.remove::<(usize, std::time::Instant)>(seen);
+            });
+            organise.close_anyway = false;
             if std::mem::take(&mut organise.close_when_done) {
                 context.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             return;
         }
+        // "Close anyway" was chosen after a stuck step: let the close through.
+        if organise.close_anyway {
+            return;
+        }
+        // How long nothing has moved forward (the step may be stuck on a
+        // drive that no longer answers).
+        let done = organise.progress.counts().0;
+        let quiet = context.data_mut(|d| {
+            let now = std::time::Instant::now();
+            let entry = d.get_temp_mut_or_insert_with(seen, || (done, now));
+            if entry.0 != done {
+                *entry = (done, now);
+            }
+            now.duration_since(entry.1)
+        });
+        let stop_asked = organise
+            .progress
+            .cancel
+            .load(std::sync::atomic::Ordering::Relaxed);
         if context.input(|i| i.viewport().close_requested()) {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             context.data_mut(|d| d.insert_temp(held, true));
@@ -1593,14 +1617,12 @@ impl App {
                         if ui.button("Keep waiting").clicked() {
                             context.data_mut(|d| d.remove::<bool>(held));
                         }
-if ui
-                            .button(if organise.settling {
-                                "Close when it is done"
-                            } else {
-                                "Stop after this move, then close"
-                            })
-                            .clicked()
-                        {
+                        let stop_label = if organise.settling {
+                            "Close when it is done"
+                        } else {
+                            "Stop after this move, then close"
+                        };
+                        if ui.button(stop_label).clicked() {
                             // Settling a folder move is never cut short: only
                             // the close waits for it.
                             if !organise.settling {
@@ -1612,8 +1634,19 @@ if ui
                             organise.close_when_done = true;
                             context.data_mut(|d| d.remove::<bool>(held));
                         }
-
                     });
+                    // A drive that no longer answers can hold the step for ever:
+                    // after a stop with no progress for a while, closing is offered.
+                    if organise::close_anyway_offered(stop_asked, quiet) {
+                        ui.separator();
+                        ui.label(
+                            "The step in progress is not answering (its drive may be gone). It is recorded in the journal and can be finished the next time EmuWiz starts.",
+                        );
+                        if ui.button("Close anyway").clicked() {
+                            organise.close_anyway = true;
+                            context.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
                 });
         }
         context.request_repaint_after(std::time::Duration::from_millis(500));

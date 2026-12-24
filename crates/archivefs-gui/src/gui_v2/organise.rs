@@ -371,12 +371,23 @@ pub(super) struct State {
     pub settling: bool,
     /// The person asked to close while a change runs: close once it has ended.
     pub close_when_done: bool,
+    /// "Close anyway" was chosen after a stuck step: the close goes through.
+    pub close_anyway: bool,
     /// The completed (Committed) folder moves in the journal, newest first:
     /// only a view, read again after every run or Undo. None = not read yet.
     pub committed: Option<Vec<ListedFolderMove>>,
     listing: Option<Receiver<Vec<ListedFolderMove>>>,
     /// Show every older folder move, not only the newest few.
     pub show_all_folder_moves: bool,
+}
+
+/// How long a stopped change may make no progress before closing anyway is offered.
+pub(super) const CLOSE_ANYWAY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether "Close anyway" is offered: only after a stop was asked, and only
+/// once nothing has moved forward for a while. The ordinary close keeps waiting.
+pub(super) fn close_anyway_offered(stop_asked: bool, quiet: std::time::Duration) -> bool {
+    stop_asked && quiet >= CLOSE_ANYWAY_AFTER
 }
 
 /// How many completed folder moves the page lists before "More".
@@ -1733,6 +1744,21 @@ mod tests {
             &Progress::default(),
         );
         assert_eq!(outcome.left_folders.len(), 1, "refused, so still listed");
+    }
+
+    #[test]
+    fn close_anyway_is_offered_only_after_a_stop_and_a_long_quiet() {
+        let long = CLOSE_ANYWAY_AFTER;
+        let short = std::time::Duration::from_secs(5);
+        assert!(
+            !close_anyway_offered(false, long),
+            "no stop asked: keep waiting"
+        );
+        assert!(
+            !close_anyway_offered(true, short),
+            "still moving: keep waiting"
+        );
+        assert!(close_anyway_offered(true, long));
     }
 
     /// One drive that does not answer does not silence a healthy one: the
