@@ -1977,7 +1977,7 @@ pub fn is_journal_integrity_loss(error: &str) -> bool {
     error.contains(JOURNAL_INTEGRITY_LOST) || super::seal::is_seal_refusal(error)
 }
 
-fn integrity_lost(detail: &str) -> String {
+pub(crate) fn integrity_lost(detail: &str) -> String {
     format!(
         "{JOURNAL_INTEGRITY_LOST}: {detail}. Nothing further was written or moved; this Undo \
          needs a reviewed recovery of its journal before it can run again"
