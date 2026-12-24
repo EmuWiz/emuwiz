@@ -26,6 +26,7 @@ const JOURNAL_VERSION: u32 = 1;
 const MAX_JOURNAL_ENTRIES: usize = 32;
 const MAX_INI_BYTES: u64 = 1024 * 1024;
 const GS: &str = "EmuCore/GS";
+#[cfg(test)]
 const SPU2: &str = "SPU2/Output";
 
 /// The only settings APOLLO writes, with the section each lives in.
@@ -39,7 +40,6 @@ pub const TUNING_KEYS: &[(&str, &str)] = &[
     (GS, "CASSharpness"),
     (GS, "accurate_blending_unit"),
     (GS, "texture_preloading"),
-    (SPU2, "OutputLatencyMinimal"),
 ];
 
 // ---------------------------------------------------------------- hardware
@@ -219,15 +219,15 @@ fn change(section: &'static str, key: &'static str, value: impl ToString) -> Key
     }
 }
 
-/// The settings for `look` (and optionally low-latency audio), sized to the
-/// game and computer in `context`. Only keys in [`TUNING_KEYS`].
-pub fn plan(look: Option<Ps2Look>, low_latency_audio: bool, context: Ps2Context) -> Vec<KeyChange> {
+/// The picture settings for `look`, sized to the game and computer in
+/// `context`. Only keys in [`TUNING_KEYS`]; nothing about sound.
+pub fn plan(look: Option<Ps2Look>, context: Ps2Context) -> Vec<KeyChange> {
     let cap = context.upscale_cap();
     let heavy = context.weight == GameWeight::Heavy;
     let mut out = Vec::new();
     if let Some(look) = look {
-        // accurate_blending_unit: 0 minimum, 1 basic, 2 medium, 3 high, 4 full.
-        // filter: 2 = bilinear (PS2). TriFilter: -1 automatic, 2 forced trilinear.
+        // accurate_blending_unit: 0 minimum, 1 basic, 2 medium, 3 high, 4 full, 5 maximum.
+        // filter: 2 = BiFiltering::PS2 (the console's own filtering). TriFilter: -1 automatic, 2 forced.
         // CASMode: 0 off, 1 sharpen only. texture_preloading: 2 = full.
         let (upscale, aniso, fxaa, tri, cas, blending) = match look {
             Ps2Look::Authentic => (1, 0, false, -1, 0, if heavy { 3 } else { 4 }),
@@ -247,10 +247,26 @@ pub fn plan(look: Option<Ps2Look>, low_latency_audio: bool, context: Ps2Context)
         out.push(change(GS, "accurate_blending_unit", blending));
         out.push(change(GS, "texture_preloading", 2));
     }
-    if low_latency_audio {
-        out.push(change(SPU2, "OutputLatencyMinimal", "true"));
-    }
     out
+}
+
+/// The oldest PCSX2 whose source was read for these keys and values: all
+/// nine keys and their enum values are the same in 1.7.5000, 2.0.0 and the
+/// current master (`GSOptions::LoadSave`, `Config.h`).
+pub const FIRST_KNOWN_VERSION: controller::Version = (1, 7, 0);
+
+/// Whether the installed PCSX2 is one these keys were read for. A version
+/// that cannot be read, or an older one, gets no style: a key the installed
+/// version may not know is never written.
+pub fn styles_supported(version: Option<controller::Version>) -> Result<(), String> {
+    match version {
+        None => Err("EmuWiz can't tell which PCSX2 version this is, so it does not write graphics settings it cannot confirm that version knows.".into()),
+        Some(v) if v < FIRST_KNOWN_VERSION => Err(format!(
+            "This PCSX2 ({}.{}.{}) is older than the versions EmuWiz knows these graphics settings for (1.7 or newer).",
+            v.0, v.1, v.2
+        )),
+        Some(_) => Ok(()),
+    }
 }
 
 /// A one-line reason for the sizing, in plain words. Says "Estimated"
@@ -793,6 +809,7 @@ pub fn apply(
     look: Option<Ps2Look>,
     plan: &[KeyChange],
     keep_existing: bool,
+    run_state: &dyn Fn() -> controller::RunState,
 ) -> Result<ApplyReport, String> {
     if let Some(bad) = plan
         .iter()
@@ -800,6 +817,7 @@ pub fn apply(
     {
         return Err(format!("{} is not a setting APOLLO may change", bad.key));
     }
+    require_closed(run_state())?;
     let original = current_text(game_ini)?;
     let mut ini = IniText::parse(original.as_deref().unwrap_or_default());
     let mut records = Vec::new();
@@ -831,17 +849,39 @@ pub fn apply(
     let mut journal = load_journal(&stores.journal)?;
     let backup = match &original {
         Some(text) => {
+            // The backup never holds an [Achievements] section (it can hold a
+            // RetroAchievements login); the file itself keeps it untouched.
+            let (without_private, _) =
+                super::private_section::split_private("PCSX2", "Achievements", text)?;
             fs::create_dir_all(&stores.backups).map_err(|e| e.to_string())?;
             let name = game_ini
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or("bad file name")?;
             let path = stores.backups.join(format!("{name}.{}", now()));
-            write_atomic(&path, text)?;
+            write_atomic(&path, &without_private)?;
             Some(path)
         }
         None => None,
     };
+    // Ask again just before the write, and read the file again: PCSX2 may
+    // have started and saved in between.
+    let recheck = require_closed(run_state()).and_then(|()| {
+        if current_text(game_ini)? == original {
+            Ok(())
+        } else {
+            Err(
+                "PCSX2's settings for this game changed while EmuWiz was preparing. Try again."
+                    .to_string(),
+            )
+        }
+    });
+    if let Err(e) = recheck {
+        if let Some(b) = &backup {
+            let _ = fs::remove_file(b);
+        }
+        return Err(e);
+    }
     write_atomic(game_ini, &ini.text())?;
     journal.entries.push(JournalEntry {
         game_file: game_ini
@@ -877,6 +917,15 @@ pub fn apply(
         already_set: already,
         backup,
     })
+}
+
+fn require_closed(state: controller::RunState) -> Result<(), String> {
+    use controller::RunState;
+    match state {
+        RunState::Stopped => Ok(()),
+        RunState::Running => Err("PCSX2 is running. Close it and try again.".into()),
+        RunState::Unknown => Err("EmuWiz couldn't check whether PCSX2 is running, so it won't change its settings. Make sure PCSX2 is closed, then try again.".into()),
+    }
 }
 
 /// What Undo did.
@@ -918,11 +967,16 @@ pub fn undo_target(stores: &Pcsx2Stores, game_ini: &Path) -> Option<PathBuf> {
 }
 
 /// Undoes the latest Apply for this game, key by key.
-pub fn undo(stores: &Pcsx2Stores, game_ini: &Path) -> Result<Option<UndoReport>, String> {
+pub fn undo(
+    stores: &Pcsx2Stores,
+    game_ini: &Path,
+    run_state: &dyn Fn() -> controller::RunState,
+) -> Result<Option<UndoReport>, String> {
     let mut journal = load_journal(&stores.journal)?;
     let Some(index) = journal.entries.iter().rposition(|e| e.ini_path == game_ini) else {
         return Ok(None);
     };
+    require_closed(run_state())?;
     let entry = journal.entries[index].clone();
     let text = current_text(game_ini)?;
     let mut ini = IniText::parse(text.as_deref().unwrap_or_default());
@@ -941,6 +995,7 @@ pub fn undo(stores: &Pcsx2Stores, game_ini: &Path) -> Result<Option<UndoReport>,
         restored += 1;
     }
     let remove_file = entry.created_file && ini.is_effectively_empty();
+    require_closed(run_state())?;
     if remove_file {
         fs::remove_file(game_ini).map_err(|e| e.to_string())?;
     } else if text.is_some() {

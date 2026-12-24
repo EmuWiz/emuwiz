@@ -1,4 +1,9 @@
+use super::controller::RunState;
 use super::*;
+
+fn stopped() -> RunState {
+    RunState::Stopped
+}
 
 /// The shape of the owner's real Shadow of the Colossus settings file:
 /// hand-tuned graphics, the Sunshine audio routing, and the on-screen display.
@@ -97,7 +102,7 @@ fn every_look_writes_only_allowed_keys_and_never_the_audio_routing() {
     for gpu in [GpuTier::Entry, GpuTier::Mid, GpuTier::High] {
         for weight in [GameWeight::Standard, GameWeight::Heavy] {
             for look in Ps2Look::ALL.map(Some).into_iter().chain([None]) {
-                for c in plan(look, true, ctx(gpu, weight)) {
+                for c in plan(look, ctx(gpu, weight)) {
                     assert!(TUNING_KEYS.contains(&(c.section, c.key)), "{}", c.key);
                     assert!(
                         ![
@@ -118,7 +123,7 @@ fn every_look_writes_only_allowed_keys_and_never_the_audio_routing() {
 #[test]
 fn the_sharp_look_respects_the_game_and_the_card() {
     let up = |c: Ps2Context| {
-        plan(Some(Ps2Look::Sharp), false, c)
+        plan(Some(Ps2Look::Sharp), c)
             .into_iter()
             .find(|k| k.key == "upscale_multiplier")
             .unwrap()
@@ -132,12 +137,8 @@ fn the_sharp_look_respects_the_game_and_the_card() {
 #[test]
 fn apply_changes_only_its_keys_and_keeps_the_sunshine_audio_and_osd() {
     let f = fixture(Some(OWNER_SOTC));
-    let p = plan(
-        Some(Ps2Look::Sharp),
-        false,
-        ctx(GpuTier::High, GameWeight::Heavy),
-    );
-    let report = apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false).unwrap();
+    let p = plan(Some(Ps2Look::Sharp), ctx(GpuTier::High, GameWeight::Heavy));
+    let report = apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false, &stopped).unwrap();
     assert!(report.written > 0);
     let after = fs::read_to_string(&f.ini).unwrap();
     for kept in [
@@ -163,39 +164,31 @@ fn apply_changes_only_its_keys_and_keeps_the_sunshine_audio_and_osd() {
 #[test]
 fn undo_puts_the_file_back_exactly_when_nothing_else_changed() {
     let f = fixture(Some(OWNER_SOTC));
-    let p = plan(
-        Some(Ps2Look::Sharp),
-        true,
-        ctx(GpuTier::High, GameWeight::Heavy),
-    );
-    apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false).unwrap();
-    assert!(can_undo(&f.stores, &f.ini));
-    let undone = undo(&f.stores, &f.ini).unwrap().unwrap();
+    let p = plan(Some(Ps2Look::Sharp), ctx(GpuTier::High, GameWeight::Heavy));
+    apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false, &stopped).unwrap();
+    assert!(can_undo(&f.stores, &f.ini, &stopped));
+    let undone = undo(&f.stores, &f.ini, &stopped).unwrap().unwrap();
     assert!(undone.kept_as_you_set.is_empty());
     let after = IniText::parse(&fs::read_to_string(&f.ini).unwrap());
     let before = IniText::parse(OWNER_SOTC);
     for (s, k) in TUNING_KEYS {
         assert_eq!(after.get(s, k).unwrap(), before.get(s, k).unwrap(), "{k}");
     }
-    assert!(!can_undo(&f.stores, &f.ini));
+    assert!(!can_undo(&f.stores, &f.ini, &stopped));
 }
 
 #[test]
 fn undo_keeps_changes_the_person_made_after_apply() {
     let f = fixture(Some(OWNER_SOTC));
-    let p = plan(
-        Some(Ps2Look::Sharp),
-        false,
-        ctx(GpuTier::High, GameWeight::Heavy),
-    );
-    apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false).unwrap();
+    let p = plan(Some(Ps2Look::Sharp), ctx(GpuTier::High, GameWeight::Heavy));
+    apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false, &stopped).unwrap();
     // The person later edits one of APOLLO's keys and adds an unrelated one.
     let mut ini = IniText::parse(&fs::read_to_string(&f.ini).unwrap());
     ini.set(GS, "TriFilter", "1").unwrap();
     ini.set(GS, "OsdShowGPU", "true").unwrap();
     ini.set("EmuCore", "EnableCheats", "true").unwrap();
     fs::write(&f.ini, ini.text()).unwrap();
-    let undone = undo(&f.stores, &f.ini).unwrap().unwrap();
+    let undone = undo(&f.stores, &f.ini, &stopped).unwrap().unwrap();
     assert_eq!(undone.kept_as_you_set, vec!["TriFilter".to_string()]);
     let after = IniText::parse(&fs::read_to_string(&f.ini).unwrap());
     assert_eq!(after.get(GS, "TriFilter").unwrap().as_deref(), Some("1"));
@@ -220,22 +213,37 @@ fn a_missing_file_is_created_and_undo_removes_only_what_apollo_made() {
     let f = fixture(None);
     let p = plan(
         Some(Ps2Look::Balanced),
-        false,
         ctx(GpuTier::Mid, GameWeight::Standard),
     );
-    let report = apply(&f.stores, &f.ini, Some(Ps2Look::Balanced), &p, false).unwrap();
+    let report = apply(
+        &f.stores,
+        &f.ini,
+        Some(Ps2Look::Balanced),
+        &p,
+        false,
+        &stopped,
+    )
+    .unwrap();
     assert!(report.backup.is_none());
     assert!(f.ini.is_file());
-    let undone = undo(&f.stores, &f.ini).unwrap().unwrap();
+    let undone = undo(&f.stores, &f.ini, &stopped).unwrap().unwrap();
     assert!(undone.removed_file);
     assert!(!f.ini.exists());
 
     // The person adds their own setting meanwhile: the file stays.
-    apply(&f.stores, &f.ini, Some(Ps2Look::Balanced), &p, false).unwrap();
+    apply(
+        &f.stores,
+        &f.ini,
+        Some(Ps2Look::Balanced),
+        &p,
+        false,
+        &stopped,
+    )
+    .unwrap();
     let mut ini = IniText::parse(&fs::read_to_string(&f.ini).unwrap());
     ini.set("EmuCore", "EnableCheats", "true").unwrap();
     fs::write(&f.ini, ini.text()).unwrap();
-    let undone = undo(&f.stores, &f.ini).unwrap().unwrap();
+    let undone = undo(&f.stores, &f.ini, &stopped).unwrap().unwrap();
     assert!(!undone.removed_file);
     assert!(
         fs::read_to_string(&f.ini)
@@ -247,12 +255,8 @@ fn a_missing_file_is_created_and_undo_removes_only_what_apollo_made() {
 #[test]
 fn keep_my_values_skips_keys_the_file_already_sets() {
     let f = fixture(Some(OWNER_SOTC));
-    let p = plan(
-        Some(Ps2Look::Sharp),
-        false,
-        ctx(GpuTier::High, GameWeight::Heavy),
-    );
-    apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, true).unwrap();
+    let p = plan(Some(Ps2Look::Sharp), ctx(GpuTier::High, GameWeight::Heavy));
+    apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, true, &stopped).unwrap();
     let after = IniText::parse(&fs::read_to_string(&f.ini).unwrap());
     assert_eq!(
         after.get(GS, "upscale_multiplier").unwrap().as_deref(),
@@ -268,11 +272,7 @@ fn keep_my_values_skips_keys_the_file_already_sets() {
 #[test]
 fn preview_shows_what_changes_and_flags_the_persons_own_values() {
     let f = fixture(Some(OWNER_SOTC));
-    let p = plan(
-        Some(Ps2Look::Sharp),
-        false,
-        ctx(GpuTier::High, GameWeight::Heavy),
-    );
+    let p = plan(Some(Ps2Look::Sharp), ctx(GpuTier::High, GameWeight::Heavy));
     let rows = preview(&f.ini, &p).unwrap();
     let row = |k: &str| rows.iter().find(|r| r.key == k).unwrap().clone();
     assert!(row("MaxAnisotropy").unchanged);
@@ -293,10 +293,17 @@ fn line_endings_comments_and_unknown_keys_survive() {
     let f = fixture(Some(original));
     let p = plan(
         Some(Ps2Look::Authentic),
-        false,
         ctx(GpuTier::Mid, GameWeight::Standard),
     );
-    apply(&f.stores, &f.ini, Some(Ps2Look::Authentic), &p, false).unwrap();
+    apply(
+        &f.stores,
+        &f.ini,
+        Some(Ps2Look::Authentic),
+        &p,
+        false,
+        &stopped,
+    )
+    .unwrap();
     let after = fs::read_to_string(&f.ini).unwrap();
     assert!(after.starts_with("; my notes\r\n[EmuCore/GS]\r\nMysteryKey = 1\r\n"));
     assert!(!after.replace("\r\n", "").contains('\n'));
@@ -308,10 +315,9 @@ fn an_ambiguous_file_is_refused_and_left_alone() {
     let f = fixture(Some(original));
     let p = plan(
         Some(Ps2Look::Sharp),
-        false,
         ctx(GpuTier::Mid, GameWeight::Standard),
     );
-    assert!(apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false).is_err());
+    assert!(apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false, &stopped).is_err());
     assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
 }
 
@@ -323,7 +329,7 @@ fn keys_outside_the_allowlist_are_refused() {
         key: "DeviceName",
         value: "x".into(),
     }];
-    assert!(apply(&f.stores, &f.ini, None, &bad, false).is_err());
+    assert!(apply(&f.stores, &f.ini, None, &bad, false, &stopped).is_err());
     assert_eq!(fs::read_to_string(&f.ini).unwrap(), OWNER_SOTC);
 }
 
@@ -331,12 +337,8 @@ fn keys_outside_the_allowlist_are_refused() {
 fn a_failed_journal_write_puts_the_file_back() {
     let f = fixture(Some(OWNER_SOTC));
     fs::create_dir_all(&f.stores.journal).unwrap(); // a folder where the journal file goes
-    let p = plan(
-        Some(Ps2Look::Sharp),
-        false,
-        ctx(GpuTier::High, GameWeight::Heavy),
-    );
-    assert!(apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false).is_err());
+    let p = plan(Some(Ps2Look::Sharp), ctx(GpuTier::High, GameWeight::Heavy));
+    assert!(apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false, &stopped).is_err());
     assert_eq!(fs::read_to_string(&f.ini).unwrap(), OWNER_SOTC);
 }
 
@@ -420,20 +422,58 @@ fn a_planted_symlink_at_the_old_temp_name_is_never_written_through() {
 #[test]
 fn undo_finds_a_change_made_in_another_pcsx2_through_the_journal_path() {
     let f = fixture(Some(OWNER_SOTC));
-    let p = plan(
-        Some(Ps2Look::Sharp),
-        true,
-        ctx(GpuTier::High, GameWeight::Heavy),
-    );
-    apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false).unwrap();
+    let p = plan(Some(Ps2Look::Sharp), ctx(GpuTier::High, GameWeight::Heavy));
+    apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false, &stopped).unwrap();
     // Today's lookup points at a different PCSX2 (same game file name).
     let other = f
         ._dir
         .path()
         .join("elsewhere/gamesettings/SCUS-97472_C19A374E.ini");
-    assert!(!can_undo(&f.stores, &other));
+    assert!(!can_undo(&f.stores, &other, &stopped));
     let target = undo_target(&f.stores, &other).unwrap();
     assert_eq!(target, f.ini);
-    assert!(undo(&f.stores, &target).unwrap().is_some());
+    assert!(undo(&f.stores, &target, &stopped).unwrap().is_some());
     assert_eq!(undo_target(&f.stores, &other), None);
+}
+
+#[test]
+fn styles_need_a_pcsx2_version_the_keys_were_read_for() {
+    assert!(styles_supported(None).is_err());
+    assert!(styles_supported(Some((1, 6, 0))).is_err());
+    assert!(styles_supported(Some((1, 7, 5000))).is_ok());
+    assert!(styles_supported(Some((2, 0, 0))).is_ok());
+    assert!(styles_supported(Some((2, 8, 2))).is_ok());
+}
+
+#[test]
+fn nothing_about_sound_is_ever_in_a_picture_plan() {
+    for look in Ps2Look::ALL {
+        for c in plan(Some(look), ctx(GpuTier::High, GameWeight::Standard)) {
+            assert_eq!(c.section, GS, "{} is not a picture setting", c.key);
+        }
+    }
+    assert!(!TUNING_KEYS.iter().any(|(s, _)| *s == SPU2));
+}
+
+#[test]
+fn apply_and_undo_refuse_while_pcsx2_runs_and_the_login_is_not_in_the_backup() {
+    let with_login = format!("{OWNER_SOTC}\n[Achievements]\nToken = made-up-value-2\n");
+    let f = fixture(Some(&with_login));
+    let p = plan(
+        Some(Ps2Look::Sharp),
+        ctx(GpuTier::High, GameWeight::Standard),
+    );
+    let running = || RunState::Running;
+    assert!(apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false, &running).is_err());
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), with_login);
+    let report = apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false, &stopped).unwrap();
+    let backup = fs::read_to_string(report.backup.unwrap()).unwrap();
+    assert!(!backup.contains("made-up-value-2") && !backup.contains("Achievements"));
+    assert!(
+        fs::read_to_string(&f.ini)
+            .unwrap()
+            .contains("Token = made-up-value-2")
+    );
+    assert!(undo(&f.stores, &f.ini, &running).is_err());
+    assert!(can_undo(&f.stores, &f.ini));
 }

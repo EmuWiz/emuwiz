@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+use archivefs_core::apollo::pcsx2::controller::{installation_version, pcsx2_run_state};
 use archivefs_core::apollo::pcsx2::{
     self, GameWeight, GpuTier, Pcsx2Stores, PreviewRow, Ps2Context, Ps2Look,
 };
@@ -28,6 +29,12 @@ pub(super) struct Ps2Setup {
     pub(super) executable: PathBuf,
     context: Ps2Context,
     adapter: Option<String>,
+    stores: Pcsx2Stores,
+    /// The program for the running check; `None` for a Flatpak launcher.
+    program: Option<PathBuf>,
+    /// The settings file Undo would act on, read when the panel opened and
+    /// after each Apply or Undo (never in the redraw).
+    undo_target: Option<PathBuf>,
 }
 
 enum Setup {
@@ -43,10 +50,12 @@ pub(super) struct Ps2StyleState {
     setup: Option<Setup>,
     /// `None` = leave PCSX2's settings for this game alone.
     look: Option<Ps2Look>,
-    low_latency_audio: bool,
     keep_mine: bool,
     preview: Option<Result<Vec<PreviewRow>, String>>,
+    preview_job: Option<Receiver<Result<Vec<PreviewRow>, String>>>,
     message: Option<(StatusTone, String)>,
+    job: Option<Receiver<(StatusTone, String, Option<PathBuf>)>>,
+    undo_target: Option<Option<PathBuf>>,
 }
 
 pub(super) fn applies_to_platform(platform: &str) -> bool {
@@ -74,6 +83,11 @@ pub(super) fn installation() -> Result<pcsx2::installation::PlayInstallation, St
 /// game's verified identity, and the sizing facts. Reads one game file.
 pub(super) fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
     let found = installation()?;
+    pcsx2::styles_supported(installation_version(
+        &found,
+        &super::controller_panel::flatpak_roots(),
+    ))?;
+    let program = (!pcsx2::launches_flatpak(&found.executable)).then(|| found.executable.clone());
     let (executable, data_dir) = (found.executable, found.config_dir);
     let report = inspect_game_identity(path, Some("ps2"));
     let identity = Pcsx2GameIdentity::from_report(title, &report);
@@ -83,6 +97,8 @@ pub(super) fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
         return Err("EmuWiz could not verify this game's PlayStation 2 serial and checksum, so it cannot pick PCSX2's settings file for it.".into());
     };
     let game_ini = pcsx2::game_ini_path(&data_dir, &serial, &crc)?;
+    let stores = stores()?;
+    let undo_target = pcsx2::undo_target(&stores, &game_ini);
     let crc = crc.to_ascii_uppercase();
     let adapter = pcsx2::recorded_adapter(&data_dir);
     let gpu = adapter
@@ -100,6 +116,9 @@ pub(super) fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
         data_dir,
         executable,
         adapter,
+        stores,
+        program,
+        undo_target,
     })
 }
 
@@ -114,7 +133,6 @@ fn label(key: &str) -> &str {
         "CASSharpness" => "Sharpening strength",
         "accurate_blending_unit" => "Blending accuracy",
         "texture_preloading" => "Texture preloading",
-        "OutputLatencyMinimal" => "Low-latency audio",
         other => other,
     }
 }
@@ -129,6 +147,7 @@ pub(super) fn show(
     if state.game != Some(game_id) {
         *state = Ps2StyleState {
             game: Some(game_id),
+            keep_mine: true,
             ..Ps2StyleState::default()
         };
     }
@@ -175,13 +194,22 @@ pub(super) fn show(
         }
         _ => return,
     };
-    let stores = match stores() {
-        Ok(s) => s,
-        Err(e) => {
-            ui.label(format!("EmuWiz's settings folder is unavailable: {e}"));
-            return;
+    let stores = setup.stores.clone();
+    if let Some(rx) = &state.job {
+        match rx.try_recv() {
+            Ok((tone, text, undo_target)) => {
+                state.message = Some((tone, text));
+                state.undo_target = Some(undo_target);
+                state.job = None;
+                state.preview = None;
+            }
+            Err(TryRecvError::Disconnected) => {
+                state.job = None;
+                state.preview = None;
+            }
+            Err(TryRecvError::Empty) => {}
         }
-    };
+    }
 
     ui.label(format!(
         "Saved in PCSX2's own settings for this game ({}).",
@@ -194,7 +222,7 @@ pub(super) fn show(
         ui.small("This game is thought to be demanding, so sizes below allow for that. This is an estimate until it has been measured on your computer.");
     }
 
-    let mut changed = state.preview.is_none();
+    let mut changed = false;
     if ui
         .radio(
             state.look.is_none(),
@@ -215,21 +243,40 @@ pub(super) fn show(
         });
     }
     changed |= ui
-        .checkbox(&mut state.low_latency_audio, "Low-latency audio")
-        .on_hover_text(
-            "Lowers audio delay. Your audio output, device and surround settings are not changed.",
-        )
-        .changed();
-    changed |= ui
         .checkbox(
             &mut state.keep_mine,
             "Keep values I have already set for this game",
         )
         .on_hover_text("Skips any setting this game's PCSX2 file already has.")
         .changed();
-    if changed {
-        let plan = pcsx2::plan(state.look, state.low_latency_audio, setup.context);
-        state.preview = Some(pcsx2::preview(&setup.game_ini, &plan));
+    let plan = pcsx2::plan(state.look, setup.context);
+    // The file is looked at on a worker thread, once per change, never in the
+    // redraw.
+    if changed || (state.preview.is_none() && state.preview_job.is_none()) {
+        let (tx, rx) = mpsc::channel();
+        let (game_ini, plan, ctx) = (setup.game_ini.clone(), plan.clone(), ui.ctx().clone());
+        std::thread::Builder::new()
+            .name("apollo-pcsx2-preview".into())
+            .spawn(move || {
+                let _ = tx.send(pcsx2::preview(&game_ini, &plan));
+                ctx.request_repaint();
+            })
+            .ok();
+        state.preview = None;
+        state.preview_job = Some(rx);
+    }
+    if let Some(rx) = &state.preview_job {
+        match rx.try_recv() {
+            Ok(rows) => {
+                state.preview = Some(rows);
+                state.preview_job = None;
+            }
+            Err(TryRecvError::Disconnected) => {
+                state.preview = Some(Err("The check did not finish.".into()));
+                state.preview_job = None;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
     }
 
     ui.add_space(4.0);
@@ -270,66 +317,102 @@ pub(super) fn show(
         None => {}
     }
 
-    let blocked = matches!(state.preview, Some(Err(_)));
-    ui.small("Your audio output, on-screen display, patches and PCSX2's global settings are never changed. Close PCSX2 before applying, then press Play.");
+    let blocked =
+        matches!(state.preview, Some(Err(_))) || state.job.is_some() || state.preview.is_none();
+    ui.small("Only picture settings for this game are written; your audio output, on-screen display, patches and PCSX2's global settings are never changed. Close PCSX2 before applying; the style applies from the next start of the game. Undo belongs to the PCSX2 folder used at the time of Apply.");
+    let undo_target = state
+        .undo_target
+        .clone()
+        .unwrap_or_else(|| setup.undo_target.clone());
     ui.horizontal_wrapped(|ui| {
-        let nothing = state.look.is_none() && !state.low_latency_audio;
+        let nothing = state.look.is_none();
         if ui
             .add_enabled(!blocked && !nothing, egui::Button::new("Apply"))
             .on_hover_text("Backs up this game's PCSX2 settings file, then saves the changes above.")
             .clicked()
         {
-            let plan = pcsx2::plan(state.look, state.low_latency_audio, setup.context);
-            state.message = Some(
-                match pcsx2::apply(&stores, &setup.game_ini, state.look, &plan, state.keep_mine) {
-                    Ok(r) if r.written == 0 => (
-                        StatusTone::Info,
-                        "Nothing needed changing: PCSX2 already has these settings.".into(),
-                    ),
-                    Ok(r) => (
-                        StatusTone::Success,
-                        format!(
-                            "{} setting(s) saved for this game. Press Play to see them.{}",
-                            r.written,
-                            r.backup
-                                .map(|b| format!(" The file as it was is kept at {}.", b.display()))
-                                .unwrap_or_default()
-                        ),
-                    ),
-                    Err(e) => (StatusTone::Blocked, format!("Nothing was changed: {e}")),
-                },
+            let (tx, rx) = mpsc::channel();
+            let (stores, setup, look, keep, ctx) = (
+                stores.clone(),
+                setup.clone(),
+                state.look,
+                state.keep_mine,
+                ui.ctx().clone(),
             );
-            state.preview = None;
+            std::thread::Builder::new()
+                .name("apollo-pcsx2-apply".into())
+                .spawn(move || {
+                    let plan = pcsx2::plan(look, setup.context);
+                    let run = || pcsx2_run_state(setup.program.as_deref());
+                    let outcome = match pcsx2::apply(&stores, &setup.game_ini, look, &plan, keep, &run) {
+                        Ok(r) if r.written == 0 => (
+                            StatusTone::Info,
+                            "Nothing needed changing: PCSX2 already has these settings.".to_string(),
+                        ),
+                        Ok(r) => (
+                            StatusTone::Success,
+                            format!(
+                                "{} setting(s) saved for this game. They apply from the next start.{}",
+                                r.written,
+                                r.backup
+                                    .map(|b| format!(" The file as it was is kept at {}.", b.display()))
+                                    .unwrap_or_default()
+                            ),
+                        ),
+                        Err(e) => (StatusTone::Blocked, format!("Nothing was changed: {e}")),
+                    };
+                    let target = pcsx2::undo_target(&stores, &setup.game_ini);
+                    let _ = tx.send((outcome.0, outcome.1, target));
+                    ctx.request_repaint();
+                })
+                .ok();
+            state.job = Some(rx);
         }
         if ui
             .add_enabled(
-                pcsx2::undo_target(&stores, &setup.game_ini).is_some(),
+                undo_target.is_some() && state.job.is_none(),
                 egui::Button::new("Undo last change"),
             )
             .on_hover_text("Puts back what these settings were before Apply. Anything you changed yourself since stays as you set it.")
             .clicked()
+            && let Some(undo_ini) = undo_target.clone()
         {
-            let undo_ini = pcsx2::undo_target(&stores, &setup.game_ini)
-                .unwrap_or_else(|| setup.game_ini.clone());
-            state.message = Some(match pcsx2::undo(&stores, &undo_ini) {
-                Ok(Some(r)) if r.kept_as_you_set.is_empty() => (
-                    StatusTone::Success,
-                    format!("Undone: {} setting(s) put back.", r.restored),
-                ),
-                Ok(Some(r)) => (
-                    StatusTone::Success,
-                    format!(
-                        "Undone: {} put back. Kept as you set them: {}.",
-                        r.restored,
-                        r.kept_as_you_set.iter().map(|k| label(k)).collect::<Vec<_>>().join(", ")
-                    ),
-                ),
-                Ok(None) => (StatusTone::Info, "Nothing to undo.".into()),
-                Err(e) => (StatusTone::Blocked, format!("Undo failed: {e}")),
-            });
-            state.preview = None;
+            let (tx, rx) = mpsc::channel();
+            let (stores, setup, ctx) = (stores.clone(), setup.clone(), ui.ctx().clone());
+            std::thread::Builder::new()
+                .name("apollo-pcsx2-undo".into())
+                .spawn(move || {
+                    let run = || pcsx2_run_state(setup.program.as_deref());
+                    let outcome = match pcsx2::undo(&stores, &undo_ini, &run) {
+                        Ok(Some(r)) if r.kept_as_you_set.is_empty() => (
+                            StatusTone::Success,
+                            format!("Undone: {} setting(s) put back.", r.restored),
+                        ),
+                        Ok(Some(r)) => (
+                            StatusTone::Success,
+                            format!(
+                                "Undone: {} put back. Kept as you set them: {}.",
+                                r.restored,
+                                r.kept_as_you_set.iter().map(|k| label(k)).collect::<Vec<_>>().join(", ")
+                            ),
+                        ),
+                        Ok(None) => (StatusTone::Info, "Nothing to undo.".to_string()),
+                        Err(e) => (StatusTone::Blocked, format!("Undo failed: {e}")),
+                    };
+                    let target = pcsx2::undo_target(&stores, &setup.game_ini);
+                    let _ = tx.send((outcome.0, outcome.1, target));
+                    ctx.request_repaint();
+                })
+                .ok();
+            state.job = Some(rx);
         }
     });
+    if state.job.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Working…");
+        });
+    }
     if let Some((tone, text)) = &state.message {
         let colour = match tone {
             StatusTone::Blocked | StatusTone::Warning => ui.visuals().warn_fg_color,
