@@ -425,140 +425,18 @@ pub(super) fn memory_card_roots(
     }
 }
 
-/// The host's read-only filesystem with every look made through the check's
-/// gate. A look that gets no answer is an I/O error (nothing waits); the
-/// folder is still named as configured, and then as not answering.
-pub(super) struct GatedFilesystem<'a>(pub(super) &'a archivefs_core::bounded_paths::PathGate);
-
-impl GatedFilesystem<'_> {
-    fn ask<T: Send + 'static>(
-        &self,
-        path: &std::path::Path,
-        look: impl FnOnce(&std::path::Path) -> T + Send + 'static,
-        no_answer: T,
-    ) -> T {
-        let asked = path.to_path_buf();
-        self.0.ask(path, move || look(&asked)).unwrap_or(no_answer)
-    }
-}
-
-impl archivefs_core::emulator_environment::ReadOnlyHostFilesystem for GatedFilesystem<'_> {
-    fn probe(&self, path: &std::path::Path) -> archivefs_core::emulator_environment::FsProbe {
-        use archivefs_core::emulator_environment::{
-            FsProbe, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.probe(path),
-            FsProbe::IoError,
-        )
-    }
-    fn directory_writable(&self, path: &std::path::Path) -> Option<bool> {
-        use archivefs_core::emulator_environment::{
-            HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.directory_writable(path),
-            None,
-        )
-    }
-    fn size_no_follow(&self, path: &std::path::Path) -> Option<u64> {
-        use archivefs_core::emulator_environment::{
-            HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.size_no_follow(path),
-            None,
-        )
-    }
-    fn probe_executable(
-        &self,
-        path: &std::path::Path,
-    ) -> archivefs_core::emulator_environment::ExecutableProbe {
-        use archivefs_core::emulator_environment::{
-            ExecutableProbe, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.probe_executable(path),
-            ExecutableProbe::IoError,
-        )
-    }
-    fn resolve_executable(&self, path: &std::path::Path) -> Option<std::path::PathBuf> {
-        use archivefs_core::emulator_environment::{
-            HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.resolve_executable(path),
-            None,
-        )
-    }
-    fn probe_firmware_candidate(
-        &self,
-        path: &std::path::Path,
-    ) -> archivefs_core::emulator_environment::FsProbe {
-        use archivefs_core::emulator_environment::{
-            FsProbe, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.probe_firmware_candidate(path),
-            FsProbe::IoError,
-        )
-    }
-    fn read_bounded(
-        &self,
-        path: &std::path::Path,
-        max_bytes: usize,
-    ) -> archivefs_core::emulator_environment::BoundedReadResult {
-        use archivefs_core::emulator_environment::{
-            BoundedReadResult, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
-        self.ask(
-            path,
-            move |path| HostReadOnlyFilesystem.read_bounded(path, max_bytes),
-            BoundedReadResult::IoError,
-        )
-    }
-    fn executable_header(
-        &self,
-        path: &std::path::Path,
-    ) -> archivefs_core::emulator_environment::BoundedReadResult {
-        use archivefs_core::emulator_environment::{
-            BoundedReadResult, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.executable_header(path),
-            BoundedReadResult::IoError,
-        )
-    }
-    fn probe_regular_file_executable_bit(&self, path: &std::path::Path) -> Option<bool> {
-        use archivefs_core::emulator_environment::{
-            HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.probe_regular_file_executable_bit(path),
-            None,
-        )
-    }
-    fn list_dir_bounded(
-        &self,
-        path: &std::path::Path,
-        max_entries: usize,
-    ) -> archivefs_core::emulator_environment::BoundedListResult {
-        use archivefs_core::emulator_environment::{
-            BoundedListResult, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
-        self.ask(
-            path,
-            move |path| HostReadOnlyFilesystem.list_dir_bounded(path, max_entries),
-            BoundedListResult::IoError,
-        )
+/// Adds RetroArch's save folder `folder` (its real path where it answered)
+/// unless a RetroArch root already names it.
+fn add_save_folder(roots: &mut Vec<PersistentStateRoot>, folder: std::path::PathBuf) {
+    if !roots
+        .iter()
+        .any(|root| root.emulator == StateEmulator::RetroArch && root.path == folder)
+    {
+        roots.push(PersistentStateRoot::configured(
+            StateEmulator::RetroArch,
+            folder,
+            Some(PersistentStateType::NativeSave),
+        ));
     }
 }
 
@@ -581,6 +459,17 @@ pub(super) fn real_path_through(
 
 /// The end of a warning for a save folder whose storage did not answer.
 pub(super) const DID_NOT_ANSWER: &str = "did not answer in time, so it was not read. Its saves are not listed here; nothing was changed.";
+
+/// The end of a warning naming a save folder whose storage is disconnected
+/// (a share or FUSE mount whose connection ended): kept apart from one that
+/// does not answer, and from one that is missing.
+pub(super) const DISCONNECTED: &str = "is on storage that is disconnected, so it was not read. Its saves are not listed here; nothing was changed.";
+
+/// Whether `warning` names a save place that was not read because its
+/// storage was not there to answer (not answering, or disconnected).
+pub(super) fn unreachable_note(warning: &str) -> bool {
+    warning.ends_with(DID_NOT_ANSWER) || warning.ends_with(DISCONNECTED)
+}
 
 /// The save folders whose storage answers, and a warning naming each that
 /// did not: a network share or other mount that hangs holds up neither the
@@ -620,6 +509,27 @@ pub(super) struct Silent {
     pub(super) folders: Vec<std::path::PathBuf>,
     /// One warning per folder, ending in [`DID_NOT_ANSWER`].
     pub(super) warnings: Vec<String>,
+}
+
+impl Silent {
+    /// Adds the save folders the check's later reading gave up on (their
+    /// storage stopped answering after the first look), each once.
+    pub(super) fn add_noted(
+        &mut self,
+        noted: Vec<(std::path::PathBuf, archivefs_core::bounded_paths::Storage)>,
+    ) {
+        for (folder, why) in noted {
+            if !self.folders.contains(&folder) {
+                let said = match why {
+                    archivefs_core::bounded_paths::Storage::Disconnected => DISCONNECTED,
+                    _ => DID_NOT_ANSWER,
+                };
+                self.warnings
+                    .push(format!("Save folder {} {said}", folder.display()));
+                self.folders.push(folder);
+            }
+        }
+    }
 }
 
 /// The note on a save kept from the last check because its folder did not
@@ -711,6 +621,18 @@ pub(super) fn first_look(path: std::path::PathBuf) {
 /// Says, above the list, that storage protections left places unread, so a
 /// shorter list is not mistaken for missing saves.
 fn storage_note(ui: &mut egui::Ui, warnings: &[String]) {
+    let disconnected = warnings
+        .iter()
+        .filter(|line| line.ends_with(DISCONNECTED))
+        .count();
+    if disconnected > 0 {
+        ui.colored_label(
+            theme::warning(ui),
+            format!(
+                "{disconnected} save location(s) are on storage that is disconnected and were not read, so any saves there are not listed. Your files are unchanged; reconnect it and Refresh."
+            ),
+        );
+    }
     let silent: Vec<&String> = warnings
         .iter()
         .filter(|line| line.ends_with(DID_NOT_ANSWER))
@@ -917,13 +839,38 @@ fn configured_roots_from_environment(
     // Its settings name folders that are looked at (each exists, is a
     // folder): those looks go through the gate too (real window 2026-12-24:
     // a look at the save-state folder held the check).
+    // RetroArch's settings are read inside the check's gate (the host
+    // filesystem looks through it), so a folder they name on storage that
+    // does not answer holds up nothing.
     if let Ok(folder) = archivefs_core::save_library::state_origin::retroarch_state_folder_in(
         native,
-        &GatedFilesystem(gate),
+        &archivefs_core::emulator_environment::HostReadOnlyFilesystem,
     ) {
         add_state_folder_with(&mut roots, folder, &|path| {
             real_path_through(gate, path, |path| std::fs::canonicalize(path).ok())
         });
+    }
+    // RetroArch's save folders (its own and the Flatpak's), named here so
+    // that one on storage that does not answer is named and its saves kept
+    // (the inventory adds them too, but only once they answer).
+    for kind in [
+        archivefs_core::emulator_environment::retroarch::ProfileKind::Native,
+        archivefs_core::emulator_environment::retroarch::ProfileKind::Flatpak,
+    ] {
+        let profile = archivefs_core::emulator_environment::retroarch::ProfileRef {
+            profile_kind: kind,
+            scope: archivefs_core::emulator_environment::retroarch::ProfileScope::User,
+        };
+        if let Ok(folder) = archivefs_core::save_library::state_origin::retroarch_folder_in(
+            profile,
+            archivefs_core::emulator_environment::retroarch::PathPurpose::Saves,
+            &archivefs_core::emulator_environment::HostReadOnlyFilesystem,
+        ) {
+            add_save_folder(
+                &mut roots,
+                real_path_through(gate, &folder, |path| std::fs::canonicalize(path).ok()),
+            );
+        }
     }
     if let Some(card) = crate::pcsx2_page::load_saved_ps2_card_path() {
         roots.push(PersistentStateRoot::configured(
@@ -1694,7 +1641,7 @@ fn show_records(
         } else if inventory
             .warnings
             .iter()
-            .any(|warning| warning.ends_with(DID_NOT_ANSWER))
+            .any(|warning| unreachable_note(warning))
         {
             (
                 "Some save locations were not checked",
@@ -1747,7 +1694,7 @@ fn show_records(
     // location warnings.
     let (_, mut inventory_warnings) = split_cheat_tracking(&inventory.warnings);
     // Said above the list already (storage_note), with what it means.
-    inventory_warnings.retain(|warning| !warning.ends_with(DID_NOT_ANSWER));
+    inventory_warnings.retain(|warning| !unreachable_note(warning));
     if selected_game.is_none() {
         // Every eligible card in the inventory, not only the ones the current
         // search/filter shows: history is loaded once per inventory, so a
@@ -4552,39 +4499,6 @@ mod tests {
         assert_eq!(silent.warnings.len(), 1);
         assert!(silent.warnings[0].contains(&hanging.display().to_string()));
         assert!(silent.warnings[0].ends_with(DID_NOT_ANSWER));
-    }
-
-    /// Real window 2026-12-24 (second look): RetroArch's settings discovery
-    /// looked at each configured folder directly. Through the gated
-    /// filesystem, a folder whose storage is set aside gets an I/O error at
-    /// once; local storage answers as the host does.
-    #[test]
-    fn retroarch_settings_look_at_folders_only_through_the_gate() {
-        use archivefs_core::bounded_paths::PathGate;
-        use archivefs_core::emulator_environment::{
-            BoundedListResult, FsProbe, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
-        use archivefs_core::repair::StorageMap;
-        // No time at all for the share: as after a look that did not answer.
-        let gate = PathGate::with(
-            StorageMap::from_mountinfo(
-                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /net-hang-saves rw - nfs4 server:/x rw\n",
-            ),
-            std::time::Duration::from_millis(100),
-            std::time::Duration::ZERO,
-        );
-        let gated = GatedFilesystem(&gate);
-        let started = std::time::Instant::now();
-        let share = std::path::Path::new("/net-hang-saves/states");
-        assert_eq!(gated.probe(share), FsProbe::IoError);
-        assert!(matches!(
-            gated.list_dir_bounded(share, 10),
-            BoundedListResult::IoError
-        ));
-        assert_eq!(gated.directory_writable(share), None);
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        let local = std::env::temp_dir();
-        assert_eq!(gated.probe(&local), HostReadOnlyFilesystem.probe(&local));
     }
 
     /// Real window 2026-12-24: a RetroArch save-state folder on storage that

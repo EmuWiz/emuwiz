@@ -59,6 +59,9 @@ thread_local! {
     static IN_LOOK: Cell<bool> = const { Cell::new(false) };
     /// The gate of the reading check running on this thread ([`with_gate`]).
     static SCOPED: RefCell<Option<Arc<PathGate>>> = const { RefCell::new(None) };
+    /// The progress of the long look running on this look thread
+    /// ([`still_going`]).
+    static PROGRESS: RefCell<Option<Progress>> = const { RefCell::new(None) };
 }
 
 /// What storage said about one place. The four ways of not being there are
@@ -152,6 +155,72 @@ pub fn look<T: Send + 'static>(path: &Path, op: impl FnOnce() -> T + Send + 'sta
     }
 }
 
+/// [`look`] for a long look (walking a folder, hashing a file): given up only
+/// when it stops making progress; it says it is getting on with
+/// [`still_going`].
+pub fn look_while_progressing<T: Send + 'static>(
+    path: &Path,
+    op: impl FnOnce() -> T + Send + 'static,
+) -> Looked<T> {
+    match current_gate() {
+        None => Looked::Answered(op()),
+        Some(gate) => gate
+            .ask_while_progressing(path, move |_| op())
+            .map_or(Looked::NotAnswering, Looked::Answered),
+    }
+}
+
+/// Inside a long look: it is still getting on (one entry listed, one block
+/// read). Does nothing elsewhere.
+pub fn still_going() {
+    PROGRESS.with(|progress| {
+        if let Some(progress) = progress.borrow().as_ref() {
+            progress.tick();
+        }
+    });
+}
+
+/// Records, for the reading check running on this thread, that the save
+/// place `path` was not read because its storage did not answer: the check
+/// names it and keeps what was known about it ([`PathGate::not_answering`]).
+pub fn note_not_answering(path: &Path) {
+    note_unreachable(path, Storage::NotAnswering);
+}
+
+/// Like [`note_not_answering`] for any state that keeps what was known
+/// ([`Storage::keeps_last_known`]): not answering, or disconnected.
+pub fn note_unreachable(path: &Path, why: Storage) {
+    if let Some(gate) = current_gate() {
+        let mut noted = gate.noted.lock().unwrap_or_else(|held| held.into_inner());
+        if !noted.iter().any(|(known, _)| known == path) {
+            noted.push((path.to_path_buf(), why));
+        }
+    }
+}
+
+/// The entries of `folder` (with whether each is a folder, from the listing
+/// itself), read through this thread's gate as one long look. A folder whose
+/// storage does not answer is noted for the check ([`note_not_answering`]).
+pub fn list_folder(folder: &Path) -> Looked<std::io::Result<Vec<(PathBuf, bool)>>> {
+    let asked = folder.to_path_buf();
+    let listed = look_while_progressing(folder, move || {
+        std::fs::read_dir(&asked).map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| {
+                    still_going();
+                    let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+                    (entry.path(), is_folder)
+                })
+                .collect()
+        })
+    });
+    if listed == Looked::NotAnswering {
+        note_not_answering(folder);
+    }
+    listed
+}
+
 /// The storage state of `path` (one look, links not followed), through this
 /// thread's gate when a check is running.
 pub fn storage_of(path: &Path) -> Storage {
@@ -189,6 +258,8 @@ pub struct PathGate {
     /// data); without it local disks are asked directly.
     bound_local: Option<Option<PathBuf>>,
     state: Mutex<State>,
+    /// Save places a check left unread because their storage did not answer.
+    noted: Mutex<Vec<(PathBuf, Storage)>>,
 }
 
 impl PathGate {
@@ -217,6 +288,7 @@ impl PathGate {
             budget,
             bound_local: None,
             state: Mutex::default(),
+            noted: Mutex::default(),
         }
     }
 
@@ -248,7 +320,21 @@ impl PathGate {
     ) -> Option<T> {
         let progress = Progress(Arc::new(AtomicU64::new(0)), Instant::now());
         let handed = progress.clone();
-        self.run(path, Some(progress), move || look(&handed))
+        self.run(path, Some(progress), move || {
+            PROGRESS.with(|current| *current.borrow_mut() = Some(handed.clone()));
+            let answer = look(&handed);
+            PROGRESS.with(|current| *current.borrow_mut() = None);
+            answer
+        })
+    }
+
+    /// The save places noted as not answering during this gate's check
+    /// ([`note_not_answering`]), in the order found.
+    pub fn not_answering(&self) -> Vec<(PathBuf, Storage)> {
+        self.noted
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .clone()
     }
 
     fn run<T: Send + 'static>(
@@ -613,5 +699,33 @@ mod tests {
         // The share may already be set aside by another test: then the
         // look never ran and nothing waits for this.
         let _ = release.send(());
+    }
+
+    /// A long look in a check: ticks keep it going; a folder that does not
+    /// answer is noted for the check, which names it.
+    #[test]
+    fn a_long_look_in_a_check_ticks_and_a_silent_place_is_noted() {
+        let gate = Arc::new(two_shares(150));
+        with_gate(&gate, || {
+            let walked = look_while_progressing(Path::new("/net-busy-b/saves"), || {
+                for _ in 0..8 {
+                    std::thread::sleep(Duration::from_millis(60));
+                    still_going();
+                }
+                8
+            });
+            assert_eq!(walked, Looked::Answered(8));
+            let quiet = Path::new("/net-quiet-a/saves");
+            if look_while_progressing(quiet, || std::thread::sleep(Duration::from_secs(2)))
+                == Looked::NotAnswering
+            {
+                note_not_answering(quiet);
+                note_not_answering(quiet);
+            }
+        });
+        assert_eq!(
+            gate.not_answering(),
+            [(PathBuf::from("/net-quiet-a/saves"), Storage::NotAnswering)]
+        );
     }
 }

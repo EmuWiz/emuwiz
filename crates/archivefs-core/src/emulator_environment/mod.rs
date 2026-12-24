@@ -276,7 +276,7 @@ fn io_error_to_probe(error: &io::Error) -> FsProbe {
     }
 }
 
-impl ReadOnlyHostFilesystem for HostReadOnlyFilesystem {
+impl ReadOnlyHostFilesystem for DirectFilesystem {
     fn executable_header(&self, path: &Path) -> BoundedReadResult {
         use std::io::Read;
         use std::os::unix::fs::OpenOptionsExt;
@@ -300,7 +300,7 @@ impl ReadOnlyHostFilesystem for HostReadOnlyFilesystem {
         }
     }
     fn probe(&self, path: &Path) -> FsProbe {
-        Self::probe_metadata(fs::symlink_metadata(path))
+        HostReadOnlyFilesystem::probe_metadata(fs::symlink_metadata(path))
     }
 
     fn directory_writable(&self, path: &Path) -> Option<bool> {
@@ -318,7 +318,7 @@ impl ReadOnlyHostFilesystem for HostReadOnlyFilesystem {
     /// Resolve-and-verify probe for firmware candidates.
     ///
     /// Trust decisions (all read-only, no bytes are read, nothing is hashed):
-    /// - A non-symlink is probed exactly as [`Self::probe`] does.
+    /// - A non-symlink is probed exactly as [`HostReadOnlyFilesystem::probe`] does.
     /// - A symlink is resolved with `canonicalize` (follows chains and
     ///   relative links). `NotFound` (dangling) and `ELOOP` (loop) are
     ///   `Missing`: the firmware is not usable, so a required one blocks
@@ -351,7 +351,7 @@ impl ReadOnlyHostFilesystem for HostReadOnlyFilesystem {
             Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return FsProbe::Missing,
             Err(error) => return io_error_to_probe(&error),
         };
-        let resolved = Self::probe_metadata(fs::symlink_metadata(&canonical));
+        let resolved = HostReadOnlyFilesystem::probe_metadata(fs::symlink_metadata(&canonical));
         match resolved {
             FsProbe::PresentDirectory => return FsProbe::PresentDirectory,
             FsProbe::PresentFile => {}
@@ -469,7 +469,7 @@ impl ReadOnlyHostFilesystem for HostReadOnlyFilesystem {
             // same observation.
             let metadata = fs::symlink_metadata(entry.path());
             let size_bytes = metadata.as_ref().ok().map(fs::Metadata::len);
-            let entry_probe = Self::probe_metadata(metadata);
+            let entry_probe = HostReadOnlyFilesystem::probe_metadata(metadata);
             entries.push(DirEntryInfo {
                 file_name: entry.file_name(),
                 probe: entry_probe,
@@ -487,6 +487,85 @@ impl ReadOnlyHostFilesystem for HostReadOnlyFilesystem {
         }
         Some(metadata.permissions().mode() & 0o111 != 0)
     }
+}
+
+/// The host filesystem as it is, every look made directly. [`HostReadOnlyFilesystem`]
+/// sends each look here through the reading check's gate, when one runs.
+#[derive(Debug, Clone, Copy, Default)]
+struct DirectFilesystem;
+
+/// Every look of [`HostReadOnlyFilesystem`] goes through the gate of the
+/// reading check running on this thread ([`crate::bounded_paths::with_gate`]);
+/// outside a check it is made directly, as before. A look that gets no answer
+/// is an I/O error at once (never "missing").
+impl ReadOnlyHostFilesystem for HostReadOnlyFilesystem {
+    fn probe(&self, path: &Path) -> FsProbe {
+        gated(path, |path| DirectFilesystem.probe(path), FsProbe::IoError)
+    }
+    fn directory_writable(&self, path: &Path) -> Option<bool> {
+        gated(path, |path| DirectFilesystem.directory_writable(path), None)
+    }
+    fn size_no_follow(&self, path: &Path) -> Option<u64> {
+        gated(path, |path| DirectFilesystem.size_no_follow(path), None)
+    }
+    fn probe_executable(&self, path: &Path) -> ExecutableProbe {
+        gated(
+            path,
+            |path| DirectFilesystem.probe_executable(path),
+            ExecutableProbe::IoError,
+        )
+    }
+    fn resolve_executable(&self, path: &Path) -> Option<std::path::PathBuf> {
+        gated(path, |path| DirectFilesystem.resolve_executable(path), None)
+    }
+    fn probe_firmware_candidate(&self, path: &Path) -> FsProbe {
+        gated(
+            path,
+            |path| DirectFilesystem.probe_firmware_candidate(path),
+            FsProbe::IoError,
+        )
+    }
+    fn read_bounded(&self, path: &Path, max_bytes: usize) -> BoundedReadResult {
+        gated(
+            path,
+            move |path| DirectFilesystem.read_bounded(path, max_bytes),
+            BoundedReadResult::IoError,
+        )
+    }
+    fn executable_header(&self, path: &Path) -> BoundedReadResult {
+        gated(
+            path,
+            |path| DirectFilesystem.executable_header(path),
+            BoundedReadResult::IoError,
+        )
+    }
+    fn list_dir_bounded(&self, path: &Path, max_entries: usize) -> BoundedListResult {
+        gated(
+            path,
+            move |path| DirectFilesystem.list_dir_bounded(path, max_entries),
+            BoundedListResult::IoError,
+        )
+    }
+    fn probe_regular_file_executable_bit(&self, path: &Path) -> Option<bool> {
+        gated(
+            path,
+            |path| DirectFilesystem.probe_regular_file_executable_bit(path),
+            None,
+        )
+    }
+}
+
+/// `look` at `path` through this thread's gate; `no_answer` when the storage
+/// did not answer.
+fn gated<T: Send + 'static>(
+    path: &Path,
+    look: impl FnOnce(&Path) -> T + Send + 'static,
+    no_answer: T,
+) -> T {
+    let asked = path.to_path_buf();
+    crate::bounded_paths::look(path, move || look(&asked))
+        .answered()
+        .unwrap_or(no_answer)
 }
 
 fn bounded_read_error(error: &io::Error) -> BoundedReadResult {

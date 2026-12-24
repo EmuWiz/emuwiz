@@ -250,8 +250,30 @@ pub fn inventory_persistent_state(roots: &[PersistentStateRoot]) -> PersistentSt
             ));
             break;
         }
-        if let Err(error) = inspect_root(root, &mut inventory) {
-            inventory.warnings.push(error.to_string());
+        // Each folder is read through the reading check's gate (directly
+        // outside a check): a folder whose storage stops answering is given
+        // up and noted for the check, never reported as empty or missing.
+        let asked = root.clone();
+        let found = crate::bounded_paths::look_while_progressing(&root.path, move || {
+            let mut found = PersistentStateInventory {
+                records: Vec::new(),
+                warnings: Vec::new(),
+                roots_inspected: 0,
+                read_only: true,
+            };
+            if let Err(error) = inspect_root(&asked, &mut found) {
+                found.warnings.push(error.to_string());
+            }
+            found
+        });
+        match found {
+            crate::bounded_paths::Looked::Answered(found) => {
+                inventory.records.extend(found.records);
+                inventory.warnings.extend(found.warnings);
+            }
+            crate::bounded_paths::Looked::NotAnswering => {
+                crate::bounded_paths::note_not_answering(&root.path);
+            }
         }
     }
     inventory.records.sort_by(|a, b| {
@@ -319,6 +341,7 @@ fn walk_directory(
         PersistentStateInventoryError::Io(directory.to_path_buf(), error.to_string())
     })?;
     for item in entries.take(MAX_INVENTORY_ENTRIES) {
+        crate::bounded_paths::still_going();
         if inventory.records.len() >= MAX_INVENTORY_ENTRIES {
             inventory
                 .warnings

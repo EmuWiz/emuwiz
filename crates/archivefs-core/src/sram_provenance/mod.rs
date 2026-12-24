@@ -797,9 +797,30 @@ fn discover_save_root_in(
 ) -> Result<PathBuf, String> {
     let p = selected_profile(env, profile)?;
     let saves = explicit_saves(&p)?;
-    open_directory(&saves, false)?;
-    check_components(&saves)?;
-    fs::canonicalize(&saves).map_err(|e| e.to_string())
+    at_save_folder(&saves, |saves| {
+        open_directory(saves, false)?;
+        check_components(saves)?;
+        fs::canonicalize(saves).map_err(|e| e.to_string())
+    })
+}
+
+/// Why RetroArch's save folder was not looked at: its storage did not answer
+/// (never that it is missing or empty).
+pub const SAVE_FOLDER_NOT_ANSWERING: &str =
+    "RetroArch's save folder did not answer in time, so it was not read";
+
+/// `look` at RetroArch's save folder `path` through the reading check's gate
+/// (directly outside a check): a folder whose storage does not answer holds
+/// up nothing and says so.
+fn at_save_folder<T: Send + 'static>(
+    path: &Path,
+    look: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let asked = path.to_path_buf();
+    match crate::bounded_paths::look(path, move || look(&asked)) {
+        crate::bounded_paths::Looked::Answered(answer) => answer,
+        crate::bounded_paths::Looked::NotAnswering => Err(SAVE_FOLDER_NOT_ANSWERING.into()),
+    }
 }
 fn selected_profile(
     env: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
@@ -944,8 +965,12 @@ fn discover_scope_in(
         return Err("Lossy configuration path refused".into());
     }
     let save_path = explicit_saves(&p)?;
-    let save_directory = open_directory(&save_path, false)?;
-    let stamp = Stamp::from_metadata(&save_directory.metadata().map_err(|e| e.to_string())?);
+    let stamp = at_save_folder(&save_path, |save_path| {
+        let save_directory = open_directory(save_path, false)?;
+        Ok(Stamp::from_metadata(
+            &save_directory.metadata().map_err(|e| e.to_string())?,
+        ))
+    })?;
     // The program that runs: a native RetroArch's own executable, or the
     // installed program of the user's Flatpak RetroArch (what its sandbox
     // runs as `/app/bin/retroarch`), never the `flatpak` program.
@@ -1014,11 +1039,11 @@ fn discover_scope_in(
         profile: format!("{:?}/{:?}", profile.profile_kind, profile.scope),
     };
     check_components(&scope.configuration.path)?;
-    check_components(&scope.saves)?;
-    Ok(Scope {
-        saves: fs::canonicalize(&scope.saves).map_err(|e| e.to_string())?,
-        ..scope
-    })
+    let saves = at_save_folder(&scope.saves, |saves| {
+        check_components(saves)?;
+        fs::canonicalize(saves).map_err(|e| e.to_string())
+    })?;
+    Ok(Scope { saves, ..scope })
 }
 #[cfg(test)]
 mod tests;

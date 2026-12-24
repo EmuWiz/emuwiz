@@ -179,11 +179,11 @@ pub(crate) fn find_cards_in_where(
     if !allowed(folder) {
         return Vec::new();
     }
-    let mut cards: Vec<FoundCard> = fs::read_dir(folder)
+    // Listed and opened through the reading check's gate (directly outside
+    // a check): a card folder whose storage does not answer holds up nothing.
+    let mut cards: Vec<FoundCard> = listed(folder)
         .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
+        .map(|(path, _)| path)
         .filter(|path| allowed(path))
         .filter_map(|path| found(&path, emulator))
         .collect();
@@ -191,7 +191,24 @@ pub(crate) fn find_cards_in_where(
     cards
 }
 
+/// The entries of `folder` through the check's gate; none when it cannot be
+/// read or did not answer (then the check names it and keeps its saves).
+fn listed(folder: &Path) -> Vec<(PathBuf, bool)> {
+    match crate::bounded_paths::list_folder(folder) {
+        crate::bounded_paths::Looked::Answered(Ok(entries)) => entries,
+        _ => Vec::new(),
+    }
+}
+
 fn found(path: &Path, emulator: Option<&str>) -> Option<FoundCard> {
+    let asked = path.to_path_buf();
+    let emulator = emulator.map(str::to_string);
+    crate::bounded_paths::look(path, move || found_directly(&asked, emulator.as_deref()))
+        .answered()
+        .flatten()
+}
+
+fn found_directly(path: &Path, emulator: Option<&str>) -> Option<FoundCard> {
     let format = sniff_format(path);
     (format != CardFormat::NotACard).then(|| FoundCard {
         path: path.to_path_buf(),
@@ -222,12 +239,7 @@ pub(crate) fn find_rpcs3_cards_where(
     if !allowed(&games) {
         return cards;
     }
-    let mut titles: Vec<PathBuf> = fs::read_dir(games)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .collect();
+    let mut titles: Vec<PathBuf> = listed(&games).into_iter().map(|(path, _)| path).collect();
     titles.sort();
     for title in titles.into_iter().take(4096) {
         cards.extend(cards_in(&title.join("USRDIR/SAVEDATA")));
@@ -243,7 +255,11 @@ pub fn without_duplicates(cards: Vec<FoundCard>) -> Vec<FoundCard> {
     let mut unique: Vec<FoundCard> = cards
         .into_iter()
         .filter(|card| {
-            seen.insert(fs::canonicalize(&card.path).unwrap_or_else(|_| card.path.clone()))
+            let asked = card.path.clone();
+            let real = crate::bounded_paths::look(&card.path, move || fs::canonicalize(asked).ok())
+                .answered()
+                .flatten();
+            seen.insert(real.unwrap_or_else(|| card.path.clone()))
         })
         .collect();
     unique.sort_by(|left, right| left.path.cmp(&right.path));
@@ -339,6 +355,13 @@ fn flycast_folders(
 /// `Dreamcast.VMUPath` from Flycast's `emu.cfg`, when it names an absolute
 /// folder.
 pub(crate) fn flycast_vmu_path(settings: &Path) -> Option<PathBuf> {
+    let asked = settings.to_path_buf();
+    crate::bounded_paths::look(settings, move || flycast_vmu_path_directly(&asked))
+        .answered()
+        .flatten()
+}
+
+fn flycast_vmu_path_directly(settings: &Path) -> Option<PathBuf> {
     let metadata = fs::symlink_metadata(settings).ok()?;
     if !metadata.is_file() || metadata.len() > 1024 * 1024 {
         return None;
@@ -389,12 +412,10 @@ pub(crate) fn find_cards_in_standard_folders_where(
         if !allowed(&folder) {
             continue;
         }
-        let mut sub_folders: Vec<PathBuf> = fs::read_dir(&folder)
+        let mut sub_folders: Vec<PathBuf> = listed(&folder)
             .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .map(|entry| entry.path())
+            .filter(|(_, is_folder)| *is_folder)
+            .map(|(path, _)| path)
             .collect();
         sub_folders.sort();
         for sub_folder in sub_folders.into_iter().take(1024) {
