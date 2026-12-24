@@ -11,7 +11,7 @@ import math
 import sys
 from PIL import Image, ImageDraw, ImageFilter
 
-S = 4                      # supersampling
+S = 8                      # supersampling: draw 8x, then scale down smoothly
 N = 192 * S
 NAVY = (18, 22, 46, 255)
 GOLD = (214, 168, 70, 255)
@@ -99,7 +99,7 @@ def eyes(d, look=(0, 0), squint=False, soft=False):
         elif soft:
             ellipse(d, ex, ey + 1, 6, 5, INK)
             ellipse(d, ex - 2, ey - 1, 2, 2, (255, 255, 255, 255))
-            d.line([p(ex - 9, ey - 4), p(ex + 9, ey - 4)], fill=SKIN_SH, width=2 * S)
+            pass
         else:
             ellipse(d, ex, ey, 6, 7, INK)
             ellipse(d, ex - 2, ey - 2, 2.2, 2.2, (255, 255, 255, 255))
@@ -113,8 +113,8 @@ def brows(d, kind):
         d.arc([62 * S, 68 * S, 94 * S, 88 * S], 200, 340, fill=BROW, width=5 * S)
         d.line([p(100, 76), p(128, 72)], fill=BROW, width=5 * S)
     elif kind == "kind":      # inner ends up: sympathetic
-        d.line([p(62, 80), p(92, 72)], fill=BROW, width=5 * S)
-        d.line([p(100, 72), p(130, 80)], fill=BROW, width=5 * S)
+        d.line([p(60, 83), p(93, 68)], fill=BROW, width=5 * S)
+        d.line([p(99, 68), p(132, 83)], fill=BROW, width=5 * S)
 
 
 def mouth(d, kind):
@@ -123,20 +123,23 @@ def mouth(d, kind):
         d.chord([86 * S, 124 * S, 106 * S, 133 * S], 0, 180, fill=(250, 250, 252, 255))
     elif kind == "flat":
         d.line([p(88, 136), p(104, 135)], fill=(120, 40, 56, 255), width=3 * S)
+    elif kind == "crooked":   # small, flat, a little off: "that did not work"
+        d.line([p(88, 136), p(98, 135), p(106, 132)], fill=(120, 40, 56, 255), width=3 * S, joint="curve")
     elif kind == "gentle":
         d.arc([82 * S, 124 * S, 110 * S, 142 * S], 20, 160, fill=(120, 40, 56, 255), width=3 * S)
 
 
-def finish(img):
-    img = img.resize((192, 192), Image.LANCZOS)
-    # round alpha: everything outside the badge circle is clear
-    mask = Image.new("L", (192, 192), 0)
-    ImageDraw.Draw(mask).ellipse([2, 2, 190, 190], fill=255)
-    out = Image.new("RGBA", (192, 192), (0, 0, 0, 0))
+def finish(img, tilt=0):
+    """Ring and round mask are drawn at full size, then everything is scaled
+    down once, so no edge is stepped."""
+    if tilt:
+        img = img.rotate(tilt, resample=Image.BICUBIC, center=(N / 2, N / 2))
+    mask = Image.new("L", (N, N), 0)
+    ImageDraw.Draw(mask).ellipse([2 * S, 2 * S, 190 * S, 190 * S], fill=255)
+    out = Image.new("RGBA", (N, N), (0, 0, 0, 0))
     out.paste(img, (0, 0), mask)
-    ring = ImageDraw.Draw(out)
-    ring.ellipse([2, 2, 190, 190], outline=GOLD, width=3)
-    return out
+    ImageDraw.Draw(out).ellipse([2 * S, 2 * S, 190 * S, 190 * S], outline=GOLD, width=3 * S)
+    return out.resize((192, 192), Image.LANCZOS)
 
 
 def face(kind):
@@ -162,9 +165,10 @@ def face(kind):
         glasses(d)
         eyes(d, soft=True)
         brows(d, "kind")
-        mouth(d, "gentle")
+        mouth(d, "crooked")
         star(d, 160, 46, 6, CYAN)
         star(d, 34, 150, 5, VIOLET)
+        return finish(img, tilt=7)
     return finish(img)
 
 
