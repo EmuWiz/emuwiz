@@ -123,13 +123,11 @@ fn fixture_page(
     let installation = install(root);
     let mut page = EmulatorInventoryPageState::default();
     page.blue.backend = Some(Arc::new(fixture));
-    page.refresh_with_inventory(
-        EmulatorInventory {
-            installations: std::slice::from_ref(&installation).to_vec(),
-            ..Default::default()
-        },
-        vec![root.into()],
-    );
+    page.inventory = Some(EmulatorInventory {
+        installations: std::slice::from_ref(&installation).to_vec(),
+        ..Default::default()
+    });
+    page.reread_records(vec![root.into()], true);
     (page, installation)
 }
 
@@ -364,13 +362,11 @@ fn interrupted_update_is_recovered_through_the_worker() {
         serde_json::to_vec(&journal).unwrap(),
     )
     .unwrap();
-    page.refresh_with_inventory(
-        EmulatorInventory {
-            installations: vec![installation],
-            ..Default::default()
-        },
-        vec![dir.path().into()],
-    );
+    page.inventory = Some(EmulatorInventory {
+        installations: vec![installation],
+        ..Default::default()
+    });
+    page.reread_records(vec![dir.path().into()], true);
     let shown = render(&mut page);
     assert!(shown.contains("Recovery required"), "{shown}");
     let entry = page
