@@ -38,6 +38,9 @@ pub(crate) mod hatari_dat;
 pub(crate) mod media_checks;
 pub(crate) mod mesen;
 pub(crate) mod native_program;
+// The hand-over of facts about installed programs; its first users (the chosen-copy look, xemu) follow.
+#[allow(dead_code)]
+pub(crate) mod program_facts;
 pub(crate) mod play_copy;
 pub(crate) mod pocket;
 pub(crate) mod prepared_media;
