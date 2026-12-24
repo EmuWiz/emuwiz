@@ -627,7 +627,11 @@ pub fn apply(
     // And a game whose saves the move would now leave behind (played since
     // the preview, RetroArch opened it, a save drive went away) is held with
     // the reason too.
-    let saves = saves_gate(root_plan, crate::transform::plan::save_locations());
+    let saves = saves_gate(
+        root_plan,
+        Box::new(crate::transform::plan::save_locations),
+        SAVE_STATE_FRESH_FOR,
+    );
     let _hold_back = crate::dat::rename_apply::executor::HoldBack::enter(
         crate::dat::rom_organisation::rename_guard::reserved_names_gate(
             watch,
@@ -773,12 +777,24 @@ fn hold_for_saves_with(
     }
 }
 
+/// How long [`apply`] trusts what it read of RetroArch (running, the game it
+/// has open, a save drive away) before reading it again. Each game's own
+/// folder is looked at fresh every time (no run cache is open in Organise).
+const SAVE_STATE_FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What RetroArch's save settings and state say now.
+type ReadSaveState =
+    Box<dyn FnMut() -> crate::dat::rom_organisation::game_rename::RetroArchSaveLocations>;
+
 /// The gate [`apply`] asks directly before each entry: a game (with its
 /// set) whose saves the move would now leave behind is held with the reason.
-/// Decided once per game, so a set is never split.
+/// Decided once per game, so a set is never split. RetroArch's state is read
+/// again when it is older than `fresh_for`, so a long run sees RetroArch
+/// opened part-way.
 fn saves_gate(
     root_plan: &RootPlan,
-    locations: crate::dat::rom_organisation::game_rename::RetroArchSaveLocations,
+    mut read: ReadSaveState,
+    fresh_for: std::time::Duration,
 ) -> crate::dat::rename_apply::executor::HoldBackGate {
     let mut lead_of: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     let mut games: BTreeMap<PathBuf, (PathBuf, Vec<PathBuf>)> = BTreeMap::new();
@@ -798,16 +814,23 @@ fn saves_gate(
         );
     }
     let mut decided: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+    let mut locations = read();
+    let mut read_at = std::time::Instant::now();
     Box::new(move |entry| {
         let lead = lead_of.get(&entry.source_path)?.clone();
-        decided
-            .entry(lead.clone())
-            .or_insert_with(|| {
-                let (destination, members) = games.get(&lead)?;
-                let members: Vec<&Path> = members.iter().map(PathBuf::as_path).collect();
-                save_guard::why_held(&lead, destination, &members, &locations)
-            })
-            .clone()
+        if let Some(why) = decided.get(&lead) {
+            return why.clone();
+        }
+        if read_at.elapsed() >= fresh_for {
+            locations = read();
+            read_at = std::time::Instant::now();
+        }
+        let why = games.get(&lead).and_then(|(destination, members)| {
+            let members: Vec<&Path> = members.iter().map(PathBuf::as_path).collect();
+            save_guard::why_held(&lead, destination, &members, &locations)
+        });
+        decided.insert(lead, why.clone());
+        why
     })
 }
 

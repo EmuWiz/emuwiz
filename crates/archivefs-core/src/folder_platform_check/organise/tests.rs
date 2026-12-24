@@ -3466,6 +3466,52 @@ mod saves {
         });
     }
 
+    /// ORACLE (2026-12-24): a long Apply reads RetroArch again. RetroArch
+    /// opens the second game, which has no save yet, after the first game
+    /// was decided: the second is held; the first is not.
+    #[test]
+    fn retroarch_opened_part_way_through_apply_holds_the_game_it_opened() {
+        let scene = scene();
+        let plans = scene.plans();
+        let approved = approve_all(&plans[0]);
+        let transaction =
+            build_organisation_transaction(&plans[0].plan, &approved, plans[0].plan.generation)
+                .unwrap();
+        let second = scene.s("snes/Homebrew.zip");
+        let mut reads = 0;
+        let opened = second.clone();
+        let mut gate = saves_gate(
+            &plans[0],
+            Box::new(move || {
+                reads += 1;
+                if reads == 1 {
+                    RetroArchSaveLocations::default()
+                } else {
+                    RetroArchSaveLocations {
+                        retroarch_running: true,
+                        retroarch_open: vec![opened.clone()],
+                        first_save_beside: true,
+                        ..Default::default()
+                    }
+                }
+            }),
+            std::time::Duration::ZERO,
+        );
+        let entry = |path: &Path| {
+            transaction
+                .entries
+                .iter()
+                .find(|e| e.source_path == path)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(gate(&entry(&scene.s("snes/Dat Game.zip"))), None);
+        let why = gate(&entry(&second)).expect("held once RetroArch has it open");
+        assert!(why.contains("RetroArch has this game open"), "{why}");
+        // Decided once per game: asked again, the same answer.
+        assert_eq!(gate(&entry(&scene.s("snes/Dat Game.zip"))), None);
+    }
+
     /// A game folder keeps its own name and every name inside: a save in it
     /// goes along and comes back with Undo.
     #[test]
