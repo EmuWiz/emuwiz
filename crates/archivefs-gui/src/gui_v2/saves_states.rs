@@ -36,6 +36,10 @@ pub(super) enum Filter {
     NeedsAttention,
 }
 
+/// The entry in `changing` for a save write outside the worker's commands
+/// (never an activity id: those count up from 1).
+const OUTSIDE_WRITE: u64 = u64::MAX;
+
 #[derive(Default)]
 pub(super) struct SavesStatesState {
     pub(super) inventory: Option<PersistentStateInventory>,
@@ -66,6 +70,9 @@ pub(super) struct SavesStatesState {
     /// [`ps1_unique_serials`] for (game, library number); see
     /// [`SavesStatesState::ps1_unique`].
     pub(super) ps1_unique: Option<((i64, u64), Ps1Unique)>,
+    /// Outside save writes finished when the page last looked
+    /// ([`SavesStatesState::follow_outside_writes`]).
+    pub(super) outside_finished: u64,
     /// The games each listed save could belong to by name (likely matches
     /// and same-file-name games), worked out once by the inventory worker.
     pub(super) suggestions: NameSuggestions,
@@ -150,6 +157,23 @@ impl SavesStatesState {
         self.quiet_changes.insert(id);
     }
 
+    /// Follows the save writes made outside the worker's commands (PS2 Save
+    /// Vault, Save Editor; see [`crate::save_writes`]): while one runs it
+    /// counts as a change like the page's own, and one that finished since
+    /// the last look makes the list from before.
+    pub(super) fn follow_outside_writes(&mut self, (running, finished): (u64, u64)) {
+        if running > 0 {
+            if self.changing.insert(OUTSIDE_WRITE) {
+                self.supersede_running_check();
+                self.recheck_after_change = true;
+            }
+        } else if self.changing.remove(&OUTSIDE_WRITE) || finished != self.outside_finished {
+            self.supersede_running_check();
+            self.recheck_after_change = true;
+        }
+        self.outside_finished = finished;
+    }
+
     /// A command that changed saves has ended (whatever its outcome).
     pub(super) fn change_finished(&mut self, id: u64) {
         if self.changing.remove(&id) {
@@ -163,9 +187,6 @@ impl SavesStatesState {
         }
     }
 
-    /// The list on screen is from before (the kept last check, or before a
-    /// save changed): nothing that decides from it (backups, restore points)
-    /// is read for it, and no action is offered on it.
     /// The selected game's uniquely claimed PS1 serials, when worked out for
     /// this game and library; `None` means work them out afresh.
     pub(super) fn ps1_unique(&self, game_id: i64, library_number: u64) -> Option<&Ps1Unique> {
@@ -175,6 +196,9 @@ impl SavesStatesState {
             .map(|(_, unique)| unique)
     }
 
+    /// The list on screen is from before (the kept last check, or before a
+    /// save changed): nothing that decides from it (backups, restore points)
+    /// is read for it, and no action is offered on it.
     pub(super) fn showing_past_list(&self) -> bool {
         self.kept_from.is_some() || (self.recheck_after_change && self.changing.is_empty())
     }
@@ -203,10 +227,24 @@ impl SavesStatesState {
     /// A finished check may be shown: asked for under the current change
     /// number, with nothing changing saves now.
     pub(super) fn accepts_check(&self, generation: u64, change_epoch: u64) -> bool {
+        self.accepts_check_given(generation, change_epoch, crate::save_writes::status())
+    }
+
+    /// [`Self::accepts_check`], with the outside writes as they are now: one
+    /// running, or one finished that the page has not followed yet, means
+    /// the check may have read a save half written or from before.
+    pub(super) fn accepts_check_given(
+        &self,
+        generation: u64,
+        change_epoch: u64,
+        (running, finished): (u64, u64),
+    ) -> bool {
         generation == self.generation
             && change_epoch == self.change_epoch
             && self.changing.is_empty()
             && self.choices_writing.is_empty()
+            && running == 0
+            && finished == self.outside_finished
     }
 
     /// A save changed since the list was checked, and no check has been
@@ -4009,6 +4047,53 @@ mod tests {
             ),
             Some(GameAssociation::MatchedBySaveSerial)
         );
+    }
+
+    /// R6 (review C): a PS2 Save Vault restore or a Save Editor Apply/Undo
+    /// runs on its own thread. A check that ran beside it is never shown as
+    /// the state after it, and the list is checked again once it is done.
+    #[test]
+    fn a_save_vault_or_save_editor_write_counts_as_a_save_change() {
+        let mut saves = SavesStatesState::default();
+        let (generation, epoch) = (saves.generation, saves.change_epoch);
+        let quiet = (0, 0);
+        assert!(saves.accepts_check_given(generation, epoch, quiet));
+        // A write starts while a check runs: the check stops and is dropped.
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        saves.cancel = Some(cancel.clone());
+        saves.follow_outside_writes((1, 0));
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!saves.accepts_check_given(generation, epoch, (1, 0)));
+        let during = saves.change_epoch;
+        assert!(
+            !saves.accepts_check_given(generation, during, (1, 0)),
+            "nothing is taken over while it writes"
+        );
+        assert!(!saves.wants_recheck(), "no check starts while it writes");
+        // Done: the list is from before and is checked again.
+        saves.follow_outside_writes((0, 1));
+        assert!(saves.changing.is_empty());
+        assert!(saves.showing_past_list());
+        assert!(saves.wants_recheck());
+        assert!(!saves.accepts_check_given(generation, during, (0, 1)));
+        let after = saves.change_epoch;
+        assert!(saves.accepts_check_given(generation, after, (0, 1)));
+        // A write that started and ended between two looks still counts,
+        // also for a check finishing before the page looked again.
+        saves.fresh_list_shown();
+        assert!(
+            !saves.accepts_check_given(generation, after, (0, 2)),
+            "a write finished since the last look"
+        );
+        saves.follow_outside_writes((0, 2));
+        assert!(saves.wants_recheck());
+        assert_ne!(saves.change_epoch, after);
+        // Looking again with nothing new changes nothing.
+        saves.fresh_list_shown();
+        let settled = saves.change_epoch;
+        saves.follow_outside_writes((0, 2));
+        assert_eq!(saves.change_epoch, settled);
+        assert!(!saves.wants_recheck());
     }
 
     /// L2 (review C): the page asks for every listed save several times a

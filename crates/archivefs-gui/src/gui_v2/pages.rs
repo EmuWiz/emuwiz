@@ -1036,6 +1036,10 @@ impl App {
         {
             self.saves_states.supersede_running_check();
         }
+        // A PS2 Save Vault restore or a Save Editor Apply/Undo (their own
+        // threads) changes saves like the page's own commands (R6).
+        self.saves_states
+            .follow_outside_writes(crate::save_writes::status());
         // Names need the game list: a check before it has loaded matched
         // nothing and was done again at once (cold start, 2026-12-23).
         if self.library_ready_for_saves()

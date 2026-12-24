@@ -1902,6 +1902,9 @@ impl App {
         (self.loaded && !self.library.still_loading()) || self.library_failure.is_some()
     }
     fn start_saves_inventory(&mut self) {
+        // A PS2 Save Vault or Save Editor write since the last look (R6).
+        self.saves_states
+            .follow_outside_writes(crate::save_writes::status());
         if self.saves_states.loading
             || !self.library_ready_for_saves()
             || !self.saves_states.changing.is_empty()
