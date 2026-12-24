@@ -1116,7 +1116,15 @@ pub fn finish_follows(
     if ids.is_empty() {
         return None;
     }
-    let (journals, unreadable) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    // Read as for display: each folder a journal names is looked at through
+    // the storage gate, so a silent drive holds its rename back (its mark
+    // stays, below) instead of holding the whole catch-up until it answers
+    // (window 2026-12-24: Finish pending waited as long as the drive did).
+    let (journals, unreadable) = {
+        use crate::dat::rename_apply::journal::{display_read::DisplayRead, list_journals};
+        let _bounded = DisplayRead::begin();
+        list_journals(journal_dir)
+    };
     let before: Vec<usize> = ids
         .iter()
         .map(|id| events_of(journal_dir, id).len())
@@ -1127,7 +1135,9 @@ pub fn finish_follows(
     let staged = ids.len() > 1;
     // (history id, moves) of the batches whose lists are still to follow.
     let mut later: [Vec<(&str, BTreeMap<PathBuf, PathBuf>)>; 2] = [Vec::new(), Vec::new()];
-    let mut games_away = false;
+    let mut games_away = unreadable
+        .iter()
+        .any(|problem| crate::dat::rename_apply::journal::drive_did_not_answer(problem));
     // Renames with a game whose whereabouts are not settled (at neither
     // name, or a different file at each): the others follow, the mark stays
     // and is never removed meanwhile.
@@ -1144,7 +1154,12 @@ pub fn finish_follows(
         // Where the games are now is asked through the storage gate: on a
         // drive that is away (silent, disconnected, or not there at all)
         // nothing can be told, so the mark stays for a later catch-up.
-        let Some((forward, back, unsettled_here)) = moves_where_games_answer(transaction) else {
+        let Some(GamesNow {
+            forward,
+            back,
+            unsettled: unsettled_here,
+        }) = moves_where_games_answer(transaction)
+        else {
             games_away = true;
             continue;
         };
@@ -1214,7 +1229,14 @@ pub fn finish_follows(
             .zip(before)
             .flat_map(|(id, seen)| events_of(journal_dir, id).split_off(seen))
             .collect();
-        return summarise(&new, &lines);
+        // The account counts what followed; that some games' drive is away
+        // is said as well, or those renames would wait unmentioned.
+        let summary = summarise(&new, &lines);
+        return match (summary, games_away) {
+            (Some(summary), true) => Some(format!("{summary} {GAMES_AWAY}")),
+            (None, true) => Some(GAMES_AWAY.to_string()),
+            (summary, false) => summary,
+        };
     }
     (!lines.is_empty()).then(|| lines.join(" "))
 }
@@ -1222,14 +1244,22 @@ pub fn finish_follows(
 /// Said by [`finish_follows`] when some renamed games' drive is away.
 pub const GAMES_AWAY: &str = "Some renamed games are on a drive that is not there or did not answer, so their lists were not updated yet; EmuWiz keeps them noted and updates them once that drive answers.";
 
+/// Where a rename's games are now, as [`moves_where_games_answer`] found it.
+struct GamesNow {
+    /// [`applied_moves`].
+    forward: BTreeMap<PathBuf, PathBuf>,
+    /// [`moves_now_back`].
+    back: BTreeMap<PathBuf, PathBuf>,
+    /// [`at_neither_name`].
+    unsettled: bool,
+}
+
 /// [`applied_moves`] and [`moves_now_back`] of `transaction`, and whether a
 /// game is at neither name ([`at_neither_name`]), looked at through the
 /// storage gate. `None` when a renamed game's drive does not
 /// answer, is disconnected, or neither its old nor its new folder is there:
 /// then where the files are cannot be told (never taken as "nothing moved").
-fn moves_where_games_answer(
-    transaction: &RenameTransaction,
-) -> Option<(BTreeMap<PathBuf, PathBuf>, BTreeMap<PathBuf, PathBuf>, bool)> {
+fn moves_where_games_answer(transaction: &RenameTransaction) -> Option<GamesNow> {
     use crate::bounded_paths::{PathGate, Storage, current_gate, storage_of, with_gate};
     let moved: Vec<(&Path, &Path)> = transaction
         .entries
@@ -1261,19 +1291,17 @@ fn moves_where_games_answer(
             }
         }
         let Some(first) = first else {
-            return Some((
-                applied_moves(transaction),
-                moves_now_back(transaction),
-                at_neither_name(transaction),
-            ));
+            return Some(GamesNow {
+                forward: applied_moves(transaction),
+                back: moves_now_back(transaction),
+                unsettled: at_neither_name(transaction),
+            });
         };
         let owned = transaction.clone();
-        crate::look_through_a_gate(&first, move || {
-            (
-                applied_moves(&owned),
-                moves_now_back(&owned),
-                at_neither_name(&owned),
-            )
+        crate::look_through_a_gate(&first, move || GamesNow {
+            forward: applied_moves(&owned),
+            back: moves_now_back(&owned),
+            unsettled: at_neither_name(&owned),
         })
     })
 }
