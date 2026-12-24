@@ -380,10 +380,11 @@ fn session_notice(title: &str, attempt: Option<&Attempt>) -> Notice {
             Tone::Error,
             format!("{title} could not start. {}", attempt.why()),
         ),
-        Some(Attempt::EndedQuickly { seconds }) => Notice::new(
-            Tone::Warning,
+        Some(Attempt::EndedQuickly { .. }) => Notice::new(
+            Tone::Info,
             format!(
-                "{title} closed after {seconds} seconds. Open it again to see what the launch check says."
+                "{} If you closed it yourself, there's nothing to do. Open it again to see what the launch check says.",
+                super::launch_readiness_summary::quick_close_headline(title)
             ),
         ),
         None => Notice::new(Tone::Info, format!("{title} has closed.")),
@@ -2102,7 +2103,15 @@ mod tests {
     fn a_session_ending_says_what_happened_without_claiming_more() {
         assert_eq!(session_notice("Doom", None).text, "Doom has closed.");
         let quick = session_notice("Doom", Some(&Attempt::EndedQuickly { seconds: 2 }));
-        assert_eq!(quick.tone, Tone::Warning);
-        assert!(quick.text.contains("closed after 2 seconds"));
+        // It must not sound like a fault: the player may have closed it.
+        assert_eq!(quick.tone, Tone::Info);
+        assert!(
+            quick
+                .text
+                .starts_with("Doom closed after a few seconds without reporting an error."),
+            "{}",
+            quick.text
+        );
+        assert!(quick.text.contains("nothing to do"), "{}", quick.text);
     }
 }

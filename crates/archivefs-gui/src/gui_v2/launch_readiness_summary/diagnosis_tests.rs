@@ -315,8 +315,12 @@ fn an_emulator_that_closes_immediately_is_described_without_guessing() {
     let mut summary = summary_for(&[]);
     summary.attempt = Some(attempt);
     let text = text_of(&summary);
-    assert!(text.contains("The emulator closed shortly after it was started."));
-    assert!(text.contains("EmuWiz cannot yet tell why it closed."));
+    assert!(text.contains(super::diagnosis::QUICK_CLOSE_EMULATOR));
+    assert!(text.contains("If you closed it yourself, there's nothing to do."));
+    assert_eq!(
+        super::diagnosis::quick_close_headline("The emulator"),
+        super::diagnosis::QUICK_CLOSE_EMULATOR
+    );
     for claim in [
         "crashed",
         "failed",
@@ -1418,5 +1422,21 @@ fn a_start_that_ended_with_an_error_shows_its_sentence_and_keeps_the_program_tex
     assert_eq!(
         classify_start_failure(&failure.technical),
         StartFailure::EmulatorStopped
+    );
+}
+
+#[test]
+fn a_start_that_failed_shows_its_sentence_and_keeps_the_rendered_error_technical() {
+    let message = "Dolphin failed to launch.";
+    let technical = crate::launch_readiness_page::ended_words::with_detail(
+        message,
+        "Spawn(Spawn(Os { code: 2, kind: NotFound, message: \"No such file\" }))",
+    );
+    let failure = LaunchFailure::new(Some(message), technical);
+    assert_eq!(failure.reason, message);
+    assert!(failure.technical.contains("Os { code: 2"));
+    assert_eq!(
+        classify_start_failure(&failure.technical),
+        StartFailure::ProgramMissing
     );
 }

@@ -4635,7 +4635,10 @@ impl DolphinLaunchState {
 
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
-            Some((_, DolphinLaunchStage::Failed { error })) => Some(format!("{error:?}")),
+            Some((_, DolphinLaunchStage::Failed { error })) => Some(ended_words::with_detail(
+                dolphin_launch_error_message(error).0,
+                &format!("{error:?}"),
+            )),
             // Dolphin ended almost at once with an error: said in plain words,
             // what it printed only in the technical part.
             Some((_, DolphinLaunchStage::Exited { process, .. })) => process
@@ -4821,7 +4824,10 @@ impl Pcsx2LaunchState {
             return Some(detail);
         }
         match &self.tracked {
-            Some((_, Pcsx2LaunchStage::Failed { error })) => Some(format!("{error:?}")),
+            Some((_, Pcsx2LaunchStage::Failed { error })) => Some(ended_words::with_detail(
+                pcsx2_launch_error_message(error).0,
+                &format!("{error:?}"),
+            )),
             Some((_, Pcsx2LaunchStage::Exited { process })) => process
                 .stopped_early_report()
                 .and_then(|report| exit_failure_text("PCSX2", report)),

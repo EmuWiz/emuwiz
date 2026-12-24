@@ -1078,7 +1078,7 @@ impl Attempt {
                 ..
             } => "The emulator started, then stopped with an error.",
             Self::CouldNotStart { .. } => "The emulator could not be started.",
-            Self::EndedQuickly { .. } => "The emulator closed shortly after it was started.",
+            Self::EndedQuickly { .. } => QUICK_CLOSE_EMULATOR,
         }
     }
 
@@ -1095,9 +1095,7 @@ impl Attempt {
             Self::CouldNotStart { .. } => {
                 "EmuWiz tried to start the emulator and it did not start."
             }
-            Self::EndedQuickly { .. } => {
-                "EmuWiz cannot yet tell why it closed. The emulator's own messages or settings may say more."
-            }
+            Self::EndedQuickly { .. } => QUICK_CLOSE_NOTHING_TO_DO,
         }
     }
 
@@ -1180,6 +1178,19 @@ impl Attempt {
 /// starting is shown as "closed shortly after it was started". It is an
 /// EmuWiz display rule, not a backend success/failure boundary.
 const QUICK_EXIT: Duration = Duration::from_secs(5);
+
+/// What every place says when an emulator closed within seconds without
+/// reporting an error (it must not sound like a fault: the player may simply
+/// have closed it). One wording for Game Details, Game Doctor and the Big
+/// Picture browser.
+pub(crate) const QUICK_CLOSE_EMULATOR: &str =
+    "The emulator closed after a few seconds without reporting an error.";
+pub(crate) const QUICK_CLOSE_NOTHING_TO_DO: &str = "If you closed it yourself, there's nothing to do. Otherwise the emulator's own messages or settings may say more.";
+
+/// [`QUICK_CLOSE_EMULATOR`] for a named subject, such as a game's title.
+pub(crate) fn quick_close_headline(subject: &str) -> String {
+    format!("{subject} closed after a few seconds without reporting an error.")
+}
 
 /// Remembers the last launch attempt for the game it belongs to.
 #[derive(Debug, Default)]

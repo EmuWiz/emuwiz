@@ -46,10 +46,24 @@ impl EndedWords {
     }
 }
 
-/// The plain sentence at the start of a text made by [`EndedWords::as_text`];
-/// any other text is returned whole.
+/// The line that starts the technical part of a text made by [`with_detail`].
+pub(crate) const TECHNICAL_DETAIL: &str = "\nTechnical detail: ";
+
+/// A plain sentence with the program's or the system's own text after it, for
+/// a start that was refused or failed: the technical part is never read as
+/// words by [`sentence_of`].
+pub(crate) fn with_detail(sentence: &str, detail: &str) -> String {
+    format!("{sentence}{TECHNICAL_DETAIL}{detail}")
+}
+
+/// The plain sentence at the start of a text made by [`EndedWords::as_text`]
+/// or [`with_detail`]; any other text is returned whole.
 pub(crate) fn sentence_of(text: &str) -> &str {
-    match text.find(HOW_IT_ENDED) {
+    let end = [HOW_IT_ENDED, TECHNICAL_DETAIL]
+        .iter()
+        .filter_map(|mark| text.find(mark))
+        .min();
+    match end {
         Some(at) => &text[..at],
         None => text,
     }
@@ -301,5 +315,12 @@ mod tests {
     fn a_message_that_only_looks_like_a_host_message_keeps_the_general_sentence() {
         let said = words("error: something else not installed\nwarning: nothing\n");
         assert_eq!(said.sentence, "mGBA started, then stopped with an error.");
+    }
+
+    #[test]
+    fn a_sentence_with_detail_is_split_at_the_detail() {
+        let text = with_detail("Dolphin failed to launch.", "Spawn(Custom { kind: Other })");
+        assert_eq!(sentence_of(&text), "Dolphin failed to launch.");
+        assert!(text.contains("Spawn(Custom"), "{text}");
     }
 }
