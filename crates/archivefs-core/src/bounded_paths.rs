@@ -839,13 +839,13 @@ impl PathGate {
     }
 
     fn follow(&self, path: &Path, hops: usize) -> PathBuf {
-        // A path that, as spelt, ends on a drive asked directly (EmuWiz's
-        // own) is followed all the way, even through folders of a bounded
-        // drive that drive is mounted inside: the path cannot be reached
-        // without those anyway (window 2026-12-24: a link in a profile on a
+        // A bounded folder is passed through only when it is a parent of
+        // the mount point of EmuWiz's own drive, which cannot be reached
+        // without it anyway (window 2026-12-24: a link in a profile on a
         // drive mounted inside another was not followed, and its look onto
-        // a silent drive ran directly).
-        let ends_direct = !self.bounds(path);
+        // a silent drive ran directly). Nothing else on a bounded drive is
+        // looked at (review: not judged by spelling, which ".." defeats).
+        let own_mount = self.bound_local.as_ref().and_then(Option::as_deref);
         let mut at = PathBuf::from("/");
         let mut names = path.components().skip(1);
         while let Some(name) = names.next() {
@@ -857,7 +857,9 @@ impl PathGate {
                 std::path::Component::CurDir => continue,
                 name => at.join(name),
             };
-            if (self.bounds(&next) && !ends_direct) || hops >= 40 {
+            if (self.bounds(&next) && !own_mount.is_some_and(|own| own.starts_with(&next)))
+                || hops >= 40
+            {
                 let mut rest = next;
                 rest.extend(names);
                 return rest;
@@ -1459,5 +1461,70 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2), "held up");
         assert!(matches!(listed, Looked::NotAnswering), "{listed:?}");
         let _ = release.send(());
+    }
+
+    /// A profile folder with a relative link ("../drive/saves") into a
+    /// drive that does not answer; that drive's folder holds a further link
+    /// out of it. `nfs_root`: the root is a share and `own` is mounted
+    /// inside it. The look must be given up at the drive: following on
+    /// inside it (review: by spelling, ".." made it look like the own drive)
+    /// would read the drive directly.
+    fn relative_link_into_a_silent_drive(
+        nfs_root: bool,
+        test_mount: &str,
+    ) -> Looked<std::io::Result<Vec<(PathBuf, bool)>>> {
+        let own = tempfile::tempdir().unwrap();
+        let drive = own.path().join("drive");
+        std::fs::create_dir_all(own.path().join("profile")).unwrap();
+        std::fs::create_dir(&drive).unwrap();
+        std::os::unix::fs::symlink(format!("/{test_mount}/elsewhere"), drive.join("saves"))
+            .unwrap();
+        let link = own.path().join("profile/saves");
+        std::os::unix::fs::symlink("../drive/saves", &link).unwrap();
+        let root = if nfs_root {
+            format!(
+                "1 1 0:40 / / rw - nfs4 a:/root rw\n2 1 8:1 / {} rw - ext4 /dev/a rw\n",
+                own.path().display()
+            )
+        } else {
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n".to_string()
+        };
+        let table = format!("{root}3 1 0:61 / {} rw - nfs4 a:/x rw\n", drive.display());
+        let own_point = if nfs_root {
+            own.path().to_path_buf()
+        } else {
+            PathBuf::from("/")
+        };
+        let gate = Arc::new(
+            PathGate::with(
+                StorageMap::from_mountinfo(&table),
+                Duration::from_millis(200),
+                NO_TOTAL,
+            )
+            .bounding_local_except(Some(&own_point)),
+        );
+        let (release, held) = channel::<()>();
+        let _ = gate.ask(&drive.join("x"), move || held.recv().is_ok());
+        let started = Instant::now();
+        let listed = with_gate(&gate, || list_folder(&link));
+        assert!(started.elapsed() < Duration::from_secs(2), "held up");
+        let _ = release.send(());
+        listed
+    }
+
+    /// Review: home on the own drive "/", a relative link onto a silent
+    /// drive: given up there, never read directly.
+    #[test]
+    fn a_relative_link_onto_a_silent_drive_is_given_up() {
+        let listed = relative_link_into_a_silent_drive(false, "net-rel-escape-test");
+        assert!(matches!(listed, Looked::NotAnswering), "{listed:?}");
+    }
+
+    /// The same relative link in a profile on the own drive mounted inside
+    /// a bounded one.
+    #[test]
+    fn a_relative_link_on_a_nested_own_drive_is_given_up() {
+        let listed = relative_link_into_a_silent_drive(true, "net-relnest-escape-test");
+        assert!(matches!(listed, Looked::NotAnswering), "{listed:?}");
     }
 }
