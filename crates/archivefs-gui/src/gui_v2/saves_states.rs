@@ -4638,6 +4638,131 @@ mod tests {
         assert_eq!(alone.records.len(), count);
     }
 
+    /// ORACLE 2026-12-24, the check as a whole over made-up save folders:
+    /// three on a drive already set aside as not answering, one on a drive
+    /// that answers. The check ends at once; the answering saves are all
+    /// there; the others are kept from the last check, marked, named, none
+    /// missing or deleted, and offer no actions.
+    ///
+    /// It cannot catch a raw `std::fs` call made outside the gate (only a
+    /// genuinely hung drive shows that: the FUSE window test is that guard);
+    /// it does catch wrong conclusions drawn from a drive that does not
+    /// answer.
+    #[test]
+    fn a_check_with_three_folders_on_a_silent_drive_keeps_and_names_them() {
+        use archivefs_core::bounded_paths::{PathGate, with_gate};
+        use archivefs_core::persistent_state_inventory::{
+            PersistentStateInventory, PersistentStateRoot, PersistentStateType, StateEmulator,
+            inventory_persistent_state,
+        };
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        use std::time::{Duration, Instant};
+        let base = tempfile::tempdir().unwrap();
+        let working = base.path().join("working/saves");
+        let silent = base.path().join("silent-drive");
+        let silent_folders: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|name| silent.join(name).join("saves"))
+            .collect();
+        std::fs::create_dir_all(&working).unwrap();
+        std::fs::write(working.join("mario.srm"), [1u8; 8192]).unwrap();
+        for folder in &silent_folders {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("zelda.srm"), [2u8; 8192]).unwrap();
+        }
+        let table = format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:77 / {} rw - nfs4 s:/x rw\n",
+            silent.display()
+        );
+        let gate = || {
+            std::sync::Arc::new(PathGate::with(
+                StorageMap::from_mountinfo(&table),
+                Duration::from_millis(100),
+                Duration::MAX,
+            ))
+        };
+        // The drive stops answering: one look is left hanging, and the drive
+        // is set aside for every later gate until that look comes back.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert_eq!(
+            gate().ask(&silent_folders[0], move || held.recv().is_ok()),
+            None
+        );
+        let roots: Vec<_> = std::iter::once(&working)
+            .chain(&silent_folders)
+            .map(|folder| {
+                PersistentStateRoot::configured(
+                    StateEmulator::RetroArch,
+                    folder.clone(),
+                    Some(PersistentStateType::NativeSave),
+                )
+            })
+            .collect();
+        let check = gate();
+        let started = Instant::now();
+        let mut fresh = with_gate(&check, || inventory_persistent_state(&roots));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        let mut silent_found = Silent::default();
+        silent_found.add_noted(check.not_answering());
+        assert_eq!(silent_found.folders, silent_folders, "each named once");
+        fresh.warnings.extend(silent_found.warnings.iter().cloned());
+        // The list before: the same saves, all answering then.
+        let saves_then = |folder: &std::path::Path, name: &str| {
+            let mut record = record_at(&folder.join(name).display().to_string());
+            record.warnings.clear();
+            record
+        };
+        let before = PersistentStateInventory {
+            records: std::iter::once(saves_then(&working, "mario.srm"))
+                .chain(silent_folders.iter().map(|f| saves_then(f, "zelda.srm")))
+                .collect(),
+            warnings: vec![],
+            roots_inspected: 4,
+            read_only: true,
+        };
+        let mut modified = super::super::save_centre_rows::Modified::default();
+        keep_unanswered_saves(
+            &mut fresh,
+            &mut modified,
+            &mut NameMatches::default(),
+            Some((
+                &before,
+                &super::super::save_centre_rows::Modified::default(),
+                &NameMatches::default(),
+            )),
+            &silent_found.folders,
+        );
+        let answered: Vec<_> = fresh
+            .records
+            .iter()
+            .filter(|r| !not_checked_now(r))
+            .collect();
+        assert_eq!(answered.len(), 1, "the working drive's save, as found now");
+        assert_eq!(answered[0].path, working.join("mario.srm"));
+        for folder in &silent_folders {
+            let kept: Vec<_> = fresh
+                .records
+                .iter()
+                .filter(|record| record.path.starts_with(folder))
+                .collect();
+            assert_eq!(kept.len(), 1, "kept, never missing: {}", folder.display());
+            assert!(not_checked_now(kept[0]), "marked: actions off");
+            assert!(
+                fresh
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains(&folder.display().to_string()) && unreachable_note(w)),
+                "named"
+            );
+            assert!(folder.join("zelda.srm").exists(), "nothing deleted");
+        }
+        let _ = release.send(());
+    }
+
     /// R6 (review C): a PS2 Save Vault restore or a Save Editor Apply/Undo
     /// runs on its own thread. A check that ran beside it is never shown as
     /// the state after it, and the list is checked again once it is done.

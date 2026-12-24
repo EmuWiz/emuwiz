@@ -314,19 +314,46 @@ fn portable_installs(around: &Surroundings, guard: &Guard) -> BTreeSet<(StateEmu
     found
 }
 
+/// Whether the storage under `path` answers, looked at through the reading
+/// check's gate (directly outside a check). Not answering or disconnected is
+/// noted for the check, which names the place and keeps its saves.
+fn answers(path: &Path) -> bool {
+    use crate::bounded_paths::{Storage as Answer, note_unreachable, storage_of};
+    match storage_of(path) {
+        why @ (Answer::NotAnswering | Answer::Disconnected) => {
+            note_unreachable(path, why);
+            false
+        }
+        _ => true,
+    }
+}
+
+/// What is in `folder`, listed through the reading check's gate.
+fn entries_of(folder: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
+    match crate::bounded_paths::list_folder(folder) {
+        crate::bounded_paths::Looked::Answered(listed) => listed,
+        crate::bounded_paths::Looked::NotAnswering => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "its drive did not answer in time",
+        )),
+    }
+}
+
 /// Lower-case names and paths of what is in a folder on local storage.
 fn listed(folder: &Path, guard: &Guard) -> Vec<(String, PathBuf)> {
     if !guard.is_local(folder) {
         return Vec::new();
     }
-    fs::read_dir(folder)
+    entries_of(folder)
         .into_iter()
         .flatten()
-        .flatten()
         .take(512)
-        .map(|entry| {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            (name, entry.path())
+        .map(|(path, _)| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            (name, path)
         })
         .collect()
 }
@@ -461,7 +488,9 @@ impl SaveLibrary {
     fn may_read(&mut self, guard: &Guard, path: &Path, what: &str, chosen: bool) -> bool {
         let place = guard.place(path);
         if place.storage == Storage::Local {
-            return true;
+            // Local drives can hang too: looked at through the reading
+            // check's gate, and one not answering is named and kept.
+            return answers(path);
         }
         if (chosen || !place.absent || place.through_link)
             && !self.skipped.iter().any(|known| known.path == path)
@@ -489,7 +518,7 @@ fn allowed_by<'a>(guard: &'a Guard, refused: &'a Refused) -> impl Fn(&Path) -> b
                 .borrow_mut()
                 .insert((path.to_path_buf(), place.storage, place.because()));
         }
-        if place.storage != Storage::Local {
+        if place.storage != Storage::Local || !answers(path) {
             return false;
         }
         // A folder card is read with all that is in it.
@@ -671,15 +700,10 @@ fn search(roots: &SearchRoots, library: &mut SaveLibrary) -> Search {
             &allowed,
         ));
         // Saves sorted into a folder per core, as in the usual place.
-        for sub_folder in fs::read_dir(&folder)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .take(512)
-        {
-            if sub_folder.file_type().is_ok_and(|kind| kind.is_dir()) {
+        for (sub_folder, is_folder) in entries_of(&folder).into_iter().flatten().take(512) {
+            if is_folder {
                 found.extend(discovery::find_cards_in_where(
-                    &sub_folder.path(),
+                    &sub_folder,
                     Some("RetroArch"),
                     &allowed,
                 ));
@@ -881,9 +905,11 @@ fn read_states(
     library: &mut SaveLibrary,
     allowed: &dyn Fn(&Path) -> bool,
 ) {
-    let entries = match fs::read_dir(folder) {
+    let entries = match entries_of(folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        // Not answering: already noted for the check, which names it.
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => return,
         Err(error) => {
             library
                 .problems
@@ -891,7 +917,7 @@ fn read_states(
             return;
         }
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    let mut paths: Vec<PathBuf> = entries.into_iter().map(|(path, _)| path).collect();
     paths.sort();
     if paths.len() > MAX_STATES {
         library.problems.push(format!(
