@@ -326,6 +326,59 @@ fn a_chosen_program_that_has_gone_is_all_that_is_said_of_its_emulator() {
     }
 }
 
+/// A chosen FS-UAE that has gone holds the game with the chosen program's own
+/// sentence (never "no start-up set", never another emulator on its own); an
+/// FS-UAE that is there but has no WHDLoad start-up set still says so.
+#[test]
+fn a_gone_fs_uae_holds_the_game_and_one_that_is_there_still_names_its_helper_set() {
+    use archivefs_core::emulator_install_choice::{Choice, set_in_memory_for_test};
+    let Some(game) = Game::new() else {
+        return;
+    };
+    let _worker = crate::storage_gate::as_worker();
+    launch_readiness_page::amiga_boot::use_roots(AmigaProfileDiscoveryRoots {
+        home: game.root.path().to_path_buf(),
+        xdg_config_home: game.root.path().join("config"),
+        xdg_data_home: game.root.path().join("data"),
+        explicit_configuration_roots: Vec::new(),
+        portable_configuration_roots: Vec::new(),
+        explicit_executables: Vec::new(),
+        known_version_outputs: Default::default(),
+    });
+    // Nothing chosen: FS-UAE has no WHDLoad start-up set and says so.
+    set_in_memory_for_test("FS-UAE", None);
+    let plain = game.input();
+    let candidate = candidate_of("fsuae", &plain).expect("FS-UAE is named");
+    assert!(
+        candidate
+            .blockers
+            .iter()
+            .any(|blocker| blocker.kind == LaunchBlockerKind::WhdloadHelperMissing),
+        "{:?}",
+        candidate.blockers
+    );
+    // The chosen FS-UAE has gone: the game is held with that program's sentence.
+    let gone = game.root.path().join("FS-UAE-gone.AppImage");
+    set_in_memory_for_test("FS-UAE", Some(Choice::Path { path: gone.clone() }));
+    let input = game.input();
+    set_in_memory_for_test("FS-UAE", None);
+    let candidate = candidate_of("fsuae", &input).expect("FS-UAE is named");
+    assert!(
+        candidate
+            .blockers
+            .iter()
+            .all(|blocker| blocker.kind != LaunchBlockerKind::WhdloadHelperMissing),
+        "{:?}",
+        candidate.blockers
+    );
+    let held = card(&input).held_choice.expect("the game is held");
+    assert!(
+        held.line.contains("FS-UAE") && !held.line.contains("start-up set"),
+        "{}",
+        held.line
+    );
+}
+
 /// One healthy floppy image on a made-up computer with FS-UAE and Amiberry.
 struct Floppy {
     game: Game,
