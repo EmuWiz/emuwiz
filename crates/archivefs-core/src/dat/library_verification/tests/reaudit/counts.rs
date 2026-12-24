@@ -318,3 +318,58 @@ fn entries_that_do_not_confirm_a_game_are_a_result_and_not_a_decision() {
     assert!(matches!(c.by_game[&1].why, CheckWhy::Unsettled(_)));
     assert_eq!(c.by_game[&1].fix(), Some(CheckFix::SeeEvidence));
 }
+
+/// Home and Identify Games show the count, Detect Systems shows its list of
+/// folders: on one library with a removed game folder both say the same, also
+/// after that folder is added again.
+#[test]
+fn the_count_and_the_list_of_folders_agree_with_a_removed_game_folder() {
+    let f = library();
+    let old = f.dir.path().join("old");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("still.bin"), b"still there").unwrap();
+    let set_folders = |folders: &[PathBuf]| {
+        crate::Database::open_or_create(&f.db)
+            .unwrap()
+            .register_source_folders(folders)
+            .unwrap()
+    };
+    let both = [f.root.clone(), old.clone()];
+    let source = set_folders(&both)[1].id;
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    // One file is still where it was; the other two are gone.
+    for (id, name) in [(11, "still.bin"), (12, "gone.bin"), (13, "lost.bin")] {
+        f.add(id, name, None, None);
+        conn.execute(
+            "UPDATE archives SET source_folder_id = ?1, absolute_path_cached = ?2 WHERE id = ?3",
+            rusqlite::params![source, old.join(name).as_os_str().as_bytes(), id],
+        )
+        .unwrap();
+    }
+    let agree = |expected: (usize, usize)| {
+        let c = counts(&f);
+        assert!(c.is_consistent(), "{c:?}");
+        let counted = (
+            c.decisions.folders_to_ask().count(),
+            c.decisions.games_to_ask(),
+        );
+        let listed = crate::unsystemed_folders::unsystemed_folders(
+            &crate::Database::open_read_only(&f.db).unwrap(),
+            &crate::confirmed_folders::store_path(&f.db),
+            &crate::source_availability::SourceProber::live(),
+        )
+        .unwrap();
+        let games: usize = listed.folders.iter().map(|folder| folder.games).sum();
+        assert_eq!((listed.folders.len(), games), counted, "{listed:?}");
+        assert_eq!(listed.total_games, games);
+        assert_eq!(counted, expected);
+    };
+    agree((2, 4));
+    set_folders(std::slice::from_ref(&f.root));
+    // Only the file that is still there is a game; the others are old records.
+    agree((2, 2));
+    std::fs::remove_file(old.join("still.bin")).unwrap();
+    agree((1, 1));
+    set_folders(&both);
+    agree((2, 4));
+}

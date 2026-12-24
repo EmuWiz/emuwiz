@@ -231,7 +231,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         FolderAction::ChooseKind(paths, platform) => {
             let mut database = archivefs_core::Database::open_or_create(database_path)
                 .map_err(|error| error.to_string())?;
-            let done = unsystemed_folders::choose_system(&mut database, paths, platform)
+            let done = unsystemed_folders::choose_system(&mut database, &store, paths, platform)
                 .map_err(|error| error.to_string())?;
             Some(kind_chosen_text(
                 done.set,
@@ -1474,8 +1474,22 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
 
 /// What pressing "Confirm this folder" would change, in plain words.
 fn effect_text(effect: &ConfirmEffect) -> String {
+    let old = match effect.old_records {
+        0 => String::new(),
+        1 => {
+            " 1 old record from a game folder you removed gets it too; it is not counted as a game."
+                .to_string()
+        }
+        n => format!(
+            " {n} old records from a game folder you removed get it too; they are not counted as games."
+        ),
+    };
     if effect.changed() == 0 {
-        return "This would change no games.".to_string();
+        return if old.is_empty() {
+            "This would change no games.".to_string()
+        } else {
+            format!("This sets the system for no games.{old}")
+        };
     }
     let mut text = format!(
         "This sets the system for {} game{}: {} here and {} in folders below it.",
@@ -1496,7 +1510,7 @@ fn effect_text(effect: &ConfirmEffect) -> String {
             effect.kept
         ));
     }
-    text
+    text + &old
 }
 
 const UNSYSTEMED_INTRO: &str = "EmuWiz could not tell which system these games are for from where they are kept. Tell it once and EmuWiz uses that system for them. Nothing changes until you press a button, and what you choose can be undone afterwards.";
@@ -1656,6 +1670,23 @@ mod tests {
         for path in paths {
             assert!(path.exists());
         }
+    }
+
+    #[test]
+    fn the_effect_names_an_old_record_and_never_counts_it_as_a_game() {
+        let mut effect = ConfirmEffect {
+            here: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            effect_text(&effect),
+            "This sets the system for 2 games: 2 here and 0 in folders below it."
+        );
+        effect.old_records = 1;
+        assert_eq!(
+            effect_text(&effect),
+            "This sets the system for 2 games: 2 here and 0 in folders below it. 1 old record from a game folder you removed gets it too; it is not counted as a game."
+        );
     }
 
     #[test]
