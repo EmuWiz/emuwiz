@@ -1369,7 +1369,8 @@ mod tests {
             (CANDIDATE_CARD_MIN_WIDTH..=CANDIDATE_CARD_MAX_WIDTH)
                 .contains(&wide_desktop.card_width)
         );
-        assert!(wide_desktop.row_width < 1_440.0);
+        // Four cards that fill the width exactly are within it, not past it.
+        assert!(wide_desktop.row_width <= 1_440.0);
 
         let wide = candidate_grid_layout(1_920.0, 12);
         assert_eq!(wide.columns, 5);
