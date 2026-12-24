@@ -54,6 +54,9 @@ pub(crate) struct RomOrganisationPageState {
     /// Candidate source files collected from the configured source folders.
     sources: Vec<PathBuf>,
     unavailable_source_roots: Vec<PathBuf>,
+    /// Of those, the ones whose drive did not answer: not read, and the walk
+    /// counts as incomplete, so nothing on them is planned or changed.
+    silent_source_roots: Vec<PathBuf>,
     /// The configured source folders the candidate walk reads.
     source_roots: Vec<PathBuf>,
     /// Why the last candidate walk did not see everything (file limit, depth
@@ -285,6 +288,7 @@ impl RomOrganisationPageState {
             mode: OrganisationMode::MoveRealFile,
             sources: Vec::new(),
             unavailable_source_roots: Vec::new(),
+            silent_source_roots: Vec::new(),
             source_roots: Vec::new(),
             source_scan_incomplete: Vec::new(),
             sources_scanned: true,
@@ -700,10 +704,24 @@ impl RomOrganisationPageState {
     }
 
     fn scan_sources_bounded(&mut self, max_files: usize, max_depth: usize) {
-        let scan = collect_source_files_reported(&self.source_roots, max_files, max_depth);
+        // Each source is looked at through the storage gate first, so one on
+        // a drive that does not answer is named and left out instead of
+        // holding this walk (and the worker) until that drive answers.
+        let gate = archivefs_core::bounded_paths::current_gate()
+            .unwrap_or_else(|| std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new()));
+        let judged =
+            archivefs_core::bounded_paths::with_gate(&gate, || judge_roots(&self.source_roots));
+        let scan = collect_source_files_reported(&judged.answered, max_files, max_depth);
         self.sources = scan.files;
         self.source_scan_incomplete = scan.incomplete;
-        self.unavailable_source_roots = unavailable_roots(&self.source_roots);
+        for root in &judged.silent {
+            self.source_scan_incomplete.push(format!(
+                "the drive with {} did not answer, so it was not read",
+                root.display()
+            ));
+        }
+        self.unavailable_source_roots = judged.unavailable;
+        self.silent_source_roots = judged.silent;
         self.sources_scanned = true;
     }
 
@@ -959,6 +977,7 @@ impl RomOrganisationPageState {
         self.not_on_disk = found.not_on_disk;
         self.other_filesystems = found.other_filesystems;
         self.unavailable_source_roots.clear();
+        self.silent_source_roots.clear();
         self.sources_scanned = true;
         self.saved_checks = evidence.checks;
         self.plan_page = 0;
@@ -2236,12 +2255,48 @@ impl RomOrganisationPageState {
 /// paths: regular files and symlink *objects*. Symlinked directories are
 /// collected as link objects but never traversed, so a symlink loop cannot
 /// recurse. Read-only.
-fn unavailable_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    roots
-        .iter()
-        .filter(|path| !path.is_dir())
-        .cloned()
-        .collect()
+struct JudgedRoots {
+    /// There: the walk reads these.
+    answered: Vec<PathBuf>,
+    /// Not there, not a folder, not readable or not answering.
+    unavailable: Vec<PathBuf>,
+    /// Of `unavailable`, the ones whose drive did not answer.
+    silent: Vec<PathBuf>,
+}
+
+/// One look per source through the current storage gate.
+fn judge_roots(roots: &[PathBuf]) -> JudgedRoots {
+    use archivefs_core::bounded_paths::{Looked, Storage, look, storage_of};
+    let mut judged = JudgedRoots {
+        answered: Vec::new(),
+        unavailable: Vec::new(),
+        silent: Vec::new(),
+    };
+    for root in roots {
+        let present_folder = match storage_of(root) {
+            Storage::Present => {
+                let asked = root.clone();
+                match look(root, move || asked.is_dir()) {
+                    Looked::Answered(is_dir) => Some(is_dir),
+                    Looked::NotAnswering => None,
+                }
+            }
+            Storage::NotAnswering => None,
+            Storage::Missing
+            | Storage::Disconnected
+            | Storage::NoPermission
+            | Storage::Unreadable => Some(false),
+        };
+        match present_folder {
+            Some(true) => judged.answered.push(root.clone()),
+            Some(false) => judged.unavailable.push(root.clone()),
+            None => {
+                judged.unavailable.push(root.clone());
+                judged.silent.push(root.clone());
+            }
+        }
+    }
+    judged
 }
 
 /// Cover art, manuals, metadata and preservation-only recordings (RZX): never
@@ -3784,6 +3839,15 @@ fn show_rom_organisation_page_with_options(
                 }
             });
         }
+        if !state.silent_source_roots.is_empty() {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} source folder(s) are on a drive that did not answer, so they were not read. Nothing on them will be planned or changed until it answers.",
+                    state.silent_source_roots.len()
+                ))
+                .color(theme::warning(ui)),
+            );
+        }
         if !state.unavailable_source_roots.is_empty() {
             ui.label(
                 egui::RichText::new(
@@ -5155,6 +5219,44 @@ mod tests {
         assert!(!state.sources_scanned);
         state.scan_sources();
         assert_eq!(state.unavailable_source_roots, vec![missing]);
+    }
+
+    #[test]
+    fn a_source_on_a_drive_that_does_not_answer_is_named_and_not_read() {
+        use archivefs_core::bounded_paths::{PathGate, with_gate};
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        let mounted = "/organise-silent-drive-test";
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        ));
+        // A look that never returns marks that drive as not answering.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let silent = PathBuf::from(format!("{mounted}/games"));
+        assert_eq!(gate.ask(&silent, move || held.recv().is_ok()), None);
+
+        let here = tempfile::tempdir().unwrap();
+        std::fs::write(here.path().join("game.zip"), b"x").unwrap();
+        let mut state = RomOrganisationPageState::default();
+        state.source_roots = vec![silent.clone(), here.path().to_path_buf()];
+        let started = std::time::Instant::now();
+        with_gate(&gate, || state.scan_sources());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(state.silent_source_roots, vec![silent.clone()]);
+        assert_eq!(state.unavailable_source_roots, vec![silent]);
+        assert_eq!(state.sources, vec![here.path().join("game.zip")]);
+        // Incomplete: Apply stays refused while that drive is silent.
+        assert!(
+            state
+                .source_scan_incomplete
+                .iter()
+                .any(|reason| reason.contains("did not answer"))
+        );
+        assert!(!state.sources_complete());
+        release.send(()).unwrap();
     }
 
     #[test]
