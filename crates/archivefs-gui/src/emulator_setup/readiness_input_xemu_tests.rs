@@ -146,6 +146,48 @@ impl Fixture {
         }
     }
 
+    /// The Flatpak xemu, there and able to start (its own settings folder, a
+    /// stand-in launcher). Returns (settings profile id, launcher).
+    fn add_flatpak(&self) -> (String, PathBuf) {
+        let folder = self.home.join(".var/app/app.xemu.xemu/data/xemu/xemu");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("xemu.toml"), b"[sys]\n").unwrap();
+        std::fs::create_dir_all(self.home.join(".local/share/flatpak/app/app.xemu.xemu")).unwrap();
+        let launcher = self.home.join("bin/flatpak");
+        stand_in(&launcher);
+        archivefs_core::patch_manager::set_xemu_flatpak_launcher_for_test(Some(launcher.clone()));
+        (format!("xemu:{}", folder.display()), launcher)
+    }
+
+    fn native_profile(&self) -> String {
+        format!(
+            "xemu:{}",
+            self.home.join(".local/share/xemu/xemu").display()
+        )
+    }
+
+    fn save_system_choice(&mut self, profile: &str) {
+        self.readiness.launch_choices.preferences = Ok(vec![
+            archivefs_core::launch::launch_choice::LaunchPreference::system(
+                "Xbox",
+                &format!("standalone/xemu/{profile}"),
+            ),
+        ]);
+    }
+
+    /// The program and settings profile the card's Play would start with.
+    fn started(&self) -> Option<(PathBuf, String)> {
+        match gamer_play_action(&self.input_when_answered()) {
+            GamerPlayAction::Launch(request) => match *request {
+                TypedLaunchRequest::Standalone(StandaloneLaunchRequest::Xemu(request, _)) => {
+                    Some((request.expected_executable, request.profile_id))
+                }
+                _ => panic!("another emulator would start"),
+            },
+            GamerPlayAction::BlockedTyped(_) => None,
+        }
+    }
+
     fn started_program(&self) -> Option<PathBuf> {
         let input = self.input_when_answered();
         match gamer_play_action(&input) {
@@ -266,4 +308,206 @@ fn the_one_other_xemu_is_offered_by_name_and_that_is_what_starts() {
     assert_eq!(once, XemuOnce::Program(other.clone()), "{words}");
     fixture.readiness.xemu_once = Some(once);
     assert_eq!(fixture.started_program().as_deref(), Some(other.as_path()));
+}
+
+/// (c) A choice saved for the Xbox system, the Flatpak, beside xemu-kvm:
+/// the Flatpak starts, with its own settings.
+#[test]
+fn a_system_choice_starts_exactly_that_xemu() {
+    let mut fixture = Fixture::new();
+    std::fs::remove_file(fixture.home.join(".local/bin/xemu")).unwrap();
+    let (flatpak_profile, launcher) = fixture.add_flatpak();
+    fixture.save_system_choice(&flatpak_profile);
+    let (program, profile) = fixture.started().expect("starts");
+    assert_eq!(program, launcher);
+    assert_eq!(profile, flatpak_profile);
+}
+
+/// (e) The owner's setup: xemu-kvm chosen (installation choice), the Flatpak
+/// there and remembered from earlier. Play never starts the Flatpak by itself.
+#[test]
+fn a_chosen_native_xemu_is_never_replaced_by_the_remembered_flatpak() {
+    let mut fixture = Fixture::new();
+    std::fs::remove_file(fixture.home.join(".local/bin/xemu")).unwrap();
+    let (flatpak_profile, _launcher) = fixture.add_flatpak();
+    let kvm = fixture.home.join("Applications/xemu-kvm");
+    set_in_memory_for_test(
+        "xemu",
+        Some(archivefs_core::emulator_install_choice::Choice::Path { path: kvm.clone() }),
+    );
+    fixture.readiness.remembered_emulator_profiles =
+        vec![archivefs_core::patch_manager::RememberedEmulatorProfile {
+            adapter: "xemu".into(),
+            profile_id: flatpak_profile,
+            root: fixture.home.join(".var/app/app.xemu.xemu"),
+        }];
+    let (program, profile) = fixture.started().expect("starts");
+    assert_eq!(program, kvm, "xemu-kvm, not the Flatpak");
+    assert_eq!(profile, fixture.native_profile());
+}
+
+/// (d) Play once starts the other xemu and changes nothing that is saved:
+/// the installation choice, the older program setting, the remembered setup
+/// and the saved preferences stay as they were, and afterwards the chosen
+/// copy is held again when it is gone.
+#[test]
+fn play_once_leaves_every_saved_setting_byte_for_byte() {
+    use crate::emulator_setup_overrides::OverridableEmulator::Xemu;
+    let mut fixture = Fixture::new();
+    let kvm = fixture.home.join("Applications/xemu-kvm");
+    let other = fixture.home.join(".local/bin/xemu");
+    set_in_memory_for_test(
+        "xemu",
+        Some(archivefs_core::emulator_install_choice::Choice::Path { path: kvm.clone() }),
+    );
+    fixture
+        .readiness
+        .emulator_setup_overrides
+        .set_executable_for_test(Xemu, other.clone());
+    fixture.readiness.remembered_emulator_profiles =
+        vec![archivefs_core::patch_manager::RememberedEmulatorProfile {
+            adapter: "xemu".into(),
+            profile_id: fixture.native_profile(),
+            root: fixture.home.join(".local/share/xemu"),
+        }];
+    // A saved preference for another system, which must also stay as it is.
+    fixture.readiness.launch_choices.preferences = Ok(vec![
+        archivefs_core::launch::launch_choice::LaunchPreference::system("GameCube", "standalone/x"),
+    ]);
+    let snapshot = |f: &Fixture| {
+        format!(
+            "{:?}|{:?}|{:?}|{:?}",
+            get("xemu"),
+            f.readiness.emulator_setup_overrides.executable(Xemu),
+            f.readiness.remembered_emulator_profiles,
+            f.readiness.launch_choices.preferences
+        )
+    };
+    let before = snapshot(&fixture);
+    fixture.readiness.xemu_once = Some(XemuOnce::Program(other.clone()));
+    assert_eq!(fixture.started_program().as_deref(), Some(other.as_path()));
+    assert_eq!(snapshot(&fixture), before, "nothing saved changed");
+    fixture.readiness.xemu_once = None;
+    assert_eq!(fixture.started_program().as_deref(), Some(kvm.as_path()));
+    std::fs::remove_file(&kvm).unwrap();
+    assert_eq!(fixture.started_program(), None, "held again");
+    assert_eq!(snapshot(&fixture), before);
+}
+
+/// A saved Flatpak choice whose Flatpak is gone holds the game: xemu-kvm,
+/// there and able to start, does not take its place.
+#[test]
+fn a_saved_flatpak_choice_that_is_gone_holds_and_kvm_does_not_start() {
+    let mut fixture = Fixture::new();
+    std::fs::remove_file(fixture.home.join(".local/bin/xemu")).unwrap();
+    let gone = format!(
+        "xemu:{}",
+        fixture
+            .home
+            .join(".var/app/app.xemu.xemu/data/xemu/xemu")
+            .display()
+    );
+    fixture.save_system_choice(&gone);
+    assert_eq!(fixture.started(), None);
+    assert!(fixture.held_words().is_some());
+}
+
+/// A file with no execute permission is not an xemu that can start: beside
+/// the Flatpak, the Flatpak is the only one; and when that file is the one
+/// the player chose, the game is held and the Flatpak does not start.
+#[test]
+fn a_program_that_cannot_run_is_not_an_xemu_beside_the_flatpak() {
+    let mut fixture = Fixture::new();
+    std::fs::remove_file(fixture.home.join(".local/bin/xemu")).unwrap();
+    let (_profile, launcher) = fixture.add_flatpak();
+    let kvm = fixture.home.join("Applications/xemu-kvm");
+    std::fs::set_permissions(&kvm, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        fixture.started().map(|(program, _)| program),
+        Some(launcher)
+    );
+    set_in_memory_for_test(
+        "xemu",
+        Some(archivefs_core::emulator_install_choice::Choice::Path { path: kvm }),
+    );
+    assert_eq!(fixture.started(), None, "the chosen file cannot run: held");
+}
+
+/// (f) A .iso and a ZIP with the same saved choice take the same program and
+/// settings; and a choice saved for the very game inside the ZIP is used once
+/// it is unpacked (the game is known then), or the start holds with the
+/// reason. Never silently the other program.
+#[test]
+fn an_iso_and_a_zip_follow_the_same_choice_and_a_games_own_choice_applies_after_unpacking() {
+    let mut fixture = Fixture::new();
+    std::fs::remove_file(fixture.home.join(".local/bin/xemu")).unwrap();
+    let (flatpak_profile, launcher) = fixture.add_flatpak();
+    let kvm = fixture.home.join("Applications/xemu-kvm");
+    fixture.save_system_choice(&flatpak_profile);
+    let (iso_program, iso_profile) = fixture.started().expect("iso starts");
+    let launch_readiness_page::disc_zip::DiscZipRoots::Xbox(roots, remembered, choices) =
+        disc_zip_roots(&fixture.readiness, "Xbox").expect("xbox zip roots")
+    else {
+        panic!("xemu roots");
+    };
+    let zip_pick = |game: Option<&str>| {
+        archivefs_core::launch::xemu_for_unpacked_disc(
+            &roots,
+            remembered.as_deref(),
+            &|key| choices.for_game(game.map(|_| key)),
+            "4D530002",
+        )
+    };
+    let (zip_profile, zip_program) = zip_pick(None).expect("zip starts");
+    assert_eq!((zip_program, zip_profile), (iso_program, iso_profile));
+    assert_eq!(launcher, fixture.started().unwrap().0);
+
+    // A choice for this very game (native), saved beside the system's.
+    let mut preferences = vec![
+        archivefs_core::launch::launch_choice::LaunchPreference::system(
+            "Xbox",
+            &format!("standalone/xemu/{flatpak_profile}"),
+        ),
+        archivefs_core::launch::launch_choice::LaunchPreference::game(
+            "Xbox",
+            "4D530002",
+            &format!("standalone/xemu/{}", fixture.native_profile()),
+        ),
+    ];
+    fixture.readiness.launch_choices.preferences = Ok(preferences.clone());
+    let launch_readiness_page::disc_zip::DiscZipRoots::Xbox(roots, remembered, choices) =
+        disc_zip_roots(&fixture.readiness, "Xbox").unwrap()
+    else {
+        panic!("xemu roots");
+    };
+    let (profile, program) = archivefs_core::launch::xemu_for_unpacked_disc(
+        &roots,
+        remembered.as_deref(),
+        &|key| choices.for_game(Some(key)),
+        "4D530002",
+    )
+    .expect("the game's own choice starts");
+    assert_eq!((profile, program), (fixture.native_profile(), kvm));
+    // The iso's card follows the same game choice.
+    assert_eq!(fixture.started().unwrap().1, fixture.native_profile());
+
+    // The game's choice cannot start: held with a reason, not the system's.
+    preferences[1] = archivefs_core::launch::launch_choice::LaunchPreference::game(
+        "Xbox",
+        "4D530002",
+        "standalone/xemu/xemu:/nowhere/xemu",
+    );
+    fixture.readiness.launch_choices.preferences = Ok(preferences);
+    let launch_readiness_page::disc_zip::DiscZipRoots::Xbox(roots, remembered, choices) =
+        disc_zip_roots(&fixture.readiness, "Xbox").unwrap()
+    else {
+        panic!("xemu roots");
+    };
+    let held = archivefs_core::launch::xemu_for_unpacked_disc(
+        &roots,
+        remembered.as_deref(),
+        &|key| choices.for_game(Some(key)),
+        "4D530002",
+    );
+    assert!(held.is_err(), "held, never another xemu: {held:?}");
 }

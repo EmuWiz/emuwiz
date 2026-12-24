@@ -2055,6 +2055,26 @@ pub fn xemu_choice_with(
     })
 }
 
+/// The xemu a disc unpacked from a ZIP starts. The game is only known now,
+/// so a choice saved for this very game (`choice_for(game_key)`, which falls
+/// back to the system's choice) is used here, before the start; a choice that
+/// cannot start holds with its reason and never gives another program.
+pub fn xemu_for_unpacked_disc(
+    roots: &XemuProfileDiscoveryRoots,
+    remembered: Option<&str>,
+    choice_for: &dyn Fn(&str) -> Option<String>,
+    game_key: &str,
+) -> Result<(String, PathBuf), String> {
+    let choice = choice_for(game_key);
+    xemu_for_disc_with(
+        roots,
+        XemuDecisionInputs {
+            choice_profile: choice.as_deref(),
+            remembered,
+        },
+    )
+}
+
 /// Starts xemu on a disc image staged from a ZIP (see
 /// [`crate::disc_zip_stage`]). The staged file goes through the same checks as
 /// any `.iso`; its identity is read from it here, because a ZIP's cannot be.
@@ -2062,7 +2082,7 @@ pub fn launch_xemu_from_zip(
     staged: crate::zip_cartridge_stage::StagedCartridge,
     roots: &XemuProfileDiscoveryRoots,
     remembered: Option<&str>,
-    choice_profile: Option<&str>,
+    choice_for: &dyn Fn(&str) -> Option<String>,
 ) -> Result<LaunchedXemuProcess, String> {
     let path = staged.path().to_path_buf();
     let report = crate::launch::linked_content::inspect_row_identity(
@@ -2077,13 +2097,8 @@ pub fn launch_xemu_from_zip(
     let title_id = report
         .verified_xbox_title_id()
         .ok_or("the disc in this ZIP has no readable Xbox title ID")?;
-    let (profile_id, expected_executable) = xemu_for_disc_with(
-        roots,
-        XemuDecisionInputs {
-            choice_profile,
-            remembered,
-        },
-    )?;
+    let (profile_id, expected_executable) =
+        xemu_for_unpacked_disc(roots, remembered, choice_for, &identity.game_key)?;
     let request = XemuLaunchRequest {
         selected_content_path: path,
         expected_platform_id: identity.platform_id.clone(),

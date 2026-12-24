@@ -25,9 +25,43 @@ pub(crate) enum DiscZipRoots {
     Xbox(
         Box<XemuProfileDiscoveryRoots>,
         Option<String>,
-        Option<String>,
+        Box<XemuZipChoices>,
     ),
     Xbox360(XeniaProfileDiscoveryRoots),
+}
+
+/// The saved xemu choices as they were when Play was pressed. A ZIP's game is
+/// not known before it is unpacked, so the one for the system starts the
+/// first check; once the disc is unpacked the choice for that very game
+/// (when there is one) is read from the same snapshot.
+#[derive(Clone, Debug)]
+pub(crate) struct XemuZipChoices {
+    pub(crate) once: Option<archivefs_core::launch::launch_choice::LaunchOnceChoice>,
+    pub(crate) preferences:
+        Result<Vec<archivefs_core::launch::launch_choice::LaunchPreference>, String>,
+}
+
+impl XemuZipChoices {
+    pub(crate) fn of(
+        inputs: archivefs_core::launch::launch_choice::LaunchChoiceInputs<'_>,
+    ) -> Self {
+        Self {
+            once: inputs.once.cloned(),
+            preferences: inputs.preferences.map(<[_]>::to_vec).map_err(str::to_owned),
+        }
+    }
+
+    /// The xemu setup chosen for `game_key` (or for the whole system when
+    /// `None`), by the same precedence the game's card uses.
+    pub(crate) fn for_game(&self, game_key: Option<&str>) -> Option<String> {
+        crate::emulator_setup::readiness_input::xemu_choice_for(
+            archivefs_core::launch::launch_choice::LaunchChoiceInputs {
+                once: self.once.as_ref(),
+                preferences: self.preferences.as_deref().map_err(String::as_str),
+            },
+            game_key,
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -63,7 +97,7 @@ impl DiscZipRequest {
                 archivefs_core::launch::xemu_for_disc_with(
                     roots,
                     archivefs_core::launch::XemuDecisionInputs {
-                        choice_profile: choice.as_deref(),
+                        choice_profile: choice.for_game(None).as_deref(),
                         remembered: remembered.as_deref(),
                     },
                 )
@@ -95,7 +129,7 @@ impl DiscZipRequest {
                     staged,
                     &roots,
                     remembered.as_deref(),
-                    choice.as_deref(),
+                    &|game_key| choice.for_game(Some(game_key)),
                 )
                 .map(StandaloneProcess::Xemu)
             }

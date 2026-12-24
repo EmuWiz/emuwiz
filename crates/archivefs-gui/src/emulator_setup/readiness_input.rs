@@ -100,8 +100,10 @@ pub(crate) fn disc_zip_roots(
                 .map(|profile| profile.profile_id.clone());
             // The player's choice for the system (a ZIP's game is not known
             // before it is unpacked), so a ZIP starts what the .iso would.
-            let choice = xemu_system_choice(readiness.launch_choices.inputs());
-            DiscZipRoots::Xbox(Box::new(roots), remembered, choice)
+            let choice = launch_readiness_page::disc_zip::XemuZipChoices::of(
+                readiness.launch_choices.inputs(),
+            );
+            DiscZipRoots::Xbox(Box::new(roots), remembered, Box::new(choice))
         });
     }
     None
@@ -112,9 +114,17 @@ pub(crate) fn disc_zip_roots(
 pub(crate) fn xemu_system_choice(
     inputs: archivefs_core::launch::launch_choice::LaunchChoiceInputs<'_>,
 ) -> Option<String> {
+    xemu_choice_for(inputs, None)
+}
+
+/// The xemu setup chosen for one game (`Some(key)`) or for the system.
+pub(crate) fn xemu_choice_for(
+    inputs: archivefs_core::launch::launch_choice::LaunchChoiceInputs<'_>,
+    game_key: Option<&str>,
+) -> Option<String> {
     archivefs_core::launch::launch_choice::effective_choice(
         archivefs_core::launch::XEMU_SUPPORTED_PLATFORM_ID,
-        None,
+        game_key,
         inputs,
     )
     .ok()
