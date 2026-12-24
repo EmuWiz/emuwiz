@@ -14,7 +14,7 @@ pub(super) fn collection_summary(library: &Library) -> CollectionSummary {
     }
     CollectionSummary {
         games: Some(library.total()),
-        verified_games: library.verified_games(),
+        verified_games: library.verified_now().number(),
         // Not known before storage has been looked at.
         unavailable_games: (!library.games.iter().any(|game| game.storage_pending))
             .then(|| library.unavailable.values().sum()),

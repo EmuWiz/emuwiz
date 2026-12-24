@@ -104,6 +104,20 @@ fn show_advanced(ui: &mut egui::Ui) -> Option<RenameAction> {
     action
 }
 
+/// The system as people know it; with its stored name when another one in the
+/// list reads the same.
+fn listed_name(stored: &str, listed: &[(String, String)]) -> String {
+    let shown = display_name_for(stored);
+    let same = listed
+        .iter()
+        .filter(|(name, _)| display_name_for(name) == shown);
+    if same.count() > 1 {
+        format!("{shown} \u{b7} {stored}")
+    } else {
+        shown.to_string()
+    }
+}
+
 fn scope_card(
     ui: &mut egui::Ui,
     state: &RomOrganisationPageState,
@@ -133,14 +147,14 @@ fn scope_card(
                 .selected_text(if page.platform_choice.is_empty() {
                     "Choose a platform".to_string()
                 } else {
-                    display_name_for(&page.platform_choice).to_string()
+                    listed_name(&page.platform_choice, input.platforms)
                 })
                 .show_ui(ui, |ui| {
                     for (name, count) in input.platforms {
                         ui.selectable_value(
                             &mut page.platform_choice,
                             name.clone(),
-                            format!("{} ({count})", display_name_for(name)),
+                            format!("{} ({count})", listed_name(name, input.platforms)),
                         );
                     }
                 });

@@ -1018,7 +1018,7 @@ pub(super) fn show(
             if state.catalogues.is_empty() && state.suggested.is_empty() {
                 ui.label(format!(
                     "No ready catalogue covers {}. Set one up first; nothing has been checked.",
-                    target.platform
+                    archivefs_core::platform::display_name_for(&target.platform)
                 ));
                 ui.label(NOT_NEEDED_TO_PLAY);
                 ui.label(MISSING_CATALOGUE_HELP);

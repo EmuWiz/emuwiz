@@ -12,6 +12,7 @@ use std::sync::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use archivefs_core::catalogue_health::{FolderFinding, FolderState};
+use archivefs_core::dat::workflow_status::VerifiedNow;
 use eframe::egui::{self, Color32, CornerRadius, Rect, RichText, Sense, Stroke, pos2, vec2};
 
 use super::super::{
@@ -475,12 +476,10 @@ impl App {
             },
             Figure {
                 label: "Verified",
-                // Catalogue results still being read, or not readable: no figure.
-                value: match self.library.verified_games() {
-                    Some(verified) => library(verified),
-                    None if !self.loaded => known(None),
-                    None if self.library.results_failed() => NOT_READ.to_owned(),
-                    None => CHECKING.to_owned(),
+                value: match self.verified_now() {
+                    VerifiedNow::Reading => CHECKING.to_owned(),
+                    VerifiedNow::NotRead => NOT_READ.to_owned(),
+                    read => known(read.number()),
                 },
                 route: Route::Section(Section::Check),
             },
@@ -505,7 +504,7 @@ impl App {
         ]
     }
 
-    pub(super) fn home_figure_row(&mut self, ui: &mut egui::Ui) {
+    pub(in crate::gui_v2) fn home_figure_row(&mut self, ui: &mut egui::Ui) {
         let figures = self.home_figures();
         let width = ui.available_width();
         let columns = page_kit::columns_for(width, TILE_MIN_WIDTH).clamp(1, figures.len());

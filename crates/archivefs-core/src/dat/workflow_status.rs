@@ -351,6 +351,15 @@ pub enum VerifiedNow {
 }
 
 impl VerifiedNow {
+    /// The number, where there is one: never 0 for "not known".
+    pub fn number(self) -> Option<usize> {
+        match self {
+            Self::Known { verified, .. } => Some(verified),
+            Self::NoGames => Some(0),
+            Self::Reading | Self::NotRead => None,
+        }
+    }
+
     /// The sentence every page has. `last`: verified games and all games of
     /// the last count, never shown as the state of now. `None` without games.
     pub fn sentence(self, last: Option<(usize, usize)>) -> Option<String> {

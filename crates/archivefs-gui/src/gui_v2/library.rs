@@ -21,6 +21,7 @@ pub(super) fn media_kind_label(storage_name: &str) -> &'static str {
     }
 }
 use archivefs_core::catalogue_health::{FolderFinding, FolderState};
+use archivefs_core::dat::workflow_status::VerifiedNow;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -908,11 +909,21 @@ impl Library {
         !self.still_loading() && !self.checks_pending()
     }
 
-    /// How many games are verified. `None` while the catalogue results are
-    /// still being read or when they could not be: 0 would be wrong then.
-    pub(super) fn verified_games(&self) -> Option<usize> {
-        let known = self.settled() && !self.results_failed();
-        known.then_some(self.verification.verified)
+    /// What is known of the verified games: the one place that decides it,
+    /// for every page, Home and Mr Wizzy.
+    pub(super) fn verified_now(&self) -> VerifiedNow {
+        if self.results_failed() {
+            VerifiedNow::NotRead
+        } else if !self.settled() {
+            VerifiedNow::Reading
+        } else if self.total() == 0 {
+            VerifiedNow::NoGames
+        } else {
+            VerifiedNow::Known {
+                verified: self.verification.verified,
+                games: self.total(),
+            }
+        }
     }
 
     /// The first part of a read: every game waits for its catalogue results.

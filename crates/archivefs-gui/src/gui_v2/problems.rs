@@ -1172,12 +1172,10 @@ pub(in crate::gui_v2) mod tests {
                     .as_ref()
                     .is_some_and(|a| a.route == Route::Section(Section::Check))
         }));
-        assert!(
-            summary
-                .problems
-                .iter()
-                .any(|p| p.title.starts_with("NES: 2 games"))
-        );
+        assert!(summary.problems.iter().any(|p| {
+            p.title
+                .starts_with("Nintendo Entertainment System: 2 games")
+        }));
     }
 
     #[test]

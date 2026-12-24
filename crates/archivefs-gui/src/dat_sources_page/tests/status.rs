@@ -1142,7 +1142,13 @@ fn a_system_without_a_catalogue_has_a_way_on() {
     };
     let drawn = egui::Context::default().run(input, |context| {
         egui::CentralPanel::default().show(context, |ui| {
-            show(ui, &status, &mut state, StatusPart::Whole, None);
+            show(
+                ui,
+                &status,
+                &mut state,
+                StatusPart::Whole,
+                Default::default(),
+            );
         });
     });
     for words in [

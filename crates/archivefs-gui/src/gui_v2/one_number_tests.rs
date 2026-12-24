@@ -237,7 +237,8 @@ fn every_page_names_the_same_number_of_games() {
 fn no_page_says_none_is_verified_before_that_is_known() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
-    let read = app.library.as_ref().clone();
+    let game = super::tests::archive(1, "Alpha", Some("SNES"));
+    let read = super::library::Library::new(vec![game]);
     assert!(read.total() > 0 && read.settled());
     let mut reading = read.clone();
     reading.mark_checks_pending();
@@ -286,6 +287,12 @@ fn no_page_says_none_is_verified_before_that_is_known() {
         let told = super::ask_wizzy_state::collection_summary(&app.library).verified_games;
         let known = matches!(now, VerifiedNow::Known { .. });
         assert_eq!(told, known.then_some(0), "Mr Wizzy");
+        let facts = super::ask_wizzy_state::collection_summary(&app.library);
+        let says = archivefs_core::facts::about_collection(&facts);
+        let confirmed = says.iter().any(|fact| fact.statement.contains("confirmed"));
+        assert_eq!(confirmed, known, "Mr Wizzy: {says:?}");
+        let shown = draw(&mut app, |app, ui| app.home_figure_row(ui));
+        assert!(shown.iter().any(|line| line == home), "Home: {shown:?}");
         for (count, says) in [(None, first), (Some(last.clone()), later)] {
             app.auto_identify.last_count_for_test(count.clone());
             let card = draw(&mut app, |app, ui| app.show_auto_identify(ui));

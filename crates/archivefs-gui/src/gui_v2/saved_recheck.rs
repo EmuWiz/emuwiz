@@ -619,9 +619,14 @@ fn show_plan(ui: &mut egui::Ui, plan: &ReauditPlan) {
         }
         for group in &plan.groups {
             ui.label(format!(
-                "  {} {} against {}",
+                "  {} {} {} against {}",
                 count(group.items.len()),
                 archivefs_core::platform::display_name_for(&group.platform),
+                if group.items.len() == 1 {
+                    "game"
+                } else {
+                    "games"
+                },
                 group.catalogue_name
             ));
         }

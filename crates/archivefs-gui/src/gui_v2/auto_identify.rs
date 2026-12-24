@@ -1706,22 +1706,15 @@ impl super::App {
         }
     }
 
-    /// Verified games and all games: one place for every page that says so.
-    /// No number while the catalogue results are still being read, or when
-    /// they could not be.
+    /// [`super::library::Library::verified_now`], also before there is a
+    /// library to ask.
     pub(super) fn verified_now(&self) -> VerifiedNow {
-        if !self.loaded {
-            return if self.library_failure.is_some() && self.load_job.is_none() {
-                VerifiedNow::NotRead
-            } else {
-                VerifiedNow::Reading
-            };
-        }
-        match (self.library.verified_games(), self.library.total()) {
-            (None, _) if self.library.results_failed() => VerifiedNow::NotRead,
-            (None, _) => VerifiedNow::Reading,
-            (Some(_), 0) => VerifiedNow::NoGames,
-            (Some(verified), games) => VerifiedNow::Known { verified, games },
+        if self.loaded {
+            self.library.verified_now()
+        } else if self.library_failure.is_some() && self.load_job.is_none() {
+            VerifiedNow::NotRead
+        } else {
+            VerifiedNow::Reading
         }
     }
 

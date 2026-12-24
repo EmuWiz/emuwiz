@@ -3362,7 +3362,11 @@ fn gui_v2_play_route_is_native_and_starts_readiness_without_legacy_handoff() {
             .iter()
             .any(|text| text.contains("Shadow of the Colossus"))
     );
-    assert!(strings.iter().any(|text| text.contains("Platform: PS2")));
+    assert!(
+        strings
+            .iter()
+            .any(|text| text.contains("Platform: Sony PlayStation 2"))
+    );
     assert!(
         strings
             .iter()
@@ -5666,7 +5670,11 @@ fn gui_v2_platforms_page_shows_hardware_art_with_glyph_fallback() {
     let mut app = visual_fixture(&context);
     app.router.current = Route::Section(Section::Platforms);
     let strings = text(&pump_imagery(&context, &mut app, [1280.0, 720.0]));
-    for platform in ["PSX", "SNES", "Unknown system"] {
+    for platform in [
+        "Sony PlayStation",
+        "Super Nintendo Entertainment System",
+        "Unknown system",
+    ] {
         assert!(
             strings.iter().any(|value| value == platform),
             "{platform}: {strings:?}"
@@ -9576,6 +9584,53 @@ fn informational_findings_are_not_attention_and_have_no_fix_button() {
     assert!(!strings.iter().any(|s| s == "Show games without a system"));
 }
 
+/// With the full name of a system the row it heads may need a second line, as
+/// high as the button in it. Nothing else is added to the page.
+#[test]
+fn a_full_system_name_only_wraps_the_row_it_heads() {
+    use super::problems::{ProblemKind, ProblemSummary};
+    const NAME: &str = "Nintendo Entertainment System";
+    let drawn = |short: bool| {
+        let context = egui::Context::default();
+        let mut app = problem_app_with_library(&context);
+        let problems: Vec<_> = [
+            ProblemKind::FileMissing,
+            ProblemKind::NoSystem,
+            ProblemKind::DatMatchAvailable,
+        ]
+        .into_iter()
+        .map(super::problems::tests::sample_problem)
+        .map(|mut problem| {
+            if short {
+                problem.title = problem.title.replace(NAME, "NES");
+            }
+            problem
+        })
+        .collect();
+        app.problem_summary = Some(Arc::new(ProblemSummary::from_problems(problems)));
+        app.router.current = Route::Section(Section::Problems);
+        let layout = frame(&context, &mut app, [1280.0, 2400.0]);
+        let details = text_bounds(&layout, "View details");
+        let details = *details.last().expect("its row");
+        let button = text_pos(&layout, "Review matches").expect("the button").y;
+        let words: Vec<_> = text(&layout)
+            .iter()
+            // Each page has a temporary folder of its own.
+            .filter(|line| !line.starts_with("Last recorded path:"))
+            .map(|line| line.replace(NAME, "NES"))
+            .collect();
+        (words, details, button)
+    };
+    let (words, details, button) = drawn(true);
+    let (full_words, full_details, full_button) = drawn(false);
+    println!("Review matches: {button} with NES, {full_button} with the full name");
+    println!("View details beside the title: {details:?}, {full_details:?}");
+    assert_eq!(words, full_words, "no other block");
+    let lower = full_button - button;
+    assert!((0.0..=50.0).contains(&lower), "{lower}");
+    assert!((full_details.min.y - details.min.y - lower).abs() < 1.0);
+}
+
 #[test]
 fn actionable_findings_show_their_primary_and_secondary_buttons() {
     use super::problems::{ProblemKind, ProblemSummary};
@@ -9591,7 +9646,7 @@ fn actionable_findings_show_their_primary_and_secondary_buttons() {
     .collect();
     app.problem_summary = Some(Arc::new(ProblemSummary::from_problems(problems)));
     app.router.current = Route::Section(Section::Problems);
-    let strings = text(&frame(&context, &mut app, [1280.0, 1600.0]));
+    let strings = text(&frame(&context, &mut app, [1280.0, 2400.0]));
     for label in [
         "Review missing games",
         "Show game",
@@ -10815,7 +10870,13 @@ fn setting_up_identification_data_carries_the_game_and_system_and_offers_the_way
     assert_eq!(app.router.current, Route::Section(Section::Dat));
     assert_eq!(app.review.dat_context, Some((1, "SNES".into())));
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
-    assert!(shows(&strings, "Catalogues for SNES"), "{strings:?}");
+    assert!(
+        shows(
+            &strings,
+            "Catalogues for Super Nintendo Entertainment System"
+        ),
+        "{strings:?}"
+    );
     assert!(shows(&strings, "Back to the game"));
     // returning re-reads what is recorded
     app.review.knowledge_for = Some(1);

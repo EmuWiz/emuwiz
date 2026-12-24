@@ -11542,6 +11542,9 @@ fn a_list_in_use_says_so_and_asks_for_nothing() {
         let (_fixture, page) = page_with_report(vec![diagnostics], state, false, None);
         let mut view = page.view();
         view.rows[0].catalogue_use = CatalogueUse::InUse;
+        // Only a list with a system is in use; the others are not listed at first.
+        view.rows[0].platform_id = Some("SNES".into());
+        view.rows[0].platform_display = Some("Super Nintendo Entertainment System".into());
         view.rows[0].use_unsaved = false;
         view.rows[0].audit_readiness =
             Some("Validated. Next: Audit your library against this catalogue".into());
