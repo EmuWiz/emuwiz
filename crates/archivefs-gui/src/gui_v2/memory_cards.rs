@@ -324,6 +324,7 @@ impl State {
             // Every look through one gate (owner 2026-12-24): a drive that
             // does not answer holds up nothing and loses no card.
             let gate = std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new());
+            super::saves_states::folder_mounts::remember_saved(&gate);
             let (mut search, tools) = archivefs_core::bounded_paths::with_gate(&gate, || match only {
                 Some(folder) => (
                     CardSearch {

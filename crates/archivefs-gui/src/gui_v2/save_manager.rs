@@ -628,20 +628,17 @@ impl State {
                 Ok(folders) => folders,
                 Err(error) => return Outcome::Failed(error),
             };
-            let roots = match roots {
-                Some(roots) => SearchRoots {
-                    guard: guard.clone(),
-                    ..roots
-                },
-                None => SearchRoots::live(guard.clone()),
-            };
             // Every look through one gate (owner 2026-12-24): a silent or
             // disconnected drive holds up nothing and is named as skipped.
             let gate = std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new());
-            let mut library = archivefs_core::bounded_paths::with_gate(&gate, || {
-                // One read-only search: the mount table is not read again
-                // for every file (review).
-                archivefs_core::save_library::storage::for_one_search(|| saves::load(&roots))
+            super::saves_states::folder_mounts::remember_saved(&gate);
+            let search_guard = guard.clone();
+            let mut library = search_through_gate(&gate, move || match roots {
+                Some(roots) => SearchRoots {
+                    guard: search_guard,
+                    ..roots
+                },
+                None => SearchRoots::live(search_guard),
             });
             archivefs_core::save_library::note_unreachable_as_skipped(
                 &gate,
@@ -1805,6 +1802,21 @@ fn library_games(games: &[super::library::Game]) -> Vec<LibraryGame> {
             })
         })
         .collect()
+}
+
+/// The saves, read through `gate`: where to look is found inside it too
+/// (review L2: a launcher in ~/.local/bin linked onto a local disk that
+/// hangs must not hold the page before the gate exists).
+fn search_through_gate(
+    gate: &std::sync::Arc<archivefs_core::bounded_paths::PathGate>,
+    roots: impl FnOnce() -> SearchRoots,
+) -> saves::SaveLibrary {
+    archivefs_core::bounded_paths::with_gate(gate, || {
+        let roots = roots();
+        // One read-only search: the mount table is not read again for
+        // every file (review).
+        archivefs_core::save_library::storage::for_one_search(|| saves::load(&roots))
+    })
 }
 
 #[cfg(test)]

@@ -537,6 +537,26 @@ pub(super) mod folder_mounts {
             .unwrap_or_default()
     }
 
+    /// Gives `gate` what was remembered in `file` (none when it is unset or
+    /// unreadable). Every page that reads save or card folders does this
+    /// (review L1): a pulled-out drive is then disconnected there too.
+    pub(in super::super) fn remember_into(
+        gate: &archivefs_core::bounded_paths::PathGate,
+        file: Option<&Path>,
+    ) {
+        if let Some(file) = file {
+            gate.remember_mounts(read(file));
+        }
+    }
+
+    /// [`remember_into`] with EmuWiz's own file (none in tests).
+    pub(in super::super) fn remember_saved(gate: &archivefs_core::bounded_paths::PathGate) {
+        #[cfg(not(test))]
+        remember_into(gate, default_path().as_deref());
+        #[cfg(test)]
+        let _ = gate;
+    }
+
     pub(in super::super) fn write(
         path: &Path,
         known: &BTreeMap<PathBuf, PathBuf>,
@@ -4954,6 +4974,32 @@ mod tests {
         let (answering, silent) = roots_that_answer(roots(), &gate(without_usb), missing);
         assert_eq!(answering.len(), 1);
         assert!(silent.folders.is_empty());
+    }
+
+    /// Review L1: a page other than the Save Centre (Memory cards, Save
+    /// manager) given the remembered mounts finds a card folder on a
+    /// pulled-out drive disconnected, never "no memory cards".
+    #[test]
+    fn the_memory_cards_page_knows_a_pulled_out_drive_from_the_saved_record() {
+        use archivefs_core::bounded_paths::{PathGate, Storage, with_gate};
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("save-folder-mounts.json");
+        let folder = std::path::PathBuf::from("/media-l1-test/pcsx2/memcards");
+        let mut known = std::collections::BTreeMap::new();
+        known.insert(folder.clone(), std::path::PathBuf::from("/media-l1-test"));
+        folder_mounts::write(&file, &known).unwrap();
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo("1 1 8:1 / / rw - ext4 /dev/a rw\n"),
+            std::time::Duration::from_millis(200),
+            std::time::Duration::MAX,
+        ));
+        folder_mounts::remember_into(&gate, Some(&file));
+        let cards = with_gate(&gate, || {
+            archivefs_core::memory_card_manager::discovery::find_cards_in(&folder, None)
+        });
+        assert!(cards.is_empty());
+        assert_eq!(gate.not_answering(), [(folder, Storage::Disconnected)]);
     }
 
     /// The remembered mounts survive a restart (written and read back); a
