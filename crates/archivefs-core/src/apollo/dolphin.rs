@@ -26,8 +26,13 @@
 //! post-processing) have not been read for this version.
 
 use std::ffi::OsString;
+use std::path::Path;
 
 use super::presets::VisualPreset;
+use super::store::{
+    DisplayChoiceSource, default_display_presets_path, effective_display_choice,
+    load_display_presets_at,
+};
 
 /// The emulator id used for Dolphin choices, matching the launch adapter id.
 pub const DOLPHIN_EMULATOR_ID: &str = "dolphin";
@@ -207,6 +212,77 @@ pub fn game_file_note(shadowed: &[&str]) -> Option<String> {
     ))
 }
 
+/// What was added to a launch, for the log and the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedDolphinStyle {
+    pub preset: VisualPreset,
+    pub source: DisplayChoiceSource,
+    /// Settings of the style the player's own game file overrides.
+    pub shadowed: Vec<&'static str>,
+}
+
+/// Adds the remembered style for this game (else for its system) to
+/// `arguments`. Never blocks Play: anything unreadable or unsupported is
+/// logged and the arguments are left as they are.
+/// `version_text` is what the installation reported; `game_ini` is the text of
+/// the player's own `GameSettings/<ID>.ini` when it exists (only key names are
+/// looked at).
+pub fn apply_remembered_dolphin_style(
+    store: &Path,
+    platform_id: &str,
+    game_key: &str,
+    version_text: Option<&str>,
+    game_ini: Option<&str>,
+    arguments: &mut Vec<OsString>,
+) -> Option<AppliedDolphinStyle> {
+    if !store.exists() {
+        return None;
+    }
+    let file = match load_display_presets_at(store) {
+        Ok(file) => file,
+        Err(error) => {
+            log::warn!("APOLLO: Dolphin picture style not applied: {error}");
+            return None;
+        }
+    };
+    let (choice, source) =
+        effective_display_choice(&file, DOLPHIN_EMULATOR_ID, platform_id, Some(game_key))?;
+    let preset = choice.preset?;
+    let caps = DolphinDisplayCapabilities::from_version_text(version_text);
+    let Some(extra) = style_arguments(preset, &caps) else {
+        log::warn!("APOLLO: Dolphin picture style not applied: not offered for this Dolphin");
+        return None;
+    };
+    arguments.extend(extra);
+    let shadowed = game_ini
+        .map(|ini| shadowed_by_game_file(preset, ini))
+        .unwrap_or_default();
+    Some(AppliedDolphinStyle {
+        preset,
+        source,
+        shadowed,
+    })
+}
+
+/// [`apply_remembered_dolphin_style`] against EmuWiz's own saved choices.
+pub fn apply_saved_dolphin_style(
+    platform_id: &str,
+    game_key: &str,
+    version_text: Option<&str>,
+    game_ini: Option<&str>,
+    arguments: &mut Vec<OsString>,
+) -> Option<AppliedDolphinStyle> {
+    let store = default_display_presets_path().ok()?;
+    apply_remembered_dolphin_style(
+        &store,
+        platform_id,
+        game_key,
+        version_text,
+        game_ini,
+        arguments,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +383,51 @@ mod tests {
             "{note}"
         );
         assert!(game_file_note(&[]).is_none());
+    }
+
+    #[test]
+    fn a_remembered_style_is_added_for_a_good_version_and_skipped_otherwise() {
+        use crate::apollo::store::{DisplayChoice, set_display_choice_at};
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("display.json");
+        set_display_choice_at(
+            &store,
+            &DisplayChoice::game(
+                DOLPHIN_EMULATOR_ID,
+                "GameCube",
+                "GALE01",
+                Some(VisualPreset::Balanced),
+            ),
+        )
+        .unwrap();
+        let mut args = vec![OsString::from("-e"), OsString::from("game.iso")];
+        let applied = apply_remembered_dolphin_style(
+            &store,
+            "GameCube",
+            "GALE01",
+            Some("Dolphin 2509-1"),
+            Some("[Video_Settings]\nMSAA=2\n"),
+            &mut args,
+        )
+        .unwrap();
+        assert_eq!(applied.shadowed, ["anti-aliasing"]);
+        assert_eq!(args.len(), 6);
+        assert_eq!(
+            args[..2],
+            [OsString::from("-e"), OsString::from("game.iso")]
+        );
+        let mut old = vec![OsString::from("-e")];
+        assert!(
+            apply_remembered_dolphin_style(
+                &store,
+                "GameCube",
+                "GALE01",
+                Some("Dolphin 5.0-21088"),
+                None,
+                &mut old
+            )
+            .is_none()
+        );
+        assert_eq!(old.len(), 1);
     }
 }
