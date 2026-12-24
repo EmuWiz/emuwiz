@@ -465,6 +465,97 @@ pub fn discover_target(rule: &'static ExportRule) -> Result<RetroArchTarget, Str
         .unwrap_or_else(|why| Err(why.said("RetroArch's folders")))
 }
 
+/// Which RetroArch and core play a game, as the page shows them.
+#[derive(Debug, Clone)]
+pub struct PlayedWith {
+    pub profile: crate::emulator_environment::retroarch::ProfileRef,
+    /// The settings file shown for it, when known.
+    pub configuration: Option<PathBuf>,
+    pub core_stem: String,
+    pub content: PathBuf,
+}
+
+/// Looks at the cheat file RetroArch itself opens for a game: in the cheat
+/// folder of exactly the RetroArch it is played with, below the name its core
+/// gives itself. `None` when there is no such file. Changes nothing, and never
+/// picks between two answers. Call it from a worker: it can take seconds.
+pub fn look_at_file_in_use<T: Send + 'static>(
+    with: PlayedWith,
+    environment: crate::emulator_environment::retroarch::DiscoveryEnvironment,
+    probe: &dyn crate::launch::libretro_probe::ProbeLauncher,
+    look: impl FnOnce(&Path) -> T + Send + 'static,
+) -> Result<Option<T>, String> {
+    let file_name = cht_file_name(&with.content)?;
+    let (root, core) = in_time(FIND_TIME, move || cheat_root_and_core(&with, &environment))
+        .unwrap_or_else(|why| Err(why.said("RetroArch's folders")))?;
+    let own = core_own_name(&core, probe)?;
+    if own.is_empty() || own == "." || own == ".." || own.contains('/') {
+        return Err("The core's name cannot be used as a folder name.".into());
+    }
+    in_time(FIND_TIME, move || {
+        if !root.is_dir() {
+            return Err(format!(
+                "RetroArch's cheat folder ({}) is not there, so there was nothing to look at.",
+                root.display()
+            ));
+        }
+        let file = root.join(own).join(file_name);
+        match std::fs::symlink_metadata(&file) {
+            Ok(_) => Ok(Some(look(&file))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("RetroArch's cheat file could not be read: {e}")),
+        }
+    })
+    .unwrap_or_else(|why| Err(why.said("RetroArch's cheat folder")))
+}
+
+fn cheat_root_and_core(
+    with: &PlayedWith,
+    environment: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
+) -> Result<(PathBuf, PathBuf), String> {
+    use crate::emulator_environment::retroarch::{PathPurpose, discover_retroarch_environment};
+    let report = discover_retroarch_environment(&HostReadOnlyFilesystem, environment)
+        .map_err(|_| "RetroArch could not be found.".to_string())?;
+    let usable = |path: &EncodedPath| (!path.lossy).then(|| PathBuf::from(&path.display));
+    let mut found: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for profile in report.profiles.iter().filter(|p| {
+        p.profile_kind == with.profile.profile_kind
+            && p.scope == with.profile.scope
+            && (with.configuration.is_none() || with.configuration == usable(&p.config_file.path))
+    }) {
+        let folder = |purpose| {
+            (profile.paths.iter())
+                .find(|path| path.purpose == purpose)
+                .and_then(|path| path.resolved_path.as_ref())
+                .and_then(usable)
+        };
+        let core = (profile.cores.iter())
+            .filter(|core| core.core_stem == with.core_stem)
+            .find_map(|core| usable(&core.full_path))
+            .or_else(|| {
+                (linked_cores(&folder(PathPurpose::Cores)?).into_iter())
+                    .find(|(stem, _)| *stem == with.core_stem)
+                    .map(|(_, file)| file)
+            });
+        if let (Some(root), Some(core)) = (folder(PathPurpose::Cheats), core)
+            && !found.contains(&(root.clone(), core.clone()))
+        {
+            found.push((root, core));
+        }
+    }
+    match <[_; 1]>::try_from(found) {
+        Ok([one]) => Ok(one),
+        Err(none) if none.is_empty() => {
+            Err("EmuWiz cannot tell which cheat folder this RetroArch uses for this game.".into())
+        }
+        Err(_) => Err(
+            "More than one RetroArch setup fits this game, so EmuWiz cannot tell which cheat \
+             folder is used."
+                .into(),
+        ),
+    }
+}
+
 /// The settings file of the one RetroArch there is to use, found again now
 /// with the saved choice; refused when there is none or more than one.
 pub fn only_retroarch() -> Result<PathBuf, String> {
