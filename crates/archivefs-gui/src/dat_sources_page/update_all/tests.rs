@@ -266,6 +266,31 @@ fn a_catalogue_no_system_uses_is_never_counted_as_in_use() {
     );
 }
 
+/// Those without a system are counted at the top of Details. Listed here is
+/// only what cannot be used although it has one.
+#[test]
+fn only_catalogues_that_cannot_be_used_are_listed_with_their_reason() {
+    let row = |name: &str, catalogue_use: CatalogueUse| DatSourceRowView {
+        display_name: name.into(),
+        health_state: DatHealthState::Valid,
+        catalogue_use,
+        ..Default::default()
+    };
+    let headings = |rows: &[DatSourceRowView]| {
+        let summary = validation_summary(rows);
+        let output = egui::Context::default().run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show_unused(ui, &summary));
+        });
+        super::super::tests::rendered_text_contains(&output, "cannot be used, and why")
+    };
+    let without = row("no system", CatalogueUse::NoSystem);
+    assert!(!headings(std::slice::from_ref(&without)));
+    assert!(headings(&[
+        without,
+        row("no checksums", CatalogueUse::NoChecksums)
+    ]));
+}
+
 fn coverage_text(page: &DatSourcesPageState) -> String {
     let view = page.view();
     let output = egui::Context::default().run(egui::RawInput::default(), |context| {
