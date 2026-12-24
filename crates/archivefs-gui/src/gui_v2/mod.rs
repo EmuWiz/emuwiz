@@ -512,6 +512,9 @@ fn add_to_notice(shown: &mut Option<Notice>, found: Notice) {
     }
 }
 
+/// The activity of reading the library.
+const LOADING_LIBRARY: &str = "Loading your library";
+
 fn notice_for_background_error(title: Option<&str>, error: &str) -> Option<Notice> {
     let title = title?;
     Some(Notice {
@@ -1354,7 +1357,16 @@ impl App {
         self.look_at_folder_names_if_due();
     }
 
+    /// The same reading went well after it had failed: its message goes by
+    /// itself. Every other message stays until it is dismissed.
+    fn reading_succeeded(&mut self, title: &str) {
+        if let Some(gone) = notice_for_background_error(Some(title), "") {
+            waiting_settings::drop_line(&mut self.notice, &gone.message);
+        }
+    }
+
     fn library_loaded(&mut self, id: u64, library: SharedLibrary) {
+        self.reading_succeeded(LOADING_LIBRARY);
         self.scan_pause
             .library_arrived(library.scan_stopped_at.as_ref());
         // One settle per job: a scan that skipped
@@ -1607,7 +1619,7 @@ impl App {
             if scan {
                 scan_history::SCAN_JOB_TITLE
             } else {
-                "Loading your library"
+                LOADING_LIBRARY
             },
             Route::Section(Section::Games),
             if scan {
@@ -4201,7 +4213,14 @@ impl App {
                                     notice.message.clone(),
                                     activity::Settled::Failed(error.clone()),
                                 );
-                                if was_load_job && self.library_repair.takes_over_failure() {
+                                let reading = was_load_job
+                                    || title.as_deref()
+                                        == Some(confirmed_folders_page::READING_FOLDER_SYSTEMS);
+                                if reading && error_summary::is_empty_library(&error) {
+                                    // Home, the Library pages and Detect Systems say
+                                    // it themselves, with the way out; Retry would
+                                    // not be one.
+                                } else if was_load_job && self.library_repair.takes_over_failure() {
                                     // The repair card says it; only one message.
                                     self.library_repair.keep_load_notice(notice);
                                 } else if !self.failure_stays_on_its_page(id) {
