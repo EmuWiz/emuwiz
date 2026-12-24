@@ -166,15 +166,15 @@ mod tests {
             )),
             ..Default::default()
         };
-        let mut used = 0.0;
+        let mut used = [0.0_f32; 2];
         let mut texts = String::new();
-        for _ in 0..2 {
+        for pass in 0..2 {
             texts.clear();
             let output = ctx.run(input.clone(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let before = ui.cursor().top();
                     page_hero(ui, PageHero::Emulators, "Emulators", "Check them.");
-                    used = ui.cursor().top() - before;
+                    used[pass] = ui.cursor().top() - before;
                 });
             });
             for clipped in &output.shapes {
@@ -185,6 +185,9 @@ mod tests {
             }
         }
         assert!(texts.contains("Emulators") && texts.contains("Check them."));
-        assert!(used >= HEIGHT.min(COMPACT_HEIGHT));
+        // The first pass starts the picture loading; the second may have it.
+        // Nothing may move between them.
+        assert_eq!(used[0], used[1], "the hero must not change height");
+        assert!(used[1] >= HEIGHT.min(COMPACT_HEIGHT));
     }
 }
