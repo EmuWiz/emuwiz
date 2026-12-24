@@ -126,11 +126,32 @@ fn a_game_nobody_can_confirm_keeps_its_own_message_when_the_zip_is_not_the_reaso
     zip_at(&path, &[("readme.txt", b"no disc in here")]);
     let unknown = LaunchReadinessInput::IdentityUnknown(IdentityUnknownReason::NotConfirmed);
     let before = project(&unknown, ReadinessFreshness::Current);
-    for system in [Some("Saturn"), Some("PSX"), None] {
+    for system in [Some("Saturn"), None] {
         let mut summary = before.clone();
         note(&mut summary, &path, system, &unknown);
         assert_eq!(summary, before, "{system:?}");
     }
+    // Confirming a PlayStation game would not make its ZIP playable.
+    for system in ["PSX", "PS2"] {
+        let mut summary = before.clone();
+        note(&mut summary, &path, Some(system), &unknown);
+        assert_eq!(
+            summary.headline,
+            "EmuWiz can't play this disc from inside a ZIP yet"
+        );
+        assert_eq!(
+            summary.primary_action,
+            Some(ReadinessAction::CheckGamesFolder)
+        );
+    }
+    let mut gone = before.clone();
+    note(
+        &mut gone,
+        &dir.path().join("Gone.zip"),
+        Some("PSX"),
+        &unknown,
+    );
+    assert_eq!(gone, before);
 }
 
 #[test]

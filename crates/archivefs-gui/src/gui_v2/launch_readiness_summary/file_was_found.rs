@@ -76,7 +76,9 @@ fn note_unread_disc(summary: &mut GameReadinessSummary, path: &Path, filed: Opti
     let refusal = media_checks::mount_refusal(path, system);
     if matches!(
         refusal,
-        Checked::Known(Some(MountRefusal::ToolMissing | MountRefusal::TooLarge))
+        Checked::Known(Some(
+            MountRefusal::ToolMissing | MountRefusal::TooLarge | MountRefusal::NotFromZip
+        ))
     ) {
         stopped_by(summary, not_opened(path, system, refusal));
     }
