@@ -693,3 +693,26 @@ fn a_second_disk_that_never_answers_leaves_one_look_and_costs_one_short_wait() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// Closing never waits for a second disk: with its look hanging, dropping the
+/// watch (as closing the window does) returns at once and the hung look is
+/// left to end on its own.
+#[test]
+fn closing_with_a_hung_second_disk_look_is_quick() {
+    let dir = tempfile::tempdir().unwrap();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    let watch = second_disk_watch(dir.path(), Duration::from_millis(300)).with_second_disk_stat(
+        gate_for(dir.path(), 100),
+        move |_, _| {
+            let _ = hold.lock().unwrap().recv();
+            Bounded::Absent
+        },
+    );
+    let _ = watch.stat(&dir.path().join("a.bin"), true);
+    std::thread::sleep(Duration::from_millis(50));
+    let closing = Instant::now();
+    drop(watch);
+    assert!(closing.elapsed() < Duration::from_secs(1));
+    drop(release);
+}
