@@ -650,6 +650,10 @@ fn undo(
     }
 }
 
+/// Whether a program opened the save meanwhile, and where the newer
+/// progress was kept; or why the Undo was refused.
+type KeptNewer = Result<(bool, Option<PathBuf>), String>;
+
 /// The damaged restore record an Undo was refused for, if that was why.
 fn damaged_record(error: &archivefs_core::save_snapshots::SaveRestoreError) -> Option<PathBuf> {
     use archivefs_core::save_snapshots::{SaveRestoreError, SaveRestoreRefusal};
@@ -666,7 +670,7 @@ fn undo_keeping_newer(
     target: &SnapshotTarget,
     dirs: &Dirs,
     observer: &dyn QuiescenceProvider,
-) -> (Result<(bool, Option<PathBuf>), String>, Option<PathBuf>) {
+) -> (KeptNewer, Option<PathBuf>) {
     let keep = NewerProgressKeep {
         backup_root: dirs.backup_root.clone(),
         now_unix_seconds: now(),

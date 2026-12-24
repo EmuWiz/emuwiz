@@ -2096,7 +2096,7 @@ fn game_bs_page_never_restores_game_as_backup_taken_before_cheats() {
     ) else {
         panic!("a preview outcome")
     };
-    let why = result.err().expect("refused");
+    let why = result.expect_err("refused");
     assert!(why.contains("does not belong to the game shown"), "{why}");
     assert_eq!(
         std::fs::read(&world.save).unwrap(),
