@@ -1467,6 +1467,10 @@ fn another_check_as_the_game_ends_delays_saving_the_settings_but_does_not_preven
             &world.settings_list.as_ref().unwrap().list,
         ));
         let mut launched = launch(&world, &selection(), &id).unwrap();
+        // A setting changed during play: without one there is nothing to save.
+        let copy = workspace(&id).join("retroarch/profile/retroarch.cfg");
+        let text = fs::read_to_string(&copy).unwrap();
+        fs::write(&copy, text.replace("\"vulkan\"", "\"gl\"")).unwrap();
         let ends = if goes_on {
             None
         } else {
@@ -1491,6 +1495,8 @@ fn another_check_as_the_game_ends_delays_saving_the_settings_but_does_not_preven
             assert_eq!(cleanup, CleanupOutcome::Completed);
             assert!(!workspace(&id).exists());
         }
+        let real = fs::read_to_string(world.real_config()).unwrap();
+        assert_eq!(real.contains("video_driver = \"gl\""), !goes_on, "{real}");
         if let Some(ends) = ends {
             ends.join().unwrap();
         }
