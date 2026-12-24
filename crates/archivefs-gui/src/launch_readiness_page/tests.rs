@@ -5194,3 +5194,111 @@ fn a_play_claims_the_choice_only_for_the_candidate_it_starts() {
     // The same for a card: the claim is the card's own candidate or nothing.
     assert_eq!(card_claim(&plan, &a, Some(&once_b)), None);
 }
+
+fn claim_a() -> launch_choice::UseClaim {
+    launch_choice::UseClaim {
+        game_key: "A".into(),
+        option_id: "standalone/x/a".into(),
+    }
+}
+
+/// Slow starts (owner point, ORACLE 2026-12-24): while the worker is still
+/// preparing, polls keep the claim of the start; when it succeeds the claim is
+/// handed over once. RetroArch: the worker is held back through a channel.
+#[test]
+fn a_slow_retroarch_start_keeps_its_claim_until_it_succeeds() {
+    use launch_choice::ClaimedStart;
+    let plan = plan_with(vec![ready_candidate()]);
+    let request = retroarch_launch_request(&plan, &plan.candidates[0], None).unwrap();
+    let key = RetroArchLaunchKey::from_request(&request);
+    let (sender, receiver) = mpsc::channel();
+    let mut state = RetroArchLaunchState {
+        tracked: Some((key, RetroArchLaunchStage::Starting { receiver })),
+        claim: Some(claim_a()),
+        ..Default::default()
+    };
+    for _ in 0..4 {
+        state.poll();
+        assert_eq!(state.claim, Some(claim_a()), "still preparing");
+        assert!(state.take_success().is_none());
+    }
+    sender
+        .send(Ok(spawn_test_process("/bin/sleep", &["1"])))
+        .unwrap();
+    state.poll();
+    assert_eq!(state.take_success(), Some(claim_a()));
+    assert_eq!(state.take_success(), None);
+}
+
+#[test]
+fn a_slow_retroarch_cheat_start_keeps_its_claim_while_preparing() {
+    use launch_choice::ClaimedStart;
+    let plan = plan_with(vec![ready_candidate()]);
+    let request = retroarch_launch_request(&plan, &plan.candidates[0], None).unwrap();
+    let key = RetroArchLaunchKey::from_request(&request);
+    let (_sender, receiver) = mpsc::channel();
+    let mut state = RetroArchLaunchState {
+        tracked: Some((key, RetroArchLaunchStage::StartingCheats { receiver })),
+        claim: Some(claim_a()),
+        ..Default::default()
+    };
+    for _ in 0..4 {
+        state.poll();
+    }
+    assert_eq!(state.claim, Some(claim_a()));
+    assert!(state.take_success().is_none());
+}
+
+#[test]
+fn a_slow_dolphin_start_keeps_its_claim_until_it_succeeds() {
+    use launch_choice::ClaimedStart;
+    let ready = build_ready_dolphin_fixture("claim-slow");
+    let candidate = dolphin_candidate(&ready.profile_id, &ready.content_path);
+    let plan = dolphin_plan_with(vec![candidate.clone()], "GALE01");
+    let request = dolphin_launch_request(&plan, &candidate, &ready.context).unwrap();
+    let key = DolphinLaunchKey::from_request(&request);
+    let (sender, receiver) = mpsc::channel();
+    let mut state = DolphinLaunchState {
+        tracked: Some((key, DolphinLaunchStage::Starting { receiver })),
+        claim: Some(claim_a()),
+        ..Default::default()
+    };
+    for _ in 0..4 {
+        state.poll();
+        assert_eq!(state.claim, Some(claim_a()), "still preparing");
+        assert!(state.take_success().is_none());
+    }
+    let process =
+        spawn_test_dolphin_process("/bin/sleep", &["1"], &ready.content_path, &ready.profile_id);
+    sender.send(Ok(process)).unwrap();
+    state.poll();
+    assert_eq!(state.take_success(), Some(claim_a()));
+    assert_eq!(state.take_success(), None);
+}
+
+#[test]
+fn a_slow_pcsx2_start_keeps_its_claim_until_it_succeeds() {
+    use launch_choice::ClaimedStart;
+    let ready = build_ready_pcsx2_fixture("claim-slow");
+    let candidate = pcsx2_candidate(&ready.profile_id, &ready.content_path);
+    let plan = pcsx2_plan_with(vec![candidate.clone()]);
+    let request = pcsx2_launch_request(&plan, &candidate, &ready.context).unwrap();
+    let key = Pcsx2LaunchKey::from_request(&request);
+    let (sender, receiver) = mpsc::channel();
+    let mut state = Pcsx2LaunchState {
+        tracked: Some((key, Pcsx2LaunchStage::Starting { receiver })),
+        claim: Some(claim_a()),
+        ..Default::default()
+    };
+    for _ in 0..4 {
+        state.poll();
+        assert_eq!(state.claim, Some(claim_a()), "still preparing");
+        assert!(state.take_success().is_none());
+    }
+    let process =
+        spawn_test_pcsx2_process("/bin/sleep", &["1"], &ready.content_path, &ready.profile_id);
+    sender.send(Ok(process)).unwrap();
+    state.poll();
+    assert_eq!(state.take_success(), Some(claim_a()));
+    assert_eq!(state.take_success(), None);
+}

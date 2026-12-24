@@ -1346,21 +1346,7 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
         });
     };
 
-    let has_remembered = plan
-        .candidates
-        .iter()
-        .any(|candidate| candidate.preference == CandidatePreference::Remembered);
-    let has_sole_eligible = plan
-        .candidates
-        .iter()
-        .any(|candidate| candidate.preference == CandidatePreference::SoleEligible);
-    let preferred = |candidate: &&LaunchCandidate| {
-        (!has_remembered && !has_sole_eligible)
-            || (has_remembered && candidate.preference == CandidatePreference::Remembered)
-            || (!has_remembered
-                && has_sole_eligible
-                && candidate.preference == CandidatePreference::SoleEligible)
-    };
+    let preferred = preferred_filter(plan);
     // A multi-disc game whose playlist cannot be prepared safely is blocked
     // with its reason; Gamer never falls through to another emulator that
     // would silently start one disc.
@@ -2260,10 +2246,10 @@ pub(crate) fn card_claim(
 
 /// The one candidate a Play starts, as `gamer_play_action` picks it: the
 /// preferred candidates that give a request, when exactly one does.
-fn the_started_candidate<'a>(
-    plan: &'a LaunchPlan,
-    has_request: impl Fn(&LaunchCandidate) -> bool,
-) -> Option<&'a LaunchCandidate> {
+/// Which candidates of `plan` Play may start: the remembered ones, else the
+/// sole eligible one, else all. ONE definition, used by `gamer_play_action_now`
+/// and by the claim of a Play, so they cannot drift apart.
+fn preferred_filter(plan: &LaunchPlan) -> impl Fn(&&LaunchCandidate) -> bool + Copy + use<> {
     let has_remembered = plan
         .candidates
         .iter()
@@ -2272,13 +2258,20 @@ fn the_started_candidate<'a>(
         .candidates
         .iter()
         .any(|candidate| candidate.preference == CandidatePreference::SoleEligible);
-    let preferred = |candidate: &&LaunchCandidate| {
+    move |candidate: &&LaunchCandidate| {
         (!has_remembered && !has_sole_eligible)
             || (has_remembered && candidate.preference == CandidatePreference::Remembered)
             || (!has_remembered
                 && has_sole_eligible
                 && candidate.preference == CandidatePreference::SoleEligible)
-    };
+    }
+}
+
+fn the_started_candidate<'a>(
+    plan: &'a LaunchPlan,
+    has_request: impl Fn(&LaunchCandidate) -> bool,
+) -> Option<&'a LaunchCandidate> {
+    let preferred = preferred_filter(plan);
     let mut found = plan
         .candidates
         .iter()
@@ -3893,7 +3886,6 @@ impl RetroArchLaunchState {
                     true
                 }
                 Err(TryRecvError::Empty) => {
-                    launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
                     false
                 }
@@ -3950,7 +3942,6 @@ impl RetroArchLaunchState {
                     true
                 }
                 Err(TryRecvError::Empty) => {
-                    launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
                     false
                 }
@@ -4754,7 +4745,6 @@ impl DolphinLaunchState {
                     true
                 }
                 Err(TryRecvError::Empty) => {
-                    launch_choice::ClaimedStart::adopt_offer(self);
                     self.tracked = Some((key, DolphinLaunchStage::Starting { receiver }));
                     false
                 }
@@ -4927,7 +4917,6 @@ impl Pcsx2LaunchState {
                     true
                 }
                 Err(TryRecvError::Empty) => {
-                    launch_choice::ClaimedStart::adopt_offer(self);
                     self.tracked = Some((key, Pcsx2LaunchStage::Starting { receiver }));
                     false
                 }
