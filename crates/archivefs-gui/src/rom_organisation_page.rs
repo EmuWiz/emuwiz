@@ -928,9 +928,10 @@ impl RomOrganisationPageState {
             self.plan = None;
             return true;
         };
-        // Renaming in place never reads the library folder (no platform
-        // folder, no disc sets, collisions from the plan alone), so a silent
-        // library folder does not stop it: the games' own drive decides.
+        // Planning a rename in place never reads the library folder (no
+        // platform folder, no disc sets, collisions from the plan alone), so a
+        // silent library folder does not stop it. Only the listing of other
+        // programs' lists reads it, as one bounded step (`finish_plan`).
         let Some(master_root) = self.effective_root() else {
             self.error = Some("configure a master ROM root first".to_string());
             self.plan = None;
@@ -1081,6 +1082,10 @@ impl RomOrganisationPageState {
             .collect();
         // Which other libraries list these games, read only. A test build
         // never reads the user's own playlists, gamelists or RomM records.
+        // ES-DE's ROM folder and the library folder are read here (in every
+        // mode, renaming in place too), so the whole step is one bounded job:
+        // a drive that does not answer gives it up, and the preview then says
+        // these lists were not checked.
         self.external_listing = Default::default();
         if !cfg!(test)
             && external_references_note(plan.mode).is_some()
@@ -1092,26 +1097,30 @@ impl RomOrganisationPageState {
                 None,
             );
             progress.flush();
-            let games = plan
+            let games: std::collections::BTreeSet<PathBuf> = plan
                 .suggested()
                 .map(|entry| entry.source_path.clone())
                 .collect();
-            self.external_listing = external::ExternalListing::read(
-                &games,
-                &home,
-                self.effective_root().as_deref(),
-                &RommTitles::new(load_romm_cache().as_ref()),
-                &stop,
-            );
             let moves: BTreeMap<PathBuf, PathBuf> = plan
                 .suggested()
                 .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
                 .collect();
-            self.external_listing
-                .add_es_de_folder_alternatives(&moves, &home);
-            if let Some(cache) = load_romm_cache() {
-                self.external_listing.add_romm_predictions(&moves, &cache);
-            }
+            let library_root = self.effective_root();
+            self.external_listing = external_listing_bounded(None, move || {
+                let cache = load_romm_cache();
+                let mut listing = external::ExternalListing::read(
+                    &games,
+                    &home,
+                    library_root.as_deref(),
+                    &RommTitles::new(cache.as_ref()),
+                    &|| false,
+                );
+                listing.add_es_de_folder_alternatives(&moves, &home);
+                if let Some(cache) = &cache {
+                    listing.add_romm_predictions(&moves, cache);
+                }
+                listing
+            });
             if stop() {
                 return false;
             }
@@ -2452,6 +2461,26 @@ fn library_folder_not_answering(folder: &Path) -> Option<String> {
             folder.display()
         )),
         Storage::Present | Storage::Missing | Storage::NoPermission | Storage::Unreadable => None,
+    }
+}
+
+/// The step that reads other programs' lists (RetroArch playlists, ES-DE,
+/// RomM) as ONE bounded job under a storage gate: given up (a drive one of
+/// them uses does not answer), the listing says it was not checked, never
+/// that nothing lists these games. `limit`: tests use a short one.
+fn external_listing_bounded(
+    limit: Option<std::time::Duration>,
+    read: impl FnOnce() -> external::ExternalListing + Send + 'static,
+) -> external::ExternalListing {
+    use archivefs_core::bounded_paths::{Looked, bounded_job, bounded_job_within, with_gate};
+    const NAME: &str = "RetroArch playlists, ES-DE and RomM";
+    let looked = with_gate(&walk_gate(), || match limit {
+        Some(limit) => bounded_job_within(NAME, limit, read),
+        None => bounded_job(NAME, read),
+    });
+    match looked {
+        Looked::Answered(listing) => listing,
+        Looked::NotAnswering => external::ExternalListing::not_checked(),
     }
 }
 
@@ -5070,6 +5099,12 @@ fn show_plan(
         && let Some(note) = external_references_note(state.mode)
     {
         ui.label(egui::RichText::new(note).color(theme::muted(ui)));
+        if state.external_listing.not_checked {
+            ui.label(
+                egui::RichText::new(external::EXTERNAL_LISTING_NOT_CHECKED)
+                    .color(theme::warning(ui)),
+            );
+        }
         let lines = state.external_listing.lines(&state.approved);
         if !lines.is_empty() {
             ui.label(
@@ -5553,6 +5588,36 @@ mod tests {
                 .iter()
                 .any(|reason| reason.contains("50-file limit"))
         );
+    }
+
+    #[test]
+    fn other_programs_lists_on_a_silent_drive_are_given_up_and_said_not_checked() {
+        // The listing step reads ES-DE's ROM folder and the library folder
+        // directly: one that never answers gives the step up, and the
+        // preview says the lists were not checked (never "none lists them").
+        let gate = slow_drive_gate("/external-listing-silent-test");
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        let listing = archivefs_core::bounded_paths::with_gate(&gate, || {
+            external_listing_bounded(Some(std::time::Duration::from_millis(300)), move || {
+                let _ = held.recv();
+                external::ExternalListing::default()
+            })
+        });
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(listing.not_checked);
+        assert!(listing.lines(&BTreeSet::new()).is_empty());
+        // The drive answers again (a step given up is not started again
+        // while it still hangs), then a step that answers is used as it is.
+        drop(release);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let listing = archivefs_core::bounded_paths::with_gate(&gate, || {
+            external_listing_bounded(
+                Some(std::time::Duration::from_secs(5)),
+                external::ExternalListing::default,
+            )
+        });
+        assert!(!listing.not_checked);
     }
 
     #[test]
