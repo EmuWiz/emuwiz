@@ -186,6 +186,10 @@ pub(super) struct BlueUpdateState {
     /// number of the newest read asked for.
     pub(super) records_job: Option<mpsc::Receiver<RecordsRead>>,
     pub(super) records_seq: u64,
+    /// A search for the installed emulators was started and no answer has
+    /// brought the list yet: the next read must search too, since starting
+    /// it drops the one still running.
+    pub(super) search_out: bool,
     /// Folders that did not answer when the records were last read.
     pub(super) silent_folders: Vec<(PathBuf, super::Held)>,
     /// Stopped reads tried again by themselves, and whether the last one ended

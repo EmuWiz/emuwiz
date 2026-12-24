@@ -724,3 +724,19 @@ fn a_chosen_emulator_stays_chosen_while_the_search_is_out() {
     set_in_memory_for_test("cemu", None);
     assert_eq!(kept, Some(Choice::Path { path: chosen }));
 }
+
+#[test]
+fn a_read_started_while_a_search_is_out_searches_too() {
+    // No search owed: the read-only read stays read-only, nothing is owed.
+    let (source, owed) = source_for(InventorySource::ReadOnly, false);
+    assert!(matches!(source, InventorySource::ReadOnly) && !owed);
+    // A search is out: the later read searches as well, and the list is
+    // still owed until an answer brings it.
+    let (source, owed) = source_for(InventorySource::ReadOnly, true);
+    assert!(matches!(source, InventorySource::Discover) && owed);
+    let (source, owed) = source_for(InventorySource::Discover, false);
+    assert!(matches!(source, InventorySource::Discover) && owed);
+    // A list handed in pays the debt.
+    let (source, owed) = source_for(InventorySource::Given(Default::default()), true);
+    assert!(matches!(source, InventorySource::Given(_)) && !owed);
+}

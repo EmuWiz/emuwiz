@@ -47,6 +47,18 @@ pub(crate) struct EmulatorInventoryPageState {
     blue: blue::BlueUpdateState,
 }
 
+/// The source a new read really uses, and whether a search is still owed
+/// afterwards. A read that would not search does so when an earlier search
+/// has not delivered its list; a handed-in list pays the debt.
+fn source_for(source: InventorySource, search_out: bool) -> (InventorySource, bool) {
+    match source {
+        InventorySource::ReadOnly if search_out => (InventorySource::Discover, true),
+        InventorySource::Discover => (InventorySource::Discover, true),
+        InventorySource::Given(list) => (InventorySource::Given(list), false),
+        other => (other, search_out),
+    }
+}
+
 /// Where a records read gets the emulators it looks beside: handed in, or
 /// searched for on the worker (the whole search, or the one that runs and
 /// probes nothing).
@@ -89,6 +101,10 @@ impl EmulatorInventoryPageState {
     /// answer never replaces a newer one. Until the answer is in the page says
     /// "Checking earlier updates…" and offers neither Undo nor Recover.
     fn start_records_read(&mut self, source: InventorySource, roots: Vec<std::path::PathBuf>) {
+        // Starting a read drops the one still running, and with it a search
+        // whose list has not arrived: this one searches as well.
+        let (source, search_out) = source_for(source, self.blue.search_out);
+        self.blue.search_out = search_out;
         self.blue.records_seq += 1;
         self.blue.records_failed = false;
         let number = self.blue.records_seq;
@@ -139,6 +155,7 @@ impl EmulatorInventoryPageState {
                     // the last known list, only when it is the newest.
                     if let Some(found) = read.inventory {
                         self.inventory = Some(found);
+                        self.blue.search_out = false;
                     }
                     // The Undo review of an update just finished is taken
                     // from the answer that now includes it.
