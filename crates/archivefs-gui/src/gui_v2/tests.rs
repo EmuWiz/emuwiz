@@ -5317,7 +5317,7 @@ fn gui_v2_advanced_is_a_specialist_escape_not_a_duplicate_dat_route() {
             .iter()
             .any(|value| value == "Open specialist interface")
     );
-    assert!(strings.iter().any(|value| value == "Open DAT Management"));
+    assert!(strings.iter().any(|value| value == "Open DAT Catalogues"));
     assert!(!strings.iter().any(|value| value == "DATs & Verification"));
 }
 

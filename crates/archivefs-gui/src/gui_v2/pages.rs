@@ -4529,7 +4529,7 @@ impl App {
             ui.label("Mounts, media-set inspection, storage and journal details remain available in the existing technical interface.");
             ui.add_space(8.0);
             ui.strong("Normal pages");
-            if ui.button("Open DAT Management").clicked() {
+            if ui.button("Open DAT Catalogues").clicked() {
                 self.go(Route::Section(Section::Dat));
             }
             if ui.button("Open Organisation").clicked() {

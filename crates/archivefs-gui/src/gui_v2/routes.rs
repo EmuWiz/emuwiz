@@ -109,7 +109,7 @@ impl Section {
             Self::Artwork => "Artwork, Manuals & Extras",
             Self::Sources => "Sources",
             Self::Romm => "RomM Library",
-            Self::Dat => "DAT Management",
+            Self::Dat => "DAT Catalogues",
             Self::Activity => "Activity",
             Self::History => "History",
             Self::Settings => "Settings",
