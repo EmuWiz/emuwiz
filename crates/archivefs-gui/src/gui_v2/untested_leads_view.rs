@@ -68,6 +68,26 @@ pub(super) fn lead_button(lead: &Lead) -> &'static str {
     }
 }
 
+/// Where the card's button goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Destination {
+    /// This game's codes in Cheats & Mods.
+    GameCodes,
+    /// The "Cheat catalogues" tab, where the public list is downloaded.
+    Catalogues,
+    /// Cheats & Mods itself.
+    CheatsAndMods,
+}
+
+/// The place the button for `lead` opens; always matches `lead_button`.
+pub(super) fn lead_destination(lead: &Lead) -> Destination {
+    match lead {
+        Lead::Found { .. } => Destination::GameCodes,
+        Lead::NoList => Destination::Catalogues,
+        Lead::NoMatch | Lead::Unreadable => Destination::CheatsAndMods,
+    }
+}
+
 /// Under Details: how well the list matched this game.
 pub(super) fn lead_details(lead: &Lead) -> String {
     match lead {
@@ -211,8 +231,8 @@ fn archive_for(game: &Game) -> CheatCandidateArchive {
 pub(super) struct UntestedLeads {
     known: HashMap<i64, Lead>,
     asking: HashMap<i64, Receiver<Lead>>,
-    /// The game whose button was pressed, and whether to open at its codes.
-    open_cheats: Option<(i64, bool)>,
+    /// The game whose button was pressed, and where it goes.
+    open_cheats: Option<(i64, Destination)>,
     cache_root: Option<PathBuf>,
 }
 
@@ -223,8 +243,8 @@ impl UntestedLeads {
         self.asking.clear();
     }
 
-    /// The game whose button was pressed and whether the list has its codes, once.
-    pub(super) fn take_open_cheats(&mut self) -> Option<(i64, bool)> {
+    /// The game whose button was pressed and where it goes, once.
+    pub(super) fn take_open_cheats(&mut self) -> Option<(i64, Destination)> {
         self.open_cheats.take()
     }
 
@@ -276,7 +296,7 @@ impl UntestedLeads {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(lead_line(lead));
                         if kit::secondary_button(ui, lead_button(lead)).clicked() {
-                            self.open_cheats = Some((id, matches!(lead, Lead::Found { .. })));
+                            self.open_cheats = Some((id, lead_destination(lead)));
                         }
                     });
                     ui.label(

@@ -103,12 +103,29 @@ fn without_an_installed_list_it_never_claims_the_game_has_codes() {
 }
 
 #[test]
+fn each_button_opens_the_place_its_label_names() {
+    let found = Lead::Found {
+        sets: 2,
+        exact: false,
+        at_least: false,
+    };
+    assert_eq!(lead_destination(&found), Destination::GameCodes);
+    // "Download the list" goes to where the list is downloaded.
+    assert_eq!(lead_button(&Lead::NoList), "Download the list");
+    assert_eq!(lead_destination(&Lead::NoList), Destination::Catalogues);
+    for lead in [Lead::NoMatch, Lead::Unreadable] {
+        assert_eq!(lead_button(&lead), "Open Cheats & Mods");
+        assert_eq!(lead_destination(&lead), Destination::CheatsAndMods);
+    }
+}
+
+#[test]
 fn open_in_cheats_is_handed_over_once() {
     let mut leads = UntestedLeads {
-        open_cheats: Some((7, true)),
+        open_cheats: Some((7, Destination::GameCodes)),
         ..Default::default()
     };
-    assert_eq!(leads.take_open_cheats(), Some((7, true)));
+    assert_eq!(leads.take_open_cheats(), Some((7, Destination::GameCodes)));
     assert_eq!(leads.take_open_cheats(), None);
 }
 

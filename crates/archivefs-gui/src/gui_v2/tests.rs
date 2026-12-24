@@ -245,6 +245,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         romm_library: super::romm_library::RommBrowserState::default(),
         romm_library_job: None,
         reset_page_scroll: false,
+        restore_page_scroll: false,
         reset_all_tools_scroll: false,
         last_screen_size: None,
         scrolled_organisation_view: organisation::OrganisationView::default(),

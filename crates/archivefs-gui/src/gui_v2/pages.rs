@@ -579,7 +579,8 @@ impl App {
             // Going to a page and coming back returns to where the person was
             // (page_memory); only a view change inside one page starts at the top.
             self.reset_page_scroll = false;
-            super::page_memory::apply(ui, &self.router.current, view_changed);
+            let by_back = std::mem::take(&mut self.restore_page_scroll);
+            super::page_memory::apply(ui, &self.router.current, view_changed, by_back);
             if self.simple.all_tools_open() {
                 self.all_tools_page(ui);
                 return;

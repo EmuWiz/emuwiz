@@ -767,6 +767,8 @@ pub(super) struct App {
     romm_library: romm_library::RommBrowserState,
     romm_library_job: Option<u64>,
     reset_page_scroll: bool,
+    /// Set by Back: the next page change returns to where the page was left.
+    restore_page_scroll: bool,
     reset_all_tools_scroll: bool,
     /// Last window size seen, so a resize can ask for a follow-up repaint.
     last_screen_size: Option<egui::Vec2>,
@@ -962,6 +964,7 @@ impl App {
             romm_library: romm_library::RommBrowserState::default(),
             romm_library_job: None,
             reset_page_scroll: false,
+            restore_page_scroll: false,
             reset_all_tools_scroll: false,
             last_screen_size: None,
             scrolled_organisation_view: organisation::OrganisationView::default(),
@@ -2148,6 +2151,7 @@ impl App {
             return;
         }
         self.router.back();
+        self.restore_page_scroll = true;
         self.navigation_changed();
     }
     /// Reads the Cheat Finder session's events (every frame) and gives a
@@ -4249,9 +4253,14 @@ impl eframe::App for App {
         // The Museum's cheat-list card: straight to this game's codes in
         // Cheats & Mods (the route the Cheats Centre's "Find codes" card
         // takes), or to Cheats & Mods itself where the list is downloaded.
-        if let Some((game, has_codes)) = self.cheats_centre.known.take_open_cheats() {
-            self.mods.select_cheats();
-            self.go(if has_codes {
+        if let Some((game, place)) = self.cheats_centre.known.take_open_cheats() {
+            use untested_leads_view::Destination;
+            if place == Destination::Catalogues {
+                self.mods.select_catalogues();
+            } else {
+                self.mods.select_cheats();
+            }
+            self.go(if place == Destination::GameCodes {
                 Route::Task {
                     section: Section::Mods,
                     game,

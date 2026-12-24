@@ -1,5 +1,6 @@
-//! Remembers where the person was on each page, so leaving a page and coming
-//! back (by the sidebar, a link or Back) returns to the same place.
+//! Remembers where the person was on each page, so going Back returns to the
+//! same place. A page opened from another page (a link, a card, the sidebar)
+//! starts at its top.
 //!
 //! The search text, system and other filters already live in the app and
 //! survive navigation; the Library shelf keeps its own scroller. What was lost
@@ -51,9 +52,10 @@ fn scroller_id(ui: &egui::Ui, section: Section) -> egui::Id {
 
 /// Call once a frame, before the page scroller is drawn. When the page has
 /// changed, saves the position of the page just left and puts the new page's
-/// scroller back where it was last time (the top if it is new). `to_top`
-/// forces the top, for a view change inside one page.
-pub(super) fn apply(ui: &egui::Ui, route: &Route, to_top: bool) {
+/// scroller back where it was last time when `by_back` (the person pressed
+/// Back), and at its top otherwise. `to_top` forces the top, for a view change
+/// inside one page.
+pub(super) fn apply(ui: &egui::Ui, route: &Route, to_top: bool, by_back: bool) {
     let key = format!("{route:?}");
     let section = route.section();
     let ctx = ui.ctx().clone();
@@ -65,7 +67,13 @@ pub(super) fn apply(ui: &egui::Ui, route: &Route, to_top: bool) {
             let offset = egui::scroll_area::State::load(&ctx, id).map_or(0.0, |s| s.offset.y);
             memory.remember(left, offset);
         }
-        let target = memory.offsets.get(&key).copied().unwrap_or(0.0);
+        let target = if by_back {
+            memory.offsets.get(&key).copied().unwrap_or(0.0)
+        } else {
+            memory.offsets.remove(&key);
+            memory.order.retain(|k| *k != key);
+            0.0
+        };
         set_offset(ui, section, target);
         memory.last = Some((key, section));
     } else if to_top {
@@ -111,11 +119,11 @@ mod tests {
         let ctx = egui::Context::default();
         let a = Route::Section(Section::Storage);
         let b = Route::Section(Section::Check);
-        let frame = |route: &Route, scroll_to: Option<f32>| {
+        let frame = |route: &Route, scroll_to: Option<f32>, by_back: bool| {
             let mut offset = 0.0;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    apply(ui, route, false);
+                    apply(ui, route, false, by_back);
                     let mut area = egui::ScrollArea::vertical()
                         .id_salt(super::super::simple_shell::page_scroll_salt(
                             route.section(),
@@ -130,11 +138,23 @@ mod tests {
             });
             offset
         };
-        frame(&a, None);
-        assert_eq!(frame(&a, Some(300.0)), 300.0);
-        frame(&a, None);
-        assert_eq!(frame(&b, None), 0.0, "a new page starts at the top");
-        frame(&b, None);
-        assert_eq!(frame(&a, None), 300.0, "the first page is where it was");
+        frame(&a, None, false);
+        assert_eq!(frame(&a, Some(300.0), false), 300.0);
+        frame(&a, None, false);
+        assert_eq!(frame(&b, None, false), 0.0, "a new page starts at the top");
+        frame(&b, None, false);
+        assert_eq!(
+            frame(&a, None, true),
+            300.0,
+            "Back returns to where the page was"
+        );
+        frame(&a, None, true);
+        assert_eq!(frame(&b, None, false), 0.0);
+        frame(&b, None, false);
+        assert_eq!(
+            frame(&a, None, false),
+            0.0,
+            "a page opened from another page starts at its top"
+        );
     }
 }
