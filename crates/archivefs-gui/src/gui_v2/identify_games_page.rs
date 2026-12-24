@@ -8,7 +8,7 @@ use eframe::egui;
 
 use super::App;
 use super::identity_review_page::{CheckSummary, summarize_platform};
-use super::routes::{Route, ToolPage};
+use super::routes::{Route, Section, ToolPage};
 use crate::ui::page_kit::{self, Chip};
 
 /// What this page is for, under its heading.
