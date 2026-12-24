@@ -151,12 +151,14 @@ impl EmulatorInventoryPageState {
         inventory: EmulatorInventory,
         roots: Vec<std::path::PathBuf>,
     ) {
+        // Undo is selected explicitly for an installation, never globally by
+        // whichever random transaction filename happens to sort last. Cleared
+        // BEFORE the read: its answer may bring the review of an update just
+        // finished (`undo_review_wanted`), which must not be wiped after it.
+        self.review_journal = None;
         self.start_records_read(inventory.clone(), roots);
         #[cfg(test)]
         self.wait_for_records();
-        // Undo is selected explicitly for an installation, never globally by
-        // whichever random transaction filename happens to sort last.
-        self.review_journal = None;
         self.inventory = Some(inventory);
         self.error = None;
     }
@@ -260,7 +262,6 @@ impl EmulatorInventoryPageState {
                 self.blue.undo_review_wanted = Some(journal.target_path.clone());
                 self.refresh();
                 self.update_report = None;
-                self.review_journal = None;
             }
             Err(error) => {
                 // A failure may have followed a real change on disk: reload the
