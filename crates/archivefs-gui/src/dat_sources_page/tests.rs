@@ -6609,6 +6609,87 @@ fn rollback_from_the_page_restores_original_files() {
     );
 }
 
+/// The older DAT rename: a file that would take a name an unfinished Undo
+/// needs is blocked in the plan and held back at Apply; the others are
+/// renamed, and that Undo still goes through.
+#[test]
+fn the_older_rename_holds_a_file_on_a_name_an_unfinished_undo_needs() {
+    let (_fixture, roms, mut page) = page_with_apply_plan(2);
+    approve_all(&mut page);
+    let confirm = |page: &mut DatSourcesPageState| {
+        page.apply(DatSourcesPageAction::BeginApplyReview);
+        page.apply(DatSourcesPageAction::ConfirmApply {
+            typed: String::new(),
+        });
+        run_to_completion(page);
+    };
+    confirm(&mut page);
+    let id = page
+        .view()
+        .rename_apply
+        .outcome
+        .as_ref()
+        .unwrap()
+        .transaction_id
+        .clone();
+    // One renamed file is away while it is undone.
+    let renamed = roms.join("Game 0 (Europe).bin");
+    let away = roms.join("away");
+    std::fs::rename(&renamed, &away).unwrap();
+    page.apply(DatSourcesPageAction::RollbackTransaction { id: id.clone() });
+    run_to_completion(&mut page);
+    let journal = page.transaction_dir.clone();
+    let needed = roms.join("game0.bin");
+    let loose = roms.join("loose.bin");
+    assert!(
+        ReservedNames::read(&journal)
+            .unwrap()
+            .conflict(&loose, &needed)
+            .is_some(),
+        "the Undo has to be unfinished"
+    );
+
+    // Two other files; one would take the name that Undo needs.
+    let other = roms.join("other.bin");
+    std::fs::write(&loose, b"loose").unwrap();
+    std::fs::write(&other, b"other").unwrap();
+    let mut plan = page.rename_plan.clone().unwrap();
+    plan.proposals = vec![
+        plan_proposal(
+            loose.to_str().unwrap(),
+            "loose.bin",
+            Some("game0.bin"),
+            ProposalState::Suggested,
+        ),
+        plan_proposal(
+            other.to_str().unwrap(),
+            "other.bin",
+            Some("Fine.bin"),
+            ProposalState::Suggested,
+        ),
+    ];
+    let mut shown = plan.clone();
+    rename_guard::block_reserved_proposals(&mut shown, &journal);
+    assert_eq!(shown.proposals[0].state, ProposalState::Blocked);
+    assert!(shown.proposals[0].blockers[0].contains("finish that Undo first"));
+    assert_eq!(shown.proposals[1].state, ProposalState::Suggested);
+
+    // An older plan, applied now.
+    page.rename_plan = Some(plan);
+    approve_all(&mut page);
+    confirm(&mut page);
+    let view = page.view();
+    let outcome = view.rename_apply.outcome.as_ref().unwrap();
+    assert_eq!((outcome.applied, outcome.failed), (1, 0));
+    assert!(loose.exists() && !needed.exists());
+    assert!(!other.exists() && roms.join("Fine.bin").exists());
+
+    std::fs::rename(&away, &renamed).unwrap();
+    page.apply(DatSourcesPageAction::RollbackTransaction { id });
+    run_to_completion(&mut page);
+    assert!(needed.exists() && loose.exists());
+}
+
 #[test]
 fn chd_recovery_undo_after_restart_keeps_output_and_partial_source_state() {
     use archivefs_core::repair::{

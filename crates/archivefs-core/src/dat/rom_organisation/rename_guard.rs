@@ -687,6 +687,37 @@ pub fn block_reserved_names(
     Ok(reserved.damaged_notice())
 }
 
+/// As [`block_reserved_names`], for a plan of the older DAT rename page.
+/// History that cannot be reached blocks every row with that reason.
+pub fn block_reserved_proposals(
+    plan: &mut crate::dat::rename_plan::RenamePlan,
+    journal_dir: &Path,
+) {
+    use crate::dat::rename_plan::{ProposalState, RenamePlanCounts};
+    let reserved = super::game_rename::ReservedNames::read(journal_dir);
+    for proposal in &mut plan.proposals {
+        let Some(name) = proposal.proposed_basename.as_deref() else {
+            continue;
+        };
+        if !proposal.actionable {
+            continue;
+        }
+        let why = match &reserved {
+            Ok(names) => names.conflict(
+                &proposal.source_path,
+                &proposal.source_path.with_file_name(name),
+            ),
+            Err(why) => Some(why.clone()),
+        };
+        if let Some(why) = why {
+            proposal.state = ProposalState::Blocked;
+            proposal.actionable = false;
+            proposal.blockers.push(why);
+        }
+    }
+    plan.counts = RenamePlanCounts::from_proposals(&plan.proposals);
+}
+
 /// At Apply, directly before the writes: the games (by
 /// [`game_key_of`](super::game_rename::game_key_of)) whose file or save
 /// would take a name an unfinished Undo still needs, each with the reason.

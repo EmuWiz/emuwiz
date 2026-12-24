@@ -76,6 +76,7 @@ use archivefs_core::dat::rename_plan::{
     PortabilityAssessment, PortabilityTarget, ProposalState, RenamePlan, RenamePlanContext,
     ReviewDecision, assess_component, build_rename_plan,
 };
+use archivefs_core::dat::rom_organisation::{game_rename::ReservedNames, rename_guard};
 use archivefs_core::dat::sources::audit_run::{
     CombinedDatAuditRequest, CombinedDatAuditSource, DatAuditOutcome, DatAuditProgress,
     DatAuditRequest, run_combined_dat_audit_with_targets, run_dat_audit_with_targets,
@@ -5892,6 +5893,21 @@ impl DatSourcesPageState {
         let apply_sender = sender.clone();
 
         std::thread::spawn(move || {
+            // Read fresh, directly before the writes: a game that would take
+            // a name an unfinished Undo still needs is held back.
+            let held = ReservedNames::read(&journal_dir).and_then(|reserved| {
+                rename_guard::games_on_reserved_names(&transaction.entries, &reserved)
+            });
+            let held = match held {
+                Ok(held) => held,
+                Err(why) => {
+                    let _ = apply_sender.send(ApplyJobMessage::Failed(why));
+                    return;
+                }
+            };
+            let _hold_back = archivefs_core::dat::rename_apply::executor::HoldBack::enter(
+                rename_guard::reserved_names_gate(held, None),
+            );
             let result = apply_transaction(&mut ApplyExecution {
                 transaction: &mut transaction,
                 approved_paths: approved,
@@ -8460,6 +8476,7 @@ impl DatSourcesPageState {
         let worker_cancel = cancel.clone();
         let trusted = self.trusted.clone();
         let database_path = self.database_path.clone();
+        let history = self.transaction_dir.clone();
         std::thread::spawn(move || {
             let report_sender = sender.clone();
             let targets = audit_targets_for(
@@ -8516,7 +8533,10 @@ impl DatSourcesPageState {
                         &worker_cancel,
                     )
                     .ok()
-                    .map(Box::new);
+                    .map(|mut plan| {
+                        rename_guard::block_reserved_proposals(&mut plan, &history);
+                        Box::new(plan)
+                    });
                     sender.send(JobMessage::Audited {
                         generation,
                         outcome: Box::new(outcome),
@@ -8605,6 +8625,7 @@ impl DatSourcesPageState {
             limits: self.limits,
         };
 
+        let history = self.transaction_dir.clone();
         std::thread::spawn(move || {
             let report_sender = sender.clone();
             let outcome = run_combined_dat_audit_with_targets(
@@ -8640,7 +8661,10 @@ impl DatSourcesPageState {
                         &worker_cancel,
                     )
                     .ok()
-                    .map(Box::new);
+                    .map(|mut plan| {
+                        rename_guard::block_reserved_proposals(&mut plan, &history);
+                        Box::new(plan)
+                    });
                     sender.send(JobMessage::Audited {
                         generation,
                         outcome: Box::new(outcome),
