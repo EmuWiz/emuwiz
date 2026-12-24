@@ -250,7 +250,7 @@ pub fn list_folder(folder: &Path) -> Looked<std::io::Result<Vec<(PathBuf, bool)>
                     let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
                     (entry.path(), is_folder)
                 })
-                .collect()
+                .collect::<Vec<(PathBuf, bool)>>()
         })
     });
     match &listed {
@@ -433,19 +433,17 @@ impl PathGate {
     /// where it really is) when that mount is not the system's own and is
     /// no longer in the mount table.
     fn gone_mount(&self, path: &Path) -> Option<PathBuf> {
-        let remembered = self
-            .remembered
-            .lock()
-            .unwrap_or_else(|held| held.into_inner());
-        let mount = remembered.get(path).cloned().or_else(|| {
-            drop(remembered);
-            let real = self.real_spelling(path);
+        let remembered_as = |folder: &Path| {
             self.remembered
                 .lock()
                 .unwrap_or_else(|held| held.into_inner())
-                .get(&real)
+                .get(folder)
                 .cloned()
-        })?;
+        };
+        let mount = match remembered_as(path) {
+            Some(mount) => mount,
+            None => remembered_as(&self.real_spelling(path))?,
+        };
         (mount != Path::new("/") && !self.points.contains(&mount)).then_some(mount)
     }
 
