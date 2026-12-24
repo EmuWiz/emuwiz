@@ -633,7 +633,7 @@ impl RetroArchSaveLocations {
     ) -> Self {
         // The drives are read after the folders were looked at, so a drive
         // an automount brought in by that look counts as mounted.
-        Self::discover_then(environment, |prober| SaveDriveView::read(prober))
+        Self::discover_then(environment, SaveDriveView::read)
     }
 
     /// [`Self::discover_in`] with a given view of the drives (tests use a
@@ -689,7 +689,7 @@ impl RetroArchSaveLocations {
             first_save_beside: first_save_lands_beside(&report),
             ..Self::default()
         };
-        let mut away_at = |locations: &mut Self, folder: PathBuf, setting: String| {
+        let away_at = |locations: &mut Self, folder: PathBuf, setting: String| {
             if !locations
                 .unavailable
                 .iter()
