@@ -3558,7 +3558,7 @@ mod saves {
             assert!(!summarise(&plans).retroarch_unsure, "RetroArch closed");
         });
         // Closed at the preview, opened during Apply: said in the result.
-        let scene = scene();
+        let scene = self::scene();
         std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
         let (mut plans, _) = with_result(RetroArchSaveLocations::default(), || scene.preview());
         prepare(&mut plans[0], &scene.lib.db).unwrap();
