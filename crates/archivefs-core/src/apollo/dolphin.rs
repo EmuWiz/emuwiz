@@ -26,7 +26,7 @@
 //! post-processing) have not been read for this version.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::presets::VisualPreset;
 use super::store::{
@@ -212,6 +212,91 @@ pub fn game_file_note(shadowed: &[&str]) -> Option<String> {
     ))
 }
 
+const METAINFO_NAMES: &[&str] = &[
+    "org.DolphinEmu.dolphin-emu.metainfo.xml",
+    "org.DolphinEmu.dolphin-emu.appdata.xml",
+];
+
+/// The newest release the package's own description names, e.g.
+/// `<release version="2509" ...>`. Text only; nothing is run.
+#[must_use]
+pub fn metainfo_version(xml: &str) -> Option<String> {
+    let at = xml.find("<release ")?;
+    let tag = &xml[at..xml[at..].find('>').map(|i| at + i)?];
+    let from = tag.find("version=\"")? + "version=\"".len();
+    let value = &tag[from..];
+    let value = &value[..value.find('"')?];
+    (parse_version(value).is_some()).then(|| value.to_string())
+}
+
+/// Where this installation's package description lives. A Flatpak keeps it in
+/// its own files; a native program only counts when it is the distribution's
+/// (under `/usr`), because a self-built Dolphin elsewhere would not match it.
+#[must_use]
+pub fn metainfo_candidates(flatpak: bool, executable: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = Vec::new();
+    if flatpak {
+        let app = "org.DolphinEmu.dolphin-emu";
+        let active = format!("{app}/current/active/files/share");
+        folders.push(Path::new("/var/lib/flatpak/app").join(&active));
+        if let Some(home) = home {
+            folders.push(home.join(".local/share/flatpak/app").join(&active));
+        }
+    } else if executable.starts_with("/usr") {
+        folders.push(PathBuf::from("/usr/share"));
+    }
+    folders
+        .into_iter()
+        .flat_map(|f| {
+            ["metainfo", "appdata"].into_iter().flat_map(move |sub| {
+                METAINFO_NAMES
+                    .iter()
+                    .map(move |name| f.join(sub).join(name))
+            })
+        })
+        .collect()
+}
+
+/// The installed version text from the package description, if any.
+#[must_use]
+pub fn installed_version_text(
+    flatpak: bool,
+    executable: &Path,
+    home: Option<&Path>,
+) -> Option<String> {
+    metainfo_candidates(flatpak, executable, home)
+        .into_iter()
+        .find_map(|path| {
+            let text = std::fs::read_to_string(path).ok()?;
+            metainfo_version(&text)
+        })
+}
+
+/// Where the player's own per-game settings live for the installation kind.
+#[must_use]
+pub fn game_settings_folder(flatpak: bool, home: &Path) -> PathBuf {
+    if flatpak {
+        home.join(".var/app/org.DolphinEmu.dolphin-emu/data/dolphin-emu/GameSettings")
+    } else {
+        home.join(".local/share/dolphin-emu/GameSettings")
+    }
+}
+
+/// The text of the game's own file when its id is a plain id and the file
+/// exists (the folder from [`game_settings_folder`]).
+#[must_use]
+pub fn read_game_file(folder: &Path, game_id: &str) -> Option<String> {
+    let plain = !game_id.is_empty() && game_id.bytes().all(|b| b.is_ascii_alphanumeric());
+    plain
+        .then(|| std::fs::read_to_string(folder.join(format!("{game_id}.ini"))).ok())
+        .flatten()
+}
+
+/// Said with every Dolphin style: what changes in Dolphin during a styled game
+/// last. Read in Dolphin's source (2503): a value held by the command line is
+/// changed for the running session only; every other setting is saved as usual.
+pub const SESSION_NOTICE: &str = "Changes to these two settings (internal resolution and anti-aliasing) made in Dolphin during the game last only for that session. Everything else you change in Dolphin is saved as usual, and the style itself is never saved into Dolphin's settings.";
+
 /// What was added to a launch, for the log and the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedDolphinStyle {
@@ -383,6 +468,30 @@ mod tests {
             "{note}"
         );
         assert!(game_file_note(&[]).is_none());
+    }
+
+    #[test]
+    fn the_version_comes_from_the_package_description_only() {
+        let xml = "<component><releases><release version=\"2509-1\" date=\"2025-09-01\"/><release version=\"2503\"/></releases></component>";
+        assert_eq!(metainfo_version(xml).as_deref(), Some("2509-1"));
+        assert!(metainfo_version("<release version=\"5.0-21088\"/>").is_none());
+        assert!(metainfo_version("no release here").is_none());
+        let native = metainfo_candidates(false, Path::new("/usr/bin/dolphin-emu"), None);
+        assert!(native.iter().all(|p| p.starts_with("/usr/share")));
+        assert!(
+            metainfo_candidates(false, Path::new("/home/user/dolphin/dolphin-emu"), None)
+                .is_empty()
+        );
+        let flatpak = metainfo_candidates(
+            true,
+            Path::new("/usr/bin/flatpak"),
+            Some(Path::new("/home/user")),
+        );
+        assert!(
+            flatpak
+                .iter()
+                .any(|p| p.starts_with("/home/user/.local/share/flatpak/app"))
+        );
     }
 
     #[test]

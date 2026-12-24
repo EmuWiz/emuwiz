@@ -446,11 +446,26 @@ fn add_picture_style(
     command: &mut DolphinCommand,
     profile: &crate::patch_manager::DolphinLocalProfile,
 ) {
-    let version = profile
+    let flatpak = matches!(
+        command.selection.installation,
+        crate::launch::installation::LaunchInstallation::Flatpak { .. }
+    );
+    let probed = profile
         .executable_candidates
         .iter()
         .find(|candidate| candidate.path == command.executable)
-        .and_then(|candidate| candidate.version.as_deref());
+        .and_then(|candidate| candidate.version.clone());
+    // No Dolphin is run for its version: the package description is read.
+    let described = || {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        crate::apollo::dolphin::installed_version_text(
+            flatpak,
+            &command.executable,
+            home.as_deref(),
+        )
+    };
+    let version = probed.or_else(described);
+    let version = version.as_deref();
     // Only the game's own file by its verified id; an unreadable one is
     // treated as absent (the note is informational).
     let id_is_plain = !command.selection.game_id.is_empty()
