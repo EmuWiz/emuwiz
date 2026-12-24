@@ -2556,6 +2556,15 @@ fn upgrade_library_database_with_migrations(
              (schema {to_version}). Nothing was changed."
         )));
     }
+    if from_version == 0 {
+        // Every EmuWiz library has a version. A file without one is empty (a
+        // scan makes the library) or somebody else's: it is never migrated.
+        return Err(ArchiveFsError::Database(format!(
+            "The library database at {} is unversioned (schema 0), so it is not an older EmuWiz \
+             library. Refusing to upgrade it. Nothing was changed.",
+            path.display()
+        )));
+    }
     let applied_versions = pending_migration_versions(migrations, from_version);
     if applied_versions.is_empty() {
         return Err(ArchiveFsError::Database(format!(
@@ -3738,10 +3747,20 @@ fn apply_migrations(connection: &mut Connection, migrations: &[Migration]) -> Re
 /// yet or the finished one, never a step between that looks like an older
 /// library. An interrupted creation leaves the file empty, to be made again.
 fn create_schema(connection: &mut Connection, migrations: &[Migration]) -> Result<()> {
-    verify_migration_lineage(connection, migrations)?;
-    let whole = connection.transaction().map_err(|error| {
-        ArchiveFsError::Database(format!("failed to start creating the library: {error}"))
-    })?;
+    let whole = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| {
+            ArchiveFsError::Database(format!("failed to start creating the library: {error}"))
+        })?;
+    // Decided with the write lock held, not from an earlier look: nothing is
+    // ever made over content that is already there.
+    if schema_version(&whole)? != 0 || !is_empty_database(&whole)? {
+        return Err(ArchiveFsError::Database(
+            "the library database got content while it was being created; refusing to change it. \
+             Nothing was changed."
+                .into(),
+        ));
+    }
     for migration in migrations {
         run_migration(&whole, migration)?;
     }

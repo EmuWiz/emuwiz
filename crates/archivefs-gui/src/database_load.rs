@@ -248,7 +248,12 @@ pub(crate) fn load_database_snapshot_at(
         // The normal no-scan load below never reaches this branch.
         let upgrade = if database_path.is_file() {
             let health = check_database_health(database_path);
-            if health.migrations_current || health.never_set_up() {
+            // A file without a version is no older library: nothing to back up
+            // or upgrade. This look only leaves the upgrade out. Under the
+            // creation lock `open_or_create` makes the library if the file is
+            // still empty, and refuses a file with any content.
+            let unversioned = health.never_set_up() || health.schema_version == Some(0);
+            if health.migrations_current || unversioned {
                 None
             } else {
                 // Older backups are moved aside, never deleted, so a full

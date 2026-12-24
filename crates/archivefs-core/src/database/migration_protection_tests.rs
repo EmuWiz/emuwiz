@@ -363,6 +363,25 @@ fn a_library_is_made_in_one_step_and_a_cut_off_one_is_not_an_older_library() {
     assert!(health.migrations_current && !health.never_set_up());
 }
 
+/// The creation looks again with the write lock held: content that arrived
+/// after the last look is never written over.
+#[test]
+fn a_library_is_never_made_over_content_that_arrived_meanwhile() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("library.sqlite3");
+    let mut creator = open_connection(&path).unwrap();
+    assert_eq!(schema_version(&creator).unwrap(), 0);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE theirs (id INTEGER); INSERT INTO theirs VALUES (7);")
+        .unwrap();
+    let before = fs::read(&path).unwrap();
+    let error = super::create_schema(&mut creator, MIGRATIONS).unwrap_err();
+    assert!(error.to_string().contains("got content"), "{error}");
+    drop(creator);
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
 /// A library that really is older keeps its answer, and is not waited for.
 #[test]
 fn a_page_still_says_that_an_older_library_needs_the_upgrade() {
