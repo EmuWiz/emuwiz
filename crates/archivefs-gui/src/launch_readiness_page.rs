@@ -2550,6 +2550,16 @@ impl StandaloneLaunchState {
     fn start(&mut self, request: StandaloneLaunchRequest) {
         self.vice_trainers.cancel_approval();
         let (path, adapter) = request.key();
+        // Whichever page's button this was: a disk that is being moved or
+        // brought back is not given to an emulator.
+        if request.plays_kept_disk() && !self.is_active() && self.kept_disk.is_acting() {
+            self.tracked = Some((
+                path,
+                adapter,
+                StandaloneLaunchStage::Failed(kept_disk::PLAY_REFUSED.into()),
+            ));
+            return;
+        }
         let promise = media_checks::promise(&path);
         if let Some(receiver) = scummvm_profile::start_with_profile(self, &request) {
             self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
@@ -2799,6 +2809,18 @@ pub(crate) enum StandaloneLaunchRequest {
 }
 
 impl StandaloneLaunchRequest {
+    /// Whether the game is played from the saved disk of [`kept_disk`].
+    fn plays_kept_disk(&self) -> bool {
+        match self {
+            Self::Beebjit(_) => true,
+            #[cfg(target_os = "linux")]
+            Self::Atari800(_) | Self::AmiberryAdf(_) => true,
+            #[cfg(target_os = "linux")]
+            Self::Caprice32(r) => caprice32::is_disk(&r.key().0),
+            _ => false,
+        }
+    }
+
     fn adapter_name(&self) -> &'static str {
         match self {
             #[cfg(target_os = "linux")]
@@ -8420,6 +8442,10 @@ pub(crate) fn show_standalone_launch_action(
     #[cfg(target_os = "linux")]
     if let StandaloneLaunchRequest::AmiberryAdf(adf) = &request {
         kept_disk::show(ui, state, &adf.reviewed.request.selected_content, None);
+    }
+    if request.plays_kept_disk() && !state.is_active() && state.kept_disk.is_acting() {
+        ui.label(kept_disk::PLAY_WAITS);
+        return;
     }
     if same {
         // Cemu's owned lifecycle is rendered independently of readiness, so

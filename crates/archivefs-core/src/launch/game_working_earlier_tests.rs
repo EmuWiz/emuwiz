@@ -208,6 +208,32 @@ fn use_this_one_again_brings_back_the_exact_bytes_and_deletes_nothing() {
     assert_eq!(fs::read(&game.row).unwrap(), [0x62; 4096]);
 }
 
+/// A copy that reports success and is not the recorded disk: one byte is
+/// wrong, or the end is missing.
+#[test]
+fn a_copy_that_did_not_arrive_whole_is_never_used() {
+    let _serial = staging_serial();
+    let game = game(&[0x64; 4096]);
+    let kept = game.played(b"first playthrough");
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    game.played(b"second playthrough");
+    let before = everything(&game.data);
+
+    for arrived in [&b"first plaything!!"[..], b"first play"] {
+        let refused = use_again_copying(&game.root, &aside.entry, &NoEmulator, &|_, to| {
+            fs::write(to, arrived)?;
+            Ok(arrived.len() as u64)
+        })
+        .unwrap_err();
+        assert!(refused.contains("Nothing was changed"), "{refused}");
+        // The current disk is where it was and nothing is left over.
+        assert_eq!(everything(&game.data), before);
+        assert_eq!(earlier(&game.root, &aside.record.key).len(), 1);
+    }
+    use_again(&game.root, &aside.entry, &NoEmulator).unwrap();
+    assert_eq!(fs::read(&game.keep().handed).unwrap(), b"first playthrough");
+}
+
 #[test]
 fn nothing_is_moved_while_the_saved_disk_is_open_for_writing() {
     let _serial = staging_serial();

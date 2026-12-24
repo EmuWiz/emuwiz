@@ -725,22 +725,66 @@ impl GameOverlay {
     }
 }
 
-/// The bytes in the files under `folder` (names and sizes only). A folder that
-/// cannot be read counts for nothing, so there may be more.
+/// The space the files under a folder use, as far as it could be counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counted {
+    pub bytes: u64,
+    /// Everything was looked at. When not, there may be more.
+    pub whole: bool,
+}
+
+impl Counted {
+    #[must_use]
+    pub fn exact(bytes: u64) -> Self {
+        Self { bytes, whole: true }
+    }
+
+    /// Whether anything can be said about the size.
+    #[must_use]
+    pub fn is_known(self) -> bool {
+        self.whole || self.bytes > 0
+    }
+
+    /// "1.2 GB", "at least 1.2 GB", or "size not known".
+    #[must_use]
+    pub fn words(self) -> String {
+        if self.whole {
+            super::dosbox_folder_copy::size_words(self.bytes)
+        } else {
+            least_left(self.bytes).unwrap_or_else(|| "size not known".to_owned())
+        }
+    }
+}
+
+/// Counts the files under `folder` (names and sizes only).
 #[must_use]
-pub fn bytes_in(folder: &Path) -> u64 {
-    let mut total = 0u64;
+pub fn count(folder: &Path) -> Counted {
+    let mut counted = Counted::exact(0);
     let mut pending = vec![folder.to_path_buf()];
     while let Some(next) = pending.pop() {
-        for entry in std::fs::read_dir(&next).into_iter().flatten().flatten() {
-            match std::fs::symlink_metadata(entry.path()) {
-                Ok(about) if about.is_dir() => pending.push(entry.path()),
-                Ok(about) if about.is_file() => total = total.saturating_add(about.len()),
-                _ => {}
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            counted.whole = false;
+            continue;
+        };
+        for entry in entries {
+            match entry.and_then(|entry| Ok((entry.path(), entry.metadata()?))) {
+                Ok((path, about)) if about.is_dir() => pending.push(path),
+                Ok((_, about)) if about.is_file() => {
+                    counted.bytes = counted.bytes.saturating_add(about.len());
+                }
+                Ok(_) => {}
+                Err(_) => counted.whole = false,
             }
         }
     }
-    total
+    counted
+}
+
+/// The bytes in the files under `folder`. A folder that cannot be read counts
+/// for nothing, so there may be more: see [`count`].
+#[must_use]
+pub fn bytes_in(folder: &Path) -> u64 {
+    count(folder).bytes
 }
 
 /// How much is left of a removal that did not end, for a sentence: a folder
