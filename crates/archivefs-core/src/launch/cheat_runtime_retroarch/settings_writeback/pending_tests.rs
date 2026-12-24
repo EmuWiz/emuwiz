@@ -797,3 +797,45 @@ fn a_refused_write_is_said_in_plain_words_with_the_error_kept_for_details() {
     assert!(!item.words().contains("os error"));
     assert!(item.technical().contains("os error 13"));
 }
+
+/// A journal as the version before this one wrote it (a short file, state
+/// Waiting) is finished at the next start under the new rule: the setting
+/// RetroArch added is kept, once.
+#[test]
+fn an_older_waiting_entry_for_a_short_file_is_finished_with_the_added_setting() {
+    let d = tempfile::tempdir().unwrap();
+    let l = launch(d.path(), "s", 10, (gone_pid(), None));
+    let copy = l.root.join("profile/retroarch.cfg");
+    let mut text = fs::read_to_string(&copy).unwrap();
+    text.push_str("fps_show = \"true\"\nnetplay_nickname = \"\"\n");
+    fs::write(&copy, text).unwrap();
+    let done = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
+    assert_eq!(done[0].state, WaitingState::Saved);
+    let now = fs::read_to_string(&l.real).unwrap();
+    assert!(now.ends_with("fps_show = \"true\"\n"), "{now}");
+    assert!(!now.contains("netplay_nickname"));
+    // Again: nothing more.
+    assert!(resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed).is_empty());
+}
+
+/// A file with an include: nothing is added, the journal says so (its own
+/// state, which survives a restart), and the words are not "nothing changed".
+#[test]
+fn a_file_with_an_include_is_said_so_after_a_restart() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("retroarch.cfg"),
+        format!("#include \"more.cfg\"\n{REAL}"),
+    )
+    .unwrap();
+    let l = launch(d.path(), "i", 10, (gone_pid(), None));
+    let copy = l.root.join("profile/retroarch.cfg");
+    let mut text = fs::read_to_string(&copy).unwrap();
+    text.push_str("fps_show = \"true\"\n");
+    fs::write(&copy, text).unwrap();
+    let done = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
+    assert_eq!(done[0].state, WaitingState::NotAdded);
+    assert!(done[0].words().contains("#include"), "{}", done[0].words());
+    assert!(!fs::read_to_string(&l.real).unwrap().contains("fps_show"));
+    assert_eq!(state(&l).state, WaitingState::NotAdded);
+}

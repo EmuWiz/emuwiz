@@ -55,6 +55,11 @@ pub enum WaitingState {
     KeptAside,
     /// The copy RetroArch saved is gone: there is nothing left to save.
     CopyGone,
+    /// Nothing was saved, and settings were left out because the person's
+    /// file reads another file (`#include`). An EmuWiz from before this
+    /// state cannot read such a journal (it is invalid to it) and, failing
+    /// closed, leaves that launch folder as it is.
+    NotAdded,
 }
 
 /// The settings part of a launch's journal. Never a settings value.
@@ -368,6 +373,14 @@ fn state_of(outcome: &Writeback) -> (WaitingState, Option<String>, Option<PathBu
         Writeback::Saved { .. } => (WaitingState::Saved, None, None),
         Writeback::KeptAside { file, .. } => (WaitingState::KeptAside, None, Some(file.clone())),
         Writeback::NotSaved(why) => (WaitingState::Waiting, Some(why.clone()), None),
+        Writeback::Partly {
+            done,
+            include_held_back,
+            ..
+        } => match **done {
+            Writeback::NothingChanged if *include_held_back => (WaitingState::NotAdded, None, None),
+            _ => state_of(done),
+        },
     }
 }
 
@@ -467,6 +480,11 @@ impl WaitingItem {
                  for you to choose on Home.",
                 self.game
             ),
+            WaitingState::NotAdded => format!(
+                "Your RetroArch settings file reads another file (#include), so settings from \
+                 {} that it does not list itself were not added to it.",
+                self.game
+            ),
             WaitingState::CopyGone => format!(
                 "Settings from {} could not be saved: the copy RetroArch saved them in is no \
                  longer there. Your own RetroArch settings were not changed.",
@@ -483,7 +501,7 @@ impl WaitingItem {
 pub fn clear_settled_launch(approved_roots: &[PathBuf], item: &WaitingItem) -> bool {
     if !matches!(
         item.state,
-        WaitingState::Saved | WaitingState::NothingChanged
+        WaitingState::Saved | WaitingState::NothingChanged | WaitingState::NotAdded
     ) {
         return false;
     }

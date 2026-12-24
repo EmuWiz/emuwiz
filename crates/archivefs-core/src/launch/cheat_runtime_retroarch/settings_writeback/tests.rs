@@ -400,9 +400,8 @@ fn a_complete_file_and_an_unchanged_play_is_nothing_changed() {
     assert_eq!(write_back(&c.w), Writeback::NothingChanged);
 }
 
-/// Excluded settings are never added: the launch's own, the ones naming the
-/// launch's folder (also as `~/`), account fields, and values that cannot be
-/// written as one quoted line.
+/// Excluded settings are never added: the launch's own and the ones naming
+/// the launch's folder (also as `~/`).
 #[test]
 fn excluded_settings_are_never_added_to_a_short_file() {
     let c = case();
@@ -412,9 +411,6 @@ fn excluded_settings_are_never_added_to_a_short_file() {
         &[
             ("screenshot_directory", &format!("{root}/shots")),
             ("log_dir", &format!("{root}/logs")),
-            ("cheevos_password", "hunter2"),
-            ("cheevos_token", "abc"),
-            ("netplay_password", "pw"),
             ("stdin_cmd_enable", "true"),
             ("libretro_directory", "/x"),
             ("fps_show", "true"),
@@ -426,17 +422,9 @@ fn excluded_settings_are_never_added_to_a_short_file() {
     };
     assert_eq!(keys, &["fps_show"]);
     let now = fs::read_to_string(&c.w.real).unwrap();
-    for never in [
-        "hunter2",
-        "abc",
-        "pw",
-        &root,
-        "stdin_cmd_enable",
-        "libretro_directory",
-    ] {
+    for never in [&root, "stdin_cmd_enable", "libretro_directory"] {
         assert!(!now.contains(never), "{never} reached the file: {now}");
     }
-    assert!(!r.words().contains("hunter2"));
 }
 
 /// A file that pulls in another one may have the setting there: nothing is
@@ -452,11 +440,27 @@ fn a_file_with_an_include_gets_no_added_settings() {
     };
     played(&c, &[("fps_show", "true"), ("video_fullscreen", "true")]);
     let r = write_back(&w);
-    let Writeback::Saved { keys, .. } = &r else {
+    let Writeback::Partly {
+        done,
+        include_held_back,
+        ..
+    } = &r
+    else {
         panic!("{r:?}");
     };
-    assert_eq!(keys, &["video_fullscreen"]);
+    assert!(*include_held_back);
+    assert!(matches!(&**done, Writeback::Saved { keys, .. } if keys == &["video_fullscreen"]));
     assert!(!fs::read_to_string(&w.real).unwrap().contains("fps_show"));
+    assert!(r.words().contains("#include"), "{}", r.words());
+    // Nothing else changed: not "nothing changed" either.
+    played(&c, &[("fps_show", "true")]);
+    fs::write(&w.real, &real).unwrap();
+    let r = write_back(&w);
+    assert!(
+        matches!(&r, Writeback::Partly { done, .. } if **done == Writeback::NothingChanged),
+        "{r:?}"
+    );
+    assert!(!r.words().contains("No RetroArch settings were changed"));
 }
 
 /// A setting the file got meanwhile (by hand or from RetroArch elsewhere)
@@ -495,5 +499,77 @@ fn a_long_list_of_saved_settings_is_counted_not_listed() {
     assert!(
         said.contains("and 34 more") && !said.contains("setting_20"),
         "{said}"
+    );
+}
+
+/// RetroArch writes many settings with no value: nothing to add, and a play
+/// that changed nothing is still "nothing changed" with them in the copy.
+#[test]
+fn settings_without_a_value_are_nothing_to_add() {
+    let c = case();
+    played(
+        &c,
+        &[
+            ("netplay_nickname", ""),
+            ("cheevos_enable", ""),
+            ("menu_driver", ""),
+        ],
+    );
+    assert!(unchanged_since_launch(&c.w));
+    assert_eq!(write_back(&c.w), Writeback::NothingChanged);
+    assert_eq!(fs::read_to_string(&c.w.real).unwrap(), REAL);
+    // After a first save, the same copy again is nothing changed.
+    played(&c, &[("fps_show", "true"), ("netplay_nickname", "")]);
+    assert!(matches!(write_back(&c.w), Writeback::Saved { .. }));
+    let saved = fs::read_to_string(&c.w.real).unwrap();
+    let w = SettingsWriteback {
+        launched: saved.clone(),
+        real_sha256: sha256(saved.as_bytes()),
+        ..c.w.clone()
+    };
+    assert!(unchanged_since_launch(&w));
+}
+
+/// A sign-in typed during play is saved like any other setting, and its value
+/// is never said; a newer one in the file stays and is never kept aside.
+#[test]
+fn an_account_setting_is_saved_without_its_value_and_never_kept_aside() {
+    let c = case();
+    played(&c, &[("cheevos_token", "tok-from-play")]);
+    let r = write_back(&c.w);
+    assert!(matches!(&r, Writeback::Saved { keys, .. } if keys == &["cheevos_token"]));
+    assert!(
+        fs::read_to_string(&c.w.real)
+            .unwrap()
+            .contains("tok-from-play")
+    );
+    assert!(!r.words().contains("tok-from-play"));
+    // Another session typed a different one meanwhile.
+    let c = case();
+    played(
+        &c,
+        &[("cheevos_token", "tok-from-play"), ("fps_show", "true")],
+    );
+    fs::write(&c.w.real, format!("{REAL}cheevos_token = \"tok-newer\"\n")).unwrap();
+    let r = write_back(&c.w);
+    let Writeback::Partly {
+        done,
+        newer_account,
+        ..
+    } = &r
+    else {
+        panic!("{r:?}");
+    };
+    assert!(matches!(&**done, Writeback::Saved { keys, .. } if keys == &["fps_show"]));
+    assert_eq!(newer_account, &["cheevos_token"]);
+    let now = fs::read_to_string(&c.w.real).unwrap();
+    assert!(
+        now.contains("tok-newer") && !now.contains("tok-from-play"),
+        "{now}"
+    );
+    assert!(!r.words().contains("tok-"), "{}", r.words());
+    assert!(
+        !c.w.kept_dir.exists() || fs::read_dir(&c.w.kept_dir).unwrap().count() == 0,
+        "no value is kept aside"
     );
 }

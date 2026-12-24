@@ -116,6 +116,37 @@ pub enum Writeback {
     },
     /// Not written, and why (in words).
     NotSaved(String),
+    /// `done` as usual, and some settings were not kept (names only):
+    /// settings a file with `#include` does not list itself were not added,
+    /// and a newer value of an account setting stayed (its value is never
+    /// kept aside).
+    Partly {
+        done: Box<Writeback>,
+        include_held_back: bool,
+        newer_account: Vec<String>,
+    },
+}
+
+/// What a pass leaves out, besides what it saved or kept.
+#[derive(Default)]
+struct LeftOut {
+    include_held_back: bool,
+    newer_account: Vec<String>,
+}
+
+impl LeftOut {
+    fn wrap(self, done: Writeback) -> Writeback {
+        if (!self.include_held_back && self.newer_account.is_empty())
+            || matches!(done, Writeback::NotSaved(_))
+        {
+            return done;
+        }
+        Writeback::Partly {
+            done: Box::new(done),
+            include_held_back: self.include_held_back,
+            newer_account: self.newer_account,
+        }
+    }
 }
 
 impl Writeback {
@@ -144,6 +175,29 @@ impl Writeback {
                 said
             }
             Self::NotSaved(why) => format!("Settings changed during play were not saved: {why}."),
+            Self::Partly {
+                done,
+                include_held_back,
+                newer_account,
+            } => {
+                let mut said = match **done {
+                    Self::NothingChanged if *include_held_back => String::new(),
+                    _ => format!("{} ", done.words()),
+                };
+                if *include_held_back {
+                    said.push_str(
+                        "Your RetroArch settings file reads another file (#include), so settings \
+                         it does not list itself were not added to it. ",
+                    );
+                }
+                if !newer_account.is_empty() {
+                    said.push_str(&format!(
+                        "Your RetroArch settings had a newer value for {}, so that value stayed.",
+                        newer_account.join(", ")
+                    ));
+                }
+                said.trim_end().to_string()
+            }
         }
     }
 }
@@ -217,27 +271,31 @@ fn values(text: &str) -> Vec<(String, String)> {
 /// by the launch, not naming the launch's folder, writable as a quoted value:
 /// (key, value after play).
 fn played(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String, String)> {
+    scan(w, copy_now, real).0
+}
+
+/// [`played`], and whether settings were held back only because the file
+/// reads another one (`#include`): the setting may be set there, so it is not
+/// added, and the person is told.
+///
+/// Two kinds are taken. Changed during play, in the person's file. Or added:
+/// a setting the person's file did not have at launch (a short or
+/// hand-written file) and RetroArch saved into the copy with a value; the
+/// program saves every setting into the file it is given, as it does by
+/// itself in an ordinary play, so the value from the copy is what it would
+/// have written. "At launch" is the launch text, not the file now: a setting
+/// the file got meanwhile is still found, and [`decide`] says what to do.
+/// A setting with no value is nothing to add.
+fn scan(w: &SettingsWriteback, copy_now: &str, real: &str) -> (Vec<(String, String)>, bool) {
     let before = values(&w.launched);
     let real_keys = values(real);
     let includes = uses_include(real);
     let root = w.launch_root.to_string_lossy();
-    values(copy_now)
+    let mut held_back = false;
+    let taken = values(copy_now)
         .into_iter()
         .filter(|(k, v)| {
-            // Changed during play, in the person's file; or a setting their
-            // file does not have at all (a short or hand-written file): the
-            // program saves every setting into the file it was given, as it
-            // does by itself in an ordinary play, so the value from the copy
-            // is what it would have written. Not when the file pulls in
-            // another one (`#include`): the setting may be set there.
-            let changed = before.iter().any(|(bk, bv)| bk == k && !same(w, bv, v))
-                && real_keys.iter().any(|(rk, _)| rk == k);
-            let added = !includes
-                && !account_like(k)
-                && !before.iter().any(|(bk, _)| bk == k)
-                && !real_keys.iter().any(|(rk, _)| rk == k);
-            (changed || added)
-                && !w.owned.iter().any(|o| o == k)
+            let writable = !w.owned.iter().any(|o| o == k)
                 && !RETROARCH_MANDATORY_KEYS.contains(&k.as_str())
                 && !NEVER_WRITTEN.contains(&k.as_str())
                 && !v.contains(root.as_ref())
@@ -246,9 +304,24 @@ fn played(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String, Str
                 // own included: never written.
                 && (w.home.is_some() || !v.starts_with('~'))
                 && !v.contains('"')
-                && !v.contains('\n')
+                && !v.contains('\n');
+            if !writable {
+                return false;
+            }
+            let changed = before.iter().any(|(bk, bv)| bk == k && !same(w, bv, v))
+                && real_keys.iter().any(|(rk, _)| rk == k);
+            if changed {
+                return true;
+            }
+            let added = !v.is_empty() && !before.iter().any(|(bk, _)| bk == k);
+            if added && includes {
+                held_back = true;
+                return false;
+            }
+            added
         })
-        .collect()
+        .collect();
+    (taken, held_back)
 }
 
 /// Whether the file reads another one (`#include "…"`), where a setting it
@@ -260,8 +333,10 @@ fn uses_include(text: &str) -> bool {
     })
 }
 
-/// Settings that hold an account, a password or a key: never added to a file
-/// that did not have them (their value is never shown or logged either).
+/// Settings that hold an account, a password or a key. Saved like any other
+/// (a sign-in typed during play must not be lost), but a newer value in the
+/// person's file is never put in a kept-aside file: only the name is said.
+/// Their value is never shown or logged.
 fn account_like(key: &str) -> bool {
     [
         "password",
@@ -306,15 +381,15 @@ fn decide(w: &SettingsWriteback, key: &str, after_play: &str, real: &str) -> Dec
             .into_iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v)
-            .unwrap_or_default()
     };
     let (at_launch, now) = (last(&w.launched), last(real));
-    if same(w, &now, after_play) {
-        Decision::AlreadyThere
-    } else if same(w, &now, &at_launch) {
-        Decision::Write
-    } else {
-        Decision::Newer { at_launch }
+    match (&at_launch, &now) {
+        (_, Some(now)) if same(w, now, after_play) => Decision::AlreadyThere,
+        (None, None) => Decision::Write,
+        (Some(at), Some(now)) if same(w, now, at) => Decision::Write,
+        _ => Decision::Newer {
+            at_launch: at_launch.unwrap_or_default(),
+        },
     }
 }
 
@@ -422,6 +497,12 @@ pub fn write_back_checked(
 }
 
 fn write_back_locked(w: &SettingsWriteback) -> Writeback {
+    let mut left = LeftOut::default();
+    let done = write_back_core(w, &mut left);
+    left.wrap(done)
+}
+
+fn write_back_core(w: &SettingsWriteback, left: &mut LeftOut) -> Writeback {
     let copy_now = match read_regular(&w.copy) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(why) => {
@@ -445,10 +526,15 @@ fn write_back_locked(w: &SettingsWriteback) -> Writeback {
         };
         let mut write = Vec::new();
         let mut kept = Vec::new();
-        for (key, after_play) in played(w, &copy_now, &real) {
+        left.newer_account.clear();
+        let (taken, held_back) = scan(w, &copy_now, &real);
+        left.include_held_back = held_back;
+        for (key, after_play) in taken {
             match decide(w, &key, &after_play, &real) {
                 Decision::Write => write.push((key, after_play)),
                 Decision::AlreadyThere => {}
+                // An account value is never put in a kept-aside file.
+                Decision::Newer { .. } if account_like(&key) => left.newer_account.push(key),
                 Decision::Newer { at_launch } => kept.push(KeptValue {
                     key,
                     value_from_game: after_play,
