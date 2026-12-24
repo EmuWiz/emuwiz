@@ -1799,6 +1799,8 @@ impl App {
     }
 
     fn home(&mut self, ui: &mut egui::Ui) {
+        // A choice for RetroArch settings from a game, when one is open.
+        self.waiting_settings.show(ui);
         if self.simple.simple_navigation() {
             self.home_blue(ui);
             return;
@@ -2213,11 +2215,18 @@ impl App {
                 detail_on_tile,
             );
             // Small tiles have no room for words; the tooltip carries them.
-            let hover = match &label.detail {
-                Some(detail) => format!("{}\n{detail}", label.headline),
-                None => label.headline.to_string(),
+            // Where the words fit they are drawn on the tile already; a
+            // tip then adds only what is not drawn (never the same words).
+            let labelled = rect.width() > 90.0 && rect.height() > 90.0;
+            let hover = match (&label.detail, labelled) {
+                (Some(detail), false) => Some(format!("{}\n{detail}", label.headline)),
+                (None, false) => Some(label.headline.to_string()),
+                (Some(detail), true) if !detail_on_tile => Some(detail.clone()),
+                (_, true) => None,
             };
-            response.on_hover_text(hover);
+            if let Some(hover) = hover {
+                response.on_hover_text(hover);
+            }
         }
     }
 
@@ -3971,7 +3980,7 @@ impl App {
             // The kind of storage this console's saves live on, when it has a
             // recognisable one.
             if let Some(look) = super::card_picture::CardLook::for_system(&game.platform) {
-                super::card_picture::with_label(ui, look, 36.0);
+                super::card_picture::with_label(ui, look, 72.0);
             }
             ui.label("Create a local backup of your save before making changes.");
             ui.label("Save files and save states are kept as different kinds of data.");
