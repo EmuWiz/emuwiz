@@ -402,6 +402,11 @@ pub(super) struct VerificationCounts {
     pub pending: bool,
     /// Catalogue results could not be read: there is no figure.
     pub unavailable: bool,
+    /// Games on a drive that is not connected, and how many of those have a
+    /// saved catalogue match. Kept here (worked out at load and when storage
+    /// is set), so a frame only reads them.
+    pub away: usize,
+    pub away_matched: usize,
 }
 
 /// A game whose saved catalogue results are still being read.
@@ -428,6 +433,10 @@ impl VerificationCounts {
         let mut counts = Self::default();
         for game in games {
             counts.pending |= game.checks_pending;
+            if game.storage_away() {
+                counts.away += 1;
+                counts.away_matched += usize::from(game.has_saved_match());
+            }
             match game.dat_identity_summary() {
                 "Verified" => counts.verified += 1,
                 VERIFIED_THIS_SESSION => counts.this_session += 1,
@@ -537,6 +546,11 @@ impl Game {
                 self.storage,
                 None | Some(FolderState::FolderGone | FolderState::FolderEmpty)
             )
+    }
+    /// The saved results hold a catalogue match for it (exact, or another
+    /// saved state), whether or not its files can be proven now.
+    pub fn has_saved_match(&self) -> bool {
+        self.dat_exact.is_some() || self.dat_state.is_some()
     }
     /// Its storage is not connected or not answering.
     pub fn storage_away(&self) -> bool {
@@ -1090,6 +1104,19 @@ impl Library {
             (name, all.saturating_sub(missing))
         })
     }
+    /// Games on a drive that is not connected, with and without a saved match
+    /// (see [`VerificationCounts::away`]): worked out here, never per frame.
+    pub(super) fn recount_away(&mut self) {
+        let (mut away, mut matched) = (0, 0);
+        for game in &self.games {
+            if game.storage_away() {
+                away += 1;
+                matched += usize::from(game.has_saved_match());
+            }
+        }
+        self.verification.away = away;
+        self.verification.away_matched = matched;
+    }
     /// Marks games on storage that cannot be relied on now.
     pub fn set_storage(&mut self, findings: &[FolderFinding]) {
         self.known_missing.clear();
@@ -1124,6 +1151,7 @@ impl Library {
             };
             *counts.entry(game.platform.clone()).or_default() += 1;
         }
+        self.recount_away();
         self.storage_findings = findings
             .iter()
             .cloned()

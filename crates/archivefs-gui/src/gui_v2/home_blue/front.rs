@@ -207,6 +207,7 @@ pub(in crate::gui_v2) struct Figure {
 /// Returns (value to show instead of the figure, note under the tile).
 pub(super) fn drive_wording(
     away: usize,
+    away_matched: usize,
     verified: usize,
     checking: bool,
 ) -> (Option<&'static str>, Option<String>) {
@@ -214,8 +215,10 @@ pub(super) fn drive_wording(
         return (None, None);
     }
     let note = format!("{} waiting for a drive", grouped(away));
-    if verified == 0 {
-        // Nothing can be proven while the drive is away: said, never a bare 0.
+    if verified == 0 && away_matched > 0 {
+        // Games that had a saved match cannot be proven while their drive is
+        // away: said, never a bare 0. With no saved match among them the 0 is
+        // true and shown with the note.
         (
             Some("Waiting"),
             Some(format!("for your drive ({})", grouped(away))),
@@ -489,15 +492,16 @@ impl App {
             .keys()
             .filter(|name| name.as_str() != UNKNOWN_PLATFORM)
             .count();
-        let away = self
-            .library
-            .games
-            .iter()
-            .filter(|game| game.storage_away())
-            .count();
+        // Kept sums, worked out where storage is set: only read per frame.
+        let away = self.library.verification.away;
+        let away_matched = self.library.verification.away_matched;
         let checking = !self.loaded || self.library.checks_pending();
-        let (verified_text, verified_note) =
-            drive_wording(away, self.library.verification.verified, checking);
+        let (verified_text, verified_note) = drive_wording(
+            away,
+            away_matched,
+            self.library.verification.verified,
+            checking,
+        );
         let total_note =
             (!checking && away > 0).then(|| format!("{} waiting for a drive", grouped(away)));
         vec![

@@ -1261,12 +1261,25 @@ fn home_tiles_explain_games_on_a_drive_that_is_not_connected() {
     // Nothing away: as today.
     assert_eq!(tile(&app, "Verified"), ("0".to_string(), None));
     assert_eq!(tile(&app, "Total Games").1, None);
-    // Every drive away: not a bare 0.
+    // Every drive away but nothing ever matched: the 0 is true, so it stays,
+    // with the note (no claim that something is waiting to be proven).
     {
         let library = Arc::make_mut(&mut app.library);
         for game in &mut library.games {
             game.storage = Some(FolderState::Away);
         }
+        library.recount_away();
+    }
+    let (value, note) = tile(&app, "Verified");
+    assert_eq!(value, "0");
+    assert!(note.is_some_and(|text| text.contains("waiting for a drive")));
+    // Every drive away and the games had saved matches: "Waiting", not 0.
+    {
+        let library = Arc::make_mut(&mut app.library);
+        for game in &mut library.games {
+            game.dat_state = Some(archivefs_core::LibraryDatState::Verified);
+        }
+        library.recount_away();
     }
     let (value, note) = tile(&app, "Verified");
     assert_eq!(value, "Waiting");
@@ -1285,6 +1298,7 @@ fn home_tiles_explain_games_on_a_drive_that_is_not_connected() {
             game.storage = None;
         }
         library.verification.verified = 5;
+        library.recount_away();
     }
     let (value, note) = tile(&app, "Verified");
     assert_eq!(value, "5");
