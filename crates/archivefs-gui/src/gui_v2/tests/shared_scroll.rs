@@ -451,12 +451,21 @@ fn leaving_and_returning_keeps_the_place_by_link_or_back() {
     app.go(Route::Section(Section::Settings));
     settled(&context, &mut app, COMPACT);
     app.go(Route::Section(Section::Mods));
+    // Chosen again in the sidebar (what the sidebar sets after go).
+    app.restore_page_scroll = true;
     let revisited = settled(&context, &mut app, COMPACT);
-    // Page memory (finding 29): coming back by a link also returns to the
-    // earlier place instead of the top.
     assert!(
         visible(&revisited, COMPACT, purpose).is_none(),
-        "a revisit by link returns to the remembered position"
+        "a revisit from the sidebar returns to the remembered position"
+    );
+    // A link, card or button on another page opens the page at its top.
+    app.go(Route::Section(Section::Settings));
+    settled(&context, &mut app, COMPACT);
+    app.go(Route::Section(Section::Mods));
+    let by_link = settled(&context, &mut app, COMPACT);
+    assert!(
+        visible(&by_link, COMPACT, purpose).is_some(),
+        "a page opened by a link starts at its top"
     );
 }
 
@@ -671,6 +680,8 @@ fn classic_keeps_its_pinned_title_and_returns_a_revisit_to_its_place() {
     app.go(Route::Section(Section::Settings));
     settled(&context, &mut app, COMPACT);
     app.go(Route::Section(Section::Mods));
+    // Chosen again in the sidebar (what the sidebar sets after go).
+    app.restore_page_scroll = true;
     let revisited = settled(&context, &mut app, COMPACT);
     // Page memory (finding 29): the body returns to where it was; the pinned
     // title is still there.
