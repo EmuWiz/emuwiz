@@ -382,10 +382,11 @@ impl App {
                         if page_kit::primary_button(ui, "Detect Systems").clicked() {
                             next_step = Some(Route::FolderSystems);
                         }
-                        if page_kit::secondary_button(ui, "Open Game Library").clicked() {
+                        // One main step; the others are smaller.
+                        if ui.small_button("Open Game Library").clicked() {
                             next_step = Some(Route::BrowsePlay);
                         }
-                        if page_kit::secondary_button(ui, "Identify Games").clicked() {
+                        if ui.small_button("Identify Games").clicked() {
                             next_step = Some(Route::Section(Section::Check));
                         }
                     });
