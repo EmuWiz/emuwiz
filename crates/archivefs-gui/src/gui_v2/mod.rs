@@ -4169,9 +4169,13 @@ impl App {
                                     notice.message.clone(),
                                     activity::Settled::Failed(error.clone()),
                                 );
-                                if was_load_job && error_summary::is_empty_library(&error) {
-                                    // Home and the Library pages say it themselves,
-                                    // with the way out; Retry would not be one.
+                                let reading = was_load_job
+                                    || title.as_deref()
+                                        == Some(confirmed_folders_page::READING_FOLDER_SYSTEMS);
+                                if reading && error_summary::is_empty_library(&error) {
+                                    // Home, the Library pages and Detect Systems say
+                                    // it themselves, with the way out; Retry would
+                                    // not be one.
                                 } else if was_load_job && self.library_repair.takes_over_failure() {
                                     // The repair card says it; only one message.
                                     self.library_repair.keep_load_notice(notice);

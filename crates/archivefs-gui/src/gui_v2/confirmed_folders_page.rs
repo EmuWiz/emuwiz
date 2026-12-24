@@ -544,7 +544,7 @@ pub(super) fn state_text(state: RuleState) -> &'static str {
 }
 
 /// The activity of reading this page.
-const READING_FOLDER_SYSTEMS: &str = "Reading folder systems";
+pub(super) const READING_FOLDER_SYSTEMS: &str = "Reading folder systems";
 
 /// Said where no confirmed folder is listed: "None yet." is an answer, so it
 /// waits for one.

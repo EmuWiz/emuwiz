@@ -8237,6 +8237,26 @@ fn an_empty_library_file_offers_search_for_games_on_home_and_in_the_library() {
         assert!(!button("Retry"), "{route:?}");
         assert!(!has(&strings, "Upgrade library"), "{route:?}");
         assert!(!has(&strings, "does not mean you have no games"));
+
+        // Detect Systems says it in the page as well, so nothing of it is left
+        // on other pages once a scan has filled the file.
+        let id = app
+            .activity
+            .queue("Reading folder systems", Route::FolderSystems, false);
+        app.activity.start(id);
+        app.folder_systems.job = Some(id);
+        app.folder_systems.last_was_load = true;
+        answers
+            .send(Event::Finished {
+                id,
+                outcome: Err(EMPTY.into()),
+            })
+            .unwrap();
+        app.poll(&context);
+        assert!(app.notice.is_none(), "said once, on the page itself");
+        assert_eq!(app.activity.failed(), 2, "Activity keeps both");
+        let strings = page_text(&context, &mut app, Route::FolderSystems);
+        assert!(has(&strings, "Your library file is empty."), "{strings:?}");
     }
 }
 
