@@ -123,18 +123,6 @@ fn show_buttons(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
 /// Said when EmuWiz knows no catalogue for the system at all.
 const NO_CATALOGUE_KNOWN: &str = "EmuWiz knows no catalogue for this system, so there is nothing to get here. The game can still be played.";
 
-/// What each provider's catalogues list, in a few plain words.
-fn covers(ecosystem: DatEcosystem) -> &'static str {
-    match ecosystem {
-        DatEcosystem::Redump => "discs",
-        DatEcosystem::NoIntro => "cartridges and downloadable games",
-        DatEcosystem::Tosec => "home-computer disks and tapes",
-        DatEcosystem::FBNeo => "arcade boards",
-        DatEcosystem::MAMESoftwareList | DatEcosystem::MAMEArcade => "MAME's own lists",
-        DatEcosystem::GenericLogiqx | DatEcosystem::GenericClrMamePro => "any system",
-    }
-}
-
 /// "Catalogue: Redump." or "Catalogues: Redump and No-Intro." for the system.
 fn catalogue_names(ecosystems: &[DatEcosystem]) -> Option<String> {
     let names: Vec<&str> = ecosystems.iter().map(|e| e.label()).collect();
@@ -143,18 +131,6 @@ fn catalogue_names(ecosystems: &[DatEcosystem]) -> Option<String> {
         [one] => Some(format!("Catalogue: {one}.")),
         many => Some(format!("Catalogues: {}.", many.join(" and "))),
     }
-}
-
-/// One line on how several catalogues for a system differ.
-fn catalogue_difference(ecosystems: &[DatEcosystem]) -> Option<String> {
-    if ecosystems.len() < 2 {
-        return None;
-    }
-    let parts: Vec<String> = ecosystems
-        .iter()
-        .map(|e| format!("{} lists {}", e.label(), covers(*e)))
-        .collect();
-    Some(format!("{}.", parts.join("; ")))
 }
 
 /// The system of the game the person came from: what checks it now, and the
@@ -195,9 +171,6 @@ pub(super) fn show_system(
                 ui.strong(names);
             }
             ui.label(&row.support.explanation);
-            if let Some(difference) = catalogue_difference(&row.support.ecosystems) {
-                ui.label(difference);
-            }
         }
         None if view.coverage_loading => {
             ui.weak("Looking up what there is for this system\u{2026}");
@@ -473,7 +446,7 @@ mod system_catalogue_tests {
     use archivefs_core::dat::catalogue_support::platform_catalogue_support;
 
     #[test]
-    fn the_catalogue_is_named_and_several_are_told_apart_in_one_line() {
+    fn the_catalogue_is_named_and_several_are_all_named() {
         assert_eq!(catalogue_names(&[]), None);
         assert_eq!(
             catalogue_names(&[DatEcosystem::Redump]).as_deref(),
@@ -483,10 +456,6 @@ mod system_catalogue_tests {
             catalogue_names(&[DatEcosystem::Redump, DatEcosystem::NoIntro]).as_deref(),
             Some("Catalogues: Redump and No-Intro.")
         );
-        assert_eq!(catalogue_difference(&[DatEcosystem::Redump]), None);
-        let line = catalogue_difference(&[DatEcosystem::Redump, DatEcosystem::NoIntro]).unwrap();
-        assert!(line.contains("Redump lists discs"), "{line}");
-        assert!(line.contains("No-Intro lists cartridges"), "{line}");
     }
 
     #[test]
