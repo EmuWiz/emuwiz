@@ -258,10 +258,19 @@ pub fn system_from_folder_name(path: &Path, source_root: &Path) -> FolderNameSay
 /// folder name gives. Read-only; reads no game file.
 pub fn from_folder_names(
     database: &Database,
+    beside: &Path,
     rules: &[folders::Rule],
 ) -> crate::Result<Vec<(i64, String)>> {
     let mut found = Vec::new();
-    for game in database.all_folder_games()? {
+    let all = database.all_folder_games()?;
+    // Old records of a removed folder are not games: the shared rule leaves
+    // them out here as it does everywhere else.
+    let old =
+        crate::unsystemed_folders::old_records(database, beside, &all.iter().collect::<Vec<_>>())?;
+    for game in all {
+        if old.contains(&game.archive_id) {
+            continue;
+        }
         // A folder the person confirmed is theirs, whatever its name says.
         if folders::nearest(rules, &game.path).is_some() {
             continue;
@@ -312,7 +321,7 @@ pub fn look_again_stoppable(
         return Ok(None);
     }
     let rules = folders::load(store)?.rules;
-    let names = from_folder_names(database, &rules)?;
+    let names = from_folder_names(database, database_path, &rules)?;
     let mut looked = Looked {
         set: 0,
         replaced_guess: 0,

@@ -109,7 +109,7 @@ fn systems_using(extension: &str) -> Vec<&'static str> {
 /// `beside` is any file beside the library. Reads no game file; without a game
 /// of a removed folder nothing more is read at all (a present game of a folder
 /// still in use is never an old record).
-fn old_records(
+pub(crate) fn old_records(
     database: &Database,
     beside: &Path,
     games: &[&FolderGame],

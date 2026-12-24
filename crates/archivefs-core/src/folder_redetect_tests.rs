@@ -776,7 +776,7 @@ fn a_record_written_before_the_library_changes_nothing_when_the_library_never_fo
     let mut lib = Lib::new();
     lib.game("amiga/Game.iso", None);
     lib.game("amiga/Mine.iso", Some(("Atari 2600", "manual")));
-    let names = from_folder_names(&lib.db, &[]).unwrap();
+    let names = from_folder_names(&lib.db, &lib.db_path, &[]).unwrap();
     let planned = lib.db.plan_from_folder_names(&names).unwrap();
     assert_eq!(planned.len(), 1, "only the game without a system");
     // The crash: the record has the step, the library does not.
