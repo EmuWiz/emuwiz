@@ -158,7 +158,14 @@ impl Report {
 pub(super) type FolderPreviews = Vec<(FolderCandidate, FolderPreview)>;
 
 /// A finished preview: plans, folder moves, and games no plan covers.
-type Planned = (Vec<RootPlan>, FolderPreviews, Vec<(PathBuf, String)>);
+/// Plans, folder previews, games no plan covers, and which destination
+/// folders already exist (asked once on the worker, kept in the preview).
+type Planned = (
+    Vec<RootPlan>,
+    FolderPreviews,
+    Vec<(PathBuf, String)>,
+    std::collections::HashSet<PathBuf>,
+);
 
 enum Message {
     Planned(Result<Planned, String>, bool),
@@ -344,6 +351,9 @@ pub(super) struct State {
     pub moving: bool,
     /// The working phase is an Undo (its own words; the page stays locked).
     pub undoing: bool,
+    /// Destination folders that already exist, as the preview found them
+    /// (Apply checks again): the preview never asks the disk while drawing.
+    pub existing_folders: std::collections::HashSet<PathBuf>,
     /// What the running Undo is for: None = the last run, Some(id) = one folder move.
     undo_scope: Option<String>,
     /// The working phase is settling interrupted folder moves.
@@ -496,7 +506,20 @@ impl State {
                     }
                 }
                 let folder_previews = org::preview_folders(&database, &roots, &folders);
-                Ok((plans, folder_previews, excluded))
+                // Ask the disk once, here: drawing the preview never does.
+                let mut watch = DriveWatch::new();
+                let mut existing = std::collections::HashSet::new();
+                for plan in &plans {
+                    for entry in plan.plan.suggested() {
+                        if let Some(parent) = entry.destination_path.parent()
+                            && !existing.contains(parent)
+                            && matches!(watch.look(parent), Some(Ok(())))
+                        {
+                            existing.insert(parent.to_path_buf());
+                        }
+                    }
+                }
+                Ok((plans, folder_previews, excluded, existing))
             })();
             let _ = sender.send(Message::Planned(result, then_apply));
         });
@@ -589,8 +612,9 @@ impl State {
                     return;
                 }
                 match result {
-                    Ok((plans, folders, _)) if then_apply => self.start_apply(plans, folders),
-                    Ok((plans, folders, excluded)) => {
+                    Ok((plans, folders, _, _)) if then_apply => self.start_apply(plans, folders),
+                    Ok((plans, folders, excluded, existing)) => {
+                        self.existing_folders = existing;
                         self.pending_folder_moves = Some(pending_folder_moves());
                         let summary = org::summarise(&plans);
                         self.phase = Phase::Preview(plans, folders, summary, excluded);
@@ -819,7 +843,7 @@ fn undo_total(
             .sum::<usize>()
 }
 
-/// How long one look at a folder's place may take before the drive counts as
+/// How long one look at a folder's place may take before its drive counts as
 /// not answering.
 const PLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -832,6 +856,58 @@ fn stat_bounded(path: &Path, wait: std::time::Duration) -> Option<std::io::Resul
         let _ = sender.send(std::fs::symlink_metadata(&path).map(|_| ()));
     });
     receiver.recv_timeout(wait).ok()
+}
+
+/// Bounded looks at places, remembering which DRIVE (mount) did not answer:
+/// the places on it are then "cannot check now" without another wait, while
+/// places on a healthy drive are still looked at.
+struct DriveWatch {
+    mounts: Vec<PathBuf>,
+    silent: std::collections::HashSet<PathBuf>,
+}
+
+impl DriveWatch {
+    fn new() -> Self {
+        Self {
+            mounts: mount_points(),
+            silent: Default::default(),
+        }
+    }
+
+    /// The mount a path is on: the longest mount point that is its prefix
+    /// (read from the mount table, never from the drive itself).
+    fn mount_of(&self, path: &Path) -> PathBuf {
+        self.mounts
+            .iter()
+            .filter(|mount| path.starts_with(mount))
+            .max_by_key(|mount| mount.components().count())
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    /// None = cannot be checked now (this drive did not answer).
+    fn look(&mut self, path: &Path) -> Option<std::io::Result<()>> {
+        let mount = self.mount_of(path);
+        if self.silent.contains(&mount) {
+            return None;
+        }
+        let answer = stat_bounded(path, PLACE_WAIT);
+        if answer.is_none() {
+            self.silent.insert(mount);
+        }
+        answer
+    }
+}
+
+/// Mount points from the kernel's table (a read of /proc, which a dead drive
+/// cannot hang). Empty where there is no such table.
+fn mount_points() -> Vec<PathBuf> {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .map(|field| PathBuf::from(field.replace("\\040", " ")))
+        .collect()
 }
 
 /// One line saying what a completed folder move is: from, to, when, how many
@@ -863,27 +939,18 @@ fn when_text(at_unix: u64) -> String {
 /// where its folder is now. A place that cannot be read is "cannot check now",
 /// never "gone".
 fn list_committed_in(journal: &Path) -> Vec<ListedFolderMove> {
-    let mut drive_silent = false;
+    let mut watch = DriveWatch::new();
     folder_move::records(journal)
         .into_iter()
         .filter(|record| record.state == folder_move::FolderMoveState::Committed)
         .map(|record| {
             // The list comes first; a place that does not answer in time (a
-            // hanging drive) is "cannot check now", and the places after it
-            // are not asked, so one dead drive costs one wait, not one per row.
-            let place = if drive_silent {
-                Place::CannotCheckNow
-            } else {
-                match stat_bounded(&record.destination, PLACE_WAIT) {
-                    Some(Ok(())) => Place::Found,
-                    Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                        Place::NotThere
-                    }
-                    _ => {
-                        drive_silent = true;
-                        Place::CannotCheckNow
-                    }
-                }
+            // hanging drive) is "cannot check now", and so are the other
+            // places on that same drive. A healthy drive is still looked at.
+            let place = match watch.look(&record.destination) {
+                Some(Ok(())) => Place::Found,
+                Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Place::NotThere,
+                _ => Place::CannotCheckNow,
             };
             ListedFolderMove { record, place }
         })
@@ -1479,6 +1546,33 @@ mod tests {
         assert!(notes[0].contains("1766000000001-broken") && notes[0].contains("left untouched"));
         let text = std::fs::read_to_string(dir.join("1766000000001-broken.json")).unwrap();
         assert_eq!(text, "{ not a record", "never overwritten");
+    }
+
+    /// One drive that does not answer does not silence a healthy one: the
+    /// places on the silent mount are "cannot check now" with no new wait,
+    /// the places on the other mount are still looked at.
+    #[test]
+    fn a_silent_drive_silences_only_its_own_places() {
+        let mut watch = DriveWatch {
+            mounts: vec![PathBuf::from("/mnt/a"), PathBuf::from("/mnt/b")],
+            silent: [PathBuf::from("/mnt/a")].into_iter().collect(),
+        };
+        assert_eq!(
+            watch.mount_of(Path::new("/mnt/a/x/y")),
+            PathBuf::from("/mnt/a")
+        );
+        assert_eq!(
+            watch.mount_of(Path::new("/mnt/b/x")),
+            PathBuf::from("/mnt/b")
+        );
+        assert!(
+            watch.look(Path::new("/mnt/a/x")).is_none(),
+            "silent: not asked"
+        );
+        assert!(
+            watch.look(Path::new("/mnt/b/none-such")).is_some(),
+            "a healthy drive still answers"
+        );
     }
 
     /// A worker that dies leaves the page's lists as they were and asks for

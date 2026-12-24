@@ -1125,7 +1125,7 @@ impl App {
                             }
                         }
                         for (folder, n) in &by_folder {
-                            let new = if folder.exists() { "" } else { " (new folder, created on approval)" };
+                            let new = if organise.existing_folders.contains(folder) { "" } else { " (new folder, created on approval)" };
                             ui.label(format!("{n} game(s) -> {}{new}", folder.display()));
                         }
                         for e in plan.plan.entries.iter().filter(|e| e.status != archivefs_core::dat::rom_organisation::OrganisationStatus::Suggested && e.status != archivefs_core::dat::rom_organisation::OrganisationStatus::AlreadyOrganised).take(50) {
