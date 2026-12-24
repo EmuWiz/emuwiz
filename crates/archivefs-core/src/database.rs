@@ -26426,13 +26426,14 @@ echo "$out"
                 );
                 row.verification_state = DatVerificationState::Conflicting { detail };
                 row.canonical = DatCanonicalIdentity::default();
+                if is_disc {
+                    row.source.configured_platform = Some("PlayStation".into());
+                }
                 // A refused row must never pass silently: nothing would be stored.
+                let outcome = database.persist_library_dat_identity(id, &row).unwrap();
                 assert!(
-                    matches!(
-                        database.persist_library_dat_identity(id, &row).unwrap(),
-                        LibraryDatIdentityPersistOutcome::Inserted
-                    ),
-                    "row {id} was not stored"
+                    matches!(outcome, LibraryDatIdentityPersistOutcome::Inserted),
+                    "row {id} was not stored: {outcome:?}"
                 );
             }
             let states = database.library_dat_states().unwrap();
