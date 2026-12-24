@@ -4318,13 +4318,13 @@ pub fn scan_source_folder_at(
             ))
         })?;
 
-    let summary = database::scan_and_persist_folders_excluding_mount_root(
+    let mut summary = database::scan_and_persist_folders_excluding_mount_root(
         &mut database,
         std::slice::from_ref(&folder),
         triggered_by,
         &configured_mount_root_at(config_path)?,
     )?;
-    ScanControl::run_unwatched(|control| {
+    summary.arcade_check_note = ScanControl::run_unwatched(|control| {
         refresh_configured_mame_arcade_identity(&mut database, &[target.to_path_buf()], control)
     })?;
     Ok(summary)
@@ -4477,6 +4477,8 @@ pub fn resume_scan_controlled(
                 .map(|source| source.path)
                 .collect();
             let mut database = Database::open_or_create(&database_path)?;
+            // A resumed check has no summary to carry the sentence; the
+            // reason is in the log.
             refresh_configured_mame_arcade_identity(&mut database, &paths, control)?;
             Ok(None)
         }
@@ -4534,7 +4536,7 @@ pub fn scan_all_enabled_sources_at_controlled(
         .filter(|folder| only.is_none_or(|only| only.contains(&folder.path)))
         .cloned()
         .collect();
-    let summary = database::scan_and_persist_folders_controlled(
+    let mut summary = database::scan_and_persist_folders_controlled(
         &mut database,
         &scanned,
         triggered_by,
@@ -4550,7 +4552,8 @@ pub fn scan_all_enabled_sources_at_controlled(
         .iter()
         .map(|folder| folder.path.clone())
         .collect::<Vec<_>>();
-    refresh_configured_mame_arcade_identity(&mut database, &paths, control)?;
+    summary.arcade_check_note =
+        refresh_configured_mame_arcade_identity(&mut database, &paths, control)?;
     Ok(summary)
 }
 
@@ -4559,42 +4562,95 @@ pub fn scan_all_enabled_sources_at_controlled(
 /// non-MAME sources are simply not launch-authorizing and never produce
 /// guessed identity. Raw members are only used by the bounded join to build
 /// one logical set record.
+///
+/// This is a follow-up to a scan that already finished, so it never fails it:
+/// a missing, unreadable or wrong catalogue, unreadable DAT settings or a
+/// join that cannot run for one arcade folder leave the earlier saved results
+/// exactly as they are and come back as ONE plain sentence for the scan's
+/// result. A scan without any arcade folder never looks at the catalogue and
+/// says nothing.
 fn refresh_configured_mame_arcade_identity(
     database: &mut Database,
     roots: &[PathBuf],
     control: &mut ScanControl<'_>,
-) -> Result<()> {
-    let config_path = dat::sources::default_dat_sources_config_path()?;
-    let config = dat::sources::load_dat_sources_config_from(config_path)?;
+) -> Result<Option<String>> {
+    refresh_mame_arcade_identity_with(
+        dat::sources::default_dat_sources_config_path(),
+        database,
+        roots,
+        control,
+    )
+}
+
+const ARCADE_NOT_CHECKED: &str = "Arcade games were not checked";
+
+fn refresh_mame_arcade_identity_with(
+    config_path: Result<PathBuf>,
+    database: &mut Database,
+    roots: &[PathBuf],
+    control: &mut ScanControl<'_>,
+) -> Result<Option<String>> {
+    // Arcade folders first: no arcade folder, no look at the catalogue.
+    let arcade_roots: Vec<PathBuf> = roots
+        .iter()
+        .map(|root| {
+            if root
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("arcade"))
+            {
+                root.clone()
+            } else {
+                root.join("arcade")
+            }
+        })
+        .filter(|arcade_root| arcade_root.is_dir())
+        .collect();
+    if arcade_roots.is_empty() {
+        return Ok(None);
+    }
+    let config = match config_path.and_then(dat::sources::load_dat_sources_config_from) {
+        Ok(config) => config,
+        Err(error) => {
+            log::warn!("arcade check skipped: the DAT settings could not be read: {error}");
+            return Ok(Some(format!(
+                "{ARCADE_NOT_CHECKED}: the catalogue settings could not be read. Open DAT Catalogues to look at them."
+            )));
+        }
+    };
     let Some(source) = config
         .sources
         .unwrap_or_default()
         .into_iter()
         .find(|source| source.id == "mame-0-174-arcade-xml" && source.enabled.unwrap_or(true))
     else {
-        return Ok(());
+        return Ok(None);
     };
-    let dat = dat::mame_arcade_join::load_verified_mame_0174(Path::new(&source.path))
-        .map_err(ArchiveFsError::Config)?;
+    let dat = match dat::mame_arcade_join::load_verified_mame_0174(Path::new(&source.path)) {
+        Ok(dat) => dat,
+        Err(error) => {
+            log::warn!(
+                "arcade check skipped: the MAME catalogue {} cannot be used: {error}",
+                source.path
+            );
+            let why = if Path::new(&source.path).exists() {
+                "the MAME catalogue file could not be read or is not the expected one"
+            } else {
+                "the MAME catalogue file could not be found"
+            };
+            return Ok(Some(format!(
+                "{ARCADE_NOT_CHECKED}: {why}. Open DAT Catalogues to fix it."
+            )));
+        }
+    };
     let audited_at = format!("{:?}", std::time::SystemTime::now());
-    for root in roots {
+    let mut note = None;
+    for arcade_root in &arcade_roots {
         if control.stopped() {
             control.stopped_at = Some(ScanStoppedAt::ArcadeCheck);
-            return Ok(());
-        }
-        let arcade_root = if root
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("arcade"))
-        {
-            root.clone()
-        } else {
-            root.join("arcade")
-        };
-        if !arcade_root.is_dir() {
-            continue;
+            return Ok(note);
         }
         // Member hashes are reused only where a replaced file shows.
-        let mut reader = if identity_source::hashing::storage_is_weak(&arcade_root) {
+        let mut reader = if identity_source::hashing::storage_is_weak(arcade_root) {
             dat::mame_arcade_join::PhysicalReader::default()
         } else {
             dat::mame_arcade_join::PhysicalReader::with_cache(
@@ -4604,7 +4660,7 @@ fn refresh_configured_mame_arcade_identity(
         let join_started = std::time::Instant::now();
         let report = dat::mame_arcade_join::join_extracted_arcade_root_controlled(
             &dat,
-            &arcade_root,
+            arcade_root,
             &audited_at,
             &mut reader,
             control,
@@ -4613,13 +4669,31 @@ fn refresh_configured_mame_arcade_identity(
         if let Some(cache) = reader.cache.as_mut() {
             cache.save();
         }
-        let Some(report) = report.map_err(ArchiveFsError::Config)? else {
-            control.stopped_at = Some(ScanStoppedAt::ArcadeCheck);
-            log::info!(
-                "MAME Arcade check stopped at {}; earlier results kept",
-                arcade_root.display()
-            );
-            return Ok(());
+        let report = match report {
+            Ok(Some(report)) => report,
+            Ok(None) => {
+                control.stopped_at = Some(ScanStoppedAt::ArcadeCheck);
+                log::info!(
+                    "MAME Arcade check stopped at {}; earlier results kept",
+                    arcade_root.display()
+                );
+                return Ok(note);
+            }
+            Err(error) => {
+                // One arcade folder that cannot be checked takes nothing else
+                // with it: its earlier results stay, the rest carries on.
+                log::warn!(
+                    "arcade check skipped for {}: {error}",
+                    arcade_root.display()
+                );
+                note.get_or_insert_with(|| {
+                    format!(
+                        "{ARCADE_NOT_CHECKED} in {}: it could not be read this time. Scan it again later.",
+                        arcade_root.display()
+                    )
+                });
+                continue;
+            }
         };
         log::info!(
             "MAME Arcade join prepared {} logical sets from {} in {:?} ({} members reused, {} read)",
@@ -4648,7 +4722,7 @@ fn refresh_configured_mame_arcade_identity(
             persist_started.elapsed()
         );
     }
-    Ok(())
+    Ok(note)
 }
 
 /// Whether the saved join for this DAT already says exactly what `report`

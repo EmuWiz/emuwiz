@@ -12,7 +12,7 @@ use eframe::egui;
 use super::App;
 use super::identity_review_page::{CheckSummary, summarize_platform};
 use super::library::UNKNOWN_PLATFORM;
-use super::routes::{Route, ToolPage};
+use super::routes::{Route, Section, ToolPage};
 use crate::dat_sources_page::simple::ArcadeSetupState;
 use crate::ui::page_kit::{self, Chip};
 
@@ -180,6 +180,19 @@ enum Pressed {
 }
 
 impl App {
+    /// Opens a page from the sidebar. Its own entry, clicked while Identify
+    /// Games shows one system or one list, goes back to the top of that page.
+    /// Coming from another page keeps what was open there.
+    pub(super) fn go_from_sidebar(&mut self, route: Route, context: &egui::Context) {
+        if route == Route::Section(Section::Check) && self.router.current == route {
+            self.check_platform = None;
+            self.verification = None;
+            self.identify_games.listed = None;
+            super::page_memory::go_to_top(context);
+        }
+        self.go(route);
+    }
+
     fn identify_made(&self) -> Made {
         (
             std::sync::Arc::as_ptr(&self.library) as usize,

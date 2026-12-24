@@ -66,7 +66,8 @@ pub(super) enum TosecJobResult {
         what: Result<super::add_any::Added, String>,
     },
     NoIntroStaged(Box<NoIntroStagedParts>),
-    NoIntroActivated(Box<Result<NoIntroPackActivationReport, String>>),
+    /// With the systems in the library, read there: opening it can wait.
+    NoIntroActivated(Box<Result<(NoIntroPackActivationReport, BTreeSet<String>), String>>),
     Staged {
         from_import: bool,
         result: Box<Staged>,

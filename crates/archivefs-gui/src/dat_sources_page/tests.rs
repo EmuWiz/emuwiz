@@ -2023,7 +2023,7 @@ fn a_no_intro_pack_import_or_rollback_offers_no_list_by_list_way_back() {
     };
     let mut page = fixture.page();
     let first = pack("first", &["Nintendo - Game Boy", "Sega - Game Gear"]);
-    page.finish_no_intro_activation(Ok(first.clone()));
+    page.finish_no_intro_activation(Ok((first.clone(), BTreeSet::new())));
     run_to_completion(&mut page);
     assert_eq!(page.saved.entries().len(), 2);
 
@@ -2033,7 +2033,10 @@ fn a_no_intro_pack_import_or_rollback_offers_no_list_by_list_way_back() {
     page.apply(DatSourcesPageAction::Save);
     assert_eq!(page.view().put_back.len(), 1);
 
-    page.finish_no_intro_activation(Ok(pack("second", &["Nintendo - Game Boy Color"])));
+    page.finish_no_intro_activation(Ok((
+        pack("second", &["Nintendo - Game Boy Color"]),
+        BTreeSet::new(),
+    )));
     run_to_completion(&mut page);
     assert_eq!(page.saved.entries().len(), 1);
     assert_eq!(

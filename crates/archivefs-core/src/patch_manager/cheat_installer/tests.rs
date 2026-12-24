@@ -2266,6 +2266,28 @@ fn hold_installer_lock(journal_path: &Path) -> fs::File {
     file
 }
 
+/// A program being started at that moment still has a copy of the open file.
+#[test]
+fn a_probe_that_ended_does_not_look_like_a_running_install() {
+    let folder = tempfile::tempdir().unwrap();
+    let journal = folder.path().join("run.json");
+    fs::write(installer_lock_path(&journal), b"").unwrap();
+    let (state, held) = InstallerLock::probe(&journal).unwrap();
+    assert_eq!(state, InstallerLockState::NotHeld);
+    let held = held.unwrap();
+    let copy = held.0.try_clone().unwrap();
+    assert_eq!(
+        InstallerLock::probe(&journal).unwrap().0,
+        InstallerLockState::HeldByLiveInstaller
+    );
+    drop(held);
+    assert_eq!(
+        InstallerLock::probe(&journal).unwrap().0,
+        InstallerLockState::NotHeld
+    );
+    drop(copy);
+}
+
 #[test]
 fn rollback_refuses_an_in_progress_journal_whose_installer_is_still_running() {
     let fixture = crash_fixture("live-install", "live-install");
@@ -2296,6 +2318,7 @@ fn rollback_refuses_an_in_progress_journal_whose_installer_is_still_running() {
     assert!(dir_entries(&fixture.rollback_dir).is_empty());
 
     // The installer ends (a crash releases the lock the same way).
+    held.unlock().unwrap();
     drop(held);
     let outcome = fixture.rollback(true);
     assert_eq!(outcome.run.status, CheatRollbackRunStatus::Success);

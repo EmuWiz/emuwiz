@@ -6406,19 +6406,28 @@ impl DatSourcesPageState {
                 return;
             }
         };
+        let database_path = self.database_path.clone();
         self.start_tosec_worker(
             "Activating the No-Intro pack. The window stays usable.",
             move || {
                 tosec_job::TosecJobResult::NoIntroActivated(Box::new(
-                    activate_staged_no_intro_pack_at(&root).map_err(|error| error.to_string()),
+                    activate_staged_no_intro_pack_at(&root)
+                        .map(|report| {
+                            let owned = update_all::owned_platforms(database_path.as_deref());
+                            (report, owned)
+                        })
+                        .map_err(|error| error.to_string()),
                 ))
             },
         );
     }
 
-    fn finish_no_intro_activation(&mut self, result: Result<NoIntroPackActivationReport, String>) {
+    fn finish_no_intro_activation(
+        &mut self,
+        result: Result<(NoIntroPackActivationReport, BTreeSet<String>), String>,
+    ) {
         match result {
-            Ok(report) => {
+            Ok((report, owned)) => {
                 self.no_intro_import_status = Some(report.import.status);
                 self.no_intro_replaced = self.no_intro_installed.is_some();
                 self.no_intro_staged = None;
@@ -6433,7 +6442,6 @@ impl DatSourcesPageState {
                 // Catalogues for systems the library does not hold yet stay
                 // registered but off; they switch on by themselves once the
                 // library holds that system (see pack_autodetect).
-                let owned = update_all::owned_platforms(self.database_path.as_deref());
                 let mut left_off: Vec<String> = Vec::new();
                 for source in report.import.accepted {
                     if self
