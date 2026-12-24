@@ -32,6 +32,17 @@ pub(crate) enum DiscZipRoots {
     /// A PlayStation disc (CUE sheet and tracks): the DuckStation the shared
     /// resolver authorised, chosen when Play was pressed.
     Ps1(Box<Ps1ZipSetup>),
+    /// A PlayStation 2 disc image: the PCSX2 profile that can be started.
+    Ps2(Box<Ps2ZipSetup>),
+}
+
+/// What starts PCSX2 on a disc unpacked from a ZIP.
+#[derive(Clone, Debug)]
+pub(crate) struct Ps2ZipSetup {
+    pub(crate) roots: archivefs_core::patch_manager::Pcsx2ProfileDiscoveryRoots,
+    pub(crate) profile: archivefs_core::patch_manager::Pcsx2Profile,
+    pub(crate) firmware_evidence:
+        Vec<archivefs_core::dat::firmware_evidence::FirmwareIdentityRecord>,
 }
 
 /// What starts DuckStation on a disc unpacked from a ZIP.
@@ -149,7 +160,7 @@ impl DiscZipRoots {
             }
             DiscZipRoots::Xbox360(roots) => archivefs_core::launch::xenia_for_disc(roots).map(drop),
             // The profile was resolved when Play was pressed; the start checks it again.
-            DiscZipRoots::Ps1(_) => Ok(()),
+            DiscZipRoots::Ps1(_) | DiscZipRoots::Ps2(_) => Ok(()),
         }
     }
 }
@@ -175,6 +186,7 @@ impl DiscZipRequest {
             DiscZipRoots::Xbox(..) => "xemu",
             DiscZipRoots::Xbox360(_) => "xenia",
             DiscZipRoots::Ps1(_) => "duckstation",
+            DiscZipRoots::Ps2(_) => "pcsx2",
         }
     }
 
@@ -191,6 +203,7 @@ impl DiscZipRequest {
             DiscZipRoots::Xbox(..) => "Xbox",
             DiscZipRoots::Xbox360(_) => "Xbox360",
             DiscZipRoots::Ps1(_) => unreachable!("a PlayStation disc is started by execute_ps1"),
+            DiscZipRoots::Ps2(_) => "PS2",
         };
         let folder = disc_zip_stage::disc_play_folder()?;
         let settings = archivefs_core::disc_keep::DiscPlaySettings::load();
@@ -232,6 +245,13 @@ impl DiscZipRequest {
                     .map(StandaloneProcess::Xenia)
             }
             DiscZipRoots::Ps1(_) => unreachable!("a PlayStation disc is started by execute_ps1"),
+            DiscZipRoots::Ps2(setup) => archivefs_core::launch::launch_pcsx2_from_zip(
+                staged,
+                &setup.profile,
+                &setup.roots,
+                &setup.firmware_evidence,
+            )
+            .map(StandaloneProcess::Pcsx2),
         }
     }
 

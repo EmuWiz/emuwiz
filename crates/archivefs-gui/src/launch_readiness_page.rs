@@ -2024,6 +2024,8 @@ pub(crate) enum StandaloneProcess {
         >,
     ),
     DuckStation(LaunchedDuckStationProcess),
+    /// PCSX2 on a disc unpacked from a ZIP.
+    Pcsx2(LaunchedPcsx2Process),
     Ppsspp(LaunchedPpssppProcess),
     FsUae(archivefs_core::launch::process_spawn::WatchedProcess),
     FsUaeIpfZip(archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipSession),
@@ -2430,6 +2432,7 @@ impl StandaloneLaunchState {
                         session.is_finished()
                     }
                     StandaloneProcess::DuckStation(p) => p.poll().is_some(),
+                    StandaloneProcess::Pcsx2(p) => p.poll().is_some(),
                     StandaloneProcess::Ppsspp(p) => p.poll().is_some(),
                     StandaloneProcess::MelonDs(p) => p.poll().is_some(),
                     StandaloneProcess::MelonDsCheats(session) => {
@@ -2965,6 +2968,7 @@ impl StandaloneLaunchRequest {
             Self::DiscZip(request) => match request.adapter() {
                 "xemu" => "xemu",
                 "duckstation" => "DuckStation",
+                "pcsx2" => "PCSX2",
                 _ => "Xenia",
             },
             Self::FsUaeAdf(_) | Self::FsUaeIpfZip(_) => "FS-UAE",
@@ -8893,6 +8897,11 @@ pub(crate) fn show_standalone_launch_action(
                     && let Some(report) = process.poll()
                 {
                     ui.label(exit_line("DuckStation", report));
+                }
+                if let StandaloneProcess::Pcsx2(process) = process
+                    && let Some(report) = process.poll()
+                {
+                    ui.label(exit_line("PCSX2", report));
                 }
                 if let StandaloneProcess::MelonDs(process) = process
                     && let Some(report) = process.poll()

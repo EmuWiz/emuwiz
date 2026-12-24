@@ -110,6 +110,33 @@ fn ps1_zip_setup(
     })
 }
 
+/// The PCSX2 a zipped PlayStation 2 disc is started with: the one profile of the
+/// scanned PCSX2 setup that can be started. Never a guess between two.
+fn ps2_zip_setup(
+    readiness: &crate::emulator_readiness_state::EmulatorReadinessState,
+) -> Option<launch_readiness_page::disc_zip::Ps2ZipSetup> {
+    let Pcsx2LaunchProfilesState::Ready(ready) = &readiness.pcsx2_launch_profiles else {
+        return None;
+    };
+    let mut startable = ready.discovery.profiles.iter().filter(|profile| {
+        archivefs_core::patch_manager::resolve_pcsx2_native_launch_binding(profile, &ready.roots)
+            .is_ok()
+    });
+    let profile = startable.next()?.clone();
+    if startable.next().is_some() {
+        return None;
+    }
+    let firmware_evidence = match &readiness.pcsx2_firmware_evidence {
+        Pcsx2FirmwareEvidenceState::Ready(evidence) => evidence.clone(),
+        _ => Vec::new(),
+    };
+    Some(launch_readiness_page::disc_zip::Ps2ZipSetup {
+        roots: ready.roots.clone(),
+        profile,
+        firmware_evidence,
+    })
+}
+
 /// Where to look for the emulator that plays a zipped disc, for `system`
 /// ("Xbox", "Xbox360" or "PSX"). The same places the Launch page looks.
 pub(crate) fn disc_zip_roots(
@@ -154,6 +181,11 @@ pub(crate) fn disc_zip_roots(
     }
     if system.eq_ignore_ascii_case(archivefs_core::launch::DUCKSTATION_SUPPORTED_PLATFORM_ID) {
         return ps1_zip_setup(readiness).map(|setup| DiscZipRoots::Ps1(Box::new(setup)));
+    }
+    if system
+        .eq_ignore_ascii_case(archivefs_core::launch::pcsx2_command::PCSX2_SUPPORTED_PLATFORM_ID)
+    {
+        return ps2_zip_setup(readiness).map(|setup| DiscZipRoots::Ps2(Box::new(setup)));
     }
     None
 }
