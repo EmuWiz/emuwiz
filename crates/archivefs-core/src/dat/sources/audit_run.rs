@@ -4239,6 +4239,36 @@ game (
         );
     }
 
+    /// The list verifies by SHA-1 and an ordinary catalogue has the file only by
+    /// CRC32: the probable answer neither names nor contradicts, so the combined
+    /// verdict is still an exact match (from the list).
+    #[test]
+    fn a_crc_only_catalogue_does_not_spoil_a_list_that_verified_by_sha1() {
+        let tree = tempfile::tempdir().unwrap();
+        let games = tree.path().join("games");
+        std::fs::create_dir(&games).unwrap();
+        let bytes = b"barbarian two";
+        std::fs::write(games.join("Barbarian II (1990)(Ocean).bin"), bytes).unwrap();
+        let crc = tree.path().join("crc.dat");
+        std::fs::write(
+            &crc,
+            crc_only_dat("Barbarian II", "Barbarian II.bin", bytes),
+        )
+        .unwrap();
+        let list = tree.path().join("gx4000.xml");
+        std::fs::write(
+            &list,
+            software_list_dat("barb2", "Barbarian II", "barb2.bin", bytes),
+        )
+        .unwrap();
+        let both = run(vec![source(crc, "crc"), source(list, "list")], games);
+        assert!(
+            matches!(both.report.entries[0].verdict, AuditVerdict::Exact { .. }),
+            "{:?}",
+            both.report.entries[0].verdict
+        );
+    }
+
     /// A list that is itself unsure (the same bytes under two entries) never
     /// blocks a match another catalogue verified; alone it still does.
     #[test]

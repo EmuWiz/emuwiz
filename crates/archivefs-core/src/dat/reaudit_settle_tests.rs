@@ -146,6 +146,23 @@ fn a_list_code_does_not_spoil_the_one_release_of_two_catalogues() {
     );
 }
 
+/// The list verified by SHA-1; an ordinary catalogue has the file only by CRC.
+/// The probable answer neither names nor contradicts: the list decides.
+#[test]
+fn a_crc_only_answer_does_not_mask_a_list_that_verified_by_sha1() {
+    let seen = [
+        (
+            Seen::Probable(Some("Barbarian II".into())),
+            DatEcosystem::NoIntro,
+        ),
+        v(DatEcosystem::MAMESoftwareList, "barb2"),
+    ];
+    match settle_of(&seen) {
+        Settled::Match(indexes) => assert_eq!(indexes, vec![1]),
+        other => panic!("the list should decide: {}", describe(&other)),
+    }
+}
+
 fn describe(settled: &Settled) -> String {
     match settled {
         Settled::Match(_) => "match".into(),
