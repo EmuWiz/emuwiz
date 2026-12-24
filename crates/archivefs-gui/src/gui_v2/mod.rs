@@ -769,6 +769,8 @@ pub(super) struct App {
     reset_page_scroll: bool,
     /// Set by Back: the next page change returns to where the page was left.
     restore_page_scroll: bool,
+    /// The game the Museum was open on when it was left (see navigation_changed).
+    parked_museum_game: Option<Box<library::Game>>,
     reset_all_tools_scroll: bool,
     /// Last window size seen, so a resize can ask for a follow-up repaint.
     last_screen_size: Option<egui::Vec2>,
@@ -965,6 +967,7 @@ impl App {
             romm_library_job: None,
             reset_page_scroll: false,
             restore_page_scroll: false,
+            parked_museum_game: None,
             reset_all_tools_scroll: false,
             last_screen_size: None,
             scrolled_organisation_view: organisation::OrganisationView::default(),
@@ -2108,9 +2111,20 @@ impl App {
     fn navigation_changed(&mut self) {
         // Choosing any location closes the All Tools browser.
         self.simple.all_tools = false;
-        // Only the tile on Game Details opens the Museum on one game.
+        // Only the tile on Game Details opens the Museum on one game. Leaving
+        // the Museum (to Cheats & Mods from its card, say) parks that game;
+        // Back brings the same game back, any other way in shows the whole
+        // Museum.
         if self.router.current != Route::Tool(routes::ToolPage::RosettaMuseum) {
-            self.cheats_centre.known.set_museum_game(None);
+            if let Some(game) = self.cheats_centre.known.take_museum_game() {
+                self.parked_museum_game = Some(game);
+            }
+        } else if self.restore_page_scroll {
+            if let Some(game) = self.parked_museum_game.take() {
+                self.cheats_centre.known.set_museum_game(Some(&game));
+            }
+        } else {
+            self.parked_museum_game = None;
         }
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;

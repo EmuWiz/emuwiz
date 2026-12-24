@@ -1,6 +1,6 @@
-//! Remembers where the person was on each page, so going Back returns to the
-//! same place. A page opened from another page (a link, a card, the sidebar)
-//! starts at its top.
+//! Remembers where the person was on each page, so going Back, or opening the
+//! page again from the sidebar, returns to the same place. A page opened from
+//! a link, a card or a button on another page starts at its top.
 //!
 //! The search text, system and other filters already live in the app and
 //! survive navigation; the Library shelf keeps its own scroller. What was lost
@@ -53,7 +53,7 @@ fn scroller_id(ui: &egui::Ui, section: Section) -> egui::Id {
 /// Call once a frame, before the page scroller is drawn. When the page has
 /// changed, saves the position of the page just left and puts the new page's
 /// scroller back where it was last time when `by_back` (the person pressed
-/// Back), and at its top otherwise. `to_top` forces the top, for a view change
+/// Back or chose the page in the sidebar), and at its top otherwise. `to_top` forces the top, for a view change
 /// inside one page.
 pub(super) fn apply(ui: &egui::Ui, route: &Route, to_top: bool, by_back: bool) {
     let key = format!("{route:?}");
@@ -155,6 +155,14 @@ mod tests {
             frame(&a, None, false),
             0.0,
             "a page opened from another page starts at its top"
+        );
+        // The sidebar behaves like Back: it returns to where the page was left.
+        frame(&a, Some(250.0), false);
+        frame(&b, None, false);
+        assert_eq!(
+            frame(&a, None, true),
+            250.0,
+            "choosing the page in the sidebar returns to where it was"
         );
     }
 }

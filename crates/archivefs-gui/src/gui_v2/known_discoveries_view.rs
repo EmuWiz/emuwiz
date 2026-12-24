@@ -526,6 +526,11 @@ impl KnownView {
     }
 
     /// Opens the Museum page on this game's exhibits, or on all (`None`).
+    /// Takes the game the Museum is open on, leaving the whole Museum.
+    pub(super) fn take_museum_game(&mut self) -> Option<Box<Game>> {
+        self.museum_game.take()
+    }
+
     pub(super) fn set_museum_game(&mut self, game: Option<&Game>) {
         self.museum_game = game.map(|game| Box::new(game.clone()));
         self.leads.forget();

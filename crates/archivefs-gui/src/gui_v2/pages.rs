@@ -482,7 +482,11 @@ impl App {
                 });
             self.app_chrome(context);
             match chosen {
-                Some(super::nav_groups::NavChoice::Open(route)) => self.go(route),
+                Some(super::nav_groups::NavChoice::Open(route)) => {
+                    self.go(route);
+                    // The sidebar returns to where the page was left.
+                    self.restore_page_scroll = true;
+                }
                 Some(super::nav_groups::NavChoice::OpenTools) => self.open_all_tools(),
                 None => {}
             }
@@ -507,6 +511,7 @@ impl App {
                             .clicked()
                         {
                             self.go(Route::BrowsePlay);
+                            self.restore_page_scroll = true;
                         }
                     });
                     super::simple_shell::show_focus_reveal_scroll(
@@ -564,6 +569,7 @@ impl App {
                                         } else {
                                             Route::Section(*section)
                                         });
+                                        self.restore_page_scroll = true;
                                     }
                                 });
                             }
