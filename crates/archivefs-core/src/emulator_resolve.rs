@@ -1342,23 +1342,26 @@ mod tests {
 
     #[test]
     fn duckstation_version_is_read_only_when_the_release_and_its_commit_string_agree() {
-        let both = b"junk\0v1.2\00.1-13173\0more\00.1-13173-gada626051\0end";
+        let both = b"junk\x00v1.2\x000.1-13173\x00more\x000.1-13173-gada626051\x00end";
         assert_eq!(
             duckstation_version_in_bytes(both).as_deref(),
             Some("0.1-13173")
         );
         // A lone number, or a commit string whose release is not also there,
         // or a different program's text, is not a version EmuWiz reads.
-        assert_eq!(duckstation_version_in_bytes(b"x\00.1-13173\0y"), None);
+        assert_eq!(duckstation_version_in_bytes(b"x\x000.1-13173\x00y"), None);
         assert_eq!(
-            duckstation_version_in_bytes(b"x\00.1-13173-gada626051\0y"),
+            duckstation_version_in_bytes(b"x\x000.1-13173-gada626051\x00y"),
             None
         );
         assert_eq!(
-            duckstation_version_in_bytes(b"0.1-99999\00.1-13173-gada626051\0"),
+            duckstation_version_in_bytes(b"0.1-99999\x000.1-13173-gada626051\x00"),
             None
         );
-        assert_eq!(duckstation_version_in_bytes(b"0.14.0\0v2.9.237\0"), None);
+        assert_eq!(
+            duckstation_version_in_bytes(b"0.14.0\x00v2.9.237\x00"),
+            None
+        );
         assert_eq!(duckstation_version_in_bytes(b""), None);
     }
 
