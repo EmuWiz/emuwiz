@@ -1082,9 +1082,6 @@ pub(super) fn game_source(selection: &crate::launch::RetroArchCommandSelection) 
     }
 }
 
-/// Whether save observation exists for this launch at all (owner scope):
-/// see [`observation_applies`]. Everything else is unsupported, not failed.
-#[must_use]
 /// The observer folder's name starts with this.
 const OBSERVER_DIR_PREFIX: &str = "emuwiz-sram-observer-";
 
@@ -1148,6 +1145,9 @@ pub fn sweep_stale_observer_folders(tmp: &Path, min_age: std::time::Duration) ->
     removed
 }
 
+/// Whether save observation exists for this launch at all (owner scope):
+/// see [`observation_applies`]. Everything else is unsupported, not failed.
+#[must_use]
 pub(crate) fn observation_supported(command: &RetroArchCommand) -> bool {
     !OBSERVER.is_empty()
         && observation_applies(
