@@ -1041,7 +1041,9 @@ fn a_second_lookup_joins_the_running_check_and_closing_stops_it() {
         lookup_with(&slow, &dir, &[], &[]),
         Some(Lookup::Checking)
     ));
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Only two checks run at a time: it starts once those of the tests beside
+    // this one leave it a place.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !calls.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
