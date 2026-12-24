@@ -609,14 +609,17 @@ impl StorageWatch {
             .as_ref()
             .is_some_and(|(_, at)| at.elapsed() < self.0.facts_refresh);
         if let (false, Some(mount), Storage::Local) = (fresh, place.mount_id, place.storage) {
-            // A second disk: asked by the one thread it has, never by the
-            // window and never by a reader process per question.
+            // A second disk: asked by the one thread it has, not by the
+            // window (which waits a few milliseconds at most) and not by a
+            // reader process per question.
             drop(state);
-            if self.ask_second_disk(mount, key.clone()) {
-                return Held::Known(Bounded::Stalled);
-            }
+            let in_line = self.ask_second_disk(mount, key.clone());
             return match held {
                 Some((answer, _)) => Held::Known(answer),
+                // Not in line yet (the disk's line is full): "checking", and
+                // asked again at the next draw, once the thread has answered
+                // some and woken the window.
+                None if !in_line => Held::Pending,
                 None => match self.wait_briefly(&key) {
                     Some(answer) => Held::Known(answer),
                     None => Held::Pending,
@@ -659,24 +662,28 @@ impl StorageWatch {
     }
 
     /// Puts one question about a second disk in line for the disk's thread,
-    /// starting that thread when none runs. The thread asks through
-    /// [`bounded_paths::PathGate`], whose process-wide memory of a look that
-    /// has not come back is shared with every other part of the program: a
-    /// disk with a look hanging gets no second thread from here, and none
-    /// from there while this one hangs. More than [`OWN_WAITING`] waiting is
-    /// said to be not answering. Returns whether the disk is said so.
+    /// starting that thread when none runs; false when the line is full (the
+    /// question is then simply asked again at the next draw: a healthy disk
+    /// is never said to be silent for being asked a lot).
+    ///
+    /// The thread asks through [`PathGate`], and a fresh gate is safe because
+    /// of the process-wide STUCK memory of `bounded_paths`: a look that has
+    /// not come back is remembered there for every gate, so a disk with a look
+    /// hanging gets no second thread from here, and none from there while
+    /// this one hangs. "Not answering" is only ever said when the gate really
+    /// gave a look up.
     fn ask_second_disk(&self, mount: u64, key: (PathBuf, bool)) -> bool {
         let mut state = self.state();
         if state.own.entry(mount).or_default().waiting.len() >= OWN_WAITING {
-            return true;
+            return false;
         }
         if !state.asking.insert(key.clone()) {
-            return false;
+            return true;
         }
         let disk = state.own.entry(mount).or_default();
         disk.waiting.push_back(key);
         if disk.serving {
-            return false;
+            return true;
         }
         disk.serving = true;
         drop(state);
@@ -694,7 +701,7 @@ impl StorageWatch {
                 }
             }
         }
-        false
+        started.is_ok()
     }
 
     /// The thread of one second disk: answers what waits for it, one question

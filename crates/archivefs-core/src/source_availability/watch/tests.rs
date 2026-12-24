@@ -719,3 +719,33 @@ fn closing_with_a_hung_second_disk_look_is_quick() {
     assert!(closing.elapsed() < Duration::from_secs(1));
     drop(release);
 }
+
+/// A big library on a healthy second disk (more questions than the disk's
+/// line holds) is never shown as "not answering": the surplus is "checking"
+/// and is asked again, until everything is known.
+#[test]
+fn many_paths_on_a_healthy_second_disk_are_never_said_to_be_silent() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<PathBuf> = (0..600)
+        .map(|n| {
+            let file = dir.path().join(format!("game-{n}.bin"));
+            fs::write(&file, b"x").unwrap();
+            file
+        })
+        .collect();
+    let watch = second_disk_watch(dir.path(), Duration::from_secs(5))
+        .with_second_disk_stat(gate_for(dir.path(), 5000), SourceProber::stat_here);
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut known = vec![false; paths.len()];
+    while known.iter().any(|done| !done) {
+        assert!(Instant::now() < until, "not all known in the end");
+        for (index, path) in paths.iter().enumerate() {
+            match watch.stat(path, true) {
+                Held::Known(Bounded::Answered(_)) => known[index] = true,
+                Held::Pending => {}
+                other => panic!("a healthy disk was shown as {other:?}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

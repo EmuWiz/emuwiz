@@ -996,8 +996,8 @@ impl SourceProber {
         self.stat_at(path, follow, &place)
     }
 
-    /// The file's facts, looked at directly by the calling thread (which is
-    /// never the window's for any disk that can be asleep).
+    /// The file's facts, looked at directly by the calling thread (for a disk
+    /// that can be asleep, a thread of its own, not the window's).
     pub(super) fn stat_here(path: &Path, follow: bool) -> Bounded<FileFacts> {
         let metadata = if follow {
             std::fs::metadata(path)
