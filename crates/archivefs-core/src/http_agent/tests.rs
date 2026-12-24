@@ -414,6 +414,7 @@ fn panic_cleanup_joins_listeners_closes_sockets_and_reaps_the_child() {
     let server = Server::start(Reply::Http);
     let address = server.address;
     let joined = server.joined.clone();
+    let listener = server.listener.clone();
     let mut stream = TcpStream::connect(address).unwrap();
     stream.write_all(b"GET /incomplete").unwrap();
     server.wait_for_connection();
@@ -425,20 +426,40 @@ fn panic_cleanup_joins_listeners_closes_sockets_and_reaps_the_child() {
         let _child = child;
         assert!(false, "synthetic parent assertion");
     }));
-    assert!(panic.is_err());
-    assert!(joined.load(Ordering::SeqCst));
-    assert!(reaped.load(Ordering::SeqCst));
-    assert!(child_tree_report.is_none_or(|report| {
-        crate::test_environment::reported_child_tree(&report)
-            .is_none_or(|tree| std::fs::symlink_metadata(tree).is_err())
-    }));
+    assert!(panic.is_err(), "the synthetic assertion unwound");
+    assert!(
+        joined.load(Ordering::SeqCst),
+        "the listener thread was joined while unwinding"
+    );
+    // Our own listening socket is closed: its only owner, the listener
+    // thread, has ended. (Connecting to the port proved less: another
+    // test's listener may be given the freed port, and a loaded loopback
+    // may not refuse within a short wait.)
+    assert!(
+        listener.upgrade().is_none(),
+        "the listening socket survived unwinding"
+    );
+    assert!(
+        reaped.load(Ordering::SeqCst),
+        "the child was reaped while unwinding"
+    );
+    // The child's isolation tree is gone; its removal may still be under
+    // way in another cleaner, so it is waited for, with a deadline.
+    let tree_left = || {
+        child_tree_report.as_ref().is_some_and(|report| {
+            crate::test_environment::reported_child_tree(report)
+                .is_some_and(|tree| std::fs::symlink_metadata(tree).is_ok())
+        })
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    while tree_left() {
+        assert!(
+            Instant::now() < until,
+            "the child's isolation tree is still there 20 s after unwinding"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     drop(stream);
-    // Connection refusal proves the listener is closed without depending on
-    // platform-specific TIME_WAIT rules for rebinding an accepted socket.
-    let error = TcpStream::connect_timeout(&address, Duration::from_millis(100))
-        .err()
-        .expect("listener survived unwinding");
-    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
 }
 
 #[test]
