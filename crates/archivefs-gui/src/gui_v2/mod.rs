@@ -3394,15 +3394,11 @@ impl App {
                                     }
                                 }
                                 Payload::SaveSnapshotHistory { report, generation } => {
-                                    let panel = &mut self.saves_states.snapshots;
-                                    if panel.history_job == Some(id) {
-                                        panel.history_job = None;
-                                    }
-                                    if generation == self.saves_states.generation {
-                                        panel.report = Some(report);
-                                    } else {
-                                        panel.loaded_for = None;
-                                    }
+                                    save_snapshots::history_received(
+                                        self,
+                                        id,
+                                        Ok((report, generation)),
+                                    );
                                     self.activity.finish(
                                         id,
                                         "Save snapshots checked. No files were changed.".into(),
@@ -3829,7 +3825,7 @@ impl App {
                                 self.saves_states.loading = false;
                             }
                             if self.saves_states.snapshots.history_job == Some(id) {
-                                self.saves_states.snapshots.history_job = None;
+                                save_snapshots::history_received(self, id, Err(error.clone()));
                             }
                             if self.saves_states.card_restore.job == Some(id) {
                                 card_restore::job_failed(self, &error);

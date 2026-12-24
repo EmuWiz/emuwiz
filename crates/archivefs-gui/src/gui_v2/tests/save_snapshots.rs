@@ -393,3 +393,153 @@ fn a_save_state_is_offered_with_its_version_warning_but_not_with_another() {
     record.warnings.push("unreadable".into());
     assert!(snapshot_target(&record, &game).is_err());
 }
+
+/// Renders the game page's "earlier saves" section (once per page).
+fn render_backups(context: &egui::Context, app: &mut App) -> Vec<String> {
+    let output = context.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                super::super::save_snapshots::show_pre_cheat_backups(ui, app);
+            });
+        },
+    );
+    text(&output)
+}
+
+/// The owner's stale save-history defect: the previous game's backups (with
+/// working Restore and Undo) must never be on another game's page. Its list
+/// goes the moment another game is shown; a late answer for a game no longer
+/// shown is discarded (A -> B -> A); a failed read lists nothing and says why,
+/// with Try again.
+#[test]
+fn another_games_save_history_is_never_shown_after_a_switch_a_late_answer_or_a_failed_read() {
+    use super::super::save_snapshots::{ensure_history, history_received, history_try_again};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let dir = tempfile::tempdir().unwrap();
+    app.saves_states.snapshots.root = Some(dir.path().join("snapshots"));
+    app.saves_states.snapshots.root_resolved = true;
+    let generation = app.saves_states.generation;
+    let save_a = dir.path().join("Game A.srm");
+    let save_b = dir.path().join("Game B.srm");
+    let target_a = target_for(&save_a, StateEmulator::RetroArch);
+    let target_b = target_for(&save_b, StateEmulator::RetroArch);
+    // A queued read: the job id the worker would answer with.
+    let queued = |app: &mut App, id: u64| app.saves_states.snapshots.history_job = Some(id);
+
+    // Game A shown and read.
+    ensure_history(&mut app, 1, vec![target_a.clone()], None);
+    queued(&mut app, 7);
+    history_received(
+        &mut app,
+        7,
+        Ok((
+            report_for(&save_a, EmulatorUseStatus::NotDetected),
+            generation,
+        )),
+    );
+    assert!(app.saves_states.snapshots.report.is_some());
+
+    // Game B shown: A's list is gone at once, before B's read answers.
+    ensure_history(&mut app, 2, vec![target_b.clone()], None);
+    assert!(
+        app.saves_states.snapshots.report.is_none(),
+        "A's list on B's page"
+    );
+    queued(&mut app, 8);
+    // A late answer for A (an older job) is not listed on B's page.
+    history_received(
+        &mut app,
+        7,
+        Ok((
+            report_for(&save_a, EmulatorUseStatus::NotDetected),
+            generation,
+        )),
+    );
+    assert!(app.saves_states.snapshots.report.is_none());
+
+    // Back to A while B's read still runs; B's answer arrives late.
+    ensure_history(&mut app, 1, vec![target_a.clone()], None);
+    assert!(app.saves_states.snapshots.report.is_none());
+    history_received(
+        &mut app,
+        8,
+        Ok((
+            report_for(&save_b, EmulatorUseStatus::NotDetected),
+            generation,
+        )),
+    );
+    assert!(
+        app.saves_states.snapshots.report.is_none(),
+        "B's list on A's page"
+    );
+    // A is read afresh.
+    ensure_history(&mut app, 1, vec![target_a.clone()], None);
+    queued(&mut app, 9);
+    history_received(
+        &mut app,
+        9,
+        Ok((
+            report_for(&save_a, EmulatorUseStatus::NotDetected),
+            generation,
+        )),
+    );
+    assert!(
+        app.saves_states
+            .snapshots
+            .report
+            .as_ref()
+            .unwrap()
+            .records
+            .contains_key(&save_a)
+    );
+
+    // Game B shown and its read fails (its save drive is away): nothing is
+    // listed, the page says why, with Try again; no Restore anywhere.
+    ensure_history(&mut app, 2, vec![target_b.clone()], None);
+    queued(&mut app, 10);
+    history_received(&mut app, 10, Err("the drive did not answer".into()));
+    assert!(app.saves_states.snapshots.report.is_none());
+    let shown = render_backups(&context, &mut app);
+    assert!(
+        shown.iter().any(
+            |s| s.contains("could not be read: the drive did not answer")
+                && s.contains("connect it and press Try again")
+        ),
+        "{shown:?}"
+    );
+    assert!(shown.iter().any(|s| s == "Try again"));
+    let record_b = card_record(&save_b, StateEmulator::RetroArch);
+    let section = text(&render_section(
+        &context,
+        &mut app,
+        &record_b,
+        Ok(&target_b),
+        None,
+    ));
+    assert!(
+        section.iter().any(|s| s.contains("see the note above")),
+        "{section:?}"
+    );
+    assert!(
+        !section.iter().any(|s| s.contains("Restore")),
+        "{section:?}"
+    );
+    // The failure is not retried in a loop; Try again reads once more.
+    ensure_history(&mut app, 2, vec![target_b.clone()], None);
+    assert!(app.saves_states.snapshots.history_problem.is_some());
+    history_try_again(&mut app);
+    ensure_history(&mut app, 2, vec![target_b], None);
+    assert!(app.saves_states.snapshots.history_problem.is_none());
+    assert_eq!(
+        app.saves_states.snapshots.history_for,
+        Some((2, generation))
+    );
+}

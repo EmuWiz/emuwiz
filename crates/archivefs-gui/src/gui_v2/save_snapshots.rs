@@ -160,7 +160,18 @@ pub(super) struct SnapshotPanelState {
     pub(super) root_resolved: bool,
     /// (game, inventory generation) the current report belongs to.
     pub(super) loaded_for: Option<(i64, u64)>,
+    /// Only ever the history of `wanted`, the game page shown now: cleared
+    /// the moment another game (or inventory) is shown, so no other game's
+    /// backups, and no Restore or Undo for them, are ever on this page.
     pub(super) report: Option<SnapshotReport>,
+    /// (game, inventory generation) of the page shown now.
+    pub(super) wanted: Option<(i64, u64)>,
+    /// (game, inventory generation) the running history read is for: a
+    /// result for any other is discarded.
+    pub(super) history_for: Option<(i64, u64)>,
+    /// Why the shown game's history could not be read (a drive away, for
+    /// example): said on the page, with Try again; nothing is listed.
+    pub(super) history_problem: Option<String>,
     pub(super) history_job: Option<u64>,
     pub(super) create_job: Option<u64>,
     pub(super) feedback: Option<(bool, String)>,
@@ -618,6 +629,19 @@ pub(super) fn backup_target(
 /// "Backups taken before cheats" on a game page: each can be restored to the
 /// place it was kept from, with the unproved-owner warning and confirm.
 pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
+    if let Some(problem) = app.saves_states.snapshots.history_problem.clone() {
+        ui.add_space(theme::SPACE_XS);
+        ui.colored_label(
+            theme::WARNING,
+            format!(
+                "This game's earlier saves and backups could not be read: {problem}. If its save drive is disconnected, connect it and press Try again. Nothing is listed until they can be read, so nothing of another game can be restored here. Nothing was changed."
+            ),
+        );
+        if ui.button("Try again").clicked() {
+            history_try_again(app);
+        }
+        return;
+    }
     let Some((backups, undo)) = app
         .saves_states
         .snapshots
@@ -715,23 +739,68 @@ pub(super) fn ensure_history(
     targets: Vec<SnapshotTarget>,
     game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
 ) {
-    let generation = app.saves_states.generation;
+    let key = (game_id, app.saves_states.generation);
     let panel = &mut app.saves_states.snapshots;
-    if panel.history_job.is_some()
-        || panel.create_job.is_some()
-        || panel.loaded_for == Some((game_id, generation))
-    {
+    // Another game shown: its predecessor's list goes at once, before
+    // anything waits for a read still running.
+    if panel.wanted != Some(key) {
+        panel.wanted = Some(key);
+        panel.report = None;
+        panel.history_problem = None;
+    }
+    if panel.history_job.is_some() || panel.create_job.is_some() || panel.loaded_for == Some(key) {
         return;
     }
     let Some(root) = panel.root() else {
         return;
     };
-    panel.loaded_for = Some((game_id, generation));
+    panel.loaded_for = Some(key);
+    panel.report = None;
+    panel.history_problem = None;
     if targets.is_empty() && game_content.is_none() {
         panel.report = Some(SnapshotReport::default());
         return;
     }
+    panel.history_for = Some(key);
     app.start_snapshot_history(root, targets, game_content);
+}
+
+/// A history result (or failure) for job `id`: kept only when it is for the
+/// game shown now; otherwise discarded and the shown game read afresh.
+pub(super) fn history_received(
+    app: &mut App,
+    id: u64,
+    result: Result<(SnapshotReport, u64), String>,
+) {
+    let generation = app.saves_states.generation;
+    let panel = &mut app.saves_states.snapshots;
+    if panel.history_job != Some(id) {
+        return;
+    }
+    panel.history_job = None;
+    let for_key = panel.history_for.take();
+    let current = for_key.is_some() && for_key == panel.wanted;
+    match result {
+        Ok((report, of_generation)) if current && of_generation == generation => {
+            panel.report = Some(report);
+            panel.history_problem = None;
+        }
+        Err(why) if current => {
+            panel.report = None;
+            panel.history_problem = Some(why);
+        }
+        // For a game no longer shown, or an older inventory: never listed;
+        // the game shown is read next.
+        _ => panel.loaded_for = None,
+    }
+}
+
+/// Try again after a failed read: nothing listed until it succeeds.
+pub(super) fn history_try_again(app: &mut App) {
+    let panel = &mut app.saves_states.snapshots;
+    panel.history_problem = None;
+    panel.report = None;
+    panel.loaded_for = None;
 }
 
 /// Starts the drive check of `game_id`'s untied battery saves when it is
@@ -803,6 +872,10 @@ pub(super) fn show(
         .as_ref()
         .and_then(|report| report.records.get(&record.path));
     let Some(record_snapshots) = record_snapshots else {
+        if panel.history_problem.is_some() {
+            ui.weak("Snapshots could not be read; see the note above.");
+            return;
+        }
         ui.weak(if busy {
             "Checking snapshots…"
         } else {
