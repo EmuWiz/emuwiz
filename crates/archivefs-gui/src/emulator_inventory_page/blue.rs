@@ -1024,6 +1024,10 @@ mod tests;
 /// emulator was really checked: one that could not be checked is counted and
 /// its reason named, never folded into "up to date".
 fn check_summary(results: &[UpdateResult]) -> String {
+    if results.is_empty() {
+        // "No installed emulator was found to check." says it already.
+        return String::new();
+    }
     let updates = results
         .iter()
         .filter(|r| r.status == UpdateStatus::UpdateAvailable)

@@ -388,7 +388,7 @@ pub fn enrich_with(
         if inventory
             .installations
             .iter()
-            .any(|i| i.executable_path == *path)
+            .any(|i| same_real_file(&i.executable_path, path))
         {
             continue;
         }
@@ -601,6 +601,18 @@ pub fn enrich_inventory(inventory: &mut EmulatorInventory) {
     );
 }
 
+/// Whether two paths are one file: a link and the file it leads to are one
+/// program. A path that cannot be resolved compares as text.
+fn same_real_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// The program the player chose in Emulator Setup is an installation too,
 /// wherever it lies: Setup lists it, so the update check lists it as well
 /// (a place outside the usual folders is no reason to leave it out). Only a
@@ -613,7 +625,11 @@ fn add_chosen_programs(
         let Some(path) = choice.path() else {
             continue;
         };
-        if path.is_file() && !programs.iter().any(|(_, known, _)| known == path) {
+        if path.is_file()
+            && !programs
+                .iter()
+                .any(|(_, known, _)| same_real_file(known, path))
+        {
             programs.push((id.clone(), path.to_path_buf(), false));
         }
     }
@@ -1295,5 +1311,35 @@ mod tests {
         // Already known: not added twice.
         add_chosen_programs(&mut programs, &choices);
         assert_eq!(programs.len(), 1);
+    }
+
+    #[test]
+    fn a_chosen_link_and_the_real_file_are_one_program_either_way_round() {
+        use crate::emulator_install_choice::Choice;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("Cemu-2.5-x86_64.AppImage");
+        fs::write(&real, b"x").unwrap();
+        let link = dir.path().join("Cemu.AppImage");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let choose = |path: &Path| {
+            let mut choices = std::collections::BTreeMap::new();
+            choices.insert(
+                "cemu".to_string(),
+                Choice::Path {
+                    path: path.to_path_buf(),
+                },
+            );
+            choices
+        };
+        // A known real file, a chosen link to it.
+        let mut programs = vec![("cemu".to_string(), real.clone(), false)];
+        add_chosen_programs(&mut programs, &choose(&link));
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs[0].1, real, "the entry already there is kept");
+        // A known link, the real file chosen.
+        let mut programs = vec![("cemu".to_string(), link.clone(), false)];
+        add_chosen_programs(&mut programs, &choose(&real));
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs[0].1, link, "the entry already there is kept");
     }
 }

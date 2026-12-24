@@ -647,3 +647,8 @@ fn up_to_date_is_said_only_when_everything_was_checked() {
     assert!(said.starts_with("1 emulator has an update."), "{said}");
     assert!(said.contains("1 could not be checked"), "{said}");
 }
+
+#[test]
+fn an_empty_check_says_no_sentence_of_its_own() {
+    assert_eq!(check_summary(&[]), "");
+}
