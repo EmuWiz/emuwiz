@@ -897,6 +897,110 @@ fn a_changed_output_is_a_visible_blocker_with_a_plain_reason() {
     ));
 }
 
+/// `entry` as recorded when its drive had another number, with the record of
+/// its game folder that proves the drive if the filesystem has an identity.
+fn under_another_number(directory: &Path, entry: &mut TransactionEntry) -> bool {
+    use archivefs_core::catalogue_health::SourceRootBinding;
+    let now = SourceRootBinding::inspect(directory).unwrap();
+    let mut then = now.clone();
+    then.device += 1;
+    entry.identity.dev += 1;
+    let folder = serde_json::json!({
+        "folder": 1, "root": directory, "root_identity": then,
+        "relative": [], "absolute": [],
+    });
+    entry.unknown.insert(
+        "organisation_catalogue_v1".into(),
+        serde_json::json!({
+            "database": directory.join("library.sqlite3"), "device": 1, "inode": 1,
+            "archive": 1, "old": folder, "new": folder,
+            "projections": [], "fingerprint": false,
+        }),
+    );
+    now.same_storage(&then)
+}
+
+#[test]
+fn a_new_drive_number_leaves_undo_on_offer_and_an_unproven_one_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, destination, mut entry) = real_output(dir.path());
+    let mut unproven = entry.clone();
+    unproven.identity.dev += 1;
+    let proven = under_another_number(dir.path(), &mut entry);
+    let preview = |entry: &TransactionEntry| {
+        check_undo_safety(&entry_of(
+            &tx("t", TransactionState::Applied, vec![entry.clone()]),
+            Source::CanonicalOrganisation,
+        ))
+    };
+    // A filesystem without an identity of its own proves nothing.
+    assert_eq!(preview(&entry).safe(), proven);
+    let refused = preview(&unproven);
+    assert!(!refused.safe());
+    assert_eq!(
+        refused.unavailable_because().as_deref(),
+        Some("Undo is unavailable because EmuWiz cannot prove that this is the same drive.")
+    );
+    assert!(refused.blockers[0].describe().contains("rename it again"));
+    // Another file at the place is still a changed one, whatever the number.
+    std::fs::write(&destination, b"edited after the rename, longer").unwrap();
+    for entry in [&entry, &unproven] {
+        assert!(matches!(
+            preview(entry).blockers[0],
+            Blocker::OutputChanged(_)
+        ));
+    }
+}
+
+/// A save played since the rename is not called a changed output: the look at
+/// the game's saves says whether it goes back. A missing one is still named.
+#[test]
+fn a_save_played_since_is_left_to_the_look_at_the_saves() {
+    use archivefs_core::dat::rom_organisation::game_rename::SAVE_ENTRY_KEY;
+    let dir = tempfile::tempdir().unwrap();
+    let (source, destination, mut entry) = real_output(dir.path());
+    entry
+        .unknown
+        .insert(SAVE_ENTRY_KEY.into(), serde_json::json!({ "game": source }));
+    let history = entry_of(
+        &tx("t", TransactionState::Applied, vec![entry]),
+        Source::CanonicalOrganisation,
+    );
+    std::fs::write(&destination, b"played after the rename, longer").unwrap();
+    assert!(check_undo_safety(&history).safe());
+    std::fs::remove_file(&destination).unwrap();
+    assert!(matches!(
+        check_undo_safety(&history).blockers[0],
+        Blocker::OutputMissing(_)
+    ));
+}
+
+/// A whole batch: every file of the drive goes by the one proven folder.
+#[test]
+fn a_batch_under_a_new_drive_number_leaves_undo_on_offer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut proven = false;
+    let entries: Vec<_> = (0..3)
+        .map(|n| {
+            let folder = dir.path().join(n.to_string());
+            std::fs::create_dir(&folder).unwrap();
+            let (_, _, mut entry) = real_output(&folder);
+            if n == 0 {
+                proven = under_another_number(dir.path(), &mut entry);
+            } else {
+                entry.identity.dev += 1;
+            }
+            entry
+        })
+        .collect();
+    let preview = check_undo_safety(&entry_of(
+        &tx("t", TransactionState::Applied, entries),
+        Source::CanonicalOrganisation,
+    ));
+    assert_eq!(preview.checked, 3);
+    assert_eq!(preview.safe(), proven, "{:?}", preview.blockers);
+}
+
 #[test]
 fn an_occupied_original_path_blocks_the_preview() {
     let dir = tempfile::tempdir().unwrap();
@@ -1376,4 +1480,187 @@ fn unrelated_renames_are_never_grouped() {
         bulk_step("bulk-2", "d", 1, EntryState::Applied),
     ];
     assert_eq!(build_entries(&sources(&apart, &[]), None).len(), 4);
+}
+
+fn outlook(games: &[(&str, usize)], held: &[&str]) -> UndoSaveOutlook {
+    UndoSaveOutlook {
+        games: games
+            .iter()
+            .map(|(game, saves)| (game.to_string(), *saves))
+            .collect(),
+        held: held
+            .iter()
+            .map(|game| HeldGame {
+                game: std::path::PathBuf::from(format!("/games/nes/{game}")),
+                reason: format!("Not undone yet: an older save is in the way. {game} stays."),
+                in_the_way: Some(std::path::PathBuf::from("/games/nes/Quest.srm")),
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// Reviewer C M2: the preview and confirm box cover the whole batch: only
+/// the games that go back are named and counted, each held one says why,
+/// and the button says how many of the games it undoes.
+#[test]
+fn an_undo_preview_counts_only_the_games_that_go_back() {
+    let some = outlook(
+        &[("A.nes", 0), ("B.nes", 1), ("C.nes", 0), ("D.nes", 2)],
+        &["Quest (USA).nes"],
+    );
+    let lines = undo_outlook_lines(&some, &[]);
+    assert_eq!(lines[0], "A.nes gets its old name back.");
+    assert_eq!(
+        lines[1],
+        "B.nes gets its old name back, and 1 newer save comes with it."
+    );
+    assert_eq!(
+        lines[3],
+        "D.nes gets its old name back, and 2 newer saves come with it."
+    );
+    assert!(lines[4].starts_with("Not undone yet: an older save is in the way."));
+    assert!(!lines.iter().take(4).any(|line| line.contains("Quest")));
+    assert_eq!(
+        confirm_button(Some(&Ok(some))).as_deref(),
+        Some("Undo 4 of 5 games")
+    );
+
+    // Every game held: no Undo button, only Check again.
+    assert_eq!(
+        confirm_button(Some(&Ok(outlook(&[], &["Quest (USA).nes"])))),
+        None
+    );
+    // A file still in flight from an interrupted Undo: it can be finished,
+    // although every other game is held.
+    let started = UndoSaveOutlook {
+        in_flight: 1,
+        ..outlook(&[], &["Quest (USA).nes"])
+    };
+    assert_eq!(
+        confirm_button(Some(&Ok(started.clone()))).as_deref(),
+        Some("Finish Undo")
+    );
+    assert_eq!(
+        undo_outlook_lines(&started, &[])[0],
+        "EmuWiz was interrupted while it moved 1 file. Undo finishes that first."
+    );
+    // Nothing held: the ordinary button.
+    assert_eq!(
+        confirm_button(Some(&Ok(outlook(&[("A.nes", 0)], &[])))).as_deref(),
+        Some(ORGANISATION_UNDO_CONFIRM)
+    );
+    // Many games: five named, the rest counted.
+    let many: Vec<(String, usize)> = (0..8).map(|n| (format!("G{n}.nes"), 0)).collect();
+    let many = UndoSaveOutlook {
+        games: many,
+        ..Default::default()
+    };
+    let lines = undo_outlook_lines(&many, &[]);
+    assert_eq!(lines.len(), 6);
+    assert_eq!(lines[5], "And 3 more games get their old names back.");
+}
+
+/// Reviewer C small items: a failed check stops "Checking…", and an older
+/// answer never replaces a newer one.
+#[test]
+fn an_older_undo_check_never_replaces_a_newer_one() {
+    let preview = |operation: &str| UndoPreview {
+        operation: operation.into(),
+        target: None,
+        will_change: Vec::new(),
+        receipt: String::new(),
+        checked: 0,
+        not_checked: 0,
+        blockers: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let mut view = HistoryViewState::default();
+    view.request_check("t1");
+    view.request_check("t1");
+    let numbers: Vec<u64> = view.check_requests.iter().map(|(_, n)| *n).collect();
+    assert_eq!(numbers, vec![1, 2]);
+    view.check_received(
+        "t1".into(),
+        1,
+        preview("old"),
+        Some(Ok(outlook(&[], &["Q.nes"]))),
+    );
+    assert!(
+        !view.previews.contains_key("t1"),
+        "the older answer is dropped"
+    );
+    assert!(view.pending_checks.contains_key("t1"));
+    view.check_received(
+        "t1".into(),
+        2,
+        preview("new"),
+        Some(Ok(outlook(&[("Q.nes", 0)], &[]))),
+    );
+    assert_eq!(view.previews["t1"].operation, "new");
+    assert!(!view.pending_checks.contains_key("t1"));
+
+    view.request_check("t2");
+    view.check_failed("t2");
+    assert!(
+        !view.pending_checks.contains_key("t2"),
+        "no endless Checking…"
+    );
+}
+
+/// Reviewer C C2: after a restart, a rename an Undo put partly back (one
+/// game held) reads "Partly undone" from its journal, never "Completed".
+#[test]
+fn a_partly_undone_rename_reads_so_after_a_restart() {
+    let partly = [tx(
+        "p",
+        TransactionState::Applied,
+        vec![
+            item("/g/A_X.nes", "/g/A.nes", EntryState::RolledBack),
+            item("/g/B_X.nes", "/g/B.nes", EntryState::Applied),
+        ],
+    )];
+    let entries = build_entries(&sources(&partly, &[]), None);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].outcome,
+        Outcome::PartlyPutBack { back: 1, still: 1 }
+    );
+    assert_eq!(
+        entries[0].outcome.label(),
+        "Partly undone (1 of 2 games back)"
+    );
+    assert_eq!(entries[0].undo, UndoStatus::Available);
+}
+
+/// Reviewer C on 618cbec1, B5: an Undo that did not finish never reads
+/// "Partly undone (0 of …)": with no game back yet it counts files.
+#[test]
+fn an_unfinished_undo_with_no_game_back_counts_files() {
+    let nothing_back = [tx(
+        "n",
+        TransactionState::RollbackFailed,
+        vec![
+            item("/g/A_X.nes", "/g/A.nes", EntryState::RollbackFailed),
+            item("/g/B_X.nes", "/g/B.nes", EntryState::Applied),
+        ],
+    )];
+    let entries = build_entries(&sources(&nothing_back, &[]), None);
+    assert_eq!(
+        entries[0].outcome.label(),
+        "Undo did not finish (2 of 2 files still to put back)"
+    );
+    let some_back = [tx(
+        "s",
+        TransactionState::RollbackFailed,
+        vec![
+            item("/g/A_X.nes", "/g/A.nes", EntryState::RolledBack),
+            item("/g/B_X.nes", "/g/B.nes", EntryState::RollbackFailed),
+        ],
+    )];
+    let entries = build_entries(&sources(&some_back, &[]), None);
+    assert_eq!(
+        entries[0].outcome.label(),
+        "Partly undone (1 of 2 games back)"
+    );
 }
