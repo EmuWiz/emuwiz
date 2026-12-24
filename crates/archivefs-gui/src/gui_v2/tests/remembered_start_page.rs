@@ -779,6 +779,34 @@ fn a_library_still_loading_never_says_0_games() {
     assert!(!strings.iter().any(|s| s == "0 games"), "{strings:?}");
 }
 
+/// The Library's list request goes out and is answered as the load's worker
+/// would (`show_start_page` gave the app its own channel, so the fixture's
+/// worker cannot): the answer the window waits for, then a frame.
+fn answer_the_list_request(
+    context: &egui::Context,
+    app: &mut App,
+    sender: &std::sync::mpsc::Sender<crate::gui_v2::backend::Event>,
+    size: [f32; 2],
+) {
+    if app.filter_dirty.is_some() {
+        app.filter_dirty = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    }
+    app.poll(context);
+    assert!(app.filter_inflight, "the list was asked for");
+    sender
+        .send(crate::gui_v2::backend::Event::Finished {
+            id: crate::gui_v2::backend::LIST_REQUEST_ID,
+            outcome: Ok(crate::gui_v2::backend::Payload::Filter {
+                indices: app.library.filter(&app.filter),
+                generation: app.filter_generation,
+            }),
+        })
+        .unwrap();
+    app.poll(context);
+    assert!(!app.filter_inflight, "answered");
+    frame(context, app, size);
+}
+
 /// Where `needle` is drawn in `output` (its first appearance).
 fn drawn_at(output: &egui::FullOutput, needle: &str) -> Option<egui::Rect> {
     fn visit(shape: &egui::Shape, needle: &str) -> Option<egui::Rect> {
@@ -791,97 +819,6 @@ fn drawn_at(output: &egui::FullOutput, needle: &str) -> Option<egui::Rect> {
         }
     }
     output.shapes.iter().find_map(|s| visit(&s.shape, needle))
-}
-
-/// A large library showing only its first rows, as at a start: the app,
-/// its context, the load's sender and id, the rows and the last frame.
-fn loading_with_first_rows() -> (
-    egui::Context,
-    App,
-    std::sync::mpsc::Sender<crate::gui_v2::backend::Event>,
-    u64,
-    Vec<archivefs_core::PersistedArchive>,
-    egui::FullOutput,
-) {
-    let context = egui::Context::default();
-    let mut app = fixture(&context);
-    let temp = dat_fixture(&names(1));
-    let template = load_library(&temp.db).unwrap().games[0].archive.clone();
-    let count = crate::gui_v2::browse_play::IMMEDIATE_FILTER_LIMIT + 50;
-    let archives = many_archives(&template, count);
-    let mut page_library = Library::new(archives[..300].to_vec());
-    page_library.mark_checks_pending();
-    page_library.mark_storage_pending();
-    let page = start_page::StartPage {
-        indices: Arc::new((0..300).collect()),
-        library: Arc::new(page_library),
-        total: None,
-        view: start_page::view_of(&Filter::default(), false, false).unwrap(),
-        systems: None,
-    };
-    let (sender, id) = show_start_page(&context, &mut app, page);
-    let mut first = Library::new(archives.clone());
-    first.mark_checks_pending();
-    first.mark_storage_pending();
-    sender
-        .send(crate::gui_v2::backend::Event::FirstRows {
-            id,
-            library: Arc::new(first),
-        })
-        .unwrap();
-    app.poll(&context);
-    let size = [1400.0, 900.0];
-    let shown = frame(&context, &mut app, size);
-    assert!(app.browse_play.start_shown.is_some(), "only the first rows");
-    assert!(!app.library.settled(), "the list is still loading");
-    (context, app, sender, id, archives, shown)
-}
-
-/// A click into the drawn "Search games" box, as a person does.
-fn click_search(context: &egui::Context, app: &mut App, shown: &egui::FullOutput) {
-    let size = [1400.0, 900.0];
-    let at = drawn_at(shown, "Search games")
-        .expect("the search box is drawn while loading")
-        .center();
-    let button = |pressed| egui::Event::PointerButton {
-        pos: at,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
-    frame_with_events(
-        context,
-        app,
-        size,
-        vec![egui::Event::PointerMoved(at), button(true)],
-    );
-    frame_with_events(context, app, size, vec![button(false)]);
-    frame(context, app, size);
-}
-
-#[test]
-fn a_click_into_the_search_while_loading_focuses_it() {
-    let (context, mut app, _sender, _id, _archives, shown) = loading_with_first_rows();
-    click_search(&context, &mut app, &shown);
-    assert!(context.text_edit_focused(), "the click focuses the search");
-}
-
-#[test]
-fn every_letter_typed_while_loading_is_kept_and_the_box_keeps_the_focus() {
-    let (context, mut app, _sender, _id, _archives, shown) = loading_with_first_rows();
-    click_search(&context, &mut app, &shown);
-    let mut typed = String::new();
-    for letters in ["G", "ame", " ", "0000", "7"] {
-        frame_with_events(
-            &context,
-            &mut app,
-            [1400.0, 900.0],
-            vec![egui::Event::Text(letters.into())],
-        );
-        typed.push_str(letters);
-        assert_eq!(app.filter.search, typed, "after {letters:?}");
-        assert!(context.text_edit_focused(), "focus after {letters:?}");
-    }
 }
 
 #[test]
@@ -947,25 +884,15 @@ fn letters_typed_into_the_search_while_only_the_first_rows_are_there_stay_and_ar
     }
     assert_eq!(app.filter.search, "Game 00007", "every letter is kept");
     assert!(context.text_edit_focused(), "the box keeps the focus");
-    let answered = |app: &mut App| {
-        for _ in 0..500 {
-            app.poll(&context);
-            frame(&context, app, size);
-            if !app.filter_inflight
-                && app.filter_dirty.is_none()
-                && app.browse_play.start_shown.is_none()
-                && app.browse_play.indices.len() == 1
-            {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        false
-    };
+    // The search is answered on the first rows.
+    answer_the_list_request(&context, &mut app, &sender, size);
     assert!(
-        answered(&mut app),
-        "the search is answered on the first rows"
+        app.browse_play.start_shown.is_none(),
+        "the early cards are gone"
     );
+    assert_eq!(app.browse_play.indices.len(), 1, "the game searched for");
+    assert_eq!(app.filter.search, "Game 00007");
+    assert!(context.text_edit_focused(), "still typing in the box");
     // The whole list arrives: the text, the focus and the answer stay.
     sender
         .send(crate::gui_v2::backend::Event::Finished {
@@ -977,7 +904,15 @@ fn letters_typed_into_the_search_while_only_the_first_rows_are_there_stay_and_ar
         .unwrap();
     app.poll(&context);
     assert!(app.library.settled(), "the whole list is in");
-    assert!(answered(&mut app), "answered again on the whole list");
+    frame(&context, &mut app, size);
+    if app.filter_inflight || app.filter_dirty.is_some() {
+        answer_the_list_request(&context, &mut app, &sender, size);
+    }
+    assert_eq!(
+        app.browse_play.indices.len(),
+        1,
+        "answered on the whole list"
+    );
     assert_eq!(app.filter.search, "Game 00007");
     assert!(context.text_edit_focused(), "still typing in the box");
     let game = &app.library.games[app.browse_play.indices[0]];
@@ -1064,15 +999,8 @@ fn first_card_move(size: [f32; 2], systems: Option<(f32, f32)>) -> (f32, Option<
         .expect("the first card")
         .top();
     assert!(drawn_at(&before, "#").is_none(), "no letters yet");
-    app.filter_dirty = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
-    for _ in 0..500 {
-        app.poll(&context);
-        frame(&context, &mut app, size);
-        if app.browse_play.start_shown.is_none() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    app.filter_dirty = Some(std::time::Instant::now());
+    answer_the_list_request(&context, &mut app, &sender, size);
     assert!(app.browse_play.start_shown.is_none(), "the answer arrived");
     frame(&context, &mut app, size);
     let after = frame(&context, &mut app, size);

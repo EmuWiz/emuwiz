@@ -296,25 +296,35 @@ fn a_record_whose_drive_did_not_answer_never_offers_undo_and_is_asked_about_agai
     else {
         panic!("history payload");
     };
-    let held = evidence
+    // A sealed record that offers Undo when its drive answers...
+    let answered: Vec<_> = organisations
         .iter()
-        .position(|item| item.status.trusted() && item.transaction.is_some())
-        .expect("a sealed record");
-    let transaction_id = evidence[held]
-        .transaction
-        .as_ref()
-        .unwrap()
-        .transaction_id
-        .clone();
-    evidence[held].status =
-        seal::EvidenceStatus::Unavailable("the drive did not answer in time".into());
-    assert!(!evidence[held].status.trusted(), "never trusted");
-    // As the backend builds it: only trusted records become organisations
-    // that can offer Undo.
+        .map(|t| t.transaction_id.clone())
+        .collect();
+    assert!(answered.iter().any(|id| id == "sealed-two"), "{answered:?}");
+    let transaction_id = "sealed-two".to_string();
+    let transaction = organisations
+        .iter()
+        .find(|t| t.transaction_id == transaction_id)
+        .cloned()
+        .unwrap();
+    // ...read again while its drive did not answer: as the backend builds
+    // it, the record is evidence only, never among the trusted records that
+    // can offer Undo.
     let organisations: Vec<_> = organisations
         .into_iter()
-        .filter(|transaction| transaction.transaction_id != transaction_id)
+        .filter(|t| t.transaction_id != transaction_id)
         .collect();
+    let status = seal::EvidenceStatus::Unavailable("the drive did not answer in time".into());
+    assert!(!status.trusted(), "never trusted");
+    evidence.push(seal::JournalEvidence {
+        journal_dir: estate.sealed.clone(),
+        file: estate.sealed.join(format!("{transaction_id}.json")),
+        file_id: transaction_id.clone(),
+        legacy_namespace: false,
+        transaction: Some(transaction),
+        status,
+    });
     app.canonical_organisation_history = organisations;
     app.journal_evidence = evidence;
     app.repair_history_read = true;
