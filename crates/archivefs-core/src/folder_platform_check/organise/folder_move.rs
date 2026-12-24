@@ -373,6 +373,11 @@ pub fn apply(
         &plan.destination,
         journal_dir,
     )?;
+    let reserved =
+        crate::dat::rom_organisation::game_rename::ReservedNames::read_whole(journal_dir)?;
+    if let Some(why) = reserved.conflict_in_folders(&plan.source, &plan.destination) {
+        return Err(format!("{why} Nothing was moved."));
+    }
     let now = capture_folder_layout(&plan.source)?;
     if now != plan.layout {
         return Err(format!(

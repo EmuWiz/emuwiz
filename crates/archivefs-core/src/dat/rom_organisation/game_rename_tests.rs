@@ -5628,3 +5628,101 @@ fn a_held_games_old_name_is_reserved_until_it_is_renamed_back_by_hand() {
     assert!(games[1].0.exists());
     assert!(names_an_undo_needs(&journal()).is_empty());
 }
+
+/// Reviewer C on the reserved names: a game an Undo HELD back (the
+/// transaction stays Applied) keeps its old name reserved too, compared
+/// without regard to case; Bulk Rename holds back only the game that would
+/// take it; a move to another drive is refused; a damaged History record is
+/// named and the run goes on, History out of reach refuses; Undo itself is
+/// never refused and ends the reservation.
+#[test]
+fn a_held_game_keeps_its_old_name_on_every_route_until_its_undo_finishes() {
+    use super::game_rename::{ReservedNames, TEST_LIVE_LOCATIONS, names_an_undo_needs};
+    use super::rename_guard::{games_on_reserved_names, reserved_names_gate};
+    let (lib, games, previews) = three_games();
+    let refs: Vec<_> = previews.iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let id = apply_game_rename_batch(
+        &refs,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &none(),
+    )
+    .unwrap()
+    .transaction
+    .transaction_id;
+    // RetroArch has B open: the Undo holds B back, A and C go back.
+    TEST_LIVE_LOCATIONS.with(|l| {
+        *l.borrow_mut() = RetroArchSaveLocations {
+            retroarch_running: true,
+            retroarch_open: vec![games[1].1.clone()],
+            ..Default::default()
+        }
+    });
+    let _ = undo_rename_by_id(&lib.journal(), &id, &no_cancel());
+    assert!(games[0].0.exists() && games[2].0.exists() && games[1].1.exists());
+    let journal_file = crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap();
+    let journal = || crate::dat::rename_apply::read_journal(&journal_file).unwrap();
+    assert_eq!(journal().state, TransactionState::Applied);
+    assert_eq!(
+        names_an_undo_needs(&journal()),
+        vec![(games[1].0.clone(), games[1].1.clone())]
+    );
+
+    let reserved = super::run_cache::scoped(|| ReservedNames::read(&lib.journal())).unwrap();
+    let b_lower = lib.root.join("nes/b.nes");
+    // Case: "b.nes" is B.nes's old name on a drive that ignores case.
+    assert!(reserved.conflict(&games[2].0, &b_lower).is_some());
+    // B itself may go back to its own old name.
+    assert!(reserved.conflict(&games[1].1, &games[1].0).is_none());
+
+    // Bulk Rename: only the game (and its save) on the reserved name is held.
+    let mut c_entry = journal().entries[0].clone();
+    c_entry.unknown.clear();
+    c_entry.source_path = games[2].0.clone();
+    c_entry.destination_path = b_lower.clone();
+    let mut other = c_entry.clone();
+    other.source_path = games[0].0.clone();
+    other.destination_path = lib.root.join("nes/A free.nes");
+    let held = games_on_reserved_names(&[c_entry.clone(), other.clone()], &reserved).unwrap();
+    assert_eq!(held.keys().collect::<Vec<_>>(), vec![&games[2].0]);
+    let mut gate = reserved_names_gate(held, Some(Box::new(|_| Some("next gate".into()))));
+    assert!(gate(&c_entry).unwrap().contains("B.nes is the old name"));
+    assert_eq!(gate(&other).as_deref(), Some("next gate"));
+
+    // A move to another drive (History beside its catalogue) is refused.
+    let catalogue_dir = lib.temp.path().join("profile");
+    std::fs::create_dir_all(&catalogue_dir).unwrap();
+    let sealed =
+        catalogue_dir.join(crate::dat::rename_apply::journal::RENAME_TRANSACTIONS_DIRECTORY);
+    for file in std::fs::read_dir(lib.journal()).unwrap() {
+        let file = file.unwrap().path();
+        if file.is_file() {
+            std::fs::create_dir_all(&sealed).unwrap();
+            std::fs::copy(&file, sealed.join(file.file_name().unwrap())).unwrap();
+        }
+    }
+    let why = crate::transform::plan::refuse_reserved_names(
+        &catalogue_dir.join("library.sqlite3"),
+        &[(games[2].0.clone(), b_lower.clone())],
+    )
+    .unwrap_err();
+    assert!(why.contains("Nothing was moved"), "{why}");
+
+    // A damaged record is named once and the run goes on; History that
+    // cannot be reached refuses.
+    std::fs::write(sealed.join("zz-damaged.json"), b"{ not a journal").unwrap();
+    let read = super::run_cache::scoped(|| ReservedNames::read(&sealed)).unwrap();
+    assert!(read.damaged_notice().unwrap().contains("Open History"));
+    let unreachable = lib.temp.path().join("a-file-not-a-folder");
+    std::fs::write(&unreachable, b"x").unwrap();
+    assert!(super::run_cache::scoped(|| ReservedNames::read(&unreachable)).is_err());
+
+    // Undo pressed again is never refused by the reservation, and ends it.
+    TEST_LIVE_LOCATIONS.with(|l| *l.borrow_mut() = RetroArchSaveLocations::default());
+    undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap();
+    assert!(games[1].0.exists());
+    assert!(names_an_undo_needs(&journal()).is_empty());
+}

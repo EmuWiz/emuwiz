@@ -663,3 +663,67 @@ pub fn first_save_gate_with(
         }
     })
 }
+
+/// In the preview: every row whose new name is one an unfinished Undo still
+/// needs is Blocked with the reason (the rest go on). Returns the run's one
+/// notice about damaged History records, if any. History that cannot be
+/// reached refuses.
+pub fn block_reserved_names(
+    plan: &mut OrganisationPlan,
+    journal_dir: &Path,
+) -> Result<Option<String>, String> {
+    let reserved = super::game_rename::ReservedNames::read(journal_dir)?;
+    for entry in &mut plan.entries {
+        if entry.status == OrganisationStatus::Blocked {
+            continue;
+        }
+        if let Some(why) = reserved.conflict(&entry.source_path, &entry.destination_path) {
+            entry.status = OrganisationStatus::Blocked;
+            entry.reason = Some(why);
+        }
+    }
+    // A disc set stays whole: its other files wait with it.
+    super::disc_sets::hold_disc_sets_together(&mut plan.entries);
+    Ok(reserved.damaged_notice())
+}
+
+/// At Apply, directly before the writes: the games (by
+/// [`game_key_of`](super::game_rename::game_key_of)) whose file or save
+/// would take a name an unfinished Undo still needs, each with the reason.
+/// They are held back whole (game and saves) and the rest go on. A disc set
+/// cannot be held back alone, so one refuses the Apply instead.
+pub fn games_on_reserved_names(
+    entries: &[crate::dat::rename_apply::model::TransactionEntry],
+    reserved: &super::game_rename::ReservedNames,
+) -> Result<std::collections::BTreeMap<PathBuf, String>, String> {
+    let mut held = std::collections::BTreeMap::new();
+    for entry in entries {
+        if let Some(why) = reserved.conflict(&entry.source_path, &entry.destination_path) {
+            held.entry(super::game_rename::game_key_of(entry))
+                .or_insert(why);
+        }
+    }
+    if let Some(set) = entries.iter().find(|entry| {
+        crate::database::organisation_paths::disc_set_of(entry).is_some()
+            && held.contains_key(&super::game_rename::game_key_of(entry))
+    }) {
+        let why = &held[&super::game_rename::game_key_of(set)];
+        return Err(format!(
+            "{why} It belongs to a disc set, which is renamed whole, so nothing was changed."
+        ));
+    }
+    Ok(held)
+}
+
+/// The [`HoldBack`](crate::dat::rename_apply::executor::HoldBack) gate for
+/// [`games_on_reserved_names`], before `then` (another gate) is asked.
+pub fn reserved_names_gate(
+    held: std::collections::BTreeMap<PathBuf, String>,
+    mut then: Option<crate::dat::rename_apply::executor::HoldBackGate>,
+) -> crate::dat::rename_apply::executor::HoldBackGate {
+    Box::new(move |entry| {
+        held.get(&super::game_rename::game_key_of(entry))
+            .cloned()
+            .or_else(|| then.as_mut().and_then(|gate| gate(entry)))
+    })
+}

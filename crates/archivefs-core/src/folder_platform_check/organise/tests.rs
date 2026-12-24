@@ -3089,3 +3089,119 @@ fn the_undo_of_the_splitting_operation_discloses_its_whole_batch() {
         }
     }
 }
+
+/// Organise: a game whose new place is a name an unfinished Undo needs is
+/// held in the preview; one from an older preview is held back at the move,
+/// with the reason; the other games move.
+#[test]
+fn organise_holds_a_game_on_a_name_an_unfinished_undo_needs() {
+    use crate::dat::rename_apply::model::EntryState;
+    use crate::dat::rom_organisation::rename_guard_tests::{finish_undo, unfinished_undo};
+    let lib = library(&["snes/Dat Game.zip", "snes/Homebrew.zip"]);
+    let s = |f: &str| lib.root.join(f);
+    let findings = [
+        finding(&s("snes/Dat Game.zip"), Tier::Confirmed, "NES"),
+        finding(&s("snes/Homebrew.zip"), Tier::Confirmed, "NES"),
+    ];
+    let refs: Vec<&Finding> = findings.iter().collect();
+    let fresh = || plan_organisation(&refs, &[], std::slice::from_ref(&lib.root), 1);
+    let mut plans = fresh();
+    hold_reserved_names(&mut plans, &mut [], &lib.journal).unwrap();
+    prepare(&mut plans[0], &lib.db).unwrap();
+    let approved = approve_all(&plans[0]);
+    assert_eq!(approved.len(), 2);
+    let place = |name: &str| {
+        lib.root
+            .join(crate::platform::canonical_layout_folder("NES").unwrap())
+            .join(name)
+    };
+    let mut undo = unfinished_undo(&lib.journal, &place("Dat Game.zip"), &s("renamed.zip"));
+
+    // A preview made now says it, for that game only.
+    let mut late = fresh();
+    hold_reserved_names(&mut late, &mut [], &lib.journal).unwrap();
+    for entry in &late[0].plan.entries {
+        if entry.source_path == s("snes/Dat Game.zip") {
+            assert_eq!(entry.status, OrganisationStatus::Blocked);
+            assert!(
+                entry
+                    .reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("finish that Undo")
+            );
+        } else {
+            assert_eq!(entry.status, OrganisationStatus::Suggested);
+        }
+    }
+
+    // The older preview applied now.
+    let outcome = apply(
+        &plans[0],
+        &approved,
+        &lib.db,
+        &lib.journal,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let held = outcome
+        .transaction
+        .entries
+        .iter()
+        .find(|e| e.source_path == s("snes/Dat Game.zip"))
+        .unwrap();
+    assert_eq!(held.state, EntryState::Skipped);
+    assert!(
+        held.failure_reason
+            .as_deref()
+            .unwrap()
+            .contains("is the old name")
+    );
+    assert!(s("snes/Dat Game.zip").exists() && !place("Dat Game.zip").exists());
+    assert!(place("Homebrew.zip").exists());
+
+    // Once that Undo has finished, nothing is held any more.
+    finish_undo(&lib.journal, &mut undo);
+    let mut after = plan_organisation(&refs[..1], &[], std::slice::from_ref(&lib.root), 1);
+    hold_reserved_names(&mut after, &mut [], &lib.journal).unwrap();
+    assert_eq!(approve_all(&after[0]).len(), 1);
+}
+
+/// A whole folder does not move onto a place inside which an unfinished Undo
+/// needs a name, nor away from under one: said in the preview, asked again
+/// at the move.
+#[test]
+fn a_folder_does_not_move_where_an_unfinished_undo_needs_a_name() {
+    use crate::dat::rom_organisation::rename_guard_tests::{finish_undo, unfinished_undo};
+    for inside_target in [true, false] {
+        let lib = library(&["mixed/Some.zip"]);
+        let game = lib.root.join("mixed/Great Game [BLES00001]");
+        ps3_folder(&game, "BLES00001");
+        let found = found_game_folders(std::slice::from_ref(&lib.root));
+        let previewed = || {
+            let mut folders = preview_folders(&lib.db, std::slice::from_ref(&lib.root), &found);
+            hold_reserved_names(&mut [], &mut folders, &lib.journal).unwrap();
+            folders.remove(0).1
+        };
+        let folder_move::FolderPreview::Move(plan) = previewed() else {
+            panic!("free to move at first");
+        };
+        let place = if inside_target {
+            plan.destination.join("PS3_GAME/patch.bin")
+        } else {
+            game.join("PS3_GAME/patch.bin")
+        };
+        let mut undo = unfinished_undo(&lib.journal, &place, &lib.root.join("renamed.bin"));
+        let folder_move::FolderPreview::Refused(why) = previewed() else {
+            panic!("the preview has to say it");
+        };
+        assert!(why.contains("Finish that Undo first"), "{why}");
+        // The older preview: refused before anything is written.
+        let why = folder_move::apply(&plan, lib.db.path(), &lib.journal).unwrap_err();
+        assert!(why.contains("Nothing was moved"), "{why}");
+        assert!(game.exists() && !plan.destination.exists());
+        finish_undo(&lib.journal, &mut undo);
+        folder_move::apply(&plan, lib.db.path(), &lib.journal).unwrap();
+        assert!(!game.exists() && plan.destination.exists());
+    }
+}

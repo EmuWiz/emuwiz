@@ -2729,10 +2729,151 @@ pub fn names_an_undo_may_need(transaction: &RenameTransaction) -> Vec<(PathBuf, 
         .collect()
 }
 
-/// A path as compared for reserved names: without regard to case (a drive
-/// may ignore it; refusing a little more is harmless).
+/// The game a journal entry belongs to: a save's game, a disc set's or a
+/// companion's lead, otherwise the file itself.
+pub(crate) fn game_key_of(entry: &crate::dat::rename_apply::model::TransactionEntry) -> PathBuf {
+    if let Some(game) = save_game_of(entry) {
+        return game.to_path_buf();
+    }
+    if let Some(lead) = crate::database::organisation_paths::disc_set_of(entry) {
+        return PathBuf::from(lead);
+    }
+    entry
+        .unknown
+        .get(crate::database::organisation_paths::COMPANION_KEY)
+        .and_then(|value| value.get("lead"))
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| entry.source_path.clone(), PathBuf::from)
+}
+
+#[derive(Debug, Clone)]
+struct Reserved {
+    old: PathBuf,
+    now: PathBuf,
+    history: String,
+}
+
+/// The old names that Undos which did not finish still need, read once per
+/// run. Compared without regard to case (a drive may ignore it): refusing a
+/// little more is harmless, and the file itself stays free to go back.
+#[derive(Debug, Clone, Default)]
+pub struct ReservedNames {
+    by_name: std::collections::BTreeMap<String, Vec<Reserved>>,
+    /// History records that are damaged (do not parse), named once.
+    pub damaged: Vec<String>,
+}
+
 fn fold_case(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
+}
+
+/// The marker of a History record that was read but does not parse.
+const DAMAGED_RECORD: &str = "failed to parse rename transaction journal";
+
+impl ReservedNames {
+    pub fn from_journals(journals: &[RenameTransaction]) -> Self {
+        let mut names = Self::default();
+        for transaction in journals {
+            // In memory only: the disk is asked for a name really wanted.
+            for (old, now) in names_an_undo_may_need(transaction) {
+                names
+                    .by_name
+                    .entry(fold_case(&old))
+                    .or_default()
+                    .push(Reserved {
+                        old,
+                        now,
+                        history: transaction.transaction_id.clone(),
+                    });
+            }
+        }
+        names
+    }
+
+    /// Reads History once for this run. A damaged record is named in
+    /// `damaged` and the run goes on; History that cannot be reached (a
+    /// folder or a record that did not answer) refuses, as the names could
+    /// be read a moment later.
+    pub fn read(journal_dir: &Path) -> Result<Self, String> {
+        let listed = super::run_cache::journals(journal_dir);
+        let (journals, problems) = &*listed;
+        let mut names = Self::from_journals(journals);
+        for problem in problems {
+            if problem.contains(DAMAGED_RECORD) {
+                names.damaged.push(problem.clone());
+            } else {
+                return Err(format!(
+                    "History could not be read ({problem}). It may hold an Undo that did not finish and still needs a name this would take, so nothing was changed. Check that the drive with your EmuWiz data is connected and try again."
+                ));
+            }
+        }
+        Ok(names)
+    }
+
+    /// As [`read`](Self::read), for Organise and folder moves, which refuse
+    /// while any History record cannot be read.
+    pub fn read_whole(journal_dir: &Path) -> Result<Self, String> {
+        let names = Self::read(journal_dir)?;
+        match names.damaged_notice() {
+            Some(notice) => Err(format!("{notice} Nothing was moved.")),
+            None => Ok(names),
+        }
+    }
+
+    /// Why `from` may not take the name `to`, if it is one an unfinished
+    /// Undo needs and `from` is not that very file where the rename left it.
+    pub fn conflict(&self, from: &Path, to: &Path) -> Option<String> {
+        let own = fold_case(from);
+        self.by_name
+            .get(&fold_case(to))?
+            .iter()
+            .find(|r| fold_case(&r.now) != own && old_name_still_free(&r.old))
+            .map(|r| {
+                format!(
+                    "{} is the old name of a file that an earlier Undo could not put back yet (History: {}). Choose another name, or finish that Undo first in History.",
+                    file_name_of(&r.old),
+                    r.history
+                )
+            })
+    }
+
+    /// Why a whole folder may not move from `source` to `destination`: a file
+    /// an unfinished Undo still needs is inside one of them (it would be
+    /// carried off, or its old name taken).
+    pub fn conflict_in_folders(&self, source: &Path, destination: &Path) -> Option<String> {
+        let (source, destination) = (fold_case(source), fold_case(destination));
+        let inside = |path: &Path, folder: &str| {
+            let path = fold_case(path);
+            path.strip_prefix(folder)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        self.by_name.values().flatten().find_map(|r| {
+            (inside(&r.now, &source)
+                || inside(&r.old, &source)
+                || inside(&r.old, &destination))
+                .then_some(r)
+                .filter(|r| old_name_still_free(&r.old))
+                .map(|r| {
+                    format!(
+                        "{} belongs to an earlier Undo that could not finish yet (History: {}), so this folder does not move. Finish that Undo first in History.",
+                        file_name_of(&r.old),
+                        r.history
+                    )
+                })
+        })
+    }
+
+    /// One sentence for the whole run when a History record is damaged.
+    pub fn damaged_notice(&self) -> Option<String> {
+        let first = self.damaged.first()?;
+        let more = match self.damaged.len() {
+            1 => String::new(),
+            n => format!(" and {} more", n - 1),
+        };
+        Some(format!(
+            "A History record could not be read ({first}{more}). If it is an Undo that did not finish, a name it needs is not protected in this run. Open History to see it."
+        ))
+    }
 }
 
 /// The paths of what is unfinished in `transaction`, or `None` when it is
@@ -2834,23 +2975,14 @@ pub fn refuse_if_unfinished_rename(
     }
     // A name an unfinished Undo still needs is never taken by another file;
     // a file going back to its own old name is that Undo's own wish.
+    let reserved = ReservedNames::from_journals(journals);
     let mut moves = vec![(preview.source.as_path(), preview.destination.as_path())];
     for save in &preview.saves {
         moves.push((save.source.as_path(), save.destination.as_path()));
     }
-    for transaction in journals.iter() {
-        // In memory first; one look only for a name a move really takes.
-        for (old, now) in names_an_undo_may_need(transaction) {
-            if moves.iter().any(|(from, to)| {
-                fold_case(to) == fold_case(&old) && fold_case(from) != fold_case(&now)
-            }) && old_name_still_free(&old)
-            {
-                return Err(format!(
-                    "{} is the old name of a file that an earlier Undo could not put back yet (History: {}). Choose another name, or finish that Undo first in History. Nothing was changed.",
-                    file_name_of(&old),
-                    transaction.transaction_id
-                ));
-            }
+    for (from, to) in moves {
+        if let Some(why) = reserved.conflict(from, to) {
+            return Err(format!("{why} Nothing was changed."));
         }
     }
     if let Some(problem) = problems.first() {

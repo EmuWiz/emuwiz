@@ -179,9 +179,9 @@ pub(crate) fn still_releasable(
 
 /// Refuses while a rename, an Organise move or an Organise folder move that
 /// did not finish (or cannot be read) could involve these paths.
-fn unfinished_renames(catalogue: &Path, ours: &[PathBuf]) -> Result<(), String> {
+pub(super) fn unfinished_renames(catalogue: &Path, ours: &[PathBuf]) -> Result<(), String> {
     use crate::dat::rename_apply::journal as renames;
-    use crate::dat::rom_organisation::game_rename::is_unfinished_rename;
+    use crate::dat::rom_organisation::game_rename::{is_unfinished_rename, names_an_undo_needs};
     use crate::folder_platform_check::organise::folder_move;
     let profile = catalogue.parent().ok_or("the catalogue has no folder")?;
     let overlaps = |p: &Path| ours.iter().any(|o| p.starts_with(o) || o.starts_with(p));
@@ -202,6 +202,20 @@ fn unfinished_renames(catalogue: &Path, ours: &[PathBuf]) -> Result<(), String> 
             "an earlier rename or move of this game did not finish (History: {}); settle it first",
             t.transaction_id
         ));
+    }
+    // An Undo that did not finish, or held a game back: only that game's own
+    // files (its old name and where it is now) are kept from this removal.
+    for t in journals.iter() {
+        if let Some((old, _)) = names_an_undo_needs(t)
+            .into_iter()
+            .find(|(old, now)| overlaps(old) || overlaps(now))
+        {
+            return Err(format!(
+                "an earlier Undo still needs {} (History: {}); nothing was removed. In History, undo this move first, then finish that Undo",
+                old.display(),
+                t.transaction_id
+            ));
+        }
     }
     if let Some((path, why)) = folder_move::unreadable(&dir).first() {
         return Err(format!(
