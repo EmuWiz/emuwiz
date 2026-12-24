@@ -2506,14 +2506,14 @@ impl NativeWorkflows {
                         &input,
                         self.app.emulator_readiness.launch_choices.once.as_ref(),
                     );
-                    let was_busy = launch_readiness_page::launch_choice::ClaimedStart::is_busy(
-                        &self.app.launch_retroarch,
+                    launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
+                        &mut self.app.launch_retroarch,
+                        claim,
                     );
                     self.app.launch_retroarch.start_library_cheats(r.clone());
-                    launch_readiness_page::launch_choice::ClaimedStart::begin_claim(
+                    launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
                         &mut self.app.launch_retroarch,
-                        was_busy,
-                        claim,
+                        None,
                     );
                     self.app.launch_system_trial = None;
                     return PlayOutcome::Started;
@@ -2528,14 +2528,14 @@ impl NativeWorkflows {
                         &input,
                         self.app.emulator_readiness.launch_choices.once.as_ref(),
                     );
-                    let was_busy = launch_readiness_page::launch_choice::ClaimedStart::is_busy(
-                        &self.app.launch_pcsx2,
+                    launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
+                        &mut self.app.launch_pcsx2,
+                        claim,
                     );
                     self.app.launch_pcsx2.start_library_cheats(r, evidence);
-                    launch_readiness_page::launch_choice::ClaimedStart::begin_claim(
+                    launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
                         &mut self.app.launch_pcsx2,
-                        was_busy,
-                        claim,
+                        None,
                     );
                     self.app.launch_system_trial = None;
                     return PlayOutcome::Started;

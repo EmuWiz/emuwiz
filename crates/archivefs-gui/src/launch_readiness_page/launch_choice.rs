@@ -47,20 +47,25 @@ pub(crate) enum StartPhase {
 }
 
 /// A launch state that holds the claim of its own start.
+///
+/// The claim is OFFERED just before a button's start and adopted by the
+/// start itself, at the one place it goes into preparation; a start with
+/// nothing on offer therefore clears any older claim (no start ever inherits
+/// the claim of another). The offer is withdrawn right after the start.
 pub(crate) trait ClaimedStart {
     fn claim_slot(&mut self) -> &mut Option<UseClaim>;
+    fn offer_slot(&mut self) -> &mut Option<UseClaim>;
     fn start_phase(&self) -> StartPhase;
-    fn is_busy(&self) -> bool;
-    /// Whether a start pressed while one is busy replaces it (then it also
-    /// replaces the claim), or is ignored (the claim stays the first start's).
-    const REPLACES_WHEN_BUSY: bool;
 
-    /// After a start was pressed: the claim goes to the new start only if the
-    /// state really took it (a start in preparation, and not ignored).
-    fn begin_claim(&mut self, was_busy: bool, claim: Option<UseClaim>) {
-        if self.start_phase() == StartPhase::Starting && (!was_busy || Self::REPLACES_WHEN_BUSY) {
-            *self.claim_slot() = claim;
-        }
+    fn offer_claim(&mut self, claim: Option<UseClaim>) {
+        *self.offer_slot() = claim;
+    }
+
+    /// The start has gone into preparation: it takes what was offered (also
+    /// nothing, which clears the previous start's claim).
+    fn adopt_offer(&mut self) {
+        let offered = self.offer_slot().take();
+        *self.claim_slot() = offered;
     }
 
     /// Once per frame: the claim of a start that has started is handed over

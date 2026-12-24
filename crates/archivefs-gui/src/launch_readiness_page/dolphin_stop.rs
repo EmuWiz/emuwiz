@@ -155,6 +155,7 @@ mod process_tests {
         };
         let mut state = super::super::DolphinLaunchState {
             claim: None,
+            offer: None,
             tracked: Some((
                 key,
                 super::super::DolphinLaunchStage::Running {

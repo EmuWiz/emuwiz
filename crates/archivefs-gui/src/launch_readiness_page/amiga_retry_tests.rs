@@ -42,6 +42,7 @@ fn process() -> AmigaWHDLoadProcess {
 fn state(stage: AmigaWHDLoadStage) -> AmigaWHDLoadLaunchState {
     AmigaWHDLoadLaunchState {
         claim: None,
+        offer: None,
         tracked: Some(("/disposable/game.lha".into(), "fsuae".into(), stage)),
     }
 }

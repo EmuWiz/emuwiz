@@ -27,33 +27,49 @@ fn state_with_once(game: &str, option: &str) -> LaunchChoiceState {
     state
 }
 
-/// A launch state whose phase the test scripts: stands for any route.
+/// A launch state whose phase the test scripts: stands for any route. Its
+/// "start" adopts what was offered, exactly as the real states do.
 struct Scripted {
     slot: Option<UseClaim>,
+    offer: Option<UseClaim>,
     phase: StartPhase,
 }
 
+impl Scripted {
+    fn new() -> Self {
+        Self {
+            slot: None,
+            offer: None,
+            phase: StartPhase::Idle,
+        }
+    }
+
+    /// A button press: the claim is offered, the start adopts it.
+    fn press(&mut self, claim: Option<UseClaim>) {
+        self.offer_claim(claim);
+        self.adopt_offer();
+        self.offer_claim(None);
+        self.phase = StartPhase::Starting;
+    }
+}
+
 impl ClaimedStart for Scripted {
-    const REPLACES_WHEN_BUSY: bool = false;
     fn claim_slot(&mut self) -> &mut Option<UseClaim> {
         &mut self.slot
     }
+    fn offer_slot(&mut self) -> &mut Option<UseClaim> {
+        &mut self.offer
+    }
     fn start_phase(&self) -> StartPhase {
         self.phase
-    }
-    fn is_busy(&self) -> bool {
-        self.phase == StartPhase::Starting
     }
 }
 
 #[test]
 fn a_refused_start_keeps_the_choice() {
     let mut choices = state_with_once("A", "standalone/x/1");
-    let mut route = Scripted {
-        slot: None,
-        phase: StartPhase::Starting,
-    };
-    route.begin_claim(false, Some(claim("A", "standalone/x/1")));
+    let mut route = Scripted::new();
+    route.press(Some(claim("A", "standalone/x/1")));
     assert!(route.take_success().is_none(), "still starting");
     route.phase = StartPhase::Failed;
     assert!(route.take_success().is_none());
@@ -68,11 +84,8 @@ fn another_game_keeps_the_choice_and_the_own_success_uses_it_up() {
     let mut choices = state_with_once("A", "standalone/x/1");
     choices.used_by_success(&claim("B", "standalone/x/1"));
     assert!(choices.once.is_some(), "another game's success");
-    let mut route = Scripted {
-        slot: None,
-        phase: StartPhase::Starting,
-    };
-    route.begin_claim(false, Some(claim("A", "standalone/x/1")));
+    let mut route = Scripted::new();
+    route.press(Some(claim("A", "standalone/x/1")));
     route.phase = StartPhase::Started;
     let won = route.take_success().expect("the start succeeded");
     choices.used_by_success(&won);
@@ -82,55 +95,43 @@ fn another_game_keeps_the_choice_and_the_own_success_uses_it_up() {
 
 #[test]
 fn a_program_that_started_and_closed_at_once_still_counts() {
-    // The phase after a start is Started whether the program still runs or
-    // has already ended: a closed program is not a refused start.
-    let mut route = Scripted {
-        slot: None,
-        phase: StartPhase::Starting,
-    };
-    route.begin_claim(false, Some(claim("A", "o")));
+    let mut route = Scripted::new();
+    route.press(Some(claim("A", "o")));
     route.phase = StartPhase::Started;
     assert!(route.take_success().is_some());
 }
 
 #[test]
-fn a_second_press_while_starting_neither_replaces_nor_uses_up_a_new_choice() {
-    // A is starting with choice 1; the player makes choice 2 (same game) and
-    // presses again: the guarded route ignores the press, the claim stays
-    // the first start's, and its success does not eat choice 2.
+fn a_new_choice_is_never_eaten_by_the_success_of_an_earlier_start() {
+    // A starts with choice 1; the player then makes choice 2 (same game, other
+    // program); A's success compares game AND option id with choice 2.
     let mut choices = state_with_once("A", "standalone/x/1");
-    let mut route = Scripted {
-        slot: None,
-        phase: StartPhase::Starting,
-    };
-    route.begin_claim(false, Some(claim("A", "standalone/x/1")));
+    let mut route = Scripted::new();
+    route.press(Some(claim("A", "standalone/x/1")));
     choices.once = Some(LaunchOnceChoice {
         platform_id: "P".into(),
         game_key: "A".into(),
         option_id: "standalone/x/2".into(),
     });
-    route.begin_claim(true, Some(claim("A", "standalone/x/2")));
-    assert_eq!(route.slot, Some(claim("A", "standalone/x/1")));
     route.phase = StartPhase::Started;
     choices.used_by_success(&route.take_success().unwrap());
     assert!(
         choices.once.is_some(),
-        "the first start's success must not eat choice 2"
+        "choice 2 is not the one that start used"
     );
 }
 
 #[test]
-fn a_start_without_a_claim_never_uses_the_choice_up() {
-    let mut choices = state_with_once("A", "standalone/x/1");
-    let mut route = Scripted {
-        slot: None,
-        phase: StartPhase::Starting,
-    };
-    route.begin_claim(false, None);
+fn a_start_without_a_claim_clears_the_claim_of_the_start_before() {
+    let mut route = Scripted::new();
+    route.press(Some(claim("A", "o")));
+    // A direct start (a button with nothing on offer) replaces the first.
+    route.press(None);
     route.phase = StartPhase::Started;
-    assert!(route.take_success().is_none());
-    assert!(choices.once.is_some());
-    let _ = &mut choices;
+    assert!(
+        route.take_success().is_none(),
+        "the second start must not be credited with the first's claim"
+    );
 }
 
 /// The real states: a start whose worker ends without an answer is a failed
