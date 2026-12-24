@@ -415,6 +415,16 @@ pub(super) struct VerificationCounts {
     pub pending: bool,
     /// Catalogue results could not be read: there is no figure.
     pub unavailable: bool,
+    /// Games on a drive that is not connected, and how many of those have a
+    /// saved catalogue match. Kept here (worked out at load and when storage
+    /// is set), so a frame only reads them.
+    pub away: usize,
+    pub away_matched: usize,
+    /// Of those, the games whose drive is not connected at all, and (apart
+    /// from them) the games whose drive is there but does not answer or cannot
+    /// be checked: Home says each in its own words.
+    pub disconnected: usize,
+    pub silent: usize,
 }
 
 /// A game whose saved catalogue results are still being read.
@@ -443,6 +453,12 @@ impl VerificationCounts {
         let mut counts = Self::default();
         for game in games {
             counts.pending |= game.checks_pending;
+            if game.storage_away() {
+                counts.away += 1;
+                counts.away_matched += usize::from(game.waits_for_its_drive());
+            }
+            counts.disconnected += usize::from(game.storage_disconnected());
+            counts.silent += usize::from(game.storage_silent());
             match game.dat_identity_summary() {
                 "Verified" => counts.verified += 1,
                 VERIFIED_THIS_SESSION => counts.this_session += 1,
@@ -558,6 +574,14 @@ impl Game {
             && self.archive.last_verified_missing_at.is_some()
             && archivefs_core::catalogue_health::missing_is_known(self.storage)
     }
+    /// The saved results say it was VERIFIED (exact proof, or the saved state
+    /// Verified), whether or not its files can be proven now. A game checked
+    /// and found NoMatch, Ambiguous, a known bad dump or only Probable was
+    /// never verified, so it does not count.
+    pub fn has_saved_match(&self) -> bool {
+        self.dat_exact.is_some()
+            || self.dat_state == Some(archivefs_core::LibraryDatState::Verified)
+    }
     /// Confirmed gone, or marked gone by a scan while its storage has not been
     /// looked at yet. A list leaves such a game out until it can be judged:
     /// a game is added once its storage says it is there, never listed first
@@ -566,9 +590,27 @@ impl Game {
         self.known_missing()
             || (self.storage_pending && self.archive.last_verified_missing_at.is_some())
     }
+    /// Was verified, cannot be proven now because its drive is away, and is
+    /// NOT already counted as verified: so "verified" and "waiting" never
+    /// count the same game twice.
+    pub fn waits_for_its_drive(&self) -> bool {
+        self.storage_away() && self.has_saved_match() && self.dat_identity_summary() != "Verified"
+    }
     /// Its storage is not connected or not answering.
     pub fn storage_away(&self) -> bool {
         self.storage.is_some_and(FolderState::is_away)
+    }
+    /// Its drive is not connected at all.
+    pub fn storage_disconnected(&self) -> bool {
+        self.storage == Some(FolderState::Away)
+    }
+    /// Its drive is not answering or cannot be checked: nothing says it is
+    /// gone, nothing says it is there.
+    pub fn storage_silent(&self) -> bool {
+        matches!(
+            self.storage,
+            Some(FolderState::NotResponding | FolderState::Uncertain)
+        )
     }
     /// Not there now, but no scan has confirmed it gone: its storage is away,
     /// its folder holds nothing, or its Missing mark cannot be confirmed.
@@ -918,6 +960,13 @@ impl Library {
             VerifiedNow::Reading
         } else if self.total() == 0 {
             VerifiedNow::NoGames
+        } else if self.verification.away_matched > 0 {
+            // Verified games on a drive that is away cannot be proven now.
+            VerifiedNow::Waiting {
+                verified: self.verification.verified,
+                games: self.total(),
+                waiting: self.verification.away_matched,
+            }
         } else {
             VerifiedNow::Known {
                 verified: self.verification.verified,
@@ -1224,6 +1273,23 @@ impl Library {
             (name, all.saturating_sub(missing))
         })
     }
+    /// Games on a drive that is not connected, with and without a saved match
+    /// (see [`VerificationCounts::away`]): worked out here, never per frame.
+    pub(super) fn recount_away(&mut self) {
+        let (mut away, mut matched, mut disconnected, mut silent) = (0, 0, 0, 0);
+        for game in &self.games {
+            if game.storage_away() {
+                away += 1;
+                matched += usize::from(game.waits_for_its_drive());
+            }
+            disconnected += usize::from(game.storage_disconnected());
+            silent += usize::from(game.storage_silent());
+        }
+        self.verification.away = away;
+        self.verification.away_matched = matched;
+        self.verification.disconnected = disconnected;
+        self.verification.silent = silent;
+    }
     /// [`Self::systems`] for choosing one: the most games first, and none that
     /// would open an empty list, except `chosen`.
     pub(super) fn systems_to_choose(
@@ -1275,6 +1341,7 @@ impl Library {
             };
             *counts.entry(game.platform.clone()).or_default() += 1;
         }
+        self.recount_away();
         self.storage_findings = findings
             .iter()
             .cloned()

@@ -91,7 +91,9 @@ pub fn advice_for(platform: &str, extension: &str) -> String {
         ("Apple II", "dsk" | "do" | "po" | "woz") => {
             Some("A TOSEC Apple II disk catalogue lists images in this format.")
         }
-        ("Apple II", "2mg") => Some("A TOSEC \"Apple IIGS - [2MG]\" catalogue lists .2mg images."),
+        ("Apple IIGS", "2mg" | "po" | "dsk" | "woz") => {
+            Some("A TOSEC \"Apple IIGS - [2MG]\" catalogue lists .2mg images.")
+        }
         ("MSX2", "dsk") => Some("A TOSEC \"MSX2 - Games - [DSK]\" catalogue lists disk images."),
         ("AtariST", "stx") => {
             Some("A TOSEC \"Atari ST - Games - [STX]\" catalogue lists Pasti (.stx) images.")

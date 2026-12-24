@@ -32,6 +32,7 @@ config_save_on_exit = \"true\"\n"
             home: Some(d.path().join("home")),
             kept_dir: d.path().join("kept"),
             game: "Contra (USA)".into(),
+            override_paths: None,
         },
         _d: d,
     }
@@ -68,9 +69,10 @@ fn settings_changed_during_play_reach_the_players_file_with_a_backup() {
         &[
             ("video_fullscreen", "true"),
             ("audio_volume", "-3.000000"),
-            // Never written back: owned, naming the launch, or new.
+            // Never written back: owned by the launch.
             ("cheat_database_path", "/elsewhere"),
             ("config_save_on_exit", "false"),
+            // A setting the file does not have: added at the end.
             ("menu_driver", "ozone"),
         ],
     );
@@ -78,7 +80,7 @@ fn settings_changed_during_play_reach_the_players_file_with_a_backup() {
     let Writeback::Saved { keys, backup } = &r else {
         panic!("{r:?}");
     };
-    assert_eq!(keys, &["video_fullscreen", "audio_volume"]);
+    assert_eq!(keys, &["video_fullscreen", "audio_volume", "menu_driver"]);
     assert_eq!(fs::read_to_string(backup).unwrap(), REAL);
     assert_eq!(
         fs::metadata(backup).unwrap().permissions().mode() & 0o777,
@@ -88,7 +90,7 @@ fn settings_changed_during_play_reach_the_players_file_with_a_backup() {
     assert_eq!(
         now,
         "video_fullscreen = \"true\"\naudio_volume = \"-3.000000\"\ninput_player1_a = \"x\"\n\
-cheat_database_path = \"/home/p/cheats\"\n"
+cheat_database_path = \"/home/p/cheats\"\nmenu_driver = \"ozone\"\n"
     );
     assert!(r.words().contains("video_fullscreen"));
 }
@@ -99,7 +101,10 @@ fn nothing_is_written_when_nothing_changed_or_only_launch_keys_did() {
     assert_eq!(write_back(&c.w), Writeback::NothingChanged);
     played(
         &c,
-        &[("cheat_database_path", "/x"), ("menu_driver", "ozone")],
+        &[
+            ("cheat_database_path", "/x"),
+            ("config_save_on_exit", "false"),
+        ],
     );
     assert_eq!(write_back(&c.w), Writeback::NothingChanged);
     assert_eq!(fs::read_to_string(&c.w.real).unwrap(), REAL);
@@ -354,4 +359,567 @@ fn a_tilde_path_into_the_launch_folder_or_with_no_known_home_is_never_written() 
         assert_eq!(write_back(&w), Writeback::NothingChanged, "{value}");
         assert_eq!(fs::read_to_string(&w.real).unwrap(), real);
     }
+}
+
+/// A short hand-written file: RetroArch saves all its settings into the copy,
+/// so a setting the person switched on that their file lacks (the frame
+/// counter) must reach their file, after their own lines and comments.
+#[test]
+fn a_setting_missing_from_a_short_file_is_added_at_the_end() {
+    let c = case();
+    let real = format!("# my settings\n{REAL}").trim_end().to_string(); // no final newline
+    fs::write(&c.w.real, &real).unwrap();
+    let w = SettingsWriteback {
+        launched: c.w.launched.clone(),
+        real_sha256: sha256(real.as_bytes()),
+        ..c.w.clone()
+    };
+    played(&c, &[("fps_show", "true"), ("video_vsync", "true")]);
+    assert!(!unchanged_since_launch(&w), "a new setting is a change");
+    let r = write_back(&w);
+    let Writeback::Saved { keys, .. } = &r else {
+        panic!("{r:?}");
+    };
+    assert_eq!(keys, &["fps_show", "video_vsync"]);
+    let now = fs::read_to_string(&w.real).unwrap();
+    assert!(now.starts_with("# my settings\nvideo_fullscreen"), "{now}");
+    assert!(
+        now.ends_with("cheat_database_path = \"/home/p/cheats\"\nfps_show = \"true\"\nvideo_vsync = \"true\"\n"),
+        "{now}"
+    );
+    // Again: nothing more.
+    assert_eq!(write_back(&w), Writeback::NothingChanged);
+}
+
+/// A file that already has everything is not "changed" by a play that
+/// changed nothing, and the launch does not wait for it.
+#[test]
+fn a_complete_file_and_an_unchanged_play_is_nothing_changed() {
+    let c = case();
+    played(&c, &[]);
+    assert!(unchanged_since_launch(&c.w));
+    assert_eq!(write_back(&c.w), Writeback::NothingChanged);
+}
+
+/// Excluded settings are never added: the launch's own and the ones naming
+/// the launch's folder (also as `~/`).
+#[test]
+fn excluded_settings_are_never_added_to_a_short_file() {
+    let c = case();
+    let root = c.w.launch_root.to_string_lossy().into_owned();
+    played(
+        &c,
+        &[
+            ("screenshot_directory", &format!("{root}/shots")),
+            ("log_dir", &format!("{root}/logs")),
+            ("stdin_cmd_enable", "true"),
+            ("libretro_directory", "/x"),
+            ("fps_show", "true"),
+        ],
+    );
+    let r = write_back(&c.w);
+    let Writeback::Saved { keys, .. } = &r else {
+        panic!("{r:?}");
+    };
+    assert_eq!(keys, &["fps_show"]);
+    let now = fs::read_to_string(&c.w.real).unwrap();
+    for never in [&root, "stdin_cmd_enable", "libretro_directory"] {
+        assert!(!now.contains(never), "{never} reached the file: {now}");
+    }
+}
+
+/// A file that pulls in another one may have the setting there: nothing is
+/// added, and what it has is still kept up to date.
+#[test]
+fn a_file_with_an_include_gets_no_added_settings() {
+    let c = case();
+    let real = format!("#include \"more.cfg\"\n{REAL}");
+    fs::write(&c.w.real, &real).unwrap();
+    let w = SettingsWriteback {
+        real_sha256: sha256(real.as_bytes()),
+        ..c.w.clone()
+    };
+    played(&c, &[("fps_show", "true"), ("video_fullscreen", "true")]);
+    let r = write_back(&w);
+    let Writeback::Partly { done, left } = &r else {
+        panic!("{r:?}");
+    };
+    assert!(left.include_held_back);
+    assert!(matches!(&**done, Writeback::Saved { keys, .. } if keys == &["video_fullscreen"]));
+    assert!(!fs::read_to_string(&w.real).unwrap().contains("fps_show"));
+    assert!(r.words().contains("#include"), "{}", r.words());
+    // Said once per file: the next play with nothing else to save is plain
+    // "nothing changed", not the same sentence again.
+    played(&c, &[("fps_show", "true")]);
+    fs::write(&w.real, &real).unwrap();
+    assert_eq!(write_back(&w), Writeback::NothingChanged);
+}
+
+/// The first time nothing else changed, the sentence is the whole answer, not
+/// "nothing changed".
+#[test]
+fn an_include_file_with_nothing_else_to_save_is_told_once() {
+    let c = case();
+    let real = format!("#include \"more.cfg\"\n{REAL}");
+    fs::write(&c.w.real, &real).unwrap();
+    let w = SettingsWriteback {
+        real_sha256: sha256(real.as_bytes()),
+        ..c.w.clone()
+    };
+    played(&c, &[("fps_show", "true")]);
+    let r = write_back(&w);
+    assert!(
+        matches!(&r, Writeback::Partly { done, .. } if **done == Writeback::NothingChanged),
+        "{r:?}"
+    );
+    assert!(!r.words().contains("No RetroArch settings were changed"));
+    assert_eq!(write_back(&w), Writeback::NothingChanged);
+}
+
+/// A setting the file got meanwhile (by hand or from RetroArch elsewhere)
+/// with another value: the newer value stays and the one from play is kept.
+#[test]
+fn an_added_setting_that_appeared_meanwhile_keeps_the_newer_value() {
+    let c = case();
+    played(&c, &[("fps_show", "true")]);
+    fs::write(&c.w.real, format!("{REAL}fps_show = \"false\"\n")).unwrap();
+    let r = write_back(&c.w);
+    let Writeback::KeptAside { saved, kept, .. } = &r else {
+        panic!("{r:?}");
+    };
+    assert!(saved.is_empty());
+    assert_eq!(kept, &["fps_show"]);
+    assert!(
+        fs::read_to_string(&c.w.real)
+            .unwrap()
+            .contains("fps_show = \"false\"")
+    );
+}
+
+/// The words never list hundreds of names.
+#[test]
+fn a_long_list_of_saved_settings_is_counted_not_listed() {
+    let keys: Vec<String> = (0..40).map(|n| format!("setting_{n}")).collect();
+    let said = Writeback::Saved {
+        keys,
+        backup: PathBuf::from("/b/retroarch.cfg"),
+    }
+    .words();
+    assert!(
+        said.starts_with("Your RetroArch settings were saved"),
+        "{said}"
+    );
+    assert!(
+        said.contains("and 34 more") && !said.contains("setting_20"),
+        "{said}"
+    );
+}
+
+/// RetroArch writes many settings with no value: nothing to add, and a play
+/// that changed nothing is still "nothing changed" with them in the copy.
+#[test]
+fn settings_without_a_value_are_nothing_to_add() {
+    let c = case();
+    played(
+        &c,
+        &[
+            ("netplay_nickname", ""),
+            ("cheevos_enable", ""),
+            ("menu_driver", ""),
+        ],
+    );
+    assert!(unchanged_since_launch(&c.w));
+    assert_eq!(write_back(&c.w), Writeback::NothingChanged);
+    assert_eq!(fs::read_to_string(&c.w.real).unwrap(), REAL);
+    // After a first save, the same copy again is nothing changed.
+    played(&c, &[("fps_show", "true"), ("netplay_nickname", "")]);
+    assert!(matches!(write_back(&c.w), Writeback::Saved { .. }));
+    let saved = fs::read_to_string(&c.w.real).unwrap();
+    let w = SettingsWriteback {
+        launched: saved.clone(),
+        real_sha256: sha256(saved.as_bytes()),
+        ..c.w.clone()
+    };
+    assert!(unchanged_since_launch(&w));
+}
+
+/// A sign-in typed during play is saved like any other setting, and its value
+/// is never said; a newer one in the file stays and is never kept aside.
+#[test]
+fn an_account_setting_is_saved_without_its_value_and_never_kept_aside() {
+    let c = case();
+    played(&c, &[("cheevos_token", "tok-from-play")]);
+    let r = write_back(&c.w);
+    assert!(matches!(&r, Writeback::Saved { keys, .. } if keys == &["cheevos_token"]));
+    assert!(
+        fs::read_to_string(&c.w.real)
+            .unwrap()
+            .contains("tok-from-play")
+    );
+    assert!(!r.words().contains("tok-from-play"));
+    // Another session typed a different one meanwhile.
+    let c = case();
+    played(
+        &c,
+        &[("cheevos_token", "tok-from-play"), ("fps_show", "true")],
+    );
+    fs::write(&c.w.real, format!("{REAL}cheevos_token = \"tok-newer\"\n")).unwrap();
+    let r = write_back(&c.w);
+    let Writeback::Partly { done, left } = &r else {
+        panic!("{r:?}");
+    };
+    assert!(matches!(&**done, Writeback::Saved { keys, .. } if keys == &["fps_show"]));
+    assert_eq!(left.newer_account, &["cheevos_token"]);
+    let now = fs::read_to_string(&c.w.real).unwrap();
+    assert!(
+        now.contains("tok-newer") && !now.contains("tok-from-play"),
+        "{now}"
+    );
+    assert!(!r.words().contains("tok-"), "{}", r.words());
+    assert!(
+        !c.w.kept_dir.exists() || fs::read_dir(&c.w.kept_dir).unwrap().count() == 0,
+        "no value is kept aside"
+    );
+}
+
+/// Addresses that can carry a key or an account count as account settings.
+#[test]
+fn addresses_and_access_keys_are_account_settings() {
+    for key in [
+        "cheevos_password",
+        "netplay_password",
+        "video_stream_url",
+        "ai_service_url",
+        "cloud_sync_access_key_id",
+        "cloud_sync_secret_access_key",
+        "youtube_stream_key",
+    ] {
+        assert!(account_like(key), "{key}");
+    }
+    for key in ["video_fullscreen", "input_player1_a", "menu_driver"] {
+        assert!(!account_like(key), "{key}");
+    }
+}
+
+/// An override file in the configuration folder next to the player's file.
+fn override_file(c: &Case, core: &str, name: &str, text: &str) {
+    let dir = c.w.real.parent().unwrap().join("config").join(core);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(name), text).unwrap();
+}
+
+/// A value that came from a game, core or folder override (or a remap) is not
+/// the player's: with a short file it is never added to the main file, and
+/// nothing is said about it; the player's own change is still kept.
+#[test]
+fn an_override_value_is_never_added_to_a_short_file() {
+    for (core, name, line) in [
+        (
+            "Genesis Plus GX",
+            "Batman Returns (World).cfg",
+            "video_font_size",
+        ),
+        ("Genesis Plus GX", "Genesis Plus GX.cfg", "video_font_size"),
+        ("Genesis Plus GX", "Folder Name.cfg", "video_font_size"),
+        (
+            "Genesis Plus GX",
+            "Batman Returns (World).rmp",
+            "video_font_size",
+        ),
+    ] {
+        let c = case();
+        override_file(&c, core, name, &format!("{line} = \"61.000000\"\n"));
+        played(&c, &[(line, "61.000000"), ("fps_show", "true")]);
+        let r = write_back(&c.w);
+        let Writeback::Saved { keys, .. } = &r else {
+            panic!("{name}: {r:?}");
+        };
+        assert_eq!(keys, &["fps_show"], "{name}");
+        let now = fs::read_to_string(&c.w.real).unwrap();
+        assert!(!now.contains(line), "{name}: {now}");
+        assert!(!r.words().contains("61"), "{name}");
+    }
+}
+
+/// A long file that lists the setting: RetroArch writes the override's value
+/// on exit, which looks like a change; it is not written, and nothing said.
+#[test]
+fn an_override_value_is_not_written_over_a_listed_setting() {
+    let c = case();
+    override_file(&c, "Core", "Game.cfg", "audio_volume = \"-12.000000\"\n");
+    played(&c, &[("audio_volume", "-12.000000")]);
+    assert_eq!(write_back(&c.w), Writeback::NothingChanged);
+    assert_eq!(fs::read_to_string(&c.w.real).unwrap(), REAL);
+}
+
+/// Changed during play and listed in an override: not guessed. The main file
+/// stays as it is and the name is said (never a value).
+#[test]
+fn a_setting_the_player_changed_that_an_override_lists_is_left_and_named() {
+    let c = case();
+    override_file(&c, "Core", "Game.cfg", "audio_volume = \"-12.000000\"\n");
+    played(
+        &c,
+        &[("audio_volume", "-3.000000"), ("video_fullscreen", "true")],
+    );
+    let r = write_back(&c.w);
+    let Writeback::Partly { done, left } = &r else {
+        panic!("{r:?}");
+    };
+    assert!(matches!(&**done, Writeback::Saved { keys, .. } if keys == &["video_fullscreen"]));
+    assert_eq!(left.overridden, &["audio_volume"]);
+    let now = fs::read_to_string(&c.w.real).unwrap();
+    assert!(now.contains("audio_volume = \"0.000000\""), "{now}");
+    assert!(r.words().contains("audio_volume"));
+    assert!(!r.words().contains("-3.0") && !r.words().contains("-12.0"));
+}
+
+/// An override that exists but cannot be read: nothing it might cover is
+/// added, and it is said; settings the file already lists are still kept.
+#[test]
+fn an_unreadable_override_stops_additions_and_is_said() {
+    let c = case();
+    let dir = c.w.real.parent().unwrap().join("config/Core");
+    fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&c.w.real, dir.join("Game.cfg")).unwrap();
+    played(&c, &[("fps_show", "true"), ("video_fullscreen", "true")]);
+    let r = write_back(&c.w);
+    let Writeback::Partly { done, left } = &r else {
+        panic!("{r:?}");
+    };
+    assert!(matches!(&**done, Writeback::Saved { keys, .. } if keys == &["video_fullscreen"]));
+    assert!(left.override_unreadable);
+    assert!(!fs::read_to_string(&c.w.real).unwrap().contains("fps_show"));
+    assert!(r.words().contains("override"), "{}", r.words());
+}
+
+/// This start's own override files (this core, folder and game).
+fn this_start(c: &Case) -> SettingsWriteback {
+    SettingsWriteback {
+        override_paths: override_paths_for(
+            &c.w.real,
+            &c.w.launched,
+            "Core",
+            Path::new("/games/Folder Name/This Game (World).zip"),
+            None,
+        ),
+        ..c.w.clone()
+    }
+}
+
+/// Another game's override lists the setting; the player changes it here:
+/// it IS saved. This game's override lists it: it is not, and said by name.
+#[test]
+fn only_this_starts_overrides_keep_a_setting_out_of_the_main_file() {
+    let c = case();
+    override_file(
+        &c,
+        "Core",
+        "Other Game (World).cfg",
+        "audio_volume = \"-12.000000\"\n",
+    );
+    let w = this_start(&c);
+    assert_eq!(
+        w.override_paths.as_ref().map(Vec::len),
+        Some(6),
+        "core, folder and game, for settings and for remaps"
+    );
+    played(&c, &[("audio_volume", "-3.000000")]);
+    let r = write_back(&w);
+    assert!(
+        matches!(&r, Writeback::Saved { keys, .. } if keys == &["audio_volume"]),
+        "{r:?}"
+    );
+    // The same, with this game's own override listing it.
+    let c = case();
+    override_file(
+        &c,
+        "Core",
+        "This Game (World).cfg",
+        "audio_volume = \"-12.000000\"\n",
+    );
+    let w = this_start(&c);
+    played(&c, &[("audio_volume", "-3.000000")]);
+    let r = write_back(&w);
+    let Writeback::Partly { left, .. } = &r else {
+        panic!("{r:?}");
+    };
+    assert_eq!(left.overridden, &["audio_volume"]);
+    assert_eq!(fs::read_to_string(&w.real).unwrap(), REAL);
+}
+
+/// The player saves a new override from RetroArch's menu during play: the
+/// file did not exist at launch, and is at one of this start's paths.
+#[test]
+fn an_override_created_during_play_is_found() {
+    let c = case();
+    let w = this_start(&c);
+    played(
+        &c,
+        &[("video_font_size", "61.000000"), ("fps_show", "true")],
+    );
+    override_file(
+        &c,
+        "Core",
+        "This Game (World).cfg",
+        "video_font_size = \"61.000000\"\n",
+    );
+    let r = write_back(&w);
+    assert!(
+        matches!(&r, Writeback::Saved { keys, .. } if keys == &["fps_show"]),
+        "{r:?}"
+    );
+    assert!(
+        !fs::read_to_string(&w.real)
+            .unwrap()
+            .contains("video_font_size")
+    );
+}
+
+/// A kind the launch switches off is not applied, so it is not looked at.
+#[test]
+fn overrides_the_launch_switches_off_are_not_looked_at() {
+    let c = case();
+    let launched = format!("{}auto_overrides_enable = \"false\"\n", c.w.launched);
+    let paths = override_paths_for(
+        &c.w.real,
+        &launched,
+        "Core",
+        Path::new("/games/F/G.zip"),
+        None,
+    )
+    .unwrap();
+    assert!(
+        paths.iter().all(|p| p.extension().unwrap() == "rmp"),
+        "{paths:?}"
+    );
+    assert!(override_paths_for(&c.w.real, "", "", Path::new("/g/G.zip"), None).is_none());
+}
+
+/// A journal from an earlier build has no list: every override is looked at
+/// (the careful rule), and it still reads.
+#[test]
+fn a_journal_without_override_paths_falls_back_to_every_override() {
+    let part = r#"{"game":"G","copy":"/c","real":"/r","owned":[],"launch_root":"/l",
+        "backup_dir":"/b","kept_dir":"/k","home":null,"boot_id":null,"launched_at_ms":null,
+        "program":null,"state":"waiting"}"#;
+    let parsed: pending::SettingsWaiting = serde_json::from_str(part).unwrap();
+    assert_eq!(parsed.override_paths, None);
+    let c = case();
+    override_file(
+        &c,
+        "Core",
+        "Other Game (World).cfg",
+        "audio_volume = \"-12.000000\"\n",
+    );
+    played(&c, &[("audio_volume", "-3.000000")]);
+    let r = write_back(&c.w);
+    assert!(
+        matches!(&r, Writeback::Partly { left, .. } if left.overridden == ["audio_volume"]),
+        "{r:?}"
+    );
+}
+
+/// A folder setting that is set but cannot be resolved is never guessed: the
+/// careful rule over every override applies. Missing, empty or "default" is the
+/// standard folder.
+#[test]
+fn an_unresolvable_override_folder_falls_back_and_a_default_one_does_not() {
+    let c = case();
+    let paths = |extra: &str| {
+        override_paths_for(
+            &c.w.real,
+            &format!("{}{extra}", c.w.launched),
+            "Core",
+            Path::new("/games/F/G.zip"),
+            None,
+        )
+    };
+    assert!(paths("").is_some());
+    assert!(paths("rgui_config_directory = \"default\"\n").is_some());
+    assert!(paths("rgui_config_directory = \"\"\n").is_some());
+    for bad in [":/config", "~someone/config", "relative/config"] {
+        assert!(
+            paths(&format!("rgui_config_directory = \"{bad}\"\n")).is_none(),
+            "{bad}"
+        );
+        assert!(
+            paths(&format!("input_remapping_directory = \"{bad}\"\n")).is_none(),
+            "{bad}"
+        );
+    }
+    assert!(
+        paths("rgui_config_directory = \"/other/config\"\n")
+            .unwrap()
+            .iter()
+            .any(|p| p.starts_with("/other/config/Core"))
+    );
+}
+
+/// A picture-style start pins the configuration folder to the folder the
+/// player's settings file is in: that file is not an override of itself, so
+/// a setting the player changed in the menu is saved.
+#[test]
+fn the_players_own_file_is_not_an_override_of_itself() {
+    let c = case();
+    let folder = c.w.real.parent().unwrap().to_str().unwrap().to_string();
+    let launched = format!("{}rgui_config_directory = \"{folder}\"\n", c.w.launched);
+    let w = SettingsWriteback {
+        launched: launched.clone(),
+        ..c.w.clone()
+    };
+    let copy = fs::read_to_string(&w.copy).unwrap();
+    fs::write(
+        &w.copy,
+        format!("{copy}rgui_config_directory = \"{folder}\"\n"),
+    )
+    .unwrap();
+    // A full copy of the settings file lying beside the original lists every
+    // setting, and is not an override either: overrides are in the core's
+    // folder, never loose in the configuration folder.
+    fs::copy(&w.real, w.real.parent().unwrap().join("retroarch-old.cfg")).unwrap();
+    played(&c, &[("audio_volume", "-3.000000")]);
+    let r = write_back(&w);
+    assert!(
+        matches!(&r, Writeback::Saved { keys, .. } if keys == &["audio_volume"]),
+        "{r:?}"
+    );
+}
+
+/// The configuration folder a picture-style start pins can be a folder above
+/// EmuWiz's own (the launch's copy, the backups): their full copies of the
+/// settings are not overrides.
+#[test]
+fn emuwizs_own_folders_below_the_pinned_folder_are_not_overrides() {
+    let c = case();
+    let root = c.w.real.parent().unwrap().to_path_buf();
+    let launched = format!(
+        "{}rgui_config_directory = \"{}\"\n",
+        c.w.launched,
+        root.display()
+    );
+    let w = SettingsWriteback {
+        launched,
+        ..c.w.clone()
+    };
+    // Where they are: the launch folder, the backups, the kept-aside values.
+    for dir in [&w.backup_dir, &w.kept_dir] {
+        fs::create_dir_all(dir.join("old")).unwrap();
+        fs::copy(&w.real, dir.join("old/retroarch.cfg")).unwrap();
+    }
+    played(&c, &[("audio_volume", "-3.000000")]);
+    fs::write(
+        &w.copy,
+        format!(
+            "{}rgui_config_directory = \"{}\"\n",
+            fs::read_to_string(&w.copy).unwrap(),
+            root.display()
+        ),
+    )
+    .unwrap();
+    let r = write_back(&w);
+    assert!(
+        matches!(&r, Writeback::Saved { keys, .. } if keys == &["audio_volume"]),
+        "{r:?}"
+    );
 }

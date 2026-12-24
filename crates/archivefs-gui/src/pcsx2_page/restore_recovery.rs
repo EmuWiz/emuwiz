@@ -119,7 +119,10 @@ fn show_in(ui: &mut egui::Ui, advanced_mode: bool, dir: &Path) {
             let dir = dir.to_owned();
             let mut history = history.clone();
             if background::start(ui.ctx(), "Checking interrupted restores", move || {
-                let run = recover_all_interrupted_ps2_restores(&dir, unix_now());
+                let run = {
+                    let _writing = crate::save_writes::writing();
+                    recover_all_interrupted_ps2_restores(&dir, unix_now())
+                };
                 history.messages = run
                     .outcomes
                     .into_iter()
@@ -319,6 +322,7 @@ fn execute_reviewed_undo(
         ));
     }
     process_gate(&current.card_path, &current.save_display_name)?;
+    let _writing = crate::save_writes::writing();
     undo_ps2_psu_restore_guarded(path, &ProcScanQuiescence::new(), unix_now())
 }
 

@@ -62,6 +62,9 @@ pub(crate) mod rename_guard_tests;
 #[cfg(test)]
 mod tests;
 
+/// The journal markers of an organisation entry that is a set member or a
+/// save, not a game of its own (the Organise page counts games without them).
+pub use crate::database::organisation_paths::{COMPANION_KEY, SAVE_KEY};
 pub use disc_sets::{disc_set_of, hold_disc_sets_together, refuse_partial_disc_sets};
 pub use model::{
     DeferredCapture, OrganisationMode, OrganisationPlan, OrganisationPlanEntry, OrganisationStatus,

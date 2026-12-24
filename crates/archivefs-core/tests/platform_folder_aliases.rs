@@ -56,15 +56,7 @@ fn recovered_folder_aliases_are_exact_supported_platform_evidence() {
 
 #[test]
 fn unsupported_hardware_and_media_names_do_not_become_folder_aliases() {
-    for name in [
-        "msx-turbo",
-        "vc-4000",
-        "daphne",
-        "beena",
-        "ipf",
-        "roms",
-        "preservation",
-    ] {
+    for name in ["msx-turbo", "ipf", "roms", "preservation"] {
         assert!(platform_for_folder_name(name).is_none(), "{name}");
     }
     // Sega Pico became a registry system on 2026-11-10 (owner approval;

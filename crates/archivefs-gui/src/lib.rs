@@ -354,6 +354,7 @@ pub(crate) mod plan_preview_page;
 mod platform_source_actions;
 pub(crate) mod ready_to_play_page;
 pub(crate) mod rpcs3_ordinary_mod_page;
+pub(crate) mod save_writes;
 pub(crate) mod storage_health_page;
 pub(crate) mod why_wont_start;
 pub(crate) mod zip_converter_page;

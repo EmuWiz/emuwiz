@@ -573,10 +573,13 @@ impl App {
                 // The library is being read: the list after a rename would
                 // not be read again, so the old name could stay on screen.
                 let loading = self.load_job.is_some();
+                let organising = self.folder_check.organise.changing();
                 if ui
-                    .add_enabled(ready && !loading, egui::Button::new("Rename"))
+                    .add_enabled(ready && !loading && !organising, egui::Button::new("Rename"))
                     .on_disabled_hover_text(if loading {
                         super::library::APPLY_AFTER_LOADING
+                    } else if organising {
+                        super::rename_scope::ORGANISE_RUNNING_NOTICE
                     } else {
                         "Preview first."
                     })
@@ -590,6 +593,8 @@ impl App {
             });
             if self.load_job.is_some() {
                 ui.label(super::library::APPLY_AFTER_LOADING);
+            } else if self.folder_check.organise.changing() {
+                ui.label(super::rename_scope::ORGANISE_RUNNING_NOTICE);
             }
             match &self.game_rename.preview {
                 Some(Ok(preview)) => {

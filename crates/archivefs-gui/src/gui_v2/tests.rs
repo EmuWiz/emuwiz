@@ -7448,6 +7448,10 @@ mod library_more_row {
             !find(&open, "View:").is_empty(),
             "opened More shows the View choices"
         );
+        assert!(
+            find(&open, "Fewer · One per Game").is_empty() && !find(&open, "Fewer").is_empty(),
+            "the open button says only Fewer: the row shows the choices"
+        );
     }
 }
 
@@ -13056,6 +13060,7 @@ mod remembered_start_page;
 mod simple_shell_ui;
 mod slice2b_layout;
 mod spectrum_preservation;
+mod undo_close_guard;
 mod verify_games_entry;
 
 mod duckstation_profile_resolution {
@@ -14337,5 +14342,234 @@ fn gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280() {
     assert!(
         !text_bounds(&output, "Search games").is_empty(),
         "the search hint is shown whole"
+    );
+}
+
+/// The owner's 1280 px window (2026-12-23 pictures): the small Refresh
+/// button lay on "Emulator Setup", and a past list being checked again
+/// showed two spinner lines saying the same thing.
+#[test]
+fn the_save_centre_button_row_and_check_note_fit_a_1280_window() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = true;
+    app.saves_states.inventory = Some(saves_inventory(vec![state_record(
+        PersistentStateType::NativeSave,
+        StateEmulator::RetroArch,
+    )]));
+    app.saves_states.kept_from = Some(0);
+    app.saves_states.loading = true;
+    app.router.current = Route::Section(Section::Saves);
+    for size in [[1280.0, 820.0], [1100.0, 820.0], [1920.0, 1080.0]] {
+        saves_frame(&context, &mut app, size);
+        let output = saves_frame(&context, &mut app, size);
+        let strings = text(&output);
+        assert!(
+            !strings
+                .iter()
+                .any(|value| value.contains("Checking save locations in the background")),
+            "a past list being checked again has one note, not two ({size:?})"
+        );
+        assert!(
+            strings
+                .iter()
+                .any(|value| value.contains("checking them again")),
+            "the past list says it is checked again ({size:?})"
+        );
+        let setup = text_bounds(&output, "Emulator Setup")
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("Emulator Setup is drawn at {size:?}"));
+        // Its button frame: the smallest drawn rectangle around its text.
+        let setup_frame = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if shape.rect.contains(setup.center())
+                        && shape.rect.height() >= 30.0
+                        && shape.rect.height() <= 60.0
+                        && shape.rect.width() < 400.0 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .unwrap_or(setup);
+        // The refresh button: the 40 x 40 square, the only one in the row.
+        let squares: Vec<egui::Rect> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if (shape.rect.width() - 40.0).abs() < 0.5
+                        && (shape.rect.height() - 40.0).abs() < 0.5 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !squares.is_empty(),
+            "the refresh button is drawn at {size:?}"
+        );
+        for square in squares {
+            assert!(
+                !square.intersects(setup_frame.shrink(0.5)),
+                "refresh {square:?} lies on Emulator Setup {setup_frame:?} at {size:?}"
+            );
+            assert!(
+                square.right() <= size[0],
+                "refresh is inside the window at {size:?}"
+            );
+        }
+    }
+}
+
+/// ORACLE 2026-12-23: a library that keeps loading (a drive that hangs)
+/// must not leave "Waiting for your library…" standing for ever. After 15 s
+/// "Look for saves now" lists the saves at once; they are checked again
+/// when the library is there.
+#[test]
+fn the_save_centre_offers_to_look_now_when_the_library_takes_long() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = false;
+    app.router.current = Route::Section(Section::Saves);
+    assert!(!app.library_ready_for_saves());
+    let now = std::time::Instant::now();
+    app.saves_states.library_load_started = Some(now);
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("Waiting for your library"))
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains("Look for saves now")),
+        "not offered at once"
+    );
+    app.saves_states.library_load_started = now.checked_sub(std::time::Duration::from_secs(20));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("Look for saves now")),
+        "offered after 15 s"
+    );
+    // Pressed: a check starts without the library and is marked so.
+    app.look_for_saves_before_library();
+    assert!(app.saves_states.loading);
+    assert!(app.saves_states.before_library);
+    // The library arrives: the list is checked again with it.
+    app.saves_states.loading = false;
+    app.loaded = true;
+    assert!(app.library_ready_for_saves());
+    app.start_saves_inventory();
+    assert!(app.saves_states.loading);
+    assert!(!app.saves_states.before_library);
+}
+
+/// ORACLE 2026-12-24: a save location that did not answer is named and
+/// said to be not checked; the page never says there are no saves.
+#[test]
+fn a_save_location_that_did_not_answer_is_named_never_shown_as_no_saves() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut inventory = saves_inventory(Vec::new());
+    inventory.warnings.push(format!(
+        "RetroArch: /net-share/retroarch/saves {}",
+        super::saves_states::DID_NOT_ANSWER
+    ));
+    app.saves_states.inventory = Some(inventory);
+    app.router.current = Route::Section(Section::Saves);
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("did not answer in time and were not read")),
+        "the note above the list"
+    );
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("Some save locations were not checked"))
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains("No saves found yet")),
+        "never 'no saves' for a location that was not read"
+    );
+}
+
+/// ORACLE 2026-12-24: a save kept from the last check because its location
+/// did not answer is shown, but nothing is offered on its old entry.
+#[test]
+fn a_save_not_checked_this_time_offers_no_restore_or_change() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut record = state_record(PersistentStateType::NativeSave, StateEmulator::RetroArch);
+    record
+        .warnings
+        .push(super::saves_states::KEPT_FROM_LAST_CHECK.into());
+    app.saves_states.inventory = Some(saves_inventory(vec![record]));
+    app.router.current = Route::Section(Section::Saves);
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::NOT_CHECKED_NO_ACTIONS)),
+        "says why nothing is offered"
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::RESTORE_FROM_GAME)),
+        "no restore route from the old entry"
+    );
+    // The same save checked now gets its usual row.
+    let checked = state_record(PersistentStateType::NativeSave, StateEmulator::RetroArch);
+    app.saves_states.inventory = Some(saves_inventory(vec![checked]));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::NOT_CHECKED_NO_ACTIONS))
+    );
+}
+
+/// ORACLE 2026-12-24: a save check that runs long says so in plain words,
+/// from the window's clock only; a short one does not.
+#[test]
+fn a_save_check_that_runs_long_says_a_drive_may_not_be_answering() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = true;
+    app.saves_states.inventory = Some(saves_inventory(vec![state_record(
+        PersistentStateType::NativeSave,
+        StateEmulator::RetroArch,
+    )]));
+    app.saves_states.loading = true;
+    app.router.current = Route::Section(Section::Saves);
+    app.saves_states.check_started = Some(std::time::Instant::now());
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::LONG_CHECK))
+    );
+    app.saves_states.check_started = std::time::Instant::now()
+        .checked_sub(super::saves_states::LONG_CHECK_AFTER + std::time::Duration::from_secs(1));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::LONG_CHECK)),
+        "after the time, the page says why it may take long"
     );
 }

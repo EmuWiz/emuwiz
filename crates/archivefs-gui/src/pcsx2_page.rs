@@ -1336,7 +1336,10 @@ fn show_psu_restore_dialog(ui: &mut egui::Ui, advanced_mode: bool) {
                         close = background::start(ui.ctx(), "Creating verified backup and restoring save", move || background::Outcome::Restore(
                             match play_copy_unchanged(planned.as_ref()) {
                                 Err(sentence) => PsuRestoreDialogState::Refused(sentence),
-                                Ok(()) => match restore_recovery::process_gate(&plan.source_card_path, &plan.save_display_name).and_then(|()| default_ps2_restore_guard_options()).and_then(|options| apply_ps2_psu_restore_guarded(&plan, &ProcScanQuiescence::new(), &options)) {
+                                Ok(()) => match restore_recovery::process_gate(&plan.source_card_path, &plan.save_display_name).and_then(|()| default_ps2_restore_guard_options()).and_then(|options| {
+                                    let _writing = crate::save_writes::writing();
+                                    apply_ps2_psu_restore_guarded(&plan, &ProcScanQuiescence::new(), &options)
+                                }) {
                                     Ok(done) => PsuRestoreDialogState::Success(Box::new(done)),
                                     Err(error) => PsuRestoreDialogState::Refused(psu_restore_error_message(&error)),
                                 },
