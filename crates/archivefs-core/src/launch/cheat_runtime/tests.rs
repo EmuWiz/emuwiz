@@ -2608,6 +2608,58 @@ fn the_next_start_after_a_restart_still_keeps_an_abandoned_launchs_files() {
     assert_eq!(fs::read(copied[0].join("game.srm")).unwrap(), b"progress");
 }
 
+/// Another check reading the list of running programs at that moment is
+/// waited for a little; one that does not end leaves everything as it is,
+/// and the start after that keeps the files.
+#[test]
+fn an_abandoned_launchs_files_are_kept_although_another_check_was_running() {
+    use crate::memory_card_inventory::restore_guard::scan_in_progress;
+    let env = Env::new("busy-check");
+    let data = env.base.join("data");
+    no_retroarch_runs(&env);
+    let list = env.base.join("processes");
+    let abandon = |id: &str| {
+        let dead = dead_pid();
+        let root = orphan(&env, id, 3600, dead, Some(dead));
+        let mut marker = verify_owned(&env.roots.approved_root, &root).unwrap();
+        marker.adapter_id = "retroarch".into();
+        marker.owner_pid = dead;
+        update_marker(&root, &marker).unwrap();
+        let system = root.join("retroarch/profile/system");
+        fs::create_dir_all(&system).unwrap();
+        fs::write(system.join("game.srm"), b"progress").unwrap();
+        system.join("game.srm")
+    };
+    let recover = || recover_kept_folders(std::slice::from_ref(&env.roots.approved_root), &data);
+    let kept = || {
+        fs::read_dir(data.join(DURABLE_KEPT_DIR))
+            .into_iter()
+            .flatten()
+            .count()
+    };
+
+    let first = abandon("first");
+    let other = scan_in_progress(&list);
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(other);
+    });
+    recover();
+    ends.join().unwrap();
+    assert_eq!(kept(), 1);
+    assert!(!first.exists());
+
+    let second = abandon("second");
+    let other = scan_in_progress(&list);
+    recover();
+    assert_eq!(kept(), 1, "never kept without an answer");
+    assert_eq!(fs::read(&second).unwrap(), b"progress");
+    drop(other);
+    recover();
+    assert_eq!(kept(), 2);
+    assert!(!second.exists());
+}
+
 /// EmuWiz stopped after a copy finished but before the temporary folder was
 /// removed: the identical copy counts as done and the temporary folder
 /// goes; a different one at that name is never replaced (B3).
