@@ -389,14 +389,24 @@ impl App {
                 let running = self.activity.running();
                 let queued = self.activity.queued();
                 if running == 0 && queued == 0 {
-                    ui.label("Ready · browsing does not change your game files");
+                    let note = self
+                        .native_workflows
+                        .as_ref()
+                        .and_then(|workflows| workflows.cancelled_note());
+                    if let Some(note) = note {
+                        ui.label(note);
+                        context.request_repaint_after(std::time::Duration::from_secs(31));
+                    } else {
+                        ui.label("Ready · browsing does not change your game files");
+                    }
                 } else {
                     if running > 0 {
                         super::busy_symbol::show(ui);
                     }
+                    let active = running + queued;
                     ui.label(format!(
-                        "{} active jobs · {running} running · {queued} waiting",
-                        running + queued
+                        "{active} active {} · {running} running · {queued} waiting",
+                        if active == 1 { "job" } else { "jobs" }
                     ));
                 }
                 // The running job's own title, progress and Cancel only fit
@@ -3633,7 +3643,16 @@ impl App {
         // Identification confidence only; requirements and Play stay on the card.
         if let Some(identity) = self.detail_identity_wording(game) {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(format!("Identity: {}", identity.label));
+                // One status line. The catalogue (DAT) half is added only where
+                // it says something else; both facts are in the hover text.
+                let dat = game.dat_identity_summary();
+                ui.strong(format!("Identity: {}", identity.label))
+                    .on_hover_text(super::status_words::hover(game));
+                if dat != identity.label
+                    && super::status_words::dat_adds_something(identity.label, dat)
+                {
+                    ui.small(format!("· Catalogue (DAT): {dat}"));
+                }
                 let label = if identity.is_verified() {
                     "View evidence"
                 } else {

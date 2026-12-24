@@ -56,6 +56,15 @@ pub(super) fn explain_refusal(refusal: &str, root: Option<&std::path::Path>) -> 
          library folder) must be a real folder that you own and only you can open \
          (permissions 700). EmuWiz never changes it for you: check it, then try again."
             .to_string()
+    } else if refusal.contains("fixture root rebound") {
+        // Also from any step.
+        return format!(
+            "Advanced Protection no longer recognises {folder}: another folder or drive is there \
+             now, or the drive got another number after a restart. If the wrong drive is \
+             connected, connect the right one and try again. Otherwise your games stay as they \
+             are and can be played; do not delete the recovery folder, it may still be needed. \
+             (Details: {refusal})"
+        );
     } else if refusal.contains("private owner-only fixture required")
         || refusal.contains("holding directory is not private and owned")
         || refusal.contains("storage binding or ownership changed")

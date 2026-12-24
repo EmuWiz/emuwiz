@@ -736,7 +736,24 @@ impl App {
         let sort_in_toolbar = self.browse_play_toolbar(ui);
         let short = ui.ctx().screen_rect().height() < VIEW_MENU_BELOW;
         if preview.is_some() {
-            // Systems, batches and collections wait for the whole list.
+            // Systems, batches and collections wait for the whole list; the
+            // compact layout's panel header holds its place meanwhile, so the
+            // cards stay where they are when it arrives.
+            if library_compact(ui.ctx()) {
+                ui.add_enabled_ui(false, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Button::new(
+                                RichText::new("▶ Collections, systems and view")
+                                    .size(20.0)
+                                    .strong(),
+                            )
+                            .frame(false),
+                        );
+                        let _ = ui.button(SURPRISE_ME);
+                    });
+                });
+            }
         } else if library_compact(ui.ctx()) {
             self.batch_selection
                 .retain(|id| library.by_id.contains_key(&id));
@@ -1380,6 +1397,11 @@ impl App {
             && !self.filter_inflight
             && self.browse_play.applied_generation != Some(self.filter_generation)
         {
+            // The list shown was kept for this answer (first cards, a reload):
+            // the place goes over by game, not by pixels.
+            if self.browse_play.keep_list_until_answer && self.browse_play.place.is_none() {
+                self.browse_play_remember_place();
+            }
             self.browse_play.indices = Arc::new(self.indices.clone());
             self.browse_play.applied_generation = Some(self.filter_generation);
             self.browse_play.keep_list_until_answer = false;
@@ -2214,13 +2236,6 @@ impl App {
                 self.browse_play.focused_not_listed = false;
             }
         }
-        if self.browse_play.start_shown.is_some() {
-            ui.label(
-                RichText::new(START_PAGE_NOTE)
-                    .size(theme::METADATA_SIZE)
-                    .color(theme::SECONDARY_TEXT),
-            );
-        }
         if indices.is_empty() && self.collection_empty(ui) {
             return;
         }
@@ -2229,9 +2244,11 @@ impl App {
             return;
         }
 
-        // Letters need the whole list.
+        // Letters need the whole list; until then their place holds the note.
         if self.browse_play.start_shown.is_none() {
             self.browse_play_alpha_strip(ui, library, indices);
+        } else {
+            start_page_letters_place(ui);
         }
         let reset = std::mem::take(&mut self.browse_play.reset_scroll);
         let list = self.filter.list;
@@ -2410,25 +2427,9 @@ impl App {
             .as_ref()
             .map(|a| a.2)
             .unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-            // 28 letters fit one row in a 1280 window only with slim buttons.
-            ui.spacing_mut().button_padding.x = 3.0;
-            ui.spacing_mut().interact_size.x = 20.0;
-            for (bucket, position) in first.iter().enumerate() {
-                let button = egui::Button::new(RichText::new(bucket_label(bucket)).strong())
-                    .min_size(egui::vec2(20.0, 24.0));
-                let response = ui
-                    .add_enabled(position.is_some(), button)
-                    .on_hover_text(format!("Jump to {}", bucket_label(bucket)));
-                if response.clicked()
-                    && let Some(position) = position
-                {
-                    self.browse_play.alpha_jump = Some(*position);
-                }
-            }
-        });
-        ui.add_space(theme::SPACE_XS);
+        if let Some(position) = alpha_buttons(ui, &first) {
+            self.browse_play.alpha_jump = Some(position);
+        }
     }
 
     /// "392 games matching "005" in Arcade" with one-click removal of each part.
@@ -3766,4 +3767,45 @@ mod favourite_star_placement_tests {
         let star_top = row.center().y - 14.0;
         assert!(star_top > mark.bottom(), "{star_top} vs {}", mark.bottom());
     }
+}
+
+/// The letter buttons; the position of the one clicked.
+fn alpha_buttons(ui: &mut egui::Ui, first: &[Option<usize>; ALPHA_BUCKETS]) -> Option<usize> {
+    let mut jump = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+        // 28 letters fit one row in a 1280 window only with slim buttons.
+        ui.spacing_mut().button_padding.x = 3.0;
+        ui.spacing_mut().interact_size.x = 20.0;
+        for (bucket, position) in first.iter().enumerate() {
+            let button = egui::Button::new(RichText::new(bucket_label(bucket)).strong())
+                .min_size(egui::vec2(20.0, 24.0));
+            let response = ui
+                .add_enabled(position.is_some(), button)
+                .on_hover_text(format!("Jump to {}", bucket_label(bucket)));
+            if response.clicked() {
+                jump = *position;
+            }
+        }
+    });
+    ui.add_space(theme::SPACE_XS);
+    jump
+}
+
+/// While the first cards show: the letters' place, holding the note, so the
+/// cards do not move down when the letters arrive.
+fn start_page_letters_place(ui: &mut egui::Ui) {
+    let place = ui
+        .add_visible_ui(false, |ui| alpha_buttons(ui, &[None; ALPHA_BUCKETS]))
+        .response
+        .rect;
+    ui.put(
+        place,
+        egui::Label::new(
+            RichText::new(START_PAGE_NOTE)
+                .size(theme::METADATA_SIZE)
+                .color(theme::SECONDARY_TEXT),
+        )
+        .wrap(),
+    );
 }

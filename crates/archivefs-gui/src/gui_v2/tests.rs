@@ -204,6 +204,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState::default(),
         canonical_organisation_job: None,
         history_view: Default::default(),
+        undo_checks: Default::default(),
         discovery_import_history: Default::default(),
         database_recovery: Default::default(),
         kept_cheat_files: Default::default(),
@@ -9196,7 +9197,7 @@ fn gui_v2_duplicate_scan_survives_navigation_and_revisiting_never_enqueues_a_sec
     assert!(
         strings
             .iter()
-            .any(|s| s.contains("active jobs · 1 running")),
+            .any(|s| s.contains("active job") && s.contains("· 1 running")),
         "{strings:?}"
     );
 }
@@ -12389,9 +12390,12 @@ mod history_page {
         );
         let shown = page_text(&mut app);
         assert!(shown.contains("Undo preview - nothing has been changed"));
-        assert!(shown.contains("Original operation: Renamed 1 file"));
         assert!(shown.contains("Undo would: Put 1 file back at the original name or location."));
-        assert!(shown.contains("Journal receipt t"));
+        // The original operation and the journal receipt are under Details
+        // (ORACLE 2026-12-22), closed until the person opens it.
+        assert!(shown.contains("Details"));
+        assert!(!shown.contains("Original operation: Renamed 1 file"));
+        assert!(!shown.contains("Journal receipt t"));
         assert!(shown.contains("looked unchanged"));
         // The output changes; the next preview refuses and says so.
         std::fs::write(&destination, b"edited later, longer").unwrap();
@@ -12408,6 +12412,47 @@ mod history_page {
                 .lines()
                 .any(|line| line == "Undo" || line == "Undo this repair")
         );
+    }
+
+    /// Reviewer C B2: a batch Undo that held a game back says in History how
+    /// many games are back and why each held one stays, with Open folder and
+    /// Try Undo again, never "nothing else needs doing".
+    #[test]
+    fn history_says_why_an_undo_held_games_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("New.gba");
+        std::fs::write(&destination, b"original").unwrap();
+        let mut app = app_with(vec![tx(
+            "t",
+            TransactionState::Applied,
+            vec![item(
+                &dir.path().join("old.gba").to_string_lossy(),
+                &destination.to_string_lossy(),
+                EntryState::Applied,
+            )],
+        )]);
+        let _ = page_text(&mut app);
+        app.history_view.held.insert(
+            "t".into(),
+            crate::gui_v2::history_view::HeldAfterUndo {
+                back: 4,
+                total: 5,
+                games: vec![archivefs_core::dat::rom_organisation::game_rename::HeldGame {
+                    game: dir.path().join("Quest (USA).nes"),
+                    reason: "Not undone yet: an older save is in the way. The older save (Quest.srm, saved 2026-05-03 10:00 UTC) is in the way.".into(),
+                    in_the_way: Some(dir.path().join("Quest.srm")),
+                }],
+            },
+        );
+        let shown = page_text(&mut app);
+        assert!(
+            shown.contains("Partly undone: 4 of 5 games are back."),
+            "{shown}"
+        );
+        assert!(shown.contains("The older save (Quest.srm, saved 2026-05-03 10:00 UTC)"));
+        assert!(shown.contains("Open folder"));
+        assert!(shown.contains("Try Undo again"));
+        assert!(!shown.contains("nothing else needs doing"));
     }
 
     #[test]
@@ -13466,7 +13511,11 @@ fn gui_v2_history_undoes_an_rvz_conversion_after_a_restart() {
     let strings = text(&frame(&context, &mut app, SIZE));
     assert!(has(&strings, "Converted Game.iso to RVZ"), "{strings:?}");
     assert!(!has(&strings, "Open Organisation"), "{strings:?}");
-    let strings = text(&click_label(&context, &mut app, SIZE, "Preview undo"));
+    click_label(&context, &mut app, SIZE, "Preview undo");
+    // The safety check runs off the window thread (reviewer C M3).
+    let strings = text(&pump_until(&context, &mut app, SIZE, |app| {
+        app.history_view.previews.contains_key(&id)
+    }));
     assert!(
         has(&strings, "Only then remove the RVZ copy"),
         "{strings:?}"
@@ -13621,7 +13670,11 @@ fn set_up_for_a_missing_emulator_opens_where_its_program_is_chosen() {
             .any(|rect| rect.min.y > 60.0 && rect.max.y < 700.0)
     };
     assert!(seen("Cemu"), "its card is not in view");
-    assert!(seen("WiiU"), "the card in view is not the one to set up");
+    // The system is shown by its written name (the stored id is "WiiU").
+    assert!(
+        seen("Nintendo Wii U"),
+        "the card in view is not the one to set up"
+    );
     // And what to do next is on the card itself.
     assert!(seen("Look for it now"), "no way to look for the emulator");
     assert!(seen("Official page"), "no way to get the emulator");
