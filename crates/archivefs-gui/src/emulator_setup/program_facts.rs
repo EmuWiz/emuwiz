@@ -250,13 +250,32 @@ fn note_if_changed(key: u64, found: &Arc<ProgramFacts>) -> bool {
     if last.len() >= MOST_REMEMBERED && !last.contains_key(&key) {
         last.clear();
     }
-    let changed = last
-        .insert(key, Arc::clone(found))
-        .is_some_and(|before| *before != **found);
-    if changed {
+    // A program that keeps flipping (a drive that comes and goes) must not
+    // keep the checks running: after one count, the next waits `MIN_GAP`.
+    // A change held back is not stored, so the next look still finds it.
+    let differs = last.get(&key).is_some_and(|before| **before != **found);
+    if differs {
+        let mut at = last_count_at()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if at.is_some_and(|at| at.elapsed() < MIN_GAP) {
+            return false;
+        }
+        *at = Some(std::time::Instant::now());
+    }
+    last.insert(key, Arc::clone(found));
+    if differs {
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    changed
+    differs
+}
+
+/// The least time between two counted changes.
+const MIN_GAP: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn last_count_at() -> &'static Mutex<Option<std::time::Instant>> {
+    static AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    &AT
 }
 
 /// The number of changed answers so far (see [`CHANGES`]).
@@ -285,6 +304,7 @@ mod tests {
     #[test]
     fn a_later_look_that_finds_a_change_is_counted_and_the_same_is_not() {
         let key = 0x5eed_c0de_u64;
+        *last_count_at().lock().unwrap() = None;
         let broken = Arc::new(copies(&[]));
         let repaired = Arc::new(copies(&["/home/user/xemu"]));
         assert!(!note_if_changed(key, &broken), "the first answer");
@@ -293,6 +313,9 @@ mod tests {
         assert!(note_if_changed(key, &repaired), "a repaired program");
         assert!(changes() > before);
         assert!(!note_if_changed(key, &repaired), "and the same again");
+        // A second change straight after is held back, not lost.
+        assert!(!note_if_changed(key, &broken), "flipping back at once");
+        assert!(!note_if_changed(key, &broken), "still held back");
     }
 
     fn copies(others: &[&str]) -> ProgramFacts {
