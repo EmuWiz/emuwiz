@@ -26389,6 +26389,10 @@ echo "$out"
             let other = seed_archive(&database, "Other.gba");
             let disc = seed_archive(&database, "Disc.chd");
             let track_disc = seed_archive(&database, "Track.chd");
+            // A saved result is only written for an item whose system the
+            // source covers; a disc needs its system and a Redump source.
+            set_system(&database, disc, Some("PlayStation"));
+            set_system(&database, track_disc, Some("PlayStation"));
             for (id, detail) in [
                 (
                     bad,
@@ -26407,16 +26411,29 @@ echo "$out"
                     crate::dat::chd_track_audit::TRACK_BAD_DUMP.to_string(),
                 ),
             ] {
+                let is_disc = id == disc || id == track_disc;
+                let (source_id, ecosystem) = if is_disc {
+                    ("redump-psx", DatEcosystem::Redump)
+                } else {
+                    ("no-intro-gba", DatEcosystem::NoIntro)
+                };
                 let mut row = verified(
-                    "no-intro-gba",
-                    DatEcosystem::NoIntro,
+                    source_id,
+                    ecosystem,
                     Some("20240501"),
                     "Game (Europe)",
                     DatAuditCompleteness::Exhaustive,
                 );
                 row.verification_state = DatVerificationState::Conflicting { detail };
                 row.canonical = DatCanonicalIdentity::default();
-                database.persist_library_dat_identity(id, &row).unwrap();
+                // A refused row must never pass silently: nothing would be stored.
+                assert!(
+                    matches!(
+                        database.persist_library_dat_identity(id, &row).unwrap(),
+                        LibraryDatIdentityPersistOutcome::Inserted
+                    ),
+                    "row {id} was not stored"
+                );
             }
             let states = database.library_dat_states().unwrap();
             assert_eq!(states.get(&bad), Some(&LibraryDatState::KnownBadDump));
