@@ -39,7 +39,7 @@ pub(super) struct Ps2Setup {
 
 enum Setup {
     Running(Receiver<Result<Ps2Setup, String>>),
-    Ready(Result<Ps2Setup, String>),
+    Ready(Result<Box<Ps2Setup>, String>),
 }
 
 #[derive(Default)]
@@ -165,7 +165,7 @@ pub(super) fn show(
     }
     if let Some(Setup::Running(rx)) = &state.setup {
         match rx.try_recv() {
-            Ok(found) => state.setup = Some(Setup::Ready(found)),
+            Ok(found) => state.setup = Some(Setup::Ready(found.map(Box::new))),
             Err(TryRecvError::Disconnected) => {
                 state.setup = Some(Setup::Ready(Err("The check did not finish.".into())));
             }
@@ -179,7 +179,7 @@ pub(super) fn show(
         }
     }
     let setup = match &state.setup {
-        Some(Setup::Ready(Ok(setup))) => setup.clone(),
+        Some(Setup::Ready(Ok(setup))) => (**setup).clone(),
         Some(Setup::Ready(Err(reason))) => {
             banner(
                 ui,
