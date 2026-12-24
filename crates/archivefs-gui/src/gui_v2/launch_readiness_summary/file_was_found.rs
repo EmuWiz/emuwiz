@@ -131,7 +131,16 @@ pub(super) fn disc_problem(reason: &str) -> Finding {
         .trim_end_matches("Recheck its sheet and companion tracks")
         .trim_end()
         .trim_end_matches('.');
-    let mut letters = named.chars();
+    // The library card has two lines: the file's name must fit on them, its
+    // folder is under Technical details.
+    let short = match named.split_once(": /") {
+        Some((what, path)) => {
+            told.technical.push(named.to_owned());
+            format!("{what}: {}", path.rsplit('/').next().unwrap_or(path))
+        }
+        None => named.to_owned(),
+    };
+    let mut letters = short.chars();
     told.missing = letters
         .next()
         .map(|first| first.to_uppercase().chain(letters).collect());
@@ -158,7 +167,7 @@ fn not_opened(path: &Path, system: &str, refusal: Checked<Option<MountRefusal>>)
         }
         Checked::Known(Some(MountRefusal::ToolMissing)) => {
             told.title = "EmuWiz needs Ratarmount to play this disc from its ZIP";
-            told.why = "Your game file was found. Ratarmount is a free program that opens a ZIP without unpacking it, and EmuWiz can't find it on this computer. Install it, then press Check again.";
+            told.why = "Your game file was found. Install Ratarmount, a free program that opens ZIP files, then press Check again.";
             told.fix = Some(ReadinessAction::RecheckReadiness);
         }
         Checked::Known(Some(MountRefusal::TooLarge)) => {

@@ -288,7 +288,17 @@ fn a_sheet_with_a_missing_track_says_what_is_wrong_with_the_disc() {
     let summary = project(&plan(vec![candidate]), ReadinessFreshness::Current);
     assert_eq!(summary.findings[0].cause, Cause::DiscSetProblem);
     let named = summary.findings[0].missing.as_deref().unwrap();
-    assert!(named.contains("Track 01.bin"), "{named}");
+    // The name alone: the card has no room for the folder, which stays under
+    // Technical details.
+    assert!(named.ends_with(": Track 01.bin"), "{named}");
+    let folder = dir.path().to_string_lossy();
+    assert!(
+        summary.findings[0]
+            .technical
+            .iter()
+            .any(|line| line.contains(&*folder)),
+        "{summary:?}"
+    );
     assert!(!named.contains("Recheck its sheet"), "{named}");
     assert!(
         summary
