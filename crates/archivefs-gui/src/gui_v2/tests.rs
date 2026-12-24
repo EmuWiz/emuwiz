@@ -10222,25 +10222,17 @@ fn home_the_page_and_its_list_say_the_same_number_without_gone_games() {
     use super::dat_exact_tests::{counts, fixture as dat_fixture, load_library, names};
     let temp = dat_fixture(&names(2));
     let database = rusqlite::Connection::open(&temp.db).unwrap();
-    let ids: Vec<i64> = database
-        .prepare("SELECT id FROM archives ORDER BY id LIMIT 2")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    for id in &ids {
-        database
-            .execute(
-                "UPDATE platform_assignments SET is_current = 0 WHERE archive_id = ?1",
-                [id],
-            )
-            .unwrap();
-    }
+    // `unlisted.gbc` of the made-up library has no system already.
     database
         .execute(
-            "UPDATE archives SET last_verified_missing_at = '2026-09-22T16:18:04Z' WHERE id = ?1",
-            [ids[1]],
+            "UPDATE platform_assignments SET is_current = 0 WHERE archive_id = 1",
+            [],
+        )
+        .unwrap();
+    database
+        .execute(
+            "UPDATE archives SET last_verified_missing_at = '2026-09-22T16:18:04Z' WHERE id = 1",
+            [],
         )
         .unwrap();
     drop(database);

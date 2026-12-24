@@ -329,6 +329,19 @@ fn a_folder_with_games_and_an_old_record_shows_the_same_numbers_everywhere() {
     assert_eq!(lib.read().total_games, 2);
 }
 
+/// The rule for old records is asked with the short list of the library. It
+/// must answer as it does with the whole one.
+#[test]
+fn the_short_list_of_the_library_gives_the_same_old_records() {
+    let (lib, _) = Lib::with_a_removed_game_folder();
+    let short = lib.db.load_archives_without_reports().unwrap();
+    let whole = lib.db.load_archives().unwrap();
+    assert_eq!(short.len(), whole.len());
+    let old = |rows: &[_]| crate::dat::reaudit::old_location_rows(&lib.db, &lib.store, rows);
+    assert_eq!(old(&short).unwrap(), old(&whole).unwrap());
+    assert_eq!(old(&short).unwrap().len(), 1);
+}
+
 #[test]
 fn a_removed_game_folder_added_again_has_its_games_listed_again() {
     let (mut lib, disks) = Lib::with_a_removed_game_folder();
