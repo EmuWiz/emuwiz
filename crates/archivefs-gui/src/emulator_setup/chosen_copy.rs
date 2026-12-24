@@ -1344,6 +1344,90 @@ mod tests {
         );
         assert_eq!(plan.candidates[0].blockers[0].detail, found[0].sentence);
     }
+    /// Emulators EmuWiz can start with a program of their own whose finder
+    /// does not yet honour a saved choice of installation, so they are not in
+    /// [`CHOOSABLE`]. A listed emulator must be wired (moved into CHOOSABLE)
+    /// or stay here with its reason; a new one that is neither fails the test.
+    const NOT_CHOOSABLE_YET: &[(&str, &str)] = &[
+        (
+            "amiga_whdload",
+            "it starts through Amiberry or FS-UAE and follows their choices",
+        ),
+        (
+            "atari800",
+            "its finder does not ask for the saved choice yet",
+        ),
+        (
+            "beebjit",
+            "its finder does not ask for the saved choice yet",
+        ),
+        (
+            "caprice32",
+            "its finder does not ask for the saved choice yet",
+        ),
+        (
+            "dosbox-staging",
+            "its finder does not ask for the saved choice yet",
+        ),
+        ("fbneo", "its finder does not ask for the saved choice yet"),
+        (
+            "freej2me",
+            "its finder does not ask for the saved choice yet",
+        ),
+        ("fuse", "its finder does not ask for the saved choice yet"),
+        ("mame", "its finder does not ask for the saved choice yet"),
+        (
+            "mame_software",
+            "its finder does not ask for the saved choice yet",
+        ),
+        (
+            "pumpkinos",
+            "its finder does not ask for the saved choice yet",
+        ),
+        (
+            "ryujinx",
+            "its finder does not ask for the saved choice yet",
+        ),
+        (
+            "scummvm",
+            "its finder does not ask for the saved choice yet",
+        ),
+        (
+            "tsugaru",
+            "its finder does not ask for the saved choice yet",
+        ),
+        ("xenia", "its finder does not ask for the saved choice yet"),
+        ("xroar", "its finder does not ask for the saved choice yet"),
+    ];
+
+    /// Every emulator EmuWiz can start with a standalone program is either
+    /// offered where the copy is chosen or named here with the reason it is
+    /// not: whatever can be started but not chosen can no longer be missed
+    /// without anyone saying so.
+    #[test]
+    fn every_startable_emulator_is_choosable_or_named_with_a_reason() {
+        let mut startable: Vec<&str> = archivefs_core::launch::LAUNCH_COMPATIBILITY
+            .iter()
+            .flat_map(|row| row.standalone_adapters.iter().copied())
+            .collect();
+        startable.sort_unstable();
+        startable.dedup();
+        let chosen: Vec<&str> = CHOOSABLE.iter().map(|entry| entry.adapter_id).collect();
+        let mut missing: Vec<&str> = startable
+            .iter()
+            .copied()
+            .filter(|adapter| !chosen.contains(adapter))
+            .collect();
+        let mut named: Vec<&str> = NOT_CHOOSABLE_YET.iter().map(|&(id, _)| id).collect();
+        missing.sort_unstable();
+        named.sort_unstable();
+        assert_eq!(
+            missing, named,
+            "an emulator that EmuWiz can start is neither choosable nor named in NOT_CHOOSABLE_YET"
+        );
+        assert!(NOT_CHOOSABLE_YET.iter().all(|&(_, why)| !why.is_empty()));
+    }
+
     /// Every emulator whose finder keeps only the chosen program (the core
     /// list) is explained here too, under the id its choice is saved with.
     #[test]
