@@ -2395,3 +2395,24 @@ fn slice2a_a_genuine_offscreen_page_control_is_revealed_after_the_status_bar_fix
         }
     }
 }
+
+/// Identify Games in the sidebar goes back to the top of its page from one
+/// system's games. Coming from another page keeps what was open.
+#[test]
+fn identify_games_in_the_sidebar_goes_back_to_the_top_of_the_page() {
+    let context = egui::Context::default();
+    let mut app = simple(&context);
+    let click = |app: &mut App| {
+        frame(&context, app, DESKTOP);
+        let row = row_rect(&context, nav("identify-games"));
+        click_at(&context, app, DESKTOP, row.center());
+    };
+    app.check_platform("SNES".into());
+    app.router.current = Route::Section(Section::Home);
+    click(&mut app);
+    assert_eq!(app.router.current, Route::Section(Section::Check));
+    assert_eq!(app.check_platform.as_deref(), Some("SNES"));
+    click(&mut app);
+    assert_eq!(app.router.current, Route::Section(Section::Check));
+    assert_eq!(app.check_platform, None);
+}

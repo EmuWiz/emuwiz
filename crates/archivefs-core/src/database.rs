@@ -1781,9 +1781,28 @@ impl Database {
         }
 
         let connection = open_read_only_connection(path)?;
-        let current_version = connection
-            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-            .map_err(|error| read_only_database_error(path, "read schema version", &error))?;
+        let read_version = || {
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .map_err(|error| read_only_database_error(path, "read schema version", &error))
+        };
+        let mut current_version = read_version()?;
+        if current_version == 0 {
+            // The first scan of a new profile makes the library while pages
+            // already read it. Until its one commit it looks like this, and it
+            // is not an older library: wait for its creator, as every opener
+            // that may write does. With no creator at work nothing is waited
+            // for.
+            drop(wait_for_upgrade_lock(path)?);
+            current_version = read_version()?;
+            if current_version == 0 && is_empty_database(&connection)? {
+                // Its creation was cut off. There is nothing to upgrade.
+                return Err(ArchiveFsError::Database(format!(
+                    "the library database at {} is empty: it was never set up",
+                    path.display()
+                )));
+            }
+        }
         let expected_version = latest_known_version(MIGRATIONS);
         if current_version > expected_version {
             // Made by a newer EmuWiz: readable only if it says this build
@@ -2268,6 +2287,20 @@ enum ExistingDatabase {
     EmptyUnversioned,
 }
 
+/// Holds no table or other object at all.
+fn is_empty_database(connection: &Connection) -> Result<bool> {
+    connection
+        .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map(|objects| objects == 0)
+        .map_err(|error| {
+            ArchiveFsError::Database(format!(
+                "could not inspect the unversioned library database: {error}"
+            ))
+        })
+}
+
 /// Read-only classification of an existing database file. Never writes.
 fn classify_existing_database(path: &Path, migrations: &[Migration]) -> Result<ExistingDatabase> {
     backup_ownership::SourceIdentity::capture(path)?;
@@ -2290,14 +2323,7 @@ fn classify_existing_database(path: &Path, migrations: &[Migration]) -> Result<E
         )));
     }
     if version == 0 {
-        let objects: i64 = connection
-            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
-            .map_err(|error| {
-                ArchiveFsError::Database(format!(
-                    "could not inspect the unversioned library database: {error}"
-                ))
-            })?;
-        if objects == 0 {
+        if is_empty_database(&connection)? {
             return Ok(ExistingDatabase::EmptyUnversioned);
         }
         return Err(ArchiveFsError::Database(format!(
@@ -2371,9 +2397,10 @@ fn open_or_create_with_migrations(path: &Path, migrations: &[Migration]) -> Resu
     let mut existing_lock = None;
     match fs::symlink_metadata(path) {
         Ok(_) => {
-            // A creator publishes intermediate per-migration commits while
-            // holding this lock. Wait before classifying that visible file;
-            // otherwise a fresh library can look like an outdated one.
+            // A creator's file is visible, and empty, before its one commit
+            // (an older EmuWiz commits each migration). It holds this lock:
+            // wait before classifying that file, or a fresh library can look
+            // like an outdated one.
             existing_lock = wait_for_upgrade_lock(path)?;
             if matches!(
                 classify_existing_database(path, migrations)?,
@@ -2421,7 +2448,7 @@ fn open_or_create_with_migrations(path: &Path, migrations: &[Migration]) -> Resu
             path.display()
         )));
     }
-    apply_migrations(&mut connection, migrations)?;
+    create_schema(&mut connection, migrations)?;
     Ok(Database {
         connection,
         path: path.to_path_buf(),
@@ -3701,6 +3728,51 @@ fn apply_migrations(connection: &mut Connection, migrations: &[Migration]) -> Re
     apply_migrations_checked(connection, migrations, &mut |_| Ok(()))
 }
 
+/// Makes a new, empty library in ONE commit: everyone else sees no library
+/// yet or the finished one, never a step between that looks like an older
+/// library. An interrupted creation leaves the file empty, to be made again.
+fn create_schema(connection: &mut Connection, migrations: &[Migration]) -> Result<()> {
+    verify_migration_lineage(connection, migrations)?;
+    let whole = connection.transaction().map_err(|error| {
+        ArchiveFsError::Database(format!("failed to start creating the library: {error}"))
+    })?;
+    for migration in migrations {
+        run_migration(&whole, migration)?;
+    }
+    whole.commit().map_err(|error| {
+        ArchiveFsError::Database(format!("failed to finish creating the library: {error}"))
+    })
+}
+
+/// One migration and its record, inside the caller's transaction.
+fn run_migration(connection: &Connection, migration: &Migration) -> Result<()> {
+    connection.execute_batch(migration.sql).map_err(|error| {
+        ArchiveFsError::Database(format!(
+            "migration {} ({}) failed: {error}",
+            migration.version, migration.description
+        ))
+    })?;
+    connection
+        .execute(
+            "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![migration.version, migration.description, now_utc_string()],
+        )
+        .map_err(|error| {
+            ArchiveFsError::Database(format!(
+                "failed to record migration {}: {error}",
+                migration.version
+            ))
+        })?;
+    connection
+        .pragma_update(None, "user_version", migration.version)
+        .map_err(|error| {
+            ArchiveFsError::Database(format!(
+                "failed to update schema version to {}: {error}",
+                migration.version
+            ))
+        })
+}
+
 /// [`apply_migrations`] with a caller-supplied check run immediately before
 /// each migration step begins (used by the protected upgrade to re-verify the
 /// database file identity at every step boundary).
@@ -3732,31 +3804,7 @@ fn apply_migrations_checked(
             ArchiveFsError::Database(format!("failed to start migration transaction: {error}"))
         })?;
 
-        tx.execute_batch(migration.sql).map_err(|error| {
-            ArchiveFsError::Database(format!(
-                "migration {} ({}) failed: {error}",
-                migration.version, migration.description
-            ))
-        })?;
-
-        tx.execute(
-            "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
-            rusqlite::params![migration.version, migration.description, now_utc_string()],
-        )
-        .map_err(|error| {
-            ArchiveFsError::Database(format!(
-                "failed to record migration {}: {error}",
-                migration.version
-            ))
-        })?;
-
-        tx.pragma_update(None, "user_version", migration.version)
-            .map_err(|error| {
-                ArchiveFsError::Database(format!(
-                    "failed to update schema version to {}: {error}",
-                    migration.version
-                ))
-            })?;
+        run_migration(&tx, migration)?;
 
         tx.commit().map_err(|error| {
             ArchiveFsError::Database(format!(

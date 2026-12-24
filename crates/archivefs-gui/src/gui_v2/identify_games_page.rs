@@ -69,6 +69,17 @@ enum Pressed {
 }
 
 impl App {
+    /// Opens a page from the sidebar. Its own entry, clicked while Identify
+    /// Games shows one system or one list, goes back to the top of that page.
+    /// Coming from another page keeps what was open there.
+    pub(super) fn go_from_sidebar(&mut self, route: Route) {
+        if route == Route::Section(Section::Check) && self.router.current == route {
+            self.check_platform = None;
+            self.verification = None;
+        }
+        self.go(route);
+    }
+
     fn identify_cards(&mut self) -> Vec<Card> {
         let key = std::sync::Arc::as_ptr(&self.library) as usize;
         if let Some((cached, cards)) = &self.identify_games.cards
