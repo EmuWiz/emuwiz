@@ -62,12 +62,101 @@ fn a_disc_zip_that_is_there_is_never_called_missing_on_two_systems() {
     }
 }
 
+/// The page of a zipped Saturn game while the look inside says `answer`.
+fn while_answer_is(answer: Checked<Option<MountRefusal>>) -> GameReadinessSummary {
+    let input = plan(vec![blocked(
+        &[Kind::ContentNotResolved],
+        None,
+        FirmwareReadiness::NotRequired,
+    )]);
+    let mut summary = project(&input, ReadinessFreshness::Current);
+    put(&mut summary, 0, not_opened(Path::new("Game.zip"), answer));
+    summary
+}
+
+#[test]
+fn while_the_archive_is_read_nothing_is_claimed_and_no_button_leads_away() {
+    let summary = while_answer_is(Checked::Checking);
+    assert_eq!(summary.status, State::Checking);
+    assert_eq!(
+        summary.headline,
+        "Still checking what is inside this archive"
+    );
+    assert_eq!(summary.primary_action, None);
+    assert!(!format!("{summary:?}").contains("None of the emulators"));
+    assert!(!says_missing(&summary));
+}
+
+#[test]
+fn an_archive_that_could_not_be_read_offers_another_try() {
+    let summary = while_answer_is(Checked::Failed("the disk did not answer"));
+    assert_eq!(summary.headline, "EmuWiz couldn't look inside this archive");
+    assert_eq!(
+        summary.primary_action,
+        Some(ReadinessAction::RecheckReadiness)
+    );
+    assert!(
+        summary.findings[0]
+            .technical
+            .iter()
+            .any(|line| line.contains("the disk did not answer"))
+    );
+    assert!(!format!("{summary:?}").contains("None of the emulators"));
+}
+
 #[test]
 fn the_missing_program_is_named() {
-    let told = finding(Path::new("Game.zip"), Some(MountRefusal::ToolMissing));
-    assert!(told.title.contains("Ratarmount"));
-    assert!(told.why.contains("found and is unchanged"));
-    assert_eq!(told.fix, Some(ReadinessAction::RecheckReadiness));
+    let summary = while_answer_is(Checked::Known(Some(MountRefusal::ToolMissing)));
+    assert!(summary.headline.contains("Ratarmount"));
+    assert_eq!(
+        summary.primary_action,
+        Some(ReadinessAction::RecheckReadiness)
+    );
+}
+
+#[test]
+fn a_sheet_with_a_missing_track_says_what_is_wrong_with_the_disc() {
+    let dir = tempfile::tempdir().unwrap();
+    let sheet = dir.path().join("Example Racer (Japan).cue");
+    std::fs::write(
+        &sheet,
+        "FILE \"Track 01.bin\" BINARY\n TRACK 01 MODE1/2048\n INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    let content = archivefs_core::launch::launch_content_ref_for_unmounted(
+        archivefs_core::ArchiveKind::DirectGameImage,
+        &sheet,
+    )
+    .unwrap();
+    assert!(content.resolved_path.is_none());
+    // Both ways the inspector says it, on the page an emulator is ready for.
+    for reason in [
+        content.provenance.as_str(),
+        "CUE/BIN disc is incomplete, ambiguous, or unsafe; recheck its sheet",
+    ] {
+        let mut candidate = blocked(
+            &[Kind::ContentNotResolved],
+            None,
+            FirmwareReadiness::NotRequired,
+        );
+        candidate.blockers[0].detail = reason.into();
+        let input = plan(vec![candidate]);
+        let mut summary = project(&input, ReadinessFreshness::Current);
+        note(&mut summary, &sheet, &input);
+        assert!(!says_missing(&summary), "{summary:?}");
+        assert_eq!(
+            summary.primary_action,
+            Some(ReadinessAction::RecheckReadiness),
+            "{summary:?}"
+        );
+        let said = summary.findings.iter().filter_map(|f| f.missing.as_deref());
+        assert!(
+            said.chain([summary.explanation.as_str()])
+                .any(|line| line.contains(reason)),
+            "{summary:?}"
+        );
+        assert!(!format!("{summary:?}").contains("as it is stored"));
+    }
 }
 
 #[test]

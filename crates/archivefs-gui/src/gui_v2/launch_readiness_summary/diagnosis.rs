@@ -141,7 +141,7 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
         ),
         Cause::GameFileNotOpened => (
             "EmuWiz can't start this game file as it is stored",
-            "The file was found and is unchanged. None of the emulators set up here can start it in this form.",
+            "The file was found. None of the emulators set up here can start it in this form.",
             Some(ReadinessAction::SetUpEmulator),
         ),
         Cause::DiscSetProblem => (
