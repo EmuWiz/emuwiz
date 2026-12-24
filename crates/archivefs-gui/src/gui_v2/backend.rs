@@ -834,6 +834,9 @@ pub(super) enum Payload {
         /// Emulators (by name) whose settings could not be read in time: the
         /// saves listed for them before are kept the same way.
         silent_emulators: Vec<String>,
+        /// Each disconnected save folder with its drive: the page offers to
+        /// forget the drive (records only).
+        disconnected: Vec<(std::path::PathBuf, std::path::PathBuf)>,
         /// The console of each RetroArch memory card, read from its header by
         /// the worker, so its row can show the right card.
         card_looks: super::save_centre_rows::CardLooks,
@@ -2213,11 +2216,15 @@ pub(super) fn execute(
                 inventory.keep_cards_as_cards();
                 inventory.warnings.extend(cards_unread);
                 // Folders given up while being read: named and kept like the rest.
-                silent.add_noted(check_gate.not_answering());
+                silent.add_noted(check_gate.not_answering(), gate);
                 silent.add_emulators(check_gate.jobs_not_answering());
+                // Drives forgotten meanwhile stay forgotten until they are back.
                 if let Some(path) = &mounts_file
-                    && let Err(error) =
-                        super::saves_states::folder_mounts::write(path, &gate.remembered_mounts())
+                    && let Err(error) = super::saves_states::folder_mounts::keep_checked(
+                        path,
+                        gate.remembered_mounts(),
+                        |drive| gate.has_mount(drive),
+                    )
                 {
                     log::debug!("save centre: folder mounts not kept: {error}");
                 }
@@ -2230,6 +2237,13 @@ pub(super) fn execute(
                     .filter(|real| !silent.folders.contains(real))
                     .collect();
                 silent.folders.extend(real);
+                let real: Vec<_> = silent
+                    .disconnected
+                    .iter()
+                    .map(|(folder, drive)| (check_gate.real_spelling(folder), drive.clone()))
+                    .filter(|real| !silent.disconnected.contains(real))
+                    .collect();
+                silent.disconnected.extend(real);
                 inventory.warnings.extend(silent.warnings.iter().cloned());
                 stage("saves read", inventory.records.len());
                 stop_if_superseded!();
@@ -2304,6 +2318,7 @@ pub(super) fn execute(
                     inventory,
                     silent: silent.folders,
                     silent_emulators: silent.emulators,
+                    disconnected: silent.disconnected,
                     cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
                     adoption_offers: archivefs_core::sram_provenance::adoption_offers(),
                     adopted: archivefs_core::sram_provenance::adopted_saves(),
