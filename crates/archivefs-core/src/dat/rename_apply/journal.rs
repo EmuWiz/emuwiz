@@ -63,7 +63,7 @@ struct LiveState {
     undoing: std::collections::BTreeSet<LiveKey>,
     /// The cross-process lock of each transaction live here, held open for
     /// as long as any operation of this process runs it.
-    locks: std::collections::BTreeMap<LiveKey, std::fs::File>,
+    locks: std::collections::BTreeMap<LiveKey, (std::fs::File, Option<(PathBuf, Option<PathBuf>)>)>,
 }
 
 type LiveKey = (PathBuf, String);
@@ -213,39 +213,58 @@ pub fn mark_transaction_live(
     if !state.live.contains_key(&key) {
         let path = live_lock_path(journal_dir, transaction_id)
             .ok_or_else(|| format!("{transaction_id} is not a valid transaction id."))?;
-        // The journal writer creates a missing folder the same way; the lock
-        // comes first, before the first journal write.
-        let file = std::fs::create_dir_all(journal_dir)
-            .and_then(|()| open_live_lock(&path, true))
-            .map_err(|error| {
-            format!("EmuWiz could not check that no other window is running this change ({error}), so it was not started. Nothing was changed.")
-        })?;
-        // A recovery review elsewhere only looks for an instant: wait that
-        // out before calling it another window's run.
-        let mut tried = 0;
-        let taken = loop {
-            match file.try_lock() {
-                Err(std::fs::TryLockError::WouldBlock) if tried < 5 => {
-                    tried += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                other => break other,
+        // The lock never creates the journal folder: a folder that is away
+        // for now (a drive not mounted yet) must keep giving the answer it
+        // gave before, never be made anew and taken for "journal lost". With
+        // no folder the run is excluded within this process only, as before
+        // locks existed (the first change on a new installation; an Undo then
+        // says its journal is not available, as before).
+        let fresh = std::fs::symlink_metadata(&path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        let file = match open_live_lock(&path, true) {
+            Ok(file) => Some(file),
+            Err(error) if !journal_dir.is_dir() && error.kind() == std::io::ErrorKind::NotFound => {
+                None
             }
-        };
-        match taken {
-            Ok(()) => {
-                state.locks.insert(key.clone(), file);
-            }
-            Err(std::fs::TryLockError::WouldBlock) => return Err(LIVE_ELSEWHERE.into()),
-            // A file system without locks (some network shares): the run is
-            // excluded only within this process, as before locks existed,
-            // rather than never possible there. Recovery review there never
-            // settles (it cannot tell), but Undo settles its own entries.
-            Err(std::fs::TryLockError::Error(error)) if locks_unsupported(&error) => {}
-            Err(std::fs::TryLockError::Error(error)) => {
+            Err(error) => {
                 return Err(format!(
                     "EmuWiz could not check that no other window is running this change ({error}), so it was not started. Nothing was changed."
                 ));
+            }
+        };
+        if let Some(file) = file {
+            // A recovery review elsewhere only looks for an instant: wait that
+            // out before calling it another window's run.
+            let mut tried = 0;
+            let taken = loop {
+                match file.try_lock() {
+                    Err(std::fs::TryLockError::WouldBlock) if tried < 5 => {
+                        tried += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    other => break other,
+                }
+            };
+            match taken {
+                Ok(()) => {
+                    // A lock file this run made is removed again (while still
+                    // held) if the run ends before its journal exists: a run
+                    // refused by its checks leaves no file behind.
+                    let tidy =
+                        fresh.then(|| (path.clone(), journal_path(journal_dir, transaction_id)));
+                    state.locks.insert(key.clone(), (file, tidy));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err(LIVE_ELSEWHERE.into()),
+                // A file system without locks (some network shares): the run is
+                // excluded only within this process, as before locks existed,
+                // rather than never possible there. Recovery review there never
+                // settles (it cannot tell), but Undo settles its own entries.
+                Err(std::fs::TryLockError::Error(error)) if locks_unsupported(&error) => {}
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(format!(
+                        "EmuWiz could not check that no other window is running this change ({error}), so it was not started. Nothing was changed."
+                    ));
+                }
             }
         }
     }
@@ -265,8 +284,17 @@ impl Drop for LiveTransactionGuard {
         let mut state = live_state();
         release(&mut state.live, &self.key);
         if !state.live.contains_key(&self.key) {
-            // Closing the last open of it releases the lock; the file stays.
-            state.locks.remove(&self.key);
+            // Closing the last open of it releases the lock; the file stays,
+            // unless this run made it and never wrote its journal (refused
+            // by its checks): then it is removed while still held.
+            if let Some((file, tidy)) = state.locks.remove(&self.key) {
+                if let Some((lock, Some(journal))) = tidy
+                    && !journal.exists()
+                {
+                    let _ = std::fs::remove_file(lock);
+                }
+                drop(file);
+            }
         }
         drop(state);
         LIVE_CHANGED.notify_all();
@@ -305,8 +333,11 @@ impl Drop for UndoSerialGuard {
 }
 
 /// Held by a recovery reconciliation for its whole read-classify-write span.
+/// It holds the transaction's lock too, so no other EmuWiz starts the
+/// transaction (or settles it) while this one reads and writes its journal.
 pub(super) struct ReconcileGuard {
     key: LiveKey,
+    _lock: Option<std::fs::File>,
 }
 
 /// Atomically refuses a live transaction or claims it for reconciliation;
@@ -317,14 +348,24 @@ pub(super) fn begin_reconcile(journal_dir: &Path, transaction_id: &str) -> Optio
     if state.live.contains_key(&key) {
         return None;
     }
-    // Another EmuWiz running it holds its lock; a lock that cannot be read
-    // is never taken for free. No lock file: an interrupted or older run.
-    match probe_live_lock(journal_dir, transaction_id) {
-        LiveLock::Absent | LiveLock::Free => {}
-        LiveLock::Held | LiveLock::Unknown(_) => return None,
-    }
+    // Take the transaction's lock and keep it until the guard drops: another
+    // EmuWiz running it (or settling it) holds it, and is refused here; one
+    // that starts after this waits for it or is told it runs elsewhere. A
+    // lock that cannot be taken or read (a file system without locks) is
+    // never taken for free: nothing is settled. No lock file yet (an
+    // interrupted or older run): it is made, and taken.
+    // The folder itself away for now: never made here; the review goes on
+    // as before locks existed and meets the missing folder as it always has.
+    let lock = match open_live_lock(&live_lock_path(journal_dir, transaction_id)?, true) {
+        Ok(lock) => {
+            lock.try_lock().ok()?;
+            Some(lock)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !journal_dir.is_dir() => None,
+        Err(_) => return None,
+    };
     *state.reconciling.entry(key.clone()).or_insert(0) += 1;
-    Some(ReconcileGuard { key })
+    Some(ReconcileGuard { key, _lock: lock })
 }
 
 impl Drop for ReconcileGuard {
@@ -680,8 +721,8 @@ pub mod display_read {
 
         /// [`DisplayRead::begin`] with this gate (its own mount table), for
         /// tests of storage that does not answer.
-        #[cfg(test)]
-        pub(crate) fn begin_with(gate: crate::bounded_paths::PathGate) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        pub fn begin_with(gate: crate::bounded_paths::PathGate) -> Self {
             Self::open_with(gate, false)
         }
 

@@ -3639,16 +3639,41 @@ mod saves {
         crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(take_the_saves_place));
     }
 
-    /// ORACLE: a save that fails to move after its game moved (no crash):
-    /// the run is put back, the window is told, bytes are unchanged.
+    /// Three games for Organise: Aaa, Dat Game (with a save), Zzz.
+    fn three_games(scene: &Scene) -> (Vec<RootPlan>, BTreeSet<String>) {
+        let findings = [
+            finding(&scene.s("snes/Aaa.zip"), Tier::Confirmed, "NES"),
+            finding(&scene.s("snes/Dat Game.zip"), Tier::Confirmed, "NES"),
+            finding(&scene.s("snes/Zzz.zip"), Tier::Confirmed, "NES"),
+        ];
+        let refs: Vec<&Finding> = findings.iter().collect();
+        let mut plans = plan_organisation(&refs, &[], std::slice::from_ref(&scene.lib.root), 1);
+        hold_for_saves(&mut plans, &scene.lib.db);
+        prepare(&mut plans[0], &scene.lib.db).unwrap();
+        let approved = approve_all(&plans[0]);
+        (plans, approved)
+    }
+
+    /// The run's journal as History has it.
+    fn the_run(scene: &Scene) -> crate::dat::rename_apply::RenameTransaction {
+        let (mut all, _) = crate::dat::rename_apply::journal::list_journals(&scene.lib.journal);
+        assert_eq!(all.len(), 1, "one run in History");
+        all.remove(0)
+    }
+
+    /// ORACLE (2026-12-24, owner directive "never overwrite or discard existing
+    /// progress"; agreed outcome changed from "the run is put back fully"): a
+    /// save that cannot follow its game because a file appeared at the save's
+    /// new name. That file may be progress, so the game stays at its new place
+    /// with it, both saves are kept and named, every other game goes back, and
+    /// the run stays in History. Once the file is moved aside, Try Undo again
+    /// puts that game back with its old save too.
     #[test]
-    fn a_save_that_cannot_move_after_its_game_did_puts_the_run_back_and_says_so() {
-        let scene = scene();
+    fn a_file_at_the_saves_new_name_keeps_its_game_with_both_saves_and_the_rest_goes_back() {
+        let scene = scene_of(&["snes/Aaa.zip", "snes/Dat Game.zip", "snes/Zzz.zip"]);
         std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
         with(RetroArchSaveLocations::default(), || {
-            let (mut plans, _) = scene.preview();
-            prepare(&mut plans[0], &scene.lib.db).unwrap();
-            let approved = approve_all(&plans[0]);
+            let (plans, approved) = three_games(&scene);
             crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(
                 take_the_saves_place,
             ));
@@ -3660,23 +3685,146 @@ mod saves {
                 &AtomicBool::new(false),
             );
             crate::dat::rename_apply::executor::set_test_before_rename_hook(None);
-            let Err((error, Some(transaction))) = applied else {
-                panic!("expected the run to be refused and put back");
+            let said = match &applied {
+                Err((error, _)) => error.to_string(),
+                Ok(_) => panic!("the save could not follow: not a clean run"),
             };
-            let said = error.to_string();
             assert!(said.contains("did not move with its game"), "{said}");
-            assert!(said.contains("was put back where it was"), "{said}");
-            assert_eq!(transaction.applied_count(), 0, "nothing left moved");
+            assert!(
+                said.matches("Dat Game.srm").count() >= 2,
+                "both saves named: {said}"
+            );
+            assert!(said.contains("Try Undo again"), "{said}");
+            assert_eq!(
+                scene.read(&scene.s("snes/Dat Game.srm")).as_deref(),
+                Some(&b"made-up save"[..]),
+                "the old save is unchanged"
+            );
+            assert_eq!(
+                scene.read(&scene.place("Dat Game.srm")).as_deref(),
+                Some(&b"appeared just before the save moved"[..]),
+                "what appeared there is kept unchanged"
+            );
+            assert!(
+                scene.place("Dat Game.zip").exists(),
+                "the game stays with it"
+            );
+            for other in ["Aaa.zip", "Zzz.zip"] {
+                assert!(scene.s(&format!("snes/{other}")).exists(), "{other} back");
+                assert!(!scene.place(other).exists(), "{other}");
+            }
+            let run = the_run(&scene);
+            assert!(
+                run.entries.iter().any(|e| e.state == EntryState::Applied),
+                "still in History with Undo: {:?}",
+                run.state
+            );
+
+            // The file moved aside by hand: Try Undo again.
+            std::fs::rename(
+                scene.place("Dat Game.srm"),
+                scene.lib.root.join("aside.srm"),
+            )
+            .unwrap();
+            let mut reopened = crate::dat::rom_organisation::open_history_transaction_for_undo(
+                &scene.lib.journal,
+                &run,
+            )
+            .unwrap();
+            let undo = rollback_organisation_transaction(
+                &mut reopened,
+                &scene.lib.journal,
+                &AtomicBool::new(false),
+                &scene.lib.root,
+            )
+            .unwrap();
+            assert_eq!(
+                undo.rollback.result,
+                crate::dat::rename_apply::RollbackResult::FullyRolledBack
+            );
+            assert!(scene.s("snes/Dat Game.zip").exists(), "the game is back");
+            assert!(!scene.place("Dat Game.zip").exists());
+            assert_eq!(
+                scene.read(&scene.s("snes/Dat Game.srm")).as_deref(),
+                Some(&b"made-up save"[..]),
+                "beside its old save"
+            );
+            assert_eq!(
+                std::fs::read(scene.lib.root.join("aside.srm"))
+                    .ok()
+                    .as_deref(),
+                Some(&b"appeared just before the save moved"[..])
+            );
+        });
+    }
+
+    fn take_a_games_place(source: &Path) {
+        if source.file_name().is_some_and(|n| n == "Zzz.zip") {
+            let there = source
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join(crate::platform::canonical_layout_folder("NES").unwrap())
+                .join("Zzz.zip");
+            std::fs::write(there, b"appeared just before the game moved").unwrap();
+            return;
+        }
+        crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(take_a_games_place));
+    }
+
+    /// Counter-check: a file appearing at a GAME's new place is not a save
+    /// made since. It is never overwritten, and Undo of the run puts every
+    /// game and save back fully, as before.
+    #[test]
+    fn a_file_at_a_games_new_place_is_not_taken_for_a_save_and_undo_puts_all_back() {
+        let scene = scene_of(&["snes/Aaa.zip", "snes/Dat Game.zip", "snes/Zzz.zip"]);
+        std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
+        with(RetroArchSaveLocations::default(), || {
+            let (plans, approved) = three_games(&scene);
+            crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(
+                take_a_games_place,
+            ));
+            let _ = apply(
+                &plans[0],
+                &approved,
+                &scene.lib.db,
+                &scene.lib.journal,
+                &AtomicBool::new(false),
+            );
+            crate::dat::rename_apply::executor::set_test_before_rename_hook(None);
+            assert!(scene.s("snes/Zzz.zip").exists(), "Zzz could not move");
+            let run = the_run(&scene);
+            if run.entries.iter().any(|e| e.state == EntryState::Applied) {
+                let mut reopened = crate::dat::rom_organisation::open_history_transaction_for_undo(
+                    &scene.lib.journal,
+                    &run,
+                )
+                .unwrap();
+                let undo = rollback_organisation_transaction(
+                    &mut reopened,
+                    &scene.lib.journal,
+                    &AtomicBool::new(false),
+                    &scene.lib.root,
+                )
+                .unwrap();
+                assert_eq!(
+                    undo.rollback.result,
+                    crate::dat::rename_apply::RollbackResult::FullyRolledBack
+                );
+            }
+            for game in ["Aaa.zip", "Dat Game.zip", "Zzz.zip"] {
+                assert!(scene.s(&format!("snes/{game}")).exists(), "{game} back");
+            }
+            assert!(!scene.place("Aaa.zip").exists() && !scene.place("Dat Game.zip").exists());
             assert_eq!(
                 scene.read(&scene.s("snes/Dat Game.srm")).as_deref(),
                 Some(&b"made-up save"[..])
             );
-            assert!(scene.s("snes/Dat Game.zip").exists());
-            assert!(scene.s("snes/Homebrew.zip").exists());
-            assert!(!scene.place("Dat Game.zip").exists());
+            assert!(!scene.place("Dat Game.srm").exists());
             assert_eq!(
-                scene.read(&scene.place("Dat Game.srm")).as_deref(),
-                Some(&b"appeared just before the save moved"[..]),
+                scene.read(&scene.place("Zzz.zip")).as_deref(),
+                Some(&b"appeared just before the game moved"[..]),
                 "what appeared there is left alone"
             );
         });

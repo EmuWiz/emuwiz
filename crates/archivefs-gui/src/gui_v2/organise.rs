@@ -1167,16 +1167,21 @@ pub(crate) struct InterruptedRename {
 pub(crate) const INTERRUPTED_RENAME_GENERAL: &str =
     "A rename was interrupted. Undo puts the names back.";
 
-/// Renames (in place, or a step of a bulk rename) the journal shows EmuWiz
-/// ended during, with names still changed, newest first. Never one running
-/// now, in this window or another (it holds the lock). Reads the journal
-/// folder: call it off the window thread.
-pub(crate) fn interrupted_renames(journal: &Path) -> Vec<InterruptedRename> {
+/// Renames (in place, or a step of a bulk rename) EmuWiz ended during, with
+/// names still changed, newest first, from the journals History has just
+/// read (bounded): no journal is read again here. Never one running now, in
+/// this window or another (it holds the lock beside its journal in
+/// `journal`, EmuWiz's own data folder). Call it off the window thread.
+pub(crate) fn interrupted_renames(
+    journal: &Path,
+    read: &[archivefs_core::dat::rename_apply::RenameTransaction],
+) -> Vec<InterruptedRename> {
     use archivefs_core::dat::rename_apply::journal as j;
     use archivefs_core::dat::rename_apply::model::TransactionState as T;
     use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
-    let (mut transactions, _unreadable) = j::list_journals(journal);
-    transactions.sort_by(|a, b| b.created_at_unix.cmp(&a.created_at_unix));
+    let mut transactions: Vec<&archivefs_core::dat::rename_apply::RenameTransaction> =
+        read.iter().collect();
+    transactions.sort_by_key(|t| std::cmp::Reverse(t.created_at_unix));
     let group_key = |t: &archivefs_core::dat::rename_apply::RenameTransaction| {
         rename_group_of(t).map(|group| group.id)
     };
@@ -1202,9 +1207,10 @@ pub(crate) fn interrupted_renames(journal: &Path) -> Vec<InterruptedRename> {
             let batches: Vec<_> = match &key {
                 Some(_) => transactions
                     .iter()
+                    .copied()
                     .filter(|o| group_key(o) == key)
                     .collect(),
-                None => vec![t],
+                None => vec![*t],
             };
             InterruptedRename {
                 line: interrupted_rename_line(&batches),
@@ -2034,6 +2040,12 @@ mod tests {
         archivefs_core::dat::rename_apply::journal::write_journal(journal, t).unwrap();
     }
 
+    /// The finder as History calls it, on the journals of `journal`.
+    fn interrupted_renames_in(journal: &Path) -> Vec<InterruptedRename> {
+        let (read, _) = archivefs_core::dat::rename_apply::journal::list_journals(journal);
+        interrupted_renames(journal, &read)
+    }
+
     /// A rename in place EmuWiz ended during: one game renamed, its save not
     /// yet (or, with `in_flight`, a step the journal cannot say ended).
     fn interrupted_rename_in(
@@ -2061,6 +2073,68 @@ mod tests {
         t
     }
 
+    /// Review B4 (2026-12-24): the card's list comes from the journals
+    /// History has just read (bounded), never from a second read of the
+    /// folder: given no journals it lists none, whatever the folder holds.
+    #[test]
+    fn interrupted_renames_read_no_journal_themselves() {
+        let journal = tempfile::tempdir().unwrap();
+        write(
+            journal.path(),
+            &interrupted_rename_in("1766000000040-renamed", false),
+        );
+        assert!(interrupted_renames(journal.path(), &[]).is_empty());
+        assert_eq!(interrupted_renames_in(journal.path()).len(), 1);
+    }
+
+    /// Review B4: the drive of an interrupted rename's games does not
+    /// answer. History still comes back at once (the journal unavailable,
+    /// not damaged) and no card is offered for what could not be read.
+    #[test]
+    fn history_with_a_silent_drive_comes_back_without_offering_its_rename() {
+        use archivefs_core::dat::rename_apply::journal::display_read::DisplayRead;
+        let journal = tempfile::tempdir().unwrap();
+        write(
+            journal.path(),
+            &interrupted_rename_in("1766000000041-renamed", false),
+        );
+        let table = "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /nonexistent/roms rw - nfs4 server:/x rw\n";
+        let gate = || {
+            archivefs_core::bounded_paths::PathGate::with(
+                archivefs_core::repair::duplicate_storage::StorageMap::from_mountinfo(table),
+                std::time::Duration::from_millis(100),
+                std::time::Duration::from_secs(5),
+            )
+        };
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert_eq!(
+            gate().ask(Path::new("/nonexistent/roms/a"), move || held
+                .recv()
+                .is_ok()),
+            None,
+            "the drive does not answer"
+        );
+        let started = std::time::Instant::now();
+        let payload = {
+            let _read = DisplayRead::begin_with(gate());
+            crate::gui_v2::backend::load_repair_history(journal.path(), &[])
+        };
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let crate::gui_v2::backend::Payload::RepairHistory {
+            organisations,
+            evidence,
+            interrupted_renames,
+            ..
+        } = payload
+        else {
+            unreachable!("the history payload")
+        };
+        assert!(organisations.is_empty(), "not read while silent");
+        assert_eq!(evidence.len(), 1, "shown as not available now");
+        assert!(interrupted_renames.is_empty(), "{interrupted_renames:?}");
+        release.send(()).unwrap();
+    }
+
     /// ORACLE (2026-12-24): after a crash mid-rename EmuWiz says, from the
     /// journal, what was renamed and that its saves were not yet; never for a
     /// rename running now (here or in another window), never for an
@@ -2078,7 +2152,7 @@ mod tests {
             journal.path(),
             &organisation_in("1766000000021-moved", T::Applying, EntryState::Applied),
         );
-        let found = interrupted_renames(journal.path());
+        let found = interrupted_renames_in(journal.path());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].transaction_id, "1766000000020-renamed");
         assert_eq!(
@@ -2107,7 +2181,7 @@ mod tests {
             .unwrap();
         other.try_lock().unwrap();
         assert!(
-            interrupted_renames(journal.path()).is_empty(),
+            interrupted_renames_in(journal.path()).is_empty(),
             "running in another window"
         );
         drop(other);
@@ -2117,11 +2191,11 @@ mod tests {
         )
         .unwrap();
         assert!(
-            interrupted_renames(journal.path()).is_empty(),
+            interrupted_renames_in(journal.path()).is_empty(),
             "running here"
         );
         drop(guard);
-        assert_eq!(interrupted_renames(journal.path()).len(), 1);
+        assert_eq!(interrupted_renames_in(journal.path()).len(), 1);
 
         assert_eq!(
             interrupted_rename_line(&[&interrupted_rename_in("x", true)]),
@@ -2159,7 +2233,7 @@ mod tests {
         group(&mut second, 2);
         write(bulk.path(), &first);
         write(bulk.path(), &second);
-        let found = interrupted_renames(bulk.path());
+        let found = interrupted_renames_in(bulk.path());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].transaction_id, "1766000000031-step2");
         assert_eq!(

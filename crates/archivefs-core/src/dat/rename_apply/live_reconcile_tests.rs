@@ -377,7 +377,40 @@ fn the_lock_is_held_for_the_whole_run_and_released_after() {
     drop(outer);
     probe.try_lock().expect("released with the last guard");
     drop(probe);
-    assert!(lock.is_file(), "the lock file is never removed");
+    // No journal was ever written (a run its checks refused): the lock file
+    // it made is gone again. With a journal it stays (next test).
+    assert!(!lock.exists(), "a refused run leaves no file behind");
+}
+
+/// Once the run's journal exists, its lock file is never removed.
+#[test]
+fn the_lock_file_of_a_run_with_a_journal_stays() {
+    let mut f = fixture(1);
+    f.transaction.state = TransactionState::Applying;
+    let id = f.transaction.transaction_id.clone();
+    let live = mark_transaction_live(&f.journal_dir, &id).unwrap();
+    write_journal(&f.journal_dir, &f.transaction).unwrap();
+    drop(live);
+    assert!(
+        f.journal_dir
+            .join(format!("{id}{LIVE_LOCK_SUFFIX}"))
+            .is_file()
+    );
+}
+
+/// ORACLE (2026-12-24): a journal folder that is away for now is never made
+/// anew by the lock; the run is excluded within this process only, and
+/// recovery review meets the missing folder as before.
+#[test]
+fn the_lock_never_creates_a_missing_journal_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let away = root.path().join("journals");
+    let id = new_transaction_id(10);
+    let live = mark_transaction_live(&away, &id).expect("runs, as before locks");
+    assert!(!away.exists(), "the folder was not made");
+    drop(live);
+    assert!(super::journal::begin_reconcile(&away, &id).is_some());
+    assert!(!away.exists());
 }
 
 /// EmuWiz ended mid-run: the lock file is left behind, nobody holds it, and
@@ -429,5 +462,45 @@ fn settling_an_interrupted_journal_is_counted_so_history_reads_it_again() {
         super::reconcile::settled_generation(&f.journal_dir),
         before + 1,
         "nothing left to settle: not counted again"
+    );
+}
+
+/// Review B3 (2026-12-24): recovery review keeps the lock for its whole
+/// read-classify-write span, so another EmuWiz can neither start the
+/// transaction (an Undo) nor settle it at the same time.
+#[test]
+fn recovery_review_holds_the_lock_until_it_ends() {
+    let journals = tempfile::tempdir().unwrap();
+    let id = new_transaction_id(9);
+    let reviewing = super::journal::begin_reconcile(journals.path(), &id).expect("free");
+    let other =
+        std::fs::File::open(journals.path().join(format!("{id}{LIVE_LOCK_SUFFIX}"))).unwrap();
+    assert!(
+        matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        "a second EmuWiz finds it taken"
+    );
+    drop(reviewing);
+    other.try_lock().expect("released when the review ends");
+}
+
+/// Review B3: a journal changed between the caller's read and the claim (an
+/// Undo in another window ran in between) is never written over.
+#[test]
+fn a_journal_changed_before_the_claim_is_not_written_over() {
+    let mut f = fixture(1);
+    f.transaction.entries[0].state = EntryState::Applying;
+    f.transaction.state = TransactionState::Applying;
+    write_journal(&f.journal_dir, &f.transaction).unwrap();
+    let mut stale = f.transaction.clone();
+    // Meanwhile another window's Undo wrote its own state.
+    let mut newer = f.transaction.clone();
+    newer.state = TransactionState::RollingBack;
+    write_journal(&f.journal_dir, &newer).unwrap();
+    assert!(reconcile_recovery(&mut stale, &f.journal_dir).is_err());
+    let path = journal_path(&f.journal_dir, &f.transaction.transaction_id).unwrap();
+    assert_eq!(
+        read_journal(&path).unwrap(),
+        newer,
+        "the newer journal stays"
     );
 }

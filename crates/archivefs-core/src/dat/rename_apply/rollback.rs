@@ -348,6 +348,62 @@ fn set_groups(transaction: &RenameTransaction) -> Vec<Option<String>> {
         .collect()
 }
 
+/// How the reason of a game held by [`saves_played_before_settling`] begins,
+/// so Undo's message can name it with its save.
+pub const PLAYED_SINCE_HOLD: &str = "your newest save ";
+
+/// The games to hold, with why, when every unsettled entry is a save still
+/// in flight whose files changed since (played before recovery review
+/// settled it): `None` when any unsettled entry is something else, or the
+/// saves cannot be told apart by game (then nothing goes back, as before).
+fn saves_played_before_settling(
+    transaction: &RenameTransaction,
+    issues: &[super::reconcile::RecoveryIssue],
+) -> Option<std::collections::BTreeMap<String, String>> {
+    use super::reconcile::RecoveryIssueKind as K;
+    let groups = undo_groups(transaction);
+    let distinct = groups
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        > 1;
+    let mut hold = std::collections::BTreeMap::new();
+    for issue in issues {
+        match issue.kind {
+            K::RenameDidNotHappen | K::RenameConfirmed => continue,
+            K::DestinationIdentityChanged
+            | K::SourceIdentityChanged
+            | K::BothSourceAndDestination => {}
+            _ => return None,
+        }
+        let entry = transaction.entries.get(issue.entry_index)?;
+        let lead = groups.get(issue.entry_index)?.clone()?;
+        if !is_save(entry) || !distinct {
+            return None;
+        }
+        let name = |path: &std::path::Path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let why = match issue.kind {
+            K::BothSourceAndDestination => format!(
+                "is {} (made since); the older one is still {}. It stays under its new name with your newest save and nothing was changed for it",
+                name(&entry.destination_path),
+                name(&entry.source_path)
+            ),
+            _ => format!(
+                "is {} (played since EmuWiz stopped). It stays under its new name with your newest save and nothing was changed for it",
+                name(&entry.destination_path)
+            ),
+        };
+        hold.entry(lead).or_insert(format!(
+            "{PLAYED_SINCE_HOLD}{why}. To put it back too, move aside the save you do not want, then press Try Undo again"
+        ));
+    }
+    (!hold.is_empty()).then_some(hold)
+}
+
 fn is_save(entry: &super::model::TransactionEntry) -> bool {
     entry
         .unknown
@@ -935,6 +991,12 @@ fn rollback_transaction_inner(
         // journal must still equal it before this pass writes again.
         fence = JournalFence::validate(transaction, journal_dir)?;
     }
+    // A save still in flight that the files cannot settle because it was
+    // played since (its new name changed, or a new save is there beside the
+    // old one) holds only its own game: that game keeps its new name with
+    // both saves, is named with why, and every other game goes back. Any
+    // other unsettled entry stays as strict as before (the whole Undo waits).
+    let saves_in_play = saves_played_before_settling(transaction, &issues);
     let unresolved = issues
         .iter()
         .filter(|issue| {
@@ -942,7 +1004,7 @@ fn rollback_transaction_inner(
                 issue.kind,
                 super::reconcile::RecoveryIssueKind::RenameDidNotHappen
                     | super::reconcile::RecoveryIssueKind::RenameConfirmed
-            )
+            ) && saves_in_play.is_none()
         })
         .count();
     if unresolved > 0 {
@@ -997,6 +1059,7 @@ fn rollback_transaction_inner(
     let groups = undo_groups(transaction);
     let what = group_words(transaction);
     let mut held = disc_sets_to_keep(transaction);
+    held.extend(saves_in_play.unwrap_or_default());
     // A set the library could not follow is left whole too, so one such file
     // never stops the others.
     for (index, problem) in crate::database::organisation_paths::undo_problems(transaction) {

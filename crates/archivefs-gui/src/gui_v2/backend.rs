@@ -3164,12 +3164,15 @@ pub(super) fn load_repair_history(journal_dir: &Path, legacy_dirs: &[PathBuf]) -
             _ => organisations.push(transaction),
         }
     }
+    // From the journals just read (bounded), never a second read: a drive
+    // that does not answer must not hold History back.
+    let interrupted_renames = super::organise::interrupted_renames(journal_dir, &organisations);
     Payload::RepairHistory {
         duplicates,
         playing_libraries,
         organisations,
         mame_reconstructions,
         evidence,
-        interrupted_renames: super::organise::interrupted_renames(journal_dir),
+        interrupted_renames,
     }
 }

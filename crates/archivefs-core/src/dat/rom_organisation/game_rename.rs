@@ -1315,6 +1315,18 @@ pub fn undo_save_outlook(
     })
 }
 
+/// Whether the file at `entry`'s destination is the very file the entry
+/// recorded (same device and inode): the run put it there. Anything else
+/// there, or nothing, or a file that cannot be read, is not the run's own.
+fn is_recorded_file(entry: &crate::dat::rename_apply::model::TransactionEntry) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(&entry.destination_path).is_ok_and(|now| {
+        now.file_type().is_file()
+            && now.dev() == entry.identity.dev
+            && now.ino() == entry.identity.ino
+    })
+}
+
 /// O8 and the owner's Undo rule (2026-12-22) for an Undo of a rename or
 /// move: an Undo that takes saves back is refused while RetroArch runs
 /// (`Err`, nothing undone). Saved progress made since under the game's new
@@ -1360,11 +1372,18 @@ pub(crate) fn first_save_on_undo(
     // run stopped or EmuWiz ended first) put nothing at its destination: a
     // file there now, such as a save made under the game's new name after a
     // crash, is a save made since and is never taken for the run's own.
+    // A failed entry usually moved nothing either (its checks or its source
+    // changed), but a few failures come after the move: its destination is
+    // the run's own only if the file there is still the one it recorded.
     let known: Vec<&Path> = transaction
         .entries
         .iter()
         .flat_map(|entry| {
-            let ran = !matches!(entry.state, EntryState::Planned | EntryState::Skipped);
+            let ran = match entry.state {
+                EntryState::Planned | EntryState::Skipped => false,
+                EntryState::ApplyFailed => is_recorded_file(entry),
+                _ => true,
+            };
             [
                 Some(entry.source_path.as_path()),
                 ran.then_some(entry.destination_path.as_path()),
@@ -2871,9 +2890,54 @@ fn undo_one(
         // Only the held games are left: name each with why, and that Undo
         // still covers them.
         Err(held_message(&opened, &done.kept_for_retroarch, &notice))
+    } else if let crate::dat::rename_apply::RollbackResult::RollbackFailed { failed }
+    | crate::dat::rename_apply::RollbackResult::PartiallyRolledBack { failed, .. } =
+        &done.rollback.result
+        && failed
+            .iter()
+            .any(|(_, why)| why.starts_with(crate::dat::rename_apply::rollback::PLAYED_SINCE_HOLD))
+    {
+        // Games played before EmuWiz settled the run stay with their newest
+        // save: each named with its save and why; the others are back.
+        Err(played_since_message(&opened, failed, &notice))
     } else {
         Err(files_left_renamed_message(&opened))
     }
+}
+
+/// "Partly undone: 2 of 4 games are back. B (USA).sfc: your newest save is
+/// B (USA).srm …": every game Undo could not put back, by name, with why.
+fn played_since_message(
+    transaction: &RenameTransaction,
+    failed: &[(PathBuf, String)],
+    notice: &str,
+) -> String {
+    let (back, total) = games_back(transaction);
+    let head = if back == 0 {
+        "Not undone yet. ".to_string()
+    } else {
+        format!(
+            "Partly undone: {back} of {total} game{} {} back. ",
+            if total == 1 { "" } else { "s" },
+            if back == 1 { "is" } else { "are" }
+        )
+    };
+    let named = failed
+        .iter()
+        .map(|(source, why)| {
+            let game = transaction
+                .entries
+                .iter()
+                .find(|entry| &entry.source_path == source)
+                .map_or_else(
+                    || file_name_of(source),
+                    |entry| file_name_of(&entry.destination_path),
+                );
+            format!("{game}: {}.", why.trim_end_matches('.'))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{head}{named} The rest stays in History.{notice}")
 }
 
 /// Games in `transaction` (a disc set counts once, its saves not at all):
