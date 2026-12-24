@@ -85,9 +85,9 @@ use archivefs_core::dat::sources::audit_targets::RemoteCount;
 use archivefs_core::dat::sources::recognition::CatalogueUse;
 use archivefs_core::dat::sources::{
     DatFileOutcome, DatHealthState, DatSourceEntry, DatSourceHealth, DatSourceKind,
-    DatSourceRegistry, DatSourcesRevision, DatValidationReport, UnresolvedDatSetting,
-    load_dat_sources_config_with_revision, save_dat_sources_config_if_unchanged,
-    suggest_display_name, validate_dat_source,
+    DatSourceRegistry, DatSourcesRevision, DatSourcesSaveError, DatValidationReport,
+    UnresolvedDatSetting, load_dat_sources_config_with_revision,
+    save_dat_sources_config_if_unchanged, suggest_display_name, validate_dat_source,
 };
 use archivefs_core::dat::tosec_release_pack::{
     PackAvailability, PersistedTosecPack, TosecManagedCandidate, TosecManagedSnapshotStore,
@@ -11065,58 +11065,31 @@ fn show_dat_details(
 ) -> Option<DatSourcesPageAction> {
     let mut action = None;
 
+    if let Some(verify_action) = show_single_catalogue_verify_section(ui, view, ui_state) {
+        action = Some(verify_action);
+    }
+    if view.audit.is_some() {
+        show_last_folder(ui, view);
+        ui.add_space(12.0);
+    }
     if let Some(all_action) = update_all::show(ui, view) {
         action = Some(all_action);
     }
     if let Some(health_action) = update_health::show(ui, view) {
         action = Some(health_action);
     }
-    if let Some(verify_action) = show_single_catalogue_verify_section(ui, view, ui_state) {
-        action = Some(verify_action);
-    }
-    ui.add_space(theme::SPACE_MD);
-    ui.label("Checking a catalogue only reads your games. Changes always require a separate preview and approval.");
-    ui.add_space(10.0);
-
-    // The front of Verify is a compact health summary. Detailed source
-    // management remains below, so a large DAT registry cannot dominate the
-    // first screen.
     verify_summary::show(ui, view);
-    ui.add_space(12.0);
-    widgets::full_width_card(ui, |ui| {
-        ui.strong("The last folder you checked");
-        if let Some(audit) = &view.audit {
-            ui.label(format!(
-                "{} · {}",
-                audit.source_display_name, audit.scan_root_short
-            ));
-            ui.horizontal_wrapped(|ui| {
-                for category in &audit.categories {
-                    let label = if category.label == "Not in catalogue" {
-                        "No match"
-                    } else {
-                        category.label
-                    };
-                    ui.label(format!("{label}: {}", category.count))
-                        .on_hover_text(category.meaning);
-                }
-            });
-            ui.weak("These are the results from that check. Files changed since then are not in it; check the folder again to include them.");
-        } else {
-            ui.label("You have not checked a folder since EmuWiz was started. To compare one with a catalogue, choose Verify Games above.");
-        }
-    });
 
     if action.is_none()
         && let Some(coverage_action) = show_dat_coverage_section(ui, view, ui_state)
     {
         action = Some(coverage_action);
     }
-    ui.add_space(12.0);
 
     egui::CollapsingHeader::new("Your No-Intro packs")
         .default_open(cfg!(test))
         .show(ui, |ui| {
+            verify_summary::show_no_intro(ui, view);
             if let Some(asked) = show_no_intro_details(ui, view) {
                 action = Some(asked);
             }
@@ -11125,7 +11098,6 @@ fn show_dat_details(
     if action.is_some() {
         ui.ctx().request_repaint();
     }
-    ui.add_space(10.0);
 
     if let Some(running) = view.running.as_ref().or(view.catalogue_work.as_ref())
         && let Some(job_action) = show_running_job(ui, running)
@@ -11133,7 +11105,6 @@ fn show_dat_details(
         action = Some(job_action);
     }
 
-    ui.add_space(12.0);
     // Everyday use is the Catalogues card above; per-source management, TOSEC
     // pack groups and policy are detail, kept one click away. (Page tests
     // render it open unless they say otherwise.)
@@ -11684,6 +11655,31 @@ fn authority_coverage_presentation(
     }
 }
 
+/// What the last check of a folder against a catalogue found.
+fn show_last_folder(ui: &mut egui::Ui, view: &DatSourcesPageView) {
+    ui.strong("The last folder you checked");
+    let Some(audit) = &view.audit else {
+        ui.label("You have not checked a folder since EmuWiz was started. To compare one with a catalogue, choose Verify Games below.");
+        return;
+    };
+    ui.label(format!(
+        "{} · {}",
+        audit.source_display_name, audit.scan_root_short
+    ));
+    ui.horizontal_wrapped(|ui| {
+        for category in &audit.categories {
+            let label = if category.label == "Not in catalogue" {
+                "No match"
+            } else {
+                category.label
+            };
+            ui.label(format!("{label}: {}", category.count))
+                .on_hover_text(category.meaning);
+        }
+    });
+    ui.weak("These are the results from that check. Files changed since then are not in it; check the folder again to include them.");
+}
+
 /// Explicit one-catalogue Verify entry point. The existing all-enabled
 /// combined audit below is deliberately untouched. Aggregate folders take
 /// the legacy folder-audit action because the shared resolver refuses to
@@ -11694,14 +11690,12 @@ fn show_single_catalogue_verify_section(
     ui_state: &mut DatSourcesPageUi,
 ) -> Option<DatSourcesPageAction> {
     let mut action = None;
-    widgets::full_width_card(ui, |ui| {
-        widgets::section_header(
-            ui,
-            "Verify with one catalogue",
-            Some(
-                "Pick one installed catalogue, then the game folder to check. Originals are not changed.",
-            ),
-        );
+    let folded = egui::CollapsingHeader::new("Verify with one catalogue").default_open(cfg!(test));
+    folded.show(ui, |ui| {
+        ui.label("Pick one installed catalogue, then the game folder to check. Checking only reads your games; changes always need a separate preview and your approval.");
+        if view.audit.is_none() {
+            show_last_folder(ui, view);
+        }
         if widgets::action_button(
             ui,
             if ui_state.open_catalogue_picker {
@@ -14078,8 +14072,7 @@ fn show_needs_system_line(
         }
         if let DatSaveState::Failed(error) = &view.save_state {
             ui.colored_label(widgets::StatusTone::Warning.color(ui), not_saved(error));
-            ui.label("Try Save again in a moment. If the list was changed elsewhere, read it again and make your changes once more.");
-            if let Some(again) = show_read_again(ui, view) {
+            if let Some(again) = show_read_again(ui, view, error) {
                 return Some(again);
             }
         }
@@ -14093,8 +14086,17 @@ fn not_saved(error: &str) -> String {
     format!("Not saved: {}.", why.trim_end_matches('.'))
 }
 
-/// The way out when the list on disk is not the one this page read.
-fn show_read_again(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
+/// The way out when the list on disk is not the one this page read. Any other
+/// refusal passes by itself or is not helped by reading: no button that would
+/// throw the waiting changes away for nothing.
+fn show_read_again(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    error: &str,
+) -> Option<DatSourcesPageAction> {
+    if !error.contains(&DatSourcesSaveError::ChangedElsewhere.to_string()) {
+        return None;
+    }
     let label = if view.dirty {
         "Read the list again, without these changes"
     } else {
@@ -14123,7 +14125,7 @@ fn show_choice_answer(
         }
         Err(error) => {
             ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
-            show_read_again(ui, view)
+            show_read_again(ui, view, error)
         }
     }
 }
@@ -18029,30 +18031,6 @@ impl ArchiveFsApp {
                     managed_root: page.managed_root.clone(),
                 });
         }
-        if !simple_check && !identify_rename && with_details {
-            let busy = page.is_busy();
-            let read = page.custom.show(
-                ui,
-                page.config_path.with_file_name("custom_dat_sources.json"),
-                page.managed_root.join("custom"),
-                busy,
-            );
-            if let Some(read) = read {
-                page.import_under_name(read.path, Some(read.name));
-            }
-        }
-        if !simple_check && !identify_rename && with_details {
-            let registry = page.config_path.with_file_name("custom_dat_sources.json");
-            for path in page
-                .libretro
-                .show(ui, registry, page.managed_root.join("custom"))
-            {
-                page.apply(DatSourcesPageAction::AddFile { path });
-            }
-            if let Some(state_path) = page.automatic_catalogues_path() {
-                page.auto_card.show(ui, &state_path, &page.config_path);
-            }
-        }
         let view = page.lend_view(self.romm_ui.verify_summary);
         let assignment_action = if simple_check
             || matches!(
@@ -18095,7 +18073,17 @@ impl ArchiveFsApp {
                 front::DatPagePart::Details => show_dat_details(ui, &view, ui_state),
             }
         };
+        let mut added = None;
+        let mut lists = Vec::new();
         if !identify_rename && !simple_check && with_details {
+            let registry = page.config_path.with_file_name("custom_dat_sources.json");
+            let custom = page.managed_root.join("custom");
+            let busy = page.is_busy();
+            added = page.custom.show(ui, registry.clone(), custom.clone(), busy);
+            lists = page.libretro.show(ui, registry, custom);
+            if let Some(state_path) = page.automatic_catalogues_path() {
+                page.auto_card.show(ui, &state_path, &page.config_path);
+            }
             // One entry for everything technical, each part under its own name.
             widgets::technical_details(ui, "dat-page-technical", |ui| {
                 show_authority_projection_section(ui, &view.authority_rows, view.no_intro_checking);
@@ -18116,6 +18104,12 @@ impl ArchiveFsApp {
             });
         }
         page.give_back(view);
+        if let Some(read) = added {
+            page.import_under_name(read.path, Some(read.name));
+        }
+        for path in lists {
+            page.apply(DatSourcesPageAction::AddFile { path });
+        }
         let action = action.or(assignment_action);
         if let Some(action) = action {
             // Source-card verification joins the same bounded Preview/Confirm

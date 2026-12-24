@@ -13,7 +13,19 @@ use crate::romm_source::VerifyRommSummary;
 use crate::ui::{components as widgets, theme};
 
 pub(crate) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) {
-    show_no_intro(ui, view);
+    // The pack EmuWiz keeps itself is only worth a word when it is wrong.
+    let wrong = match view.no_intro_status.as_ref().map(|report| report.health) {
+        Some(NoIntroLifecycleHealth::Conflict) => {
+            Some("Two imported No-Intro packs disagree. Import the pack again to settle it.")
+        }
+        Some(NoIntroLifecycleHealth::Invalid) => {
+            Some("The imported No-Intro pack is damaged. Import it again.")
+        }
+        _ => None,
+    };
+    if let Some(wrong) = wrong {
+        ui.colored_label(widgets::StatusTone::Warning.color(ui), wrong);
+    }
     if let Some(summary) = view.romm_summary {
         show_romm_summary(ui, summary);
     }
@@ -83,7 +95,7 @@ fn no_intro_lines(in_use: Option<&ProviderInUse>) -> (&'static str, Vec<String>)
             if have.catalogues == 1 { "it" } else { "them" },
         ));
         lines.push(if have.switched_on == 0 {
-            "Switch on the ones you want in the list below.".into()
+            "Switch on the ones you want in the list of catalogues.".into()
         } else {
             "They are used once they have been checked and have a system.".into()
         });
@@ -110,36 +122,11 @@ fn no_intro_lines(in_use: Option<&ProviderInUse>) -> (&'static str, Vec<String>)
     ("IN USE", lines)
 }
 
-fn show_no_intro(ui: &mut egui::Ui, view: &DatSourcesPageView) {
-    widgets::section_header(ui, "No-Intro", None);
-    widgets::card(ui, |ui| {
-        let (label, lines) = no_intro_lines(view.no_intro_in_use.as_ref());
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("No-Intro catalogues");
-            let tone = if label == "IN USE" {
-                widgets::StatusTone::Success
-            } else {
-                widgets::StatusTone::Info
-            };
-            widgets::status_badge(ui, label, tone);
-        });
-        for line in lines {
-            ui.label(line);
-        }
-        // The pack EmuWiz keeps itself is only worth a word when it is wrong.
-        let wrong = match view.no_intro_status.as_ref().map(|report| report.health) {
-            Some(NoIntroLifecycleHealth::Conflict) => {
-                Some("Two imported No-Intro packs disagree. Import the pack again to settle it.")
-            }
-            Some(NoIntroLifecycleHealth::Invalid) => {
-                Some("The imported No-Intro pack is damaged. Import it again.")
-            }
-            _ => None,
-        };
-        if let Some(wrong) = wrong {
-            ui.colored_label(widgets::StatusTone::Warning.color(ui), wrong);
-        }
-    });
+/// How many are in use and how old they are, in the No-Intro part of Details.
+pub(super) fn show_no_intro(ui: &mut egui::Ui, view: &DatSourcesPageView) {
+    for line in no_intro_lines(view.no_intro_in_use.as_ref()).1 {
+        ui.label(line);
+    }
 }
 
 #[cfg(test)]

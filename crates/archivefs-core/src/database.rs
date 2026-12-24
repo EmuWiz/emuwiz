@@ -118,7 +118,7 @@ pub use installed_games::{
     InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
 };
 pub use nested_scan::{NestedMountOutcome, NestedMountState};
-pub use new_folder::list_new_folder_at;
+pub use new_folder::{list_new_folder_at, unlist_removed_folder_at};
 mod cue_revalidation;
 pub(crate) mod organisation_paths;
 pub use cue_revalidation::{CueDiscCatalogue, CueDiscRevalidation};

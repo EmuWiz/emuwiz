@@ -342,6 +342,35 @@ pub struct UnavailableSaveFolder {
     /// there: a slow or stuck drive, or no permission. It refuses the same,
     /// but the player is told to try again, not to connect a drive.
     pub no_answer: bool,
+    /// What the folder is to RetroArch, so the sentence calls it that.
+    pub kind: FolderKind,
+}
+
+/// What a refused folder is to RetroArch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderKind {
+    /// A save or save-state folder.
+    Saves,
+    /// RetroArch's own settings folder.
+    Settings,
+    /// The folder RetroArch loads its cores from.
+    Cores,
+    /// The folder of the cores' descriptions.
+    CoreInfo,
+    /// The folder of RetroArch's per-core and per-game settings.
+    Overrides,
+}
+
+impl FolderKind {
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Saves => "your save folder",
+            Self::Settings => "RetroArch's settings folder",
+            Self::Cores => "RetroArch's cores folder",
+            Self::CoreInfo => "RetroArch's core information folder",
+            Self::Overrides => "RetroArch's folder of per-core and per-game settings",
+        }
+    }
 }
 
 /// What was refused because a save drive is away.
@@ -351,10 +380,13 @@ pub enum AwayFor {
     Move,
 }
 
+/// Each folder as what it is and where it is ("your save folder X",
+/// "RetroArch's settings folder Y"), joined; and whether there is more than
+/// one.
 fn joined(folders: &[&UnavailableSaveFolder]) -> (String, bool) {
     let names: Vec<String> = folders
         .iter()
-        .map(|a| a.folder.display().to_string())
+        .map(|a| format!("{} {}", a.kind.noun(), a.folder.display()))
         .collect();
     match names.as_slice() {
         [one] => (one.clone(), false),
@@ -363,55 +395,101 @@ fn joined(folders: &[&UnavailableSaveFolder]) -> (String, bool) {
     }
 }
 
-/// Every refused folder, named once, by what was wrong: "Your save folder X
-/// is not available (is its drive connected?)." for one not there, and
-/// "EmuWiz could not look into your save folder Y just now (…)." for one that
-/// did not answer or could not be read. Also whether any was away, and where
-/// each away one is set.
-fn away_folders(away: &[UnavailableSaveFolder]) -> (String, bool, String) {
+/// `text` with its first letter a capital.
+fn sentence_case(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// What the refused folders have in common to say.
+struct AwayWords {
+    /// One sentence per kind of trouble, naming every folder once.
+    list: String,
+    /// Some folder is not there (a drive away), not only silent.
+    any_gone: bool,
+    /// More than one folder did not answer ("them", not "it").
+    quiet_many: bool,
+    /// Where every refused folder is set.
+    settings: String,
+}
+
+/// Every refused folder, named once as what it is, by what was wrong:
+/// "Your save folder X is not available (is its drive connected?)." for one
+/// not there, and "EmuWiz could not look into your save folder Y just now
+/// (…)." for one that did not answer or could not be read.
+fn away_folders(away: &[UnavailableSaveFolder]) -> AwayWords {
     let gone: Vec<&UnavailableSaveFolder> = away.iter().filter(|a| !a.no_answer).collect();
     let quiet: Vec<&UnavailableSaveFolder> = away.iter().filter(|a| a.no_answer).collect();
     let mut sentences = Vec::new();
     match joined(&gone) {
         (names, _) if names.is_empty() => {}
         (one, false) => sentences.push(format!(
-            "Your save folder {one} is not available (is its drive connected?)."
+            "{} is not available (is its drive connected?).",
+            sentence_case(&one)
         )),
         (many, true) => sentences.push(format!(
-            "Your save folders {many} are not available (are their drives connected?)."
+            "{} are not available (are their drives connected?).",
+            sentence_case(&many)
         )),
     }
-    match joined(&quiet) {
-        (names, _) if names.is_empty() => {}
-        (one, false) => sentences.push(format!(
-            "EmuWiz could not look into your save folder {one} just now (its drive may be slow or not responding, or EmuWiz may not be allowed to read it)."
-        )),
-        (many, true) => sentences.push(format!(
-            "EmuWiz could not look into your save folders {many} just now (their drives may be slow or not responding, or EmuWiz may not be allowed to read them)."
-        )),
+    let (quiet_names, quiet_many) = joined(&quiet);
+    if !quiet_names.is_empty() {
+        sentences.push(if quiet_many {
+            format!(
+                "EmuWiz could not look into {quiet_names} just now (their drives may be slow or not responding, or EmuWiz may not be allowed to read them)."
+            )
+        } else {
+            format!(
+                "EmuWiz could not look into {quiet_names} just now (its drive may be slow or not responding, or EmuWiz may not be allowed to read it)."
+            )
+        });
     }
-    let settings = gone
-        .iter()
-        .map(|a| a.setting.as_str())
-        .collect::<Vec<_>>()
-        .join("; ");
-    (sentences.join(" "), !gone.is_empty(), settings)
+    let mut settings: Vec<&str> = Vec::new();
+    for a in gone.iter().chain(&quiet) {
+        if !settings.contains(&a.setting.as_str()) {
+            settings.push(&a.setting);
+        }
+    }
+    AwayWords {
+        list: sentences.join(" "),
+        any_gone: !gone.is_empty(),
+        quiet_many,
+        settings: settings.join("; "),
+    }
+}
+
+/// For a folder that only did not answer: what to do if that never ends
+/// (EmuWiz may never be allowed to read it), and where it is set.
+fn if_it_keeps_happening(words: &AwayWords) -> String {
+    let it = if words.quiet_many { "them" } else { "it" };
+    format!(
+        "If this keeps happening, check that EmuWiz may read {it}, or change the folder in RetroArch ({}).",
+        words.settings
+    )
 }
 
 /// The refusal for a rename or a move while a save drive is away or does
 /// not answer.
 pub fn save_drive_away_refusal(away: &[UnavailableSaveFolder], what: AwayFor) -> String {
-    let (list, any_gone, settings) = away_folders(away);
+    let words = away_folders(away);
     let done = match what {
         AwayFor::Rename => "Nothing was renamed",
         AwayFor::Move => "Nothing was moved",
     };
-    if any_gone {
+    if words.any_gone {
         format!(
-            "{list} {done}, so your saves stay with their games. Connect it and try again. If that drive is gone for good, change the folder in RetroArch ({settings})."
+            "{} {done}, so your saves stay with their games. Connect it and try again. If that drive is gone for good, change the folder in RetroArch ({}).",
+            words.list, words.settings
         )
     } else {
-        format!("{list} {done}, so your saves stay with their games. Try again in a moment.")
+        format!(
+            "{} {done}, so your saves stay with their games. Try again in a moment. {}",
+            words.list,
+            if_it_keeps_happening(&words)
+        )
     }
 }
 
@@ -419,19 +497,22 @@ pub fn save_drive_away_refusal(away: &[UnavailableSaveFolder], what: AwayFor) ->
 /// away or does not answer: nothing is undone, so no game is parted from its
 /// saves.
 pub fn save_drive_away_on_undo(away: &[UnavailableSaveFolder], partly_undone: bool) -> String {
-    let (list, any_gone, settings) = away_folders(away);
+    let words = away_folders(away);
     let nothing = if partly_undone {
         "Nothing more was undone"
     } else {
         "Nothing was undone"
     };
-    if any_gone {
+    if words.any_gone {
         format!(
-            "{list} {nothing}, so your saves stay with their games. Connect the drive and press Undo again. If that drive is gone for good, change the folder in RetroArch ({settings})."
+            "{} {nothing}, so your saves stay with their games. Connect the drive and press Undo again. If that drive is gone for good, change the folder in RetroArch ({}).",
+            words.list, words.settings
         )
     } else {
         format!(
-            "{list} {nothing}, so your saves stay with their games. Press Undo again in a moment."
+            "{} {nothing}, so your saves stay with their games. Press Undo again in a moment. {}",
+            words.list,
+            if_it_keeps_happening(&words)
         )
     }
 }
@@ -773,7 +854,11 @@ impl RetroArchSaveLocations {
             first_save_beside: first_save_lands_beside(&report),
             ..Self::default()
         };
-        let away_at = |locations: &mut Self, folder: PathBuf, setting: String, no_answer: bool| {
+        let away_at = |locations: &mut Self,
+                       folder: PathBuf,
+                       setting: String,
+                       no_answer: bool,
+                       kind: FolderKind| {
             if !locations
                 .unavailable
                 .iter()
@@ -783,6 +868,7 @@ impl RetroArchSaveLocations {
                     folder,
                     setting,
                     no_answer,
+                    kind,
                 });
             }
         };
@@ -803,6 +889,7 @@ impl RetroArchSaveLocations {
                     config_dir.to_path_buf(),
                     "RetroArch's settings folder".into(),
                     no_answer,
+                    FolderKind::Settings,
                 );
             }
             for path in profile.paths.iter().filter(|path| {
@@ -820,6 +907,13 @@ impl RetroArchSaveLocations {
                         PathBuf::from(&resolved.display),
                         format!("{} in {settings}", path.config_key),
                         no_answer,
+                        if path.purpose
+                            == crate::emulator_environment::retroarch::PathPurpose::Cores
+                        {
+                            FolderKind::Cores
+                        } else {
+                            FolderKind::CoreInfo
+                        },
                     );
                 }
             }
@@ -837,6 +931,7 @@ impl RetroArchSaveLocations {
                         overrides,
                         format!("rgui_config_directory in {settings}"),
                         no_answer,
+                        FolderKind::Overrides,
                     );
                 }
             }
@@ -874,6 +969,7 @@ impl RetroArchSaveLocations {
                         finding.config_key, finding.settings_file.display
                     ),
                     no_answer,
+                    FolderKind::Saves,
                 );
                 continue;
             }
@@ -3683,6 +3779,17 @@ pub(crate) fn find_retroarch_saves(
     super::run_cache::with_save_index(|index| find_retroarch_saves_with(source, locations, index))
 }
 
+/// [`find_retroarch_saves`] for a move (and its Undo): a refusal says
+/// "Nothing was moved".
+pub(crate) fn find_retroarch_saves_for_move(
+    source: &Path,
+    locations: &RetroArchSaveLocations,
+) -> Result<Vec<PathBuf>, String> {
+    super::run_cache::with_save_index(|index| {
+        find_saves_refusing_as(source, locations, index, AwayFor::Move)
+    })
+}
+
 /// [`find_retroarch_saves`] reading folders through `index`, so a bulk check
 /// lists each shared folder once instead of once per game. The index belongs
 /// to one check: build a new one for every preview and every Apply.
@@ -3691,11 +3798,18 @@ pub(crate) fn find_retroarch_saves_with(
     locations: &RetroArchSaveLocations,
     index: &mut SaveSearchIndex,
 ) -> Result<Vec<PathBuf>, String> {
+    find_saves_refusing_as(source, locations, index, AwayFor::Rename)
+}
+
+/// The search; `what` words a refusal for a folder that is away.
+fn find_saves_refusing_as(
+    source: &Path,
+    locations: &RetroArchSaveLocations,
+    index: &mut SaveSearchIndex,
+    what: AwayFor,
+) -> Result<Vec<PathBuf>, String> {
     if !locations.unavailable.is_empty() {
-        return Err(save_drive_away_refusal(
-            &locations.unavailable,
-            AwayFor::Rename,
-        ));
+        return Err(save_drive_away_refusal(&locations.unavailable, what));
     }
     if let Some(folder) = locations.uncheckable.first() {
         return Err(format!(
@@ -3730,8 +3844,9 @@ pub(crate) fn find_retroarch_saves_with(
                     folder: root.clone(),
                     setting: "RetroArch's settings".into(),
                     no_answer: false,
+                    kind: FolderKind::Saves,
                 }],
-                AwayFor::Rename,
+                what,
             ));
         }
         saves.extend(index.saves_named_after(root, &stem, source, true)?);

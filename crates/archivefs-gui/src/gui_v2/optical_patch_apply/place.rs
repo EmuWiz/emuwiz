@@ -178,7 +178,7 @@ impl Place {
     /// Brings the library up to date after `destination` appeared or went,
     /// when that is quick. A folder already inside a game folder is never
     /// added again (its games would be listed twice): only the new copy in it
-    /// is listed. Call on a worker.
+    /// is listed, or taken off the list. Call on a worker.
     pub(super) fn update_library(&self, destination: &Path) -> LibraryUpdate {
         let (true, Ok(config), Ok(database)) = (
             self.system.is_some(),
@@ -223,6 +223,8 @@ pub(super) enum LibraryUpdate {
     Read,
     /// The next "Search for Games" shows the change.
     Later,
+    /// The copy is gone and no entry for it was found.
+    NoneFound,
     /// This folder holds one of the game folders, so it was not added.
     NotAdded(PathBuf),
     /// The copy is in this game folder, which is switched off.
@@ -331,10 +333,17 @@ pub(super) fn update_library_at(
     };
     match relation {
         Relation::Own(folder) => scan(&folder),
-        // Only the copy's own folder is read, and only once it is there: the
-        // game folder around it may be large.
+        // Only the copy's own folder and its entries are looked at: the game
+        // folder around it may be large.
         Relation::Inside => {
-            match archivefs_core::list_new_folder_at(config, database, destination) {
+            if std::fs::symlink_metadata(destination).is_ok() {
+                return match archivefs_core::list_new_folder_at(config, database, destination) {
+                    Ok(_) => LibraryUpdate::Read,
+                    Err(_) => LibraryUpdate::Later,
+                };
+            }
+            match archivefs_core::unlist_removed_folder_at(config, database, destination) {
+                Ok(0) => LibraryUpdate::NoneFound,
                 Ok(_) => LibraryUpdate::Read,
                 Err(_) => LibraryUpdate::Later,
             }

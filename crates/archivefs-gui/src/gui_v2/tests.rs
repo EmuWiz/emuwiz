@@ -5276,6 +5276,14 @@ fn the_catalogue_page_has_one_way_to_add_and_one_to_update() {
     assert_eq!(times(crate::dat_sources_page::front::ADD), 1);
     assert_eq!(times("Check for updates"), 1);
     assert_eq!(times("Your catalogues"), 1);
+    // What does something else says what it does.
+    assert_eq!(times("Only look, install nothing"), 1);
+    assert_eq!(times("Read my pack folders again"), 1);
+    assert_eq!(times("Check All") + times("Refresh catalogues"), 0);
+    // Checking games: the usual way, and the one-catalogue way folded below it.
+    let place = |wanted: &str| strings.iter().position(|value| value == wanted);
+    let usual = place("Verify library games…").unwrap();
+    assert!(usual < place("Verify with one catalogue").unwrap());
     assert!(
         !strings
             .iter()
