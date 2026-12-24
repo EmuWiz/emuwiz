@@ -851,7 +851,12 @@ impl App {
         if let Some(error) = &self.folder_check.error {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
-        self.organise_panel(ui, busy);
+        // Moving or undoing games never starts beside a scan, a rename or an
+        // Undo in History: each changes the same catalogue and files.
+        let other_change = self.load_job.is_some()
+            || self.rename_rule.busy()
+            || self.canonical_organisation_job.is_some();
+        self.organise_panel(ui, busy || other_change);
         let left_here = self.folder_check.left_here.clone();
         let mut open: Option<i64> = None;
         let mut move_one: Option<i64> = None;
@@ -1210,7 +1215,7 @@ impl App {
                         organise.last_run_count()
                     )))
                     .on_hover_text(if checking {
-                        "Wait for the library to finish loading or scanning, then Undo."
+                        "Wait for what is running (a scan, a rename or an Undo in History) to finish, then Undo."
                     } else {
                         "Puts back only the last organisation: every game and game folder it moved. Earlier folder moves are listed below, each on its own."
                     })

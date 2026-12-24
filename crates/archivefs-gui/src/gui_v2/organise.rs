@@ -385,8 +385,13 @@ pub(super) enum Place {
     Found,
     /// Not where the move left it (Undo will refuse and say why).
     NotThere,
-    /// The drive did not answer: not gone, only not checkable now.
+    /// The drive did not answer in time: not gone, only not checkable now.
     CannotCheckNow,
+    /// Not looked at, because another place on the same drive did not answer.
+    NotChecked,
+    /// The place is there but this account may not look (a permission error):
+    /// not a silent drive.
+    NoAccess,
 }
 
 impl State {

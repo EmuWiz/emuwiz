@@ -2523,6 +2523,15 @@ if ui
         if self.canonical_organisation_job.is_some() {
             return;
         }
+        // Never beside the Organise Library page moving or undoing games: both
+        // change the same files. Said on the page, not dropped quietly.
+        if self.folder_check.organise.changing() {
+            self.organisation.busy_notice = Some(
+                "Organise Library is moving or undoing games. Wait for it to finish, then try again. Nothing was started."
+                    .into(),
+            );
+            return;
+        }
         self.organisation.busy_notice = None;
         self.canonical_organisation_generation =
             self.canonical_organisation_generation.wrapping_add(1);

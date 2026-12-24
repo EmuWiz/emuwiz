@@ -46,6 +46,13 @@ impl App {
     /// organisation job runs, the page keeps the mode and scope that job
     /// started with, and the job card says why.
     pub(super) fn organisation_may_change(&mut self) -> bool {
+        if self.folder_check.organise.changing() {
+            self.organisation.busy_notice = Some(
+                "Organise Library is moving or undoing games. Wait for it to finish, then try again."
+                    .into(),
+            );
+            return false;
+        }
         if self.canonical_organisation_job.is_none() {
             self.organisation.busy_notice = None;
             return true;
