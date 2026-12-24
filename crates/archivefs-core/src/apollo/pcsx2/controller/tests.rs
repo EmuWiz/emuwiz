@@ -273,7 +273,17 @@ fn the_second_controller_copies_every_input_for_the_other_number() {
     assert!(
         changes
             .iter()
-            .all(|c| c.kind == ChangeKind::AddLine && c.before.is_none())
+            .all(|c| c.kind == ChangeKind::AddLine && c.before.is_some())
+    );
+    // What Preview saw on the button, so Apply can refuse when it changed since.
+    assert_eq!(
+        changes
+            .iter()
+            .find(|c| c.key == "Cross")
+            .unwrap()
+            .before
+            .as_deref(),
+        Some("SDL-0/FaceSouth")
     );
     let get = |k: &str| changes.iter().find(|c| c.key == k).unwrap().after.clone();
     assert_eq!(get("Cross"), "SDL-1/FaceSouth");

@@ -1,15 +1,16 @@
 //! The one status as this page makes it, and as it is drawn.
 use super::super::*;
 use super::{Fixture, rendered_text_contains};
-use crate::workflow_status_view::{Identification, StatusUi, show};
+use crate::workflow_status_view::{Identification, StatusPart, StatusUi, show, show_details};
 use archivefs_core::dat::workflow_status::{
-    GameCounts, HoldReason, Overall, Step, Work, WorkKind, WorkflowStatus,
+    GameCounts, HoldReason, Need, Overall, Step, Work, WorkKind, WorkflowStatus,
 };
 
 fn draw(status: &WorkflowStatus) -> egui::FullOutput {
     egui::Context::default().run(egui::RawInput::default(), |context| {
         egui::CentralPanel::default().show(context, |ui| {
-            show(ui, status, &mut StatusUi::default());
+            let (whole, state) = (StatusPart::Whole, &mut StatusUi::default());
+            show(ui, status, state, whole, Default::default());
         });
     })
 }
@@ -32,11 +33,9 @@ fn the_page_counts_on_a_worker_and_shows_no_zero_before_that() {
     let before = page.workflow_status(counted());
     assert_eq!(before.overall, Overall::Counting);
     let drawn = draw(&before);
-    assert!(rendered_text_contains(&drawn, "Counting your catalogues"));
-    assert!(rendered_text_contains(
-        &drawn,
-        "1,234 games: 1,000 verified"
-    ));
+    assert!(rendered_text_contains(&drawn, "Checking your catalogues"));
+    let line = "1,000 of 1,234 games verified.";
+    assert!(rendered_text_contains(&drawn, line));
 
     let begun = Instant::now();
     while !page.poll_status_counts() {
@@ -269,7 +268,7 @@ fn page_with_pack(fixture: &Fixture) -> (DatSourcesPageState, String, TosecSelec
         super::TOSEC_AMIGA_FLOPPY,
     );
     let mut page = fixture.page();
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.start_pack_folder_import(root);
     page.wait_tosec_job();
     let pack = &page.view().tosec_packs[0];
     let (id, key) = (pack.pack_id.clone(), pack.groups[0].key.clone());
@@ -494,7 +493,7 @@ fn what_the_page_says_is_replaced_is_replaced_and_undo_gives_the_same_list_back(
     page.reload_setup();
     let before = std::fs::read(&fixture.config_path).unwrap();
 
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.start_pack_folder_import(root);
     page.wait_tosec_job();
     let pack = page.view().tosec_packs[0].clone();
     for group in pack.groups.iter() {
@@ -643,7 +642,7 @@ fn a_pack_taken_into_use_verifies_a_game_without_a_restart() {
 
     let mut page = fixture.page().with_database_path(Some(database.clone()));
     let root = fixture.root.join("pack");
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.start_pack_folder_import(root);
     page.wait_tosec_job();
     let pack = page.view().tosec_packs[0].clone();
     page.apply(DatSourcesPageAction::SetTosecSelection {
@@ -877,6 +876,129 @@ fn a_pack_that_only_adds_is_used_by_itself_and_can_be_undone() {
     assert_eq!(use_step(&page), None);
 }
 
+/// The last ones of a row got what was left of it: their words were broken
+/// into letters, with an empty gap below all of them.
+#[test]
+fn every_number_is_whole_and_inside_the_window() {
+    const WIDTH: f32 = 520.0;
+    let fixture = Fixture::new();
+    let status = fixture.page().workflow_status(Identification {
+        games: Some(GameCounts {
+            games: 100_000,
+            verified: 60_000,
+            checked_without_match: 8_000,
+            to_check: 1_000,
+            waiting: 10_000,
+            need_choice: 50,
+            arcade_sets: 20_900,
+            arcade_complete: 19_000,
+            matched_before: 30,
+            installed: 20,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let context = egui::Context::default();
+    let draw = || {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(WIDTH, 900.0),
+            )),
+            ..Default::default()
+        };
+        context.run(input, |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                show_details(ui, &status, &mut StatusUi::default());
+            });
+        })
+    };
+    draw();
+    let mut found = 0;
+    for clipped in draw().shapes {
+        if let egui::Shape::Text(text) = clipped.shape {
+            let says = text.galley.text();
+            let bounds = egui::Rect::from_min_size(text.pos, text.galley.size());
+            assert!(bounds.right() <= WIDTH, "{bounds:?}: {says}");
+            assert!(bounds.bottom() < 500.0, "{bounds:?}: {says}");
+            if ["Matched before", "For you to choose", "Arcade files"].contains(&says) {
+                assert_eq!(text.galley.rows.len(), 1, "{says}");
+                found += 1;
+            }
+        }
+    }
+    assert_eq!(found, 3);
+}
+
+/// The catalogues that check no game are counted in one line, with the button
+/// beside it, and never a second time with another number.
+#[test]
+fn the_catalogues_that_check_no_game_are_said_once() {
+    use archivefs_core::dat::catalogue_overview::CatalogueOverview;
+    use archivefs_core::dat::workflow_status::StatusFacts;
+    let status = WorkflowStatus::new(StatusFacts {
+        catalogues: Some(CatalogueOverview {
+            in_list: 10,
+            switched_on: 9,
+            with_system: 4,
+            in_use: 4,
+            without_system: 5,
+            ..Default::default()
+        }),
+        games: counted().games,
+        ..Default::default()
+    });
+    let output = egui::Context::default().run(egui::RawInput::default(), |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            show_details(ui, &status, &mut StatusUi::default());
+        });
+    });
+    let said: Vec<String> = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+            _ => None,
+        })
+        .filter(|text| text.contains("not needed"))
+        .collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(rendered_text_contains(
+        &output,
+        "Show those without a system"
+    ));
+}
+
+/// The row with the most in it went past the right edge at 1280 points.
+fn no_row_is_wider_than_the_window(view: &DatSourcesPageView) {
+    const WIDTH: f32 = 640.0;
+    let context = egui::Context::default();
+    let draw = || {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(WIDTH, 900.0),
+            )),
+            ..Default::default()
+        };
+        context.run(input, |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                front::show(ui, view, &mut DatSourcesPageUi::default());
+            });
+        })
+    };
+    draw();
+    let mut offered = false;
+    for clipped in draw().shapes {
+        if let egui::Shape::Text(text) = clipped.shape {
+            let right = text.pos.x + text.galley.size().x;
+            assert!(right <= WIDTH, "{right}: {}", text.galley.text());
+            offered |= text.galley.text() == "Use it";
+        }
+    }
+    assert!(offered);
+}
+
 /// Closing EmuWiz between the two steps of "use" left the pack unused for good.
 #[test]
 fn a_pack_that_is_active_but_not_in_the_list_is_offered_again() {
@@ -889,11 +1011,8 @@ fn a_pack_that_is_active_but_not_in_the_list_is_offered_again() {
 
     let mut page = fixture.page();
     let step = use_step(&page).expect("offered");
-    assert_eq!(
-        page.workflow_status(counted()).next_step(),
-        Some(&step),
-        "somebody has to finish it"
-    );
+    assert!(page.view().ready_pack.is_some(), "beside TOSEC too");
+    no_row_is_wider_than_the_window(&page.view());
     assert!(page.take_status_step(&step));
     page.wait_tosec_job();
     assert_eq!(page.view().rows.len(), 1, "{:?}", page.tosec_action_error);
@@ -979,4 +1098,107 @@ fn a_switched_off_catalogue_is_switched_on_and_an_unsaved_edit_stays() {
         ids: vec!["gone".into()],
     }));
     assert_eq!(page.status_said(), Some("It is not in your list any more."));
+}
+
+/// What follows the press is said as identification is now.
+#[test]
+fn using_them_all_says_when_their_games_are_checked() {
+    let page = Fixture::new().page();
+    let said = |hold: Option<HoldReason>| {
+        let mut status = page.workflow_status(counted());
+        status.hold = hold;
+        status.needs = vec![Need {
+            sentence: "2 catalogues wait.".into(),
+            step: Step::UseForNamedSystems {
+                choices: vec![
+                    ("a".into(), "GameBoy".into()),
+                    ("b".into(), "GameBoy".into()),
+                ],
+                others: false,
+            },
+            or: Some(Step::ChooseSystems),
+            needed: false,
+        }];
+        let drawn = draw(&status);
+        assert!(rendered_text_contains(&drawn, "Use all 2"));
+        ["by itself", "when you ask", "once you resume"]
+            .map(|words| rendered_text_contains(&drawn, words))
+    };
+    assert_eq!(said(None), [true, false, false]);
+    assert_eq!(
+        said(Some(HoldReason::OtherLibraryWork)),
+        [true, false, false]
+    );
+    assert_eq!(said(Some(HoldReason::SwitchedOff)), [false, true, false]);
+    assert_eq!(said(Some(HoldReason::PausedByYou)), [false, false, true]);
+}
+
+/// The list of systems without a catalogue is no dead end: a pack that waits
+/// is offered where it has catalogues for the system, and the rest is told
+/// what can be done.
+#[test]
+fn a_system_without_a_catalogue_has_a_way_on() {
+    use archivefs_core::dat::tosec_release_pack::change::PackChange;
+    use archivefs_core::dat::workflow_status::{ReadyPack, StatusFacts, SystemWithoutCatalogue};
+    let waits = |system: &str, games| SystemWithoutCatalogue {
+        system: system.into(),
+        games,
+        ..Default::default()
+    };
+    let status = WorkflowStatus::new(StatusFacts {
+        catalogues: Some(Default::default()),
+        games: Some(Default::default()),
+        systems_without_catalogue: vec![
+            waits("Sharp X68000", 1234),
+            waits("GameCube", 7),
+            waits("ScummVM", 5),
+            SystemWithoutCatalogue {
+                has_normal_list: true,
+                ..waits("Amiga", 3)
+            },
+        ],
+        ready_pack: Some(ReadyPack {
+            pack_id: "pack".into(),
+            catalogues: 1,
+            change: PackChange {
+                added: 1,
+                systems: vec!["Sharp X68000"],
+                ..Default::default()
+            },
+        }),
+        ..Default::default()
+    });
+    let mut state = StatusUi {
+        open: Some(Step::GetCatalogues),
+        ..Default::default()
+    };
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 2000.0),
+        )),
+        ..Default::default()
+    };
+    let drawn = egui::Context::default().run(input, |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            show(
+                ui,
+                &status,
+                &mut state,
+                StatusPart::Whole,
+                Default::default(),
+            );
+        });
+    });
+    for words in [
+        "1,249 games in 4 systems have no normal game list that covers them yet.",
+        "1,234 games",
+        "The TOSEC pack that is ready has more catalogues for it.",
+        "Its normal game list comes from Redump.",
+        "Open its download page",
+        "The game list in use does not name this kind of file.",
+        "The games can be played without it",
+    ] {
+        assert!(rendered_text_contains(&drawn, words), "{words}");
+    }
 }

@@ -150,7 +150,7 @@ pub(super) fn cards() -> Vec<Card> {
             title: "Game lists update themselves",
             icon: NavIcon::Book,
             line: "The lists EmuWiz uses to recognise your games refresh in the background.",
-            button: "Open DAT Management",
+            button: "Open DAT Catalogues",
             route: Route::Section(Section::Dat),
             limit: "",
         },

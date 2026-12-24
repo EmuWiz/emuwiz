@@ -759,8 +759,8 @@ fn show_coverage_section_body(
     if visible_entries.is_empty() {
         ui.label(
             egui::RichText::new(
-                "No assigned catalogues are in the main view. Use Show unassigned or Show all \
-                 DATs to browse the rest.",
+                "No catalogue here has a system. Press Show all catalogues in the list above to \
+                 see the rest.",
             )
             .color(theme::muted(ui))
             .small(),

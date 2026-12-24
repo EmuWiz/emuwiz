@@ -17,6 +17,14 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 #[path = "dat_auto_update_tests.rs"]
 mod tests;
 
+/// A list the run added because the library has games for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Added {
+    list: String,
+    /// Which catalogue, and why.
+    said: String,
+}
+
 /// Each source's own result (a source can also appear a second time with
 /// the error of a follow-up step, such as marking old results stale).
 type Outcomes = Result<Vec<(ManagedDatSourceId, Result<ManagedDatUpdateOutcome, String>)>, String>;
@@ -42,6 +50,8 @@ pub(super) struct State {
     /// The steps so far changed the list; the library is read again once, when
     /// they are done.
     list_changed: bool,
+    /// The lists added for the library, for the DAT page's quiet lines.
+    added_lines: Vec<String>,
     /// A test's own files; otherwise the person's.
     files: Option<Files>,
 }
@@ -380,7 +390,7 @@ pub(super) fn pack_check_summary(
     }
     if let Err(error) = applied {
         parts.push(format!(
-            "The TOSEC pack list has changed, but could not be updated ({error}). Use Refresh catalogues under DATs & Verification"
+            "The TOSEC pack list has changed, but could not be updated ({error}). Use \u{201c}Read my pack folders again\u{201d} in DAT Catalogues, under Details"
         ));
     }
     if adopted {
@@ -394,7 +404,7 @@ pub(super) fn pack_check_summary(
         ));
     } else if offered > 0 {
         parts.push(format!(
-            "{offered} new catalogue(s) for your library are in your TOSEC pack: open DATs & Verification and use Refresh catalogues to see what each can verify"
+            "{offered} new catalogue(s) for your library are in your TOSEC pack: open DAT Catalogues and use \u{201c}Read my pack folders again\u{201d} under Details to see what each can verify"
         ));
     }
     if !report.problems.is_empty() {
@@ -465,6 +475,92 @@ pub(super) fn summary(outcomes: &Outcomes) -> (String, Option<String>, bool) {
     (text, technical, updated > 0)
 }
 
+/// Puts the per-system MAME lists (such as the one for Amstrad GX4000) among
+/// the managed sources when the library holds games of that system. Done once
+/// per list: a list the person removed or turned off is never put back. A
+/// library or file that cannot be read leaves the sources as they are.
+fn add_lists_for_the_library() -> Vec<Added> {
+    use archivefs_core::dat::managed_sources as managed;
+    // The person's switch "Add compatible catalogues automatically": off
+    // means nothing is added, and nothing is recorded as offered.
+    let Ok(files) = Files::of_the_person() else {
+        return Vec::new();
+    };
+    if !AutoState::load(&files.journal).is_ok_and(|state| state.enabled) {
+        return Vec::new();
+    }
+    let Some(counts) = archivefs_core::default_database_path()
+        .ok()
+        .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
+        .and_then(|database| database.library_platform_counts().ok())
+    else {
+        return Vec::new();
+    };
+    let owned: std::collections::BTreeSet<String> = counts.keys().cloned().collect();
+    let (Ok(config), Ok(offered)) = (
+        managed::default_managed_dat_sources_config_path(),
+        archivefs_core::app_dirs::config_path(managed::OFFERED_LISTS_FILE),
+    ) else {
+        return Vec::new();
+    };
+    match managed::top_up_lists_for_owned_systems(&config, &offered, &owned) {
+        Ok(added) => added
+            .into_iter()
+            .filter_map(|list| {
+                let said = managed::added_list_sentences(std::slice::from_ref(&list), &counts);
+                said.into_iter().next().map(|said| Added { list, said })
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// What the last run added, said once in Activity with the run's own line
+/// (the list is then fetched in the same run).
+static ADDED_BY_THE_RUN: std::sync::Mutex<Vec<Added>> = std::sync::Mutex::new(Vec::new());
+
+/// What the DAT page says about lists added for the library: why, and what has
+/// become of each. `outcomes` is `None` while the run is still fetching them.
+fn added_lines(added: &[Added], outcomes: Option<&Outcomes>) -> Vec<String> {
+    use ManagedDatUpdateOutcome as O;
+    let state = |one: &Added| {
+        let Some(outcomes) = outcomes else {
+            return "It is being downloaded now.";
+        };
+        let id = ManagedDatSourceId::mame_software_list(one.list.clone()).ok();
+        let fetched = outcomes.as_ref().is_ok_and(|all| {
+            all.iter().any(|(source, result)| {
+                Some(source) == id.as_ref()
+                    && matches!(result, Ok(O::Updated { .. } | O::UpToDate { .. }))
+            })
+        });
+        if fetched {
+            "It is ready."
+        } else {
+            "It could not be downloaded yet. EmuWiz tries again by itself."
+        }
+    };
+    added
+        .iter()
+        .map(|one| format!("{} {}", one.said, state(one)))
+        .collect()
+}
+
+/// The lists of the run under way; the page shows them before it ends.
+fn adding_now() -> Vec<Added> {
+    ADDED_BY_THE_RUN
+        .lock()
+        .map(|said| said.clone())
+        .unwrap_or_default()
+}
+
+fn said_added_by_the_run() -> Vec<Added> {
+    ADDED_BY_THE_RUN
+        .lock()
+        .map(|mut said| std::mem::take(&mut *said))
+        .unwrap_or_default()
+}
+
 /// The real run: the person's managed sources and catalogue store, over
 /// HTTPS, at low priority.
 fn production_run() -> Outcomes {
@@ -473,6 +569,10 @@ fn production_run() -> Outcomes {
         run_due_automatic_updates,
     };
     archivefs_core::dat::auto_identify::lower_this_thread_priority();
+    let added = add_lists_for_the_library();
+    if let Ok(mut said) = ADDED_BY_THE_RUN.lock() {
+        said.extend(added);
+    }
     let sources = archivefs_core::dat::managed_sources::load_managed_dat_sources_default()
         .map_err(|e| e.to_string())?;
     let now = std::time::SystemTime::now()
@@ -544,16 +644,30 @@ impl super::App {
         self.poll_pack_check();
         self.poll_pack_notes();
         let entered = self.poll_auto_catalogues(context);
+        self.show_added_lists();
         let Some(receiver) = &self.dat_auto_update.receiver else {
             return entered;
         };
         let outcomes = match receiver.try_recv() {
             Ok(outcomes) => outcomes,
-            Err(TryRecvError::Empty) => return entered,
+            Err(TryRecvError::Empty) => {
+                if self.dat_auto_update.added_lines.is_empty() {
+                    self.dat_auto_update.added_lines = added_lines(&adding_now(), None);
+                }
+                return entered;
+            }
             Err(TryRecvError::Disconnected) => Err("the update worker stopped unexpectedly".into()),
         };
         self.dat_auto_update.receiver = None;
-        let (text, technical, changed) = summary(&outcomes);
+        let (mut text, technical, changed) = summary(&outcomes);
+        // A list the run added is said first, with why; then what became
+        // of it (fetched, or tried again) is in the run's own line.
+        let added = said_added_by_the_run();
+        if !added.is_empty() {
+            let said: Vec<&str> = added.iter().map(|one| one.said.as_str()).collect();
+            text = format!("{} {text}", said.join(" "));
+            self.dat_auto_update.added_lines = added_lines(&added, Some(&outcomes));
+        }
         if let Some(job) = self.dat_auto_update.job.take() {
             if technical.is_some() && !changed {
                 self.activity.finish_minor(
@@ -567,6 +681,19 @@ impl super::App {
             }
         }
         changed || entered
+    }
+
+    /// Hands the lines to the DAT page when it is open; one opened later gets
+    /// them then.
+    fn show_added_lists(&mut self) {
+        if self.dat_auto_update.added_lines.is_empty() {
+            return;
+        }
+        let lines = std::mem::take(&mut self.dat_auto_update.added_lines);
+        if let Some(page) = self.catalogue_page() {
+            page.show_added_lists(&lines);
+        }
+        self.dat_auto_update.added_lines = lines;
     }
 
     fn start_auto_catalogues(

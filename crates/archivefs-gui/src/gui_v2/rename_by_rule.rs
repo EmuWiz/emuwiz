@@ -239,6 +239,9 @@ pub(super) enum RowFilter {
     Suggested,
     /// Already named as the rule would name them.
     Unchanged,
+    /// The file name stays: a verified game whose catalogue names no files, a
+    /// 7z or RAR, or a game inside a collection archive.
+    KeepsName,
 }
 
 /// Draws one game's cover from its file, title and system, and answers the
@@ -464,6 +467,7 @@ impl RuleState {
                             current: String::new(),
                             proposed: None,
                             candidates: Vec::new(),
+                            agreed: None,
                             preview: Err(format!("Could not open the library: {error}")),
                         })
                         .collect();
@@ -986,6 +990,7 @@ impl RuleState {
                         RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
                         RowFilter::Suggested => !row.candidates.is_empty(),
                         RowFilter::Unchanged => unchanged(row),
+                        RowFilter::KeepsName => keeps_name(row),
                     }
             })
             .map(|(index, _)| index)
@@ -1312,7 +1317,14 @@ fn unchanged(row: &RuleRow) -> bool {
 }
 
 fn needs_review(row: &RuleRow) -> bool {
-    row.preview.is_err() && !unchanged(row)
+    row.preview.is_err() && !unchanged(row) && !keeps_name(row)
+}
+
+/// The file keeps its name, which is no fault and asks nothing of the person.
+fn keeps_name(row: &RuleRow) -> bool {
+    row.preview.as_ref().err().is_some_and(|why| {
+        archivefs_core::dat::rom_organisation::name_sources::keeps_its_file_name(why)
+    })
 }
 
 mod check_games;
@@ -2355,9 +2367,176 @@ mod tests {
             title: format!("game {n}"),
             current: format!("game {n}.nes"),
             proposed: None,
+            agreed: (candidates.len() == 1).then(|| candidates[0].clone()),
             candidates,
             preview: Err("Not renamed in this synthetic list.".into()),
         }
+    }
+
+    /// A 7z or RAR never gets a file name, but what is still asked of the
+    /// person (check it, or choose between names) stays to be read.
+    #[test]
+    fn a_7z_whose_name_is_open_still_asks_for_the_choice() {
+        use archivefs_core::dat::rom_organisation::name_sources as names;
+        let shown = |why: &str| {
+            let mut row = synthetic_row(1, Vec::new());
+            row.source = "/library/game 1.7z".into();
+            row.preview = Err(why.into());
+            titles::hold_back_file_rename(&mut row);
+            row.preview.unwrap_err()
+        };
+        let open = format!("{} (two names)", names::NAME_OPEN);
+        assert_eq!(shown(&open), open);
+        assert_eq!(shown(names::NO_VERIFIED_NAME), names::NO_VERIFIED_NAME);
+        assert_eq!(shown("anything else"), names::KEEPS_ITS_NAME_ROW);
+    }
+
+    /// Verified games whose catalogue names no files keep their names: that is
+    /// said once and quietly, asks for no review and offers no check.
+    #[test]
+    fn verified_games_that_keep_their_names_need_no_review_and_no_check() {
+        let mut rows: Vec<RuleRow> = (0..25).map(|n| synthetic_row(n, Vec::new())).collect();
+        for row in &mut rows {
+            row.preview = Err(archivefs_core::SOFTWARE_LIST_NAMES_NO_FILE.into());
+        }
+        let mut state = RuleState {
+            kind: RuleKind::Catalogue,
+            rows,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        card_frame(&ctx, &mut state, Vec::new());
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, "Needs review (0)").is_some());
+        assert!(text_rect(&output, "Keeps its name (25)").is_some());
+        let line = "Nothing to rename: these 25 games are verified and keep their file names.";
+        assert!(text_rect(&output, line).is_some());
+        assert_eq!(
+            all_text_rects(&output, "The catalogue that verified").len(),
+            1
+        );
+        for wrong in [
+            "Nothing is ready yet",
+            "Not renamed",
+            "Check these",
+            "attention",
+        ] {
+            assert!(text_rect(&output, wrong).is_none(), "{wrong}");
+        }
+        assert!(
+            check_games::unchecked_paths(&state.rows, &state.excluded, &state.check_games)
+                .is_empty()
+        );
+        // One more that has to be looked at is the only one asked about.
+        state.rows.push(synthetic_row(25, Vec::new()));
+        card_frame(&ctx, &mut state, Vec::new());
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, "Needs review (1)").is_some());
+        assert!(text_rect(&output, "25 games are verified and keep their file names.").is_some());
+    }
+
+    /// The owner's decision for 7z and RAR is no fault of the file either.
+    #[test]
+    fn a_7z_or_rar_that_keeps_its_name_needs_no_review() {
+        let mut rows: Vec<RuleRow> = (0..2).map(|n| synthetic_row(n, Vec::new())).collect();
+        for (row, kind) in rows.iter_mut().zip(["7z", "rar"]) {
+            row.source.set_extension(kind);
+            titles::hold_back_file_rename(row);
+        }
+        let mut state = RuleState {
+            kind: RuleKind::Catalogue,
+            rows,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        card_frame(&ctx, &mut state, Vec::new());
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, "Needs review (0)").is_some());
+        assert!(text_rect(&output, "Keeps its name (2)").is_some());
+        assert!(text_rect(&output, "Change their library titles instead").is_some());
+        // One that still waits for its check goes on saying so.
+        state.rows[0].preview =
+            Err(archivefs_core::dat::rom_organisation::name_sources::NO_VERIFIED_NAME.into());
+        assert!(needs_review(&state.rows[0]) && !needs_review(&state.rows[1]));
+    }
+
+    /// A verified 7z whose title alone can change, beside a ZIP that is ready:
+    /// it is offered its title and is nothing to look at, before the title is
+    /// chosen and after.
+    #[test]
+    fn a_verified_7z_beside_a_ready_zip_asks_for_no_attention() {
+        // A ZIP without files.
+        let zip = format!("PK\x05\x06{}", "\0".repeat(18));
+        let (f, games) = fixture_with(
+            &[("", "kept.7z"), ("", "ready.zip")],
+            &[("ready.zip", zip.as_str())],
+        );
+        let named = |stem: &str| CandidateName {
+            stem: stem.into(),
+            label: "catalogue No-Intro".into(),
+            status: CandidateStatus::Applicable,
+            audited: None,
+            disc_tracks: Vec::new(),
+        };
+        for chosen in [false, true] {
+            let mut state = state_for(&f);
+            state.kind = RuleKind::Catalogue;
+            let zip = NameSource::Candidate(named("Ready Game"));
+            state.overrides.insert(games[1].path.clone(), zip);
+            if chosen {
+                let title = NameSource::Candidate(named("Kept Game"));
+                state.overrides.insert(games[0].path.clone(), title);
+            }
+            state.start_preview(games.clone());
+            wait(&mut state);
+            let row = state
+                .rows
+                .iter_mut()
+                .find(|row| row.source == games[0].path);
+            let row = row.unwrap();
+            // As the catalogue check leaves it: one name proved for the file.
+            row.candidates = vec![named("Kept Game")];
+            row.agreed = Some(named("Kept Game"));
+            if !chosen {
+                row.preview = Err(archivefs_core::SOFTWARE_LIST_NAMES_NO_FILE.into());
+                titles::hold_back_file_rename(row);
+            }
+            assert_eq!(state.ready_count(), 1, "{:?}", state.rows);
+            let ctx = egui::Context::default();
+            card_frame(&ctx, &mut state, Vec::new());
+            let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+            let shown = |what: &str| text_rect(&output, what).is_some();
+            assert!(shown("Use \"Kept Game\""), "{chosen}");
+            assert!(shown("Title only, the file keeps its name"), "{chosen}");
+            assert!(shown("Needs review (0)"), "{chosen}");
+            assert!(shown("Keeps its name (1)"), "{chosen}");
+            // The filter and the row's own chip.
+            assert_eq!(all_text_rects(&output, "Keeps its name").len(), 2);
+            // The filter and the suggestions beside the list, and no chip.
+            assert_eq!(all_text_rects(&output, "Needs review").len(), 2);
+            assert!(!state.rows.iter().any(needs_review));
+            assert!(shown(
+                "I have new names for 1 game. Check them, then rename."
+            ));
+            assert!(!shown("your attention"), "{chosen}");
+        }
+    }
+
+    /// A system is written as people know it, never as it is stored.
+    #[test]
+    fn the_system_is_named_as_people_know_it() {
+        let mut state = RuleState {
+            rows: (0..2).map(|n| synthetic_row(n, Vec::new())).collect(),
+            ..Default::default()
+        };
+        for (row, system) in state.rows.iter().zip(["AmstradGX4000", "GameBoy"]) {
+            state.platforms.insert(row.source.clone(), system.into());
+        }
+        let ctx = egui::Context::default();
+        card_frame(&ctx, &mut state, Vec::new());
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, "Amstrad GX4000").is_some());
+        assert!(text_rect(&output, "AmstradGX4000").is_none());
     }
 
     /// Games with no catalogue name yet get the check right above the list, not

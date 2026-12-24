@@ -52,7 +52,7 @@ fn status_text(status: SavedDatEvidenceStatus) -> &'static str {
 fn block_text(block: ReauditBlock) -> &'static str {
     match block {
         ReauditBlock::CatalogueUnavailable => {
-            "catalogue disabled, removed, a folder of several files, or unreadable"
+            "catalogue disabled, removed, without a system, a folder of several files, or unreadable"
         }
         ReauditBlock::SystemUnknown => "the game has no known system",
         ReauditBlock::FileUnavailable => "file missing or storage not connected",

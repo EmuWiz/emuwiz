@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use archivefs_core::Database;
 use archivefs_core::dat::rom_organisation::{OrganisationCandidate, OrganisationMode};
 use archivefs_core::job_progress::ProgressReporter;
+use archivefs_core::platform::display_name_for;
 use archivefs_core::platform::identity::{PlatformIdentityResolution, resolve_platform_identity};
 
 use super::{NameChoice, RommTitles, choose_name, hint_gate};
@@ -53,6 +54,12 @@ pub(crate) enum OrganisationScope {
     Folders(Vec<PathBuf>),
 }
 
+/// The systems as people know them; `names` holds the stored ids.
+fn shown_names(names: &BTreeSet<String>) -> String {
+    let names: Vec<_> = names.iter().map(|name| display_name_for(name)).collect();
+    names.join(", ")
+}
+
 impl OrganisationScope {
     /// Stage B (owner 2026-11-26): "Make the active platform, folder and
     /// rename scope unmistakable." One line naming what kind of scope is
@@ -65,7 +72,7 @@ impl OrganisationScope {
             Some(Self::Platforms { names, games }) => format!(
                 "Renaming platform{} {} ({} game{}). {KEEP}",
                 if names.len() == 1 { "" } else { "s" },
-                names.iter().cloned().collect::<Vec<_>>().join(", "),
+                shown_names(names),
                 games.len(),
                 if games.len() == 1 { "" } else { "s" },
             ),
@@ -98,7 +105,7 @@ impl OrganisationScope {
             ),
             Self::Platforms { names, games } => format!(
                 "{} ({})",
-                names.iter().cloned().collect::<Vec<_>>().join(", "),
+                shown_names(names),
                 plural(games.len(), "game", "games")
             ),
             Self::Folders(folders) => match folders.as_slice() {

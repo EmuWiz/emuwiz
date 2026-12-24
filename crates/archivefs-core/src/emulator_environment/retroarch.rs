@@ -15,6 +15,7 @@
 pub mod content_history;
 pub mod installation_selection;
 mod save_directories;
+pub(crate) use save_directories::configured_override_folder;
 pub use save_directories::{SaveDirectoryFinding, SaveDirectoryStatus};
 
 use std::collections::BTreeMap;

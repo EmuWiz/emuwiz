@@ -612,6 +612,58 @@ mod tests {
         assert_eq!(library.removable(), 20);
     }
 
+    /// The number of games on the page and in the status: both leave out a
+    /// missing game only while its storage is there to tell.
+    #[test]
+    fn a_missing_game_on_storage_that_is_away_is_still_counted() {
+        use crate::catalogue_health::{FolderFinding, FolderState, finding_at, missing_is_known};
+        let folder = std::path::PathBuf::from("/games/disk");
+        let game = folder.join("nes/a.zip");
+        let known = |states: &[FolderState]| {
+            let findings: Vec<_> = states
+                .iter()
+                .map(|state| FolderFinding {
+                    folder: folder.clone(),
+                    state: *state,
+                })
+                .collect();
+            missing_is_known(finding_at(&game, &findings).map(|(_, state)| state))
+        };
+        use FolderState as F;
+        assert!(known(&[]));
+        assert!(known(&[F::FolderGone]) && known(&[F::FolderEmpty]));
+        for state in [F::Away, F::NotResponding, F::NotConfirmed, F::Uncertain] {
+            assert!(!known(&[state]), "{state:?}");
+            assert!(known(&[state]) == known(&[state, state]));
+        }
+        assert!(!known(&[F::FolderGone, F::Away]), "away wins");
+        assert!(finding_at(std::path::Path::new("/games/other/a.zip"), &[]).is_none());
+
+        // The whole count, on a library whose disk is gone.
+        let mut library = Library::new();
+        library.fill(&library.games().join("nes"), 6);
+        library.scan();
+        std::fs::remove_file(library.games().join("nes/nes 0.zip")).unwrap();
+        assert_eq!(library.scan(), 1);
+        let games = |library: &Library| {
+            let counts = crate::dat::collection_counts::collection_counts(
+                &library.db.path,
+                crate::dat::catalogue_selection::CatalogueInventoryInputs {
+                    local_registry: &Default::default(),
+                    managed_sources: &Default::default(),
+                    managed_root: library.dir.path(),
+                    limits: Default::default(),
+                },
+            )
+            .unwrap();
+            (counts.current_games, counts.file_moved)
+        };
+        assert_eq!(games(&library), (6, 1), "its disk is there: gone");
+        std::fs::rename(library.games(), library.path("unplugged")).unwrap();
+        std::fs::write(library.games(), b"not a folder").unwrap();
+        assert_eq!(games(&library), (6, 0), "nobody can know now");
+    }
+
     #[test]
     fn a_few_deleted_games_are_offered_for_cleanup_as_before() {
         let mut library = Library::new();

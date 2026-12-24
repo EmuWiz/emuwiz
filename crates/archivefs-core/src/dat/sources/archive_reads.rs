@@ -15,7 +15,8 @@
 //!   and the FAT and exFAT of USB sticks and SD cards.
 //! * **What unpacking found** (names, sizes and hashes, never contents) is used
 //!   only with a proof of the same content, and kept only when every file in
-//!   the archive was read to its end or is one that is never read.
+//!   the archive was read to its end or is one that is never read. That it took
+//!   too long is kept as well: every list would wait as long again.
 //!
 //! What a catalogue says about it is never kept: each one judges for itself.
 //! Saving a result is no screening, so it reads the file afresh as before.
@@ -26,7 +27,10 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::dat::archive::{ArchiveMemberStatus, ArchivePassOutcome};
+use crate::dat::archive::{
+    ArchiveMemberStatus, ArchivePassCompletion, ArchivePassOutcome, ArchivePassStopReason,
+    lha::LhaError, rar::RarError,
+};
 use crate::dat::rename_apply::{ObjectIdentity, ObjectKind, capture_identity, identity_matches};
 use crate::identity_source::hashing::storage_shows_every_change;
 
@@ -41,8 +45,38 @@ struct Reads {
     proven: HashMap<PathBuf, (Metadata, ObjectIdentity)>,
     members: usize,
     unpacked: HashMap<PathBuf, (ObjectIdentity, &'static str, ArchivePassOutcome)>,
-    /// Why a file that looked damaged could not be read through, if it could not.
-    read_through: HashMap<PathBuf, Option<&'static str>>,
+    /// Why a file that looked damaged could not be read through, if it could
+    /// not, and the file that was read.
+    read_through: HashMap<PathBuf, (ThisFile, Option<&'static str>)>,
+}
+
+/// A file as it was read: its proof, and what the storage says about it.
+struct ThisFile {
+    metadata: Option<Metadata>,
+    proof: Option<ObjectIdentity>,
+}
+
+impl ThisFile {
+    fn now(path: &Path, proof: Option<&ObjectIdentity>) -> Self {
+        Self {
+            metadata: std::fs::symlink_metadata(path).ok(),
+            proof: proof.cloned().or_else(|| identity(path)),
+        }
+    }
+
+    fn is(&self, now: &Self) -> bool {
+        let same_metadata = match (&self.metadata, &now.metadata) {
+            (Some(then), Some(now)) => crate::dat::library_verification::same_file(then, now),
+            (None, None) => true,
+            _ => false,
+        };
+        same_metadata
+            && match (&self.proof, &now.proof) {
+                (Some(then), Some(now)) => identity_matches(then, now),
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 
 thread_local! {
@@ -126,12 +160,20 @@ pub(super) fn recall(
 
 /// Whether a file that looks damaged can be read to its end, asked once for all
 /// catalogues of a screening: `read` answers with the reason when it cannot.
-/// A cancelled read is no answer.
+/// A cancelled read is no answer, and one of a file that was replaced since
+/// says nothing about the file there now. `proof` is what the audit that found
+/// the damage proved about it.
 pub(crate) fn read_through(
     path: &Path,
+    proof: Option<&ObjectIdentity>,
     read: impl FnOnce() -> Result<Option<&'static str>, ()>,
 ) -> Option<&'static str> {
-    let known = READS.with_borrow(|reads| reads.as_ref()?.read_through.get(path).copied());
+    let screening = READS.with_borrow(Option::is_some);
+    let this = screening.then(|| ThisFile::now(path, proof));
+    let known = READS.with_borrow(|reads| {
+        let (then, answer) = reads.as_ref()?.read_through.get(path)?;
+        then.is(this.as_ref()?).then_some(*answer)
+    });
     if let Some(answer) = known {
         return answer;
     }
@@ -139,8 +181,10 @@ pub(crate) fn read_through(
     READ_THROUGH.with(|count| count.set(count.get() + 1));
     let answer = read().ok()?;
     READS.with_borrow_mut(|reads| {
-        if let Some(reads) = reads.as_mut() {
-            reads.read_through.insert(path.to_path_buf(), answer);
+        if let (Some(reads), Some(this)) = (reads.as_mut(), this) {
+            reads
+                .read_through
+                .insert(path.to_path_buf(), (this, answer));
         }
     });
     answer
@@ -164,6 +208,107 @@ fn whole(pass: &ArchivePassOutcome) -> bool {
         })
 }
 
+/// Whether the reason an archive or a file in it was not read is that the
+/// program unpacking it took too long: as the error of that file, or of opening
+/// the archive.
+pub(crate) fn timed_out(detail: &str) -> bool {
+    [RarError::Timeout.to_string(), LhaError::Timeout.to_string()]
+        .iter()
+        .any(|out| detail == out || detail == format!("Open {{ detail: {out:?} }}"))
+}
+
+/// Whether the unpacking was given up because it took too long.
+pub(super) fn cut_by_a_timeout(pass: &ArchivePassOutcome) -> bool {
+    match &pass.completion {
+        ArchivePassCompletion::Incomplete {
+            reason: ArchivePassStopReason::SourceError { detail },
+        } => timed_out(detail),
+        _ => false,
+    }
+}
+
+/// How long one archive may take before that is noted while it still runs.
+const LONG: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What to do about an archive that takes long.
+#[derive(Clone)]
+struct Note {
+    /// While it is still being read.
+    write: std::sync::Arc<dyn Fn(&Path) + Send + Sync>,
+    /// Its read is over, and it was not given up for taking too long.
+    take_back: std::sync::Arc<dyn Fn(&Path) + Send + Sync>,
+}
+
+thread_local! {
+    static NOTE: RefCell<Option<Note>> = const { RefCell::new(None) };
+}
+
+/// While alive, tells `write` about every archive on this thread that takes
+/// [`LONG`], while it is still being read: EmuWiz closed in the middle would
+/// otherwise start with the same archive again every time. A read that ended,
+/// or was stopped in good order for a pause or a game, is no such try:
+/// `take_back` is told.
+pub(crate) struct NotingLongReads {
+    _same_thread: std::marker::PhantomData<*const ()>,
+}
+
+impl NotingLongReads {
+    pub(crate) fn begin(
+        write: impl Fn(&Path) + Send + Sync + 'static,
+        take_back: impl Fn(&Path) + Send + Sync + 'static,
+    ) -> Self {
+        let note = Note {
+            write: std::sync::Arc::new(write),
+            take_back: std::sync::Arc::new(take_back),
+        };
+        NOTE.with_borrow_mut(|slot| *slot = Some(note));
+        Self {
+            _same_thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for NotingLongReads {
+    fn drop(&mut self) {
+        NOTE.with_borrow_mut(|slot| *slot = None);
+    }
+}
+
+/// Runs `read` of the archive at `path`; see [`NotingLongReads`]. `given_up`
+/// says whether it took too long.
+pub(super) fn noted_when_long<T>(
+    path: &Path,
+    given_up: impl FnOnce(&T) -> bool,
+    read: impl FnOnce() -> T,
+) -> T {
+    let Some(note) = NOTE.with_borrow(Clone::clone) else {
+        return read();
+    };
+    #[cfg(not(test))]
+    let long = LONG;
+    #[cfg(test)]
+    let long = LONG_IN_TESTS.with(std::cell::Cell::get).unwrap_or(LONG);
+    let write = note.write.as_ref();
+    let (result, noted) = std::thread::scope(|scope| {
+        // Dropped when the read is over, also when it panics.
+        let (reading, over) = std::sync::mpsc::channel::<()>();
+        let noting = scope.spawn(move || {
+            let long = over.recv_timeout(long) == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            if long {
+                write(path);
+            }
+            long
+        });
+        let result = read();
+        drop(reading);
+        (result, noting.join().unwrap_or(true))
+    });
+    if noted && !given_up(&result) {
+        (note.take_back)(path);
+    }
+    result
+}
+
 /// Keeps `pass`, made from the content `identity` proves, for this screening.
 pub(super) fn keep(
     path: &Path,
@@ -176,7 +321,10 @@ pub(super) fn keep(
         return;
     }
     // The proof of a link covers the link, not the file it leads to.
-    if !whole(pass) || identity.kind != ObjectKind::RegularFile || identity.freshness.is_none() {
+    if !(whole(pass) || cut_by_a_timeout(pass))
+        || identity.kind != ObjectKind::RegularFile
+        || identity.freshness.is_none()
+    {
         return;
     }
     READS.with_borrow_mut(|reads| {
@@ -199,9 +347,21 @@ thread_local! {
     pub(crate) static UNPACKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Files read through because they looked damaged, on this thread.
     pub(crate) static READ_THROUGH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Instead of [`LONG`].
+    pub(crate) static LONG_IN_TESTS: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+    /// What unpacking an archive gives instead; `None` for an ordinary one.
+    pub(crate) static PRETEND: RefCell<Option<Box<Pretended>>> = const { RefCell::new(None) };
     /// Unpacks for every catalogue again, to compare the answers.
     pub(crate) static KEEP_NOTHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+#[cfg(test)]
+pub(crate) type Pretended = dyn Fn(
+    &Path,
+) -> Option<
+    Result<ArchivePassOutcome, crate::dat::archive::ArchiveMemberSourceError>,
+>;
 
 /// Waits until files written before now can vouch for themselves.
 #[cfg(test)]
@@ -212,9 +372,7 @@ pub(crate) fn let_files_settle() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dat::archive::{
-        ArchiveMemberEvidence, ArchiveMemberHashes, ArchivePassCompletion, ArchivePassStopReason,
-    };
+    use crate::dat::archive::{ArchiveMemberEvidence, ArchiveMemberHashes};
     use crate::dat::rename_apply::identity::full_reads;
     use crate::recovery::prepared_media::{FILESYSTEM_OVERRIDE, Filesystem};
 
@@ -429,6 +587,92 @@ mod tests {
         missing.total_members += 1;
         assert!(!kept(&missing), "a file is missing from the result");
         assert!(kept(&pass(&whole)));
+    }
+
+    /// Another file in its place, with the modified time put back: the answer
+    /// about the old one is not used.
+    #[test]
+    fn whether_a_file_can_be_read_is_asked_again_for_a_replaced_one() {
+        let p = place(b"one");
+        let_files_settle();
+        let _screening = Screening::begin();
+        let asked = std::cell::Cell::new(0);
+        let ask = |answer| {
+            read_through(&p.path, None, || {
+                asked.set(asked.get() + 1);
+                Ok(answer)
+            })
+        };
+        assert_eq!(ask(None), None);
+        assert_eq!(ask(Some("away")), None, "kept");
+        assert_eq!(asked.get(), 1);
+        replace_keeping_time(&p.path, b"two");
+        assert_eq!(ask(Some("away")), Some("away"));
+        assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn a_long_read_is_noted_while_it_runs_and_a_short_one_never() {
+        let noted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let to = noted.clone();
+        let taken_back = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let back = taken_back.clone();
+        let noting = NotingLongReads::begin(
+            move |path| to.lock().unwrap().push(path.to_owned()),
+            move |path| back.lock().unwrap().push(path.to_owned()),
+        );
+        noted_when_long(Path::new("short.rar"), |()| false, || {});
+        LONG_IN_TESTS.with(|long| long.set(Some(std::time::Duration::ZERO)));
+        for (number, (name, given_up)) in [("long.rar", true), ("sound.rar", false)]
+            .into_iter()
+            .enumerate()
+        {
+            noted_when_long(
+                Path::new(name),
+                |()| given_up,
+                || {
+                    let started = std::time::Instant::now();
+                    while noted.lock().unwrap().len() <= number {
+                        assert!(started.elapsed().as_secs() < 30, "not noted while it runs");
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    assert_eq!(taken_back.lock().unwrap().len(), 0, "not before it is over");
+                },
+            );
+        }
+        drop(noting);
+        noted_when_long(
+            Path::new("nobody asks.rar"),
+            |()| false,
+            || std::thread::sleep(std::time::Duration::from_millis(50)),
+        );
+        LONG_IN_TESTS.with(|long| long.set(None));
+        let both = [PathBuf::from("long.rar"), PathBuf::from("sound.rar")];
+        assert_eq!(*noted.lock().unwrap(), both);
+        assert_eq!(*taken_back.lock().unwrap(), both[1..], "it was read whole");
+    }
+
+    /// Every list would wait as long again.
+    #[test]
+    fn an_archive_given_up_because_it_took_too_long_is_kept() {
+        let p = place(b"one");
+        let one = capture_identity(&p.path).unwrap();
+        for (detail, kept) in [
+            (RarError::Timeout.to_string(), true),
+            (LhaError::Timeout.to_string(), true),
+            ("7-Zip failed".to_string(), false),
+        ] {
+            let _screening = Screening::begin();
+            let mut given_up = pass(&[ArchiveMemberStatus::HashComplete]);
+            given_up.total_members = 5;
+            given_up.completion = ArchivePassCompletion::Incomplete {
+                reason: ArchivePassStopReason::SourceError {
+                    detail: detail.clone(),
+                },
+            };
+            keep(&p.path, &one, "rar", &given_up);
+            assert_eq!(recall(&p.path, &one).is_some(), kept, "{detail}");
+        }
     }
 
     #[test]

@@ -244,7 +244,12 @@ pub fn catalogue_candidates(
         };
         let candidate = CandidateName {
             stem: core.name,
-            label: format!("catalogue {}", core.source_label),
+            label: match core.provider.map(crate::dat::model::DatEcosystem::label) {
+                Some(provider) if !core.source_label.contains(provider) => {
+                    format!("catalogue {provider}, {}", core.source_label)
+                }
+                _ => format!("catalogue {}", core.source_label),
+            },
             status,
             audited: Some(core.audited),
             disc_tracks: core.disc_tracks,
@@ -256,22 +261,29 @@ pub fn catalogue_candidates(
     out
 }
 
-/// The one name the catalogues agree on, when they do: the same rule as
-/// [`crate::database::decide_verified_dat_name`]. Names that differ only by a
-/// release number in front agree on the plain one. A name proved against the
-/// file as it is now goes before those that still need a recheck.
-pub fn agreed_candidate(candidates: &[CandidateName]) -> Option<&CandidateName> {
-    let proved: Vec<&CandidateName> = candidates
-        .iter()
-        .filter(|one| one.status == CandidateStatus::Applicable)
-        .collect();
-    let of: Vec<&CandidateName> = if proved.is_empty() {
-        candidates.iter().collect()
-    } else {
-        proved
+/// The offered candidate that carries the catalogues' one name, by the same
+/// rule as every other rename ([`crate::database::DatNameDecision`]); or why
+/// the person has to choose, or why there is none.
+fn agreed_candidate(
+    decision: crate::database::DatNameDecision,
+    candidates: &[CandidateName],
+) -> Result<CandidateName, String> {
+    use crate::database::DatNameDecision as D;
+    let (name, status) = match decision {
+        D::Proved(name) => (name, CandidateStatus::Applicable),
+        D::Recheck(name) => (name, CandidateStatus::RecheckRequired),
+        D::Open(why) if !candidates.is_empty() => {
+            return Err(format!("{NAME_OPEN} ({why})"));
+        }
+        // Checking the game again cannot give this one a name.
+        D::NotUsable(why) if why == crate::database::SOFTWARE_LIST_NAMES_NO_FILE => {
+            return Err(why);
+        }
+        D::None | D::Open(_) | D::NotUsable(_) => return Err(NO_VERIFIED_NAME.into()),
     };
-    let stems: Vec<&str> = of.iter().map(|one| one.stem.as_str()).collect();
-    crate::dat::release_names::plain_name(&stems).map(|index| of[index])
+    let found = candidates.iter();
+    let mut found = found.filter(|one| one.stem == name.stem && one.status == status);
+    found.next().cloned().ok_or_else(|| NO_VERIFIED_NAME.into())
 }
 
 /// Reads the file again (on a worker) and, when it is still what the
@@ -295,6 +307,7 @@ pub fn recheck_rule_candidate(
         source_label: candidate.label.clone(),
         status: CandidateNameStatus::RecheckRequired,
         source: CandidateSource::Catalogue,
+        provider: None,
         audited,
         disc_tracks: candidate.disc_tracks.clone(),
     };
@@ -351,6 +364,17 @@ pub const IN_COLLECTION_ARCHIVE: &str =
 pub const KEEPS_ITS_NAME_ROW: &str =
     "Title only, the file keeps its name (7z and RAR archives keep the file name they have)";
 
+/// Whether a row's reason says that the file simply keeps its name: nothing is
+/// wrong with it, nothing is waited for, and no check would change that.
+pub fn keeps_its_file_name(why: &str) -> bool {
+    [
+        IN_COLLECTION_ARCHIVE,
+        KEEPS_ITS_NAME_ROW,
+        crate::database::SOFTWARE_LIST_NAMES_NO_FILE,
+    ]
+    .contains(&why)
+}
+
 /// One game's row in a rename by rule: what it is now, what the rule would
 /// make it, and the reviewed one-game rename (or why there is none).
 #[derive(Debug, Clone)]
@@ -363,6 +387,8 @@ pub struct RuleRow {
     /// Names the saved checks offer for this game, each labelled with where
     /// it comes from. Never picked silently: the person chooses one.
     pub candidates: Vec<CandidateName>,
+    /// The one of them that all catalogues agree on, if they do.
+    pub agreed: Option<CandidateName>,
     /// The reviewed rename, or the plain-words reason it cannot be done.
     pub preview: Result<super::game_rename::GameRenamePreview, String>,
 }
@@ -375,6 +401,9 @@ pub const NAME_UNCHANGED: &str = "The name stays as it is.";
 /// check. Checking the game again is what can fix it, so the Rename page
 /// offers that (it finds these rows by this text).
 pub const NO_VERIFIED_NAME: &str = "No verified catalogue name for this game yet. EmuWiz only uses a catalogue match it has proved against the file itself, and it drops that proof when the file or the catalogue changes. This game has not been checked, or something changed since. Check it and EmuWiz reads the file again.";
+
+/// Starts the reason for a game whose name the person has to choose.
+pub const NAME_OPEN: &str = "The catalogues do not settle this game's name. Choose one below.";
 
 /// A game offered to a rule.
 #[derive(Debug, Clone)]
@@ -580,37 +609,37 @@ fn preview_by_rule_streaming_inner(
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let candidates = database
-            .find_archive_id_by_absolute_path(&game.path)
-            .ok()
-            .flatten()
+        let id = database.find_archive_id_by_absolute_path(&game.path);
+        let id = id.ok().flatten();
+        let candidates = id
             .map(|id| catalogue_candidates(database, id, &game.path, catalogues))
             .unwrap_or_default();
+        // Asked without a candidate too, for the reason: only a software list
+        // may have verified the game, and checking it again changes nothing.
+        let asked = !candidates.is_empty() || matches!(source, NameSource::Catalogue);
+        let agreed = match id.filter(|_| asked) {
+            None => Err(NO_VERIFIED_NAME.to_string()),
+            Some(id) => match database.dat_name_decision(id, catalogues) {
+                Ok(decision) => agreed_candidate(decision, &candidates),
+                Err(error) => Err(format!("The saved check could not be read ({error})")),
+            },
+        };
         // A name chosen for this one game (typed, or one of its candidates)
         // replaces the rule's result for it.
         let resolved;
         let mut catalogue_problem: Option<String> = None;
         let source = match overrides.get(&game.path) {
             Some(chosen) => chosen,
-            None if matches!(source, NameSource::Catalogue) => {
-                match agreed_candidate(&candidates) {
-                    Some(one) => {
-                        resolved = NameSource::Candidate(one.clone());
-                        &resolved
-                    }
-                    None if candidates.is_empty() => {
-                        catalogue_problem = Some(NO_VERIFIED_NAME.into());
-                        source
-                    }
-                    None => {
-                        catalogue_problem = Some(
-                            "Several catalogues name this game differently. Choose one below."
-                                .into(),
-                        );
-                        source
-                    }
+            None if matches!(source, NameSource::Catalogue) => match &agreed {
+                Ok(one) => {
+                    resolved = NameSource::Candidate(one.clone());
+                    &resolved
                 }
-            }
+                Err(why) => {
+                    catalogue_problem = Some(why.clone());
+                    source
+                }
+            },
             None => source,
         };
         let proposed = match catalogue_problem {
@@ -698,6 +727,7 @@ fn preview_by_rule_streaming_inner(
             current,
             proposed,
             candidates,
+            agreed: agreed.ok(),
             preview,
         });
         if rows.len() >= PREVIEW_CHUNK {
@@ -887,42 +917,6 @@ mod tests {
     /// A catalogue name on storage that cannot prove the file unchanged is
     /// shown but never applied; the recheck reads the file again and only a
     /// match makes it applicable, a different file withdraws it in words.
-    #[test]
-    fn catalogues_that_differ_by_a_release_number_agree_on_the_plain_name() {
-        let candidate = |stem: &str, status| CandidateName {
-            stem: stem.into(),
-            label: "catalogue".into(),
-            status,
-            audited: None,
-            disc_tracks: Vec::new(),
-        };
-        let agreed = |all: &[(&str, CandidateStatus)]| {
-            let all: Vec<_> = all
-                .iter()
-                .map(|(s, status)| candidate(s, *status))
-                .collect();
-            agreed_candidate(&all).map(|one| (one.stem.clone(), one.status))
-        };
-        use CandidateStatus::{Applicable, RecheckRequired};
-        let is = |stem: &str, status| Some((stem.to_string(), status));
-        for number in ["2921 - Game", "z002 - Game"] {
-            let (one, two) = ((number, Applicable), ("Game", Applicable));
-            assert_eq!(agreed(&[one, two]), is("Game", Applicable));
-            assert_eq!(agreed(&[two, one]), is("Game", Applicable));
-            // Only the numbered one is proved for the file as it is now.
-            let two = ("Game", RecheckRequired);
-            assert_eq!(agreed(&[one, two]), is(number, Applicable));
-        }
-        let (one, two) = (("Game", Applicable), ("Other", Applicable));
-        assert_eq!(agreed(&[one, two]), None);
-        assert_eq!(agreed(&[one, one]), is("Game", Applicable));
-        assert_eq!(
-            agreed(&[("Game", RecheckRequired)]),
-            is("Game", RecheckRequired)
-        );
-        assert_eq!(agreed(&[]), None);
-    }
-
     #[test]
     fn a_recheck_required_name_applies_only_after_the_file_matches_again() {
         let dir = tempfile::tempdir().unwrap();

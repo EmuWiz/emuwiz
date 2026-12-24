@@ -264,6 +264,15 @@ pub fn catalogue_overview(
             }
             continue;
         }
+        // A folder nobody has looked into yet: whether it holds catalogues is
+        // not known, and it checks no game.
+        if entry.kind == DatSourceKind::Folder
+            && state == DatHealthState::NotChecked
+            && system.is_none()
+        {
+            overview.in_list -= 1;
+            continue;
+        }
         overview.switched_on += 1;
         if state == DatHealthState::NotChecked || used == CatalogueUse::NotChecked {
             overview.to_check += 1;

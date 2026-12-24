@@ -537,6 +537,57 @@ pub fn list_installed_catalogues(
     rows
 }
 
+/// The lists checks use for one system.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListsInUse {
+    /// One of them is a normal game list.
+    pub normal: bool,
+    /// One of them is kept up to date by EmuWiz, so it is in no list of the
+    /// person's own.
+    pub managed: bool,
+}
+
+/// The systems checks have a catalogue for. A list whose header does not say
+/// what it is counts as a normal one: only what is known to be special does not.
+pub fn systems_with_lists(inputs: CatalogueInventoryInputs<'_>) -> BTreeMap<String, ListsInUse> {
+    let special: HashSet<CatalogueRef> = inputs
+        .local_registry
+        .entries()
+        .iter()
+        .filter(|entry| {
+            entry.health.current_header().is_some_and(|header| {
+                super::catalogue_recognition::is_special_list(
+                    header.name.as_deref(),
+                    header.ecosystem,
+                )
+            })
+        })
+        .map(|entry| CatalogueRef::local(&entry.id))
+        .collect();
+    let own: HashSet<CatalogueRef> = inputs
+        .local_registry
+        .entries()
+        .iter()
+        .map(|entry| CatalogueRef::local(&entry.id))
+        .collect();
+    let mut systems: BTreeMap<String, ListsInUse> = BTreeMap::new();
+    for row in list_installed_catalogues(inputs) {
+        if !row.capabilities.single_catalogue_1g1r {
+            continue;
+        }
+        if let EvidenceValue::Assigned(system) | EvidenceValue::Confirmed(system) = row.platform {
+            let system = match crate::canonical_platform_for_alias(&system) {
+                Some(known) => known.to_string(),
+                None => system,
+            };
+            let lists = systems.entry(system).or_default();
+            lists.normal |= !special.contains(&row.reference);
+            lists.managed |= !own.contains(&row.reference);
+        }
+    }
+    systems
+}
+
 /// Which of several ready catalogues for one system to use without asking:
 /// the one from the system's primary provider (No-Intro for cartridges,
 /// Redump for discs, TOSEC for the older computers) that is not a special
@@ -902,7 +953,14 @@ fn summarise_managed(
         .unwrap_or(EvidenceValue::Unavailable);
 
     let platform = state
-        .map(|s| EvidenceValue::Confirmed(s.authoritative_name.clone()))
+        .map(|s| {
+            let named = (provider == ManagedDatProvider::MameSoftwareList)
+                .then(|| super::managed_sources::mame_list_system(&s.authoritative_name))
+                .flatten()
+                .and_then(crate::platform::platform_by_id)
+                .map(|platform| platform.display_name.to_string());
+            EvidenceValue::Confirmed(named.unwrap_or_else(|| s.authoritative_name.clone()))
+        })
         .unwrap_or(EvidenceValue::Unavailable);
 
     let variant = if is_game_catalogue {
@@ -1528,7 +1586,7 @@ pub fn catalogues_needing_validation(
 /// an alias or a registry display name: a summary carries the display name,
 /// which is not always an alias (`PC Engine / TurboGrafx-16`). Equivalent ids
 /// agree, by the same rule the verification itself uses.
-fn platform_matches(a: &str, b: &str) -> bool {
+pub(crate) fn platform_matches(a: &str, b: &str) -> bool {
     if a.eq_ignore_ascii_case(b) {
         return true;
     }
