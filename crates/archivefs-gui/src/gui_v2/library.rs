@@ -420,6 +420,11 @@ pub(super) struct VerificationCounts {
     /// is set), so a frame only reads them.
     pub away: usize,
     pub away_matched: usize,
+    /// Of those, the games whose drive is not connected at all, and (apart
+    /// from them) the games whose drive is there but does not answer or cannot
+    /// be checked: Home says each in its own words.
+    pub disconnected: usize,
+    pub silent: usize,
 }
 
 /// A game whose saved catalogue results are still being read.
@@ -452,6 +457,8 @@ impl VerificationCounts {
                 counts.away += 1;
                 counts.away_matched += usize::from(game.waits_for_its_drive());
             }
+            counts.disconnected += usize::from(game.storage_disconnected());
+            counts.silent += usize::from(game.storage_silent());
             match game.dat_identity_summary() {
                 "Verified" => counts.verified += 1,
                 VERIFIED_THIS_SESSION => counts.this_session += 1,
@@ -592,6 +599,18 @@ impl Game {
     /// Its storage is not connected or not answering.
     pub fn storage_away(&self) -> bool {
         self.storage.is_some_and(FolderState::is_away)
+    }
+    /// Its drive is not connected at all.
+    pub fn storage_disconnected(&self) -> bool {
+        self.storage == Some(FolderState::Away)
+    }
+    /// Its drive is not answering or cannot be checked: nothing says it is
+    /// gone, nothing says it is there.
+    pub fn storage_silent(&self) -> bool {
+        matches!(
+            self.storage,
+            Some(FolderState::NotResponding | FolderState::Uncertain)
+        )
     }
     /// Not there now, but no scan has confirmed it gone: its storage is away,
     /// its folder holds nothing, or its Missing mark cannot be confirmed.
@@ -1257,15 +1276,19 @@ impl Library {
     /// Games on a drive that is not connected, with and without a saved match
     /// (see [`VerificationCounts::away`]): worked out here, never per frame.
     pub(super) fn recount_away(&mut self) {
-        let (mut away, mut matched) = (0, 0);
+        let (mut away, mut matched, mut disconnected, mut silent) = (0, 0, 0, 0);
         for game in &self.games {
             if game.storage_away() {
                 away += 1;
                 matched += usize::from(game.waits_for_its_drive());
             }
+            disconnected += usize::from(game.storage_disconnected());
+            silent += usize::from(game.storage_silent());
         }
         self.verification.away = away;
         self.verification.away_matched = matched;
+        self.verification.disconnected = disconnected;
+        self.verification.silent = silent;
     }
     /// [`Self::systems`] for choosing one: the most games first, and none that
     /// would open an empty list, except `chosen`.

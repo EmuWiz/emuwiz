@@ -1311,6 +1311,57 @@ fn storage_findings_after_the_start_give_the_drive_note_only_for_a_drive_that_is
     );
 }
 
+/// A drive that is there but does not answer, or cannot be checked: Home says
+/// so in its own words (never "waiting for a drive", which would claim it is
+/// unplugged) and keeps every number as it is.
+fn drive_note_after_storage_finding(
+    state: archivefs_core::catalogue_health::FolderState,
+) -> (Option<String>, Option<String>, String) {
+    use archivefs_core::catalogue_health::FolderFinding;
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, games());
+    app.environment = None;
+    app.problem_summary = None;
+    let folder = std::path::Path::new(&app.library.games[0].archive.absolute_path)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    Arc::make_mut(&mut app.library).set_storage(&[FolderFinding { folder, state }]);
+    let figure = |label: &str| {
+        app.home_figures()
+            .into_iter()
+            .find(|figure| figure.label == label)
+            .unwrap()
+    };
+    (
+        figure("Total Games").note,
+        figure("Verified").note,
+        figure("Total Games").value,
+    )
+}
+
+#[test]
+fn a_drive_that_is_not_answering_is_said_on_home_without_claiming_it_is_unplugged() {
+    let (total_note, verified_note, total) = drive_note_after_storage_finding(
+        archivefs_core::catalogue_health::FolderState::NotResponding,
+    );
+    let said = total_note.expect("the Total tile explains it");
+    assert!(said.contains("on a drive that isn't answering"), "{said}");
+    assert!(!said.contains("waiting for a drive"), "{said}");
+    assert!(verified_note.is_some_and(|text| text.contains("isn't answering")));
+    assert_ne!(total, "0", "the number is not changed");
+}
+
+#[test]
+fn a_drive_that_cannot_be_checked_is_said_on_home_in_the_careful_words() {
+    let (total_note, _, total) =
+        drive_note_after_storage_finding(archivefs_core::catalogue_health::FolderState::Uncertain);
+    let said = total_note.expect("the Total tile explains it");
+    assert!(said.contains("on a drive that isn't answering"), "{said}");
+    assert!(!said.contains("waiting for a drive"), "{said}");
+    assert_ne!(total, "0");
+}
+
 /// Games on a drive that is not connected: the tiles say so instead of a bare
 /// 0 or an unexplained total; nothing away is as before; while storage is
 /// still being looked at nothing is claimed.

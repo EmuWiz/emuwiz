@@ -211,12 +211,12 @@ pub(super) fn drive_wording(
     away_matched: usize,
     verified: usize,
     checking: bool,
+    note: Option<String>,
 ) -> (Option<&'static str>, Option<String>) {
-    if checking || away == 0 {
+    if checking || note.is_none() {
         return (None, None);
     }
-    let note = format!("{} waiting for a drive", grouped(away));
-    if verified == 0 && away_matched > 0 {
+    if verified == 0 && away_matched > 0 && away > 0 {
         // Games that had a saved match cannot be proven while their drive is
         // away: said, never a bare 0. With no saved match among them the 0 is
         // true and shown with the note.
@@ -225,8 +225,26 @@ pub(super) fn drive_wording(
             Some(format!("for your drive ({})", grouped(away))),
         )
     } else {
-        (None, Some(note))
+        (None, note)
     }
+}
+
+/// The line under the Total and Verified tiles: games on a drive that is not
+/// connected "wait for a drive"; games on a drive that is there but does not
+/// answer (or cannot be checked) are on "a drive that isn't answering". Both
+/// can be said at once. Nothing when neither applies.
+pub(super) fn drive_note(disconnected: usize, silent: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    if disconnected > 0 {
+        parts.push(format!("{} waiting for a drive", grouped(disconnected)));
+    }
+    if silent > 0 {
+        parts.push(format!(
+            "{} on a drive that isn't answering",
+            grouped(silent)
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// 13829 as "13,829".
@@ -506,14 +524,18 @@ impl App {
         let away = self.library.verification.away;
         let away_matched = self.library.verification.away_matched;
         let checking = !self.loaded || self.library.checks_pending();
+        let note = drive_note(
+            self.library.verification.disconnected,
+            self.library.verification.silent,
+        );
         let (verified_text, verified_note) = drive_wording(
             away,
             away_matched,
             self.library.verification.verified,
             checking,
+            note.clone(),
         );
-        let total_note =
-            (!checking && away > 0).then(|| format!("{} waiting for a drive", grouped(away)));
+        let total_note = if checking { None } else { note };
         vec![
             Figure {
                 label: "Total Games",
