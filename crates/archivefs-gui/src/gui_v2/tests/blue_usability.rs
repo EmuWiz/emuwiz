@@ -578,8 +578,28 @@ fn an_old_number_of_catalogues_is_neither_shown_nor_pressed() {
         assert!(std::time::Instant::now() < deadline, "no button");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    app.auto_identify.count_is_old_for_test();
-    // Already in the next picture.
+    // Only the library was loaded again: the last number stays, as such, and
+    // its button waits.
+    app.auto_identify.count_is_old_for_test(false);
+    let output = frame(&context, &mut app, DAT_WINDOW);
+    let page = text(&output);
+    let mut old = page.iter();
+    assert!(
+        old.any(|one| one.contains("3 catalogues for games")),
+        "{page:#?}"
+    );
+    let marked = |one: &String| one.contains("(updating\u{2026})") || one.contains("(last known)");
+    assert!(page.iter().any(marked), "{page:#?}");
+    let button = seen(&output, "Use all 3").expect("the button stays");
+    click(&context, &mut app, DAT_WINDOW, button.center());
+    let output = settled(&context, &mut app);
+    assert!(
+        seen(&output, "Use all 3").is_some(),
+        "nothing was pressed: {:#?}",
+        text(&output)
+    );
+    // Other catalogues: already in the next picture.
+    app.auto_identify.count_is_old_for_test(true);
     let output = frame(&context, &mut app, DAT_WINDOW);
     let page = text(&output);
     let mut old = page.iter();

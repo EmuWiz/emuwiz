@@ -42,10 +42,14 @@ pub struct StatusFacts {
     pub games_wait_for_game: bool,
     /// `games` was counted before EmuWiz was started this time.
     pub games_last_known: bool,
-    /// The catalogues changed after `systems_without_catalogue` was counted, or
-    /// it is from before this start: which of them the games wait for is not
-    /// known now, and a number made of both would be wrong.
+    /// The catalogues changed after `systems_without_catalogue` was counted:
+    /// which of them the games wait for is not known now, and a number made of
+    /// both would be wrong.
     pub lists_outdated: bool,
+    /// The library was loaded again after that count, or the count is from
+    /// before this start: the last number is shown as such, and no button
+    /// acts on it until it is counted again.
+    pub lists_last_known: bool,
     /// Counting them failed, so "counting" would be wrong as well.
     pub catalogues_unreadable: bool,
     pub games_unreadable: bool,
@@ -661,6 +665,8 @@ pub struct WorkflowStatus {
     pub games_last_known: bool,
     /// See [`StatusFacts::lists_outdated`].
     pub lists_outdated: bool,
+    /// See [`StatusFacts::lists_last_known`].
+    pub lists_last_known: bool,
     pub catalogues_unreadable: bool,
     pub games_unreadable: bool,
     pub systems_without_catalogue: Vec<SystemWithoutCatalogue>,
@@ -737,6 +743,7 @@ impl WorkflowStatus {
             games_wait_for_game: facts.games_wait_for_game,
             games_last_known: facts.games_last_known,
             lists_outdated: facts.lists_outdated,
+            lists_last_known: facts.lists_last_known,
             catalogues_unreadable: facts.catalogues_unreadable,
             games_unreadable: facts.games_unreadable,
             systems_without_catalogue: facts.systems_without_catalogue,
@@ -1188,6 +1195,13 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
     } else {
         ""
     };
+    // The same for what depends on which systems the games wait for.
+    let lists_updating = match (facts.lists_last_known, facts.games_updating) {
+        (false, _) => "",
+        (true, true) => " (updating\u{2026})",
+        // Paused, or a game is running: nothing is on its way.
+        (true, false) => " (last known)",
+    };
     let mut add = |needed: bool, sentence: String, step: Step| {
         needs.push(Need {
             sentence,
@@ -1347,10 +1361,12 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             add(
                 false,
                 if certain.len() == 1 {
-                    "1 catalogue names a system whose games wait for one, but is not set to it. Until then no game is checked with it.".into()
+                    format!(
+                        "1 catalogue names a system whose games wait for one, but is not set to it{lists_updating}. Until then no game is checked with it."
+                    )
                 } else {
                     format!(
-                        "{} catalogues name systems whose games wait for one, but are not set to them. Until then no game is checked with them.",
+                        "{} catalogues name systems whose games wait for one, but are not set to them{lists_updating}. Until then no game is checked with them.",
                         number(certain.len())
                     )
                 },
@@ -1377,7 +1393,7 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             add(
                 false,
                 format!(
-                    "{} not in use yet. {}",
+                    "{} not in use yet{lists_updating}. {}",
                     counted(
                         choices.len(),
                         "catalogue for games you have is",
@@ -1458,11 +1474,11 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             [] => None,
             _ if facts.lists_outdated => None,
             [one] => Some(format!(
-                "\u{201c}{}\u{201d} is for {} games you have, but it is switched off.",
+                "\u{201c}{}\u{201d} is for {} games you have, but it is switched off{lists_updating}.",
                 one.name, one.system
             )),
             many => Some(format!(
-                "{} are for games you have, but they are switched off.",
+                "{} are for games you have, but they are switched off{lists_updating}.",
                 counted(many.len(), "catalogue", "catalogues")
             )),
         };
@@ -1502,7 +1518,7 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             add(
                 false,
                 format!(
-                    "{} not needed for your library: none of your games waits for {}.",
+                    "{} not needed for your library: none of your games waits for {}{lists_updating}.",
                     counted(unused, "catalogue is", "catalogues are"),
                     if unused == 1 { "it" } else { "one of them" }
                 ),
@@ -1880,7 +1896,18 @@ mod tests {
         let status = WorkflowStatus::new(facts.clone());
         assert!(has(&status, "when identification goes on."));
 
+        // Only the library was loaded again: the last number stays, as such.
         facts.lists_outdated = false;
+        facts.lists_last_known = true;
+        let status = WorkflowStatus::new(facts.clone());
+        assert!(has(&status, "2 catalogues for games you have"));
+        assert!(has(&status, "not in use yet (last known)."));
+        facts.games_updating = true;
+        let status = WorkflowStatus::new(facts.clone());
+        assert!(has(&status, "not in use yet (updating\u{2026})."));
+
+        facts.games_updating = false;
+        facts.lists_last_known = false;
         let status = WorkflowStatus::new(facts);
         assert!(has(&status, "2 catalogues for games you have"));
         assert!(!has(&status, "updating"));

@@ -920,11 +920,14 @@ fn a_count_begun_before_the_catalogues_changed_does_not_settle_them() {
         }
     };
     let mut state = State::default();
-    assert!(state.status_part().lists_outdated, "nothing is counted yet");
+    let part = state.status_part();
+    assert!(part.lists_last_known, "nothing is counted yet");
+    assert!(!part.lists_outdated, "the catalogues are the same");
     state.note_lists(Some(1));
     state.start_counts(|_| Ok(CollectionCounts::default()));
     arrives(&mut state);
     assert!(!state.status_part().lists_outdated);
+    assert!(!state.status_part().lists_last_known);
     // The same catalogues, or a page that has not counted them: no change.
     state.note_lists(None);
     state.note_lists(Some(1));
@@ -948,6 +951,23 @@ fn a_count_begun_before_the_catalogues_changed_does_not_settle_them() {
     state.start_counts(|_| Ok(CollectionCounts::default()));
     arrives(&mut state);
     assert!(!state.status_part().lists_outdated);
+
+    // The library is loaded again, with the same catalogues.
+    let frame = |loading| Frame {
+        ready: true,
+        loading,
+        others_busy: false,
+        gaming: false,
+    };
+    let now = Instant::now();
+    for loading in [false, true, false] {
+        state.note_library(now, frame(loading));
+    }
+    let part = state.status_part();
+    assert!(part.lists_last_known && !part.lists_outdated);
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    arrives(&mut state);
+    assert!(!state.status_part().lists_last_known);
 }
 
 /// Counting and planning both look at every game: at a start only the count

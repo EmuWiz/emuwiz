@@ -217,12 +217,14 @@ pub(super) struct State {
     counts_stale: bool,
     /// Which catalogues are without a system, as the catalogue page last said.
     lists_seen: Option<u64>,
-    /// How often the catalogues or the library changed.
+    /// How often the catalogues changed, and how often something else loaded
+    /// the library again.
     lists_changed: u64,
-    /// `lists_changed` when the running count began, and when the one that is
-    /// shown did. `None` before the first count of this run.
-    counting_lists: u64,
-    lists_counted: Option<u64>,
+    library_loaded: u64,
+    /// Both when the running count began, and when the one that is shown did.
+    /// `None` before the first count of this run.
+    counting_lists: (u64, u64),
+    lists_counted: Option<(u64, u64)>,
     /// Tests of the window set a count without making one.
     #[cfg(test)]
     counted_for_test: bool,
@@ -277,7 +279,8 @@ impl Default for State {
             counts_stale: true,
             lists_seen: None,
             lists_changed: 0,
-            counting_lists: 0,
+            library_loaded: 0,
+            counting_lists: (0, 0),
             lists_counted: None,
             #[cfg(test)]
             counted_for_test: false,
@@ -369,7 +372,7 @@ impl State {
             // A scan, a catalogue change or another page reloaded the library.
             self.counts_stale = true;
             if !std::mem::take(&mut self.own_reload) {
-                self.lists_changed += 1;
+                self.library_loaded += 1;
                 self.forget_plans();
                 self.ask(now + FIRST_DELAY);
             }
@@ -601,13 +604,26 @@ impl State {
         }
     }
 
-    /// The count shown was not made with the catalogues as they are now.
+    /// The catalogues changed after the count that is shown began. One from
+    /// before this start counts as made with the catalogues as they were then.
     fn lists_outdated(&self) -> bool {
         #[cfg(test)]
         if self.counted_for_test {
             return false;
         }
-        !self.nothing_scanned && self.lists_counted != Some(self.lists_changed)
+        let counted = self.lists_counted.map_or(0, |(lists, _)| lists);
+        !self.nothing_scanned && counted != self.lists_changed
+    }
+
+    /// The catalogues are the same, but the library was loaded again after
+    /// that count, or it is from before this start.
+    fn lists_last_known(&self) -> bool {
+        #[cfg(test)]
+        if self.counted_for_test {
+            return false;
+        }
+        let library = self.lists_counted.map(|(_, library)| library);
+        !self.nothing_scanned && !self.lists_outdated() && library != Some(self.library_loaded)
     }
 
     pub(super) fn counts_wanted(&self, frame: Frame) -> bool {
@@ -633,7 +649,7 @@ impl State {
         self.counts_cancel = Some(cancel.clone());
         self.counts_receiver = Some(receiver);
         self.counts_stale = false;
-        self.counting_lists = self.lists_changed;
+        self.counting_lists = (self.lists_changed, self.library_loaded);
         let progress = Arc::new(AtomicU64::new(0));
         self.counts_progress = progress.clone();
         self.counts_moved = None;
@@ -691,7 +707,8 @@ impl State {
                 self.by_system = Some(Arc::new(own_lists_only.collect()));
                 // An update of the catalogues arrived meanwhile: nobody has to ask.
                 self.counts_stale |= counts.catalogues_changed;
-                self.lists_counted = (!counts.catalogues_changed).then_some(self.counting_lists);
+                self.lists_changed += u64::from(counts.catalogues_changed);
+                self.lists_counted = Some(self.counting_lists);
                 // A library that can be counted has been scanned.
                 self.nothing_scanned = false;
                 self.counts = Some(counts);
@@ -806,6 +823,7 @@ impl State {
             waits_for_game,
             last_known: self.counts.is_none() && last.is_some() && !self.nothing_scanned,
             lists_outdated: self.lists_outdated(),
+            lists_last_known: self.lists_last_known(),
             change: last.as_ref().and_then(|last| last.change),
             systems_without_catalogue: last
                 .map(|last| last.systems_without_catalogue)
@@ -816,11 +834,13 @@ impl State {
         }
     }
 
-    /// The count set for a test is an old one from now on.
+    /// The count set for a test is an old one from now on: of other
+    /// catalogues, or only of the library before it was loaded again.
     #[cfg(test)]
-    pub(super) fn count_is_old_for_test(&mut self) {
+    pub(super) fn count_is_old_for_test(&mut self, other_catalogues: bool) {
         self.counted_for_test = false;
-        self.lists_counted = None;
+        self.lists_changed += u64::from(other_catalogues);
+        self.library_loaded += 1;
     }
 
     #[cfg(test)]
@@ -832,6 +852,7 @@ impl State {
             ..Default::default()
         };
         self.counted_for_test = true;
+        self.lists_counted = Some((self.lists_changed, self.library_loaded));
         self.status_counts = Some(LastCount {
             systems_without_catalogue: systems.iter().map(waits).collect(),
             ..Default::default()

@@ -32,6 +32,8 @@ pub(crate) struct Identification {
     pub(crate) last_known: bool,
     /// The catalogues changed since `systems_without_catalogue` was counted.
     pub(crate) lists_outdated: bool,
+    /// The library was loaded again since then, or that was before this start.
+    pub(crate) lists_last_known: bool,
     pub(crate) systems_without_catalogue: Vec<SystemWithoutCatalogue>,
     /// The parts of each system in the count of this run, once made. Without
     /// the systems that a list EmuWiz keeps up to date is used for.
@@ -376,13 +378,21 @@ fn show_need(
             } else {
                 step.label()
             };
-            let can = !((state.unsaved || state.counting)
-                && matches!(step, Step::UseForNamedSystems { .. }));
+            let old_number = status.lists_last_known
+                && matches!(
+                    step,
+                    Step::UseForNamedSystems { .. }
+                        | Step::SetSystems { .. }
+                        | Step::SwitchOn { .. }
+                );
+            let can = !(old_number
+                || (state.unsaved || state.counting)
+                    && matches!(step, Step::UseForNamedSystems { .. }));
             let clicked = widgets::action_button(ui, label, style, can)
                 .on_disabled_hover_text(if state.unsaved {
                     "Save or discard the other changes first."
                 } else {
-                    "EmuWiz is counting your catalogues again."
+                    "Possible as soon as EmuWiz has counted your games again."
                 })
                 .clicked();
             match step {

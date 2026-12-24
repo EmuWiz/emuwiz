@@ -468,6 +468,7 @@ impl DatSourcesPageState {
             games_wait_for_game: identification.waits_for_game,
             games_last_known: identification.last_known,
             lists_outdated: identification.lists_outdated,
+            lists_last_known: identification.lists_last_known,
             catalogues_unreadable: self.load_error.is_some(),
             games_unreadable: identification.unreadable,
             systems_without_catalogue: identification.systems_without_catalogue,
