@@ -63,6 +63,13 @@ struct Record {
     /// next one finishes the folders it had begun.
     #[serde(default)]
     unfinished: bool,
+    /// Folders the last automatic confirmation skipped because their drive
+    /// was away, and the version it saw: while the version is the same and
+    /// they are still away, opening the app costs one small query.
+    #[serde(default)]
+    away: Vec<PathBuf>,
+    #[serde(default)]
+    away_for: String,
 }
 
 fn record_path(database_path: &Path) -> PathBuf {
@@ -91,7 +98,42 @@ pub fn table_version() -> String {
 
 /// The record, or nothing yet. A record that exists but cannot be read is an
 /// error: nothing is done then, never started again from empty.
+/// The steps a look wrote since the record was last saved: one line per step
+/// (a list of items), appended, so a look of many games does not rewrite the
+/// whole record 600 times. Undo and the next load read them all.
+fn steps_path(path: &Path) -> PathBuf {
+    path.with_extension("steps")
+}
+
+fn append_step(path: &Path, items: &[Item]) -> crate::Result<()> {
+    use std::io::Write;
+    let line = serde_json::to_string(items)
+        .map_err(|error| crate::ArchiveFsError::Database(error.to_string()))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(steps_path(path))
+        .map_err(|error| crate::ArchiveFsError::Database(error.to_string()))?;
+    writeln!(file, "{line}").map_err(|error| crate::ArchiveFsError::Database(error.to_string()))?;
+    file.sync_data()
+        .map_err(|error| crate::ArchiveFsError::Database(error.to_string()))
+}
+
 fn load(path: &Path) -> crate::Result<Record> {
+    let mut record = load_file(path)?;
+    if let Ok(text) = std::fs::read_to_string(steps_path(path)) {
+        for line in text.lines() {
+            // A last line cut off by a crash is skipped: its step was only
+            // planned and the library never followed.
+            if let Ok(items) = serde_json::from_str::<Vec<Item>>(line) {
+                record.last.items.extend(items);
+            }
+        }
+    }
+    Ok(record)
+}
+
+fn load_file(path: &Path) -> crate::Result<Record> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|error| {
             crate::ArchiveFsError::Database(format!(
@@ -134,7 +176,14 @@ fn above_names_another(folder: &Path, platform: &str) -> bool {
 fn save(path: &Path, record: &Record) -> crate::Result<()> {
     let text = serde_json::to_string(record)
         .map_err(|error| crate::ArchiveFsError::Database(error.to_string()))?;
-    crate::atomic_write_text(path, &text)
+    crate::atomic_write_text(path, &text)?;
+    // The steps are in the record now.
+    match std::fs::remove_file(steps_path(path)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(crate::ArchiveFsError::Database(error.to_string()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// What a look found.
@@ -268,6 +317,7 @@ pub fn look_again_stoppable(
         set: 0,
         replaced_guess: 0,
     };
+    let mut pending: Vec<Item> = Vec::new();
     for (index, step) in names.chunks(WRITE_BATCH).enumerate() {
         if stop() {
             // What was set is in the record; the table stays as it was, so
@@ -283,17 +333,17 @@ pub fn look_again_stoppable(
         // have the planned system from this source now. The one Undo takes
         // back everything set since the last Undo, so earlier runs are added
         // to, never replaced.
-        let planned = database.plan_from_folder_names(step)?;
-        record.last.items.extend(
-            planned
-                .into_iter()
-                .map(|(archive_id, platform, before)| Item {
-                    archive_id,
-                    platform,
-                    before,
-                }),
-        );
-        save(&path, &record)?;
+        let planned: Vec<Item> = database
+            .plan_from_folder_names(step)?
+            .into_iter()
+            .map(|(archive_id, platform, before)| Item {
+                archive_id,
+                platform,
+                before,
+            })
+            .collect();
+        append_step(&path, &planned)?;
+        pending.extend(planned);
         let done = database.set_from_folder_names(step)?;
         looked.set += done.len();
         looked.replaced_guess += done
@@ -301,6 +351,7 @@ pub fn look_again_stoppable(
             .filter(|(_, _, before)| before.is_some())
             .count();
     }
+    record.last.items.extend(pending);
     record.table = version;
     save(&path, &record)?;
     Ok(Some(looked))
@@ -376,11 +427,25 @@ pub fn confirm_named_stoppable(
     if record.confirmed_for == version {
         return Ok(None);
     }
+    // Nothing changed but folders whose drive was away: one small look at
+    // those drives instead of reading every folder again.
+    if !record.away.is_empty()
+        && record.away_for == version
+        && record.away.iter().all(|folder| {
+            !matches!(
+                folders::reach(&crate::source_availability::SourceProber::live(), folder),
+                folders::Reach::Reachable
+            )
+        })
+    {
+        return Ok(None);
+    }
     let mut wanted: Vec<(PathBuf, String)> = Vec::new();
     let mut left_out: Vec<PathBuf> = Vec::new();
     // A folder that was only skipped because its drive is away is looked at
     // again; the record is not marked done then.
     let mut away = false;
+    let mut skipped_away: Vec<PathBuf> = Vec::new();
     for candidate in folders::preview(database, store)? {
         let named_by_itself = candidate
             .folder
@@ -402,6 +467,7 @@ pub fn confirm_named_stoppable(
         }
         if !candidate.reachable() {
             away = true;
+            skipped_away.push(candidate.folder);
             continue;
         }
         if !can_keep_a_rule_for(&candidate.folder) {
@@ -412,6 +478,10 @@ pub fn confirm_named_stoppable(
     }
     if !away {
         record.confirmed_for.clone_from(&version);
+        record.away.clear();
+    } else {
+        record.away = skipped_away.clone();
+        record.away_for.clone_from(&version);
     }
     // Folders EmuWiz cannot keep a rule for are named, even when they are the
     // only ones: never forgotten silently.

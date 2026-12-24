@@ -833,3 +833,33 @@ fn undo_takes_a_game_changed_twice_back_to_its_first_state() {
     assert_eq!((undone.back, undone.left), (1, 0));
     assert_eq!(lib.system_of("apple-iigs/Game.iso"), None);
 }
+
+#[test]
+fn steps_are_appended_not_rewritten_and_undo_reads_them_all() {
+    let mut lib = Lib::new();
+    let games = crate::database::confirmed_folders::WRITE_BATCH * 2 + 5;
+    for index in 0..games {
+        lib.game(&format!("amiga/Game{index}.iso"), None);
+    }
+    let asked = std::cell::Cell::new(0);
+    look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| {
+        asked.set(asked.get() + 1);
+        asked.get() > 2
+    })
+    .unwrap();
+    // Two steps are in the journal, the record file itself was not rewritten.
+    let journal = steps_path(&record_path(&lib.db_path));
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap().lines().count(),
+        2
+    );
+    assert!(!record_path(&lib.db_path).exists());
+    assert_eq!(
+        undoable(&lib.db, &lib.db_path),
+        crate::database::confirmed_folders::WRITE_BATCH * 2
+    );
+    // Finishing merges them into the record and removes the journal.
+    look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| false).unwrap();
+    assert!(!journal.exists());
+    assert_eq!(undoable(&lib.db, &lib.db_path), games);
+}
