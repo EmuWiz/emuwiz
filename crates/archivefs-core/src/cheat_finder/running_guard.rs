@@ -71,6 +71,16 @@ pub fn retroarch_on_own_settings(
     real_settings: &Path,
     launch_roots: &[PathBuf],
 ) -> Result<(), String> {
+    retroarch_on_own_settings_until(ask_until(), real_settings, launch_roots)
+}
+
+/// [`retroarch_on_own_settings`], asking again no longer than until `until`
+/// while another check is reading the process list.
+pub(crate) fn retroarch_on_own_settings_until(
+    until: std::time::Instant,
+    real_settings: &Path,
+    launch_roots: &[PathBuf],
+) -> Result<(), String> {
     #[cfg(test)]
     if PRETEND_OPEN
         .lock()
@@ -78,12 +88,12 @@ pub fn retroarch_on_own_settings(
     {
         return Err(OWN_SETTINGS_IN_USE.into());
     }
-    own_settings_in(Path::new("/proc"), real_settings, launch_roots)
+    own_settings_in(until, &process_list(real_settings), launch_roots)
 }
 
 pub(crate) fn own_settings_in(
+    until: std::time::Instant,
     proc_root: &Path,
-    _real_settings: &Path,
     launch_roots: &[PathBuf],
 ) -> Result<(), String> {
     use crate::save_snapshots::tree_restore::safety::EmulatorQuiescence;
@@ -98,7 +108,7 @@ pub(crate) fn own_settings_in(
     // The running check: on its own worker with a time limit, and a process
     // that cannot be read counts as possibly using the settings. Only a
     // proven `Closed` lets a write go ahead.
-    let check = ask_again(ask_until(), || {
+    let check = ask_again(until, || {
         ProcScanQuiescence::with_root(root.clone()).running_check("RetroArch", &on_a_copy)
     });
     match check.state {
@@ -150,15 +160,34 @@ pub(crate) fn launch_retroarch_running_until(
     program: Option<&Path>,
     launched_at: Option<LaunchMoment>,
 ) -> crate::memory_card_inventory::restore_guard::RunningCheck {
-    #[cfg(test)]
-    let list = TEST_PROCESS_LIST.with_borrow(Clone::clone);
-    #[cfg(not(test))]
-    let list: Option<std::path::PathBuf> = None;
-    let list = list.unwrap_or_else(|| "/proc".into());
+    let list = process_list(workspace);
     ask_again(until, || {
         launch_retroarch_running_in(&list, workspace, program, launched_at)
     })
 }
+
+/// The process list a question about `path` reads (tests can give their own).
+fn process_list(path: &Path) -> PathBuf {
+    #[cfg(test)]
+    {
+        let lists = TEST_PROCESS_LISTS.lock().unwrap_or_else(|p| p.into_inner());
+        let named = lists.iter().find(|(asked, _)| asked == path);
+        if let Some(list) = named
+            .map(|(_, list)| list.clone())
+            .or_else(|| TEST_PROCESS_LIST.with_borrow(Clone::clone))
+        {
+            return list;
+        }
+    }
+    let _ = path;
+    "/proc".into()
+}
+
+/// Tests: the process list read for a question about one settings file or
+/// launch folder, from whichever thread it is asked.
+#[cfg(test)]
+pub(crate) static TEST_PROCESS_LISTS: std::sync::Mutex<Vec<(PathBuf, PathBuf)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Until when a check that starts now asks again: a scan of the process
 /// list takes a fraction of a second unless a program is stuck.

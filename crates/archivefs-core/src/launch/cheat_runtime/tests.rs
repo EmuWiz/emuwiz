@@ -2664,7 +2664,7 @@ fn an_abandoned_launchs_files_are_kept_although_another_check_was_running() {
 /// running at that moment; while no answer comes, nothing says "closed".
 #[test]
 fn whether_the_players_settings_are_free_is_asked_again_while_another_check_runs() {
-    use crate::cheat_finder::running_guard::own_settings_in;
+    use crate::cheat_finder::running_guard::{ask_until, own_settings_in};
     use crate::memory_card_inventory::restore_guard::scan_in_progress;
     let td = tempfile::TempDir::new().unwrap();
     let list = td.path().join("processes");
@@ -2674,10 +2674,10 @@ fn whether_the_players_settings_are_free_is_asked_again_while_another_check_runs
         std::thread::sleep(std::time::Duration::from_millis(200));
         drop(other);
     });
-    assert_eq!(own_settings_in(&list, Path::new("/unused"), &[]), Ok(()));
+    assert_eq!(own_settings_in(ask_until(), &list, &[]), Ok(()));
     ends.join().unwrap();
     let _other = scan_in_progress(&list);
-    assert!(own_settings_in(&list, Path::new("/unused"), &[]).is_err());
+    assert!(own_settings_in(ask_until(), &list, &[]).is_err());
 }
 
 /// EmuWiz stopped after a copy finished but before the temporary folder was
