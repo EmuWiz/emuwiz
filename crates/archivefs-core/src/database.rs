@@ -108,6 +108,10 @@ pub use discovery_import::{
     DiscoveryImportUndoPreview, DiscoveryImportUndoResult,
 };
 mod catalogue_health;
+mod checks_follow_drive;
+#[cfg(test)]
+#[path = "database/checks_follow_drive_tests.rs"]
+mod checks_follow_drive_tests;
 mod nested_scan;
 pub use installed_games::{
     INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
@@ -4965,6 +4969,16 @@ pub const SOURCE_PLATFORM_ASSIGNMENT_SOURCE: &str = "source_assignment";
 /// A system the person confirmed for every game in one folder
 /// ([`crate::confirmed_folders`]): their choice, never identity.
 pub const CONFIRMED_FOLDER_SOURCE: &str = "confirmed_folder";
+/// A folder whose own name is the system's, confirmed by EmuWiz itself, not by
+/// the person. It lets shared-format files start like a confirmed folder, but
+/// it is a hint from a name: it never vouches for a disc's identity.
+pub const FOLDER_NAME_AUTO_SOURCE: &str = "folder_name_auto";
+
+/// Whether a system came from a confirmed folder, by the person or by name.
+#[must_use]
+pub fn is_folder_confirmation(source: &str) -> bool {
+    source == CONFIRMED_FOLDER_SOURCE || source == FOLDER_NAME_AUTO_SOURCE
+}
 /// Automatic platform identity established by a usable, canonically mapped
 /// RomM record.
 pub const ROMM_PLATFORM_SOURCE: &str = "romm";
@@ -5008,14 +5022,18 @@ pub const ARCHIVE_MEMBER_PLATFORM_SOURCE: &str = "archive_member_structure";
 fn provenance_priority(source: &str) -> u8 {
     match source {
         "folder_alias" => 0,
-        CUSTOM_FOLDER_ALIAS_SOURCE => 2,
-        ARCHIVE_MEMBER_PLATFORM_SOURCE => 2,
-        SOURCE_PLATFORM_ASSIGNMENT_SOURCE => 3,
-        CONFIRMED_FOLDER_SOURCE => 4,
-        "header_identity" => 5,
-        ROMM_PLATFORM_SOURCE => 6,
-        VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => 7,
-        MANUAL_PLATFORM_SOURCE => 8,
+        // The automatic folder-name confirmation sits above the generic
+        // guesses and below every setting a person made (their own folder
+        // name, a source's system, a confirmed folder, a choice per game).
+        FOLDER_NAME_AUTO_SOURCE => 2,
+        CUSTOM_FOLDER_ALIAS_SOURCE => 3,
+        ARCHIVE_MEMBER_PLATFORM_SOURCE => 3,
+        SOURCE_PLATFORM_ASSIGNMENT_SOURCE => 4,
+        CONFIRMED_FOLDER_SOURCE => 5,
+        "header_identity" => 6,
+        ROMM_PLATFORM_SOURCE => 7,
+        VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => 8,
+        MANUAL_PLATFORM_SOURCE => 9,
         _ => 1,
     }
 }
@@ -5372,7 +5390,23 @@ pub enum LibraryDatState {
     Verified,
     Probable,
     Ambiguous,
+    /// The catalogue knows this exact file, but only as a bad dump (see
+    /// [`crate::dat::title_choice::KNOWN_BAD_DUMP`]). Never verified; counted
+    /// like an unsettled result wherever that matters.
+    KnownBadDump,
     NoMatch,
+}
+
+impl LibraryDatState {
+    /// The one short word for the state of a result that is not verified, for
+    /// the states with a name of their own.
+    #[must_use]
+    pub fn short_label(self) -> Option<&'static str> {
+        match self {
+            Self::KnownBadDump => Some(crate::dat::title_choice::KNOWN_BAD_DUMP),
+            _ => None,
+        }
+    }
 }
 
 /// The saved DAT rows a review looks at, from one pass over the table:
@@ -5676,6 +5710,7 @@ impl PlatformProvenanceClass {
     pub fn of(source: &str) -> Self {
         match source {
             "folder_alias"
+            | FOLDER_NAME_AUTO_SOURCE
             | "registry_detector"
             | "heuristic-path-detector"
             | ARCHIVE_MEMBER_PLATFORM_SOURCE
@@ -5778,6 +5813,7 @@ pub fn platform_source_words(source: &str) -> &'static str {
         VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => "a verified DAT match",
         "header_identity" => "from the game's header",
         "folder_alias" => "from its folder",
+        FOLDER_NAME_AUTO_SOURCE => "from the folder's name",
         _ => "found by EmuWiz",
     }
 }
@@ -9789,13 +9825,28 @@ impl Database {
                 continue;
             }
             let negative_applies = applicable
-                .get(&(source, platform))
+                .get(&(source.clone(), platform))
                 .copied()
                 .unwrap_or(false);
             let state = match state.as_str() {
                 "verified_single_match" => LibraryDatState::Verified,
                 "probable" => LibraryDatState::Probable,
-                "ambiguous_multiple_candidates" | "conflicting" => LibraryDatState::Ambiguous,
+                "ambiguous_multiple_candidates" => LibraryDatState::Ambiguous,
+                "conflicting" => {
+                    let bad_dump = library_dat_identity_for_item_conn(&self.connection, archive_id, &source)?
+                        .is_some_and(|saved| {
+                            matches!(
+                                &saved.verification_state,
+                                crate::dat::library_identity_summary::DatVerificationState::Conflicting { detail }
+                                    if crate::dat::title_choice::is_known_bad_dump(detail)
+                            )
+                        });
+                    if bad_dump {
+                        LibraryDatState::KnownBadDump
+                    } else {
+                        LibraryDatState::Ambiguous
+                    }
+                }
                 // `no_usable_evidence` had no hash to compare: not a "no match".
                 "no_match" if negative_applies => LibraryDatState::NoMatch,
                 _ => continue,
@@ -26320,6 +26371,41 @@ echo "$out"
                 database
                     .undo_library_dat_title_choice(id, "no-intro-nes")
                     .is_err()
+            );
+        }
+
+        #[test]
+        fn a_known_bad_dump_is_its_own_library_state_and_other_disagreements_are_not() {
+            let (_root, mut database) = open("known-bad-dump-state");
+            let bad = seed_archive(&database, "Bad.gba");
+            let other = seed_archive(&database, "Other.gba");
+            for (id, detail) in [
+                (
+                    bad,
+                    format!(
+                        "matched only records {} (baddump)",
+                        crate::dat::audit::UNVERIFIABLE_MARK
+                    ),
+                ),
+                (other, "sizes differ".to_string()),
+            ] {
+                let mut row = verified(
+                    "no-intro-gba",
+                    DatEcosystem::NoIntro,
+                    Some("20240501"),
+                    "Game (Europe)",
+                    DatAuditCompleteness::Exhaustive,
+                );
+                row.verification_state = DatVerificationState::Conflicting { detail };
+                row.canonical = DatCanonicalIdentity::default();
+                database.persist_library_dat_identity(id, &row).unwrap();
+            }
+            let states = database.library_dat_states().unwrap();
+            assert_eq!(states.get(&bad), Some(&LibraryDatState::KnownBadDump));
+            assert_eq!(states.get(&other), Some(&LibraryDatState::Ambiguous));
+            assert_eq!(
+                LibraryDatState::KnownBadDump.short_label(),
+                Some("Known bad dump")
             );
         }
 

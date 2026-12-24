@@ -102,7 +102,7 @@ otherwise abbreviated.
 ### Case 3 - DuckStation / PSX (candidate only, not launched)
 
 - Installation form: AppImage, exact path
-  `/home/davedap/Applications/DuckStation/DuckStation.AppImage`.
+  `/home/user/Applications/DuckStation/DuckStation.AppImage`.
 - Status: "Needs setup" (not yet eligible/checked this session).
 - Not launched: EmuWiz correctly did not present this as ready, so per the
   task's own fail-closed instruction it was left unlaunched.
@@ -126,13 +126,13 @@ guessed, never reconstructed):
 **Case 1 (RetroArch, GBA):**
 ```
 /usr/games/retroarch -L /usr/lib/x86_64-linux-gnu/libretro/mgba_libretro.so \
-  "/mnt/usbdrive/games/gba/Crash Bandicoot - The Huge Adventure (NA).gba"
+  "/media/games/gba/Crash Bandicoot - The Huge Adventure (NA).gba"
 ```
 
 **Case 2 (RetroArch, PSX):**
 ```
 /usr/games/retroarch -L /usr/lib/x86_64-linux-gnu/libretro/mednafen_psx_libretro.so \
-  "/mnt/usbdrive/games/psx/007 Racing (NA).chd"
+  "/media/games/psx/007 Racing (NA).chd"
 ```
 
 Verified for both:

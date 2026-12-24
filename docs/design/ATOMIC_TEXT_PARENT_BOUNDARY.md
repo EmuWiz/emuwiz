@@ -16,7 +16,7 @@ it remained exactly the expected full SHA. A final actual fetch and ls-remote
 check before the local commit also matched; dedicated HEAD remained at that
 parent until committing.
 
-Worktree: `/home/davedap/emuwiz-brick1b-parent-boundary`, branch
+Worktree: `/home/user/emuwiz-brick1b-parent-boundary`, branch
 `fix/brick1b-parent-boundary`, initially clean at that SHA. Available worktree
 metadata and visible process ownership were checked before creation. No
 overlapping Brick 1B owner was found; visibility does not establish that every

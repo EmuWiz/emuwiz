@@ -4,12 +4,19 @@
 # the real library, touches RetroArch config, or performs network access.
 set -euo pipefail
 
-EXPECTED_DIR="/home/davedap/archivefs-fable"
+# The real home comes from the account, not from $HOME, which a test may repoint.
+REAL_HOME="$(getent passwd "$(id -u)" | cut -d: -f6)"
+if [[ -z "$REAL_HOME" || "$REAL_HOME" != /* ]]; then
+    echo "Cannot find this account's real home folder; refusing to run." >&2
+    exit 2
+fi
+
+EXPECTED_DIR="${REAL_HOME}/archivefs-fable"
 EXPECTED_BRANCH="fable-archivefs-integration"
 EXPECTED_BASE_COMMIT="fd0b4b143d64d9f8d681054eb60e8b4b8a41edd6"
 PROTECTED_PATHS=(
-    "/home/davedap/archivefs"
-    "/home/davedap/archivefs-codex"
+    "${REAL_HOME}/archivefs"
+    "${REAL_HOME}/archivefs-codex"
 )
 
 pass_count=0

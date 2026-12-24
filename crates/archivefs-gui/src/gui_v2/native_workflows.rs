@@ -68,6 +68,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+/// How long the status bar keeps the line after Cancel at the save question.
+const CANCELLED_NOTE_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(super) struct NativeWorkflows {
     pub(super) app: ArchiveFsApp,
     /// Set by the readiness card's Hasheous shortcut; Game Details takes it.
@@ -173,6 +176,8 @@ pub(super) struct NativeWorkflows {
     disc_choice: Option<disc_save_choice::DiscChoice>,
     /// The game whose Play was refused because its BIOS check never answered.
     play_check_failed: Option<i64>,
+    /// The game whose Play was cancelled at the save question: nothing was started.
+    choice_cancelled: Option<(i64, std::time::Instant)>,
     /// The game whose "Use … instead" saved nothing, because the copies
     /// changed after the button was drawn.
     copies_changed: Option<i64>,
@@ -711,6 +716,14 @@ fn needs_system(
 }
 
 impl NativeWorkflows {
+    /// For half a minute after Cancel at the save question, the line the
+    /// status bar shows on whatever page the person is on.
+    pub(super) fn cancelled_note(&self) -> Option<&'static str> {
+        self.choice_cancelled
+            .filter(|(_, at)| at.elapsed() < CANCELLED_NOTE_FOR)
+            .map(|_| "Nothing was started: you cancelled at the save question. Your saves are unchanged.")
+    }
+
     /// After [`Self::note_catalogue_row`]: what this game's current verified
     /// catalogue match says its system is, when `verified` (the caller's own
     /// current answer) holds. Read for launch only; nothing is saved.
@@ -913,6 +926,7 @@ impl NativeWorkflows {
             disc_check: None,
             disc_choice: None,
             play_check_failed: None,
+            choice_cancelled: None,
             copies_changed: None,
             plain_next: false,
             play_once_for: None,
@@ -1363,6 +1377,17 @@ impl NativeWorkflows {
                     "No other RetroArch game can be started yet",
                     &self.app.launch_retroarch.busy_hint(),
                     crate::ui::components::StatusTone::Warning,
+                );
+            }
+            if self
+                .choice_cancelled
+                .is_some_and(|(game, _)| game == game_id)
+            {
+                crate::ui::components::banner(
+                    ui,
+                    "Nothing was started",
+                    "You cancelled at the save question. Your saves are unchanged. Press Play to be asked again.",
+                    crate::ui::components::StatusTone::Info,
                 );
             }
             if self.play_check_failed == Some(game_id) {
@@ -2207,6 +2232,10 @@ impl NativeWorkflows {
         // launch, as the Launch page's "Use once" does (kept in memory,
         // never saved), then the ordinary Play with all its checks.
         let play_once = action == ReadinessAction::PlayOnceInstead && self.start_play_once(game_id);
+        if action == ReadinessAction::Play || play_once {
+            // A new Play, for this or any game: "Nothing was started" no longer stands.
+            self.choice_cancelled = None;
+        }
         if action == ReadinessAction::Play && !play_was_offered {
             // Nothing is queued: the Launch page shows the checks, and Play
             // is pressed again once they pass.
@@ -2220,6 +2249,7 @@ impl NativeWorkflows {
             self.pending_on_card = false;
             self.play_asked = Some((game_id, std::time::Instant::now()));
             self.play_check_failed = None;
+            self.choice_cancelled = None;
             self.source_refused = false;
             let outcome = self.try_play(game_id);
             if outcome != PlayOutcome::Waiting {

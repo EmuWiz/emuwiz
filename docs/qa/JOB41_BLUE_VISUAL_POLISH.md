@@ -1,12 +1,12 @@
 # Job 41: Blue GUI visual polish
 
 Started from fetched `origin/main` at `0f941734144412d3e2103cdafee175512cf7079f`
-in the single worktree `/home/davedap/emuwiz-job41-blue-visual`, branch
+in the single worktree `/home/user/emuwiz-job41-blue-visual`, branch
 `fix/job41-blue-visual-polish`. All Cargo builds use that worktree's registered
 `scripts/cargo-iso` target.
 
 Visual references are the October 26 Sunshine `:0` captures in
-`/home/davedap/emuwiz-qa-artifacts/blue-library-preview-20261026/`, especially
+`/home/user/emuwiz-qa-artifacts/blue-library-preview-20261026/`, especially
 `blue-library-catalogue.png` and `blue-library-selected-game.png`.
 
 ## Changes
@@ -70,4 +70,4 @@ The screenshot fixture validates presentation; existing tests retain action
 routing and launch-readiness coverage.
 
 Full local logs, baseline captures, the screenshot runner and image hashes are
-preserved under `/home/davedap/emuwiz-qa-artifacts/job41-blue-visual/`.
+preserved under `/home/user/emuwiz-qa-artifacts/job41-blue-visual/`.

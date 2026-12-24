@@ -45,6 +45,22 @@ impl CardLook {
         Self::Floppy,
     ];
 
+    /// The card an emulator keeps its memory cards on, when that emulator has
+    /// one kind only (`None` for RetroArch, which keeps cards of many consoles
+    /// and needs the file read to tell them apart).
+    pub(super) fn for_emulator(
+        emulator: archivefs_core::persistent_state_inventory::StateEmulator,
+    ) -> Option<Self> {
+        use archivefs_core::persistent_state_inventory::StateEmulator as E;
+        match emulator {
+            E::DuckStation => Some(Self::Ps1),
+            E::Pcsx2 => Some(Self::Ps2),
+            E::Flycast => Some(Self::Vmu),
+            E::Dolphin => Some(Self::GameCube),
+            _ => None,
+        }
+    }
+
     /// The look for a console named the way the Save Centre names it
     /// (`None` when there is no recognisable device for it).
     pub(super) fn for_system(name: &str) -> Option<Self> {
@@ -431,6 +447,17 @@ pub(super) fn with_label(ui: &mut egui::Ui, look: CardLook, side: f32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_emulator_with_one_kind_of_card_has_its_card_drawn() {
+        use archivefs_core::persistent_state_inventory::StateEmulator as E;
+        assert_eq!(CardLook::for_emulator(E::Pcsx2), Some(CardLook::Ps2));
+        assert_eq!(CardLook::for_emulator(E::DuckStation), Some(CardLook::Ps1));
+        assert_eq!(CardLook::for_emulator(E::Flycast), Some(CardLook::Vmu));
+        assert_eq!(CardLook::for_emulator(E::Dolphin), Some(CardLook::GameCube));
+        // RetroArch holds cards of several consoles: not guessed.
+        assert_eq!(CardLook::for_emulator(E::RetroArch), None);
+    }
+
     use super::*;
 
     #[test]

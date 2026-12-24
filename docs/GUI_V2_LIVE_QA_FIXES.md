@@ -24,7 +24,7 @@ exact platform, search and attention filters. There is no artwork requirement,
 source restriction, duplicate collapse or pagination limit in this projection.
 Virtualization limits painting, not the logical result count.
 
-All 34 assignments use `folder_alias`, source ID 22 (`/mnt/usbdrive/games`).
+All 34 assignments use `folder_alias`, source ID 22 (`/media/games`).
 32 paths are under `arcade/`; two are FBNeo sample ZIPs under `bios/fbneo/samples/`.
 The kinds are 30 direct_game_image, two sevenzip and two zip. Current on-disk
 contents can differ from the saved catalogue. No current platform rows use
@@ -32,7 +32,7 @@ MAME or FBNeo as separate IDs. The backend Arcade ID/display name is `Arcade`;
 its folder aliases are arcade, mame, fbneo, finalburnneo and fba. Those are
 folder aliases, not additional catalogue platform IDs to merge at render time.
 
-The read-only file listing of `/mnt/usbdrive/games/arcade` found 256,932 files
+The read-only file listing of `/media/games/arcade` found 256,932 files
 in 30,972 containing directories, including only two lowercase zip/7z/chd paths
 and 22 lowercase img paths. Many files are extracted chip/ROM parts, not
 independent game archives. This file count is not a verified game count.
@@ -66,7 +66,7 @@ presented as the new result. Separate platforms and real duplicate files remain.
 
 103,165 rows, 103,165 distinct absolute paths; 52 platform buckets including
 Unknown system. Source 5 (`/mnt/games/roms`) has 13,405 rows; source 22
-(`/mnt/usbdrive/games`) has 89,760. Other registered sources have no archive rows.
+(`/media/games`) has 89,760. Other registered sources have no archive rows.
 
 | Exact platform ID/display bucket | Rows |
 | --- | ---: |
@@ -174,7 +174,7 @@ has been removed; diagnostics have not been removed.
 
 ## Validation
 
-All Cargo commands used `CARGO_TARGET_DIR=/home/davedap/.cache/emuwiz-cargo-target`
+All Cargo commands used `CARGO_TARGET_DIR=/home/user/.cache/emuwiz-cargo-target`
 and `CARGO_INCREMENTAL=0`; no worktree target directory or `/dev/shm` was used.
 
 | Check | Result |
@@ -199,7 +199,7 @@ They concern the legacy 1024x600 Library layout and Converter/Disc Conversion
 naming, not these v2 fixes. The subset runs used the GUI test executable produced
 by Cargo. Logs are `/tmp/emuwiz-v2-liveqa-*.log` on the development machine.
 
-Release output: `/home/davedap/.cache/emuwiz-cargo-target/release/emuwiz` (the
+Release output: `/home/user/.cache/emuwiz-cargo-target/release/emuwiz` (the
 native GUI v2 release target; `emuwiz-gui` and `archivefs-gui` remain aliases).
 A release read-only measurement loaded 103,165 games/52 platforms in 911 ms and
 indexed 18,940 covers/5,095 screenshot groups in 2,723 ms with no artwork network

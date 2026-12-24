@@ -222,6 +222,26 @@ fn open_preview_files(app: &super::super::App) -> Vec<PathBuf> {
 }
 
 /// Both panels, shown once on the all-saves view.
+/// How many restore records need the person's attention (an unfinished or
+/// unreadable restore, or one waiting for review): restores stay paused.
+pub(in super::super) fn needing_attention(app: &super::super::App) -> usize {
+    app.saves_states
+        .card_restore
+        .panel
+        .records
+        .as_ref()
+        .map_or(0, |report| {
+            report
+                .rows
+                .iter()
+                .filter(|row| {
+                    matches!(row.kind, RecordKind::Unfinished | RecordKind::Unreadable)
+                        || (row.kind == RecordKind::NeedsReview && row.review.is_none())
+                })
+                .count()
+        })
+}
+
 pub(in super::super) fn show(ui: &mut egui::Ui, app: &mut super::super::App) {
     let Some(paths) = app.saves_states.card_restore.paths() else {
         return;
@@ -253,16 +273,7 @@ fn records_panel(
 ) {
     let busy = app.saves_states.card_restore.job.is_some();
     let state = &app.saves_states.card_restore.panel;
-    let attention = state.records.as_ref().map_or(0, |report| {
-        report
-            .rows
-            .iter()
-            .filter(|row| {
-                matches!(row.kind, RecordKind::Unfinished | RecordKind::Unreadable)
-                    || (row.kind == RecordKind::NeedsReview && row.review.is_none())
-            })
-            .count()
-    });
+    let attention = needing_attention(app);
     let title = if attention > 0 {
         format!("Memory card restore records · {attention} need attention")
     } else {
