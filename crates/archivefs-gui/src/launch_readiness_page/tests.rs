@@ -5408,10 +5408,8 @@ fn the_choice_is_used_up_only_by_a_started_play_on_every_route() {
     let input = plan_input(plan.clone());
     let by_play = |once: Option<&LaunchOnceChoice>| use_claim(&input, once);
     let by_button = |once: Option<&LaunchOnceChoice>| card_claim(&plan, &candidate, once);
-    let routes: [(
-        &str,
-        &dyn Fn(Option<&LaunchOnceChoice>) -> Option<launch_choice::UseClaim>,
-    ); 2] = [
+    type ClaimOf<'a> = &'a dyn Fn(Option<&LaunchOnceChoice>) -> Option<launch_choice::UseClaim>;
+    let routes: [(&str, ClaimOf); 2] = [
         (
             "Play (Library, Game Details, Big Picture, Gamer View)",
             &by_play,
