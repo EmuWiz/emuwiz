@@ -245,6 +245,7 @@ fn version_in_text(text: &str) -> Option<String> {
 /// missing, or the image declares no version.
 #[must_use]
 pub fn appimage_declared_version(path: &Path) -> Option<String> {
+    UNSETTLED.with(|flag| flag.set(false));
     let offset = appimage_squashfs_offset(path)?;
     let scratch = tempfile::Builder::new()
         .prefix("emuwiz-appimage-meta-")
@@ -253,6 +254,7 @@ pub fn appimage_declared_version(path: &Path) -> Option<String> {
     let root = scratch.path().join("squashfs-root");
     for pattern in ["*.desktop", "usr/share/metainfo/*", "usr/share/appdata/*"] {
         if !appimage_extract(path, offset, pattern, scratch.path()) {
+            mark_unsettled();
             continue;
         }
         let mut dirs = vec![root.clone()];
@@ -321,15 +323,37 @@ fn duckstation_binary_version(
     if !root.join("org.duckstation.DuckStation.desktop").is_file() {
         return None;
     }
+    // Not being able to look (time limit, size cap, unreadable) is "not known
+    // yet", never remembered as the final answer for the file.
     if !appimage_extract(path, offset, "usr/bin/duckstation-qt", scratch) {
+        mark_unsettled();
         return None;
     }
     let program = root.join("usr/bin/duckstation-qt");
-    let meta = fs::symlink_metadata(&program).ok()?;
+    let Ok(meta) = fs::symlink_metadata(&program) else {
+        mark_unsettled();
+        return None;
+    };
     if !meta.is_file() || meta.len() > LIMIT {
+        mark_unsettled();
         return None;
     }
-    duckstation_version_in_bytes(&fs::read(&program).ok()?)
+    let Ok(bytes) = fs::read(&program) else {
+        mark_unsettled();
+        return None;
+    };
+    duckstation_version_in_bytes(&bytes)
+}
+
+std::thread_local! {
+    /// Set while a version is being looked up when the look itself failed
+    /// (a time limit, a size cap, an unreadable file), so "no version" is not
+    /// the file's final answer.
+    static UNSETTLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn mark_unsettled() {
+    UNSETTLED.with(|flag| flag.set(true));
 }
 
 fn flatpak_for<'a>(apps: &'a [FlatpakInstallation], id: &str) -> Option<&'a FlatpakInstallation> {
@@ -733,8 +757,10 @@ fn cached_version_with(
     {
         return hit.version.clone();
     }
+    UNSETTLED.with(|flag| flag.set(false));
     let version = compute(path);
-    if let (Some((size, mtime)), Some(file)) = (stamp, cache_file) {
+    let unsettled = version.is_none() && UNSETTLED.with(std::cell::Cell::get);
+    if !unsettled && let (Some((size, mtime)), Some(file)) = (stamp, cache_file) {
         cache.entries.insert(
             key,
             CacheEntry {
@@ -1339,6 +1365,31 @@ mod tests {
             cached_version_with(Some(&cache), &image, &compute).as_deref(),
             Some("1.2.3")
         );
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn a_look_that_could_not_finish_is_not_remembered_as_no_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("X.AppImage");
+        fs::write(&image, b"one").unwrap();
+        let cache = dir.path().join("cache.json");
+        let calls = std::cell::Cell::new(0);
+        let timed_out = |_: &Path| {
+            calls.set(calls.get() + 1);
+            mark_unsettled();
+            None
+        };
+        assert_eq!(cached_version_with(Some(&cache), &image, &timed_out), None);
+        assert_eq!(cached_version_with(Some(&cache), &image, &timed_out), None);
+        assert_eq!(calls.get(), 2, "a look that failed is tried again");
+        // A finished look that found nothing IS remembered until the file changes.
+        let nothing = |_: &Path| {
+            calls.set(calls.get() + 1);
+            None
+        };
+        assert_eq!(cached_version_with(Some(&cache), &image, &nothing), None);
+        assert_eq!(cached_version_with(Some(&cache), &image, &nothing), None);
         assert_eq!(calls.get(), 3);
     }
 
