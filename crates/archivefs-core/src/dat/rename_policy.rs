@@ -65,7 +65,7 @@ pub fn name_says_7z_or_rar(name: &str) -> bool {
 /// Whether the first bytes of the file at `path` are a 7z or RAR signature.
 /// `false` when the file cannot be read: the name decides then (see
 /// [`name_policy`]).
-fn content_says_7z_or_rar(path: &Path) -> bool {
+pub(crate) fn content_says_7z_or_rar(path: &Path) -> bool {
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
