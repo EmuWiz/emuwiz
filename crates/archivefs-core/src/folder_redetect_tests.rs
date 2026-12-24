@@ -804,3 +804,32 @@ fn a_record_written_before_the_library_changes_nothing_when_the_library_never_fo
         .unwrap();
     assert_eq!(looked.set, 1);
 }
+
+#[test]
+fn undo_takes_a_game_changed_twice_back_to_its_first_state() {
+    let mut lib = Lib::new();
+    lib.game("apple-iigs/Game.iso", None);
+    let id = lib.db.all_folder_games().unwrap()[0].archive_id;
+    // Two looks: none → Apple II, then Apple II → Apple IIGS; and the second
+    // step planned twice (a crash between plan and write).
+    let first = lib
+        .db
+        .set_from_folder_names(&[(id, "Apple II".to_string())])
+        .unwrap();
+    let second = lib
+        .db
+        .set_from_folder_names(&[(id, "Apple IIGS".to_string())])
+        .unwrap();
+    let mut record = Record::default();
+    for (archive_id, platform, before) in first.into_iter().chain(second.clone()).chain(second) {
+        record.last.items.push(Item {
+            archive_id,
+            platform,
+            before,
+        });
+    }
+    save(&record_path(&lib.db_path), &record).unwrap();
+    let undone = undo_counted(&mut lib.db, &lib.db_path, &lib.store).unwrap();
+    assert_eq!((undone.back, undone.left), (1, 0));
+    assert_eq!(lib.system_of("apple-iigs/Game.iso"), None);
+}

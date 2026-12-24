@@ -189,6 +189,10 @@ impl Database {
     /// them, plus every game whose system is a folder confirmed from its name.
     /// A game is counted once, however many runs set it.
     pub fn count_folder_name_changes(&self, items: &[(i64, String)]) -> Result<usize> {
+        // A game planned twice counts once.
+        let mut items = items.to_vec();
+        items.sort();
+        items.dedup();
         let mut statement = self
             .connection
             .prepare(
@@ -197,7 +201,7 @@ impl Database {
             )
             .map_err(|error| db_error("failed to prepare the Undo count", error))?;
         let mut looked = 0;
-        for (archive_id, platform) in items {
+        for (archive_id, platform) in &items {
             if statement
                 .exists(params![archive_id, platform])
                 .map_err(|error| db_error("failed to count the Undo", error))?
@@ -273,7 +277,10 @@ impl Database {
     pub fn restore_before_folder_names(&mut self, items: &[FolderNameChange]) -> Result<usize> {
         self.write_batch(|db| {
             let mut restored = 0;
-            for (archive_id, platform, previous) in items {
+            // Last to first: a game changed twice (none → Apple II, then
+            // Apple II → Apple IIGS) ends at the very first state, and a game
+            // planned twice after a crash goes back once.
+            for (archive_id, platform, previous) in items.iter().rev() {
                 let current = db.current_platform_assignment(*archive_id)?;
                 if current.as_ref() != Some(&(platform.clone(), "folder_alias".to_string())) {
                     continue;
