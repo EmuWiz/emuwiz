@@ -44,6 +44,9 @@ pub(super) struct State {
     /// itself again does not wipe it.
     error_from_action: bool,
     last_was_load: bool,
+    /// Games without a system, counted once per library size (never on every
+    /// redraw): `(games in the library, games without a system)`.
+    without_system: Option<(usize, usize)>,
 }
 
 /// What the background job does.
@@ -368,12 +371,24 @@ impl App {
         // What comes next after a scan that found games; the buttons are here
         // so the person is never left on a result with nowhere to go.
         let mut next_step = None;
-        let without_system = self
-            .library
-            .games
-            .iter()
-            .filter(|game| game.platform == super::library::UNKNOWN_PLATFORM)
-            .count();
+        let without_system = if self.library_folders.report.is_some() {
+            let games = self.library.games.len();
+            match self.library_folders.without_system {
+                Some((counted_for, count)) if counted_for == games => count,
+                _ => {
+                    let count = self
+                        .library
+                        .games
+                        .iter()
+                        .filter(|game| game.platform == super::library::UNKNOWN_PLATFORM)
+                        .count();
+                    self.library_folders.without_system = Some((games, count));
+                    count
+                }
+            }
+        } else {
+            0
+        };
         let detect_first = detect_systems_is_main_step(self.loaded, without_system);
         if let Some((folder, report)) = &self.library_folders.report {
             page_kit::card_frame(ui, |ui| {
