@@ -365,7 +365,7 @@ fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
     match redetect::look_again_if_due(&mut database, database_path, store) {
         Ok(Some(looked)) if looked.set > 0 => parts.push(format!(
             "{} game{} now have the system their folder name gives.",
-            looked.set,
+            super::browse_play::thousands(looked.set),
             plural(looked.set)
         )),
         Ok(_) => {}
@@ -715,7 +715,9 @@ impl App {
                 let offered: Vec<Candidate> = state
                     .candidates
                     .iter()
-                    .filter(|c| !c.already_confirmed)
+                    // A question needs something to answer: a card is shown only
+                    // when at least one game would change.
+                    .filter(|c| !c.already_confirmed && c.games > 0)
                     .cloned()
                     .collect();
                 page_kit::section_title(ui, "Folders to confirm");
@@ -840,8 +842,11 @@ impl App {
                     let key = (candidate.folder.clone(), candidate.platform.clone());
                     let name = archivefs_core::platform::display_name_for(&candidate.platform);
                     ui.label(
-                        egui::RichText::new(folder_name(&candidate.folder))
-                            .size(page_kit::H3)
+                        egui::RichText::new(told_apart(
+                            &candidate.folder,
+                            offered.iter().map(|c| c.folder.as_path()),
+                        ))
+                        .size(page_kit::H3)
                             .strong(),
                     )
                     .on_hover_text(candidate.folder.display().to_string());
@@ -849,7 +854,11 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         page_kit::status_chip(
                             ui,
-                            &format!("{} game{}", candidate.games, plural(candidate.games)),
+                            &format!(
+                            "{} game{}",
+                            super::browse_play::thousands(candidate.games),
+                            plural(candidate.games)
+                        ),
                             Chip::Neutral,
                         );
                         if candidate.mixed > 0 {
@@ -1118,6 +1127,19 @@ pub(super) fn ticked_list(names: &[String]) -> String {
 }
 
 /// The folder's own name for a card title; the full path is on hover.
+/// The folder's name, with its parent folder beside it when another folder
+/// shown has the same name (two roots both holding a `vc-4000`).
+fn told_apart<'a>(folder: &Path, shown: impl Iterator<Item = &'a Path>) -> String {
+    let name = folder_name(folder);
+    let same = shown
+        .filter(|other| other.file_name() == folder.file_name())
+        .count();
+    match folder.parent().and_then(Path::file_name) {
+        Some(parent) if same > 1 => format!("{name} (in {})", parent.to_string_lossy()),
+        _ => name,
+    }
+}
+
 fn folder_name(folder: &Path) -> String {
     folder
         .file_name()
@@ -1129,7 +1151,7 @@ fn folder_name(folder: &Path) -> String {
 pub(super) fn candidate_text(candidate: &Candidate) -> String {
     let mut parts = vec![format!(
         "{} game{} will be confirmed",
-        candidate.games,
+        super::browse_play::thousands(candidate.games),
         plural(candidate.games)
     )];
     if candidate.left_out > 0 {
@@ -1214,7 +1236,7 @@ fn choices_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<F
         ui.horizontal_wrapped(|ui| {
             ui.label(format!(
                 "{} game{} in {} set to {} ({}).",
-                batch.archive_ids.len(),
+                super::browse_play::thousands(batch.archive_ids.len()),
                 plural(batch.archive_ids.len()),
                 folder_name(&batch.folder),
                 archivefs_core::platform::display_name_for(&batch.platform),
@@ -1265,7 +1287,7 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
         ui.horizontal_wrapped(|ui| {
             ui.label(format!(
                 "{} game{} took the system their folder name gives since the last Undo.",
-                state.names_undoable,
+                super::browse_play::thousands(state.names_undoable),
                 plural(state.names_undoable)
             ));
             if ui
@@ -1319,9 +1341,12 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
         |ui, index| {
             let folder = visible[index];
             ui.label(
-                egui::RichText::new(folder_name(&folder.folder))
-                    .size(page_kit::H3)
-                    .strong(),
+                egui::RichText::new(told_apart(
+                    &folder.folder,
+                    visible.iter().map(|f| f.folder.as_path()),
+                ))
+                .size(page_kit::H3)
+                .strong(),
             )
             .on_hover_text(folder.folder.display().to_string());
             ui.label(unsystemed_summary(folder));
@@ -1467,7 +1492,7 @@ fn unsystemed_summary(folder: &UnsystemedFolder) -> String {
     };
     format!(
         "{} game{} with no system yet ({}).{guessed}",
-        folder.games,
+        super::browse_play::thousands(folder.games),
         plural(folder.games),
         kinds.join(", ")
     )
@@ -1718,5 +1743,22 @@ mod tests {
         );
         assert!(!note.to_lowercase().contains("verified"), "{note}");
         assert!(state_text(RuleState::OtherStorage).contains("different drive"));
+    }
+}
+
+#[cfg(test)]
+mod told_apart_tests {
+    use super::told_apart;
+    use std::path::Path;
+
+    #[test]
+    fn two_folders_with_one_name_show_their_parent_and_others_do_not() {
+        let a = Path::new("/one/games/vc-4000");
+        let b = Path::new("/two/roms/vc-4000");
+        let c = Path::new("/one/games/amiga");
+        let all = [a, b, c];
+        assert_eq!(told_apart(a, all.iter().copied()), "vc-4000 (in games)");
+        assert_eq!(told_apart(b, all.iter().copied()), "vc-4000 (in roms)");
+        assert_eq!(told_apart(c, all.iter().copied()), "amiga");
     }
 }

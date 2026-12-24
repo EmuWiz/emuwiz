@@ -549,8 +549,14 @@ fn a_moved_system_is_corrected_with_undo_but_stronger_sources_stay() {
     // Earlier lists folded the IIGS into Apple II.
     lib.game("apple-iigs/Old.iso", Some(("Apple II", "folder_alias")));
     lib.game("apple-iigs/Chosen.iso", Some(("Apple II", "manual")));
-    lib.game("apple-iigs/Verified.iso", Some(("Apple II", "verified_dat")));
-    lib.game("apple-iigs/Header.iso", Some(("Apple II", "header_identity")));
+    lib.game(
+        "apple-iigs/Verified.iso",
+        Some(("Apple II", "verified_dat")),
+    );
+    lib.game(
+        "apple-iigs/Header.iso",
+        Some(("Apple II", "header_identity")),
+    );
     let looked = look_again_if_due(&mut lib.db, &lib.db_path, &lib.store)
         .unwrap()
         .unwrap();
