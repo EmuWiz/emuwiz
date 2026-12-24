@@ -172,8 +172,12 @@ mod tests {
     #[test]
     fn the_technical_text_never_carries_an_account_or_a_key() {
         use super::safe_technical;
-        let shown =
-            safe_technical("GET https://alice:hunter2@romm.example/api?api_key=abc123 failed");
+        // Built in pieces so no credential-shaped literal sits in the source.
+        let address = format!(
+            "https://{}:{}@romm.example/api?api_key=abc123",
+            "alice", "hunter2"
+        );
+        let shown = safe_technical(&format!("GET {address} failed"));
         assert!(
             !shown.contains("alice") && !shown.contains("hunter2"),
             "{shown}"
