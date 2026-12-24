@@ -996,18 +996,24 @@ impl SourceProber {
         self.stat_at(path, follow, &place)
     }
 
+    /// The file's facts, looked at directly by the calling thread (which is
+    /// never the window's for any disk that can be asleep).
+    pub(super) fn stat_here(path: &Path, follow: bool) -> Bounded<FileFacts> {
+        let metadata = if follow {
+            std::fs::metadata(path)
+        } else {
+            std::fs::symlink_metadata(path)
+        };
+        match metadata {
+            Ok(metadata) => Bounded::Answered(FileFacts::of(&metadata)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Bounded::Absent,
+            Err(error) => Bounded::Unreadable(error.kind().to_string()),
+        }
+    }
+
     pub fn stat_at(&self, path: &Path, follow: bool, place: &Place) -> Bounded<FileFacts> {
         if place.reads_in_place() {
-            let metadata = if follow {
-                std::fs::metadata(path)
-            } else {
-                std::fs::symlink_metadata(path)
-            };
-            return match metadata {
-                Ok(metadata) => Bounded::Answered(FileFacts::of(&metadata)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Bounded::Absent,
-                Err(error) => Bounded::Unreadable(error.kind().to_string()),
-            };
+            return Self::stat_here(path, follow);
         }
         let mode = [
             OsString::from(STAT_MODE),

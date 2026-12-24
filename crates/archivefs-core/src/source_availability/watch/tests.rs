@@ -524,3 +524,117 @@ fn the_disk_of_the_home_folder_is_not_a_second_disk() {
     assert!(place.reads_in_place() || place.absent, "{place:?}");
     assert_eq!(place.mount_id, None);
 }
+
+/// A watch whose files are on a second disk: local, but on a mount of its own.
+fn second_disk_watch(first: &Path, overdue: Duration) -> StorageWatch {
+    let first = first.to_path_buf();
+    StorageWatch::with_timing(
+        real(),
+        Arc::new(move |path: &Path| Place {
+            storage: Storage::Local,
+            mount_id: Some(if path.starts_with(&first) { 11 } else { 12 }),
+            absent: false,
+            through_link: false,
+        }),
+        Duration::from_millis(50),
+        overdue,
+    )
+}
+
+/// A file on a second disk is asked for off the calling thread: the first
+/// look is "checking", never an answer made by the caller, and a file that is
+/// there is never said to be missing while it is being asked for.
+#[test]
+fn a_file_on_a_second_disk_is_checking_first_and_never_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("game.bin");
+    fs::write(&file, b"fine").unwrap();
+    let watch = second_disk_watch(dir.path(), Duration::from_millis(300));
+    assert!(!watch.is_local(&file), "not read in place");
+    let first = watch.stat(&file, true);
+    assert_eq!(first, Held::Pending, "asked off this thread");
+    assert!(matches!(
+        settle(|| watch.stat(&file, true)),
+        Bounded::Answered(_)
+    ));
+}
+
+/// A second disk that stops answering is said so within the deadline, nothing
+/// waits for it, and nothing is said to be missing.
+#[test]
+fn a_second_disk_that_stops_answering_is_stalled_and_nothing_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let stalled = dir.path().join("stalled");
+    fs::create_dir(&stalled).unwrap();
+    let pipe = stalling(&stalled);
+    let watch = second_disk_watch(&stalled, Duration::from_millis(300));
+    assert!(settle(|| watch.stat(&pipe, true)).answered().is_some());
+    let asked = Instant::now();
+    assert_eq!(watch.found("read", &pipe, 0, read), Held::Pending);
+    assert!(asked.elapsed() < Duration::from_millis(100));
+    settle(|| match watch.unavailable(&pipe) {
+        Some(detail) => Held::Known(detail),
+        None => Held::Pending,
+    });
+    assert_eq!(watch.stat(&pipe, true), Held::Known(Bounded::Stalled));
+    release(&watch, &pipe);
+}
+
+/// A disk that answers at once is answered within the few milliseconds the
+/// caller may wait: no "checking" is ever drawn for it.
+#[test]
+fn a_second_disk_that_answers_at_once_never_shows_checking() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("game.bin");
+    fs::write(&file, b"fine").unwrap();
+    let watch = second_disk_watch(dir.path(), Duration::from_secs(5))
+        .with_second_disk_stat(|path, follow| SourceProber::stat_here(path, follow));
+    let first = watch.stat(&file, true);
+    assert!(
+        matches!(first, Held::Known(Bounded::Answered(_))),
+        "{first:?}"
+    );
+}
+
+/// A disk that never answers: nothing waits for it. Thousands of paths asked
+/// together cost the caller one short budget, every answer is "checking" and
+/// never "missing", and the disk is said not to answer within the deadline.
+#[test]
+fn a_second_disk_that_never_answers_costs_one_short_wait_for_all_its_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    let watch = second_disk_watch(dir.path(), Duration::from_millis(300)).with_second_disk_stat(
+        move |_, _| {
+            // Does not come back until the test lets go.
+            let _ = hold.lock().unwrap().recv();
+            Bounded::Absent
+        },
+    );
+    let paths: Vec<PathBuf> = (0..2000)
+        .map(|n| dir.path().join(format!("game-{n}.bin")))
+        .collect();
+    let asked = Instant::now();
+    for path in &paths {
+        let held = watch.stat(path, true);
+        assert_eq!(held, Held::Pending, "checking, never missing: {path:?}");
+    }
+    assert!(
+        asked.elapsed() < Duration::from_millis(400),
+        "2000 paths took {:?}",
+        asked.elapsed()
+    );
+    // Said not to answer once its question is overdue; nothing is held for it.
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if watch.stat(&paths[0], true) == Held::Known(Bounded::Stalled) {
+            break;
+        }
+        assert!(Instant::now() < until, "never said to be silent");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let quick = Instant::now();
+    assert_eq!(watch.stat(&paths[1], true), Held::Known(Bounded::Stalled));
+    assert!(quick.elapsed() < Duration::from_millis(50));
+    drop(release);
+}

@@ -45,6 +45,14 @@ const JOB_OVERDUE: Duration = Duration::from_secs(8);
 const JOB_BYTES_PER_SECOND: u64 = 512 * 1024;
 const JOB_OVERDUE_CEILING: Duration = Duration::from_secs(30 * 60);
 const WORKERS: usize = 3;
+/// A burst of redraws: the few milliseconds a caller may wait for a second
+/// disk's answer are counted over one of these, not over every path asked.
+const WAIT_BURST: Duration = Duration::from_millis(100);
+/// The most one burst waits, all paths together.
+const WAIT_BUDGET: Duration = Duration::from_millis(8);
+/// Questions about one second disk that may wait for its one thread; more are
+/// said to be not answering.
+const OWN_WAITING: usize = 512;
 const REMEMBERED: usize = 1024;
 /// Places are small, and a list can show thousands of files.
 const PLACES_REMEMBERED: usize = 16 * 1024;
@@ -133,6 +141,7 @@ impl Refused {
 pub type Classifier = Arc<dyn Fn(&Path) -> Place + Send + Sync>;
 type Waker = Arc<dyn Fn() + Send + Sync>;
 type Work = Box<dyn FnOnce() + Send>;
+type OwnStat = Arc<dyn Fn(&Path, bool) -> Bounded<FileFacts> + Send + Sync>;
 type Remembered = Arc<dyn Any + Send + Sync>;
 
 /// What a job found: its answer, or why the file could not be used.
@@ -184,7 +193,19 @@ struct State {
     /// Each file's own last probe, and when it finished.
     probes: HashMap<PathBuf, (ProbeResult, Instant)>,
     probing: HashSet<PathBuf>,
+    /// Second disks: the one thread each has, and what waits for it.
+    own: HashMap<u64, OwnDisk>,
     waker: Option<Waker>,
+}
+
+/// What is asked of one second disk. Its questions are answered one at a
+/// time by one thread of its own, so a disk that does not answer holds that
+/// thread and nothing else.
+#[derive(Default)]
+struct OwnDisk {
+    waiting: VecDeque<(PathBuf, bool)>,
+    /// When the question being asked now was started; `None` when idle.
+    running_since: Option<Instant>,
 }
 
 struct Shared {
@@ -197,6 +218,11 @@ struct Shared {
     jobs_run: AtomicU64,
     facts_refresh: Duration,
     job_overdue: Duration,
+    /// The start of the burst of redraws now being counted, and how much of
+    /// its waiting budget is spent.
+    waited: Mutex<(Instant, Duration)>,
+    /// How a second disk's file is looked at, by that disk's own thread.
+    own_stat: OwnStat,
 }
 
 /// See the module text. Cheap to clone; every clone is the same watch.
@@ -271,6 +297,8 @@ impl StorageWatch {
             jobs_run: AtomicU64::new(0),
             facts_refresh: FACTS_REFRESH,
             job_overdue: JOB_OVERDUE,
+            waited: Mutex::new((Instant::now(), Duration::ZERO)),
+            own_stat: Arc::new(|path, follow| SourceProber::stat_here(path, follow)),
         }))
     }
 
@@ -285,6 +313,17 @@ impl StorageWatch {
         let mut shared = Arc::into_inner(Self::new(prober, classify).0).expect("just made");
         shared.facts_refresh = facts_refresh;
         shared.job_overdue = job_overdue;
+        Self(Arc::new(shared))
+    }
+
+    /// For tests: how a second disk's file is looked at by that disk's own
+    /// thread (a stand-in that does not answer, or answers late).
+    pub fn with_second_disk_stat(
+        self,
+        stat: impl Fn(&Path, bool) -> Bounded<FileFacts> + Send + Sync + 'static,
+    ) -> Self {
+        let mut shared = Arc::into_inner(self.0).expect("just made");
+        shared.own_stat = Arc::new(stat);
         Self(Arc::new(shared))
     }
 
@@ -553,6 +592,21 @@ impl StorageWatch {
         let fresh = held
             .as_ref()
             .is_some_and(|(_, at)| at.elapsed() < self.0.facts_refresh);
+        if let (false, Some(mount), Storage::Local) = (fresh, place.mount_id, place.storage) {
+            // A second disk: asked by the one thread it has, never by the
+            // window and never by a reader process per question.
+            drop(state);
+            if self.ask_second_disk(mount, key.clone()) {
+                return Held::Known(Bounded::Stalled);
+            }
+            return match held {
+                Some((answer, _)) => Held::Known(answer),
+                None => match self.wait_briefly(&key) {
+                    Some(answer) => Held::Known(answer),
+                    None => Held::Pending,
+                },
+            };
+        }
         if !fresh && state.asking.insert(key.clone()) {
             drop(state);
             let watch = self.clone();
@@ -586,6 +640,119 @@ impl StorageWatch {
             Some((answer, _)) => Held::Known(answer),
             None => Held::Pending,
         }
+    }
+
+    /// Puts one question about a second disk in line for the disk's own
+    /// thread, starting the thread when it is idle. A question that has been
+    /// running longer than `job_overdue` marks the disk as not answering, which
+    /// everything after it sees at once; more waiting than [`OWN_WAITING`] says
+    /// the same.
+    fn ask_second_disk(&self, mount: u64, key: (PathBuf, bool)) -> bool {
+        let mut state = self.state();
+        let disk = state.own.entry(mount).or_default();
+        let overdue = disk
+            .running_since
+            .is_some_and(|since| since.elapsed() > self.0.job_overdue);
+        if overdue || disk.waiting.len() >= OWN_WAITING {
+            drop(state);
+            self.0.prober.ledger.record(
+                Some(mount),
+                false,
+                "A look at this disk has not finished.",
+            );
+            return true;
+        }
+        if !state.asking.insert(key.clone()) {
+            return false;
+        }
+        let disk = state.own.entry(mount).or_default();
+        disk.waiting.push_back(key);
+        if disk.running_since.is_some() {
+            return false;
+        }
+        disk.running_since = Some(Instant::now());
+        drop(state);
+        let watch = self.clone();
+        let started = std::thread::Builder::new()
+            .name("storage-watch-disk".into())
+            .spawn(move || watch.serve_second_disk(mount));
+        if started.is_err() {
+            let mut state = self.state();
+            if let Some(disk) = state.own.get_mut(&mount) {
+                disk.running_since = None;
+                let dropped: Vec<_> = disk.waiting.drain(..).collect();
+                for key in dropped {
+                    state.asking.remove(&key);
+                }
+            }
+        }
+        false
+    }
+
+    /// The thread of one second disk: answers what waits for it, one question
+    /// at a time, and ends when nothing waits.
+    fn serve_second_disk(&self, mount: u64) {
+        loop {
+            let next = {
+                let mut state = self.state();
+                let Some(disk) = state.own.get_mut(&mount) else {
+                    return;
+                };
+                match disk.waiting.pop_front() {
+                    Some(key) => {
+                        disk.running_since = Some(Instant::now());
+                        Some(key)
+                    }
+                    None => {
+                        disk.running_since = None;
+                        None
+                    }
+                }
+            };
+            let Some(key) = next else {
+                return;
+            };
+            let answer = (self.0.own_stat)(&key.0, key.1);
+            self.0.prober.ledger.record(Some(mount), true, "");
+            let mut state = self.state();
+            state.asking.remove(&key);
+            if state.facts.len() >= REMEMBERED {
+                state.facts.clear();
+            }
+            state.facts.insert(key, (answer, Instant::now()));
+            drop(state);
+            self.wake();
+        }
+    }
+
+    /// For a caller that may wait a moment: the answer for `key` if it comes
+    /// within what is left of this burst's few milliseconds. One budget for
+    /// all the paths asked in a burst of redraws, so a list of many games on a
+    /// disk that does not answer waits once, not once per game.
+    fn wait_briefly(&self, key: &(PathBuf, bool)) -> Option<Bounded<FileFacts>> {
+        let left = {
+            let mut waited = self.0.waited.lock().unwrap_or_else(PoisonError::into_inner);
+            if waited.0.elapsed() > WAIT_BURST {
+                *waited = (Instant::now(), Duration::ZERO);
+            }
+            WAIT_BUDGET.saturating_sub(waited.1)
+        };
+        if left.is_zero() {
+            return None;
+        }
+        let began = Instant::now();
+        let answer = loop {
+            if let Some((answer, _)) = self.state().facts.get(key) {
+                break Some(answer.clone());
+            }
+            if began.elapsed() >= left {
+                break None;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        };
+        let mut waited = self.0.waited.lock().unwrap_or_else(PoisonError::into_inner);
+        waited.1 += began.elapsed();
+        answer
     }
 
     /// What `compute` finds in the file `path`, remembered against the
