@@ -3377,7 +3377,11 @@ pub(crate) struct RetroArchLaunchState {
     cheats_message: Option<String>,
     /// The chosen file as it is now, when a launch found it changed: offered
     /// for a fresh look, nothing ticked and no review carried over.
-    cheats_read_again: Option<mpsc::Receiver<Result<retroarch_cheats::Choice, String>>>,
+    /// With the choice that launch used: a newer one is never replaced.
+    cheats_read_again: Option<(
+        retroarch_cheats::Choice,
+        mpsc::Receiver<Result<retroarch_cheats::Choice, String>>,
+    )>,
     /// An action is moving a kept disk (see [`kept_disk`]), as of this frame.
     kept_disk_moving: bool,
     /// Asked for and waiting for RetroArch to close normally.
@@ -3646,8 +3650,10 @@ impl RetroArchLaunchState {
                     true
                 }
                 Ok(Err(message)) => {
-                    let again = self.cheats_read_again.take();
-                    match again.and_then(|again| again.try_recv().ok()) {
+                    let again = self.cheats_read_again.take().filter(|(launched, _)| {
+                        (self.cheats.as_ref()).is_some_and(|now| now.same_file_as(launched))
+                    });
+                    match again.and_then(|(_, again)| again.try_recv().ok()) {
                         Some(Ok(choice)) => {
                             self.cheats = Some(choice);
                             self.cheats_message = Some(retroarch_cheats::READ_AGAIN.into());
@@ -4034,7 +4040,7 @@ impl RetroArchLaunchState {
         let environment = self.environment.clone();
         let (again, read_again) = mpsc::channel();
         self.cheats_message = None;
-        self.cheats_read_again = Some(read_again);
+        self.cheats_read_again = Some((choice.clone(), read_again));
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let environment =

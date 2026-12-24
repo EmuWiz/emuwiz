@@ -984,6 +984,43 @@ fn a_changed_cheat_file_is_read_again_with_nothing_ticked() {
     assert_eq!(state.cheats_message, None);
 }
 
+/// What the player chose, or cleared, while the launch was being refused
+/// stays, whether or not the changed file could be read again.
+#[test]
+fn a_choice_made_while_the_launch_is_refused_is_never_replaced() {
+    for now in [
+        CHT.replace("8000AA00", "8000FF00"),
+        "not a cheat file".into(),
+    ] {
+        let world = World::new("Genesis Plus GX");
+        let refused = world.choice(CHT, &["Infinite Lives"]);
+        let own = world.root.join("my-cheats/other.cht");
+        fs::write(&own, CHT).unwrap();
+        let mut other = Choice::load(&world.request, &own).unwrap();
+        other.rows[1].ticked = true;
+        let mut other_game = refused.clone();
+        other_game.content = world.root.join("content/another.md");
+        for newer in [Some(other), Some(other_game), None] {
+            fs::write(world.cheat_file(CHT), &now).unwrap();
+            let mut state = state_for(&world, refused.clone());
+            state.start_with_cheats(world.request.clone());
+            state.cheats = newer.clone();
+            run_state(&mut state);
+            let detail = state.failure_detail().expect("a refused launch");
+            assert!(detail.contains("changed since you chose it"), "{detail}");
+            assert_eq!(state.cheats_message, None);
+            match (&state.cheats, &newer) {
+                (Some(kept), Some(newer)) => {
+                    assert!(kept.same_file_as(newer));
+                    assert_eq!(kept.ticked_count(), newer.ticked_count());
+                }
+                (None, None) => {}
+                _ => panic!("the newer choice was replaced"),
+            }
+        }
+    }
+}
+
 /// The cheat file RetroArch opens for the game on the card is found in the
 /// folder named after the core's own name, and only there.
 #[test]

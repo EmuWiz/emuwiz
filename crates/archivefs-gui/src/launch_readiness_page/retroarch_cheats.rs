@@ -221,6 +221,16 @@ impl Choice {
             && self.core_stem == request.core_stem
     }
 
+    /// The same cheat file, chosen for the same game, RetroArch and core.
+    pub(super) fn same_file_as(&self, other: &Self) -> bool {
+        self.file == other.file
+            && self.content == other.content
+            && self.game_key == other.game_key
+            && self.platform == other.platform
+            && self.profile == other.profile
+            && self.core_stem == other.core_stem
+    }
+
     /// Whether the file is still what the player looked at. One that cannot be
     /// read now, or has no recorded fingerprint, is left to the launch's own
     /// check, which refuses it.
