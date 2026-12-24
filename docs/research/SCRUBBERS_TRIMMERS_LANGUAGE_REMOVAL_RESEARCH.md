@@ -233,7 +233,7 @@ plain ROMs, but it **changes the file hash**, so a trimmed ROM no longer matches
   `rewrite`, `extract`. Critically it has **`-s` (skip `$SystemUpdate`)** and `-m` (disable automatic
   `.xbe` media-enable patching). `-r` rewrite + `-D` is the reversible-shrink workflow already being
   modelled in `emuwiz-xbox-xiso-reversible-shrink`. Verified from upstream readme; binary built
-  locally at `/home/davedap/extract-xiso/extract-xiso`.
+  locally at `/home/user/extract-xiso/extract-xiso`.
 - Older GUI equivalents: **Xbox Image Browser**, **wxPirs** (also used for 360).
 
 ### Xbox 360
@@ -253,7 +253,7 @@ rebuild GDI. Trimming GDIs is not standard because the high-density area matters
 ### PlayStation Vita / PS4 / PS5 (the "PKG" family)
 
 - **Vita:** `pkg2zip` (unpack retail PKG), `VitaShell`, `NoPayStation` tooling (already local at
-  `/home/davedap/Applications/nopaystation`). No generic language strip.
+  `/home/user/Applications/nopaystation`). No generic language strip.
 - **PS4:** local `PS4PkgExtractor`; `orbis-pub`-era fake-PKG tooling. Not a scrubber category.
 - **PS5:** PKG viewer/manifest editing only (see `PS_MULTI_TOOLS_AUDIT.md`).
 

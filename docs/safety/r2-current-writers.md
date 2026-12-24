@@ -3,7 +3,7 @@
 This assessment starts at accepted `426bf2d9a56a1c5ea47e1a424a008aa5b4ce8a6f`.
 Freshly fetched `origin/main` on 2026-10-15 was
 `ce8815d63c6d2797fdc480c9d1f7d840035ca6f1`. The owned integration worktree is
-`/home/davedap/emuwiz-r2-real-integration-20261015`.
+`/home/user/emuwiz-r2-real-integration-20261015`.
 
 **Whole-application shared admission is not implemented. Production R2 remains
 blocked and disabled.** (Default-OFF; the release contract is
@@ -194,7 +194,7 @@ or effective old-version retirement is claimed.
 
 Exact commands, exit statuses, counts, red regressions and independent review
 are retained under
-`/home/davedap/emuwiz-audit-ledger/2026-10-15-r2-single-version/`.
+`/home/user/emuwiz-audit-ledger/2026-10-15-r2-single-version/`.
 All Cargo commands use this worktree's `scripts/cargo-iso --low-debug` target
 and the unchanged 8 GiB floor. Existing caches, worktrees and evidence are kept.
 No push, production activation or real-library mutation is authorized by this

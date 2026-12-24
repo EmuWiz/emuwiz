@@ -60,4 +60,4 @@ untouched. Validation uses private HOME/XDG/TMP/app roots and generated media on
 
 Exact baseline failure, candidate file/diff hashes, focused build/test results,
 pre-commit independent review, post-review replay and rerun evidence are recorded
-in `/home/davedap/emuwiz-audit-ledger/2026-10-18-blue-amiga-contents/`.
+in `/home/user/emuwiz-audit-ledger/2026-10-18-blue-amiga-contents/`.
