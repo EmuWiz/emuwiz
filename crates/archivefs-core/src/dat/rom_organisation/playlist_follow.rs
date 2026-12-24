@@ -1046,6 +1046,38 @@ pub fn pending_follow_count(journal_dir: &Path) -> usize {
     pending_follows(journal_dir).len()
 }
 
+/// Catch-ups ([`finish_follows`]) running in this process now.
+static CATCH_UPS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Catch-ups ended in this process so far.
+static CATCH_UPS_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts one catch-up as running for as long as it lives, and as ended
+/// when it goes, after its notes were removed or kept.
+struct CatchUpRun;
+
+impl CatchUpRun {
+    fn start() -> Self {
+        CATCH_UPS_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        CatchUpRun
+    }
+}
+
+impl Drop for CatchUpRun {
+    fn drop(&mut self) {
+        CATCH_UPS_ENDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        CATCH_UPS_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether a catch-up is running in this process, and how many have ended:
+/// a page showing [`pending_follow_count`] reads it again when the latter
+/// changed (the start-up catch-up may end after the page first counted).
+pub fn catch_ups() -> (bool, u64) {
+    let ended = CATCH_UPS_ENDED.load(std::sync::atomic::Ordering::SeqCst);
+    let running = CATCH_UPS_RUNNING.load(std::sync::atomic::Ordering::SeqCst) > 0;
+    (running, ended)
+}
+
 fn pending_follows(journal_dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(record_folder(journal_dir)) else {
         return Vec::new();
@@ -1115,6 +1147,8 @@ pub fn finish_follows(
     journal_dir: &Path,
     only: Option<&[String]>,
 ) -> Option<String> {
+    // Declared first so that it ends last, after the turn is given back.
+    let _counted = CatchUpRun::start();
     let _one_at_a_time = follow_turn(journal_dir)?;
     let ids = match only {
         Some(ids) => ids.to_vec(),

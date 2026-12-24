@@ -28,8 +28,9 @@ pub(super) struct PermissionCheck {
     pub games_away: bool,
     /// Renames whose artwork or game list updates are still waiting.
     pub pending: usize,
-    /// The waiting count was read once for this page.
-    pub checked: bool,
+    /// How many catch-ups had ended ([`follow::catch_ups`]) when the waiting
+    /// count was last read; read again once another one ended.
+    pub counted_after: Option<u64>,
 }
 
 /// Every game file move the shown, included previews would make.
@@ -63,9 +64,31 @@ impl PermissionCheck {
     pub fn refresh_pending(&mut self, journal: &std::path::Path) {
         self.pending = follow::pending_follow_count(journal);
     }
+
+    /// Whether the waiting count is to be read (again): when the page is
+    /// first shown, and after any catch-up ended, since the one at start-up
+    /// may end after the page first counted. Also whether a catch-up is
+    /// still running, so the page looks again soon.
+    pub fn count_is_stale(&mut self) -> (bool, bool) {
+        let (running, ended) = follow::catch_ups();
+        let stale = self.counted_after != Some(ended);
+        self.counted_after = Some(ended);
+        (stale, running)
+    }
 }
 
 impl RuleState {
+    /// Brings the waiting count up to date when it is stale (see
+    /// [`PermissionCheck::count_is_stale`]). Returns whether a catch-up is
+    /// still running.
+    pub(super) fn recount_pending(&mut self) -> bool {
+        let (stale, catching_up) = self.permissions.count_is_stale();
+        if stale && let Ok((_, journal, _)) = self.locations() {
+            self.permissions.refresh_pending(&journal);
+        }
+        catching_up
+    }
+
     /// Starts the read-only check of everything the shown rename will write.
     pub(super) fn start_permission_check(&mut self) {
         let moves = moves_of(self);

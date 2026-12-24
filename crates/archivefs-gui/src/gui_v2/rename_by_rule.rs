@@ -1201,11 +1201,9 @@ impl App {
             || self.canonical_organisation_job.is_some()
             // The Organise Library page is moving games or putting them back.
             || self.folder_check.organise.changing();
-        if !self.rename_rule.permissions.checked {
-            self.rename_rule.permissions.checked = true;
-            if let Ok((_, journal, _)) = self.rename_rule.locations() {
-                self.rename_rule.permissions.refresh_pending(&journal);
-            }
+        if self.rename_rule.recount_pending() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
         }
         if !self.rename_rule.rows.is_empty() {
             self.ensure_artwork_index();
@@ -1993,6 +1991,27 @@ mod tests {
             std::fs::read_to_string(nes.join("gamelist.xml")).unwrap(),
             list
         );
+    }
+
+    /// The start-up catch-up can end after the page first counted the waiting
+    /// renames: the page counts again once it ended, instead of showing the
+    /// count it read first until the next "Finish pending".
+    #[test]
+    fn the_waiting_count_is_read_again_after_a_catch_up_ended() {
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        let (f, _) = fixture(&[("", "zelda.nes")]);
+        let mut state = state_for(&f);
+        let journal = f.temp.path().join("journal");
+        std::fs::create_dir_all(&journal).unwrap();
+        follow::mark_follow_pending(&journal, "first");
+        state.recount_pending();
+        assert_eq!(state.permissions.pending, 1, "counted when first shown");
+        // What a catch-up running beside the page leaves changes the notes...
+        follow::mark_follow_pending(&journal, "second");
+        // ...and the catch-up ends (one with nothing to do ends just the same).
+        assert_eq!(follow::finish_follows(None, &journal, Some(&[])), None);
+        state.recount_pending();
+        assert_eq!(state.permissions.pending, 2, "counted again after it ended");
     }
 
     /// Undo stopped after the games came back but before the artwork did (the
