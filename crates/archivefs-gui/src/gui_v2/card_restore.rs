@@ -119,7 +119,13 @@ pub(super) struct CardHistory {
     /// The card is on a drive EmuWiz cannot watch and PCSX2's closure cannot
     /// be told there: restoring and snapshots would be refused.
     pub(super) unwatchable: Option<archivefs_core::save_storage_guard::UnwatchableSave>,
+    /// The card's drive did not answer: the card was not looked at, so
+    /// nothing is restored, snapshotted or prepared from it until it does.
+    pub(super) not_answering: bool,
 }
+
+/// Said when a card's drive did not answer.
+pub(super) const CARD_NOT_ANSWERING: &str = "The drive this memory card is on did not answer, so EmuWiz did not look at the card. Restoring is off until the drive answers; press Refresh then. Nothing was changed.";
 
 fn is_card_snapshot_of(snapshot: &SaveSnapshot, location: &SaveLocation) -> bool {
     let manifest = &snapshot.manifest;
@@ -153,17 +159,58 @@ pub(super) fn load_card_history(
             .cmp(&a.snapshot.manifest.snapshot_unix_seconds)
             .then_with(|| b.snapshot.storage_path.cmp(&a.snapshot.storage_path))
     });
-    let emulator_use = snapshot_emulator_use(StateEmulator::Pcsx2, &location.path, observer);
+    // A card on a drive that does not answer is not looked at at all
+    // (window 2026-12-24: opening it held this job, and with it the queue,
+    // until the drive came back). Whether its emulator uses it is then
+    // unknown, so nothing is restored. Otherwise both looks (its use, and
+    // its storage) are made as one look through the job's gate.
+    let not_answering =
+        archivefs_core::bounded_paths::refuse_unless_answering(&location.path).is_err();
+    let (emulator_use, unwatchable) = if not_answering {
+        (EmulatorUseStatus::Unknown, None)
+    } else {
+        card_use_through_gate(&location.path, observer)
+    };
     CardHistory {
         snapshots,
         emulator_use: Some(emulator_use),
         warnings: listing.warnings,
-        unwatchable: archivefs_core::save_storage_guard::unwatchable_given(
-            StateEmulator::Pcsx2,
-            &location.path,
-            emulator_use == EmulatorUseStatus::Unknown,
-        ),
+        unwatchable,
+        not_answering,
     }
+}
+
+/// PCSX2's use of the card and whether its storage can be watched, as one
+/// look through this thread's gate (directly outside one, with the given
+/// observer). No answer: use unknown, and no second look.
+fn card_use_through_gate(
+    card: &Path,
+    observer: &dyn QuiescenceProvider,
+) -> (
+    EmulatorUseStatus,
+    Option<archivefs_core::save_storage_guard::UnwatchableSave>,
+) {
+    let both = |card: &Path, observer: &dyn QuiescenceProvider| {
+        let used = snapshot_emulator_use(StateEmulator::Pcsx2, card, observer);
+        let unwatchable = archivefs_core::save_storage_guard::unwatchable_given(
+            StateEmulator::Pcsx2,
+            card,
+            used == EmulatorUseStatus::Unknown,
+        );
+        (used, unwatchable)
+    };
+    if archivefs_core::bounded_paths::current_gate().is_none() {
+        return both(card, observer);
+    }
+    let asked = card.to_path_buf();
+    archivefs_core::bounded_paths::look(card, move || {
+        both(
+            &asked,
+            &archivefs_core::save_snapshots::history::default_closure_observer(),
+        )
+    })
+    .answered()
+    .unwrap_or((EmulatorUseStatus::Unknown, None))
 }
 
 /// Worker: snapshot the whole card (read-only), tied to no game.
@@ -520,6 +567,7 @@ pub(super) fn undo_restore(
         .parent()
         .ok_or("The restore record has no folder. Nothing was changed.")?;
     records_gate(journal_dir, &card)?;
+    archivefs_core::bounded_paths::refuse_unless_answering(&card)?;
     undo_ps2_psu_restore_guarded(journal, observer, now_unix_seconds)
         .map_err(|error| psu_restore_error_message(&error))
 }
@@ -705,20 +753,29 @@ pub(super) fn run(job: Job) -> Outcome {
             root,
             locations,
             generation,
-        } => Outcome::History {
-            histories: locations
-                .iter()
-                .map(|location| {
-                    (
-                        location.path.clone(),
-                        load_card_history(&root, location, &observer),
-                    )
-                })
-                .collect(),
-            generation,
-        },
+        } => {
+            // One gate for the whole job: a silent drive is waited for once.
+            let gate = std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new());
+            let histories = archivefs_core::bounded_paths::with_gate(&gate, || {
+                locations
+                    .iter()
+                    .map(|location| {
+                        (
+                            location.path.clone(),
+                            load_card_history(&root, location, &observer),
+                        )
+                    })
+                    .collect()
+            });
+            Outcome::History {
+                histories,
+                generation,
+            }
+        }
         Job::Create { root, location, .. } => Outcome::Created {
-            result: create_card_snapshot(&root, &location, &observer),
+            result: archivefs_core::bounded_paths::refuse_unless_answering(&location.path)
+                .and_then(|()| archivefs_core::bounded_paths::refuse_unless_answering(&root))
+                .and_then(|()| create_card_snapshot(&root, &location, &observer)),
             card: location.path,
         },
         Job::Inspect { snapshot, location } => Outcome::Folders {
@@ -732,7 +789,11 @@ pub(super) fn run(job: Job) -> Outcome {
             raw_name,
             dirs,
         } => Outcome::Prepared {
-            result: prepare_restore(&snapshot, &location, &raw_name, &dirs, now()).map(Box::new),
+            // The live card is read to prepare: not on a drive that does not
+            // answer (it would hold the queue).
+            result: archivefs_core::bounded_paths::refuse_unless_answering(&location.path)
+                .and_then(|()| prepare_restore(&snapshot, &location, &raw_name, &dirs, now()))
+                .map(Box::new),
             location,
         },
         Job::Apply {
@@ -740,8 +801,12 @@ pub(super) fn run(job: Job) -> Outcome {
             location,
             journal_dir,
         } => {
-            let result = fs::create_dir_all(&journal_dir)
-                .map_err(|error| format!("EmuWiz could not prepare its restore records: {error}"))
+            let result = archivefs_core::bounded_paths::refuse_unless_answering(&location.path)
+                .and_then(|()| {
+                    fs::create_dir_all(&journal_dir).map_err(|error| {
+                        format!("EmuWiz could not prepare its restore records: {error}")
+                    })
+                })
                 .and_then(|()| {
                     apply_restore(
                         &preview.plan,
@@ -1021,7 +1086,10 @@ pub(super) fn show(
         return;
     };
     let idle = !busy && matches!(state.flow, Flow::Idle);
-    let blocked = history.unwatchable.is_some();
+    let blocked = history.unwatchable.is_some() || history.not_answering;
+    if history.not_answering {
+        ui.colored_label(ui.visuals().warn_fg_color, CARD_NOT_ANSWERING);
+    }
     if history.snapshots.is_empty() {
         ui.weak("No snapshots of this memory card yet.");
     }
@@ -1069,6 +1137,9 @@ pub(super) fn show(
                             .on_hover_text("Shows the save folders in this snapshot. You choose one and review the change before anything is written.");
                         let restore = match &history.unwatchable {
                             Some(reason) => restore.on_disabled_hover_text(reason.sentence()),
+                            None if history.not_answering => {
+                                restore.on_disabled_hover_text(CARD_NOT_ANSWERING)
+                            }
                             None => restore,
                         };
                         if restore.clicked()

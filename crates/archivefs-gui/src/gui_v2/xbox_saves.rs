@@ -449,6 +449,17 @@ pub(super) enum Outcome {
     GameBackups(String, Vec<xbox_drive::GameBackup>),
 }
 
+/// The folders backups and restore copies go to, looked at afresh with a
+/// time limit before a write (owner 2026-12-24): refused when one does not
+/// answer or is disconnected.
+fn backup_folders_answer(
+    roots: (PathBuf, PathBuf, PathBuf),
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    archivefs_core::bounded_paths::refuse_unless_answering(&roots.0)?;
+    archivefs_core::bounded_paths::refuse_unless_answering(&roots.1)?;
+    Ok(roots)
+}
+
 fn roots() -> Result<(PathBuf, PathBuf, PathBuf), String> {
     let snapshots =
         archivefs_core::save_snapshots::default_snapshot_root().map_err(|e| e.to_string())?;
@@ -511,18 +522,24 @@ pub(super) fn run(job: Job) -> Outcome {
             drive,
             profile,
             eeprom,
-        } => Outcome::BackedUp(roots().and_then(|(snapshots, backups, _)| {
-            let consoles = console_root(&snapshots);
-            let context = xbox_drive::DriveContext {
-                drive: &drive,
-                profile: &profile,
-                eeprom: eeprom.as_deref(),
-                snapshot_root: &snapshots,
-                console_root: &consoles,
-                restore_backups: &backups,
-            };
-            xbox_drive::backup_drive(&context, &observer()).map(|_| ())
-        })),
+        } => Outcome::BackedUp(
+            // One fresh look at the drive file first (owner 2026-12-24).
+            archivefs_core::bounded_paths::refuse_unless_answering(&drive)
+                .and_then(|()| roots())
+                .and_then(backup_folders_answer)
+                .and_then(|(snapshots, backups, _)| {
+                    let consoles = console_root(&snapshots);
+                    let context = xbox_drive::DriveContext {
+                        drive: &drive,
+                        profile: &profile,
+                        eeprom: eeprom.as_deref(),
+                        snapshot_root: &snapshots,
+                        console_root: &consoles,
+                        restore_backups: &backups,
+                    };
+                    xbox_drive::backup_drive(&context, &observer()).map(|_| ())
+                }),
+        ),
         Job::Preview {
             snapshot,
             drive,
@@ -545,27 +562,32 @@ pub(super) fn run(job: Job) -> Outcome {
             preview,
             profile,
             eeprom,
-        } => Outcome::Restored(roots().and_then(|(snapshots, backups, receipts)| {
-            let consoles = console_root(&snapshots);
-            let context = xbox_drive::DriveContext {
-                drive: &preview.drive,
-                profile: &profile,
-                eeprom: eeprom.as_deref(),
-                snapshot_root: &snapshots,
-                console_root: &consoles,
-                restore_backups: &backups,
-            };
-            xbox_drive::restore_drive(
-                &snapshot,
-                &preview,
-                &context,
-                &backups,
-                &receipts,
-                &observer(),
-                now(),
-            )
-            .map(|done| done.opened_during)
-        })),
+        } => Outcome::Restored(
+            archivefs_core::bounded_paths::refuse_unless_answering(&preview.drive)
+                .and_then(|()| roots())
+                .and_then(backup_folders_answer)
+                .and_then(|(snapshots, backups, receipts)| {
+                    let consoles = console_root(&snapshots);
+                    let context = xbox_drive::DriveContext {
+                        drive: &preview.drive,
+                        profile: &profile,
+                        eeprom: eeprom.as_deref(),
+                        snapshot_root: &snapshots,
+                        console_root: &consoles,
+                        restore_backups: &backups,
+                    };
+                    xbox_drive::restore_drive(
+                        &snapshot,
+                        &preview,
+                        &context,
+                        &backups,
+                        &receipts,
+                        &observer(),
+                        now(),
+                    )
+                    .map(|done| done.opened_during)
+                }),
+        ),
         Job::Delete { drive, snapshot } => {
             Outcome::Deleted(roots().and_then(|(snapshots, _, _)| {
                 xbox_drive::delete_drive_backup(

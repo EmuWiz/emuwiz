@@ -3790,6 +3790,7 @@ impl App {
                                 Payload::PersistentStateInventory {
                                     mut inventory,
                                     silent,
+                                    silent_emulators,
                                     cheat_failures,
                                     adoption_offers,
                                     adopted,
@@ -3822,6 +3823,7 @@ impl App {
                                                 )
                                             }),
                                             &silent,
+                                            &silent_emulators,
                                         );
                                         // Their cards keep the picture they had: the
                                         // worker never opened a card on a drive that

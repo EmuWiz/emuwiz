@@ -32,6 +32,10 @@ pub struct CardSearch {
     pub seen: Vec<super::seen_cards::SeenCard>,
 }
 
+/// The name the search for GameCube cards and N64 paks is given up under
+/// (see [`crate::bounded_paths::PathGate::jobs_not_answering`]).
+pub const SEEN_CARDS_JOB: &str = "GameCube cards and N64 paks";
+
 const PS1_CARD: u64 = ps1_memcard::CAPACITY as u64;
 
 /// Roots that make the persistent-state inventory (Save Centre) list the very
@@ -83,6 +87,7 @@ pub fn sniff_format(path: &Path) -> CardFormat {
 /// Fills `buffer`: `Ok(false)` when the file ends first (too short to be that
 /// kind of card), an error for any other failure to read.
 fn fill(file: &mut fs::File, buffer: &mut [u8]) -> std::io::Result<bool> {
+    crate::bounded_paths::still_going();
     match file.read_exact(buffer) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
@@ -179,11 +184,11 @@ pub(crate) fn find_cards_in_where(
     if !allowed(folder) {
         return Vec::new();
     }
-    let mut cards: Vec<FoundCard> = fs::read_dir(folder)
+    // Listed and opened through the reading check's gate (directly outside
+    // a check): a card folder whose storage does not answer holds up nothing.
+    let mut cards: Vec<FoundCard> = listed(folder)
         .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
+        .map(|(path, _)| path)
         .filter(|path| allowed(path))
         .filter_map(|path| found(&path, emulator))
         .collect();
@@ -191,9 +196,63 @@ pub(crate) fn find_cards_in_where(
     cards
 }
 
+/// The entries of `folder` through the check's gate; none when it cannot be
+/// read or did not answer (then the check names it and keeps its saves).
+fn listed(folder: &Path) -> Vec<(PathBuf, bool)> {
+    match crate::bounded_paths::list_folder(folder) {
+        crate::bounded_paths::Looked::Answered(Ok(entries)) => entries,
+        _ => Vec::new(),
+    }
+}
+
+/// The card at `path`, looked at through the check's gate. A card whose
+/// drive did not answer or is disconnected is not "no card": its folder is
+/// noted for the check, which names it and keeps what was known there.
 fn found(path: &Path, emulator: Option<&str>) -> Option<FoundCard> {
-    let format = sniff_format(path);
-    (format != CardFormat::NotACard).then(|| FoundCard {
+    use crate::bounded_paths::{Looked, Storage, note_unreachable};
+    let asked = path.to_path_buf();
+    let emulator = emulator.map(str::to_string);
+    let unreachable = |why| {
+        note_unreachable(path.parent().unwrap_or(path), why);
+        None
+    };
+    match crate::bounded_paths::look(path, move || found_directly(&asked, emulator.as_deref())) {
+        Looked::NotAnswering => unreachable(Storage::NotAnswering),
+        Looked::Answered(Err(why)) => unreachable(why),
+        // No card there, while the drive its folder was last on has gone
+        // from the mount table (a USB drive pulled out): disconnected, its
+        // cards kept; never "no card". Only the table is consulted.
+        Looked::Answered(Ok(None))
+            if crate::bounded_paths::judged(path.parent().unwrap_or(path), Storage::Missing)
+                == Storage::Disconnected =>
+        {
+            unreachable(Storage::Disconnected)
+        }
+        Looked::Answered(Ok(card)) => {
+            if card.is_some() {
+                crate::bounded_paths::note_answered(path.parent().unwrap_or(path));
+            }
+            card
+        }
+    }
+}
+
+/// The card at `path`, or why its drive could not say.
+fn found_directly(
+    path: &Path,
+    emulator: Option<&str>,
+) -> Result<Option<FoundCard>, crate::bounded_paths::Storage> {
+    let format = match sniff_format_checked(path) {
+        Ok(format) => format,
+        Err(error) => {
+            let why = crate::bounded_paths::Storage::from_error(&error);
+            if why.keeps_last_known() {
+                return Err(why);
+            }
+            CardFormat::NotACard
+        }
+    };
+    Ok((format != CardFormat::NotACard).then(|| FoundCard {
         path: path.to_path_buf(),
         emulator: emulator.map(str::to_string),
         format,
@@ -201,7 +260,7 @@ fn found(path: &Path, emulator: Option<&str>) -> Option<FoundCard> {
             .ok()
             .filter(|metadata| metadata.is_file())
             .map_or(0, |metadata| metadata.len()),
-    })
+    }))
 }
 
 /// PS1 cards inside an RPCS3 storage folder (`dev_hdd0`): each PS1 Classic
@@ -222,12 +281,7 @@ pub(crate) fn find_rpcs3_cards_where(
     if !allowed(&games) {
         return cards;
     }
-    let mut titles: Vec<PathBuf> = fs::read_dir(games)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .collect();
+    let mut titles: Vec<PathBuf> = listed(&games).into_iter().map(|(path, _)| path).collect();
     titles.sort();
     for title in titles.into_iter().take(4096) {
         cards.extend(cards_in(&title.join("USRDIR/SAVEDATA")));
@@ -243,7 +297,11 @@ pub fn without_duplicates(cards: Vec<FoundCard>) -> Vec<FoundCard> {
     let mut unique: Vec<FoundCard> = cards
         .into_iter()
         .filter(|card| {
-            seen.insert(fs::canonicalize(&card.path).unwrap_or_else(|_| card.path.clone()))
+            let asked = card.path.clone();
+            let real = crate::bounded_paths::look(&card.path, move || fs::canonicalize(asked).ok())
+                .answered()
+                .flatten();
+            seen.insert(real.unwrap_or_else(|| card.path.clone()))
         })
         .collect();
     unique.sort_by(|left, right| left.path.cmp(&right.path));
@@ -339,6 +397,13 @@ fn flycast_folders(
 /// `Dreamcast.VMUPath` from Flycast's `emu.cfg`, when it names an absolute
 /// folder.
 pub(crate) fn flycast_vmu_path(settings: &Path) -> Option<PathBuf> {
+    let asked = settings.to_path_buf();
+    crate::bounded_paths::look(settings, move || flycast_vmu_path_directly(&asked))
+        .answered()
+        .flatten()
+}
+
+fn flycast_vmu_path_directly(settings: &Path) -> Option<PathBuf> {
     let metadata = fs::symlink_metadata(settings).ok()?;
     if !metadata.is_file() || metadata.len() > 1024 * 1024 {
         return None;
@@ -389,12 +454,10 @@ pub(crate) fn find_cards_in_standard_folders_where(
         if !allowed(&folder) {
             continue;
         }
-        let mut sub_folders: Vec<PathBuf> = fs::read_dir(&folder)
+        let mut sub_folders: Vec<PathBuf> = listed(&folder)
             .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .map(|entry| entry.path())
+            .filter(|(_, is_folder)| *is_folder)
+            .map(|(path, _)| path)
             .collect();
         sub_folders.sort();
         for sub_folder in sub_folders.into_iter().take(1024) {
@@ -507,7 +570,14 @@ pub fn find_configured_cards() -> CardSearch {
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
                 .unwrap_or_else(|| home.join(".local/share"));
-            super::seen_cards::find_seen_cards(&home, &data)
+            // Backstop (review A1): a look inside that was missed gives up
+            // only this part, named; the page keeps the cards seen before.
+            match crate::bounded_paths::bounded_job(SEEN_CARDS_JOB, move || {
+                super::seen_cards::find_seen_cards(&home, &data)
+            }) {
+                crate::bounded_paths::Looked::Answered(seen) => seen,
+                crate::bounded_paths::Looked::NotAnswering => Vec::new(),
+            }
         })
         .unwrap_or_default();
     part("cards seen before", cards.len());

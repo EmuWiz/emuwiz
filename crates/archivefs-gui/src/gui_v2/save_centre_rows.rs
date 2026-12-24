@@ -22,10 +22,16 @@ pub(super) fn modified_times(records: &[PersistentStateRecord]) -> Modified {
     records
         .iter()
         .filter_map(|record| {
-            let modified = std::fs::symlink_metadata(&record.path)
-                .ok()?
-                .modified()
-                .ok()?;
+            // Through the check's gate: a drive that stopped answering
+            // leaves this save without a time, never holds up the rest.
+            let asked = record.path.clone();
+            let modified = archivefs_core::bounded_paths::look(&record.path, move || {
+                std::fs::symlink_metadata(asked)
+                    .and_then(|found| found.modified())
+                    .ok()
+            })
+            .answered()
+            .flatten()?;
             let seconds = match modified.duration_since(UNIX_EPOCH) {
                 Ok(after) => i64::try_from(after.as_secs()).ok()?,
                 Err(before) => -i64::try_from(before.duration().as_secs()).ok()?,
@@ -50,6 +56,13 @@ struct CardStamp {
 }
 
 fn card_stamp(path: &std::path::Path) -> Option<CardStamp> {
+    let asked = path.to_path_buf();
+    archivefs_core::bounded_paths::look(path, move || card_stamp_directly(&asked))
+        .answered()
+        .flatten()
+}
+
+fn card_stamp_directly(path: &std::path::Path) -> Option<CardStamp> {
     // Followed: a card kept behind a link is the file that is changed, and
     // the stamp must be that file's.
     let metadata = std::fs::metadata(path).ok()?;
@@ -94,12 +107,13 @@ pub(super) fn card_looks(
     stopped: &dyn Fn() -> bool,
 ) -> CardLooks {
     static KEPT: std::sync::OnceLock<CardLookCache> = std::sync::OnceLock::new();
-    card_looks_with(
-        records,
-        KEPT.get_or_init(Default::default),
-        &read_card_header,
-        stopped,
-    )
+    let read = |path: &std::path::Path| {
+        let asked = path.to_path_buf();
+        archivefs_core::bounded_paths::look(path, move || read_card_header(&asked))
+            .answered()
+            .flatten()
+    };
+    card_looks_with(records, KEPT.get_or_init(Default::default), &read, stopped)
 }
 
 fn card_looks_with(

@@ -49,12 +49,77 @@ impl Folders {
     }
 }
 
+/// Cards (and GameCube cards / N64 paks) from the last search that this
+/// one could not check: under a folder whose drive did not answer, found by
+/// an emulator whose search was given up, or (for GameCube/N64) when that
+/// search was given up. They are kept, and their paths returned to be
+/// marked "not checked" (nothing opens or changes them).
+fn keep_from_last_search(
+    cards: &mut Vec<FoundCard>,
+    before: Vec<FoundCard>,
+    seen: &mut Vec<archivefs_core::memory_card_manager::seen_cards::SeenCard>,
+    before_seen: Vec<archivefs_core::memory_card_manager::seen_cards::SeenCard>,
+    unreachable: &[PathBuf],
+    silent_jobs: &[String],
+) -> std::collections::HashSet<PathBuf> {
+    let mut not_checked = std::collections::HashSet::new();
+    let under_silent =
+        |path: &std::path::Path| unreachable.iter().any(|folder| path.starts_with(folder));
+    for card in before {
+        let silent_emulator = card
+            .emulator
+            .as_deref()
+            .is_some_and(|name| silent_jobs.iter().any(|job| job == name));
+        if (under_silent(&card.path) || silent_emulator)
+            && !cards.iter().any(|now| now.path == card.path)
+        {
+            not_checked.insert(card.path.clone());
+            cards.push(card);
+        }
+    }
+    let seen_given_up = silent_jobs
+        .iter()
+        .any(|job| job == discovery::SEEN_CARDS_JOB);
+    for card in before_seen {
+        if (seen_given_up || under_silent(&card.path))
+            && !seen.iter().any(|now| now.path == card.path)
+        {
+            not_checked.insert(card.path.clone());
+            seen.push(card);
+        }
+    }
+    not_checked
+}
+
+/// The name the search for card editors is given up under.
+const CARD_EDITORS_JOB: &str = "Card editors";
+
+/// The card editors found by `find`, as one bounded job on this thread's
+/// gate: if it does not answer within `limit` (a program folder on a drive
+/// that does not answer), simply no editor is offered.
+fn card_editors_within(
+    limit: std::time::Duration,
+    find: impl FnOnce() -> Vec<ExternalTool> + Send + 'static,
+) -> Vec<ExternalTool> {
+    match archivefs_core::bounded_paths::bounded_job_within(CARD_EDITORS_JOB, limit, find) {
+        archivefs_core::bounded_paths::Looked::Answered(tools) => tools,
+        archivefs_core::bounded_paths::Looked::NotAnswering => Vec::new(),
+    }
+}
+
 enum Outcome {
     Found {
         search: CardSearch,
         tools: Vec<ExternalTool>,
         backups: Vec<CardBackup>,
         gists: HashMap<PathBuf, Gist>,
+        /// Folders whose drive did not answer or is disconnected: the cards
+        /// listed there before are kept, marked, and not opened.
+        unreachable: Vec<PathBuf>,
+        /// Searches given up because a look inside waited on a drive that
+        /// does not answer: an emulator's name, or the GameCube/N64 search.
+        /// What they found before is kept the same way (review A3).
+        silent_jobs: Vec<String>,
     },
     Card(PathBuf, Result<CardReport, String>, Vec<VmuIcon>),
     Backup(Result<CardBackup, String>, Vec<CardBackup>),
@@ -135,6 +200,9 @@ pub(super) struct State {
     job: Option<Receiver<Outcome>>,
     busy: Option<&'static str>,
     cards: Vec<FoundCard>,
+    /// Cards kept from the last search because their drive did not answer
+    /// or is disconnected this time: listed, never opened or changed.
+    not_checked: std::collections::HashSet<PathBuf>,
     unavailable: Vec<String>,
     /// Show the cards as a plain list instead of picture tiles.
     list_view: bool,
@@ -220,11 +288,23 @@ impl State {
                 tools,
                 backups,
                 gists,
+                unreachable,
+                silent_jobs,
             } => {
                 self.gists = gists;
+                let before = std::mem::take(&mut self.cards);
+                let before_seen = std::mem::take(&mut self.seen);
                 self.cards = search.cards;
-                self.unavailable = search.unavailable;
                 self.seen = search.seen;
+                self.not_checked = keep_from_last_search(
+                    &mut self.cards,
+                    before,
+                    &mut self.seen,
+                    before_seen,
+                    &unreachable,
+                    &silent_jobs,
+                );
+                self.unavailable = search.unavailable;
                 self.tools = tools;
                 self.backups = backups;
             }
@@ -302,7 +382,11 @@ impl State {
         let only = self.only_folder.clone();
         let backups = self.folders().map(|folders| folders.backups).ok();
         self.start(ctx, "Looking for memory cards…", move || {
-            let (search, tools) = match only {
+            // Every look through one gate (owner 2026-12-24): a drive that
+            // does not answer holds up nothing and loses no card.
+            let gate = std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new());
+            super::saves_states::folder_mounts::remember_saved(&gate);
+            let (mut search, tools) = archivefs_core::bounded_paths::with_gate(&gate, || match only {
                 Some(folder) => (
                     CardSearch {
                         cards: discovery::find_cards_in(&folder, None),
@@ -313,21 +397,62 @@ impl State {
                 ),
                 None => (
                     discovery::find_configured_cards(),
-                    external_tools::find_external_tools(),
+                    // Lists every program folder (review A2): bounded; if
+                    // given up, simply no editor is offered.
+                    card_editors_within(
+                        std::time::Duration::from_secs(20),
+                        external_tools::find_external_tools,
+                    ),
                 ),
-            };
-            let gists = search
-                .cards
-                .iter()
-                .take(GIST_LIMIT)
-                .map(|card| (card.path.clone(), gist_of(card)))
-                .collect();
+            });
+            let mut unreachable = Vec::new();
+            for (folder, why) in gate.not_answering() {
+                search.unavailable.push(format!(
+                    "{} ({}). Cards listed there before are kept below, marked; nothing was changed.",
+                    folder.display(),
+                    if why == archivefs_core::bounded_paths::Storage::Disconnected {
+                        "its drive is disconnected"
+                    } else {
+                        "its drive did not answer in time"
+                    }
+                ));
+                unreachable.push(folder);
+            }
+            // Each card's contents through the same gate: one whose drive
+            // stops answering gets no summary, never holds up the rest.
+            let gists = archivefs_core::bounded_paths::with_gate(&gate, || {
+                search
+                    .cards
+                    .iter()
+                    .take(GIST_LIMIT)
+                    .filter_map(|card| {
+                        let asked = card.clone();
+                        archivefs_core::bounded_paths::look_while_progressing(&card.path, move || gist_of(&asked))
+                            .answered()
+                            .map(|gist| (card.path.clone(), gist))
+                    })
+                    .collect()
+            });
+            let silent_jobs = gate.jobs_not_answering();
+            for job in &silent_jobs {
+                if job != CARD_EDITORS_JOB {
+                    search.unavailable.push(format!(
+                        "{job}: a drive its settings or folders name did not answer in time, so it was not searched now. Cards found there before are kept below, marked; nothing was changed."
+                    ));
+                }
+            }
             Outcome::Found {
                 search,
                 tools,
                 gists,
+                unreachable,
+                silent_jobs,
                 backups: backups
-                    .map(|root| backup::list_backups(&root))
+                    .map(|root| {
+                        archivefs_core::bounded_paths::with_gate(&gate, || {
+                            backup::list_backups(&root)
+                        })
+                    })
                     .unwrap_or_default(),
             }
         });
@@ -522,7 +647,7 @@ pub(super) fn show(
     let mut open = None;
     let total = state.cards.len() + state.seen.len();
     page_kit::section_title(ui, &format!("Cards found ({total})"));
-    if total == 0 && idle {
+    if total == 0 && idle && state.unavailable.is_empty() {
         ui.label(
             "No memory cards were found in the save folders of PCSX2, DuckStation, \
              RetroArch, RPCS3 or Flycast. Use “Open a card file…” for a card kept \
@@ -725,8 +850,24 @@ pub(super) fn show(
     for line in &state.unavailable {
         ui.colored_label(ui.visuals().warn_fg_color, format!("Not readable: {line}"));
     }
+    if !state.not_checked.is_empty() {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            format!(
+                "{} card(s) are kept from the last search: their drive did not answer or is disconnected, so they were not checked now and cannot be opened or changed until it answers. Refresh tries again.",
+                state.not_checked.len()
+            ),
+        );
+    }
     if let Some(path) = open {
-        state.open(ui.ctx(), path);
+        if state.not_checked.contains(&path) {
+            state.message = Some((
+                false,
+                "This card's drive did not answer or is disconnected, so it was not opened. Nothing was changed; Refresh tries again.".into(),
+            ));
+        } else {
+            state.open(ui.ctx(), path);
+        }
     }
 
     let mut export = None;

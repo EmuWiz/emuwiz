@@ -14537,6 +14537,37 @@ fn a_save_location_that_did_not_answer_is_named_never_shown_as_no_saves() {
     );
 }
 
+/// ORACLE 2026-12-24: when saves from the last check are kept for a
+/// location that did not answer, the note says they stay listed and marked,
+/// never that they are not listed.
+#[test]
+fn a_location_that_did_not_answer_with_kept_saves_says_they_stay_listed() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut record = state_record(PersistentStateType::NativeSave, StateEmulator::RetroArch);
+    record
+        .warnings
+        .push(super::saves_states::KEPT_FROM_LAST_CHECK.into());
+    let mut inventory = saves_inventory(vec![record]);
+    inventory.warnings.push(format!(
+        "RetroArch: /net-share/retroarch/saves {}",
+        super::saves_states::DID_NOT_ANSWER
+    ));
+    app.saves_states.inventory = Some(inventory);
+    app.router.current = Route::Section(Section::Saves);
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("EmuWiz last found there stay listed, marked")),
+        "{strings:?}"
+    );
+    assert!(
+        !strings.iter().any(|value| value.contains("not listed")),
+        "never 'not listed' while they are"
+    );
+}
+
 /// ORACLE 2026-12-24: a save kept from the last check because its location
 /// did not answer is shown, but nothing is offered on its old entry.
 #[test]
