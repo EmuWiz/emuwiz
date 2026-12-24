@@ -108,6 +108,10 @@ pub use discovery_import::{
     DiscoveryImportUndoPreview, DiscoveryImportUndoResult,
 };
 mod catalogue_health;
+mod checks_follow_drive;
+#[cfg(test)]
+#[path = "database/checks_follow_drive_tests.rs"]
+mod checks_follow_drive_tests;
 mod nested_scan;
 pub use installed_games::{
     INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,

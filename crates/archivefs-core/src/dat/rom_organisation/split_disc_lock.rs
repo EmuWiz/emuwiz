@@ -58,6 +58,15 @@ impl SplitSetLock {
 /// `journals`, after following later renames of its main file, plus the
 /// current path of any of its files History moved on.
 pub(crate) fn split_set_locks(journals: &[RenameTransaction]) -> BTreeMap<PathBuf, SplitSetLock> {
+    // With the numbers the drives have now: files are followed from one
+    // journal to the next, and a drive may have got another one in between.
+    #[cfg(unix)]
+    let journals: &[RenameTransaction] = &journals
+        .iter()
+        .map(|journal| {
+            crate::dat::rename_apply::drive_number::with_numbers_now(journal).into_owned()
+        })
+        .collect::<Vec<_>>();
     let moves = LaterMoves::new(journals);
     let mut locks = BTreeMap::new();
     for journal in journals {
