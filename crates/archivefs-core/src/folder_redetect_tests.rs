@@ -738,7 +738,10 @@ fn a_stopped_confirmation_keeps_what_it_wrote_and_the_next_start_finishes_it() {
     let mut lib = Lib::new();
     let games = crate::database::confirmed_folders::WRITE_BATCH * 2 + 30;
     for index in 0..games {
-        lib.game(&format!("sega-32x/Game{index}.iso"), None);
+        lib.game(
+            &format!("amiga/Game{index}.adf"),
+            Some(("Amiga", "folder_alias")),
+        );
     }
     let stop = std::sync::atomic::AtomicBool::new(true);
     assert!(
