@@ -11456,7 +11456,7 @@ fn a_list_in_use_says_so_and_asks_for_nothing() {
         ),
         (
             vec!["never_heard_of"],
-            Some("There is nothing for you to do."),
+            Some("What the check noted is under the details."),
         ),
     ] {
         let output = card(codes.iter().map(|code| noted(code)).collect(), |_| {});
@@ -11488,6 +11488,41 @@ fn a_list_in_use_says_so_and_asks_for_nothing() {
     ] {
         assert!(rendered_text_contains(&card(Vec::new(), change), "Next:"));
     }
+}
+
+#[test]
+fn a_list_in_use_is_green_only_when_what_was_noted_is_known_and_harmless() {
+    let tone = |codes: &[&'static str], known: bool| {
+        let noted = codes
+            .iter()
+            .map(|code| diagnostic(DiagnosticSeverity::Warning, code, "noted"))
+            .collect::<Vec<_>>();
+        let state = if codes.is_empty() {
+            DatHealthState::Valid
+        } else {
+            DatHealthState::ValidWithWarnings
+        };
+        let (_fixture, page) = page_with_report(vec![noted], state, false, None);
+        let mut row = page.view().rows.remove(0);
+        row.catalogue_use = CatalogueUse::InUse;
+        row.use_unsaved = false;
+        if !known {
+            row.groups.clear();
+        }
+        (health_label(&row), row_health_tone(&row))
+    };
+    let green = ("In use".to_string(), widgets::StatusTone::Success);
+    let neutral = ("In use".to_string(), widgets::StatusTone::Pending);
+    assert_eq!(tone(&[], true), green);
+    assert_eq!(tone(&["checksum_dropped"], true), green);
+    // After a start the reason is not known any more.
+    assert_eq!(tone(&["checksum_dropped"], false), neutral);
+    assert_eq!(tone(&["document_truncated"], false), neutral);
+    assert_eq!(tone(&["checksum_dropped", "never_heard_of"], true), neutral);
+    assert_eq!(
+        tone(&["document_truncated"], true).1,
+        widgets::StatusTone::Warning
+    );
 }
 
 /// A MAME software list names its own description file. That is how all of

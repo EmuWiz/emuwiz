@@ -14660,9 +14660,20 @@ fn quietly_in_use(row: &DatSourceRowView) -> bool {
         && !row.groups.iter().any(|group| group.code == CUT_OFF)
 }
 
+/// Green only when nothing was noted, or all of it is known and harmless.
+/// After a start only the verdict is known: the file may be cut off.
 fn row_health_tone(row: &DatSourceRowView) -> widgets::StatusTone {
     if quietly_in_use(row) {
-        widgets::StatusTone::Success
+        let noted = row.groups_of(DiagnosticSeverity::Warning);
+        let harmless = !noted.is_empty()
+            && noted
+                .iter()
+                .all(|group| noted_in_plain_words(group.code).is_some());
+        if row.health_state == DatHealthState::Valid || harmless {
+            widgets::StatusTone::Success
+        } else {
+            widgets::StatusTone::Pending
+        }
     } else {
         health_tone(row.health_state)
     }
@@ -14835,9 +14846,11 @@ fn show_diagnostics_summary(
             }
             if said.is_empty() {
                 ui.label(
-                    egui::RichText::new("The catalogue works. There is nothing for you to do.")
-                        .color(theme::muted(ui))
-                        .small(),
+                    egui::RichText::new(
+                        "The catalogue works. What the check noted is under the details.",
+                    )
+                    .color(theme::muted(ui))
+                    .small(),
                 );
             }
         } else {
