@@ -344,6 +344,8 @@ pub(super) struct State {
     pub moving: bool,
     /// The working phase is an Undo (its own words; the page stays locked).
     pub undoing: bool,
+    /// What the running Undo is for: None = the last run, Some(id) = one folder move.
+    undo_scope: Option<String>,
     /// The working phase is settling interrupted folder moves.
     pub settling: bool,
     /// The person asked to close while a change runs: close once it has ended.
@@ -601,10 +603,11 @@ impl State {
                 if report.organised + report.to_unknown > 0 {
                     self.library_changed = true;
                 }
-                // Added to, never overwritten: an earlier run not yet put back
-                // stays undoable beside this one.
-                self.applied.extend(transactions);
-                self.applied_folders.extend(records);
+                // "Undo this organisation" is the last run only. An earlier
+                // run's folder moves stay in the journal's list on this page
+                // and its games in History, each as an entry of its own.
+                self.applied = transactions;
+                self.applied_folders = records;
                 self.forget_listing();
                 self.pending_folder_moves = Some(pending_folder_moves());
                 self.phase = Phase::Done(report);
@@ -618,8 +621,21 @@ impl State {
                     left_folders,
                     left_transactions,
                 } = *outcome;
-                self.applied_folders = left_folders;
-                self.applied = left_transactions;
+                match self.undo_scope.take() {
+                    // The last run: what was not put back is what is left.
+                    None => {
+                        self.applied_folders = left_folders;
+                        self.applied = left_transactions;
+                    }
+                    // One folder move: only that id may leave the last run's
+                    // list, and only when it is back; a long Undo that was
+                    // stopped earlier is not forgotten.
+                    Some(id) => {
+                        if left_folders.iter().all(|r| r.id != id) {
+                            self.applied_folders.retain(|r| r.id != id);
+                        }
+                    }
+                }
                 self.forget_listing();
                 self.library_changed = true;
                 // An Undo that failed part-way leaves a record open: read it again.
@@ -667,18 +683,26 @@ impl State {
     pub(super) fn undo(&mut self) {
         let ids: Vec<String> = self.applied_folders.iter().map(|r| r.id.clone()).collect();
         let transactions = self.applied.clone();
-        self.start_undo(&ids, transactions);
+        self.start_undo(&ids, transactions, None);
+    }
+
+    /// How many games and folders "Undo this organisation" would put back.
+    pub(super) fn last_run_count(&self) -> usize {
+        undo_total(&self.applied_folders, &self.applied)
     }
 
     /// Puts one completed folder move back, chosen from the journal's list.
     pub(super) fn undo_folder_move(&mut self, id: &str) {
-        self.start_undo(&[id.to_string()], Vec::new());
+        self.start_undo(&[id.to_string()], Vec::new(), Some(id.to_string()));
     }
 
+    /// `scope`: None = the last run; Some(id) = that one folder move only
+    /// (the last run's own lists are then touched only to drop that id).
     fn start_undo(
         &mut self,
         folder_ids: &[String],
         transactions: Vec<archivefs_core::dat::rename_apply::RenameTransaction>,
+        scope: Option<String>,
     ) {
         if self.busy() {
             return;
@@ -686,39 +710,94 @@ impl State {
         let Ok(journal) =
             archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
         else {
-            self.undo_message = Some("The journal folder is not available; use History.".into());
+            self.undo_message = Some(
+                "The journal folder cannot be read, so nothing was changed. Try again later."
+                    .into(),
+            );
             return;
         };
-        // The journal is the truth about a folder move, not the page's copy:
-        // oldest first, so the worker takes the newest first.
-        let mut folders: Vec<FolderMoveRecord> = folder_move::records(&journal)
-            .into_iter()
-            .filter(|r| folder_ids.contains(&r.id))
-            .collect();
-        folders.reverse();
-        // A record the journal no longer shows but the page still holds is
-        // kept in the plan, so Undo says why it cannot be put back.
-        for held in &self.applied_folders {
-            if folder_ids.contains(&held.id) && !folders.iter().any(|r| r.id == held.id) {
-                folders.insert(0, held.clone());
-            }
-        }
         self.undo_message = None;
         self.phase = Phase::Working("Putting the moves back. Each one is journalled.");
         self.moving = true;
         self.undoing = true;
+        self.undo_scope = scope;
         let progress = Arc::new(Progress::default());
-        progress
-            .total
-            .store(undo_total(&folders, &transactions), Ordering::Relaxed);
+        progress.total.store(
+            undo_total(&self.applied_folders, &transactions),
+            Ordering::Relaxed,
+        );
         self.progress = progress.clone();
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
+        let folder_ids = folder_ids.to_vec();
         crate::gui_v2::backend::spawn_worker(move || {
-            let outcome = run_undo(folders, transactions, &journal, &progress);
+            // The journal is the truth, read here and never on the window
+            // thread: a record it cannot give is named and left untouched,
+            // never planned from the page's copy (which could overwrite it).
+            let (folders, mut notes) = journal_folders(&journal, &folder_ids);
+            let (fresh, more) = journal_transactions(&journal, transactions);
+            notes.extend(more);
+            progress
+                .total
+                .store(undo_total(&folders, &fresh), Ordering::Relaxed);
+            let outcome = run_undo(folders, fresh, notes, &journal, &progress);
             let _ = sender.send(Message::Undone(Box::new(outcome)));
         });
     }
+}
+
+/// The journal's folder-move records for `ids`, oldest first (the worker takes
+/// the newest first), and a note for each id the journal cannot give.
+fn journal_folders(journal: &Path, ids: &[String]) -> (Vec<FolderMoveRecord>, Vec<String>) {
+    let mut folders: Vec<FolderMoveRecord> = folder_move::records(journal)
+        .into_iter()
+        .filter(|r| ids.contains(&r.id))
+        .collect();
+    let notes = ids
+        .iter()
+        .filter(|id| !folders.iter().any(|r| &r.id == *id))
+        .map(|id| {
+            format!(
+                "folder move {id} cannot be read from the journal and was left untouched (it is never overwritten)"
+            )
+        })
+        .collect();
+    folders.reverse();
+    (folders, notes)
+}
+
+/// Each page transaction as the journal holds it now. One already put back is
+/// dropped (it must never be recorded as applied again); one the journal
+/// cannot give is named and left untouched.
+fn journal_transactions(
+    journal: &Path,
+    held: Vec<archivefs_core::dat::rename_apply::RenameTransaction>,
+) -> (
+    Vec<archivefs_core::dat::rename_apply::RenameTransaction>,
+    Vec<String>,
+) {
+    use archivefs_core::dat::rename_apply::journal::{journal_path, read_journal};
+    use archivefs_core::dat::rename_apply::model::TransactionState;
+    let mut fresh = Vec::new();
+    let mut notes = Vec::new();
+    for transaction in held {
+        let id = transaction.transaction_id;
+        match journal_path(journal, &id).map(|path| read_journal(&path)) {
+            Some(Ok(now))
+                if matches!(
+                    now.state,
+                    TransactionState::Applied | TransactionState::RollbackFailed
+                ) =>
+            {
+                fresh.push(now)
+            }
+            Some(Ok(_)) => {}
+            _ => notes.push(format!(
+                "organisation {id} cannot be read from the journal and was left untouched"
+            )),
+        }
+    }
+    (fresh, notes)
 }
 
 /// Games the Undo will put back: every applied entry, and each folder move
@@ -738,6 +817,21 @@ fn undo_total(
                     .max(1)
             })
             .sum::<usize>()
+}
+
+/// How long one look at a folder's place may take before the drive counts as
+/// not answering.
+const PLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// `symlink_metadata` that gives up after `wait`: None = no answer in time
+/// (the stuck look is left to finish on its own thread).
+fn stat_bounded(path: &Path, wait: std::time::Duration) -> Option<std::io::Result<()>> {
+    let (sender, receiver) = mpsc::channel();
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = sender.send(std::fs::symlink_metadata(&path).map(|_| ()));
+    });
+    receiver.recv_timeout(wait).ok()
 }
 
 /// One line saying what a completed folder move is: from, to, when, how many
@@ -769,19 +863,36 @@ fn when_text(at_unix: u64) -> String {
 /// where its folder is now. A place that cannot be read is "cannot check now",
 /// never "gone".
 fn list_committed_in(journal: &Path) -> Vec<ListedFolderMove> {
+    let mut drive_silent = false;
     folder_move::records(journal)
         .into_iter()
         .filter(|record| record.state == folder_move::FolderMoveState::Committed)
         .map(|record| {
-            let place = match std::fs::symlink_metadata(&record.destination) {
-                Ok(_) => Place::Found,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Place::NotThere,
-                Err(_) => Place::CannotCheckNow,
+            // The list comes first; a place that does not answer in time (a
+            // hanging drive) is "cannot check now", and the places after it
+            // are not asked, so one dead drive costs one wait, not one per row.
+            let place = if drive_silent {
+                Place::CannotCheckNow
+            } else {
+                match stat_bounded(&record.destination, PLACE_WAIT) {
+                    Some(Ok(())) => Place::Found,
+                    Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Place::NotThere
+                    }
+                    _ => {
+                        drive_silent = true;
+                        Place::CannotCheckNow
+                    }
+                }
             };
             ListedFolderMove { record, place }
         })
         .collect()
 }
+
+/// Where something that was not put back can be found again.
+const WHERE_LEFT: &str =
+    "Nothing is lost: folder moves stay listed on this page, and games are in History.";
 
 /// What a worker's Undo gives back: the message for the page and the records
 /// it did not get to (a stop between two records), in their original order.
@@ -797,11 +908,14 @@ struct UndoOutcome {
 fn run_undo(
     folders: Vec<FolderMoveRecord>,
     transactions: Vec<archivefs_core::dat::rename_apply::RenameTransaction>,
+    notes: Vec<String>,
     journal: &std::path::Path,
     progress: &Progress,
 ) -> UndoOutcome {
     let mut restored = 0;
-    let mut problems = Vec::new();
+    let mut problems = notes;
+    // Games a stop left alone: counted, never listed by name.
+    let mut not_reached_games = 0usize;
     // What this Undo put back, for RetroArch's playlists.
     let mut back: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     let mut history_ids: Vec<String> = Vec::new();
@@ -867,11 +981,15 @@ fn run_undo(
                         .done
                         .fetch_add(rolled_back.len().max(1), Ordering::Relaxed);
                     keep = true;
-                    problems.extend(
-                        failed
-                            .into_iter()
-                            .map(|(p, why)| format!("{}: {why}", p.display())),
-                    );
+                    // A game a stop did not reach is counted, never named
+                    // (thousands of paths); only a real failure is named.
+                    for (path, why) in failed {
+                        if why.starts_with("rollback cancelled") {
+                            not_reached_games += 1;
+                        } else {
+                            problems.push(format!("{}: {why}", path.display()));
+                        }
+                    }
                 }
                 RollbackResult::RollbackFailed { failed } => {
                     keep = true;
@@ -918,7 +1036,7 @@ fn run_undo(
         )
     } else {
         format!(
-            "Undo reversed {restored} move(s); some need History: {}.{playlists}",
+            "Undo reversed {restored} move(s); some could not be put back: {}. {WHERE_LEFT}{playlists}",
             problems.join("; ")
         )
     };
@@ -929,11 +1047,14 @@ fn run_undo(
             "Undo could not put everything back"
         };
         message = format!(
-            "{why}: {restored} move(s) are back, {not_put_back} record(s) are not put back yet and stay journalled. Press Undo again to finish them.{}",
+            "{why}: {restored} move(s) are back, {not_put_back} record(s) ({not_reached_games} game(s) not reached) are not put back yet and stay journalled. Press Undo again to finish them.{}",
             if problems.is_empty() {
                 String::new()
             } else {
-                format!(" Some need History: {}.", problems.join("; "))
+                format!(
+                    " Some could not be put back: {}. {WHERE_LEFT}",
+                    problems.join("; ")
+                )
             }
         );
     }
@@ -1272,29 +1393,65 @@ mod tests {
         let journal = journal_with_dev_10_5_record();
         let record = list_committed_in(journal.path()).remove(0).record;
         let progress = Progress::default();
-        let outcome = run_undo(vec![record], Vec::new(), journal.path(), &progress);
+        let outcome = run_undo(
+            vec![record],
+            Vec::new(),
+            Vec::new(),
+            journal.path(),
+            &progress,
+        );
         assert!(
-            outcome.message.contains("need History"),
+            outcome.message.contains("could not be put back"),
             "{}",
             outcome.message
         );
         assert_eq!(list_committed_in(journal.path()).len(), 1, "still offered");
     }
 
-    /// A new run adds to what is waiting to be undone, never replaces it
-    /// (stop, organise again, then Undo the first one still works).
-    #[test]
-    fn a_new_run_adds_to_the_undoable_list_never_replaces_it() {
-        let mut state = State::default();
-        state.applied_folders.push(folder_record("first"));
+    fn send_applied(state: &mut State, folder_id: &str) {
         let (sender, receiver) = mpsc::channel();
         state.receiver = Some(receiver);
         sender
             .send(Message::Applied(
                 Box::default(),
                 Vec::new(),
-                vec![folder_record("second")],
+                vec![folder_record(folder_id)],
             ))
+            .unwrap();
+        state.poll();
+    }
+
+    /// "Undo this organisation" is the last run only: 3,000 games in the
+    /// morning and 20 in the evening must not both go back on one press.
+    #[test]
+    fn undo_this_organisation_is_the_last_run_only_and_says_how_many() {
+        let mut state = State::default();
+        send_applied(&mut state, "morning");
+        send_applied(&mut state, "evening");
+        let ids: Vec<_> = state
+            .applied_folders
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(ids, ["evening"], "only the last run");
+        assert_eq!(state.last_run_count(), 1);
+    }
+
+    /// Putting one folder move back from the list forgets only that move:
+    /// a long Undo that was stopped earlier is still waiting.
+    #[test]
+    fn putting_one_folder_back_forgets_only_that_one() {
+        let mut state = State::default();
+        state.applied_folders = vec![folder_record("a"), folder_record("b")];
+        state.undo_scope = Some("a".into());
+        let (sender, receiver) = mpsc::channel();
+        state.receiver = Some(receiver);
+        sender
+            .send(Message::Undone(Box::new(UndoOutcome {
+                message: "done".into(),
+                left_folders: Vec::new(),
+                left_transactions: Vec::new(),
+            })))
             .unwrap();
         state.poll();
         let ids: Vec<_> = state
@@ -1302,7 +1459,26 @@ mod tests {
             .iter()
             .map(|r| r.id.as_str())
             .collect();
-        assert_eq!(ids, ["first", "second"]);
+        assert_eq!(ids, ["b"], "the stopped Undo's rest is kept");
+    }
+
+    /// A record the journal cannot give (missing or unreadable) is named and
+    /// never planned from the page's copy, so it is never overwritten.
+    #[test]
+    fn an_unreadable_folder_record_is_named_and_never_planned() {
+        let journal = journal_with_dev_10_5_record();
+        let dir = journal.path().join(folder_move::JOURNAL_SUBDIR);
+        std::fs::write(dir.join("1766000000001-broken.json"), "{ not a record").unwrap();
+        let ids = vec![
+            "1766000000000-made-up".to_string(),
+            "1766000000001-broken".to_string(),
+        ];
+        let (folders, notes) = journal_folders(journal.path(), &ids);
+        assert_eq!(folders.len(), 1, "only the readable one is planned");
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("1766000000001-broken") && notes[0].contains("left untouched"));
+        let text = std::fs::read_to_string(dir.join("1766000000001-broken.json")).unwrap();
+        assert_eq!(text, "{ not a record", "never overwritten");
     }
 
     /// A worker that dies leaves the page's lists as they were and asks for
@@ -1330,6 +1506,7 @@ mod tests {
         progress.cancel.store(true, Ordering::Relaxed);
         let outcome = run_undo(
             vec![folder_record("a"), folder_record("b")],
+            Vec::new(),
             Vec::new(),
             journal.path(),
             &progress,

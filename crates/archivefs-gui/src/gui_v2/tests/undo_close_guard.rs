@@ -103,3 +103,23 @@ fn a_running_organise_undo_holds_back_a_scan_a_reload_and_renaming() {
     app.folder_check.organise.stop_pretending();
     assert!(!app.catalogue_being_changed());
 }
+
+/// A close asked for during an Undo must not wait for a mouse move to be
+/// noticed: the window keeps asking for a repaint while a change runs.
+#[test]
+fn a_running_change_keeps_asking_for_a_repaint() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    frame(&context, &mut app, SIZE);
+    app.folder_check.organise.pretend_undo_running();
+    let output = frame(&context, &mut app, SIZE);
+    let delay = output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|viewport| viewport.repaint_delay)
+        .expect("a root viewport");
+    assert!(
+        delay <= std::time::Duration::from_millis(600),
+        "a repaint is asked for soon, not only on input: {delay:?}"
+    );
+}

@@ -1205,11 +1205,14 @@ impl App {
             }
             if (!organise.applied.is_empty() || !organise.applied_folders.is_empty())
                 && ui
-                    .add_enabled(!checking && !organise.busy(), egui::Button::new("Undo this organisation"))
+                    .add_enabled(!checking && !organise.busy(), egui::Button::new(format!(
+                        "Undo this organisation ({} games and folders)",
+                        organise.last_run_count()
+                    )))
                     .on_hover_text(if checking {
                         "Wait for the library to finish loading or scanning, then Undo."
                     } else {
-                        "Puts back the last organisation: every game and game folder it moved."
+                        "Puts back only the last organisation: every game and game folder it moved. Earlier folder moves are listed below, each on its own."
                     })
                     .clicked()
             {
