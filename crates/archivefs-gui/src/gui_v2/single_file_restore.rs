@@ -623,7 +623,11 @@ fn undo_is_for_this_save(
     if same {
         Ok(())
     } else {
-        Err("This Undo belongs to a restore of another save or another game, so it was not used. Nothing was changed.".into())
+        // A game identified anew since the restore (or a record with no
+        // game) is never stuck: History > Save restores undoes a restore by
+        // its own record, and the core still requires the save to hold
+        // exactly what that restore wrote.
+        Err("This Undo belongs to a restore of another save or another game, so it was not used. Nothing was changed. If this game was identified again since that restore, undo it from History > Save restores, which checks that the save still holds exactly what the restore wrote.".into())
     }
 }
 

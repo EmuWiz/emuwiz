@@ -1488,9 +1488,18 @@ fn refuse_unless_last_restore(receipt: &SaveRestoreReceipt) -> Result<(), SaveRe
                     continue;
                 }
                 other.receipt_path = path;
-                let later = other.applied_unix_seconds >= receipt.applied_unix_seconds
-                    && other.pre_restore_target_sha256.as_deref()
-                        == Some(receipt.post_restore_actual_sha256.as_str());
+                // A later restore whose bytes are the ones there now (ORACLE
+                // 2026-12-24): its Undo goes first. Judged by what it WROTE,
+                // not by what it replaced: restoring the same backup again
+                // after playing is caught, and one whose bytes are gone
+                // blocks nothing. The receipt is written before the save
+                // (journal first), so an interrupted restore can leave one
+                // behind: if its bytes are not there it blocks nothing; if
+                // they are (the same backup was already there), its own Undo
+                // puts back its verified copy of those same bytes and marks
+                // it undone, after which this Undo is judged afresh.
+                let later = other.applied_unix_seconds > receipt.applied_unix_seconds
+                    && other.post_restore_actual_sha256 == receipt.post_restore_actual_sha256;
                 if later && !single_file_restore_undo_finished(&other) {
                     return Err(SaveRestoreError::Refused(
                         SaveRestoreRefusal::LaterRestoreStands,
@@ -1580,6 +1589,13 @@ pub fn set_aside_damaged_restore_record(record: &Path) -> Result<PathBuf, String
     let metadata = fs::symlink_metadata(record).map_err(|_| fail("it cannot be found"))?;
     if !metadata.is_file() || record.extension().is_none_or(|e| e != "json") {
         return Err(fail("it is not a restore record"));
+    }
+    // Checked again just before the move: only a record still damaged goes.
+    if metadata.len() <= 1024 * 1024 {
+        let bytes = fs::read(record).map_err(|_| fail("it cannot be read"))?;
+        if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok() {
+            return Err(fail("it is readable now, so it is not set aside"));
+        }
     }
     let folder = record.parent().ok_or_else(|| fail("it has no folder"))?;
     let kept = folder.join(SET_ASIDE_FOLDER);
@@ -2921,6 +2937,68 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), b"changed");
     }
 
+    /// ORACLE 2026-12-24: "later" is judged by the bytes a later restore
+    /// wrote. (a) Restore X, play, restore X again: the first Undo is refused
+    /// (it would undo over the second). (b) Restore X, restore Z, the save
+    /// becomes X again by other means: nothing blocks for ever.
+    #[test]
+    fn a_later_restore_counts_by_the_bytes_it_wrote() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("save.srm");
+        let closed = SaveQuiescenceRequirement::ConfirmedClosed;
+        let snap = |bytes: &[u8], id: &str, store: &str| {
+            fs::write(&source, bytes).unwrap();
+            let mut req = request(&source, &dir.path().join(store));
+            req.snapshot_id = Some(id.into());
+            create_snapshot(&req).unwrap()
+        };
+        let x = snap(b"X", "snapshot-x", "snapshots-x");
+        let z = snap(b"Z", "snapshot-z", "snapshots-z");
+        let restore = |snapshot: &SaveSnapshot, now: u64| {
+            let binding = SaveTargetBinding::from_snapshot(snapshot);
+            let preflight = build_single_file_restore_preflight(snapshot, &binding, closed);
+            let mut options = restore_options(dir.path());
+            options.now_unix_seconds = now;
+            apply_single_file_restore(snapshot, &preflight, &options)
+                .unwrap()
+                .receipt
+        };
+        // (a)
+        fs::write(&source, b"START").unwrap();
+        let r1 = restore(&x, 200);
+        fs::write(&source, b"PLAYED").unwrap();
+        let r2 = restore(&x, 300);
+        assert_ne!(
+            r2.pre_restore_target_sha256.as_deref(),
+            Some(r1.post_restore_actual_sha256.as_str())
+        );
+        let refused = undo_single_file_restore(&r1, closed).unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                SaveRestoreError::Refused(SaveRestoreRefusal::LaterRestoreStands)
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"X", "nothing was changed");
+        undo_single_file_restore(&r2, closed).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"PLAYED");
+        // R1's bytes are gone now: its Undo refuses on the checksum, never
+        // over the played save.
+        assert!(undo_single_file_restore(&r1, closed).is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"PLAYED");
+        // (b)
+        let r3 = restore(&x, 400);
+        let r4 = restore(&z, 500);
+        fs::write(&source, b"X").unwrap();
+        assert!(
+            undo_single_file_restore(&r4, closed).is_err(),
+            "the save is not Z"
+        );
+        undo_single_file_restore(&r3, closed).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"PLAYED");
+    }
+
     /// Owner 2026-12-24, damaged restore records: one blocks Undo only for
     /// the save it could belong to, is named, is never removed by EmuWiz, and
     /// can be set aside (moved, never over a file) and put back.
@@ -3008,6 +3086,12 @@ mod tests {
         fs::write(kept_dir.join("blocking.json"), b"already here").unwrap();
         let why = set_aside_damaged_restore_record(&blocking).unwrap_err();
         assert!(why.contains("already set aside"), "{why}");
+        // A record that has become readable is not moved.
+        let readable = receipts.join("readable.json");
+        fs::write(&readable, b"{\"repaired\":true}").unwrap();
+        let why = set_aside_damaged_restore_record(&readable).unwrap_err();
+        assert!(why.contains("readable now"), "{why}");
+        assert!(readable.exists());
         assert_eq!(fs::read(&blocking).unwrap(), cut_off);
         assert_eq!(
             fs::read(kept_dir.join("blocking.json")).unwrap(),
