@@ -1200,3 +1200,19 @@ fn a_ps1_save_without_a_picture_header_shows_none() {
     save.data[2] = 0x00;
     assert!(super::ps1::icons(&ps1_card(&[save])).is_empty());
 }
+
+#[test]
+fn a_file_that_cannot_be_read_is_an_error_not_a_card_that_is_not_a_card() {
+    use super::discovery::sniff_format_checked;
+    let dir = tempfile::tempdir().unwrap();
+    // Not there (a drive that is away): an error, so nobody remembers "unknown".
+    assert!(sniff_format_checked(&dir.path().join("gone.srm")).is_err());
+    // There, but too short to be any card: a real answer.
+    let short = dir.path().join("short.srm");
+    std::fs::write(&short, b"MC").unwrap();
+    assert_eq!(sniff_format_checked(&short).unwrap(), CardFormat::NotACard);
+    assert_eq!(
+        sniff_format(&dir.path().join("gone.srm")),
+        CardFormat::NotACard
+    );
+}
