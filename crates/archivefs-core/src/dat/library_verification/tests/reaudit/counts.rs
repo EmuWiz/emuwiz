@@ -76,15 +76,16 @@ fn a_special_list_is_no_normal_list_for_its_system() {
         one.map(|one| (one.games, one.has_normal_list))
     };
     let c = counts(&f);
-    assert_eq!(c.normal_list("ZX Spectrum"), Some(true));
-    assert_eq!(c.normal_list("NES"), None);
+    let normal = |c: &CollectionCounts, system| c.lists_for(system).map(|lists| lists.normal);
+    assert_eq!(normal(&c, "ZX Spectrum"), Some(true));
+    assert_eq!(normal(&c, "NES"), None);
     assert_eq!(waits(&c), None);
 
     let text = std::fs::read_to_string(&f.dat).unwrap();
     std::fs::write(&f.dat, text.replace(" - Games - ", " - Applications - ")).unwrap();
     let c = counts(&f);
-    assert_eq!(c.normal_list("ZX Spectrum"), Some(false));
-    assert_eq!(waits(&c), Some((3, false)));
+    assert_eq!(normal(&c, "ZX Spectrum"), Some(false));
+    assert_eq!((waits(&c), c.ready_to_check), (None, 3), "still to check");
     let registry = f.registry();
     verify_games(
         &f.db,

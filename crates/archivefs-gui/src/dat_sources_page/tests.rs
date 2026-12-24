@@ -1744,6 +1744,19 @@ fn what_the_new_catalogues_did_is_said_beside_undo() {
     let said = page.outcome_of_suggested().unwrap();
     assert!(said.starts_with("Checked 5 games"), "{said}");
 
+    // Switched off since, they do nothing.
+    let before = page.saved.clone();
+    let mut off = before.clone();
+    for id in ["one", "two"] {
+        off.get_mut(id).unwrap().enabled = false;
+    }
+    page.take_saved(off);
+    page.note_outcome_of_suggested(Some(&counts));
+    assert_eq!(page.outcome_of_suggested(), None, "switched off");
+    page.take_saved(before);
+    page.note_outcome_of_suggested(Some(&counts));
+    assert!(page.outcome_of_suggested().is_some());
+
     // With another list for that system nobody can tell which one it was.
     let mut saved = page.saved.clone();
     let three = saved.get_mut("three").unwrap();

@@ -285,18 +285,11 @@ impl GameCounts {
     pub fn from_collection(counts: &CollectionCounts) -> Self {
         let all = &counts.all;
         let wait = |why| all.waiting.get(&why).copied().unwrap_or(0);
-        // Games that special lists do not name wait for a normal one, whether
-        // those were compared with them already or not.
-        let (mut compared, mut to_compare, mut tried) = (0, 0, 0);
-        for (system, part) in &counts.by_system {
-            if counts.normal_list(system) == Some(false) {
-                compared += part.checked_no_match + part.checked_unsettled;
-                to_compare += part.ready_to_check + part.needs_checking_again;
-                tried += part.tried_again_later;
-            }
-        }
+        // Games that special lists do not name wait for a normal one. Those
+        // still to be compared with them are to check, like all others.
+        let (no_match, unsettled) = counts.compared_with_special_lists();
+        let compared = no_match + unsettled;
         let checked = all.checked_no_match + all.checked_unsettled;
-        let to_check = all.ready_to_check + all.needs_checking_again;
         let waiting = all.waiting_total() + all.tried_again_later + all.unplaced;
         Self {
             // An old place of a file is no game: it would be in the total and
@@ -309,14 +302,14 @@ impl GameCounts {
             arcade_complete: all.arcade_sets_complete,
             checked_without_match: checked.saturating_sub(compared),
             need_choice: all.needs_choice,
-            to_check: to_check.saturating_sub(to_compare),
-            waiting: waiting + compared + to_compare,
+            to_check: all.ready_to_check + all.needs_checking_again,
+            waiting: waiting + compared,
             why_waiting: WhyWaiting {
-                no_catalogue: wait(WaitingFor::Catalogue) + compared + to_compare + tried,
+                no_catalogue: wait(WaitingFor::Catalogue) + compared,
                 system_unknown: wait(WaitingFor::SystemKnown),
                 file_away: wait(WaitingFor::FileAccess),
                 on_network: wait(WaitingFor::NetworkStorage),
-                tried: all.tried_again_later.saturating_sub(tried),
+                tried: all.tried_again_later,
             },
             moved: all.file_moved,
             checked_now: 0,
@@ -394,14 +387,10 @@ pub fn systems_without_catalogue(counts: &CollectionCounts) -> Vec<SystemWithout
         .by_system
         .iter()
         .filter_map(|(system, part)| {
-            let normal_list = counts.normal_list(system);
+            let normal_list = counts.lists_for(system).map(|lists| lists.normal);
             let mut games = part.waiting.get(&WaitingFor::Catalogue).copied();
             if normal_list == Some(false) {
-                *games.get_or_insert(0) += part.checked_no_match
-                    + part.checked_unsettled
-                    + part.ready_to_check
-                    + part.needs_checking_again
-                    + part.tried_again_later;
+                *games.get_or_insert(0) += part.checked_no_match + part.checked_unsettled;
             }
             let games = games.filter(|games| *games > 0)?;
             Some(SystemWithoutCatalogue {
@@ -1855,6 +1844,12 @@ mod tests {
         all.checked_no_match += 3;
         all.ready_to_check += 1;
         all.tried_again_later += 1;
+        use crate::dat::catalogue_selection::ListsInUse;
+        let special = ListsInUse::default();
+        let normal = ListsInUse {
+            normal: true,
+            ..special
+        };
         let mut counts = CollectionCounts {
             archive_records: 20,
             all,
@@ -1863,31 +1858,33 @@ mod tests {
                 ("NES".into(), checked),
             ]
             .into(),
-            lists: [("GameCube".to_string(), false), ("NES".into(), true)].into(),
+            lists: [("GameCube".to_string(), special), ("NES".into(), normal)].into(),
             ..Default::default()
         };
         assert!(counts.is_consistent());
         let waits = SystemWithoutCatalogue {
             system: "GameCube".into(),
-            games: 9,
+            games: 7,
             has_normal_list: false,
         };
         assert_eq!(systems_without_catalogue(&counts), [waits]);
         let parts = |of: &GameCounts| (of.checked_without_match, of.to_check, of.waiting);
         let games = GameCounts::from_collection(&counts);
-        assert_eq!(parts(&games), (7, 1, 10));
+        assert_eq!(parts(&games), (7, 2, 9));
         let why = &games.why_waiting;
-        assert_eq!((why.no_catalogue, why.tried), (9, 1), "the same number");
-        assert_eq!(games.verified + 7 + 1 + 10, games.games);
+        assert_eq!((why.no_catalogue, why.tried), (7, 2), "the same number");
+        assert_eq!(games.verified + 7 + 2 + 9, games.games);
 
         // With a normal list they count as before.
-        counts.lists.insert("GameCube".into(), true);
+        counts.lists.insert("GameCube".into(), normal);
         assert!(systems_without_catalogue(&counts).is_empty());
         assert_eq!(parts(&GameCounts::from_collection(&counts)), (14, 2, 2));
 
         let from = |system| normal_list_from(system).map(|(who, _)| who);
         assert_eq!(from("GameCube"), Some("Redump"));
         assert_eq!(from("NES"), Some("No-Intro"));
+        assert_eq!(from("Nintendo 3DS"), Some("No-Intro"));
+        assert_eq!(from("PlayStation Vita"), Some("No-Intro"));
     }
 
     /// 55 catalogues in use and not one more verified game: it has to say why.

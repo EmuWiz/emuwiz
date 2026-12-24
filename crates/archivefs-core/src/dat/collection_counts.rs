@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use super::auto_identify::PlannedGames;
-use super::catalogue_selection::CatalogueInventoryInputs;
+use super::catalogue_selection::{CatalogueInventoryInputs, ListsInUse};
 use super::configured_catalogues::{
     ConfiguredCatalogue, configured_catalogues, resolve_configured_catalogue_in, same_catalogues,
 };
@@ -137,10 +137,9 @@ pub struct CollectionCounts {
     pub all: Buckets,
     /// The same, for each system (`"(no system)"` for games without one).
     pub by_system: BTreeMap<String, Buckets>,
-    /// The systems with a catalogue in use, and whether one of those is a
-    /// normal game list. Without one most of their games stay unverified,
-    /// however many are checked.
-    pub lists: BTreeMap<String, bool>,
+    /// The systems with a catalogue in use, and what kind. Without a normal
+    /// game list most of their games stay unverified, however many are checked.
+    pub lists: BTreeMap<String, ListsInUse>,
     /// Installed extras lists that name games the person has but are not
     /// used for their system yet; a proposal only.
     pub extras: Vec<super::extras_lists::ExtrasProposal>,
@@ -163,10 +162,32 @@ impl std::ops::Deref for CollectionCounts {
 }
 
 impl CollectionCounts {
-    /// Whether a normal game list is in use for `system`. `None`: no list is.
-    pub fn normal_list(&self, system: &str) -> Option<bool> {
+    /// The lists in use for `system`. `None`: there is none.
+    pub fn lists_for(&self, system: &str) -> Option<ListsInUse> {
         let known = crate::canonical_platform_for_alias(system).unwrap_or(system);
-        self.lists.get(known).copied()
+        let of_it = self
+            .lists
+            .iter()
+            .filter(|(one, _)| super::catalogue_recognition::same_platform(one, known))
+            .map(|(_, lists)| *lists);
+        of_it.reduce(|a, b| ListsInUse {
+            normal: a.normal || b.normal,
+            managed: a.managed || b.managed,
+        })
+    }
+
+    /// Games compared with special lists only: how many of
+    /// `checked_no_match`, and how many of `checked_unsettled`.
+    pub fn compared_with_special_lists(&self) -> (usize, usize) {
+        let systems = self.by_system.iter();
+        systems
+            .filter(|(system, _)| self.lists_for(system).is_some_and(|lists| !lists.normal))
+            .fold((0, 0), |(no_match, unsettled), (_, part)| {
+                (
+                    no_match + part.checked_no_match,
+                    unsettled + part.checked_unsettled,
+                )
+            })
     }
 
     /// Whether the parts add up to the current games, for the collection and

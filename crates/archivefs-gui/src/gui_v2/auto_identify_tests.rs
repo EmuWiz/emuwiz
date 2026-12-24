@@ -528,6 +528,69 @@ fn the_collection_line_counts_current_games_and_leaves_old_locations_out() {
     assert!(line.contains("2 old locations"), "{line}");
 }
 
+/// Special lists (updates, discs outside Redump) settle little: every text says
+/// so, and what a list EmuWiz keeps did is not told as the work of a new one.
+#[test]
+fn special_and_managed_lists_are_told_apart_in_the_counts() {
+    use archivefs_core::dat::catalogue_selection::ListsInUse;
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+    let part = Buckets {
+        current_games: 3,
+        checked_no_match: 1,
+        checked_unsettled: 2,
+        ..Default::default()
+    };
+    let all = Buckets {
+        current_games: 6,
+        checked_no_match: 2,
+        checked_unsettled: 4,
+        ..Default::default()
+    };
+    let special = ListsInUse::default();
+    let managed = ListsInUse {
+        normal: true,
+        managed: true,
+    };
+    let counts = CollectionCounts {
+        archive_records: 6,
+        all,
+        by_system: [
+            ("GameCube".to_string(), part.clone()),
+            ("Game Boy Advance".into(), part),
+        ]
+        .into(),
+        lists: [
+            ("GameCube".to_string(), special),
+            ("Game Boy Advance".into(), managed),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let line = counts_text(&counts);
+    for words in [
+        "1 checked, no catalogue entry",
+        "2 checked but not settled",
+        "3 checked with special lists only, no normal game list yet",
+    ] {
+        assert!(line.contains(words), "{line}");
+    }
+    let lines = system_lines(&counts);
+    let of = |system: &str| lines.iter().find(|line| line.starts_with(system)).unwrap();
+    assert!(of("GameCube:").contains("no normal game list is in use yet"));
+    assert!(!of("Game Boy Advance:").contains("no normal game list"));
+
+    let mut state = State::default();
+    state.start_counts(|_| Ok(counts));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.counts.is_none() {
+        assert!(Instant::now() < deadline, "the count never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    let shared = state.status_part().by_system.unwrap();
+    assert_eq!(shared.keys().collect::<Vec<_>>(), ["GameCube"]);
+}
+
 #[test]
 fn games_that_could_not_be_read_have_a_line_of_their_own() {
     use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};

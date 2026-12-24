@@ -31,7 +31,8 @@ pub(crate) struct Identification {
     /// `games` was counted before EmuWiz was started this time.
     pub(crate) last_known: bool,
     pub(crate) systems_without_catalogue: Vec<SystemWithoutCatalogue>,
-    /// The parts of each system in the count of this run, once made.
+    /// The parts of each system in the count of this run, once made. Without
+    /// the systems that a list EmuWiz keeps up to date is used for.
     pub(crate) by_system: Option<Arc<BTreeMap<String, Buckets>>>,
     pub(crate) unreadable: bool,
     pub(crate) change: Option<ChangeTally>,
@@ -507,7 +508,7 @@ fn show_way_to_a_list(ui: &mut egui::Ui, system: &SystemWithoutCatalogue) {
         return;
     }
     let Some((who, link)) = normal_list_from(&system.system) else {
-        ui.label("EmuWiz knows of no game list for it.");
+        ui.label("EmuWiz does not know who publishes a normal game list for it.");
         return;
     };
     ui.label(format!("Its normal game list comes from {who}."));

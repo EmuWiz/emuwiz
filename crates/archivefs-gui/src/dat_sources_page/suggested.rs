@@ -2,7 +2,7 @@
 //! lists: EmuWiz sets none of them by itself. The person can agree to all of
 //! them at once, after seeing what they are, and take all back at once.
 use super::*;
-use archivefs_core::dat::catalogue_recognition::CatalogueRecognition;
+use archivefs_core::dat::catalogue_recognition::{CatalogueRecognition, same_platform};
 use archivefs_core::dat::collection_counts::Buckets;
 use archivefs_core::dat::workflow_status::{first_catalogues_line, why_asked};
 use serde::{Deserialize, Serialize};
@@ -251,18 +251,22 @@ impl DatSourcesPageState {
             let saved = by_id(&self.saved);
             let set = self.suggested.record.catalogues.iter();
             let set: HashMap<&str, &str> = set
-                .filter(|one| one.still_so(saved.get(one.id.as_str()).copied()))
+                .filter(|one| {
+                    let entry = saved.get(one.id.as_str()).copied();
+                    // Switched off since, it does nothing.
+                    one.still_so(entry) && entry.is_some_and(|entry| entry.enabled)
+                })
                 .map(|one| (one.id.as_str(), one.system.as_str()))
                 .collect();
             let mut systems: BTreeSet<&str> = set.values().copied().collect();
-            for entry in self.saved.entries() {
-                if entry.enabled
-                    && !set.contains_key(entry.id.as_str())
-                    && let Some(system) = &entry.platform
-                {
-                    systems.remove(system.as_str());
-                }
-            }
+            let others: BTreeSet<&str> = self
+                .saved
+                .entries()
+                .iter()
+                .filter(|entry| entry.enabled && !set.contains_key(entry.id.as_str()))
+                .filter_map(|entry| entry.platform.as_deref())
+                .collect();
+            systems.retain(|system| !others.iter().any(|other| same_platform(other, system)));
             let parts = systems.iter().filter_map(|system| by_system.get(*system));
             outcome = first_catalogues_line(parts);
         }

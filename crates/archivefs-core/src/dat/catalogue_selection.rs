@@ -537,30 +537,40 @@ pub fn list_installed_catalogues(
     rows
 }
 
-/// The systems checks have a catalogue for, and whether one of them is a normal
-/// game list. A list whose header does not say what it is counts as one: only
-/// what is known to be special (updates, demos, discs outside Redump) is not.
-pub fn systems_with_lists(inputs: CatalogueInventoryInputs<'_>) -> BTreeMap<String, bool> {
-    use super::catalogue_recognition::{CatalogueRecognition as Is, recognise_catalogue};
-    let special = |id: &str| {
-        let entry = inputs.local_registry.get(id);
-        entry
-            .and_then(|entry| entry.health.current_header())
-            .is_some_and(|header| {
-                matches!(
-                    recognise_catalogue(header.name.as_deref(), header.ecosystem),
-                    Is::Extras { .. } | Is::NeedsReview { .. }
-                )
-            })
-    };
+/// The lists checks use for one system.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListsInUse {
+    /// One of them is a normal game list.
+    pub normal: bool,
+    /// One of them is kept up to date by EmuWiz, so it is in no list of the
+    /// person's own.
+    pub managed: bool,
+}
+
+/// The systems checks have a catalogue for. A list whose header does not say
+/// what it is counts as a normal one: only what is known to be special does not.
+pub fn systems_with_lists(inputs: CatalogueInventoryInputs<'_>) -> BTreeMap<String, ListsInUse> {
     let special: HashSet<CatalogueRef> = inputs
         .local_registry
         .entries()
         .iter()
-        .filter(|entry| special(&entry.id))
+        .filter(|entry| {
+            entry.health.current_header().is_some_and(|header| {
+                super::catalogue_recognition::is_special_list(
+                    header.name.as_deref(),
+                    header.ecosystem,
+                )
+            })
+        })
         .map(|entry| CatalogueRef::local(&entry.id))
         .collect();
-    let mut systems = BTreeMap::new();
+    let own: HashSet<CatalogueRef> = inputs
+        .local_registry
+        .entries()
+        .iter()
+        .map(|entry| CatalogueRef::local(&entry.id))
+        .collect();
+    let mut systems: BTreeMap<String, ListsInUse> = BTreeMap::new();
     for row in list_installed_catalogues(inputs) {
         if !row.capabilities.single_catalogue_1g1r {
             continue;
@@ -570,7 +580,9 @@ pub fn systems_with_lists(inputs: CatalogueInventoryInputs<'_>) -> BTreeMap<Stri
                 Some(known) => known.to_string(),
                 None => system,
             };
-            *systems.entry(system).or_insert(false) |= !special.contains(&row.reference);
+            let lists = systems.entry(system).or_default();
+            lists.normal |= !special.contains(&row.reference);
+            lists.managed |= !own.contains(&row.reference);
         }
     }
     systems

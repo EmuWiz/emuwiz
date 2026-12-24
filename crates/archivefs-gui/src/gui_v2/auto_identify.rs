@@ -636,7 +636,13 @@ impl State {
             }
             Ok(Ok(counts)) => {
                 self.status_counts = Some(LastCount::from_collection(&counts));
-                self.by_system = Some(Arc::new(counts.by_system.clone()));
+                // What a list EmuWiz keeps did is not to be told apart from
+                // what the person's own did.
+                let own_lists_only = counts.by_system.iter().filter(|(system, _)| {
+                    counts.lists_for(system).is_none_or(|lists| !lists.managed)
+                });
+                let own_lists_only = own_lists_only.map(|(one, part)| (one.clone(), part.clone()));
+                self.by_system = Some(Arc::new(own_lists_only.collect()));
                 // An update of the catalogues arrived meanwhile: nobody has to ask.
                 self.counts_stale |= counts.catalogues_changed;
                 // A library that can be counted has been scanned.
@@ -1186,16 +1192,23 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
             count(a.arcade_sets_checked)
         ));
     }
-    if a.checked_no_match > 0 {
+    let (no_match, unsettled) = c.compared_with_special_lists();
+    if a.checked_no_match > no_match {
         parts.push(format!(
             "{} checked, no catalogue entry",
-            count(a.checked_no_match)
+            count(a.checked_no_match - no_match)
         ));
     }
-    if a.checked_unsettled > 0 {
+    if a.checked_unsettled > unsettled {
         parts.push(format!(
             "{} checked but not settled",
-            count(a.checked_unsettled)
+            count(a.checked_unsettled - unsettled)
+        ));
+    }
+    if no_match + unsettled > 0 {
+        parts.push(format!(
+            "{} checked with special lists only, no normal game list yet",
+            count(no_match + unsettled)
         ));
     }
     if a.needs_choice > 0 {
@@ -1311,6 +1324,10 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
         }
         for (reason, n) in &b.unsettled_reasons {
             why.push(format!("{} checked but not settled: {reason}", count(*n)));
+        }
+        let compared = b.checked_no_match + b.checked_unsettled > 0;
+        if compared && c.lists_for(system).is_some_and(|lists| !lists.normal) {
+            why.push("no normal game list is in use yet".into());
         }
         lines.push((open, format!("{system}: {}.", why.join("; "))));
     }
