@@ -765,7 +765,9 @@ fn a_missing_amiga_emulator_program_is_said_first_with_one_button() {
     };
     candidate.blockers[1].detail = "EmuWiz found no Amiberry program.".into();
     let summary = project(&plan(vec![candidate]), ReadinessFreshness::Current);
-    assert_eq!(summary.findings.len(), 1);
+    // Two different blockers, two sentences: the missing program is said
+    // first (with its one button), the missing helper after it.
+    assert_eq!(summary.findings.len(), 2, "{:?}", summary.findings);
     let finding = &summary.findings[0];
     assert_eq!(
         finding.title,
