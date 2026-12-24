@@ -368,6 +368,7 @@ fn every_whats_new_button_opens_its_own_page() {
             }
             Route::Section(section) => section.title(),
             Route::Tool(page) => page.title(),
+            Route::FolderSystems => "Detect Systems",
             other => panic!("{}: unexpected route {other:?}", card.title),
         };
         assert!(

@@ -38,6 +38,18 @@ pub(super) fn entries() -> Vec<Entry> {
     vec![
         Entry {
             card: Card {
+                title: "Saves stay with their games",
+                icon: NavIcon::Disk,
+                line: "When you rename or organise games, their saves move with them, also after Stop, a crash or Undo. EmuWiz tells you after an interrupted rename and never replaces a newer save.",
+                button: "Open Organise Library",
+                route: Route::Tool(ToolPage::FolderCheck),
+                limit: "A game whose save EmuWiz cannot place with certainty is not moved, and the page says so. An emulator's own save folder is not covered.",
+            },
+            find: "Organise Library or Rename Games, then the preview.",
+            picture: None,
+        },
+        Entry {
+            card: Card {
                 title: "Undo an Organise run without waiting",
                 icon: NavIcon::Undo,
                 line: "Undo of an Organise run no longer freezes EmuWiz. It shows progress and can be stopped, and a run that was stopped is found again after a restart.",
@@ -50,26 +62,14 @@ pub(super) fn entries() -> Vec<Entry> {
         },
         Entry {
             card: Card {
-                title: "Detect Systems asks only about unclear folders",
+                title: "Detect Systems and Identify Games ask only real questions",
                 icon: NavIcon::Tag,
-                line: "Folders whose name clearly says the system are sorted by themselves, in short steps that carry on at the next start. You are asked only about the unclear ones.",
-                button: "Open Identify Games",
-                route: Route::Section(Section::Check),
+                line: "Folders whose name clearly says the system are sorted by themselves. You are asked only about unclear folders, once per folder, so the number you see is the work that is left.",
+                button: "Open Detect Systems",
+                route: Route::FolderSystems,
                 limit: "A system set this way is an assignment, not a verified game. A folder that mixes kinds of files, such as a CDTV one, may still ask.",
             },
-            find: "Detect Systems, in the sidebar.",
-            picture: None,
-        },
-        Entry {
-            card: Card {
-                title: "Memory cards look like the cards they are",
-                icon: NavIcon::Card,
-                line: "Memory cards are drawn as their console's card, with the saves' own pictures, in Memory Cards, the Save Centre and a game's Saves & Backups.",
-                button: "Open Memory Cards",
-                route: Route::Tool(ToolPage::MemoryCards),
-                limit: "",
-            },
-            find: "Memory Cards, in the sidebar.",
+            find: "Detect Systems and Identify Games, in the sidebar.",
             picture: None,
         },
         Entry {
@@ -86,38 +86,38 @@ pub(super) fn entries() -> Vec<Entry> {
         },
         Entry {
             card: Card {
-                title: "Identify Games asks only real questions",
-                icon: NavIcon::Magnifier,
-                line: "Only a game that two titles share, or a folder whose system is unknown, is called a decision. You answer once per folder, so the number you see is the work that is left.",
-                button: "Open Identify Games",
-                route: Route::Section(Section::Check),
-                limit: "",
-            },
-            find: "Identify Games, then Check my games.",
-            picture: None,
-        },
-        Entry {
-            card: Card {
-                title: "One page for your game lists",
-                icon: NavIcon::Book,
-                line: "DAT Catalogues shows one set of numbers and says in plain words what each list does. Only Check for updates installs anything, so the other buttons only look or read.",
-                button: "Open DAT Catalogues",
-                route: Route::Section(Section::Dat),
-                limit: "",
-            },
-            find: "DAT Catalogues, then Check for updates.",
-            picture: None,
-        },
-        Entry {
-            card: Card {
-                title: "Each game says if it is checked",
-                icon: NavIcon::Disk,
-                line: "A game's page says whether it is checked against a game list and what step is missing. A game that is already verified is never asked for a list.",
+                title: "The library shows its first cards sooner",
+                icon: NavIcon::Clock,
+                line: "The first cards of your library show sooner. The first start after this update builds an index once, which takes about twenty seconds on a large library.",
                 button: "Open your games",
                 route: Route::Section(Section::Games),
-                limit: "Get a catalogue always opens the DAT page; EmuWiz does not yet know which list fits which system.",
+                limit: "That first start asks \"Upgrade your library database?\" and makes a backup first.",
             },
-            find: "Game Library, open a game, then the Catalogue check line.",
+            find: "Shown when EmuWiz starts, then Game Library.",
+            picture: None,
+        },
+        Entry {
+            card: Card {
+                title: "Memory cards look like the cards they are",
+                icon: NavIcon::Card,
+                line: "Memory cards are drawn as their console's card, with the saves' own pictures, in Memory Cards, the Save Centre and a game's Saves & Backups.",
+                button: "Open Memory Cards",
+                route: Route::Tool(ToolPage::MemoryCards),
+                limit: "",
+            },
+            find: "Memory Cards, in the sidebar.",
+            picture: None,
+        },
+        Entry {
+            card: Card {
+                title: "One page for your game lists, and each game says if it is checked",
+                icon: NavIcon::Book,
+                line: "DAT Catalogues shows one set of numbers and says what each list does; only Check for updates installs anything. A game's page says if it is checked and what step is missing.",
+                button: "Open DAT Catalogues",
+                route: Route::Section(Section::Dat),
+                limit: "Get a catalogue always opens this page; EmuWiz does not yet know which list fits which system.",
+            },
+            find: "DAT Catalogues, then Check for updates.",
             picture: None,
         },
         Entry {
@@ -127,7 +127,7 @@ pub(super) fn entries() -> Vec<Entry> {
                 line: "Settings you change in RetroArch's own menu while playing a game started from EmuWiz are kept after you close it, even when your settings file is short.",
                 button: "Open your games",
                 route: Route::Section(Section::Games),
-                limit: "With no settings file yet, nothing is kept. Settings from a file for one game or core may land in the main file.",
+                limit: "Nothing is kept when there is no settings file yet. A picture style shows only when RetroArch's shader switch is on.",
             },
             find: "Game Library, open a RetroArch game and press Play.",
             picture: None,
@@ -139,6 +139,8 @@ pub(super) fn entries() -> Vec<Entry> {
 pub(super) fn smaller_improvements() -> &'static [&'static str] {
     &[
         "The library keeps its cards in place while the letters arrive, and never says 0 games while it is still loading.",
+        "A drive that stops answering no longer freezes the Save Centre, Memory Cards or the Save manager: its saves stay listed, marked as not checked.",
+        "Home says when games are on a drive that is away or not answering, instead of showing a bare 0.",
         "An empty or unreadable library says so, with the step that helps.",
         "Checking emulator updates names what could not be checked, and leaves an AppImage that another program looks after alone.",
         "When a save drive refuses, EmuWiz names the folder and the setting.",
@@ -148,6 +150,7 @@ pub(super) fn smaller_improvements() -> &'static [&'static str] {
         "Controller pages for PlayStation 1 and 2, and a PCSX2 BIOS that says which folder it uses.",
         "Pressing Reset or Remove on a DOS game no longer makes EmuWiz stop responding.",
         "When a game waits or cannot start, EmuWiz says why and shows the button that fixes it.",
+        "With xemu, Use once is used up only when the chosen emulator really starts.",
         "When a Super Nintendo game has several saves, EmuWiz shows the date of each and marks the newest only when that is certain.",
         "Snes9x cheat files can be imported, including older ones.",
         "A game whose file is missing is no longer counted as ready to play.",
@@ -310,7 +313,7 @@ pub(super) fn home_card(ui: &mut egui::Ui) -> bool {
                 );
                 ui.label(
                     RichText::new(format!(
-                        "{} new things to try, from Undo that no longer waits to cards that look like cards.",
+                        "{} new things to try, from saves that stay with their games to cards that look like cards.",
                         entries().len()
                     ))
                     .size(page_kit::BODY),
