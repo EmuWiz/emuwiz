@@ -410,7 +410,7 @@ fn gui_v2_browse_play_reuses_filter_selection_and_canonical_destinations() {
 }
 
 #[test]
-fn gui_v2_browse_play_empty_state_is_safe_and_points_to_sources() {
+fn gui_v2_browse_play_empty_state_is_safe_and_offers_the_folder_picker() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.loaded = true;
@@ -421,7 +421,9 @@ fn gui_v2_browse_play_empty_state_is_safe_and_points_to_sources() {
             .iter()
             .any(|value| value.contains("No games have been added yet"))
     );
-    assert!(strings.iter().any(|value| value.contains("Open Sources")));
+    // The one-step picker, not the technical Sources page.
+    assert!(strings.iter().any(|value| value == "Add a game folder"));
+    assert!(strings.iter().all(|value| !value.contains("Open Sources")));
     assert_eq!(app.router.current, Route::BrowsePlay);
 }
 
