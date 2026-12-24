@@ -98,7 +98,17 @@ pub(crate) fn disc_zip_roots(
                 .iter()
                 .find(|profile| profile.adapter == "xemu")
                 .map(|profile| profile.profile_id.clone());
-            DiscZipRoots::Xbox(Box::new(roots), remembered)
+            // The player's choice for the system (a ZIP's game is not known
+            // before it is unpacked), so a ZIP starts what the .iso would.
+            let choice = archivefs_core::launch::launch_choice::effective_choice(
+                archivefs_core::launch::XEMU_SUPPORTED_PLATFORM_ID,
+                None,
+                readiness.launch_choices.inputs(),
+            )
+            .ok()
+            .flatten()
+            .and_then(|(_, option)| option.strip_prefix("standalone/xemu/").map(str::to_owned));
+            DiscZipRoots::Xbox(Box::new(roots), remembered, choice)
         });
     }
     None
@@ -138,81 +148,35 @@ fn xemu_profile_inputs(
     Vec<archivefs_core::launch::StandaloneProfileInput>,
     Option<String>,
 ) {
+    let mut roots = roots.clone();
+    if let Some(chosen) = chosen
+        && !roots.explicit_executables.iter().any(|one| one == chosen)
+    {
+        roots.explicit_executables.push(chosen.to_path_buf());
+    }
     xemu_profile_inputs_for(
-        roots,
+        &roots,
         chosen,
-        &archivefs_core::launch::decide_xemu(roots, Default::default()),
+        &archivefs_core::launch::decide_xemu(&roots, Default::default()),
     )
 }
 
-/// [`xemu_profile_inputs`] from the one decision (`decide_xemu`): Play, the
-/// card and the other routes all read that answer.
+/// [`xemu_profile_inputs`] from the one decision (`decide_xemu`): only the
+/// setup it starts is allowed (it replaces a remembered one); with a
+/// question or a refusal none is, and the card says why.
 fn xemu_profile_inputs_for(
     roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
-    chosen: Option<&std::path::Path>,
+    _chosen: Option<&std::path::Path>,
     decision: &archivefs_core::launch::XemuDecision,
 ) -> (
     Vec<archivefs_core::launch::StandaloneProfileInput>,
     Option<String>,
 ) {
     let discovery = archivefs_core::patch_manager::discover_xemu_profiles(roots);
-    // A one-time choice decides this start alone: the profile it can start is
-    // the only one offered, whatever is saved (nothing is changed).
-    if roots.once.is_some() {
-        let startable: Vec<&archivefs_core::patch_manager::XemuProfile> = discovery
-            .profiles
-            .iter()
-            .filter(|profile| {
-                profile.eligible
-                    && archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
-                        .is_ok()
-            })
-            .collect();
-        let default_profile = match startable.as_slice() {
-            [one] => Some(one.profile_id.clone()),
-            _ => None,
-        };
-        let inputs = discovery
-            .profiles
-            .iter()
-            .map(|profile| archivefs_core::launch::StandaloneProfileInput {
-                adapter_id: "xemu",
-                profile_id: profile.profile_id.clone(),
-                profile_path: Some(profile.configuration_path.clone()),
-                eligible: default_profile.as_deref() == Some(profile.profile_id.as_str()),
-                firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
-            })
-            .collect();
-        return (inputs, default_profile);
-    }
-    // The programs Play was told to use: the chosen one, or the older
-    // program setting, or an EmuWiz-managed copy (the roots carry them).
-    let mut pinned: Vec<std::path::PathBuf> = roots.explicit_executables.clone();
-    pinned.extend(chosen.map(std::path::Path::to_path_buf));
-    let mut default_profile = discovery
-        .profiles
-        .iter()
-        .find(|profile| {
-            archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
-                .is_ok_and(|binding| pinned.contains(&binding.executable))
-        })
-        .map(|profile| profile.profile_id.clone());
-    // Nothing pinned here: the one decision says which setup starts (a saved
-    // Flatpak choice, a game or system choice, the remembered setup, or the
-    // only xemu there is); with more than one it asks, with no default.
-    if pinned.is_empty()
-        && let archivefs_core::launch::XemuDecision::Start { profile_id, .. } = decision
-    {
-        default_profile = Some(profile_id.clone());
-    }
-    // With a copy chosen in Emulator Setup (or choices that can't be read),
-    // a settings folder no chosen copy starts is not offered, so a gone or
-    // unready choice holds the game with its reason instead of another copy
-    // being started. A program set in the older program setting is a choice
-    // too: when it cannot be started, nothing else is offered in its place.
-    let follows_choice = archivefs_core::emulator_install_choice::get("xemu").is_some()
-        || archivefs_core::emulator_install_choice::choices_unreadable().is_some();
-    let chosen_cannot_start = !pinned.is_empty() && default_profile.is_none();
+    let allowed = match decision {
+        archivefs_core::launch::XemuDecision::Start { profile_id, .. } => Some(profile_id.clone()),
+        _ => None,
+    };
     let inputs = discovery
         .profiles
         .iter()
@@ -220,17 +184,13 @@ fn xemu_profile_inputs_for(
             adapter_id: "xemu",
             profile_id: profile.profile_id.clone(),
             profile_path: Some(profile.configuration_path.clone()),
-            eligible: profile.eligible
-                && !chosen_cannot_start
-                && (!follows_choice
-                    || archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
-                        .is_ok()),
+            eligible: profile.eligible && allowed.as_deref() == Some(profile.profile_id.as_str()),
             // xemu's command planner performs its own MCPX/BIOS/EEPROM/HDD
             // health validation during preflight.
             firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
         })
         .collect();
-    (inputs, default_profile)
+    (inputs, allowed)
 }
 
 /// The xemu program Play starts: the installation chosen in Emulator Setup
@@ -256,11 +216,25 @@ pub(crate) fn xemu_launch_roots(
     xemu_roots_for_program(xemu_play_program(setting).as_deref(), managed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the xemu roots the builder uses instead of the real home.
+    pub(crate) static XEMU_TEST_ROOTS: std::cell::RefCell<
+        Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
 /// [`xemu_launch_roots`] for exactly `program`, whatever is chosen.
 pub(crate) fn xemu_roots_for_program(
     program: Option<&std::path::Path>,
     managed: Vec<std::path::PathBuf>,
 ) -> Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> {
+    // Tests only: a home folder of the test's own instead of the real one
+    // (no EmuWiz-managed copies of the machine are added either).
+    #[cfg(test)]
+    if let Some(roots) = XEMU_TEST_ROOTS.with(|cell| cell.borrow().clone()) {
+        return Some(xemu_roots_on(roots, program, Vec::new()));
+    }
     let roots =
         archivefs_core::patch_manager::XemuProfileDiscoveryRoots::from_environment().ok()?;
     Some(xemu_roots_on(roots, program, managed))
@@ -1947,6 +1921,7 @@ impl ReadinessSources<'_> {
         let mut xemu_default_profile: Option<String> = None;
         let mut xemu_remembered_gone: Option<String> = None;
         let mut xemu_asks: Option<String> = None;
+        let mut xemu_cannot: Option<String> = None;
         let mut xemu_others: Vec<archivefs_core::patch_manager::XemuOnce> = Vec::new();
         let chosen_xemu = self
             .readiness
@@ -1960,8 +1935,13 @@ impl ReadinessSources<'_> {
                 .iter()
                 .find(|profile| profile.adapter == "xemu")
                 .map(|profile| profile.profile_id.as_str())
-                // A one-time choice for this start is not held back by it.
+                // A one-time choice for this start is not held back by it, and
+                // the older program setting or a saved choice stands above it.
                 .filter(|_| roots.once.is_none());
+            let remembered_holds = remembered_xemu.filter(|_| {
+                chosen_xemu.is_none()
+                    && archivefs_core::emulator_install_choice::get("xemu").is_none()
+            });
             // The emulator choice for this game or its system, when it names
             // an xemu setup.
             let choice_profile = match &identity_status {
@@ -1997,8 +1977,11 @@ impl ReadinessSources<'_> {
             // A remembered xemu whose settings folder is gone is never
             // replaced by another one in ordinary Play (Play from a ZIP
             // refuses the same way): reviewer A R4.
-            xemu_remembered_gone =
-                xemu_gone_remembered_holds(&mut inputs, &mut xemu_default_profile, remembered_xemu);
+            xemu_remembered_gone = xemu_gone_remembered_holds(
+                &mut inputs,
+                &mut xemu_default_profile,
+                remembered_holds,
+            );
             match &decision {
                 archivefs_core::launch::XemuDecision::Ask(question) if roots.once.is_none() => {
                     for input in inputs.iter_mut() {
@@ -2007,8 +1990,9 @@ impl ReadinessSources<'_> {
                     xemu_default_profile = None;
                     xemu_asks = Some(question.clone());
                 }
-                archivefs_core::launch::XemuDecision::CannotStart { others, .. } => {
+                archivefs_core::launch::XemuDecision::CannotStart { reason, others } => {
                     xemu_others = others.clone();
+                    xemu_cannot = Some(reason.clone());
                 }
                 _ => {}
             }
@@ -2514,10 +2498,29 @@ impl ReadinessSources<'_> {
                 chosen: None,
             });
         }
-        if let Some(entry) = chosen_unusable
-            .iter_mut()
-            .find(|entry| entry.adapter_id == "xemu" && entry.problem.is_some())
+        // The decision's own reason when nothing above named one (a choice for
+        // this game, a remembered setup): the card says why, never a silence.
+        if let Some(reason) = xemu_cannot.clone()
+            && offered_here("xemu")
+            && !chosen_unusable
+                .iter()
+                .any(|entry| entry.adapter_id == "xemu")
         {
+            chosen_unusable.push(crate::emulator_setup::chosen_copy::Unusable {
+                adapter_id: "xemu",
+                sentence: reason,
+                choice_id: "xemu",
+                display_name: "xemu",
+                problem: None,
+                chosen: None,
+            });
+        }
+        if let Some(entry) = chosen_unusable.iter_mut().find(|entry| {
+            entry.adapter_id == "xemu"
+                && !entry
+                    .sentence
+                    .starts_with(crate::emulator_setup::chosen_copy::XEMU_ASK_START)
+        }) {
             let chosen_flatpak = matches!(
                 archivefs_core::emulator_install_choice::get("xemu"),
                 Some(archivefs_core::emulator_install_choice::Choice::Flatpak { .. })
@@ -2784,10 +2787,14 @@ impl ReadinessSources<'_> {
         launch_readiness_page::flycast::prefer_standalone(&mut plan, &flycast_reasons);
         // Last: an explicit emulator choice only resolves what every check
         // above left usable, and never unblocks anything.
-        archivefs_core::launch::launch_choice::apply(
-            &mut plan,
-            self.readiness.launch_choices.inputs(),
-        );
+        // A one-time xemu ("Play once") is the choice for this start: a saved
+        // choice for the game or system does not undo it.
+        if self.readiness.xemu_once.is_none() {
+            archivefs_core::launch::launch_choice::apply(
+                &mut plan,
+                self.readiness.launch_choices.inputs(),
+            );
+        }
         #[cfg(target_os = "linux")]
         let standalone_scans_complete = shadps4_context
             .as_ref()
@@ -3897,6 +3904,10 @@ pub(crate) fn is_ps2_game(
 #[cfg(test)]
 #[path = "readiness_input_arcade_tests.rs"]
 mod arcade_check_tests;
+
+#[cfg(test)]
+#[path = "readiness_input_xemu_tests.rs"]
+mod xemu_builder_tests;
 
 #[cfg(test)]
 #[path = "readiness_input_ps2_tests.rs"]

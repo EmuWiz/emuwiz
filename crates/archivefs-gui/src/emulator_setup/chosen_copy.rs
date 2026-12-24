@@ -333,7 +333,16 @@ fn refusal_entry(detail: &str) -> Option<&'static Choosable> {
 pub(crate) fn offered_copy(detail: &str) -> Option<(&'static str, PathBuf)> {
     let entry = refusal_entry(detail)?;
     let (_, other) = detail.rsplit_once(OTHER_COPY_AT)?;
-    let other = other.strip_suffix('.').unwrap_or(other);
+    // The path ends where the "Play once" words begin (they follow it).
+    let other = [ONCE_PROGRAM_AT, ONCE_FLATPAK, ONCE_SEVERAL]
+        .iter()
+        .filter_map(|marker| other.find(marker))
+        .min()
+        .map_or(other, |end| &other[..end]);
+    let other = other
+        .trim_end()
+        .strip_suffix('.')
+        .unwrap_or(other.trim_end());
     (!other.is_empty()).then(|| (entry.choice_id, PathBuf::from(other)))
 }
 

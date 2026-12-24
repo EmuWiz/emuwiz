@@ -783,7 +783,8 @@ pub fn xemu_everything_found(roots: &XemuProfileDiscoveryRoots) -> (Vec<PathBuf>
         };
         for entry in entries.flatten().take(512) {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("xemu") && name.ends_with(".AppImage") {
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("xemu") && lower.ends_with(".appimage") {
                 programs.push(entry.path());
             }
         }
@@ -1058,13 +1059,22 @@ pub fn xemu_for_disc(
     roots: &XemuProfileDiscoveryRoots,
     remembered: Option<&str>,
 ) -> Result<(String, PathBuf), String> {
-    match decide_xemu(
+    xemu_for_disc_with(
         roots,
         XemuDecisionInputs {
             choice_profile: None,
             remembered,
         },
-    ) {
+    )
+}
+
+/// [`xemu_for_disc`] with the choice for the system, so a ZIP starts the
+/// xemu the same game as a .iso would.
+pub fn xemu_for_disc_with(
+    roots: &XemuProfileDiscoveryRoots,
+    inputs: XemuDecisionInputs<'_>,
+) -> Result<(String, PathBuf), String> {
+    match decide_xemu(roots, inputs) {
         XemuDecision::Start {
             profile_id,
             program,
@@ -1961,6 +1971,7 @@ pub fn launch_xemu_from_zip(
     staged: crate::zip_cartridge_stage::StagedCartridge,
     roots: &XemuProfileDiscoveryRoots,
     remembered: Option<&str>,
+    choice_profile: Option<&str>,
 ) -> Result<LaunchedXemuProcess, String> {
     let path = staged.path().to_path_buf();
     let report = crate::launch::linked_content::inspect_row_identity(
@@ -1975,7 +1986,13 @@ pub fn launch_xemu_from_zip(
     let title_id = report
         .verified_xbox_title_id()
         .ok_or("the disc in this ZIP has no readable Xbox title ID")?;
-    let (profile_id, expected_executable) = xemu_for_disc(roots, remembered)?;
+    let (profile_id, expected_executable) = xemu_for_disc_with(
+        roots,
+        XemuDecisionInputs {
+            choice_profile,
+            remembered,
+        },
+    )?;
     let request = XemuLaunchRequest {
         selected_content_path: path,
         expected_platform_id: identity.platform_id.clone(),

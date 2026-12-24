@@ -786,7 +786,7 @@ fn discover_executables(roots: &XemuProfileDiscoveryRoots) -> Vec<XemuExecutable
     match &roots.once {
         Some(XemuOnce::Flatpak) => return Vec::new(),
         Some(XemuOnce::Program(path)) => {
-            return if is_regular_file(path) && !is_flatpak_wrapper_script(path) {
+            return if is_program_file(path) && !is_flatpak_wrapper_script(path) {
                 vec![XemuExecutable {
                     installation_type: XemuInstallationType::Explicit,
                     version: roots
@@ -843,7 +843,7 @@ fn discover_executables(roots: &XemuProfileDiscoveryRoots) -> Vec<XemuExecutable
     paths.sort();
     paths.dedup();
     crate::path_alias::dedup_by_real_path(&mut paths, |entry| entry.as_path());
-    paths.retain(|path| is_regular_file(path) && !is_flatpak_wrapper_script(path));
+    paths.retain(|path| is_program_file(path) && !is_flatpak_wrapper_script(path));
     // Only the program chosen in Emulator Setup, when one is chosen: a
     // `xemu` on PATH or in a home folder never stands in for it, and a
     // chosen Flatpak (or a chosen program that has gone) keeps no program.
@@ -1191,6 +1191,14 @@ fn readable_regular_file(path: &Path, warnings: &mut Vec<XemuWarning>) -> XemuSy
             XemuSystemFileState::Unreadable
         }
     }
+}
+
+/// A program: a regular file, or a link that leads to one (~/.local/bin/xemu-kvm
+/// pointing into /opt).
+fn is_program_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false)
 }
 
 fn is_regular_file(path: &Path) -> bool {

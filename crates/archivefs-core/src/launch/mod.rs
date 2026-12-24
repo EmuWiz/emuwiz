@@ -691,8 +691,8 @@ pub use xemu_execution::{
     XemuLaunchPreflightError, XemuLaunchPreflightErrorKind, XemuLaunchRequest,
     XemuLaunchSpawnError, XemuSetupFact, decide_xemu, decide_xemu_from, launch_xemu_from_zip,
     preflight_and_launch_xemu, preflight_xemu_launch, spawn_xemu, which_xemu_question_for,
-    xemu_choice, xemu_everything_found, xemu_facts, xemu_for_disc, xemu_installs,
-    xemu_other_startables,
+    xemu_choice, xemu_everything_found, xemu_facts, xemu_for_disc, xemu_for_disc_with,
+    xemu_installs, xemu_other_startables,
 };
 pub use xenia_command::{
     XENIA_SUPPORTED_PLATFORM_ID, XeniaCommand, XeniaCommandPlan, XeniaCommandSelection,

@@ -22,7 +22,11 @@ pub(crate) struct DiscProgress {
 #[derive(Clone, Debug)]
 pub(crate) enum DiscZipRoots {
     /// With the xemu setup the person chose to keep using, if any.
-    Xbox(Box<XemuProfileDiscoveryRoots>, Option<String>),
+    Xbox(
+        Box<XemuProfileDiscoveryRoots>,
+        Option<String>,
+        Option<String>,
+    ),
     Xbox360(XeniaProfileDiscoveryRoots),
 }
 
@@ -55,8 +59,15 @@ impl DiscZipRequest {
             DiscZipRoots::Xbox360(_) => "Xbox360",
         };
         match &self.roots {
-            DiscZipRoots::Xbox(roots, remembered) => {
-                archivefs_core::launch::xemu_for_disc(roots, remembered.as_deref()).map(drop)
+            DiscZipRoots::Xbox(roots, remembered, choice) => {
+                archivefs_core::launch::xemu_for_disc_with(
+                    roots,
+                    archivefs_core::launch::XemuDecisionInputs {
+                        choice_profile: choice.as_deref(),
+                        remembered: remembered.as_deref(),
+                    },
+                )
+                .map(drop)
             }
             DiscZipRoots::Xbox360(roots) => archivefs_core::launch::xenia_for_disc(roots).map(drop),
         }?;
@@ -79,9 +90,14 @@ impl DiscZipRequest {
             return Err("cancelled".into());
         }
         match self.roots {
-            DiscZipRoots::Xbox(roots, remembered) => {
-                archivefs_core::launch::launch_xemu_from_zip(staged, &roots, remembered.as_deref())
-                    .map(StandaloneProcess::Xemu)
+            DiscZipRoots::Xbox(roots, remembered, choice) => {
+                archivefs_core::launch::launch_xemu_from_zip(
+                    staged,
+                    &roots,
+                    remembered.as_deref(),
+                    choice.as_deref(),
+                )
+                .map(StandaloneProcess::Xemu)
             }
             DiscZipRoots::Xbox360(roots) => {
                 archivefs_core::launch::launch_xenia_from_zip(staged, &roots)
