@@ -63,6 +63,9 @@ pub(super) struct SavesStatesState {
     pub(super) state_names: archivefs_core::save_library::state_names::Associations,
     /// Each listed state's file-name match, as the inventory worker found it.
     pub(super) name_matches: NameMatches,
+    /// [`ps1_unique_serials`] for (game, library number); see
+    /// [`SavesStatesState::ps1_unique`].
+    pub(super) ps1_unique: Option<((i64, u64), Ps1Unique)>,
     /// The games each listed save could belong to by name (likely matches
     /// and same-file-name games), worked out once by the inventory worker.
     pub(super) suggestions: NameSuggestions,
@@ -163,6 +166,15 @@ impl SavesStatesState {
     /// The list on screen is from before (the kept last check, or before a
     /// save changed): nothing that decides from it (backups, restore points)
     /// is read for it, and no action is offered on it.
+    /// The selected game's uniquely claimed PS1 serials, when worked out for
+    /// this game and library; `None` means work them out afresh.
+    pub(super) fn ps1_unique(&self, game_id: i64, library_number: u64) -> Option<&Ps1Unique> {
+        self.ps1_unique
+            .as_ref()
+            .filter(|(key, _)| *key == (game_id, library_number))
+            .map(|(_, unique)| unique)
+    }
+
     pub(super) fn showing_past_list(&self) -> bool {
         self.kept_from.is_some() || (self.recheck_after_change && self.changing.is_empty())
     }
@@ -630,6 +642,13 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
 
 fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     let selected_game = game_id.and_then(|id| app.library.game(id)).cloned();
+    if let Some(game) = &selected_game {
+        let key = (game.archive.id, app.library_number);
+        if app.saves_states.ps1_unique(key.0, key.1).is_none() {
+            let unique = ps1_unique_serials(game, &app.library.games);
+            app.saves_states.ps1_unique = Some((key, unique));
+        }
+    }
     let state_target = selected_game.as_ref().and_then(|game| {
         app.native_workflows.as_ref().and_then(|workflows| {
             workflows.save_state_target(game.archive.id, &game.archive.absolute_path)
@@ -650,6 +669,8 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             &app.library.games,
                             &app.saves_states.state_names,
                             &app.saves_states.name_matches,
+                            app.saves_states
+                                .ps1_unique(game.archive.id, app.library_number),
                         )
                         .is_some()
                     })
@@ -667,6 +688,8 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             &app.library.games,
                             &app.saves_states.state_names,
                             &app.saves_states.name_matches,
+                            app.saves_states
+                                .ps1_unique(game.archive.id, app.library_number),
                         )
                         .is_some()
                     })
@@ -684,6 +707,8 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             &app.library.games,
                             &app.saves_states.state_names,
                             &app.saves_states.name_matches,
+                            app.saves_states
+                                .ps1_unique(game.archive.id, app.library_number),
                         )
                         .is_some()
                     })
@@ -1071,6 +1096,8 @@ fn show_records(
                     &app.library.games,
                     &app.saves_states.state_names,
                     &app.saves_states.name_matches,
+                    app.saves_states
+                        .ps1_unique(game.archive.id, app.library_number),
                 )
                 .is_some()
             })
@@ -1086,6 +1113,8 @@ fn show_records(
             &app.library.games,
             &app.saves_states.state_names,
             &app.saves_states.name_matches,
+            app.saves_states
+                .ps1_unique(game.archive.id, app.library_number),
         );
         let untied = untied_battery_saves(
             &records,
@@ -1093,6 +1122,8 @@ fn show_records(
             &app.library.games,
             &app.saves_states.state_names,
             &app.saves_states.name_matches,
+            app.saves_states
+                .ps1_unique(game.archive.id, app.library_number),
         );
         let key = super::save_snapshots::pre_cheat_key(game);
         if !app.saves_states.showing_past_list() {
@@ -1125,6 +1156,8 @@ fn show_records(
                     &app.library.games,
                     &app.saves_states.state_names,
                     &app.saves_states.name_matches,
+                    app.saves_states
+                        .ps1_unique(game.archive.id, app.library_number),
                 )
                 .is_some()
             })
@@ -1166,6 +1199,8 @@ fn show_records(
                     &app.library.games,
                     &app.saves_states.state_names,
                     &app.saves_states.name_matches,
+                    app.saves_states
+                        .ps1_unique(game.archive.id, app.library_number),
                 )
                 .is_some()
             }) && filter_matches(record, app.saves_states.filter)
@@ -1285,6 +1320,8 @@ fn show_records(
                             &app.library.games,
                             &app.saves_states.state_names,
                             &app.saves_states.name_matches,
+                            app.saves_states
+                                .ps1_unique(game.archive.id, app.library_number),
                         )
                     });
                     record_card(
@@ -2078,7 +2115,7 @@ pub(super) fn game_association(
         .map(|found| (record.path.clone(), found))
         .into_iter()
         .collect();
-    game_association_listed(record, game, library, names, &found)
+    game_association_listed(record, game, library, names, &found, None)
 }
 
 /// As [`game_association`], taking a state's file-name match from what the
@@ -2091,11 +2128,12 @@ pub(super) fn game_association_listed(
     library: &[Game],
     names: &archivefs_core::save_library::state_names::Associations,
     found: &NameMatches,
+    ps1_unique: Option<&Ps1Unique>,
 ) -> Option<GameAssociation> {
     use archivefs_core::save_library::state_names::FilenameMatch;
     if record_belongs_to_game(record, game) {
         Some(GameAssociation::Confirmed)
-    } else if ps1_card_save_serial_matches(record, game, library) {
+    } else if ps1_card_save_serial_matches(record, game, library, ps1_unique) {
         Some(GameAssociation::MatchedBySaveSerial)
     } else if listed_name_match(record, library, names, found)
         == Some(FilenameMatch::Unique(game.archive.id))
@@ -2127,11 +2165,12 @@ pub(super) fn history_targets(
     library: &[Game],
     names: &archivefs_core::save_library::state_names::Associations,
     found: &NameMatches,
+    ps1_unique: Option<&Ps1Unique>,
 ) -> Vec<super::save_snapshots::SnapshotTarget> {
     records
         .iter()
-        .filter_map(
-            |record| match game_association_listed(record, game, library, names, found)? {
+        .filter_map(|record| {
+            match game_association_listed(record, game, library, names, found, ps1_unique)? {
                 GameAssociation::Confirmed => {
                     super::save_snapshots::snapshot_target(record, game).ok()
                 }
@@ -2139,8 +2178,8 @@ pub(super) fn history_targets(
                     Some(super::save_snapshots::filename_target(record, game))
                 }
                 _ => None,
-            },
-        )
+            }
+        })
         .collect()
 }
 
@@ -2153,12 +2192,13 @@ pub(super) fn untied_battery_saves(
     library: &[Game],
     names: &archivefs_core::save_library::state_names::Associations,
     found: &NameMatches,
+    ps1_unique: Option<&Ps1Unique>,
 ) -> Vec<(StateEmulator, std::path::PathBuf)> {
     records
         .iter()
         .filter(|record| {
             record.state_type == PersistentStateType::NativeSave
-                && game_association_listed(record, game, library, names, found)
+                && game_association_listed(record, game, library, names, found, ps1_unique)
                     .is_some_and(GameAssociation::uncertain)
         })
         .map(|record| (record.emulator, record.path.clone()))
@@ -2257,6 +2297,7 @@ fn ps1_card_save_serial_matches(
     record: &PersistentStateRecord,
     game: &Game,
     library: &[Game],
+    ps1_unique: Option<&Ps1Unique>,
 ) -> bool {
     let Some(serial) = ps1_card_save_serial(record) else {
         return false;
@@ -2264,8 +2305,17 @@ fn ps1_card_save_serial_matches(
     if !verified_ps1_serials(game).any(|value| value.eq_ignore_ascii_case(serial)) {
         return false;
     }
-    // Exactly one library game may claim the serial; two (duplicate rows,
-    // regional twins sharing a code) leave the save in the full list only.
+    match ps1_unique {
+        // Worked out once for this game and library (the page asks for
+        // every listed save several times a frame).
+        Some(unique) => unique.contains(&serial.to_ascii_uppercase()),
+        None => claimed_once(library, serial),
+    }
+}
+
+/// Exactly one library game may claim the serial; two (duplicate rows,
+/// regional twins sharing a code) leave the save in the full list only.
+fn claimed_once(library: &[Game], serial: &str) -> bool {
     library
         .iter()
         .filter(|candidate| {
@@ -2274,6 +2324,37 @@ fn ps1_card_save_serial_matches(
         .take(2)
         .count()
         == 1
+}
+
+/// The selected game's verified PS1 serials that no other library game
+/// claims, in capitals: what [`claimed_once`] says for each, worked out with
+/// one walk over the library instead of one per listed save and frame.
+pub(super) type Ps1Unique = std::collections::BTreeSet<String>;
+
+pub(super) fn ps1_unique_serials(game: &Game, library: &[Game]) -> Ps1Unique {
+    let own: std::collections::BTreeSet<String> = verified_ps1_serials(game)
+        .map(str::to_ascii_uppercase)
+        .collect();
+    if own.is_empty() {
+        return Ps1Unique::new();
+    }
+    let mut claims: std::collections::BTreeMap<&str, u8> = std::collections::BTreeMap::new();
+    for candidate in library {
+        // A game counts once per serial, however often it lists it.
+        let mut counted = std::collections::BTreeSet::new();
+        for value in verified_ps1_serials(candidate) {
+            let upper = value.to_ascii_uppercase();
+            if let Some(serial) = own.get(&upper)
+                && counted.insert(serial.as_str())
+            {
+                *claims.entry(serial.as_str()).or_default() += 1;
+            }
+        }
+    }
+    own.iter()
+        .filter(|serial| claims.get(serial.as_str()) == Some(&1))
+        .cloned()
+        .collect()
 }
 
 /// The label and hover text for a save written during an observed Play with
@@ -2700,12 +2781,12 @@ mod tests {
         found.insert(state.path.clone(), FilenameMatch::Unique(7));
         found.insert(battery.path.clone(), FilenameMatch::Unique(7));
         let records = vec![&state, &battery];
-        let targets = history_targets(&records, &game, &library, &Default::default(), &found);
+        let targets = history_targets(&records, &game, &library, &Default::default(), &found, None);
         assert_eq!(targets.len(), 1, "only the state");
         assert_eq!(targets[0].location.path, state.path);
         assert!(targets[0].game_identity.is_empty() && targets[0].owner_unproven);
         assert_eq!(
-            untied_battery_saves(&records, &game, &library, &Default::default(), &found),
+            untied_battery_saves(&records, &game, &library, &Default::default(), &found, None),
             vec![(StateEmulator::RetroArch, battery.path.clone())]
         );
         assert!(!record_belongs_to_game(&battery, &game));
@@ -2722,7 +2803,7 @@ mod tests {
         let mut found = NameMatches::new();
         found.insert(record.path.clone(), FilenameMatch::Unique(7));
         assert_eq!(
-            game_association_listed(&record, &game, &library, &Default::default(), &found),
+            game_association_listed(&record, &game, &library, &Default::default(), &found, None),
             Some(GameAssociation::MatchedByFilename)
         );
         assert_eq!(
@@ -2783,24 +2864,53 @@ mod tests {
         let library = vec![game.clone()];
         let found = NameMatches::default();
         assert_eq!(
-            game_association_listed(&record, &game, &library, &Default::default(), &found),
+            game_association_listed(&record, &game, &library, &Default::default(), &found, None),
             Some(GameAssociation::SameGameContents)
         );
-        let targets = history_targets(&[&record], &game, &library, &Default::default(), &found);
+        let targets = history_targets(
+            &[&record],
+            &game,
+            &library,
+            &Default::default(),
+            &found,
+            None,
+        );
         assert_eq!(targets.len(), 1);
         assert!(targets[0].owner_unproven && targets[0].game_identity.is_empty());
         assert!(
-            untied_battery_saves(&[&record], &game, &library, &Default::default(), &found)
-                .is_empty()
+            untied_battery_saves(
+                &[&record],
+                &game,
+                &library,
+                &Default::default(),
+                &found,
+                None
+            )
+            .is_empty()
         );
 
         record.state_type = PersistentStateType::NativeSave;
         assert!(
-            history_targets(&[&record], &game, &library, &Default::default(), &found).is_empty(),
+            history_targets(
+                &[&record],
+                &game,
+                &library,
+                &Default::default(),
+                &found,
+                None
+            )
+            .is_empty(),
             "a battery save tied only this way gets no backups"
         );
         assert_eq!(
-            untied_battery_saves(&[&record], &game, &library, &Default::default(), &found),
+            untied_battery_saves(
+                &[&record],
+                &game,
+                &library,
+                &Default::default(),
+                &found,
+                None
+            ),
             vec![(record.emulator, record.path.clone())]
         );
     }
@@ -3899,6 +4009,53 @@ mod tests {
             ),
             Some(GameAssociation::MatchedBySaveSerial)
         );
+    }
+
+    /// L2 (review C): the page asks for every listed save several times a
+    /// frame; the serial claims are worked out once per game and library
+    /// and must give exactly what working them out afresh gives.
+    #[test]
+    fn worked_out_serial_claims_match_a_fresh_look() {
+        let game = ps1_game(1, &["SLUS-00067", "SLUS-00908"]);
+        // Shares SLUS-00908 with `game`; lists its own code twice.
+        let twin = ps1_game(2, &["slus-00908", "SCES-00344", "SCES-00344"]);
+        let library = vec![game.clone(), twin.clone()];
+        let unique = ps1_unique_serials(&game, &library);
+        assert_eq!(
+            unique.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["SLUS-00067"]
+        );
+        let twin_unique = ps1_unique_serials(&twin, &library);
+        assert_eq!(
+            twin_unique.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["SCES-00344"],
+            "a game listing its own code twice still claims it once"
+        );
+        let found = NameMatches::default();
+        for serial in [
+            "SLUS-00067",
+            "slus-00067",
+            "SLUS-00908",
+            "SCES-00344",
+            "SLUS-99999",
+        ] {
+            let record = ps1_card_save(serial);
+            for (each, worked_out) in [(&game, &unique), (&twin, &twin_unique)] {
+                assert_eq!(
+                    game_association_listed(
+                        &record,
+                        each,
+                        &library,
+                        &Default::default(),
+                        &found,
+                        Some(worked_out)
+                    ),
+                    game_association(&record, each, &library, &Default::default()),
+                    "{serial} for game {}",
+                    each.archive.id
+                );
+            }
+        }
     }
 
     #[test]
