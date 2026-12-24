@@ -858,17 +858,10 @@ fn discover_executables_all(roots: &AmigaProfileDiscoveryRoots) -> Vec<(PathBuf,
     let directories: Option<Vec<PathBuf>> = SEARCH_PATH_FOR_TEST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-        .or_else(|| {
-            #[cfg(not(test))]
-            {
-                env::var_os("PATH").map(|path| env::split_paths(&path).take(128).collect())
-            }
-            #[cfg(test)]
-            {
-                None
-            }
-        });
+        .clone();
+    #[cfg(not(test))]
+    let directories = directories
+        .or_else(|| env::var_os("PATH").map(|path| env::split_paths(&path).take(128).collect()));
     for directory in directories.into_iter().flatten() {
         values.extend([
             (AmigaEmulatorKind::Amiberry, directory.join("amiberry")),
