@@ -636,6 +636,8 @@ impl ArchiveFsApp {
                     succeeded: false,
                     message: if gamer_add_failed {
                         GAMER_ADD_GAMES_FAILURE_MESSAGE.to_string()
+                    } else if matches!(action, SourceAction::Rebind { .. }) && busy.is_none() {
+                        crate::catalogue_health_ui::rebind_refusal_text(&message)
                     } else {
                         busy.clone().unwrap_or_else(|| message.clone())
                     },
@@ -1064,7 +1066,7 @@ pub(crate) fn source_action_started_message(action: &SourceAction) -> String {
             path.display()
         ),
         SourceAction::Rebind { review } => format!(
-            "Recording the reviewed storage for source '{}'.",
+            "Confirming the drive of '{}' and looking after its saved checks. This can take a moment.",
             review.path.display()
         ),
     }
@@ -1148,10 +1150,52 @@ pub(crate) fn source_action_success_message(outcome: &SourceActionOutcome) -> St
                 outcome.removed_source.path.display()
             ),
         },
-        SourceActionOutcome::Rebound { path } => format!(
-            "Source rebound: {}. No game was marked missing and no file was changed. Scan it \
+        SourceActionOutcome::Rebound { path, checks } => format!(
+            "Folder confirmed: {}. No game was marked missing and no file was changed. {}Scan it \
              again to bring its catalogue up to date.",
-            path.display()
+            path.display(),
+            saved_checks_text(checks)
+        ),
+    }
+}
+
+/// What the confirmation of a folder did with the saved checks of its games.
+fn saved_checks_text(checks: &archivefs_core::catalogue_health::SavedChecks) -> String {
+    use archivefs_core::catalogue_health::SavedChecks;
+    match checks {
+        SavedChecks::None => String::new(),
+        SavedChecks::Kept(1) => {
+            "It is the same drive as before, so the saved check of 1 game was kept this time. "
+                .into()
+        }
+        SavedChecks::Kept(games) => format!(
+            "It is the same drive as before, so the saved checks of {games} games were kept this time. "
+        ),
+        SavedChecks::KeptReadable { games, unreadable } => {
+            let kept = match games {
+                0 => String::new(),
+                games => saved_checks_text(&SavedChecks::Kept(*games)),
+            };
+            match unreadable {
+                1 => format!("{kept}1 saved check could not be read; its game is checked again. "),
+                many => format!(
+                    "{kept}{many} saved checks could not be read; their games are checked again. "
+                ),
+            }
+        }
+        SavedChecks::DriveNotProven => "EmuWiz could not prove that this is the same drive, so \
+                                        its games are checked again. "
+            .into(),
+        SavedChecks::NoSpace => "There was not enough space for a safety copy, so its games are \
+                                 checked again. "
+            .into(),
+        SavedChecks::NotCopied => "EmuWiz could not make a safety copy of the saved checks, so \
+                                   its games are checked again. "
+            .into(),
+        SavedChecks::DamagedCopy(file) => format!(
+            "EmuWiz could not read its safety copy {}, left by an interrupted confirmation, so \
+             the games are only checked again. Nothing is lost, and you may move that file away. ",
+            file.display()
         ),
     }
 }
@@ -1205,8 +1249,11 @@ pub(crate) fn run_source_action(
             keep_catalogue,
         } => remove_source_folder_default(path, *keep_catalogue).map(SourceActionOutcome::Removed),
         SourceAction::Rebind { review } => {
-            rebind_source_after_review_default(review).map(|()| SourceActionOutcome::Rebound {
-                path: review.path.clone(),
+            rebind_source_after_review_default(review).map(|checks| {
+                SourceActionOutcome::Rebound {
+                    path: review.path.clone(),
+                    checks,
+                }
             })
         }
     }

@@ -152,6 +152,7 @@ impl NativeWorkflows {
         let Some(choice) = &mut self.save_choice else {
             return;
         };
+        let asked_for = choice.game_id;
         // An answer given earlier is carried out off the window thread (it
         // makes a snapshot first, which can wait on storage). Nothing starts
         // until it is done; the question below says so meanwhile.
@@ -190,9 +191,9 @@ impl NativeWorkflows {
         let mut cancel = false;
         egui::Modal::new(egui::Id::new("blue_save_choice")).show(context, |ui| {
             ui.set_max_width(600.0);
-            ui.heading("Saves beside this game");
+            ui.heading("Which save should this game use?");
             ui.label(
-                "Snes9x saves next to the game file are waiting for a choice. EmuWiz will not choose for you. A save EmuWiz replaces is kept first; you can put it back from the Saves page.",
+                "Snes9x saves for this game are waiting for your choice, next to the game file or in your own Snes9x folder. EmuWiz will not choose for you. A save EmuWiz replaces is kept first; you can put it back from the Saves page.",
             );
             egui::ScrollArea::vertical()
                 .max_height(420.0)
@@ -224,6 +225,7 @@ impl NativeWorkflows {
             cancel = !working && ui.button("Cancel (don't start the game)").clicked();
         });
         if cancel {
+            self.choice_cancelled = Some((asked_for, std::time::Instant::now()));
             self.save_choice = None;
             self.save_check = None;
             self.pending_play = None;
@@ -260,6 +262,8 @@ mod tests {
             incompatible: None,
             outside_modified_unix: None,
             inside_modified_unix: None,
+            inside_progress_unix: None,
+            inside_is_copy: false,
             outside_sha: sha.into(),
             inside_sha: Some("inside".into()),
             outside_clock: None,
