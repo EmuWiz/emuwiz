@@ -460,6 +460,12 @@ fn backup_folders_answer(
     Ok(roots)
 }
 
+/// One fresh look at `place` with a time limit (owner 2026-12-24): refused
+/// at once when its drive does not answer or is disconnected.
+fn answering(place: &std::path::Path) -> Result<(), String> {
+    archivefs_core::bounded_paths::refuse_unless_answering(place)
+}
+
 fn roots() -> Result<(PathBuf, PathBuf, PathBuf), String> {
     let snapshots =
         archivefs_core::save_snapshots::default_snapshot_root().map_err(|e| e.to_string())?;
@@ -544,19 +550,26 @@ pub(super) fn run(job: Job) -> Outcome {
             snapshot,
             drive,
             eeprom,
-        } => Outcome::Previewed(roots().and_then(|(snapshots, backups, _)| {
-            let consoles = console_root(&snapshots);
-            let context = xbox_drive::DriveContext {
-                drive: &drive,
-                profile: "",
-                eeprom: eeprom.as_deref(),
-                snapshot_root: &snapshots,
-                console_root: &consoles,
-                restore_backups: &backups,
-            };
-            xbox_drive::preview_drive_restore(&snapshot, &context, &observer())
-                .map(|preview| (snapshot, Box::new(preview)))
-        })),
+        } => Outcome::Previewed(
+            // A1 follow-up (A4): the drive and the backup folders are looked at
+            // afresh with a time limit first; a silent one refuses at once.
+            answering(&drive)
+                .and_then(|()| roots())
+                .and_then(backup_folders_answer)
+                .and_then(|(snapshots, backups, _)| {
+                    let consoles = console_root(&snapshots);
+                    let context = xbox_drive::DriveContext {
+                        drive: &drive,
+                        profile: "",
+                        eeprom: eeprom.as_deref(),
+                        snapshot_root: &snapshots,
+                        console_root: &consoles,
+                        restore_backups: &backups,
+                    };
+                    xbox_drive::preview_drive_restore(&snapshot, &context, &observer())
+                        .map(|preview| (snapshot, Box::new(preview)))
+                }),
+        ),
         Job::Restore {
             snapshot,
             preview,
@@ -600,7 +613,9 @@ pub(super) fn run(job: Job) -> Outcome {
         }
         Job::MeasureGame(game) => {
             let observer = observer();
-            let result = xbox_drive::DriveClosed::prove(&observer, &game.drive).and_then(|held| {
+            let result = answering(&game.drive)
+                .and_then(|()| xbox_drive::DriveClosed::prove(&observer, &game.drive))
+                .and_then(|held| {
                 let sizes = held
                     .guard(|| xbox_drive::measure_game(&game.drive, &game.title_id))
                     .map_err(|e| e.to_string())?;
@@ -617,17 +632,20 @@ pub(super) fn run(job: Job) -> Outcome {
             include_title_data,
             cancel,
         } => {
-            let result = roots().and_then(|(snapshots, _, _)| {
-                xbox_drive::backup_game_cancellable(
-                    &game.drive,
-                    &game.title_id,
-                    include_title_data,
-                    &xbox_drive::game_backup_root_beside(&snapshots),
-                    now(),
-                    &observer(),
-                    &cancel,
-                )
-            });
+            let result = answering(&game.drive)
+                .and_then(|()| roots())
+                .and_then(|roots| answering(&roots.0).map(|()| roots))
+                .and_then(|(snapshots, _, _)| {
+                    xbox_drive::backup_game_cancellable(
+                        &game.drive,
+                        &game.title_id,
+                        include_title_data,
+                        &xbox_drive::game_backup_root_beside(&snapshots),
+                        now(),
+                        &observer(),
+                        &cancel,
+                    )
+                });
             Outcome::GameBackedUp(game, result)
         }
         Job::ListGameBackups(title_id) => {
@@ -642,7 +660,10 @@ pub(super) fn run(job: Job) -> Outcome {
             Outcome::GameBackups(title_id, found)
         }
         Job::Undo(receipt) => Outcome::Undone(
-            xbox_drive::undo_drive_restore(&receipt, &observer()).map(|done| done.opened_during),
+            undo_places_answer(&receipt)
+                .map_err(xbox_drive::DriveUndoError::Refused)
+                .and_then(|()| xbox_drive::undo_drive_restore(&receipt, &observer()))
+                .map(|done| done.opened_during),
         ),
         Job::Export {
             drive,
@@ -651,7 +672,11 @@ pub(super) fn run(job: Job) -> Outcome {
             destination,
         } => {
             let observer = observer();
-            Outcome::Exported(xbox_drive::DriveClosed::prove(&observer, &drive).and_then(|held| {
+            Outcome::Exported(
+                answering(&drive)
+                    .and_then(|()| answering(&destination))
+                    .and_then(|()| xbox_drive::DriveClosed::prove(&observer, &drive))
+                    .and_then(|held| {
                 let folder = xbox_drive::export_save(&drive, &title_id, &save_id, &destination)
                     .map_err(|e| e.to_string())?;
                 if held.still_closed() {
@@ -662,6 +687,16 @@ pub(super) fn run(job: Job) -> Outcome {
             }))
         }
     }
+}
+
+/// Undo reads the drive and the copy it puts back: both are looked at
+/// afresh first, so a silent one refuses at once.
+fn undo_places_answer(receipt: &SaveRestoreReceipt) -> Result<(), String> {
+    answering(&receipt.target_binding.target_path)?;
+    if let Some(copy) = &receipt.backup_snapshot_path {
+        answering(copy)?;
+    }
+    Ok(())
 }
 
 fn observer() -> impl archivefs_core::save_snapshots::tree_restore::safety::QuiescenceProvider {
@@ -2547,5 +2582,109 @@ mod tests {
                 .unwrap()
                 .starts_with("Another Xbox step is running.")
         );
+    }
+
+    /// A4 (review of #1378): Preview, Undo, Export, Measure and Back up of a
+    /// drive that does not answer are refused at once with a plain
+    /// sentence, before anything on the drive (or EmuWiz's backup folders)
+    /// is read; nothing waits on it.
+    #[test]
+    fn every_xbox_step_on_a_silent_drive_is_refused_at_once() {
+        use archivefs_core::save_snapshots::{
+            EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance,
+            SaveQuiescenceRequirement, SaveSnapshotRequest, SaveTargetBinding, create_snapshot,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let silent = dir.path().join("drive-place");
+        std::fs::create_dir(&silent).unwrap();
+        let drive = silent.join("xbox_hdd.qcow2");
+        std::fs::write(&drive, b"drive").unwrap();
+        let snapshot = create_snapshot(&SaveSnapshotRequest {
+            location: SaveLocation {
+                path: drive.clone(),
+                emulator: Some("xemu".into()),
+                profile: None,
+                artifact_type: SaveArtifactType::PsMemoryCard,
+                provenance: SaveProvenance::ConfiguredPath,
+            },
+            game_identity: None,
+            platform: None,
+            storage_root: dir.path().join("snapshots"),
+            available_space_bytes: None,
+            snapshot_id: Some("before".into()),
+            now_unix_seconds: Some(1),
+            emulator_use: EmulatorUseStatus::NotDetected,
+        })
+        .unwrap();
+        let receipt = SaveRestoreReceipt {
+            transaction_id: "t".into(),
+            snapshot_id: snapshot.manifest.snapshot_id.clone(),
+            snapshot_sha256: String::new(),
+            target_binding: SaveTargetBinding::from_snapshot(&snapshot),
+            pre_restore_target_sha256: None,
+            backup_snapshot_id: None,
+            backup_snapshot_path: None,
+            post_restore_expected_sha256: String::new(),
+            post_restore_actual_sha256: String::new(),
+            quiescence: SaveQuiescenceRequirement::ConfirmedClosed,
+            applied_unix_seconds: 1,
+            target_was_missing: false,
+            rollback_eligible: true,
+            receipt_path: dir.path().join("receipt.json"),
+            post_restore_identity: None,
+        };
+        let game = GameJob {
+            drive: drive.clone(),
+            title_id: "4d530004".into(),
+            name: "Game".into(),
+        };
+        archivefs_core::bounded_paths::pretend_not_answering_for_tests(&silent);
+        let refused = |why: &str| {
+            assert!(
+                why.contains("is not answering, so nothing was changed"),
+                "{why}"
+            );
+        };
+        match run(Job::Preview {
+            snapshot: Box::new(snapshot),
+            drive: drive.clone(),
+            eeprom: None,
+        }) {
+            Outcome::Previewed(Err(why)) => refused(&why),
+            _ => panic!("preview was not refused"),
+        }
+        match run(Job::Undo(Box::new(receipt))) {
+            Outcome::Undone(Err(xbox_drive::DriveUndoError::Refused(why))) => refused(&why),
+            _ => panic!("undo was not refused"),
+        }
+        match run(Job::Export {
+            drive: drive.clone(),
+            title_id: "4d530004".into(),
+            save_id: "S".into(),
+            destination: dir.path().join("export"),
+        }) {
+            Outcome::Exported(Err(why)) => refused(&why),
+            _ => panic!("export was not refused"),
+        }
+        match run(Job::MeasureGame(game.clone())) {
+            Outcome::Measured(_, Err(why)) => refused(&why),
+            _ => panic!("measuring was not refused"),
+        }
+        match run(Job::BackupGame {
+            game,
+            include_title_data: false,
+            cancel: std::sync::Arc::default(),
+        }) {
+            Outcome::GameBackedUp(_, Err(why)) => refused(&why),
+            _ => panic!("game backup was not refused"),
+        }
+        // Nothing was written beside the drive.
+        let mut left: Vec<_> = std::fs::read_dir(&silent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, [std::ffi::OsString::from("xbox_hdd.qcow2")]);
+        assert!(!dir.path().join("export").exists());
     }
 }
