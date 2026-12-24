@@ -376,7 +376,10 @@ pub(super) struct State {
     /// The completed (Committed) folder moves in the journal, newest first:
     /// only a view, read again after every run or Undo. None = not read yet.
     pub committed: Option<Vec<ListedFolderMove>>,
-    listing: Option<Receiver<Vec<ListedFolderMove>>>,
+    listing: Option<Receiver<(Vec<ListedFolderMove>, Vec<StoppedRun>)>>,
+    /// Organisations that stopped part-way (or whose Undo did) with games
+    /// still moved, from the journal, newest first. Read with `committed`.
+    pub stopped_runs: Vec<StoppedRun>,
     /// Show every older folder move, not only the newest few.
     pub show_all_folder_moves: bool,
 }
@@ -388,6 +391,14 @@ pub(super) const CLOSE_ANYWAY_AFTER: std::time::Duration = std::time::Duration::
 /// once nothing has moved forward for a while. The ordinary close keeps waiting.
 pub(super) fn close_anyway_offered(stop_asked: bool, quiet: std::time::Duration) -> bool {
     stop_asked && quiet >= CLOSE_ANYWAY_AFTER
+}
+
+/// An organisation the journal shows as stopped part-way, with games still moved.
+#[derive(Clone)]
+pub(super) struct StoppedRun {
+    pub transaction: archivefs_core::dat::rename_apply::RenameTransaction,
+    /// Games still moved (what Undo would put back).
+    pub moved: usize,
 }
 
 /// How many completed folder moves the page lists before "More".
@@ -457,8 +468,17 @@ impl State {
         };
         let (sender, receiver) = mpsc::channel();
         self.listing = Some(receiver);
+        // The last run is offered by its own button, not twice.
+        let last_run: Vec<String> = self
+            .applied
+            .iter()
+            .map(|t| t.transaction_id.clone())
+            .collect();
         crate::gui_v2::backend::spawn_worker(move || {
-            let _ = sender.send(list_committed_in(&journal));
+            let _ = sender.send((
+                list_committed_in(&journal),
+                list_stopped_in(&journal, &last_run),
+            ));
         });
     }
 
@@ -632,13 +652,15 @@ impl State {
     pub(super) fn poll(&mut self) {
         if let Some(listing) = &self.listing {
             match listing.try_recv() {
-                Ok(list) => {
+                Ok((list, stopped)) => {
                     self.committed = Some(list);
+                    self.stopped_runs = stopped;
                     self.listing = None;
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.committed = Some(Vec::new());
+                    self.stopped_runs = Vec::new();
                     self.listing = None;
                 }
             }
@@ -757,6 +779,19 @@ impl State {
     /// How many games and folders "Undo this organisation" would put back.
     pub(super) fn last_run_count(&self) -> usize {
         undo_total(&self.applied_folders, &self.applied)
+    }
+
+    /// Puts back the games a stopped organisation left moved, chosen from the list.
+    pub(super) fn undo_stopped_run(&mut self, id: &str) {
+        let Some(run) = self
+            .stopped_runs
+            .iter()
+            .find(|run| run.transaction.transaction_id == id)
+        else {
+            return;
+        };
+        let transaction = run.transaction.clone();
+        self.start_undo(&[], vec![transaction], Some(id.to_string()));
     }
 
     /// Puts one completed folder move back, chosen from the journal's list.
@@ -985,6 +1020,54 @@ fn mount_points() -> Vec<PathBuf> {
         .filter_map(|line| line.split(' ').nth(4))
         .map(|field| PathBuf::from(field.replace("\\040", " ")))
         .collect()
+}
+
+/// Organisations the journal shows as stopped or half undone with games still
+/// moved, newest first (History only says "review before undoing" for them).
+fn list_stopped_in(journal: &Path, skip: &[String]) -> Vec<StoppedRun> {
+    use archivefs_core::dat::rename_apply::model::TransactionState as T;
+    let (transactions, _unreadable) =
+        archivefs_core::dat::rename_apply::journal::list_journals(journal);
+    let mut found: Vec<StoppedRun> = transactions
+        .into_iter()
+        .filter(|t| {
+            matches!(t.state, T::ApplyFailed | T::RollingBack | T::RollbackFailed)
+                && still_to_undo(t)
+                && archivefs_core::dat::rom_organisation::is_organisation_transaction(t)
+                && !skip.contains(&t.transaction_id)
+        })
+        .map(|transaction| {
+            let moved = transaction
+                .entries
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.state,
+                        EntryState::Applied
+                            | EntryState::Applying
+                            | EntryState::RollingBack
+                            | EntryState::RollbackFailed
+                    )
+                })
+                .count();
+            StoppedRun { transaction, moved }
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        b.transaction
+            .created_at_unix
+            .cmp(&a.transaction.created_at_unix)
+    });
+    found
+}
+
+/// One line saying what a stopped organisation is. Pure so it can be tested.
+pub(super) fn stopped_run_line(run: &StoppedRun) -> String {
+    format!(
+        "Stopped organisation of {}: {} game(s) moved",
+        when_text(run.transaction.created_at_unix),
+        run.moved
+    )
 }
 
 /// One line saying what a completed folder move is: from, to, when, how many
@@ -1708,6 +1791,34 @@ mod tests {
             assert_eq!(fresh.len(), 1, "{state:?} goes to the rollback");
             assert!(notes.is_empty(), "{notes:?}");
         }
+    }
+
+    /// A stopped run (ApplyFailed with a moved game) is listed from the
+    /// journal alone, also after a restart; a rolled-back one and the last
+    /// run (offered by its own button) are not.
+    #[test]
+    fn a_stopped_run_is_listed_from_the_journal_with_its_moved_games() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        let journal = tempfile::tempdir().unwrap();
+        for (id, state, entry) in [
+            ("1766000000003-stopped", T::ApplyFailed, EntryState::Applied),
+            ("1766000000004-done", T::RolledBack, EntryState::RolledBack),
+        ] {
+            let mut t = transaction_in(state, entry);
+            t.transaction_id = id.into();
+            // The marker every organisation entry carries.
+            for e in &mut t.entries {
+                e.unknown
+                    .insert("organisation_catalogue_v1".into(), serde_json::json!({}));
+            }
+            archivefs_core::dat::rename_apply::journal::write_journal(journal.path(), &t).unwrap();
+        }
+        let listed = list_stopped_in(journal.path(), &[]);
+        assert_eq!(listed.len(), 1, "only the stopped one, not the rolled back");
+        assert_eq!(listed[0].moved, 1);
+        assert!(stopped_run_line(&listed[0]).contains("1 game(s) moved"));
+        let skipped = list_stopped_in(journal.path(), &["1766000000003-stopped".to_string()]);
+        assert!(skipped.is_empty(), "the last run is not listed twice");
     }
 
     /// Only a rolled-back (or never-moved) transaction is dropped, and the

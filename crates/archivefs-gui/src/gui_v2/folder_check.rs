@@ -1268,6 +1268,29 @@ impl App {
                     organise.show_all_folder_moves = true;
                 }
             }
+            let stopped = organise.stopped_runs.clone();
+            if !stopped.is_empty() {
+                ui.label(format!("Stopped organisations with games still moved ({}), newest first:", stopped.len()));
+                let shown = if organise.show_all_folder_moves {
+                    stopped.len()
+                } else {
+                    super::organise::FOLDER_MOVES_SHOWN.min(stopped.len())
+                };
+                for run in stopped.iter().take(shown) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(super::organise::stopped_run_line(run));
+                        if ui
+                            .add_enabled(!checking && !organise.busy(), egui::Button::new("Put these games back"))
+                            .clicked()
+                        {
+                            organise.undo_stopped_run(&run.transaction.transaction_id);
+                        }
+                    });
+                }
+                if stopped.len() > shown && ui.small_button(format!("More ({})", stopped.len() - shown)).clicked() {
+                    organise.show_all_folder_moves = true;
+                }
+            }
             if let Some(message) = &organise.undo_message {
                 ui.label(message);
             }
