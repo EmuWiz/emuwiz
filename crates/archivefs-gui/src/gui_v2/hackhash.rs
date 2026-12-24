@@ -255,8 +255,10 @@ impl HackHashPageState {
                             (path.clone(), observed, inspection)
                         })
                         .map_err(|error| {
-                            log::debug!("hackhash patch hash refused: {error:?}");
-                            "The patch file could not be read to check it.".to_string()
+                            super::plain_words::with_technical(
+                                "The patch file could not be read to check it.",
+                                &format!("{error:?}"),
+                            )
                         })
                 });
             let _ = sender.send(result);
@@ -466,10 +468,16 @@ impl HackHashPageState {
             }
         }
         if let Some(error) = &self.error {
+            let (plain, technical) = super::plain_words::split_technical(error);
             ui.colored_label(
                 ui.visuals().error_fg_color,
-                format!("HackHash list: {error}"),
+                format!("HackHash list: {plain}"),
             );
+            if let Some(technical) = technical {
+                crate::ui::components::technical_details(ui, "hackhash_error_details", |ui| {
+                    ui.monospace(technical);
+                });
+            }
         }
         ui.horizontal_wrapped(|ui| {
             let clicked = ui

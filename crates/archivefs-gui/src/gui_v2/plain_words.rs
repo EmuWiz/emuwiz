@@ -92,8 +92,107 @@ pub(super) fn disc_issue(issue: &OpticalLayoutIssue) -> String {
     }
 }
 
+/// The separator between a plain sentence and the raw text kept with it.
+const TECHNICAL: &str = "\nTechnical detail: ";
+
+/// A plain sentence with the raw error carried behind it, made safe to show:
+/// no address user or key part, no query string, no secret-looking value and
+/// no home folder name. Split again with [`split_technical`].
+pub(super) fn with_technical(plain: &str, raw: &str) -> String {
+    format!("{plain}{TECHNICAL}{}", safe_technical(raw))
+}
+
+/// The plain sentence and, when there is one, the technical text behind it.
+pub(super) fn split_technical(text: &str) -> (&str, Option<&str>) {
+    match text.split_once(TECHNICAL) {
+        Some((plain, raw)) => (plain, Some(raw)),
+        None => (text, None),
+    }
+}
+
+/// Raw error text with account and key parts taken out.
+pub(super) fn safe_technical(raw: &str) -> String {
+    let mut text = raw.to_owned();
+    // user:password@ in an address.
+    while let Some(at) = find_userinfo(&text) {
+        text.replace_range(at.0..at.1, "");
+    }
+    // Query strings and values after key-like names.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find(['?', '=']) {
+        let (head, tail) = rest.split_at(i);
+        let name_start = head
+            .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+            .map_or(0, |p| p + 1);
+        let name = head[name_start..].to_ascii_lowercase();
+        let secret = tail.starts_with('?')
+            || ["key", "token", "secret", "password", "pass", "auth", "sig"]
+                .iter()
+                .any(|word| name.contains(word));
+        out.push_str(head);
+        let query = tail.starts_with('?');
+        let skip = tail[1..]
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | ')')
+                    || (!query && matches!(c, ',' | '&'))
+            })
+            .map_or(tail.len(), |p| p + 1);
+        if secret {
+            out.push_str(&tail[..1]);
+            out.push_str("[hidden]");
+        } else {
+            out.push_str(&tail[..skip]);
+        }
+        rest = &tail[skip..];
+    }
+    out.push_str(rest);
+    if let Some(home) = std::env::var_os("HOME").and_then(|h| h.into_string().ok())
+        && home.len() > 1
+    {
+        out = out.replace(&home, "~");
+    }
+    out
+}
+
+/// The byte range of `user:password@` (or `user@`) in the first address.
+fn find_userinfo(text: &str) -> Option<(usize, usize)> {
+    let scheme = text.find("://")? + 3;
+    let tail = &text[scheme..];
+    let end = tail
+        .find(|c: char| c == '/' || c.is_whitespace() || c == '"')
+        .unwrap_or(tail.len());
+    let at = tail[..end].rfind('@')?;
+    Some((scheme, scheme + at + 1))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_technical_text_never_carries_an_account_or_a_key() {
+        use super::safe_technical;
+        let shown =
+            safe_technical("GET https://alice:hunter2@romm.example/api?api_key=abc123 failed");
+        assert!(
+            !shown.contains("alice") && !shown.contains("hunter2"),
+            "{shown}"
+        );
+        assert!(!shown.contains("abc123"), "{shown}");
+        assert!(shown.contains("romm.example"), "{shown}");
+        let shown = safe_technical("sent token=xyz789, then stopped");
+        assert!(!shown.contains("xyz789"), "{shown}");
+        assert_eq!(safe_technical("disk full"), "disk full");
+    }
+
+    #[test]
+    fn a_plain_sentence_and_its_detail_split_apart_again() {
+        use super::{split_technical, with_technical};
+        let text = with_technical("It did not work.", "code 7");
+        assert_eq!(split_technical(&text), ("It did not work.", Some("code 7")));
+        assert_eq!(split_technical("Just words."), ("Just words.", None));
+    }
+
     use super::*;
 
     #[test]
