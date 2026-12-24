@@ -3055,6 +3055,9 @@ mod tests {
             fs::write(&source, bytes).unwrap();
             let mut req = request(&source, &dir.path().join(format!("store-{id}")));
             req.snapshot_id = Some(id.into());
+            // An emulator whose closure EmuWiz can prove: only such restores
+            // are listed for Undo (list_single_file_restore_receipts).
+            req.location.emulator = Some("retroarch".into());
             create_snapshot(&req).unwrap()
         };
         let a = snap(b"A", "snapshot-a");

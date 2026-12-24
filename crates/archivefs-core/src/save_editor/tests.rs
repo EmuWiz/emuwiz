@@ -694,6 +694,8 @@ fn three_undos_after_editing_to_a_b_a_reach_the_original_save() {
     let mut written = Vec::new();
     for (n, rupees) in [100, 200, 100].into_iter().enumerate() {
         let mut opened = commit::read(&scene.save).unwrap();
+        // As the existing editor tests do: opened with its release known.
+        opened.document = open(opened.document.original().to_vec()).unwrap();
         opened
             .document
             .set("file.0.rupees", &number(rupees))
