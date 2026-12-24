@@ -109,8 +109,19 @@ pub fn applies(platform_id: &str, content: &Path) -> bool {
     staged && crate::zip_cartridge_stage::computer_cartridge_formats(platform_id).is_some()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A made-up root for the test on this thread; see [`root`].
+    pub(super) static TEST_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Where the copies are kept.
 pub fn root() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(root) = TEST_ROOT.with(|slot| slot.borrow().clone()) {
+        return Ok(root);
+    }
     Ok(crate::app_dirs::data_dir()
         .map_err(|error| format!("EmuWiz data folder unavailable: {error}"))?
         .join(WORKING_COPY_DIR))

@@ -16,10 +16,12 @@ use super::{
         family_children, family_for_route, family_home,
     },
 };
+use crate::dat_sources_page::front::DatPagePart;
 use crate::ui::{
     components::{StatusTone, page_hero},
     theme,
 };
+use crate::workflow_status_view::StatusPart;
 use eframe::egui::{self, Color32, RichText};
 
 pub(super) fn primary(ui: &mut egui::Ui, text: &str) -> bool {
@@ -403,11 +405,12 @@ impl App {
                     if running > 0 {
                         super::busy_symbol::show(ui);
                     }
-                    let active = running + queued;
-                    ui.label(format!(
-                        "{active} active {} · {running} running · {queued} waiting",
-                        if active == 1 { "job" } else { "jobs" }
-                    ));
+                    let jobs = |n: usize| if n == 1 { "job" } else { "jobs" };
+                    ui.label(match (running, queued) {
+                        (0, _) => format!("{queued} {} waiting", jobs(queued)),
+                        (_, 0) => format!("{running} {} running", jobs(running)),
+                        _ => format!("{running} {} running, {queued} waiting", jobs(running)),
+                    });
                 }
                 // The running job's own title, progress and Cancel only fit
                 // beside the summary in a wide window. In a narrow one they
@@ -487,7 +490,9 @@ impl App {
                 });
             self.app_chrome(context);
             match chosen {
-                Some(super::nav_groups::NavChoice::Open(route)) => self.go(route),
+                Some(super::nav_groups::NavChoice::Open(route)) => {
+                    self.go_from_sidebar(route, context)
+                }
                 Some(super::nav_groups::NavChoice::OpenTools) => self.open_all_tools(),
                 None => {}
             }
@@ -779,43 +784,23 @@ impl App {
                         Route::Section(Section::Sources) => self.sources(ui),
                         Route::Section(Section::Romm) => self.romm_library_page(ui),
                         Route::Section(Section::Dat) => {
-                            self.show_workflow_status(ui, false);
-                            // The status is the page; the rest is for those
-                            // who look for it, or come to set up one game.
-                            let open = self
-                                .native_workflows
-                                .as_mut()
-                                .is_some_and(|workflows| workflows.take_open_dat_details())
-                                || self.review.dat_context.is_some();
-                            let jumps = self
-                                .native_workflows
-                                .as_mut()
-                                .is_some_and(|workflows| *workflows.jump_to_catalogues());
-                            let details = egui::CollapsingHeader::new("Details")
+                            self.dat_page_for_a_game(ui);
+                            self.show_workflow_status(ui, StatusPart::Top);
+                            ui.add_space(8.0);
+                            self.dat_page_part(ui, DatPagePart::Front);
+                            self.show_workflow_status(ui, StatusPart::Offers);
+                            self.dat_page_part(ui, DatPagePart::List);
+                            egui::CollapsingHeader::new("Details")
                                 .id_salt("dat-page-details")
                                 // Page tests look at what is inside.
                                 .default_open(cfg!(test))
-                                .open(open.then_some(true))
                                 .show(ui, |ui| {
-                                    self.show_workflow_status(ui, true);
+                                    self.show_workflow_status(ui, StatusPart::Details);
                                     self.dat_sources(ui);
                                     if ui.button("Open TOSEC Collection Inventory").clicked() {
                                         self.go(Route::TosecInventory);
                                     }
                                 });
-                            // While it slides open only a strip of it counts as
-                            // page, and a jump ends there: jump until all of it
-                            // is there. Closed again there is nothing to jump to.
-                            if jumps
-                                && !details.fully_open()
-                                && let Some(workflows) = self.native_workflows.as_mut()
-                            {
-                                let slides = open || details.body_response.is_some();
-                                *workflows.jump_to_catalogues() = slides;
-                                if slides {
-                                    ui.ctx().request_repaint();
-                                }
-                            }
                         }
                         Route::Section(Section::Artwork) => self.artwork_metadata(ui, None),
                         Route::Section(Section::Mods) => self.mods_page(ui, None),
@@ -985,6 +970,15 @@ impl App {
             Route::PlatformCheck(_) | Route::GameCheck(_) => GuidancePage::CheckGames,
             Route::LibraryFolders => GuidancePage::Sources,
             Route::LibraryFiles => GuidancePage::ProblemsRepair,
+            // It explains what a catalogue is: for a person who has none.
+            Route::Section(Section::Dat)
+                if !self
+                    .native_workflows
+                    .as_ref()
+                    .is_some_and(|workflows| workflows.has_no_catalogue()) =>
+            {
+                return None;
+            }
             Route::Section(Section::Dat) | Route::QuickRename => GuidancePage::DatManagement,
             Route::RenameGames => return None,
             Route::Section(Section::Firmware) => GuidancePage::BiosFirmware,
@@ -1619,6 +1613,8 @@ impl App {
         ) {
             // The Library says nothing under its title: the games, not a
             // sentence, are what belongs in the top third of the window.
+        } else if self.router.current == Route::Section(Section::Dat) {
+            // The status below says it, and this height is the catalogues'.
         } else if let Route::Tool(tool) = &self.router.current {
             ui.label(tool.purpose());
         } else if matches!(self.router.current, Route::GameCheck(_)) {
@@ -1881,7 +1877,7 @@ impl App {
         }
     }
 
-    fn games(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn games(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Find a game");
             let search = ui.add(
@@ -1896,18 +1892,21 @@ impl App {
                 .selected_text(if self.filter.platform.is_empty() {
                     "All systems"
                 } else {
-                    &self.filter.platform
+                    archivefs_core::platform::display_name_for(&self.filter.platform)
                 })
                 .show_ui(ui, |ui| {
                     changed |= ui
                         .selectable_value(&mut self.filter.platform, String::new(), "All systems")
                         .changed();
-                    for (platform, count) in &self.library.platforms {
+                    for (platform, count) in self.library.systems(self.filter.shows_missing()) {
                         changed |= ui
                             .selectable_value(
                                 &mut self.filter.platform,
                                 platform.clone(),
-                                format!("{platform} ({count})"),
+                                format!(
+                                    "{} ({count})",
+                                    archivefs_core::platform::display_name_for(platform)
+                                ),
                             )
                             .changed();
                     }
@@ -1987,7 +1986,7 @@ impl App {
             }
         });
         if !self.filter.platform.is_empty() {
-            ui.label(format!("{}: {} catalogued games before search or health filters. Other systems remain separate.", self.filter.platform, self.library.platforms.get(&self.filter.platform).copied().unwrap_or(0)));
+            ui.label(format!("{}: {} catalogued games before search or health filters. Other systems remain separate.", archivefs_core::platform::display_name_for(&self.filter.platform), self.library.systems(self.filter.shows_missing()).find(|(name, _)| **name == self.filter.platform).map_or(0, |(_, games)| games)));
             if self.filter.platform == "Arcade" {
                 ui.label("This is the saved game list, not a count of files on disk. Extracted arcade ROM parts may not be catalogued as games.");
             }
@@ -2003,13 +2002,13 @@ impl App {
         }
         ui.collapsing("Advanced details", |ui| {
             egui::ScrollArea::vertical().id_salt("v2_filter_details").max_height(150.0).show(ui, |ui| {
-            ui.label(format!("Selected platform ID: {} · display label: {}", self.filter.platform, self.filter.platform));
+            ui.label(format!("Selected platform ID: {} · display label: {}", self.filter.platform, archivefs_core::platform::display_name_for(&self.filter.platform)));
             ui.label("Platform IDs are the catalogue's exact current assignments; no alias grouping or artwork filter is applied.");
             ui.label(format!("Search: {:?} · readiness: {} · source/path filter: none", self.filter.search, self.filter.readiness.label()));
             ui.label(format!("Logical filtered rows: {} · updating: {}", self.indices.len(), self.filter_inflight || self.filter_dirty.is_some()));
             for (platform, sources) in &self.library.platform_sources {
                 if self.filter.platform.is_empty() || *platform == self.filter.platform {
-                    ui.label(format!("{platform}: {} total catalogue rows", self.library.platforms[platform]));
+                    ui.label(format!("{platform}: {} total catalogue rows", self.library.all_of(platform)));
                     for ((id, path), count) in sources {
                         ui.label(format!("Source {id}: {} · {count} rows", path.display()));
                     }
@@ -2109,8 +2108,8 @@ impl App {
                                                         ui.add(
                                                             egui::Label::new(format!(
                                                                 "{} · {}",
-                                                                game.platform,
-                                                                game.status()
+                                                                game.status(),
+                                                                game.system_name()
                                                             ))
                                                             .truncate(),
                                                         );
@@ -2125,7 +2124,9 @@ impl App {
                                                 );
                                                 self.game_link(ui, game);
                                                 self.duplicate_badge(ui, game);
-                                                ui.add(egui::Label::new(&game.platform).truncate());
+                                                ui.add(
+                                                    egui::Label::new(game.system_name()).truncate(),
+                                                );
                                                 ui.add(egui::Label::new(game.status()).truncate());
                                             }
                                         });
@@ -2278,14 +2279,17 @@ impl App {
     /// Native v2 Museum projection. This deliberately uses the same loaded
     /// `Library` and artwork worker as Games and Game Details; it must never
     /// open the legacy `ArchiveFsApp` or maintain a second catalogue.
-    fn museum(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn museum(&mut self, ui: &mut egui::Ui) {
         if self.artwork.index.is_none() && !self.artwork.index_loading {
             self.refresh_artwork_index();
         }
 
         let library = self.library.clone();
+        // The titles below and every number follow the same choice as Games.
+        let with_missing = self.filter.shows_missing();
+        let total: usize = library.systems(with_missing).map(|(_, games)| games).sum();
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{} catalogued games", library.total()));
+            ui.label(format!("{total} catalogued games"));
             ui.label(format!("{} platforms", library.platforms.len()));
             if self.artwork.index_loading {
                 ui.spinner();
@@ -2315,17 +2319,20 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let all_selected = selected_platform.is_empty();
             if ui
-                .selectable_label(all_selected, format!("All systems ({})", library.total()))
+                .selectable_label(all_selected, format!("All systems ({total})"))
                 .clicked()
             {
                 self.filter.select_platform(String::new());
                 self.interacted = true;
             }
-            for (platform, count) in library.totals() {
+            for (platform, count) in library.systems(with_missing) {
                 if ui
                     .selectable_label(
                         selected_platform == *platform,
-                        format!("{platform} ({count})"),
+                        format!(
+                            "{} ({count})",
+                            archivefs_core::platform::display_name_for(platform)
+                        ),
                     )
                     .clicked()
                 {
@@ -2346,9 +2353,18 @@ impl App {
             .by_platform
             .get(&selected_platform)
             .map_or(&[][..], Vec::as_slice);
+        let games: std::borrow::Cow<'_, [usize]> =
+            if with_missing || library.left_out(Some(&selected_platform)) == 0 {
+                games.into()
+            } else {
+                let here = |at: &&usize| !library.games[**at].may_be_missing();
+                games.iter().filter(here).copied().collect()
+            };
         ui.add_space(theme::SPACE_SM);
         ui.horizontal_wrapped(|ui| {
-            ui.label(theme::card_title(&selected_platform));
+            ui.label(theme::card_title(
+                archivefs_core::platform::display_name_for(&selected_platform),
+            ));
             ui.label(format!("{} title(s) in the current catalogue", games.len()));
             if ui.button("Open this platform in Games").clicked() {
                 self.go(Route::Section(Section::Games));
@@ -2539,7 +2555,10 @@ impl App {
             return;
         }
         let platform = self.check_platform.clone().unwrap_or_default();
-        ui.label(theme::card_title(format!("{platform} games")));
+        ui.label(theme::card_title(format!(
+            "{} games",
+            archivefs_core::platform::display_name_for(&platform)
+        )));
         let tally = self.system_tally(&platform);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -2713,7 +2732,7 @@ impl App {
                     .and_then(|game| self.detail_identity_wording(game));
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.heading(&title);
-                    ui.label(format!("Problems for this game · {platform}"));
+                    ui.label(format!("Problems for this game · {}", archivefs_core::platform::display_name_for(&platform)));
                     if let Some(identity) = &identity {
                         ui.label(format!("Identity: {}", identity.label));
                         if !identity.is_verified() && ui.button("Review identity").clicked() {
@@ -3295,7 +3314,7 @@ impl App {
             ui.label(
                 RichText::new(format!(
                     "{} · {}",
-                    game.platform,
+                    game.system_name(),
                     media_kind_label(&game.archive.archive_kind)
                 ))
                 .color(theme::muted(ui)),
@@ -3784,8 +3803,18 @@ impl App {
                     ui.add_sized(size, egui::Button::new(label).wrap())
                 }
             };
+            use super::game_verification_guidance::Action as Check;
+            let says = match check {
+                Check::AddCatalogue => {
+                    "This game is verified. A catalogue with file names can also name it. Opens your catalogues."
+                }
+                Check::Review => "This game is verified. Opens its saved result.",
+                _ => {
+                    "Checks only this game's file against a trusted catalogue. You see a preview first; the file is not read until you confirm."
+                }
+            };
             if tile(ui, NavIcon::Magnifier, check.label())
-                .on_hover_text("Checks only this game's file against a trusted catalogue. You see a preview first; the file is not read until you confirm.")
+                .on_hover_text(says)
                 .clicked()
             {
                 // No known system: Check Games opens on its system list, not
@@ -4170,7 +4199,7 @@ impl App {
                     ui.horizontal(|ui| {
                         self.imagery.platform_icon(ui, &game.platform, 40.0);
                         ui.vertical(|ui| {
-                            ui.label(format!("Platform: {}", game.platform));
+                            ui.label(format!("Platform: {}", game.system_name()));
                             ui.label(format!(
                                 "Media: {}",
                                 media_kind_label(&game.archive.archive_kind)
@@ -4372,6 +4401,29 @@ impl App {
         ui.separator();
     }
 
+    /// Opened from one game: its system first, marked, with the way back.
+    fn dat_page_for_a_game(&mut self, ui: &mut egui::Ui) {
+        let Some((game, platform)) = self.review.dat_context.clone() else {
+            return;
+        };
+        let mark = egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color);
+        egui::Frame::group(ui.style()).stroke(mark).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(format!(
+                    "Catalogues for {}",
+                    archivefs_core::platform::display_name_for(&platform)
+                ));
+                if ui.button("Back to the game").clicked() {
+                    self.review.dat_context = None;
+                    self.go(Route::ReviewIdentity(game));
+                }
+            });
+            self.dat_page_part(ui, DatPagePart::System);
+        });
+        ui.add_space(8.0);
+    }
+
     fn dat_sources(&mut self, ui: &mut egui::Ui) {
         if ui.button("Verify library games…").clicked() {
             let platform = self
@@ -4387,16 +4439,6 @@ impl App {
             } else {
                 self.go(route);
             }
-        }
-        if let Some((game, platform)) = self.review.dat_context.clone() {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.strong(format!("Setting up identification data for {platform}"));
-                ui.label("Choose a compatible catalogue, preview this system's library games and confirm verification.");
-                if ui.button("Back to Review identity").clicked() {
-                    self.review.dat_context = None;
-                    self.go(Route::ReviewIdentity(game));
-                }
-            });
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Need to rename verified files to their trusted DAT names?");
@@ -4418,12 +4460,18 @@ impl App {
                 self.go(Route::Section(Section::History));
             }
         });
+        self.dat_page_part(ui, DatPagePart::Details);
+    }
+
+    fn dat_page_part(&mut self, ui: &mut egui::Ui, part: DatPagePart) {
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),
             ))
         });
-        if let Some(route) = workflows.show_dat_sources(ui, &mut self.activity) {
+        let game = self.review.dat_context.as_ref();
+        workflows.dat_page_system(game.map(|(_, platform)| platform.clone()));
+        if let Some(route) = workflows.show_dat_sources(ui, &mut self.activity, part) {
             self.go(route);
         }
     }
@@ -4548,7 +4596,7 @@ impl App {
                                     self.picture(ui, game, Kind::Cover, egui::vec2(72.0, 96.0));
                                     ui.vertical(|ui| {
                                         ui.strong(&game.title);
-                                        ui.label(&game.platform);
+                                        ui.label(game.system_name());
                                         ui.label(self.artwork_summary(game.archive.id, game.screenscraper.is_some()));
                                         if ui.button("View artwork, manuals & extras").clicked() {
                                             self.go(Route::Task { section: Section::Artwork, game: game.archive.id });
@@ -4566,7 +4614,7 @@ impl App {
                     return;
                 };
                 ui.heading(&game.title);
-                ui.label(&game.platform);
+                ui.label(game.system_name());
                 ui.label("Artwork and documents shown here use the selected game's existing identity and association evidence.");
                 let workflows = self.native_workflows.get_or_insert_with(|| {
                     Box::new(super::native_workflows::NativeWorkflows::new(ui.ctx().clone()))
@@ -4803,18 +4851,21 @@ impl App {
 
     /// Catalogues and identification in one status: what is going on, the
     /// numbers, and the next step.
-    /// `details`: the part under Details that nobody has to act on.
-    fn show_workflow_status(&mut self, ui: &mut egui::Ui, details: bool) {
+    fn show_workflow_status(&mut self, ui: &mut egui::Ui, shown: StatusPart) {
         use crate::workflow_status_view::Ask;
         use archivefs_core::dat::workflow_status::Step;
-        let part = self.auto_identify.status_part();
+        self.auto_identify.library_numbers = self.verified_now();
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),
             ))
         });
+        // Before the status is made: after Undo no old number is drawn once.
+        self.auto_identify
+            .note_lists(workflows.lists_without_system());
+        let part = self.auto_identify.status_part();
         let now = std::time::Instant::now();
-        match workflows.show_workflow_status(ui, part, details) {
+        match workflows.show_workflow_status(ui, part, shown) {
             Some(Ask::Pause) => self.auto_identify.stop_for_session(),
             Some(Ask::Step(Step::IdentifyAnyway)) => self.auto_identify.identify_anyway(now),
             Some(Ask::Step(Step::ResumeIdentification)) => self.auto_identify.resume(now),
@@ -4835,12 +4886,12 @@ impl App {
 
     fn activities(&mut self, ui: &mut egui::Ui) {
         ui.label("Work continues when you leave this page. No estimated completion time is shown unless it is known.");
-        self.show_workflow_status(ui, false);
+        self.show_workflow_status(ui, StatusPart::Whole);
         egui::CollapsingHeader::new("Details")
             .id_salt("activity-status-details")
             .default_open(cfg!(test))
             .show(ui, |ui| {
-                self.show_workflow_status(ui, true);
+                self.show_workflow_status(ui, StatusPart::Details);
                 self.show_auto_identify(ui);
             });
         self.show_unlisted_catalogues(ui);
@@ -5127,7 +5178,7 @@ impl App {
         }
         ui.collapsing("Advanced details", |ui| {
             ui.label(format!(
-                "Library load: {} ms · {} games",
+                "Library load: {} ms · {} game records",
                 self.library.load_ms,
                 self.library.games.len()
             ));
@@ -5425,7 +5476,10 @@ pub(super) fn system_check_summary_label(platform: &str) -> String {
     if platform.trim().is_empty() {
         "View Check Games summary".into()
     } else {
-        format!("View {platform} check summary")
+        format!(
+            "View {} check summary",
+            archivefs_core::platform::display_name_for(platform)
+        )
     }
 }
 

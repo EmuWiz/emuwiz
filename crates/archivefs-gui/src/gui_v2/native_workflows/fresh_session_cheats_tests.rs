@@ -98,7 +98,7 @@ fn fresh_session_opens_the_game_without_loading_the_library() {
 
     let text = frame(&context, &mut workflows, &game);
     assert!(
-        text.contains("On the bench: Synthetic · Game Boy Advance"),
+        text.contains("On the bench: Synthetic · Nintendo Game Boy Advance"),
         "{text}"
     );
     assert!(!text.contains("Cheats are not ready"), "{text}");

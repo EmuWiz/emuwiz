@@ -16,6 +16,7 @@ fn card(platform: &str, not_checked: usize) -> Card {
             counted: true,
             ..Default::default()
         },
+        installed: 0,
     }
 }
 
@@ -31,12 +32,12 @@ fn open_title(archive_id: i64, suggested: Option<&str>) -> OpenTitle {
 /// that are a result: in no catalogue, not confirmed, or gone.
 fn counts() -> CollectionCounts {
     let part = Buckets {
-        current_games: 7_150,
+        current_games: 2_106,
         verified: 40,
         needs_choice: 6,
-        checked_no_match: 7_042,
-        checked_unsettled: 14,
-        file_moved: 48,
+        checked_no_match: 2_000,
+        checked_unsettled: 10,
+        file_moved: 50,
         ..Default::default()
     };
     let folder = |name: &str, system, games| UnknownFolder {
@@ -79,8 +80,8 @@ fn only_titles_and_unnamed_folders_are_decisions() {
     let results: Vec<_> = points.iter().filter(|point| !point.decision).collect();
     assert_eq!(results.len(), 3);
     assert!(results[0].words.starts_with("1 game left out"));
-    assert!(results[1].words.starts_with("7,042 games checked"));
-    assert!(results[2].words.starts_with("14 games checked"));
+    assert!(results[1].words.starts_with("2,000 games checked"));
+    assert!(results[2].words.starts_with("10 games checked"));
     assert!(what_is_left(&CollectionCounts::default(), 0).is_empty());
 }
 
@@ -123,7 +124,7 @@ fn records_whose_file_is_gone_are_said_and_never_asked_about() {
     let mut counts = counts();
     assert_eq!(
         gone_words(&counts).as_deref(),
-        Some("48 old records whose file is no longer there")
+        Some("50 old records whose file is no longer there")
     );
     let part = Buckets {
         current_games: 3,
@@ -133,7 +134,7 @@ fn records_whose_file_is_gone_are_said_and_never_asked_about() {
     counts.by_system.insert("(no system)".into(), part);
     assert_eq!(
         gone_words(&counts).as_deref(),
-        Some("48 old records whose file is no longer there (3 of them never had a system)")
+        Some("50 old records whose file is no longer there (3 of them never had a system)")
     );
     let asked = what_is_left(&counts, 6);
     assert!(asked.iter().all(|point| !point.words.contains("no longer")));
@@ -144,7 +145,7 @@ fn records_whose_file_is_gone_are_said_and_never_asked_about() {
 fn a_card_counts_present_games_only_and_each_once() {
     let systems = tallies(&counts());
     let tally = systems.values().next().unwrap();
-    assert_eq!(tally.games, 7_150 - 48);
+    assert_eq!(tally.games, 2_106 - 50);
     assert_eq!(
         tally.identified + tally.choose + tally.not_listed + tally.not_confirmed,
         tally.games
@@ -159,6 +160,103 @@ fn a_card_counts_present_games_only_and_each_once() {
         ..Default::default()
     };
     assert!(tallies(&none).is_empty());
+}
+
+/// Every part of a count is on the card once, also one that is new.
+#[test]
+fn the_parts_of_a_card_add_up_to_its_games() {
+    let waiting = [
+        (WaitingFor::Catalogue, 1),
+        (WaitingFor::SystemKnown, 2),
+        (WaitingFor::FileAccess, 3),
+        (WaitingFor::NetworkStorage, 4),
+    ];
+    let part = Buckets {
+        current_games: 100,
+        verified: 5,
+        verified_unconfirmed: 2,
+        arcade_sets_checked: 6,
+        arcade_sets_complete: 1,
+        checked_no_match: 7,
+        checked_unsettled: 8,
+        needs_choice: 9,
+        file_moved: 10,
+        needs_checking_again: 11,
+        checked_again_later: 3,
+        ready_to_check: 12,
+        tried_again_later: 13,
+        unplaced: 9,
+        waiting: waiting.into(),
+        ..Default::default()
+    };
+    for special in [false, true] {
+        let mut tally = Tally::default();
+        tally.add(&part, special);
+        assert_eq!(tally.games, 90);
+        let parts = tally.identified
+            + tally.choose
+            + tally.not_confirmed
+            + tally.not_listed
+            + tally.not_checked
+            + tally.no_catalogue
+            + tally.no_system;
+        assert_eq!(parts, tally.games, "{tally:?}");
+    }
+}
+
+/// The card and the installed games are together what the Library shows.
+#[test]
+fn a_card_names_the_installed_games_apart() {
+    let mut card = card("PS3", 0);
+    assert_eq!(card.games_words(), "10 games");
+    card.installed = 1;
+    assert_eq!(card.games_words(), "10 games and 1 installed game");
+    card.installed = 1_200;
+    assert_eq!(card.games_words(), "10 games and 1,200 installed games");
+}
+
+/// Compared with special lists only: waiting for a catalogue, here as on the
+/// catalogue page, and in no list of results.
+#[test]
+fn what_special_lists_do_not_name_is_no_result() {
+    use archivefs_core::dat::catalogue_selection::ListsInUse;
+    use archivefs_core::dat::workflow_status::GameCounts;
+    let mut counts = counts();
+    let part = Buckets {
+        current_games: 30,
+        checked_no_match: 20,
+        checked_unsettled: 10,
+        ..Default::default()
+    };
+    counts.all.current_games += 30;
+    counts.all.checked_no_match += 20;
+    counts.all.checked_unsettled += 10;
+    counts.by_system.insert("GameCube".into(), part);
+    let only_special = ListsInUse {
+        normal: false,
+        managed: false,
+    };
+    counts.lists.insert("GameCube".into(), only_special);
+    let points = what_is_left(&counts, 0);
+    let words = |listed| {
+        let point = points.iter().find(|point| point.listed == listed);
+        point.map(|point| point.words.as_str())
+    };
+    let same = "2,000 games checked, in none of your catalogues";
+    assert_eq!(words(Listed::InNoCatalogue), Some(same));
+    let same = "10 games checked, but not confirmed";
+    assert_eq!(words(Listed::NotConfirmed), Some(same));
+    let special = "30 games checked with special lists only";
+    assert_eq!(words(Listed::SpecialListsOnly), Some(special));
+    let waiting: usize = tallies(&counts).values().map(|one| one.no_catalogue).sum();
+    let status = GameCounts::from_collection(&counts);
+    assert_eq!((waiting, status.why_waiting.no_catalogue), (30, 30));
+    assert_eq!(status.checked_without_match, 2_000 + 10);
+    let check = GameCheck {
+        why: CheckWhy::NoMatch,
+    };
+    let label = row_label(&check, true).unwrap().1;
+    assert_eq!(label, "checked with special lists only");
 }
 
 #[test]
@@ -218,14 +316,14 @@ fn results_read_as_plain_sentences() {
     assert!(plain_result(&tally(7, 0, 0, 7, 0)).contains("Identify these games"));
     // A game in no catalogue is a result; no decision is asked for.
     assert_eq!(
-        plain_result(&tally(43, 40, 0, 0, 3)),
-        "40 games identified, 3 in none of your catalogues."
+        plain_result(&tally(50, 40, 0, 0, 10)),
+        "40 games identified, 10 in none of your catalogues."
     );
 }
 
 #[test]
 fn a_game_whose_file_is_gone_is_in_no_list() {
-    let label = |why| row_label(&GameCheck { why });
+    let label = |why| row_label(&GameCheck { why }, false);
     assert_eq!(label(CheckWhy::FileMoved), None);
     let choice = label(CheckWhy::NeedsChoice).unwrap();
     let unlisted = label(CheckWhy::NoMatch).unwrap();

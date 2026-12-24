@@ -35,6 +35,8 @@ pub(in crate::gui_v2) enum Listed {
     NotConfirmed,
     /// Checked, and in no installed catalogue.
     InNoCatalogue,
+    /// Compared with special lists only: their system has no normal one.
+    SpecialListsOnly,
 }
 
 /// One line of "What is left".
@@ -111,28 +113,42 @@ pub(super) fn what_is_left(counts: &CollectionCounts, titles: usize) -> Vec<Poin
             button: "See why",
         });
     }
-    if counts.all.checked_no_match > 0 {
+    // Those still wait for a normal list, as the catalogue page says.
+    let (special_unlisted, special_unsettled) = counts.compared_with_special_lists();
+    let unlisted = counts.all.checked_no_match.saturating_sub(special_unlisted);
+    let unsettled = counts
+        .all
+        .checked_unsettled
+        .saturating_sub(special_unsettled);
+    if unlisted > 0 {
         points.push(Point {
             listed: Listed::InNoCatalogue,
             decision: false,
             words: format!(
                 "{} checked, in none of your catalogues",
-                games(counts.all.checked_no_match)
+                games(unlisted)
             ),
             detail: "Nothing to decide, and you can still play them. See which catalogue could list more of them.",
             button: "Show by system",
         });
     }
-    if counts.all.checked_unsettled > 0 {
+    if unsettled > 0 {
         points.push(Point {
             listed: Listed::NotConfirmed,
             decision: false,
-            words: format!(
-                "{} checked, but not confirmed",
-                games(counts.all.checked_unsettled)
-            ),
+            words: format!("{} checked, but not confirmed", games(unsettled)),
             detail: "Nothing to decide. Each one says why.",
             button: "Show them",
+        });
+    }
+    let special = special_unlisted + special_unsettled;
+    if special > 0 {
+        points.push(Point {
+            listed: Listed::SpecialListsOnly,
+            decision: false,
+            words: format!("{} checked with special lists only", games(special)),
+            detail: "Their system has no normal game list yet. When you add one, they are checked again by themselves.",
+            button: "Show by system",
         });
     }
     points
@@ -477,6 +493,7 @@ impl App {
             Listed::Folders => self.folders_list(ui),
             Listed::InNoCatalogue => self.not_listed_list(ui),
             Listed::NotConfirmed => self.not_confirmed_list(ui),
+            Listed::SpecialListsOnly => self.special_lists_list(ui),
         };
         match pressed {
             Some(Pressed::Save(titles)) => self.save_titles(titles, false),
@@ -647,7 +664,9 @@ impl App {
         let mut systems: Vec<(&String, usize)> = counts
             .by_system
             .iter()
-            .filter(|(_, part)| part.checked_no_match > 0)
+            .filter(|(system, part)| {
+                part.checked_no_match > 0 && !counts.special_lists_only(system)
+            })
             .map(|(system, part)| (system, part.checked_no_match))
             .collect();
         systems.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
@@ -662,15 +681,48 @@ impl App {
             let missing = families_missing(counts, system);
             let subtitle = format!("{}. {}", games(unlisted), unlisted_help(&used, &missing));
             let actions: &[&str] = if missing.is_empty() {
-                &["Show these games"]
+                &["Show this system"]
             } else {
-                &["Show these games", "Get a catalogue"]
+                &["Show this system", "Get a catalogue"]
             };
             let row = ListRow {
                 name: archivefs_core::platform::display_name_for(system),
                 subtitle: &subtitle,
                 date: "",
                 actions,
+                icon: None,
+            };
+            match page_kit::list_row(ui, &row) {
+                Some(0) => pressed = Some(Pressed::System(library_name(system))),
+                Some(_) => pressed = Some(Pressed::Go(Route::Section(Section::Dat))),
+                None => {}
+            }
+        }
+        pressed
+    }
+
+    /// The systems whose games were compared with special lists only.
+    fn special_lists_list(&mut self, ui: &mut egui::Ui) -> Option<Pressed> {
+        let counts = self.auto_identify.counts.as_ref()?;
+        let mut pressed = None;
+        ui.label(theme::card_title("Checked with special lists only"));
+        ui.label("The lists in use for these systems name updates, demos or rare discs, not the ordinary games. A normal game list can verify more. You can still play these games.");
+        ui.add_space(6.0);
+        let mut systems: Vec<(&String, usize)> = counts
+            .by_system
+            .iter()
+            .filter(|(system, _)| counts.special_lists_only(system))
+            .map(|(system, part)| (system, part.checked_no_match + part.checked_unsettled))
+            .filter(|(_, compared)| *compared > 0)
+            .collect();
+        systems.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        for (system, compared) in systems {
+            let subtitle = format!("{}.", games(compared));
+            let row = ListRow {
+                name: archivefs_core::platform::display_name_for(system),
+                subtitle: &subtitle,
+                date: "",
+                actions: &["Show this system", "Get a catalogue"],
                 icon: None,
             };
             match page_kit::list_row(ui, &row) {
@@ -730,11 +782,22 @@ impl App {
                 .iter()
                 .filter_map(|nothing| Some((nothing.archive_id, nothing.sentence.as_deref()?)))
                 .collect();
+            let special: std::collections::HashSet<String> = counts
+                .by_system
+                .keys()
+                .filter(|system| counts.special_lists_only(system))
+                .map(|system| library_name(system))
+                .collect();
+            let of_special = |id: i64| {
+                let game = self.library.game(id);
+                game.is_some_and(|game| special.contains(&game.platform))
+            };
             rows.extend(
                 counts
                     .by_game
                     .iter()
                     .filter(|(_, check)| matches!(check.why, CheckWhy::Unsettled(_)))
+                    .filter(|(id, _)| special.is_empty() || !of_special(**id))
                     .map(|(id, check)| {
                         let why = reasons
                             .get(id)
@@ -752,14 +815,19 @@ impl App {
 
 /// Where a game stands in its system's list, with its short label. `None` for
 /// a game that is not listed there: its file has gone from this place.
-pub(super) fn row_label(check: &GameCheck) -> Option<(u8, &'static str)> {
+/// `special_lists_only` as in [`super::Tally`].
+pub(super) fn row_label(check: &GameCheck, special_lists_only: bool) -> Option<(u8, &'static str)> {
     Some(match &check.why {
         CheckWhy::FileMoved => return None,
+        CheckWhy::NoMatch | CheckWhy::Unsettled(_) if special_lists_only => {
+            (4, "checked with special lists only")
+        }
         CheckWhy::NeedsChoice => (0, "needs you: which title is yours?"),
         CheckWhy::Waiting(WaitingFor::SystemKnown) => (1, "has no system yet"),
         CheckWhy::Unsettled(_) => (2, "checked, not confirmed"),
         CheckWhy::Ready => (3, "not checked yet"),
-        CheckWhy::NeedsCheckingAgain => (3, "to be checked again"),
+        CheckWhy::TriedAgainLater => (3, "not checked yet; tried again by itself"),
+        CheckWhy::NeedsCheckingAgain | CheckWhy::CheckedAgainLater => (3, "to be checked again"),
         CheckWhy::Waiting(WaitingFor::Catalogue) => (4, "waits for a catalogue"),
         CheckWhy::Waiting(WaitingFor::FileAccess) => (4, "file not reachable now"),
         CheckWhy::Waiting(WaitingFor::NetworkStorage) => {

@@ -896,7 +896,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         }
     }
     if !app.saves_states.vault_open {
-        super::single_file_restore::show_carried(ui, app);
+        super::single_file_restore::show_carried(ui, app, game_id);
     }
     if app.saves_states.vault_open {
         ui.horizontal(|ui| {
@@ -942,7 +942,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     if let Some(game) = &selected_game {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.strong("Selected game");
-            ui.label(format!("{} · {}", game.title, game.platform));
+            ui.label(format!("{} · {}", game.title, game.system_name()));
             ui.label("Only save evidence with an explicit identity match is shown here. Filename-only matches stay in the review view.");
             ui.label("Snapshots are local copies kept by EmuWiz. Making one only reads your save. To put one back, use Preview restore… on that snapshot below the save: your current save is backed up first, and Undo returns it.");
             if ui.button("Back to Game Details").clicked() {
@@ -1093,6 +1093,10 @@ fn show_records(
             &app.saves_states.name_matches,
         );
         let key = super::save_snapshots::pre_cheat_key(game);
+        // Always: another game's list and confirmations go at once, also
+        // while a list from before is on screen; only the reading waits.
+        super::save_snapshots::page_drawn(app, ui.ctx().cumulative_pass_nr());
+        super::save_snapshots::page_shows(app, game.archive.id, &targets, key.as_ref());
         if !app.saves_states.showing_past_list() {
             super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
             super::save_snapshots::ensure_untied(app, game.archive.id, untied);
@@ -1438,7 +1442,7 @@ fn suggest_game_for_save(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
     let label = |app: &super::App, id: i64| {
         app.library
             .game(id)
-            .map(|g| format!("{} · {}", g.title, g.platform))
+            .map(|g| format!("{} · {}", g.title, g.system_name()))
     };
     let mut chosen = None;
     let mut undo = false;
@@ -1502,7 +1506,7 @@ fn suggest_game_for_save(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
                         continue;
                     }
                     if ui
-                        .button(format!("Use {} · {}", game.title, game.platform))
+                        .button(format!("Use {} · {}", game.title, game.system_name()))
                         .clicked()
                     {
                         chosen = Some(game.archive.id);
@@ -1569,7 +1573,7 @@ fn choose_game_for_state(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
     .filter_map(|id| {
         app.library
             .game(id)
-            .map(|g| (id, format!("{} · {}", g.title, g.platform)))
+            .map(|g| (id, format!("{} · {}", g.title, g.system_name())))
     })
     .collect();
     let remembered = app

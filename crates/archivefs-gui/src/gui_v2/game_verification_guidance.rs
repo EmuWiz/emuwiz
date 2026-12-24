@@ -8,7 +8,7 @@ use archivefs_core::dat::catalogue_selection::{
 };
 use archivefs_core::dat::library_identity_summary::DatProvenanceFreshness;
 use archivefs_core::dat::other_version::{OtherVersion, other_version_of_game};
-use archivefs_core::dat::reaudit::checked_without_result;
+use archivefs_core::dat::reaudit::{AnsweredBefore, answered_before, checked_without_result};
 use archivefs_core::{Database, LibraryDatState};
 use std::sync::mpsc::{self, Receiver};
 
@@ -21,6 +21,8 @@ pub(super) enum Action {
     Validate,
     Audit,
     Recheck,
+    /// Checked, and nothing changed since: only another catalogue can tell more.
+    AddCatalogue,
     Review,
 }
 
@@ -30,6 +32,7 @@ impl Action {
             Self::SelectDat | Self::Validate => "Set up verification",
             Self::Audit => "Verify this game",
             Self::Recheck => "Re-check this game",
+            Self::AddCatalogue => "Add a catalogue",
             Self::Review => "View verification result",
         }
     }
@@ -39,12 +42,19 @@ impl Action {
     /// this panel's guidance already asks for a re-check), otherwise
     /// "Verify". The label names the action only; the result shown stays the
     /// engine's saved state.
+    ///
+    /// A current match from a list without file names is no reason to check
+    /// again: that would find the same, so the way on is the guidance's own.
     pub(super) fn one_game_check(game: &Game, guidance: Option<&Guidance>) -> Self {
-        if game.dat_exact.is_some()
+        if let Some(guidance) = guidance.filter(|guidance| guidance.has_no_name()) {
+            guidance.action
+        } else if game.dat_exact.is_some()
             || game.dat_state.is_some()
             || game.dat_proof_invalidated
             || game.weak_storage.is_some()
-            || guidance.is_some_and(|guidance| guidance.action == Self::Recheck)
+            || guidance.is_some_and(|guidance| {
+                matches!(guidance.action, Self::Recheck | Self::AddCatalogue)
+            })
         {
             Self::Recheck
         } else {
@@ -55,7 +65,7 @@ impl Action {
     pub(super) fn route(self, game: &Game) -> super::routes::Route {
         use super::routes::{Route, Section};
         match self {
-            Self::Validate => Route::Section(Section::Dat),
+            Self::Validate | Self::AddCatalogue => Route::Section(Section::Dat),
             Self::Review => Route::ReviewIdentity(game.archive.id),
             // Both read and save only this game; see `game_dat_check`. A
             // game with no known system must have one chosen first.
@@ -159,6 +169,7 @@ impl Outcome {
 
 const CHECKED_WITHOUT_MATCH: &str = "Checked without a certain match";
 const CHECK_NOT_FINISHED: &str = "Last check did not finish";
+const NO_USABLE_RESULT: &str = "Audit has no usable exact result";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Guidance {
@@ -168,6 +179,22 @@ pub(super) struct Guidance {
     pub reason: &'static str,
     pub explanation: String,
     pub action: Action,
+}
+
+impl Guidance {
+    /// Verified now, by a catalogue that has no file name to give.
+    fn has_no_name(&self) -> bool {
+        self.reason == "Verified" && self.explanation == verified_by_short_code()
+    }
+}
+
+/// The core's own words for it, as a sentence.
+fn verified_by_short_code() -> String {
+    let mut said = archivefs_core::SOFTWARE_LIST_NAMES_NO_FILE.to_string();
+    if let Some(first) = said.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    said + "."
 }
 
 #[derive(Default)]
@@ -382,16 +409,22 @@ fn load(
         let freshness = freshness(game, stale);
         let snapshot =
             crate::dat_catalogue_picker::load_inventory_snapshot().map_err(|e| e.to_string())?;
+        // An unreadable answer is no answer: the check is offered as before.
+        let answered = present
+            .then(|| answered_before(database, snapshot.inputs(), &game.archive).ok())
+            .flatten()
+            .flatten();
         Ok((
             list_installed_catalogues(snapshot.inputs()),
             checks,
             freshness,
+            answered,
         ))
     })();
     // A session verification holds only while no change is detectable.
     let game = &game.with_session_check_now();
     match result {
-        Ok((catalogues, checks, freshness)) => {
+        Ok((catalogues, checks, freshness, answered)) => {
             let found = explain(
                 game,
                 present,
@@ -401,6 +434,10 @@ fn load(
                 Ok(&catalogues),
                 format_exclusion,
             );
+            let found = unless_answered(found, answered.as_ref());
+            if found.reason == "Verified" && only_short_codes(game, database) {
+                return without_a_name(&game.platform, &catalogues);
+            }
             if Outcome::of(found.reason) == Outcome::NotCheckedYet {
                 checked_already(game, database, &catalogues).unwrap_or(found)
             } else {
@@ -416,6 +453,81 @@ fn load(
             Err(&error),
             None,
         ),
+    }
+}
+
+/// Whether every catalogue that verified the game names games by short codes
+/// (a MAME software list).
+fn only_short_codes(game: &Game, database: &Database) -> bool {
+    use archivefs_core::dat::library_identity_summary::DatVerificationState as State;
+    let saved = database.library_dat_identities_for_item(game.archive.id);
+    let mut verified = saved
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| matches!(row.verification_state, State::VerifiedSingleMatch { .. }))
+        .peekable();
+    verified.peek().is_some()
+        && verified.all(|row| archivefs_core::names_games_by_short_code(row.source.ecosystem))
+}
+
+/// Verified, and no file name to be had from it. The way on is a catalogue
+/// with file names, where this system has one that is not in use here.
+fn without_a_name(platform: &str, catalogues: &[InstalledCatalogueSummary]) -> Guidance {
+    use archivefs_core::canonical_platform_for_alias as system_of;
+    use archivefs_core::dat::coverage_expectations::{
+        ExpectedAuthoritativeSource::Dat, PlatformCoverageExpectation as Expected,
+        expected_authoritative_coverage,
+    };
+    use archivefs_core::dat::model::DatEcosystem::{NoIntro, Redump};
+    let there_is_one = matches!(
+        expected_authoritative_coverage(Some(platform)),
+        Expected::ExpectedAuthoritativeSource { source, .. }
+            if matches!(source.source, Dat(NoIntro | Redump))
+    );
+    let in_use = catalogues.iter().any(|row| {
+        row.enabled
+            && row.platform.confirmed().and_then(|of| system_of(of)) == system_of(platform)
+            && !archivefs_core::names_games_by_short_code(row.ecosystem.confirmed().copied())
+    });
+    let action = if there_is_one && !in_use {
+        Action::AddCatalogue
+    } else {
+        Action::Review
+    };
+    guidance("Verified", verified_by_short_code(), action)
+}
+
+/// `found`, unless it sends the person to a check that would only repeat what
+/// `answered` says.
+pub(super) fn unless_answered(found: Guidance, answered: Option<&AnsweredBefore>) -> Guidance {
+    let could_repeat = matches!(
+        Outcome::of(found.reason),
+        Outcome::NotRecognised | Outcome::NotCheckedYet
+    ) || found.reason == NO_USABLE_RESULT;
+    match answered {
+        Some(answered) if could_repeat => nothing_new(answered),
+        _ => found,
+    }
+}
+
+/// Neither the file nor a catalogue changed since the check that `answered`
+/// describes: checking again is not offered as the way forward.
+fn nothing_new(answered: &AnsweredBefore) -> Guidance {
+    let with = match &answered.only_list {
+        Some(name) => format!("\u{201c}{name}\u{201d}"),
+        None if answered.lists == 1 => "1 catalogue".into(),
+        None => format!("{} catalogues", answered.lists),
+    };
+    Guidance {
+        checked: Some(format!("Checked on {} with {with}.", answered.date)),
+        ..match &answered.undecided {
+            None => guidance(
+                "No catalogue match",
+                "The catalogues installed for this game's system do not list this file. This does not prove the file is corrupt: they may simply not cover this kind of file. EmuWiz checks it again by itself when a catalogue is added or updated.",
+                Action::AddCatalogue,
+            ),
+            Some(reason) => guidance(CHECKED_WITHOUT_MATCH, reason, Action::AddCatalogue),
+        }
     }
 }
 
@@ -648,7 +760,7 @@ pub(super) fn explain(
     match game.dat_state {
         Some(LibraryDatState::NoMatch) => guidance(
             "No catalogue match",
-            "A saved audit found no match in the catalogue applicable to this game's system. This does not prove the file is corrupt. Re-check with the appropriate catalogue.",
+            "An earlier check found this file in none of the catalogues it asked. This does not prove the file is corrupt. Since then the file or a catalogue changed, or there is a catalogue it was not compared with, so checking it again can find it now.",
             Action::Recheck,
         ),
         // The catalogue already knows this exact file, and only as a bad dump:
@@ -672,7 +784,7 @@ pub(super) fn explain(
             Action::Review,
         ),
         None if saved_checks > 0 => guidance(
-            "Audit has no usable exact result",
+            NO_USABLE_RESULT,
             "A saved audit exists but did not establish an applicable exact match or a reliable no-match result. Review its evidence and re-check; this is not a new no-match verdict.",
             Action::Recheck,
         ),
@@ -716,10 +828,10 @@ impl super::App {
             .as_ref()
             .and_then(|counts| counts.by_game.get(&game.archive.id))
             .cloned();
-        // The answer of the last check is newer than a count that still says
-        // "not checked": then the card below tells it, and nothing else does.
+        // The card already says what the last check found. A count that still
+        // says "not checked" is older than an answer that holds.
         let said = guidance.checked.is_some();
-        let answered_since = said
+        let answered_since = guidance.action == Action::AddCatalogue
             && check
                 .as_ref()
                 .is_some_and(|check| check.fix() == Some(CheckFix::CheckNow));
@@ -749,13 +861,20 @@ impl super::App {
                     _ if verified_needs_no_catalogue(&check.why, identity_verified) => {
                         (NOT_NEEDED, NOT_NEEDED_SENTENCE.to_string(), None)
                     }
-                    _ => (
-                        card_headline(&check.why),
-                        check.sentence(),
-                        check
+                    _ => {
+                        let button = check
                             .fix()
-                            .and_then(|fix| card_button(fix, game, one_game, can_choose)),
-                    ),
+                            .and_then(|fix| card_button(fix, game, one_game, can_choose));
+                        match worth_another_check(&guidance) {
+                            Some((headline, sentence))
+                                if check.why
+                                    == archivefs_core::dat::game_check::CheckWhy::Ready =>
+                            {
+                                (headline, sentence, button)
+                            }
+                            _ => (card_headline(&check.why), check.sentence(), button),
+                        }
+                    }
                 };
                 route = show_one_problem(ui, headline, &sentence, button);
                 // A read of what is recorded that failed: said, and read again
@@ -854,18 +973,37 @@ impl super::App {
     }
 }
 
+/// The heading and sentence for a game that a count calls not checked, though
+/// it was, without a result.
+fn worth_another_check(guidance: &Guidance) -> Option<(&'static str, String)> {
+    let checked = guidance.checked.as_ref()?;
+    let outcome = Outcome::of(guidance.reason);
+    Some(match outcome {
+        Outcome::CheckNotFinished => (
+            outcome.headline(),
+            format!("{checked} {}", outcome.next_step()),
+        ),
+        _ => (
+            "Worth checking again",
+            format!(
+                "{checked} That check settled nothing. The file or a catalogue may have changed since, so another check can find something new."
+            ),
+        ),
+    })
+}
+
 /// The card's heading for each reason: it says what the player needs to do,
 /// never "needs setup" for a game whose system is not even known.
 fn card_headline(why: &archivefs_core::dat::game_check::CheckWhy) -> &'static str {
     use archivefs_core::dat::collection_counts::WaitingFor;
     use archivefs_core::dat::game_check::CheckWhy;
     match why {
-        CheckWhy::Ready => "Not checked yet",
+        CheckWhy::Ready | CheckWhy::TriedAgainLater => "Not checked yet",
         CheckWhy::NoMatch => "Not recognised",
         CheckWhy::Unsettled(_) => "Checked, not settled",
         CheckWhy::NeedsChoice => "Needs your choice",
         CheckWhy::FileMoved => "Old location",
-        CheckWhy::NeedsCheckingAgain => "Needs checking again",
+        CheckWhy::NeedsCheckingAgain | CheckWhy::CheckedAgainLater => "Needs checking again",
         CheckWhy::Waiting(WaitingFor::SystemKnown) => "Needs a system",
         CheckWhy::Waiting(WaitingFor::Catalogue) => "No catalogue yet",
         CheckWhy::Waiting(WaitingFor::FileAccess) => "File not reachable",
@@ -901,7 +1039,6 @@ fn choice_card(
     saved: Option<&archivefs_core::dat::library_identity_summary::PersistedLibraryDatIdentity>,
     file_name: &str,
 ) -> ChoiceCard {
-    use archivefs_core::dat::library_identity_summary::DatVerificationState;
     use archivefs_core::dat::title_choice::{match_case, no_choice_sentence};
     let Some(saved) = saved else {
         return ChoiceCard::Explained(nothing_to_choose_sentence(file_name).into());
@@ -910,18 +1047,17 @@ fn choice_card(
     match match_case(saved, name) {
         Some(case) if case.can_choose() => ChoiceCard::Choose,
         Some(_) => ChoiceCard::SeePossible,
-        None => ChoiceCard::Explained(match &saved.verification_state {
-            DatVerificationState::Conflicting { .. } => no_choice_sentence(saved)
-                .unwrap_or_else(|| nothing_to_choose_sentence(file_name).to_string()),
-            // Only when the several entries are one title listed again.
-            DatVerificationState::AmbiguousMultipleCandidates { .. }
-                if archivefs_core::dat::title_choice::is_one_title_listed_again(saved) =>
-            {
+        // Only when the several entries are one title listed again.
+        None if archivefs_core::dat::title_choice::is_one_title_listed_again(saved) => {
+            ChoiceCard::Explained(
                 "The catalogue lists the same title more than once, so there is nothing to choose between."
-                    .to_string()
-            }
-            _ => nothing_to_choose_sentence(file_name).to_string(),
-        }),
+                    .into(),
+            )
+        }
+        None => ChoiceCard::Explained(
+            no_choice_sentence(saved)
+                .unwrap_or_else(|| nothing_to_choose_sentence(file_name).to_string()),
+        ),
     }
 }
 
@@ -1046,6 +1182,9 @@ fn show(
     } else {
         ui.label(outcome.next_step());
     }
+    if guidance.has_no_name() {
+        ui.add(eframe::egui::Label::new(&guidance.explanation).wrap());
+    }
     show_other_version(ui, other_version);
     let clicked = if matches!(guidance.action, Action::Audit | Action::Recheck) {
         ui.label(format!(
@@ -1059,11 +1198,17 @@ fn show(
         ));
         false
     } else {
+        if guidance.has_no_name() && guidance.action == Action::AddCatalogue {
+            ui.label("A catalogue with file names for this system can name it.");
+        } else if guidance.action == Action::AddCatalogue {
+            ui.label("Neither the file nor a catalogue has changed since, so checking it again now would find the same. EmuWiz checks it again by itself when you add or update a catalogue.");
+        }
         ui.button(guidance.action.label()).clicked()
     };
     let notes = |ui: &mut eframe::egui::Ui| {
         ui.small(match guidance.action {
             Action::Review => "Opens this game's saved result.",
+            Action::AddCatalogue => "Opens your catalogues. Nothing is changed by opening them.",
             _ => "You will see a preview first. Nothing is checked until you confirm.",
         });
         ui.small(

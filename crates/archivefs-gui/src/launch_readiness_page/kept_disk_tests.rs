@@ -283,3 +283,193 @@ fn a_partly_done_removal_never_says_that_nothing_was_deleted() {
     assert!(!said.contains("Nothing was deleted"), "{said}");
     assert!(not_done("it is open.").ends_with("it is open. Nothing was deleted."));
 }
+
+// --- actions that go on while another game is shown ---------------------------
+
+/// Every text the panel for `row` shows in one frame.
+fn panel_texts(ctx: &egui::Context, state: &mut StandaloneLaunchState, row: &Path) -> String {
+    fn collect(shape: &egui::Shape, into: &mut String) {
+        match shape {
+            egui::Shape::Text(text) => {
+                into.push_str(text.galley.text());
+                into.push('\n');
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, into)),
+            _ => {}
+        }
+    }
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| show(ui, state, row, None));
+    });
+    let mut texts = String::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, &mut texts);
+    }
+    texts
+}
+
+/// Draws the panel for `row` until the action under way has ended.
+fn draw_until_done(ctx: &egui::Context, state: &mut StandaloneLaunchState, row: &Path) -> String {
+    let mut texts = String::new();
+    for _ in 0..2000 {
+        texts = panel_texts(ctx, state, row);
+        if state.kept_disk.acting.is_none() {
+            return texts;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the work did not end: {texts}");
+}
+
+/// Two made-up games; neither exists, so nothing real is looked at.
+fn two_games(s: &Scratch) -> (PathBuf, PathBuf) {
+    (
+        s.original.with_file_name("First game.adf"),
+        s.original.with_file_name("Second game.adf"),
+    )
+}
+
+/// While a removal runs its folder looks like one that was cut off. Going to
+/// another game and back must not turn it into "did not finish".
+#[test]
+fn a_removal_still_running_is_never_shown_as_unfinished_after_switching_games() {
+    let s = scratch();
+    let (first, second) = two_games(&s);
+    let ctx = egui::Context::default();
+    let mut state = StandaloneLaunchState::default();
+    let half = Shown {
+        removals: vec![(s.root.join("left"), 7)],
+        ..Shown::unavailable("made up")
+    };
+    let done = Shown::unavailable("made up");
+    // What a look at the disk in the middle of the removal would find.
+    state.kept_disk.row = Some(first.clone());
+    state.kept_disk.shown = Some(half);
+    let (release, wait) = mpsc::channel::<()>();
+    state
+        .kept_disk
+        .begin(&ctx, first.clone(), "Removing…", move || {
+            let _ = wait.recv();
+            (Some("Removed. 7 bytes was freed.".into()), done)
+        });
+    let running = |texts: &str| {
+        assert!(!texts.contains("did not finish"), "{texts}");
+        assert!(!texts.contains("Finish removing"), "{texts}");
+    };
+    let texts = panel_texts(&ctx, &mut state, &first);
+    assert!(texts.contains("Removing…"), "{texts}");
+    running(&texts);
+
+    // Another game, which may share the disk: it is told what is going on,
+    // and nothing is looked at meanwhile.
+    let texts = panel_texts(&ctx, &mut state, &second);
+    assert!(
+        texts.contains("still working on the saved disk of First game"),
+        "{texts}"
+    );
+    running(&texts);
+    assert!(state.kept_disk.job.is_none() && state.kept_disk.look);
+
+    // Back again: still being removed, by the same worker.
+    let texts = panel_texts(&ctx, &mut state, &first);
+    assert!(texts.contains("Removing…"), "{texts}");
+    running(&texts);
+    assert!(state.kept_disk.job.is_none());
+
+    release.send(()).unwrap();
+    let texts = draw_until_done(&ctx, &mut state, &first);
+    assert!(texts.contains("Removed. 7 bytes was freed."), "{texts}");
+    running(&texts);
+}
+
+#[test]
+fn what_an_action_did_is_told_when_its_game_is_shown_again() {
+    let s = scratch();
+    let (first, second) = two_games(&s);
+    let ctx = egui::Context::default();
+    let mut state = StandaloneLaunchState::default();
+    state.kept_disk.row = Some(first.clone());
+    state.kept_disk.begin(&ctx, first.clone(), "Moving…", || {
+        (Some(MOVED_ASIDE.into()), Shown::unavailable("made up"))
+    });
+    let texts = draw_until_done(&ctx, &mut state, &second);
+    assert!(!texts.contains(MOVED_ASIDE), "{texts}");
+    // The other game was looked at anew: the first one's answer is not its.
+    assert!(!texts.contains("made up"), "{texts}");
+    let texts = panel_texts(&ctx, &mut state, &first);
+    assert!(texts.contains("Your saved disk was moved aside"), "{texts}");
+}
+
+#[test]
+fn an_action_that_breaks_off_says_so_and_does_not_hold_play_for_good() {
+    let s = scratch();
+    let (first, _) = two_games(&s);
+    let ctx = egui::Context::default();
+    let mut state = StandaloneLaunchState::default();
+    state.kept_disk.row = Some(first.clone());
+    state.kept_disk.begin(&ctx, first.clone(), "Moving…", || {
+        panic!("the worker breaks off (this is the test)")
+    });
+    let texts = draw_until_done(&ctx, &mut state, &first);
+    assert!(texts.contains("stopped unexpectedly"), "{texts}");
+    assert!(!state.kept_disk.is_acting());
+}
+
+/// RetroArch plays the same kept disks: while it starts or runs, nothing here
+/// can be pressed, and the page says why.
+#[test]
+fn the_choices_wait_while_retroarch_is_starting_or_running() {
+    let s = scratch();
+    let (first, _) = two_games(&s);
+    let ctx = egui::Context::default();
+    let mut state = StandaloneLaunchState::default();
+    state.kept_disk.row = Some(first.clone());
+    state.kept_disk.shown = Some(Shown {
+        removals: vec![(s.root.join("left"), 7)],
+        ..Shown::unavailable("made up")
+    });
+    // Pressing where the button is does something only when it may.
+    let press = |state: &mut StandaloneLaunchState| {
+        let mut at = None;
+        for clicked in [false, true] {
+            let mut input = egui::RawInput::default();
+            if clicked {
+                let pos: egui::Pos2 = at.expect("the button is shown");
+                input.events = vec![egui::Event::PointerMoved(pos)];
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    });
+                }
+            }
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| show(ui, state, &first, None));
+            });
+            at = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Finish removing…" => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                });
+        }
+        state.kept_disk.confirm_finish.take().is_some()
+    };
+    state.retroarch_busy = true;
+    assert!(!press(&mut state));
+    state.retroarch_busy = false;
+    assert!(press(&mut state));
+
+    state.retroarch_busy = true;
+    let texts = panel_texts(
+        &ctx,
+        &mut state,
+        &s.original.with_file_name("First game.adf"),
+    );
+    assert!(texts.contains(RETROARCH_HOLDS), "{texts}");
+}

@@ -21,6 +21,7 @@ pub(super) fn media_kind_label(storage_name: &str) -> &'static str {
     }
 }
 use archivefs_core::catalogue_health::{FolderFinding, FolderState};
+use archivefs_core::dat::workflow_status::VerifiedNow;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -108,6 +109,18 @@ impl LibraryBreakdown {
     }
 }
 
+/// Follows a number that has missing games in it on purpose: nothing, or
+/// ", including 3 missing".
+pub(super) fn including_missing(missing: usize) -> String {
+    match missing {
+        0 => String::new(),
+        missing => format!(
+            ", including {} missing",
+            super::browse_play::thousands(missing)
+        ),
+    }
+}
+
 impl Library {
     /// `before_grouping` is the list length before One per Game folds versions
     /// together, `shown` the list the page shows, `missing_listed` whether
@@ -124,7 +137,7 @@ impl Library {
         let missing_hidden = if missing_listed {
             0
         } else {
-            missing.min(games)
+            self.left_out(None).min(games)
         };
         let before_grouping = before_grouping.min(games - missing_hidden);
         let shown = shown.min(before_grouping);
@@ -411,6 +424,8 @@ pub(super) struct VerificationCounts {
 
 /// A game whose saved catalogue results are still being read.
 pub(super) const CHECKING: &str = "Checking…";
+/// The place of a figure that could not be read: never 0.
+pub(super) const NOT_READ: &str = "Not read";
 pub(super) const CHECKING_CATALOGUE: &str = "Checking catalogue…";
 pub(super) const CHECKING_MATCHES: &str = "Checking catalogue matches…";
 pub(super) const MATCHES_NOT_READ: &str = "Catalogue matches could not be read";
@@ -486,6 +501,12 @@ impl Game {
 
     /// The title for cards and headings. Never for a file name, a rename or a
     /// comparison with a stored title: those use `title`.
+    /// The system as people know it. `platform` is the stored id, which is
+    /// for comparing, never for reading.
+    pub fn system_name(&self) -> &str {
+        archivefs_core::platform::display_name_for(&self.platform)
+    }
+
     pub fn shown_title(&self) -> String {
         clean_title(&self.title, &self.platform)
     }
@@ -512,7 +533,9 @@ impl Game {
                 archive.last_known_health.as_str(),
                 "missing" | "corrupt" | "damaged" | "error"
             );
-        let search = format!("{title} {platform}").to_lowercase();
+        // Found by the stored id and by the name that is shown.
+        let shown = archivefs_core::platform::display_name_for(&platform);
+        let search = format!("{title} {platform} {shown}").to_lowercase();
         Self {
             archive,
             title,
@@ -542,10 +565,7 @@ impl Game {
     pub fn known_missing(&self) -> bool {
         !self.storage_pending
             && self.archive.last_verified_missing_at.is_some()
-            && matches!(
-                self.storage,
-                None | Some(FolderState::FolderGone | FolderState::FolderEmpty)
-            )
+            && archivefs_core::catalogue_health::missing_is_known(self.storage)
     }
     /// The saved results say it was VERIFIED (exact proof, or the saved state
     /// Verified), whether or not its files can be proven now. A game checked
@@ -735,7 +755,7 @@ impl Game {
                 "Checked {day}: its content fits more than one catalogue entry, or none exactly. Review the evidence before relying on it."
             ),
             O::NotMatched => format!(
-                "Checked {day}: its content matched no entry in the catalogue. That does not prove the file is damaged. Re-check with another catalogue if you have one."
+                "Checked {day}: its content matched no entry in the catalogue. That does not prove the file is damaged. If you have another catalogue, add it and EmuWiz checks this game again."
             ),
         })
     }
@@ -813,6 +833,10 @@ pub(super) struct Library {
     pub(super) by_platform: BTreeMap<String, Vec<usize>>,
     /// Games known to be missing, by system.
     pub(super) known_missing: BTreeMap<String, usize>,
+    /// While storage has not been looked at: the games a scan marked missing,
+    /// by system. Lists leave them out until then ([`Game::may_be_missing`]),
+    /// so the numbers do too and never start higher than they end.
+    pub(super) held_back: BTreeMap<String, usize>,
     /// Games that are not there now but not known to be gone, by system.
     pub(super) unavailable: BTreeMap<String, usize>,
     /// Folders whose storage or contents are not there, and how many games
@@ -902,6 +926,23 @@ impl Library {
         !self.still_loading() && !self.checks_pending()
     }
 
+    /// What is known of the verified games: the one place that decides it,
+    /// for every page, Home and Mr Wizzy.
+    pub(super) fn verified_now(&self) -> VerifiedNow {
+        if self.results_failed() {
+            VerifiedNow::NotRead
+        } else if !self.settled() {
+            VerifiedNow::Reading
+        } else if self.total() == 0 {
+            VerifiedNow::NoGames
+        } else {
+            VerifiedNow::Known {
+                verified: self.verification.verified,
+                games: self.total(),
+            }
+        }
+    }
+
     /// The first part of a read: every game waits for its catalogue results.
     /// The same games, by id, in the same order.
     pub(super) fn same_games_as(&self, other: &Library) -> bool {
@@ -929,6 +970,10 @@ impl Library {
         self.known_missing.clear();
         self.unavailable.clear();
         self.storage_findings.clear();
+        self.held_back.clear();
+        for game in self.games.iter().filter(|game| game.may_be_missing()) {
+            *self.held_back.entry(game.platform.clone()).or_default() += 1;
+        }
     }
 
     /// The rest of the read failed: nothing is verified, nothing waits.
@@ -1105,13 +1150,30 @@ impl Library {
     /// The number of games the person has, the same on every page: without the
     /// ones known to be missing, which are listed only on request.
     pub fn total(&self) -> usize {
-        let missing: usize = self.known_missing.values().sum();
-        self.games.len().saturating_sub(missing)
+        self.games.len().saturating_sub(self.left_out(None))
+    }
+    /// How many games of `system` (of all of them: `None`) a list leaves out
+    /// as missing.
+    pub(super) fn left_out(&self, system: Option<&str>) -> usize {
+        let of = |counts: &BTreeMap<String, usize>| match system {
+            Some(system) => counts.get(system).copied().unwrap_or(0),
+            None => counts.values().sum(),
+        };
+        of(&self.known_missing) + of(&self.held_back)
     }
     /// [`Self::total`] system by system.
     pub(super) fn totals(&self) -> impl Iterator<Item = (&String, usize)> {
-        self.platforms.iter().map(|(name, all)| {
-            let missing = self.known_missing.get(name).copied().unwrap_or(0);
+        self.systems(false)
+    }
+    /// The systems, each with the number of games a list of it has.
+    /// `with_missing`: the list has the missing ones too
+    /// ([`Filter::shows_missing`]).
+    pub(super) fn systems(&self, with_missing: bool) -> impl Iterator<Item = (&String, usize)> {
+        self.platforms.iter().map(move |(name, all)| {
+            let missing = match with_missing {
+                true => 0,
+                false => self.left_out(Some(name)),
+            };
             (name, all.saturating_sub(missing))
         })
     }
@@ -1128,9 +1190,36 @@ impl Library {
         self.verification.away = away;
         self.verification.away_matched = matched;
     }
+    /// [`Self::systems`] for choosing one: the most games first, and none that
+    /// would open an empty list, except `chosen`.
+    pub(super) fn systems_to_choose(
+        &self,
+        with_missing: bool,
+        chosen: &str,
+    ) -> Vec<(String, usize)> {
+        let mut systems: Vec<(String, usize)> = self
+            .systems(with_missing)
+            .filter(|(name, count)| *count > 0 || *name == chosen)
+            .map(|(name, count)| (name.clone(), count))
+            .collect();
+        systems.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        systems
+    }
+    /// The number of records of a system, for a place that works on all of
+    /// them on purpose: it says so when some are missing.
+    pub(super) fn all_of(&self, system: &str) -> String {
+        let all = self.platforms.get(system).copied().unwrap_or(0);
+        let missing = self.known_missing.get(system).copied().unwrap_or(0);
+        format!(
+            "{}{}",
+            super::browse_play::thousands(all),
+            including_missing(missing)
+        )
+    }
     /// Marks games on storage that cannot be relied on now.
     pub fn set_storage(&mut self, findings: &[FolderFinding]) {
         self.known_missing.clear();
+        self.held_back.clear();
         self.unavailable.clear();
         for game in &mut self.games {
             game.storage_pending = false;
@@ -1138,18 +1227,8 @@ impl Library {
         let mut affected = vec![0; findings.len()];
         for game in &mut self.games {
             let path = &game.archive.absolute_path;
-            // Away wins over the others, and not confirmed over none.
-            let finding = findings
-                .iter()
-                .enumerate()
-                .filter(|(_, finding)| path.starts_with(&finding.folder))
-                .min_by_key(|(_, finding)| match finding.state {
-                    FolderState::Away | FolderState::NotResponding => 0,
-                    FolderState::Uncertain => 1,
-                    FolderState::FolderGone | FolderState::FolderEmpty => 2,
-                    FolderState::NotConfirmed => 3,
-                });
-            game.storage = finding.map(|(_, finding)| finding.state);
+            let finding = archivefs_core::catalogue_health::finding_at(path, findings);
+            game.storage = finding.map(|(_, state)| state);
             if let Some((at, _)) = finding
                 && game.not_here().is_some()
             {

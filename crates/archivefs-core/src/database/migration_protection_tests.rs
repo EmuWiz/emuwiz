@@ -287,6 +287,118 @@ fn a_creator_waits_for_an_in_progress_creation_before_classifying_its_schema() {
     assert_eq!(result.unwrap(), latest_known_version(MIGRATIONS));
 }
 
+/// The first scan of a new profile makes the library while the page of the
+/// game folders already reads it: no error, and nothing to upgrade.
+#[test]
+fn a_page_waits_for_a_library_that_is_being_made() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("library.sqlite3");
+    let lock = UpgradeLock::acquire(&path).unwrap();
+    let mut connection = open_connection(&path).unwrap();
+    assert!(path.is_file(), "the file is there before its content");
+
+    let (sender, receiver) = mpsc::channel();
+    let page_path = path.clone();
+    let page = std::thread::spawn(move || {
+        let read = crate::library_actions::manage_folders(
+            &[],
+            &page_path,
+            &crate::source_availability::SourceProber::live(),
+        );
+        sender.send(read.map(|folders| folders.len())).unwrap();
+    });
+    let early = receiver.recv_timeout(Duration::from_millis(500));
+    super::create_schema(&mut connection, MIGRATIONS).unwrap();
+    drop(lock);
+    let read = match early {
+        Ok(read) => panic!("the page read a library that was not made yet: {read:?}"),
+        Err(_) => receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
+    };
+    page.join().unwrap();
+    assert_eq!(read.unwrap(), 0);
+}
+
+/// Everyone else sees no library or the finished one: a creation that stops
+/// half way leaves nothing that looks like an older library.
+#[test]
+fn a_library_is_made_in_one_step_and_a_cut_off_one_is_not_an_older_library() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("library.sqlite3");
+    let broken = [
+        Migration {
+            version: 1,
+            description: "bookkeeping",
+            sql: "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, description TEXT NOT NULL, applied_at TEXT NOT NULL);",
+        },
+        Migration {
+            version: 2,
+            description: "stops here",
+            sql: "CREATE TABLE half (id INTEGER); CREATE TBLE no (id INTEGER);",
+        },
+    ];
+    assert!(super::open_or_create_with_migrations(&path, &broken).is_err());
+    let left = Connection::open(&path).unwrap();
+    assert_eq!(schema_version(&left).unwrap(), 0);
+    assert!(super::is_empty_database(&left).unwrap());
+    left.close().unwrap();
+
+    let error = Database::open_read_only(&path).unwrap_err().to_string();
+    assert!(error.contains("is empty: it was never set up"), "{error}");
+    assert!(!error.contains("not the required current version"));
+    let health = super::check_database_health(&path);
+    assert!(health.never_set_up(), "{health:?}");
+    assert_eq!(health.schema_version, None, "no older version is claimed");
+
+    let made = Database::open_or_create(&path).unwrap();
+    assert_eq!(
+        made.schema_version().unwrap(),
+        latest_known_version(MIGRATIONS)
+    );
+    drop(made);
+    Database::open_read_only(&path).unwrap();
+    let health = super::check_database_health(&path);
+    assert!(health.migrations_current && !health.never_set_up());
+}
+
+/// The creation looks again with the write lock held: content that arrived
+/// after the last look is never written over.
+#[test]
+fn a_library_is_never_made_over_content_that_arrived_meanwhile() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("library.sqlite3");
+    let mut creator = open_connection(&path).unwrap();
+    assert_eq!(schema_version(&creator).unwrap(), 0);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE theirs (id INTEGER); INSERT INTO theirs VALUES (7);")
+        .unwrap();
+    let before = fs::read(&path).unwrap();
+    let error = super::create_schema(&mut creator, MIGRATIONS).unwrap_err();
+    assert!(error.to_string().contains("got content"), "{error}");
+    drop(creator);
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+/// A library that really is older keeps its answer, and is not waited for.
+#[test]
+fn a_page_still_says_that_an_older_library_needs_the_upgrade() {
+    let root = temp_root("older-read");
+    let db = root.join("library.sqlite3");
+    make_real_old_database(&db, 7);
+    let error = Database::open_read_only(&db).unwrap_err().to_string();
+    assert!(
+        error.contains("schema version 7 is not the required current version"),
+        "{error}"
+    );
+    let health = super::check_database_health(&db);
+    assert_eq!((health.schema_version, health.error), (Some(7), None));
+    assert_eq!(user_version(&db), 7);
+    let _ = fs::remove_dir_all(root);
+}
+
 #[test]
 fn open_or_create_cannot_migrate_while_an_upgrade_holds_the_lock() {
     let root = temp_root("lock-held");

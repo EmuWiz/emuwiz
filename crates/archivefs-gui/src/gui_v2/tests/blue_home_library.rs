@@ -248,7 +248,10 @@ fn a_game_opened_this_session_is_shown_as_opened_not_played() {
             .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
             .unwrap_or_else(|| panic!("{text}"))
     };
-    let (title, system) = (lowest("Blue Fixture 03"), lowest("SNES"));
+    let (title, system) = (
+        lowest("Blue Fixture 03"),
+        lowest("Super Nintendo Entertainment System"),
+    );
     assert!(system.min.y >= title.center().y, "{title:?} {system:?}");
     assert!(
         (system.min.x - title.min.x).abs() < 1.0,
@@ -1202,7 +1205,10 @@ fn the_first_row_of_covers_is_on_screen_at_1080p_and_150_percent() {
     let header = text_bounds(&layout, "▶ Collections, systems and view");
     click(&context, &mut app, TV, header[0].center());
     let opened = shown(&context, &mut app, TV);
-    assert!(has(&opened, "NES") || has(&opened, "SNES"), "{opened:?}");
+    assert!(
+        has(&opened, "Super Nintendo Entertainment System"),
+        "{opened:?}"
+    );
     assert!(app.browse_play.filters_open);
 }
 
