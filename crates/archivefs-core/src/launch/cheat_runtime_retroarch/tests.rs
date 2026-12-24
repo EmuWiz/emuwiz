@@ -1383,6 +1383,105 @@ impl Drop for PretendOpen {
     }
 }
 
+/// Gives questions about `path` a process list of their own, with no
+/// RetroArch in it, until dropped.
+struct OwnProcessList(PathBuf);
+
+impl OwnProcessList {
+    fn new(world: &World, name: &str, path: PathBuf) -> (Self, PathBuf) {
+        let list = world.root.join(name);
+        let process = list.join("900100");
+        fs::create_dir_all(process.join("fd")).unwrap();
+        fs::write(process.join("comm"), "bash").unwrap();
+        fs::write(process.join("cmdline"), "/bin/bash\0").unwrap();
+        fs::write(process.join("cgroup"), "0::/user.slice\n").unwrap();
+        crate::cheat_finder::running_guard::TEST_PROCESS_LISTS
+            .lock()
+            .unwrap()
+            .push((path.clone(), list.clone()));
+        (Self(path), list)
+    }
+}
+
+impl Drop for OwnProcessList {
+    fn drop(&mut self) {
+        if let Ok(mut lists) = crate::cheat_finder::running_guard::TEST_PROCESS_LISTS.lock() {
+            lists.retain(|(path, _)| path != &self.0);
+        }
+    }
+}
+
+/// Another check reads the process list as the game ends. One that goes on
+/// leaves the settings waiting and the folder kept; one that ends in time
+/// changes nothing for the player.
+#[test]
+fn another_check_as_the_game_ends_delays_saving_the_settings_but_does_not_prevent_it() {
+    use crate::memory_card_inventory::restore_guard::scan_in_progress;
+    for goes_on in [true, false] {
+        let world = World::new(if goes_on { "busy-on" } else { "busy-ends" }, true);
+        let id = unique("busy");
+        let _gone = RemoveLaunch(workspace(&id));
+        let (_folder, _) = OwnProcessList::new(&world, "for-folder", workspace(&id));
+        let (_settings, list) = OwnProcessList::new(&world, "for-settings", world.real_config());
+        let other = scan_in_progress(&list);
+        let mut launched = launch(&world, &selection(), &id).unwrap();
+        let ends = (!goes_on).then(|| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(1));
+                drop(other);
+            })
+        });
+        wait_finished(&mut launched);
+        let cleanup = receipt_of(&launched).unwrap().cleanup.clone();
+        if goes_on {
+            let CleanupOutcome::Failed { detail } = cleanup else {
+                panic!("the folder has to stay: {cleanup:?}")
+            };
+            assert!(
+                detail.contains(crate::launch::cheat_runtime::SETTINGS_WAIT),
+                "{detail}"
+            );
+            assert!(workspace(&id).exists());
+        } else {
+            assert_eq!(cleanup, CleanupOutcome::Completed);
+            assert!(!workspace(&id).exists());
+        }
+        if let Some(ends) = ends {
+            ends.join().unwrap();
+        }
+    }
+}
+
+/// While another check goes on, a launch is not taken for ended; it ends
+/// once that check has.
+#[test]
+fn a_launch_does_not_end_while_another_check_reads_the_process_list() {
+    use crate::memory_card_inventory::restore_guard::scan_in_progress;
+    let world = World::new("busy-end", true);
+    let id = unique("busy-end");
+    let _gone = RemoveLaunch(workspace(&id));
+    let (_folder, list) = OwnProcessList::new(&world, "for-folder", workspace(&id));
+    let (_settings, _) = OwnProcessList::new(&world, "for-settings", world.real_config());
+    let other = scan_in_progress(&list);
+    let mut launched = launch(&world, &selection(), &id).unwrap();
+    let RetroArchCheatLaunch::WithCheats { session, .. } = &mut launched else {
+        panic!("no session")
+    };
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        session.poll();
+        assert!(!session.is_finished(), "nothing said it had closed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(workspace(&id).exists());
+    drop(other);
+    wait_finished(&mut launched);
+    assert_eq!(
+        receipt_of(&launched).unwrap().cleanup,
+        CleanupOutcome::Completed
+    );
+}
+
 /// The player's own RetroArch is open when the game ends: nothing is
 /// written, the launch folder and the copy stay, the settings part waits.
 #[test]

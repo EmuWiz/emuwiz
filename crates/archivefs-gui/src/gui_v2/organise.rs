@@ -563,7 +563,12 @@ impl State {
                         })?;
                     }
                 }
-                let folder_previews = org::preview_folders(&database, &roots, &folders);
+                let mut folder_previews = org::preview_folders(&database, &roots, &folders);
+                // Names an unfinished Undo still needs stay unused (EXCALIBUR).
+                let journal =
+                    archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
+                        .map_err(|e| e.to_string())?;
+                org::hold_reserved_names(&mut plans, &mut folder_previews, &journal)?;
                 // Ask the disk once, here: drawing the preview never does.
                 let mut watch = DriveWatch::new();
                 let mut looks = FolderLooks::default();
