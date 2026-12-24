@@ -746,3 +746,20 @@ fn the_wide_layout_measures_its_systems_rows_and_an_older_file_still_reads() {
     let remembered: Remembered = serde_json::from_value(old).unwrap();
     assert_eq!(remembered.systems, None);
 }
+
+#[test]
+fn a_library_still_loading_never_says_0_games() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = false;
+    app.library = Arc::new(Library::default());
+    app.router.current = Route::BrowsePlay;
+    let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|s| s == crate::gui_v2::browse_play::COUNTING_GAMES),
+        "{strings:?}"
+    );
+    assert!(!strings.iter().any(|s| s == "0 games"), "{strings:?}");
+}

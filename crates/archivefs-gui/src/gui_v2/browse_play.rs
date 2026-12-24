@@ -2215,10 +2215,10 @@ impl App {
             .as_ref()
             .map(|shown| shown.total)
         {
-            Some(None) => {
-                ui.label(RichText::new(COUNTING_GAMES).strong());
-            }
+            Some(None) => counting_row(ui),
             Some(Some(total)) => self.browse_play_summary(ui, total),
+            // Nothing read yet: never "0 games" for a library still loading.
+            None if !self.loaded && indices.is_empty() => counting_row(ui),
             None => self.browse_play_summary(ui, indices.len()),
         }
         if self.browse_play.focused_not_listed {
@@ -3805,4 +3805,13 @@ fn start_page_letters_place(ui: &mut egui::Ui) {
         )
         .wrap(),
     );
+}
+
+/// "Counting your games…" in the same row as the count that follows, button
+/// included, so the cards do not move down when the number arrives.
+fn counting_row(ui: &mut egui::Ui) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(COUNTING_GAMES).strong());
+        ui.add_enabled(false, egui::Button::new("How your library adds up").small());
+    });
 }
