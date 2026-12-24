@@ -1213,6 +1213,20 @@ pub fn finish_follows(
     (!lines.is_empty()).then(|| lines.join(" "))
 }
 
+/// Which of `history_ids` [`finish_follows`] can find: those with a rename
+/// journal. A folder move's record is not one, so it cannot be caught up.
+fn catch_up_finds<'a>(
+    journal_dir: &Path,
+    history_ids: &[&'a str],
+) -> std::collections::BTreeSet<&'a str> {
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    history_ids
+        .iter()
+        .copied()
+        .filter(|id| journals.iter().any(|j| j.transaction_id == *id))
+        .collect()
+}
+
 /// Said by [`finish_follows`] when some renamed games' drive is away.
 pub const GAMES_AWAY: &str = "Some renamed games are on a drive that is not there or did not answer, so their lists were not updated yet; EmuWiz keeps them noted and updates them once that drive answers.";
 
@@ -1547,11 +1561,15 @@ fn follow_in_home_locked(
         && home_lists_not_answering(home)
     {
         // Marked here, whoever called (Organise and its Undo set no mark
-        // beforehand): the catch-up finds it. Only a mark really written is
-        // promised.
+        // beforehand): the catch-up finds it. Only a mark really written, for
+        // a rename the catch-up can find (a folder move it cannot), is
+        // promised; a folder move is never marked.
+        let findable = catch_up_finds(journal_dir, history_ids);
         let marked = history_ids
             .iter()
-            .all(|id| marked_follow_pending(journal_dir, id));
+            .filter(|id| findable.contains(**id))
+            .all(|id| marked_follow_pending(journal_dir, id))
+            && findable.len() == history_ids.len();
         return Some(
             match (kind, marked) {
                 (FollowKind::Undo, true) => HOME_LISTS_WAIT_UNDO,

@@ -6596,3 +6596,45 @@ fn the_catch_up_keeps_the_mark_while_the_games_drive_is_away() {
     assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
     assert_eq!(pending_follow_count(&lib.journal()), 0);
 }
+
+#[test]
+fn a_folder_move_left_for_later_is_never_promised_to_the_catch_up() {
+    use super::playlist_follow::{
+        FollowKind, HOME_LISTS_NOT_NOTED, applied_moves, follow_in_home, pending_follow_count,
+    };
+    crate::test_environment::isolate_test_data();
+    let mounted = "/es-de-roms-silent-folder-move-test";
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let (home, list) = home_with_silent_es_de(&lib, &Path::new(mounted).join("ROMs"), &[&lib.game]);
+    let gate = gate_with_silent(mounted);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let rom_folder = Path::new(mounted).join("ROMs");
+    assert_eq!(gate.ask(&rom_folder, move || held.recv().is_ok()), None);
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    // Organise passes a folder move's record id with its renames; the
+    // catch-up finds only renames, so the person is told, not promised.
+    let id = outcome.transaction.transaction_id.clone();
+    let said = crate::bounded_paths::with_gate(&gate, || {
+        follow_in_home(
+            Some(&home),
+            &lib.journal(),
+            &[id.as_str(), "folder-move-record-1"],
+            FollowKind::Follow,
+            &applied_moves(&outcome.transaction),
+        )
+    });
+    assert_eq!(said.as_deref(), Some(HOME_LISTS_NOT_NOTED));
+    assert_eq!(
+        listed(&list),
+        [lib.game.to_string_lossy()],
+        "list untouched"
+    );
+    assert_eq!(
+        pending_follow_count(&lib.journal()),
+        1,
+        "only the rename is noted"
+    );
+    release.send(()).unwrap();
+}
