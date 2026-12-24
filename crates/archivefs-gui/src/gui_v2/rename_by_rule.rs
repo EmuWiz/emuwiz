@@ -1192,7 +1192,10 @@ impl App {
 
     pub(super) fn rename_rule_card(&mut self, ui: &mut egui::Ui) {
         let has_games = self.has_rule_games();
-        let busy = self.rename_rule.busy() || self.canonical_organisation_job.is_some();
+        let busy = self.rename_rule.busy()
+            || self.canonical_organisation_job.is_some()
+            // The Organise Library page is moving games or putting them back.
+            || self.folder_check.organise.changing();
         if !self.rename_rule.permissions.checked {
             self.rename_rule.permissions.checked = true;
             if let Ok((_, journal, _)) = self.rename_rule.locations() {

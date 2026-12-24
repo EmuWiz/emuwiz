@@ -88,3 +88,18 @@ fn stopping_then_closing_closes_once_the_undo_has_ended() {
         "the Undo ended: the window closes as asked"
     );
 }
+
+#[test]
+fn a_running_organise_undo_holds_back_a_scan_a_reload_and_renaming() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    frame(&context, &mut app, SIZE);
+    assert!(!app.catalogue_being_changed());
+    app.folder_check.organise.pretend_undo_running();
+    assert!(
+        app.catalogue_being_changed(),
+        "a load or scan started now waits (its request is kept); renaming is disabled"
+    );
+    app.folder_check.organise.stop_pretending();
+    assert!(!app.catalogue_being_changed());
+}

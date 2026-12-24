@@ -1416,6 +1416,8 @@ impl App {
     /// saving, so none starts until it has finished.
     fn catalogue_being_changed(&self) -> bool {
         self.rename_rule.writing()
+            // The Organise Library page is moving games or putting them back.
+            || self.folder_check.organise.changing()
             || self.canonical_organisation_job.as_ref().is_some_and(|job| {
                 matches!(
                     job.kind,
