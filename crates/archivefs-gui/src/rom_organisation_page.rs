@@ -1287,6 +1287,17 @@ impl RomOrganisationPageState {
                 Some("The organisation folder is not available. Nothing was changed.".into());
             return;
         };
+        // The library folder is asked through the storage gate before
+        // anything is read or moved. Renaming in place never writes there,
+        // so a silent library folder is only left out of the trusted
+        // folders; moving and linking stop here with nothing changed.
+        let library_silent = library_folder_not_answering_at_apply(&master_root);
+        if let Some(refusal) = &library_silent
+            && self.mode != OrganisationMode::RenameInPlace
+        {
+            self.error = Some(refusal.clone());
+            return;
+        }
         // Revalidate the live platform identity before building the
         // transaction: a platform/canonical name changed by another process
         // since the plan was generated must reject the apply with zero
@@ -1413,13 +1424,23 @@ impl RomOrganisationPageState {
         approved.extend(saves.approved);
         let journal = self.applied_journal.clone();
         std::fs::create_dir_all(&journal).ok();
-        let mut trusted_roots = vec![master_root.clone()];
+        let mut trusted_roots = Vec::new();
+        if library_silent.is_none() {
+            trusted_roots.push(master_root.clone());
+        }
         trusted_roots.extend(saves.roots);
         for source in &self.sources {
-            if let Some(parent) = source.parent()
-                && let Ok(canonical) = std::fs::canonicalize(parent)
-            {
-                trusted_roots.push(canonical);
+            // A source folder on a silent drive is not trusted (its files
+            // are then refused, never waited on).
+            if let Some(parent) = source.parent() {
+                let asked = parent.to_path_buf();
+                if let Some(Ok(canonical)) =
+                    archivefs_core::look_through_a_gate(parent, move || {
+                        std::fs::canonicalize(&asked)
+                    })
+                {
+                    trusted_roots.push(canonical);
+                }
             }
         }
         let result = archivefs_core::dat::rom_organisation::apply_organisation_transaction(
@@ -2458,6 +2479,23 @@ fn library_folder_not_answering(folder: &Path) -> Option<String> {
         )),
         Storage::Disconnected => Some(format!(
             "The drive with your library folder {} is disconnected, so nothing was planned or changed. Connect it and try again.",
+            folder.display()
+        )),
+        Storage::Present | Storage::Missing | Storage::NoPermission | Storage::Unreadable => None,
+    }
+}
+
+/// [`library_folder_not_answering`] for Apply: the same question, said as
+/// "nothing was changed" (a plan already exists).
+fn library_folder_not_answering_at_apply(folder: &Path) -> Option<String> {
+    use archivefs_core::bounded_paths::{Storage, storage_of, with_gate};
+    match with_gate(&walk_gate(), || storage_of(folder)) {
+        Storage::NotAnswering => Some(format!(
+            "The drive with your library folder {} did not answer, so nothing was changed. Try again once it answers.",
+            folder.display()
+        )),
+        Storage::Disconnected => Some(format!(
+            "The drive with your library folder {} is disconnected, so nothing was changed. Connect it and try again.",
             folder.display()
         )),
         Storage::Present | Storage::Missing | Storage::NoPermission | Storage::Unreadable => None,

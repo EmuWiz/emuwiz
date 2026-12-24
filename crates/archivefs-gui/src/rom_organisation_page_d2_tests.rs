@@ -111,3 +111,41 @@ fn a_scoped_rename_preview_needs_a_scope_and_reads_nothing_without_one() {
             .contains("Choose what to include")
     );
 }
+
+#[test]
+fn moving_with_the_library_folder_on_a_silent_drive_stops_before_anything_moves() {
+    use archivefs_core::bounded_paths::{PathGate, with_gate};
+    use archivefs_core::repair::duplicate_storage::StorageMap;
+    let mounted = "/apply-library-folder-silent-test";
+    let gate = std::sync::Arc::new(PathGate::with(
+        StorageMap::from_mountinfo(&format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+        )),
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_secs(5),
+    ));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let library = Path::new(mounted).join("Library");
+    assert_eq!(gate.ask(&library, move || held.recv().is_ok()), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path().join("gbc/a.gbc");
+    std::fs::create_dir_all(game.parent().unwrap()).unwrap();
+    std::fs::write(&game, b"game").unwrap();
+    let mut state = RomOrganisationPageState::default();
+    state.configure_for_test(library.clone(), dir.path().join("journal"));
+    state.mode = OrganisationMode::MoveRealFile;
+    state.sources_scanned = true;
+    state.hold_plan_for_test(&library, &game.to_string_lossy());
+    let started = std::time::Instant::now();
+    with_gate(&gate, || state.apply());
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    let error = state.error().unwrap_or_default().to_string();
+    assert!(
+        error.contains("library folder") && error.contains("nothing was changed"),
+        "{error}"
+    );
+    assert!(state.applied().is_none(), "nothing was applied");
+    assert!(game.exists(), "the game stays where it was");
+    release.send(()).unwrap();
+}
