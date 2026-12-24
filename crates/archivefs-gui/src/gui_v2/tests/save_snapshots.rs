@@ -649,7 +649,8 @@ fn a_save_folder_that_is_gone_is_explained_and_a_slow_own_read_is_named() {
     );
     assert!(!both.records.contains_key(&gone));
     assert!(both.unreadable_saves[&gone].contains("cannot be found"));
-    // Every save's folder gone: the whole read failed.
+    // Only one save, its folder gone: still per save (only the backups'
+    // folder fails the whole game); its row says why and offers no restore.
     let report = history_report_in(
         &root,
         std::slice::from_ref(&target),
@@ -657,7 +658,8 @@ fn a_save_folder_that_is_gone_is_explained_and_a_slow_own_read_is_named() {
         &Observed(EmulatorQuiescence::Closed),
         None,
     );
-    let why = report.unreadable.clone().expect("the folder is gone");
+    assert!(report.unreadable.is_none());
+    let why = report.unreadable_saves[&gone].clone();
     assert!(
         why.contains("cannot be found") && !why.contains("disconnected"),
         "{why}"
@@ -670,20 +672,29 @@ fn a_save_folder_that_is_gone_is_explained_and_a_slow_own_read_is_named() {
     let slow = waiting_for_another_games_read(&app.saves_states.snapshots).expect("named");
     assert!(slow.contains("taking unusually long"), "{slow}");
     history_received(&mut app, 31, Ok((report, generation)));
-    assert!(app.saves_states.snapshots.report.is_none());
-    let shown = render_backups(&context, &mut app);
+    let record = card_record(&gone, StateEmulator::RetroArch);
+    let shown = text(&render_section(
+        &context,
+        &mut app,
+        &record,
+        Ok(&target),
+        None,
+    ));
     assert!(
-        shown
-            .iter()
-            .any(|s| s.contains("cannot be found") && s.contains("Press Try again")),
+        shown.iter().any(|s| s.contains("cannot be found")
+            && s.contains("the game's other saves are not affected")),
         "{shown:?}"
     );
     assert!(
-        !shown
-            .iter()
-            .any(|s| s.contains("No snapshots of this save yet")),
+        shown.iter().any(|s| s.contains("Look for saves again")),
         "{shown:?}"
     );
+    for offered in ["No snapshots of this save yet", "Create snapshot"] {
+        assert!(
+            !shown.iter().any(|s| s.contains(offered)),
+            "{offered}: {shown:?}"
+        );
+    }
 }
 
 /// ORACLE B2: while the list on screen is from before (nothing is read for
@@ -723,5 +734,46 @@ fn a_switch_clears_the_previous_games_backups_even_while_a_past_list_is_shown() 
             .location
             .path,
         save_b
+    );
+}
+
+/// Only a backup folder that cannot be read fails the whole game's read:
+/// the reason is shown with Try again and nothing is listed.
+#[test]
+fn an_unreadable_backup_folder_fails_the_whole_games_read() {
+    use super::super::save_snapshots::{ensure_history, history_received, history_report_in};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let dir = tempfile::tempdir().unwrap();
+    // The backups' "folder" is a file: answered, but not a folder.
+    let root = dir.path().join("snapshots");
+    std::fs::write(&root, b"not a folder").unwrap();
+    app.saves_states.snapshots.root = Some(root.clone());
+    app.saves_states.snapshots.root_resolved = true;
+    let generation = app.saves_states.generation;
+    let save = dir.path().join("Game A.srm");
+    std::fs::write(&save, b"made-up save").unwrap();
+    let target = target_for(&save, StateEmulator::RetroArch);
+    let report = history_report_in(
+        &root,
+        std::slice::from_ref(&target),
+        None,
+        &Observed(EmulatorQuiescence::Closed),
+        None,
+    );
+    let why = report.unreadable.clone().expect("the whole read failed");
+    assert!(why.contains("the folder EmuWiz keeps backups in"), "{why}");
+    assert!(report.records.is_empty());
+    ensure_history(&mut app, 1, vec![target], None);
+    app.saves_states.snapshots.history_job = Some(41);
+    history_received(&mut app, 41, Ok((report, generation)));
+    assert!(app.saves_states.snapshots.report.is_none());
+    let shown = render_backups(&context, &mut app);
+    assert!(
+        shown
+            .iter()
+            .any(|s| s.contains("the folder EmuWiz keeps backups in")
+                && s.contains("Press Try again")),
+        "{shown:?}"
     );
 }

@@ -365,7 +365,8 @@ pub(super) fn history_report_in(
     receipt_roots: Option<(&std::path::Path, &std::path::Path)>,
 ) -> SnapshotReport {
     let (whole, unreadable_saves) = unreadable_places(root, targets);
-    // The backups' folder unreadable, or every save's folder: nothing at all.
+    // Only the backups' folder unreadable fails the whole game; a save's
+    // folder fails only that save.
     if whole.is_some() {
         return SnapshotReport {
             unreadable: whole,
@@ -394,7 +395,7 @@ fn unreadable_places(
     root: &std::path::Path,
     targets: &[SnapshotTarget],
 ) -> (Option<String>, BTreeMap<PathBuf, String>) {
-    use archivefs_core::source_availability::{Bounded, SourceProber};
+    use archivefs_core::source_availability::{Bounded, FileKind, SourceProber};
     let prober = SourceProber::live();
     let not_answering = |folder: &std::path::Path| {
         format!(
@@ -403,29 +404,24 @@ fn unreadable_places(
         )
     };
     let mut saves = BTreeMap::new();
+    // Each folder is looked at once, however many saves it holds.
+    let mut looked: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
     for target in targets {
         let Some(folder) = target.location.path.parent() else {
             continue;
         };
-        let why = match prober.stat_bounded(folder, true) {
-            Bounded::Answered(_) => continue,
-            Bounded::Absent => format!(
-                "the folder of this save, {}, cannot be found. If it is on a drive that is not connected, connect it",
-                folder.display()
-            ),
-            Bounded::Unreadable(why) => format!(
-                "the folder of this save, {}, cannot be read ({why})",
-                folder.display()
-            ),
-            Bounded::Stalled => not_answering(folder),
-            _ => format!(
-                "the folder of this save, {}, could not be checked just now",
-                folder.display()
-            ),
-        };
-        saves.insert(target.location.path.clone(), why);
+        let answer = looked
+            .entry(folder.to_path_buf())
+            .or_insert_with(|| folder_problem(&prober, folder));
+        if let Some(why) = answer {
+            saves.insert(target.location.path.clone(), why.clone());
+        }
     }
     let whole = match prober.stat_bounded(root, true) {
+        Bounded::Answered(facts) if facts.kind != FileKind::Folder => Some(format!(
+            "the folder EmuWiz keeps backups in, {}, is not a folder",
+            root.display()
+        )),
         Bounded::Answered(_) | Bounded::Absent => None,
         Bounded::Unreadable(why) => Some(format!(
             "the folder EmuWiz keeps backups in, {}, cannot be read ({why})",
@@ -438,6 +434,37 @@ fn unreadable_places(
         )),
     };
     (whole, saves)
+}
+
+/// Worker: why one save folder cannot be read now (one bounded look).
+fn folder_problem(
+    prober: &archivefs_core::source_availability::SourceProber,
+    folder: &std::path::Path,
+) -> Option<String> {
+    use archivefs_core::source_availability::{Bounded, FileKind};
+    Some(match prober.stat_bounded(folder, true) {
+        Bounded::Answered(facts) if facts.kind != FileKind::Folder => format!(
+            "the folder of this save, {}, is not a folder",
+            folder.display()
+        ),
+        Bounded::Answered(_) => return None,
+        Bounded::Absent => format!(
+            "the folder of this save, {}, cannot be found. If it is on a drive that is not connected, connect it",
+            folder.display()
+        ),
+        Bounded::Unreadable(why) => format!(
+            "the folder of this save, {}, cannot be read ({why})",
+            folder.display()
+        ),
+        Bounded::Stalled => format!(
+            "the drive with {} is not answering. If it is disconnected, connect it",
+            folder.display()
+        ),
+        _ => format!(
+            "the folder of this save, {}, could not be checked just now",
+            folder.display()
+        ),
+    })
 }
 
 /// Worker: list, verify and compare snapshots and observe emulator closure.
@@ -857,9 +884,6 @@ pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
-/// Called after the selected game's records are known. Starts a read-only
-/// history check when the report is missing or belongs to another game or
-/// inventory generation.
 /// The page shows this game now (always, also while a list from before is
 /// on screen and nothing is read): another game's list, and any
 /// confirmation opened on its page, go at once, and the game shown is
@@ -880,6 +904,8 @@ pub(super) fn page_shows(
         panel.report = None;
         panel.report_for = None;
         panel.history_problem = None;
+        // Never the previous game, even if this one cannot be told below.
+        panel.shown = None;
     }
     let dirs = app.saves_states.single_file.dirs();
     let panel = &mut app.saves_states.snapshots;
@@ -893,6 +919,9 @@ pub(super) fn page_shows(
     }
 }
 
+/// Called after the selected game's records are known. Starts a read-only
+/// history check when the report is missing or belongs to another game or
+/// inventory generation.
 pub(super) fn ensure_history(
     app: &mut App,
     game_id: i64,
