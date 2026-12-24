@@ -161,7 +161,7 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
         ),
         Cause::EmulatorMissing => (
             NO_EMULATOR,
-            "EmuWiz found no usable emulator for this game. If you already installed one, choose its program in Emulator Setup; EmuWiz can't tell an uninstalled emulator from one it simply didn't detect.",
+            "EmuWiz found no usable emulator for this game. If you already installed one, choose its program in Emulator Setup; EmuWiz can't tell an uninstalled emulator from one it simply didn't detect. Once an emulator is set up, EmuWiz checks what it needs next, such as BIOS files, and lists it here.",
             Some(ReadinessAction::SetUpEmulator),
         ),
         Cause::EmulatorSetupIncomplete => (
@@ -397,7 +397,7 @@ const FILE_FORM_NOT_STARTABLE: Wording = Wording {
 const ARCADE_NEEDS_ARCHIVE: Wording = Wording {
     cause: Cause::FormatUnsupported,
     title: "RetroArch needs this arcade game as an archive",
-    why: "The game is stored as a folder, which RetroArch's arcade cores cannot load; they need the set as one archive. The file has not moved and nothing is missing.",
+    why: "The game is stored as a folder, which RetroArch's arcade cores cannot load; they need the set as one archive. The file has not moved and nothing is missing. To play it in RetroArch, keep the set as one .zip file; MAME itself can start the folder.",
     fix: None,
 };
 
@@ -411,35 +411,35 @@ const CHANGED_WHILE_PREPARING: Wording = Wording {
 const DOSBOX_SETTINGS: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "This DOS game has no DOSBox settings EmuWiz can use",
-    why: "EmuWiz starts a DOS game only with a dosbox.conf in the game's folder that it can read and that has an [autoexec] section, and found none. Your files are unchanged.",
+    why: "EmuWiz starts a DOS game with the dosbox.conf in the game's own folder, and that file needs an [autoexec] section that says what to run. It found none it can use. Add such a dosbox.conf to the game's folder, then check again. Your files are unchanged.",
     fix: None,
 };
 
 const DOSBOX_VARIANT: Wording = Wording {
     cause: Cause::PlatformUnsupported,
     title: "This DOSBox is not one EmuWiz can start",
-    why: "EmuWiz starts only DOSBox and DOSBox Staging, not other DOSBox versions. Your files are unchanged.",
+    why: "EmuWiz starts only DOSBox and DOSBox Staging, not other versions such as DOSBox-X. Use one of those two for this game. Your files are unchanged.",
     fix: None,
 };
 
 const AMIGA_MACHINE_UNCLEAR: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "EmuWiz can't tell which Amiga model this needs",
-    why: "The Amiberry settings do not say clearly which Amiga model to use for this game, and EmuWiz will not guess. Set the model in Amiberry itself and save the configuration. Your files are unchanged.",
+    why: "The Amiberry settings do not say clearly which Amiga model to use for this game, and EmuWiz will not guess. In Amiberry, choose the Amiga model for this game and save the configuration, then check again. Your files are unchanged.",
     fix: None,
 };
 
 const HATARI_MACHINE: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "Hatari's Atari ST model does not match this game",
-    why: "The machine Hatari is set to is not the one EmuWiz expected for this game, so it stopped. Set the machine in Hatari itself. Your files are unchanged.",
+    why: "The machine Hatari is set to is not the one EmuWiz expected for this game, so it stopped. In Hatari, set the machine to the Atari ST model this game is for and save, then check again. Your files are unchanged.",
     fix: None,
 };
 
 const MAME_SEARCH_PATH: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "MAME's folder for arcade sets is not set",
-    why: "EmuWiz needs MAME's ROM folder to be set clearly before it starts an arcade game. Set it in MAME itself. Your files are unchanged.",
+    why: "EmuWiz needs MAME's ROM folder to be set clearly before it starts an arcade game. In MAME, set the ROM folder (rompath in mame.ini) to the folder that holds your arcade sets, then check again. Your files are unchanged.",
     fix: None,
 };
 
@@ -453,21 +453,21 @@ const FBNEO_COMPATIBILITY: Wording = Wording {
 const VITA_TITLE_NOT_INSTALLED: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "This Vita game is not installed in Vita3K",
-    why: "Vita3K starts installed titles, and this one is not installed there. Install it in Vita3K first. Your files are unchanged.",
+    why: "Vita3K starts installed titles, and this one is not installed there. Open Vita3K and install this game there, then check again. Your files are unchanged.",
     fix: None,
 };
 
 const VITA_LICENSE: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "This Vita game's licence is missing",
-    why: "This title needs a licence that EmuWiz cannot find in your Vita3K setup. Your files are unchanged.",
+    why: "This game needs a licence, and none was found for it. Your files are unchanged.",
     fix: None,
 };
 
 const CEMU_MLC: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "Cemu's data folder is not set",
-    why: "Cemu's own data folder (its MLC folder) is not set, missing, or not a folder, so EmuWiz cannot start a game with it. Set it in Cemu. Your files are unchanged.",
+    why: "Cemu's own data folder (its MLC folder) is not set, missing, or not a folder, so EmuWiz cannot start a game with it. In Cemu, set its MLC folder to an existing folder, then check again. Your files are unchanged.",
     fix: None,
 };
 
