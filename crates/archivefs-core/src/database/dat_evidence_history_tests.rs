@@ -118,7 +118,7 @@ fn upgrading_26_to_27_changes_no_existing_row_and_verifies_nothing() {
     let after = contents(&path);
     for (table, rows) in &before {
         if table == "schema_migrations" {
-            assert_eq!(after[table].len(), rows.len() + 6);
+            assert_eq!(after[table].len(), rows.len() + 7);
             continue;
         }
         assert_eq!(&after[table], rows, "{table} changed");
@@ -210,7 +210,7 @@ fn a_library_taken_to_27_by_another_build_line_is_refused_and_untouched() {
         // read-only open refuses it before looking at its history.
         let error = Database::open_read_only(&path).err().unwrap().to_string();
         assert!(
-            error.contains(expected) || error.contains("is not the required current version 32"),
+            error.contains(expected) || error.contains("is not the required current version 33"),
             "{error}"
         );
         // Nor can a later build migrate past the foreign step.
@@ -415,7 +415,7 @@ fn killing_the_upgrade_at_any_moment_leaves_schema_26_or_a_whole_schema_27() {
         for table in NEW_TABLES {
             assert!(done[table].is_empty());
         }
-        assert_eq!(version(&path), 32);
+        assert_eq!(version(&path), 33);
     }
     eprintln!(
         "upgrade kill test: {at_26} left schema 26, {at_27} reached 27 or 28, {journals} rollback journals"

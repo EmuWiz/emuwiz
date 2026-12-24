@@ -261,7 +261,7 @@ fn an_upgrade_interrupted_before_writing_changes_nothing_and_can_be_repeated() {
         assert!(Database::open_read_only(&library.path).is_err());
         let retried = upgrade_library_database(&library.path);
         assert!(retried.is_ok(), "{stage}: {:?}", retried.err());
-        assert_eq!(user_version(&library.path), 32);
+        assert_eq!(user_version(&library.path), 33);
     }
 }
 
@@ -293,7 +293,7 @@ fn a_failure_inside_the_migration_rolls_back_whole_and_can_be_repeated() {
         .execute_batch("DROP TRIGGER reject_28;")
         .unwrap();
     upgrade_library_database(&library.path).unwrap();
-    assert_eq!(user_version(&library.path), 32);
+    assert_eq!(user_version(&library.path), 33);
     assert_eq!(all_rows(&library.path), before);
 }
 
@@ -316,7 +316,7 @@ fn a_schema_27_build_refuses_an_upgraded_library() {
         .unwrap()
         .to_string();
     assert!(!error.is_empty());
-    assert_eq!(user_version(&library.path), 32);
+    assert_eq!(user_version(&library.path), 33);
 }
 
 /// The documented way back: close EmuWiz and put the backup in place. It
@@ -375,7 +375,7 @@ fn the_in_app_restore_of_the_schema_27_backup_keeps_schema_28_and_empties_favour
     let plan = prepare_database_restore(&library.path, &report.backup_path).unwrap();
     super::restore_database(&plan, "RESTORE DATABASE").unwrap();
 
-    assert_eq!(user_version(&library.path), 32);
+    assert_eq!(user_version(&library.path), 33);
     assert_eq!(all_rows(&library.path), before);
     let restored = Database::open_read_only(&library.path).unwrap();
     let collections = restored.load_game_collections().unwrap();

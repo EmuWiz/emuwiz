@@ -713,7 +713,7 @@ fn downgrade_to_21(connection: &Connection) {
     }
     connection
         .execute_batch(
-            "DROP INDEX IF EXISTS archives_absolute_path; DROP TABLE IF EXISTS installed_games; DROP TABLE IF EXISTS installed_game_hidden; DROP TABLE IF EXISTS scan_run_skip_counts; DROP TABLE IF EXISTS dat_catalogue_set_no_matches; DROP TABLE IF EXISTS dat_catalogue_sets; \
+            "DROP INDEX IF EXISTS archives_title_order; DROP INDEX IF EXISTS archives_absolute_path; DROP TABLE IF EXISTS installed_games; DROP TABLE IF EXISTS installed_game_hidden; DROP TABLE IF EXISTS scan_run_skip_counts; DROP TABLE IF EXISTS dat_catalogue_set_no_matches; DROP TABLE IF EXISTS dat_catalogue_sets; \
              DROP TABLE IF EXISTS game_collection_items; DROP TABLE IF EXISTS game_collections; \
              DROP TABLE IF EXISTS library_dat_identity_history; DROP TABLE IF EXISTS dat_recheck_attempts; \
              DROP TABLE discovery_import_records; DROP TABLE discovery_import_operations; \

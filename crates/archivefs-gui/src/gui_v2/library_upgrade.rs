@@ -333,7 +333,7 @@ mod tests {
 
         click(&context, &mut app, "Upgrade now");
         finish(&context, &mut app);
-        assert_eq!(version(&path), Some(32));
+        assert_eq!(version(&path), Some(33));
         assert!(app.library_reload_wanted);
     }
 

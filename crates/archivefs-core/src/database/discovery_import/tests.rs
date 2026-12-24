@@ -1275,7 +1275,7 @@ fn gate_migration_26_to_27_keeps_discovery_records_and_protections_and_matches_f
     let before = dump(&c);
     assert_eq!(before.len(), 4);
     apply_migrations(&mut c, MIGRATIONS).unwrap();
-    assert_eq!(schema_version(&c).unwrap(), 32);
+    assert_eq!(schema_version(&c).unwrap(), 33);
     assert_eq!(dump(&c), before, "the upgrade changed Discovery evidence");
 
     // Identical to a fresh schema 27 for the gate: digest and history.
