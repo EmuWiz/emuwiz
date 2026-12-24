@@ -94,6 +94,7 @@ fn read_at(file: &mut File, offset: u64, length: u64) -> Option<Vec<u8>> {
 /// file's tail, then the index it points to (ZIP64 included). At most three
 /// small reads, whatever the archive's size - the general ZIP reader took
 /// about fifty seconds on an 8 GB archive on a USB drive.
+#[cfg(test)]
 fn zip_index(path: &Path) -> Option<Vec<(String, u64)>> {
     zip_index_up_to(path, MAX_ZIP_ENTRIES)
 }
