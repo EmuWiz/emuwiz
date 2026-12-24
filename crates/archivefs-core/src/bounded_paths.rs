@@ -248,6 +248,19 @@ pub fn bounded_job_within<T: Send + 'static>(
     };
     let inner = Arc::clone(&gate);
     let key = PathBuf::from(format!("/ emuwiz job / {name}"));
+    // Limits never add up (review): once one job of this check has been
+    // given up, the next ones get the gate's usual wait. Worst case for a
+    // check: one full limit, then the usual wait for each further job.
+    let limit = if gate
+        .jobs_given_up
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .is_empty()
+    {
+        limit
+    } else {
+        limit.min(gate.wait)
+    };
     match gate.run_on(key, false, Some(limit), None, true, move || {
         with_gate(&inner, job)
     }) {
@@ -1382,5 +1395,31 @@ mod tests {
         assert_eq!(answer, Looked::Answered(Storage::NotAnswering));
         assert!(gate.jobs_not_answering().is_empty());
         let _ = release.send(());
+    }
+
+    /// Review: limits never add up. After one job of a check is given up,
+    /// a second one that also never answers is given up within the gate's
+    /// usual wait, not a second full limit.
+    #[test]
+    fn a_second_job_that_never_answers_gets_only_the_usual_wait() {
+        let gate = Arc::new(gate("/net-job-sum-unused", 200));
+        let (release_a, held_a) = channel::<()>();
+        let (release_b, held_b) = channel::<()>();
+        with_gate(&gate, || {
+            let _ = bounded_job_within("JobSumA", Duration::from_millis(800), move || {
+                held_a.recv().is_ok()
+            });
+            let started = Instant::now();
+            let second = bounded_job_within("JobSumB", Duration::from_millis(800), move || {
+                held_b.recv().is_ok()
+            });
+            assert_eq!(second, Looked::NotAnswering);
+            assert!(
+                started.elapsed() < Duration::from_millis(600),
+                "{:?}",
+                started.elapsed()
+            );
+        });
+        let _ = (release_a.send(()), release_b.send(()));
     }
 }
