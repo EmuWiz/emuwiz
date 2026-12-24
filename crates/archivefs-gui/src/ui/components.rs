@@ -2051,7 +2051,7 @@ mod modal_position_tests {
                 .find(&format!("\"{title}\""))
                 .unwrap_or_else(|| panic!("no window titled {title}"));
             let before = &source[..at];
-            let call = before.rsplit("::").nth(0).unwrap_or("");
+            let call = before.rsplit("::").next().unwrap_or("");
             assert!(
                 call.trim_end().ends_with("centered_window("),
                 "{title} is not built with centered_window: {call:?}"
