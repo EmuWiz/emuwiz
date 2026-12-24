@@ -4,6 +4,7 @@
 //! caller that supplies its own immutable snapshots.
 
 use super::media_checks::{self, Checked};
+use super::program_facts;
 use crate::*;
 use archivefs_core::launch::unverified_media::MediaSystemEvidence;
 
@@ -177,6 +178,29 @@ fn xemu_profile_inputs(
         chosen,
         &archivefs_core::launch::decide_xemu(&roots, Default::default()),
     )
+}
+
+/// What a worker works out about xemu for one Xbox game: the one decision
+/// and the settings folders it allows. Reads the disk; never on the window.
+pub(crate) fn xemu_look(
+    roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+    choice_profile: Option<&str>,
+    remembered: Option<&str>,
+    program: Option<&std::path::Path>,
+) -> program_facts::XemuLook {
+    let decision = archivefs_core::launch::decide_xemu(
+        roots,
+        archivefs_core::launch::XemuDecisionInputs {
+            choice_profile,
+            remembered,
+        },
+    );
+    let (inputs, default_profile) = xemu_profile_inputs_for(roots, program, &decision);
+    program_facts::XemuLook {
+        decision,
+        inputs,
+        default_profile,
+    }
 }
 
 /// [`xemu_profile_inputs`] from the one decision (`decide_xemu`): only the
@@ -1901,7 +1925,14 @@ impl ReadinessSources<'_> {
             .readiness
             .emulator_setup_overrides
             .executable(crate::emulator_setup_overrides::OverridableEmulator::Xemu);
-        if let Some(mut roots) = xemu_launch_roots(chosen_xemu, managed_xemu_appimages.clone()) {
+        let is_xbox = matches!(
+            &identity_status,
+            archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity)
+                if identity.platform_id == archivefs_core::launch::XEMU_SUPPORTED_PLATFORM_ID
+        );
+        if let Some(mut roots) =
+            xemu_launch_roots(chosen_xemu, managed_xemu_appimages.clone()).filter(|_| is_xbox)
+        {
             roots.once = self.readiness.xemu_once.clone();
             let remembered_xemu = self
                 .readiness
@@ -1934,19 +1965,69 @@ impl ReadinessSources<'_> {
                 _ => None,
             };
             // ONE decision for every route: Play, the card, ZIP, saves,
-            // Cheat Finder and Mr Wizzy all read this answer.
-            let decision = archivefs_core::launch::decide_xemu(
-                &roots,
-                archivefs_core::launch::XemuDecisionInputs {
-                    choice_profile: choice_profile.as_deref(),
-                    remembered: remembered_xemu,
-                },
-            );
-            let (mut inputs, default_profile) = xemu_profile_inputs_for(
-                &roots,
-                xemu_play_program(chosen_xemu).as_deref(),
-                &decision,
-            );
+            // Cheat Finder and Mr Wizzy all read this answer. Working it out
+            // reads the disk, so it is a worker's job: the card says
+            // "Checking" meanwhile and nothing starts. Only an Xbox game
+            // needs it.
+            let program = xemu_play_program(chosen_xemu);
+            let owned_remembered = remembered_xemu.map(str::to_owned);
+            let subject = {
+                use std::hash::{Hash, Hasher};
+                let hash = |text: String| {
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    text.hash(&mut hasher);
+                    hasher.finish()
+                };
+                program_facts::Subject::now(
+                    program_facts::FactKind::Xemu,
+                    "xemu",
+                    archivefs_core::launch::XEMU_SUPPORTED_PLATFORM_ID,
+                    hash(format!(
+                        "{:?}|{:?}|{:?}|{:?}",
+                        roots.home,
+                        roots.explicit_executables,
+                        roots.candidate_executables,
+                        roots.appimage_directory
+                    )),
+                    hash(format!(
+                        "{choice_profile:?}|{owned_remembered:?}|{:?}|{program:?}",
+                        roots.once
+                    )),
+                )
+            };
+            let worked_out = {
+                let (roots, choice_profile, owned_remembered, program) = (
+                    roots.clone(),
+                    choice_profile.clone(),
+                    owned_remembered.clone(),
+                    program.clone(),
+                );
+                move || {
+                    program_facts::ProgramFacts::Xemu(Box::new(xemu_look(
+                        &roots,
+                        choice_profile.as_deref(),
+                        owned_remembered.as_deref(),
+                        program.as_deref(),
+                    )))
+                }
+            };
+            // Tests ask the worker's question on the spot: they change what is
+            // on disk between two questions.
+            #[cfg(test)]
+            let found = program_facts::Facts::Known(std::sync::Arc::new(worked_out()));
+            #[cfg(not(test))]
+            let found = program_facts::facts(program_facts::shared(), &subject, worked_out);
+            let _ = &subject;
+            let look = match found.known() {
+                Some(program_facts::ProgramFacts::Xemu(look)) => look.clone(),
+                Some(_) => return LaunchReadinessInput::EvidenceNotLoaded,
+                None if found == program_facts::Facts::Checking => {
+                    return LaunchReadinessInput::EvidenceNotLoaded;
+                }
+                None => return not_checked("the xemu installations could not be looked at"),
+            };
+            let decision = look.decision;
+            let (mut inputs, default_profile) = (look.inputs, look.default_profile);
             xemu_default_profile = default_profile;
             // A remembered xemu whose settings folder is gone is never
             // replaced by another one in ordinary Play (Play from a ZIP

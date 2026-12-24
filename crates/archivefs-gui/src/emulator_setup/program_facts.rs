@@ -49,6 +49,8 @@ use crate::launch_readiness_page::held_look::{Held, Looker};
 pub(crate) enum FactKind {
     /// Whether the copy the player chose can be used, and the other copies.
     Copies,
+    /// Which xemu starts for an Xbox game, and the settings it may use.
+    Xemu,
 }
 
 /// What a worker found out about installed programs.
@@ -62,6 +64,17 @@ pub(crate) enum ProgramFacts {
         problem: Option<ChosenCopyProblem>,
         others: Vec<PathBuf>,
     },
+    /// xemu's one decision with the settings folders it allows.
+    Xemu(Box<XemuLook>),
+}
+
+/// What a worker worked out about xemu for one Xbox game: the one decision
+/// (`decide_xemu`) and the settings folders Play may use, all plain values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct XemuLook {
+    pub(crate) decision: archivefs_core::launch::XemuDecision,
+    pub(crate) inputs: Vec<archivefs_core::launch::StandaloneProfileInput>,
+    pub(crate) default_profile: Option<String>,
 }
 
 impl ProgramFacts {
@@ -84,6 +97,18 @@ impl ProgramFacts {
                     ..
                 },
             ) => a == b && x == y,
+            (Self::Xemu(a), Self::Xemu(b)) => {
+                use archivefs_core::launch::XemuDecision as D;
+                match (&a.decision, &b.decision) {
+                    // The same program with the same settings; nothing else
+                    // that turned up meanwhile changes what a start does.
+                    (D::Start { .. }, D::Start { .. }) => a.decision == b.decision,
+                    (D::Ask(_), D::Ask(_)) => true,
+                    (D::CannotStart { reason: x, .. }, D::CannotStart { reason: y, .. }) => x == y,
+                    _ => false,
+                }
+            }
+            _ => false,
         }
     }
 }
