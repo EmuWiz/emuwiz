@@ -301,9 +301,13 @@ pub fn apply(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or("bad file name")?;
-            let path = stores
-                .backups
-                .join(format!("{name}.{}.{}", now(), std::process::id()));
+            // A name never used before: two Applies in one second must not
+            // overwrite each other's backup.
+            let stamp = format!("{name}.{}.{}", now(), std::process::id());
+            let path = (0u32..1000)
+                .map(|n| stores.backups.join(format!("{stamp}.{n}")))
+                .find(|p| fs::symlink_metadata(p).is_err())
+                .ok_or("EmuWiz couldn't make a new backup name, so it changed nothing.")?;
             write_atomic(&path, &without_private)?;
             Some(path)
         }
@@ -335,7 +339,13 @@ pub fn apply(
         at_unix: now(),
     });
     let excess = journal.entries.len().saturating_sub(MAX_JOURNAL_ENTRIES);
-    journal.entries.drain(..excess);
+    // The oldest records leave the journal; their backups go after the
+    // journal was saved, and only files inside EmuWiz's own backup folder.
+    let dropped: Vec<PathBuf> = journal
+        .entries
+        .drain(..excess)
+        .filter_map(|e| e.backup)
+        .collect();
     if let Err(error) = save_journal(&stores.journal, &journal) {
         // Never leave a change that cannot be undone: put the file back.
         match &original {
@@ -347,6 +357,11 @@ pub fn apply(
             }
         }
         return Err(error);
+    }
+    for old in dropped {
+        if old.starts_with(&stores.backups) {
+            let _ = fs::remove_file(old);
+        }
     }
     Ok(ApplyReport {
         written: records.len(),
@@ -363,6 +378,9 @@ pub struct UndoReport {
     /// Keys the person changed after Apply: left exactly as they set them.
     pub kept_as_you_set: Vec<String>,
     pub removed_file: bool,
+    /// The file was no longer there (deleted since): nothing to put back,
+    /// the record is dropped.
+    pub file_missing: bool,
 }
 
 /// Whether this game has an Apply that can be undone.
@@ -386,6 +404,17 @@ pub fn undo(
     require_closed(run_state())?;
     let entry = journal.entries[index].clone();
     let text = current_text(game_ini)?;
+    if text.is_none() {
+        // Deleted since (by the player or DuckStation): nothing to put back.
+        journal.entries.remove(index);
+        save_journal(&stores.journal, &journal)?;
+        return Ok(Some(UndoReport {
+            restored: 0,
+            kept_as_you_set: Vec::new(),
+            removed_file: false,
+            file_missing: true,
+        }));
+    }
     let mut ini = IniText::parse(text.as_deref().unwrap_or_default());
     let mut restored = 0;
     let mut kept = Vec::new();
@@ -418,6 +447,7 @@ pub fn undo(
         restored,
         kept_as_you_set: kept,
         removed_file: remove_file,
+        file_missing: false,
     }))
 }
 
@@ -558,6 +588,46 @@ mod tests {
         for key in ["ResolutionScale", "TextureFilter", "PGXPEnable", "[GPU]"] {
             assert!(!after.contains(key), "{key} left in {after}");
         }
+    }
+
+    #[test]
+    fn undo_of_a_file_the_player_deleted_drops_the_record_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = stores(dir.path());
+        let ini = dir.path().join("SLUS-00123.ini");
+        let p = plan(VisualPreset::Balanced).unwrap();
+        apply(&s, &ini, VisualPreset::Balanced, &p, false, &closed).unwrap();
+        fs::remove_file(&ini).unwrap();
+        let undone = undo(&s, &ini, &closed).unwrap().unwrap();
+        assert!(undone.file_missing && undone.restored == 0);
+        assert!(!can_undo(&s, &ini));
+        assert!(undo(&s, &ini, &closed).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_oldest_record_and_its_backup_go_together_after_32_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = stores(dir.path());
+        let ini = dir.path().join("SLUS-00123.ini");
+        let looks = [VisualPreset::Original, VisualPreset::SmoothHd];
+        let mut first_backup = None;
+        for n in 0..(MAX_JOURNAL_ENTRIES + 3) {
+            let look = looks[n % 2];
+            let p = plan(look).unwrap();
+            let r = apply(&s, &ini, look, &p, true, &closed).unwrap();
+            if n == 0 {
+                // The first Apply made the file: it has no backup.
+                assert!(r.backup.is_none());
+            } else if n == 1 {
+                first_backup = r.backup;
+            }
+        }
+        let journal = load_journal(&s.journal).unwrap();
+        assert_eq!(journal.entries.len(), MAX_JOURNAL_ENTRIES);
+        let first = first_backup.unwrap();
+        assert!(!first.exists(), "backup of a dropped record is removed");
+        let left = fs::read_dir(&s.backups).unwrap().count();
+        assert_eq!(left, MAX_JOURNAL_ENTRIES);
     }
 
     #[test]

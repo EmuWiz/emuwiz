@@ -36,6 +36,10 @@ pub(super) struct DuckSetup {
     /// a Flatpak.
     program: Option<PathBuf>,
     label: String,
+    stores: DuckStationStores,
+    /// Whether an earlier Apply for this disc can be undone, read when the
+    /// panel opened and after each Apply or Undo (never in the redraw).
+    can_undo: bool,
 }
 
 enum Setup {
@@ -54,7 +58,9 @@ pub(super) struct DuckStationStyleState {
     replace_mine: bool,
     preview: Option<Result<Vec<PreviewRow>, String>>,
     message: Option<(StatusTone, String)>,
-    job: Option<Receiver<(StatusTone, String)>>,
+    job: Option<Receiver<(StatusTone, String, bool)>>,
+    preview_job: Option<Receiver<Result<Vec<PreviewRow>, String>>>,
+    can_undo: Option<bool>,
 }
 
 /// PlayStation (the first one) only.
@@ -84,7 +90,10 @@ fn discover(path: &Path) -> Result<DuckSetup, String> {
     let found = installation::play_installation()?;
     let serial = disc_serial(path)?;
     let game_ini = game_ini_path(&found.game_settings_dir(), &serial)?;
+    let stores = stores()?;
     Ok(DuckSetup {
+        can_undo: graphics::can_undo(&stores, &game_ini),
+        stores,
         game_ini,
         serial,
         program: found.program.clone(),
@@ -148,17 +157,12 @@ pub(super) fn show(
         }
         _ => return,
     };
-    let stores = match stores() {
-        Ok(s) => s,
-        Err(e) => {
-            ui.label(format!("EmuWiz's settings folder is unavailable: {e}"));
-            return;
-        }
-    };
+    let stores = setup.stores.clone();
     if let Some(rx) = &state.job {
         match rx.try_recv() {
-            Ok(done) => {
-                state.message = Some(done);
+            Ok((tone, text, can_undo)) => {
+                state.message = Some((tone, text));
+                state.can_undo = Some(can_undo);
                 state.job = None;
                 state.preview = None;
             }
@@ -174,7 +178,7 @@ pub(super) fn show(
         "Saved in {}'s own settings for this disc ({}). Other discs of a set have their own settings.",
         setup.label, setup.serial
     ));
-    let mut changed = state.preview.is_none();
+    let mut changed = false;
     if ui
         .radio(
             state.look.is_none(),
@@ -204,8 +208,33 @@ pub(super) fn show(
         )
         .changed();
     let plan = state.look.and_then(graphics::plan).unwrap_or_default();
-    if changed {
-        state.preview = Some(graphics::preview(&setup.game_ini, &plan));
+    // The file is looked at on a worker thread, once per change, never in the
+    // redraw.
+    if changed || (state.preview.is_none() && state.preview_job.is_none()) {
+        let (tx, rx) = mpsc::channel();
+        let (game_ini, plan, ctx) = (setup.game_ini.clone(), plan.clone(), ui.ctx().clone());
+        std::thread::Builder::new()
+            .name("apollo-duckstation-preview".into())
+            .spawn(move || {
+                let _ = tx.send(graphics::preview(&game_ini, &plan));
+                ctx.request_repaint();
+            })
+            .ok();
+        state.preview = None;
+        state.preview_job = Some(rx);
+    }
+    if let Some(rx) = &state.preview_job {
+        match rx.try_recv() {
+            Ok(rows) => {
+                state.preview = Some(rows);
+                state.preview_job = None;
+            }
+            Err(TryRecvError::Disconnected) => {
+                state.preview = Some(Err("The check did not finish.".into()));
+                state.preview_job = None;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
     }
 
     ui.add_space(4.0);
@@ -249,9 +278,10 @@ pub(super) fn show(
         None => {}
     }
 
-    let blocked = matches!(state.preview, Some(Err(_))) || state.job.is_some();
-    ui.small("Only resolution, texture smoothing and geometry correction for this disc are written. Close DuckStation before applying, then press Play.");
-    let can_undo = graphics::can_undo(&stores, &setup.game_ini);
+    let blocked =
+        matches!(state.preview, Some(Err(_))) || state.job.is_some() || state.preview.is_none();
+    ui.small("Only resolution, texture smoothing and geometry correction for this disc are written. Close DuckStation before applying; the style applies from the next start of the game. Undo belongs to the DuckStation folder used at the time of Apply.");
+    let can_undo = state.can_undo.unwrap_or(setup.can_undo);
     ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(!blocked && !plan.is_empty(), egui::Button::new("Apply"))
@@ -282,7 +312,8 @@ pub(super) fn show(
                         ),
                         Err(e) => (StatusTone::Blocked, format!("Nothing was changed: {e}")),
                     };
-                    let _ = tx.send(outcome);
+                    let can_undo = graphics::can_undo(&stores, &setup.game_ini);
+                    let _ = tx.send((outcome.0, outcome.1, can_undo));
                     ctx.request_repaint();
                 })
                 .ok();
@@ -300,6 +331,10 @@ pub(super) fn show(
                 .spawn(move || {
                     let run = || duckstation_run_state(setup.program.as_deref());
                     let outcome = match graphics::undo(&stores, &setup.game_ini, &run) {
+                        Ok(Some(r)) if r.file_missing => (
+                            StatusTone::Info,
+                            "This disc's settings file is gone, so there was nothing to put back. The record was dropped.".to_string(),
+                        ),
                         Ok(Some(r)) if r.kept_as_you_set.is_empty() => (
                             StatusTone::Success,
                             format!("Undone: {} setting(s) put back.", r.restored),
@@ -315,7 +350,8 @@ pub(super) fn show(
                         Ok(None) => (StatusTone::Info, "Nothing to undo.".to_string()),
                         Err(e) => (StatusTone::Blocked, format!("Undo failed: {e}")),
                     };
-                    let _ = tx.send(outcome);
+                    let can_undo = graphics::can_undo(&stores, &setup.game_ini);
+                    let _ = tx.send((outcome.0, outcome.1, can_undo));
                     ctx.request_repaint();
                 })
                 .ok();
