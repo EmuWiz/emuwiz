@@ -703,12 +703,13 @@ pub(super) fn artwork_note(
     if archivefs_core::dat::rom_organisation::playlist_follow::home_lists_not_answering(home) {
         return None;
     }
+    let roots = es_de::rom_roots_answering(home)?;
     let moves =
         std::collections::BTreeMap::from([(source.to_path_buf(), destination.to_path_buf())]);
     let plan = media::plan(
         &media::media_root(home),
         &es_de::es_de_root(home).join("gamelists"),
-        &es_de::rom_roots(home),
+        &roots,
         &moves,
     );
     artwork_preview_line(&plan)

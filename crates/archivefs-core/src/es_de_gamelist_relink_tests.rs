@@ -439,3 +439,50 @@ fn a_folder_two_systems_read_is_left() {
     );
     assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), GAMELIST);
 }
+
+#[test]
+fn a_rom_folder_on_a_silent_drive_is_not_known_rather_than_waited_on() {
+    use crate::repair::duplicate_storage::StorageMap;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let settings = home.join("ES-DE/settings");
+    std::fs::create_dir_all(&settings).unwrap();
+    let mounted = "/es-de-rom-roots-silent-test";
+    let rom_folder = Path::new(mounted).join("ROMs");
+    std::fs::write(
+        settings.join("es_settings.xml"),
+        format!(
+            "<?xml version=\"1.0\"?>\n<string name=\"ROMDirectory\" value=\"{}\" />\n",
+            rom_folder.display()
+        ),
+    )
+    .unwrap();
+    let gate = std::sync::Arc::new(crate::bounded_paths::PathGate::with(
+        StorageMap::from_mountinfo(&format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+        )),
+        std::time::Duration::from_millis(150),
+        std::time::Duration::from_secs(30),
+    ));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    assert_eq!(gate.ask(&rom_folder, move || held.recv().is_ok()), None);
+
+    let started = std::time::Instant::now();
+    let roots = crate::bounded_paths::with_gate(&gate, || rom_roots_answering(&home));
+    assert_eq!(roots, None, "a silent ROM folder is not known");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+
+    // The home drive answering and the ROM folder on it: known as before.
+    let local = home.join("ROMs");
+    std::fs::write(
+        settings.join("es_settings.xml"),
+        format!(
+            "<?xml version=\"1.0\"?>\n<string name=\"ROMDirectory\" value=\"{}\" />\n",
+            local.display()
+        ),
+    )
+    .unwrap();
+    let roots = crate::bounded_paths::with_gate(&gate, || rom_roots_answering(&home));
+    assert_eq!(roots, Some(rom_roots(&home)));
+    release.send(()).unwrap();
+}

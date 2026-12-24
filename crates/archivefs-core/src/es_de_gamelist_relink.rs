@@ -45,6 +45,26 @@ pub fn rom_roots(home: &Path) -> Vec<PathBuf> {
     roots
 }
 
+/// [`rom_roots`] asked through the storage gate: ES-DE's settings on the
+/// home drive and the ROM folder's own drive. `None` when either does not
+/// answer: the ROM folder is then not known, which is never the same as
+/// having none.
+pub fn rom_roots_answering(home: &Path) -> Option<Vec<PathBuf>> {
+    let asked = home.to_path_buf();
+    let root = crate::look_through_a_gate(home, move || {
+        configured_rom_directory(&es_de_root(&asked)).unwrap_or_else(|| asked.join("ROMs"))
+    })?;
+    let probe = root.clone();
+    let resolved = crate::look_through_a_gate(&root, move || std::fs::canonicalize(&probe).ok())?;
+    let mut roots = vec![root.clone()];
+    if let Some(resolved) = resolved
+        && resolved != root
+    {
+        roots.push(resolved);
+    }
+    Some(roots)
+}
+
 /// What one process looks like to the running check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Seen {

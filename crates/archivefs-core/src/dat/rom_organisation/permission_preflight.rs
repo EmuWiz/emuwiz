@@ -372,13 +372,14 @@ pub fn check(moves: &BTreeMap<PathBuf, PathBuf>, home: Option<&Path>) -> Preflig
     // that drive for ever.
     if let Some(home) = home
         && !super::playlist_follow::home_lists_not_answering(home)
+        && let Some(roots) = crate::es_de_gamelist_relink::rom_roots_answering(home)
     {
         use crate::es_de_gamelist_relink as es_de;
         let root = es_de::es_de_root(home);
         let plan = crate::es_de_media_follow::plan(
             &crate::es_de_media_follow::media_root(home),
             &root.join("gamelists"),
-            &es_de::rom_roots(home),
+            &roots,
             moves,
         );
         for (from, to) in plan.renames {
