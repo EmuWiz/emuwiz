@@ -67,6 +67,9 @@ pub(crate) mod script_for_tests {
 pub(crate) mod disc_zip;
 mod dolphin_profile_guidance;
 mod dolphin_stop;
+// Not used yet: the next steps of dev.10.7 hand its words to Game Details.
+#[allow(dead_code)]
+mod ended_words;
 mod failure_notice;
 mod fbneo;
 mod mame_software;
