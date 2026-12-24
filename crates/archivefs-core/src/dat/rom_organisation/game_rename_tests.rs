@@ -6339,6 +6339,35 @@ fn gate_with_silent(mounted: &str) -> std::sync::Arc<crate::bounded_paths::PathG
     ))
 }
 
+/// The next check once `mounted` answers again. A gate gives up for good on a
+/// drive whose look it gave up (bounded_paths: its time is spent), so, as in
+/// the app, the next check is a new gate. It is made once the released look
+/// has returned (waited for, with a deadline), and with the app's own wait.
+fn gate_once_answering(
+    mounted: &str,
+    place: &Path,
+) -> std::sync::Arc<crate::bounded_paths::PathGate> {
+    use crate::repair::duplicate_storage::StorageMap;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let gate = std::sync::Arc::new(crate::bounded_paths::PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(30),
+        ));
+        if gate.ask(place, || ()).is_some() {
+            return gate;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the released look never returned"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn with_es_de_silent_the_lists_wait_untouched_and_follow_once_the_drive_answers() {
     use super::playlist_follow::{
@@ -6379,9 +6408,18 @@ fn with_es_de_silent_the_lists_wait_untouched_and_follow_once_the_drive_answers(
     );
     assert_eq!(pending_follow_count(&lib.journal()), 1, "left for later");
 
-    // The drive answers: the catch-up follows from where the files are.
+    // The drive answers. The check that gave it up never asks it again, so
+    // its catch-up leaves the list and the mark as they are: nothing dropped.
     release.send(()).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
+    assert_eq!(
+        listed(&list),
+        [lib.game.to_string_lossy()],
+        "list untouched"
+    );
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "still noted");
+    // The next check follows from where the files are.
+    let gate = gate_once_answering(mounted, &rom_folder);
     crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
     assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
     assert_eq!(pending_follow_count(&lib.journal()), 0);
@@ -6433,9 +6471,9 @@ fn an_undo_while_es_de_is_silent_never_leaves_a_list_naming_the_new_file() {
         finish_follows(Some(&home), &lib.journal(), Some(std::slice::from_ref(&id)))
     });
     assert_eq!(listed(&list), [lib.game.to_string_lossy()]);
-    // The drive answers: the catch-up leaves the list at the old name.
+    // The drive answers (the next check): the list stays at the old name.
     release.send(()).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let gate = gate_once_answering(mounted, &Path::new(mounted).join("ROMs"));
     crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
     assert_eq!(
         listed(&list),
@@ -6468,9 +6506,10 @@ fn an_unmarked_apply_and_undo_with_es_de_silent_are_marked_and_put_right_later()
         );
         release
     };
+    // The drive answers again: the next check is a new gate.
     let answer_again = |release: std::sync::mpsc::Sender<()>| {
         release.send(()).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        gate_once_answering(mounted, &Path::new(mounted).join("ROMs"))
     };
 
     // Apply, never marked beforehand.
@@ -6506,7 +6545,7 @@ fn an_unmarked_apply_and_undo_with_es_de_silent_are_marked_and_put_right_later()
         "marked by the follow"
     );
     assert_eq!(listed(&list), [lib.game.to_string_lossy()]);
-    answer_again(release);
+    let gate = answer_again(release);
     crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
     assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
     assert_eq!(pending_follow_count(&lib.journal()), 0);
@@ -6535,7 +6574,7 @@ fn an_unmarked_apply_and_undo_with_es_de_silent_are_marked_and_put_right_later()
     assert_eq!(said.as_deref(), Some(HOME_LISTS_WAIT_UNDO));
     assert_eq!(pending_follow_count(&lib.journal()), 1);
     assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
-    answer_again(release);
+    let gate = answer_again(release);
     crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
     assert_eq!(listed(&list), [lib.game.to_string_lossy()], "put back");
     assert_eq!(pending_follow_count(&lib.journal()), 0);
@@ -6672,7 +6711,7 @@ fn a_silent_drive_holds_back_only_its_own_rename_in_the_catch_up() {
     release_read.send(()).unwrap();
 
     // The drive answers: the far list entry follows and its mark goes.
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    gate_once_answering(&mounted.to_string_lossy(), &mounted);
     let plain = std::sync::Arc::new(crate::bounded_paths::PathGate::new());
     crate::bounded_paths::with_gate(&plain, || finish_follows(Some(&home), &lib.journal(), None));
     assert_eq!(

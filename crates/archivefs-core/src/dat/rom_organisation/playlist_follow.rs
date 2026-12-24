@@ -2362,7 +2362,12 @@ mod list_backup_tests {
         assert_eq!(pending_follow_count(&journal), 1);
         release_tx.send(()).unwrap();
         holder.join().unwrap();
-        assert!(follow_turn_within(&journal, short).is_some(), "free again");
+        // FOLLOWING is shared with every other test in this process, any of
+        // which may be following right now: free again, within a long limit.
+        assert!(
+            follow_turn_within(&journal, std::time::Duration::from_secs(30)).is_some(),
+            "free again"
+        );
     }
 
     /// A follow in another process holds the turn: this one waits, then gives
