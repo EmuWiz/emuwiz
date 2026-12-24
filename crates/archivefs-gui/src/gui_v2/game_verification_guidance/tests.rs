@@ -1224,7 +1224,7 @@ fn a_known_bad_dump_shows_the_evidence_and_never_asks_for_another_check() {
     );
     assert_eq!(
         result.explanation,
-        archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE
+        archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_ANY_SENTENCE
     );
     assert_eq!(result.action, Action::Review);
     assert_eq!(
