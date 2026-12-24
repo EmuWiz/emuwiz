@@ -352,6 +352,125 @@ const AMIGA_IPF_PLUGIN: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+const PROGRAM_NOT_FOUND: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "The emulator's program is missing or not chosen",
+    why: "EmuWiz found no program of this emulator that it can start. In Emulator Setup, choose the program, or install the emulator. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
+const PROGRAM_NOT_CHOSEN: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "More than one program could start this game",
+    why: "EmuWiz found more than one program of this emulator and will not pick one for you. In Emulator Setup, choose the one you want. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
+const HATARI_TOS: Wording = Wording {
+    cause: Cause::FirmwareMissing,
+    title: "Hatari needs an Atari ST TOS image",
+    why: "Hatari starts from a TOS image, the Atari ST's own startup software, and EmuWiz found none it can read. Add your own legally obtained file in BIOS Setup, then check again. Your game file is unchanged.",
+    fix: Some(ReadinessAction::CheckFirmware),
+};
+
+const GAME_FILE_NOT_THERE: Wording = Wording {
+    cause: Cause::GameFileUnavailable,
+    title: "The game file can't be found",
+    why: "The library remembers this game, but its file or drive can't be reached right now. It may have moved, or its drive may be disconnected.",
+    fix: Some(ReadinessAction::CheckGamesFolder),
+};
+
+const IDENTITY_NOT_CONFIRMED: Wording = Wording {
+    cause: Cause::IdentityNotConfirmed,
+    title: "This exact game isn't confirmed yet",
+    why: "This emulator needs to know exactly which game the file is, and EmuWiz does not have that confirmed. Review identity shows what EmuWiz knows. Your game file is unchanged.",
+    fix: Some(ReadinessAction::ReviewIdentity),
+};
+
+const FILE_FORM_NOT_STARTABLE: Wording = Wording {
+    cause: Cause::FormatUnsupported,
+    title: "EmuWiz can't start this game as it is stored",
+    why: "The file or folder was found, but not in a form this emulator is started with here. Nothing is wrong with your files, and nothing was changed. The technical details say what was expected.",
+    fix: Some(ReadinessAction::ReviewProblem),
+};
+
+const ARCADE_NEEDS_ARCHIVE: Wording = Wording {
+    cause: Cause::FormatUnsupported,
+    title: "RetroArch needs this arcade game as an archive",
+    why: "The game is stored as a folder, which RetroArch's arcade cores cannot load; they need the set as one archive. The file has not moved and nothing is missing.",
+    fix: None,
+};
+
+const CHANGED_WHILE_PREPARING: Wording = Wording {
+    cause: Cause::InspectionIncomplete,
+    title: "The game or the emulator changed while EmuWiz prepared it",
+    why: "Something EmuWiz had checked was different when it was about to start, so it stopped. Nothing was started and nothing was changed. Check again.",
+    fix: Some(ReadinessAction::RecheckReadiness),
+};
+
+const DOSBOX_SETTINGS: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "This DOS game has no DOSBox settings EmuWiz can use",
+    why: "EmuWiz starts a DOS game only with a dosbox.conf in the game's folder that it can read and that has an [autoexec] section, and found none. Your files are unchanged.",
+    fix: None,
+};
+
+const DOSBOX_VARIANT: Wording = Wording {
+    cause: Cause::PlatformUnsupported,
+    title: "This DOSBox is not one EmuWiz can start",
+    why: "EmuWiz starts only DOSBox and DOSBox Staging, not other DOSBox versions. Your files are unchanged.",
+    fix: None,
+};
+
+const AMIGA_MACHINE_UNCLEAR: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "EmuWiz can't tell which Amiga model this needs",
+    why: "The Amiberry settings do not say clearly which Amiga model to use for this game, and EmuWiz will not guess. Set the model in Amiberry itself and save the configuration. Your files are unchanged.",
+    fix: None,
+};
+
+const HATARI_MACHINE: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "Hatari's Atari ST model does not match this game",
+    why: "The machine Hatari is set to is not the one EmuWiz expected for this game, so it stopped. Set the machine in Hatari itself. Your files are unchanged.",
+    fix: None,
+};
+
+const MAME_SEARCH_PATH: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "MAME's folder for arcade sets is not set",
+    why: "EmuWiz needs MAME's ROM folder to be set clearly before it starts an arcade game. Set it in MAME itself. Your files are unchanged.",
+    fix: None,
+};
+
+const FBNEO_COMPATIBILITY: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "EmuWiz has no trustworthy compatibility information for this game",
+    why: "EmuWiz has no information it can trust about whether this FBNeo can run this game, so it will not start it. Your files are unchanged.",
+    fix: None,
+};
+
+const VITA_TITLE_NOT_INSTALLED: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "This Vita game is not installed in Vita3K",
+    why: "Vita3K starts installed titles, and this one is not installed there. Install it in Vita3K first. Your files are unchanged.",
+    fix: None,
+};
+
+const VITA_LICENSE: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "This Vita game's licence is missing",
+    why: "This title needs a licence that EmuWiz cannot find in your Vita3K setup. Your files are unchanged.",
+    fix: None,
+};
+
+const CEMU_MLC: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "Cemu's data folder is not set",
+    why: "Cemu's own data folder (its MLC folder) is not set, missing, or not a folder, so EmuWiz cannot start a game with it. Set it in Cemu. Your files are unchanged.",
+    fix: None,
+};
+
 const SATELLAVIEW_BIOS: Wording = Wording {
     cause: Cause::FirmwareMissing,
     title: "Your Satellaview BIOS is missing",
@@ -415,6 +534,42 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
         // preparation, which saving emulator settings cannot fix.
         FsUaeProfileRequired | AmiberryProfileRequired => AMIGA_SETTINGS,
         RetroArchZippedSaveLocationUnsafe => ZIPPED_SAVES,
+        // The emulators that had no words of their own (each by its full name,
+        // never by a part of it: a part is how they were lost before).
+        MameEmulatorUnavailable | FbneoEmulatorUnavailable | HatariEmulatorUnavailable => {
+            PROGRAM_NOT_FOUND
+        }
+        HatariBindingAmbiguous => PROGRAM_NOT_CHOSEN,
+        HatariTosMissing | HatariTosUnavailable => HATARI_TOS,
+        HatariIpfBackendUnavailable => AMIGA_IPF_PLUGIN,
+        FbneoIdentityUnavailable => ARCADE_NEEDS_REVIEW,
+        FbneoIdentityAmbiguous => ARCADE_NOT_VERIFIED,
+        FbneoSetIncomplete => ARCADE_SET_INCOMPLETE,
+        FbneoContentUnavailable => GAME_FILE_NOT_THERE,
+        FlycastProductCodeMissing | MelonDsGameKeyMissing | SameBoyIdentityConflict => {
+            IDENTITY_NOT_CONFIRMED
+        }
+        AmiberryMediaNotConfigured => AMIBERRY_OWN_REASON,
+        ScummVmContentUnsupported
+        | Vita3kContentUnsupported
+        | DosBoxContentUnsupported
+        | CemuLayoutInvalid
+        | CemuNotABaseTitle
+        | SameBoyRomHeaderInvalid
+        | MameLaunchArrangementUnsupported => FILE_FORM_NOT_STARTABLE,
+        RetroArchArcadeSetNeedsArchive => ARCADE_NEEDS_ARCHIVE,
+        CemuDriftBeforeSpawn | SameBoyDriftBeforeSpawn => CHANGED_WHILE_PREPARING,
+        // No place in EmuWiz puts these right, so no button is offered: the
+        // sentence says what is missing.
+        DosBoxConfigMissing | DosBoxConfigMalformed | DosBoxConfigNoAutoexec => DOSBOX_SETTINGS,
+        DosBoxVariantUnsupported => DOSBOX_VARIANT,
+        AmiberryMachineAmbiguous => AMIGA_MACHINE_UNCLEAR,
+        HatariMachineMismatch => HATARI_MACHINE,
+        MameSearchPathUnconfigured => MAME_SEARCH_PATH,
+        FbneoCompatibilityUnavailable => FBNEO_COMPATIBILITY,
+        Vita3kInstalledTitleMissing => VITA_TITLE_NOT_INSTALLED,
+        Vita3kLicenseUnavailable => VITA_LICENSE,
+        CemuMlcUnavailable => CEMU_MLC,
         _ => return None,
     })
 }
