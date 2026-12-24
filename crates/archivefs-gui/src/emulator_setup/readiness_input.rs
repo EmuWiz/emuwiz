@@ -196,29 +196,40 @@ fn xemu_card_words(reason: &str) -> String {
 /// Directly before a start, on the worker that starts: the xemu decided from
 /// what is stored NOW must still be the one the card was drawn for. If the
 /// choice, the older setting, the remembered setup or the xemus installed
-/// have changed since, nothing is started and the reason is said.
-#[cfg(not(test))]
-pub(crate) fn xemu_still_decided(
+/// have changed since, nothing is started and the reason is said. A start the
+/// player asked for once ("Play once", "Use once") is its own decision and is
+/// not checked against what is stored; it also never changes it.
+///
+/// # Errors
+/// The reason nothing is started.
+pub(crate) fn xemu_still_decided_with(
     request: &archivefs_core::launch::XemuLaunchRequest,
-    _roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+    base: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+    remembered: Option<&str>,
+    saved: Result<&[archivefs_core::launch::launch_choice::LaunchPreference], &str>,
+    once_by_player: bool,
 ) -> Result<(), String> {
-    let inputs = super::play_copy::XemuPlayInputs::load();
-    let choices = crate::launch_readiness_page::launch_choice::LaunchChoiceState::load_default();
-    if let Err(why) = choices.inputs().preferences {
+    if once_by_player {
+        return Ok(());
+    }
+    if let Err(why) = saved {
         return Err(format!(
             "EmuWiz could not read your saved emulator choices ({why}), so it will not guess \
              which xemu to start. Nothing was started"
         ));
     }
-    let own = xemu_choice_for(choices.inputs(), Some(&request.expected_game_key));
-    let Some(base) = inputs.roots() else {
-        return Err("EmuWiz could not work out where xemu keeps its settings".into());
-    };
+    let own = xemu_choice_for(
+        archivefs_core::launch::launch_choice::LaunchChoiceInputs {
+            once: None,
+            preferences: saved,
+        },
+        Some(&request.expected_game_key),
+    );
     match archivefs_core::launch::decide_xemu(
-        &base,
+        base,
         archivefs_core::launch::XemuDecisionInputs {
             choice_profile: own.as_deref(),
-            remembered: inputs.remembered.as_deref(),
+            remembered,
         },
     ) {
         archivefs_core::launch::XemuDecision::Start {
@@ -234,10 +245,30 @@ pub(crate) fn xemu_still_decided(
         }
         _ => Err(
             "Your xemu choice or the xemus installed changed while the game was \
-                  being started. Nothing was started; press Play again"
+             being started. Nothing was started; press Play again"
                 .into(),
         ),
     }
+}
+
+/// [`xemu_still_decided_with`] on what is stored on this computer now.
+#[cfg(not(test))]
+pub(crate) fn xemu_still_decided(
+    request: &archivefs_core::launch::XemuLaunchRequest,
+    once_by_player: bool,
+) -> Result<(), String> {
+    let inputs = super::play_copy::XemuPlayInputs::load();
+    let choices = crate::launch_readiness_page::launch_choice::LaunchChoiceState::load_default();
+    let Some(base) = inputs.roots() else {
+        return Err("EmuWiz could not work out where xemu keeps its settings".into());
+    };
+    xemu_still_decided_with(
+        request,
+        &base,
+        inputs.remembered.as_deref(),
+        choices.inputs().preferences,
+        once_by_player,
+    )
 }
 
 /// What a worker works out about xemu for one Xbox game: the one decision,
@@ -248,7 +279,6 @@ pub(crate) fn xemu_look(
     roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
     choice_profile: Option<&str>,
     remembered: Option<&str>,
-    _program: Option<&std::path::Path>,
 ) -> program_facts::XemuLook {
     fn inputs_of<'a>(
         choice_profile: Option<&'a str>,
@@ -2052,18 +2082,9 @@ impl ReadinessSources<'_> {
                 // A one-time choice for this start is not held back by it, and
                 // the older program setting or a saved choice stands above it.
                 .filter(|_| roots.once.is_none());
-            let remembered_holds = remembered_xemu.filter(|_| {
+            let remembered_holds_unless_chosen = remembered_xemu.filter(|_| {
                 chosen_xemu.is_none()
                     && archivefs_core::emulator_install_choice::get("xemu").is_none()
-                    // A valid choice for this game or system is not held back
-                    // by a remembered folder that is gone.
-                    && self.readiness.launch_choices.inputs().preferences.is_ok_and(|all| {
-                        !all.iter().any(|one| {
-                            one.platform_id
-                                == archivefs_core::launch::XEMU_SUPPORTED_PLATFORM_ID
-                                && one.option_id.starts_with("standalone/xemu/")
-                        })
-                    })
             });
             // The emulator choice for this game or its system, when it names
             // an xemu setup.
@@ -2082,6 +2103,11 @@ impl ReadinessSources<'_> {
                 }
                 _ => None,
             };
+            // A valid choice for THIS game (or its system) is not held back by
+            // a remembered folder that is gone; a choice for another game
+            // changes nothing here.
+            let remembered_holds =
+                remembered_holds_unless_chosen.filter(|_| choice_profile.is_none());
             // ONE decision for every route: Play, the card, ZIP, saves,
             // Cheat Finder and Mr Wizzy all read this answer. Working it out
             // reads the disk, so it is a worker's job: the card says
@@ -2114,18 +2140,16 @@ impl ReadinessSources<'_> {
                 )
             };
             let worked_out = {
-                let (roots, choice_profile, owned_remembered, program) = (
+                let (roots, choice_profile, owned_remembered) = (
                     roots.clone(),
                     choice_profile.clone(),
                     owned_remembered.clone(),
-                    program.clone(),
                 );
                 move || {
                     program_facts::ProgramFacts::Xemu(Box::new(xemu_look(
                         &roots,
                         choice_profile.as_deref(),
                         owned_remembered.as_deref(),
-                        program.as_deref(),
                     )))
                 }
             };
@@ -2438,12 +2462,28 @@ impl ReadinessSources<'_> {
         // command planner checks it at preflight.
         // Worked out by the worker with the decision (only for an Xbox game):
         // never discovered here while the window is drawn.
+        // "Use once" on the Launch page keeps its choice in the launch
+        // choices, not in `xemu_once`: it is just as much the player's own
+        // one-time decision for this start.
+        let once_for_this_game = matches!(
+            &identity_status,
+            archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity)
+                if archivefs_core::launch::launch_choice::effective_choice(
+                    &identity.platform_id,
+                    Some(&identity.game_key),
+                    self.readiness.launch_choices.inputs(),
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|(source, _)| source
+                    == archivefs_core::launch::launch_choice::LaunchChoiceSource::Once)
+        );
         let xemu_context = xemu_decided.take().map(|(roots, discovery, alternatives)| {
             launch_readiness_page::XemuLaunchContext {
                 discovery,
                 roots,
                 alternatives,
-                once_by_player: self.readiness.xemu_once.is_some(),
+                once_by_player: self.readiness.xemu_once.is_some() || once_for_this_game,
                 verified_xbox_title_id: verified_facts.iter().find_map(|fact| match fact {
                     archivefs_core::launch::VerifiedIdentityFact::XboxTitleId(id) => {
                         Some(id.clone())

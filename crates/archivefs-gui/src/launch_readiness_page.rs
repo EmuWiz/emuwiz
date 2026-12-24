@@ -2974,9 +2974,8 @@ impl StandaloneLaunchRequest {
                 // must still decide the xemu this card was drawn for. A
                 // one-time xemu the player pressed is its own decision.
                 #[cfg(not(test))]
-                if !by_player {
-                    crate::emulator_setup::readiness_input::xemu_still_decided(&r, &roots)?;
-                }
+                crate::emulator_setup::readiness_input::xemu_still_decided(&r, by_player)?;
+                #[cfg(test)]
                 let _ = by_player;
                 preflight_and_launch_xemu(&r, &roots)
                     .map(StandaloneProcess::Xemu)

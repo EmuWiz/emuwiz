@@ -886,3 +886,175 @@ fn a_second_xemu_can_be_chosen_for_one_game_while_the_first_works() {
         format!("{:?}", archivefs_core::emulator_install_choice::get("xemu"))
     );
 }
+
+/// What the worker checks directly before a start, built from the real card:
+/// the request, the base roots, the remembered setup and whether the player
+/// asked for this start once.
+struct BeforeStart {
+    request: archivefs_core::launch::XemuLaunchRequest,
+    base: XemuProfileDiscoveryRoots,
+    once_by_player: bool,
+}
+
+impl BeforeStart {
+    fn of(fixture: &Fixture) -> Self {
+        let input = fixture.input_when_answered();
+        let once_by_player = match &input {
+            launch_readiness_page::LaunchReadinessInput::Plan { xemu, .. } => {
+                xemu.as_ref().expect("xemu context").once_by_player
+            }
+            _ => panic!("a plan"),
+        };
+        let GamerPlayAction::Launch(request) = gamer_play_action(&input) else {
+            panic!("the card starts");
+        };
+        let TypedLaunchRequest::Standalone(StandaloneLaunchRequest::Xemu(request, ..)) = *request
+        else {
+            panic!("an xemu request");
+        };
+        Self {
+            request,
+            base: XEMU_TEST_ROOTS
+                .with(|cell| cell.borrow().clone())
+                .expect("roots"),
+            once_by_player,
+        }
+    }
+
+    fn check(
+        &self,
+        saved: Result<&[archivefs_core::launch::launch_choice::LaunchPreference], &str>,
+        once_by_player: bool,
+    ) -> Result<(), String> {
+        xemu_still_decided_with(&self.request, &self.base, None, saved, once_by_player)
+    }
+}
+
+/// B1/B2: the Launch page's "Use once" (kept in the launch choices) starts
+/// the other xemu, is not refused by the check before the start, and leaves
+/// the saved choice byte for byte as it was; the next Play takes the saved
+/// one again.
+#[test]
+fn use_once_is_allowed_before_the_start_and_changes_nothing_saved() {
+    use archivefs_core::emulator_install_choice::Choice;
+    use archivefs_core::launch::launch_choice::LaunchOnceChoice;
+    let mut fixture = Fixture::new();
+    let kvm = fixture.home.join("Applications/xemu-kvm");
+    std::fs::remove_file(fixture.home.join(".local/bin/xemu")).unwrap();
+    let (flatpak_profile, launcher) = fixture.add_flatpak();
+    set_in_memory_for_test("xemu", Some(Choice::Path { path: kvm.clone() }));
+    let native = fixture.native_profile();
+    fixture.save_system_choice(&native);
+    let saved = format!("{:?}", fixture.readiness.launch_choices.preferences);
+    let first = BeforeStart::of(&fixture);
+    assert_eq!(first.request.expected_executable, kvm);
+    assert!(!first.once_by_player);
+    first
+        .check(fixture.readiness.launch_choices.inputs().preferences, false)
+        .expect("unchanged");
+    fixture.readiness.launch_choices.once = Some(LaunchOnceChoice {
+        platform_id: first.request.expected_platform_id.clone(),
+        game_key: first.request.expected_game_key.clone(),
+        option_id: format!("standalone/xemu/{flatpak_profile}"),
+    });
+    let once = BeforeStart::of(&fixture);
+    assert_eq!(once.request.expected_executable, launcher);
+    assert!(once.once_by_player, "Use once is the player's own decision");
+    // Without that, the check is exactly what refused every Use once.
+    assert!(
+        once.check(fixture.readiness.launch_choices.inputs().preferences, false)
+            .is_err()
+    );
+    once.check(
+        fixture.readiness.launch_choices.inputs().preferences,
+        once.once_by_player,
+    )
+    .expect("allowed");
+    assert_eq!(
+        saved,
+        format!("{:?}", fixture.readiness.launch_choices.preferences)
+    );
+    fixture.readiness.launch_choices.once = None;
+    assert_eq!(fixture.started_program().as_deref(), Some(kvm.as_path()));
+}
+
+/// B2: Play once with a one-time xemu is allowed; unchanged is allowed; a
+/// choice that changed between the card and the start holds with a reason;
+/// unreadable choices hold, but not for Use once.
+#[test]
+fn the_check_before_the_start_holds_a_changed_choice_and_allows_the_rest() {
+    let mut fixture = Fixture::new();
+    let kvm = fixture.home.join("Applications/xemu-kvm");
+    set_in_memory_for_test(
+        "xemu",
+        Some(archivefs_core::emulator_install_choice::Choice::Path { path: kvm }),
+    );
+    let native = fixture.native_profile();
+    fixture.save_system_choice(&native);
+    let drawn = BeforeStart::of(&fixture);
+    let saved = fixture.readiness.launch_choices.preferences.clone();
+    drawn
+        .check(saved.as_deref().map_err(String::as_str), false)
+        .expect("unchanged");
+    // The saved choice changed between the card and the start.
+    let other = vec![
+        archivefs_core::launch::launch_choice::LaunchPreference::system(
+            "Xbox",
+            "standalone/xemu/xemu:/somewhere/else",
+        ),
+    ];
+    let why = drawn.check(Ok(&other), false).expect_err("held");
+    assert!(why.contains("Nothing was started"), "{why}");
+    // Unreadable choices hold; Use once or Play once are allowed.
+    let why = drawn.check(Err("bad"), false).expect_err("held");
+    assert!(why.contains("Nothing was started"), "{why}");
+    drawn.check(Err("bad"), true).expect("Use once");
+    // Play once: allowed, and the card says it is the player's own.
+    fixture.readiness.xemu_once = Some(XemuOnce::Program(fixture.home.join(".local/bin/xemu")));
+    assert!(BeforeStart::of(&fixture).once_by_player);
+}
+
+/// S1: a saved xemu choice for ANOTHER game does not change the card of this
+/// game that has a remembered folder which is gone.
+#[test]
+fn a_choice_for_another_game_does_not_change_this_games_card() {
+    let mut fixture = Fixture::new();
+    set_in_memory_for_test("xemu", None);
+    let remembered = fixture.native_profile();
+    fixture.readiness.remembered_emulator_profiles =
+        vec![archivefs_core::patch_manager::RememberedEmulatorProfile {
+            adapter: "xemu".into(),
+            profile_id: remembered,
+            root: fixture.home.join(".local/share/xemu/xemu"),
+        }];
+    std::fs::remove_dir_all(fixture.home.join(".local/share/xemu/xemu")).unwrap();
+    let alone = fixture.held_words();
+    fixture.readiness.launch_choices.preferences = Ok(vec![
+        archivefs_core::launch::launch_choice::LaunchPreference::game(
+            "Xbox",
+            "SOME-OTHER-GAME",
+            "standalone/xemu/xemu:/elsewhere",
+        ),
+    ]);
+    assert_eq!(fixture.held_words(), alone);
+}
+
+/// With three xemus and nothing chosen the card never picks one itself: it
+/// asks, and the one-time offer only appears when it names exactly one.
+#[test]
+fn with_three_xemus_the_card_never_picks_one_to_play_once() {
+    set_in_memory_for_test("xemu", None);
+    let fixture = Fixture::new();
+    fixture.add_flatpak();
+    let (input, held) = the_card(&fixture);
+    let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = &input else {
+        panic!("a plan");
+    };
+    assert!(
+        crate::gui_v2::launch_readiness_summary::xemu_once_offer(plan).is_none(),
+        "no bare Play once on 'the first that can start'"
+    );
+    let held = held.expect("held");
+    assert!(held.play_once.is_none(), "{held:?}");
+    assert!(!held.fixes.is_empty(), "Choose another leads on: {held:?}");
+}
