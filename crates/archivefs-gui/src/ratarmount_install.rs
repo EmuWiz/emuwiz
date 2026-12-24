@@ -28,7 +28,7 @@ pub(crate) enum Outcome {
 enum Stage {
     Idle,
     Looking(Receiver<Result<tool::Offer, String>>),
-    Asking(tool::Offer),
+    Asking(Box<tool::Offer>),
     Installing(Receiver<Outcome>),
     Removing(Receiver<Outcome>),
     Told(Outcome),
@@ -219,7 +219,7 @@ impl Flow {
     pub(crate) fn show(&mut self, context: &egui::Context) {
         match &self.stage {
             Stage::Looking(receiver) => match receiver.try_recv() {
-                Ok(Ok(offer)) => self.stage = Stage::Asking(offer),
+                Ok(Ok(offer)) => self.stage = Stage::Asking(Box::new(offer)),
                 Ok(Err(why)) => {
                     self.stage = Stage::Told(Outcome::Failed(format!(
                         "EmuWiz could not find a Ratarmount it can install safely: {why}. Nothing was downloaded."
