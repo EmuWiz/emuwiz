@@ -4999,3 +4999,70 @@ fn an_unfinished_undo_keeps_its_old_names_until_it_finishes() {
     assert!(names_an_undo_needs(&journal()).is_empty());
     assert!(!is_unfinished_rename(&journal()));
 }
+
+/// Reviewer C on the reserved names: a game an Undo HELD back keeps its old
+/// name reserved (compared without regard to case) against other games; when
+/// the person renames it back by hand, as EmuWiz advises, the reservation
+/// ends by itself (B2.1); an export's links never reserve the real game's
+/// name (B2.2); and is_unfinished_rename keeps its old meaning.
+#[test]
+fn a_held_games_old_name_is_reserved_until_it_is_renamed_back_by_hand() {
+    use super::game_rename::TEST_LIVE_LOCATIONS;
+    use crate::dat::rename_apply::model::TransactionOperation;
+    let (lib, games, previews) = three_games();
+    let refs: Vec<_> = previews.iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let id = apply_game_rename_batch(
+        &refs,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &none(),
+    )
+    .unwrap()
+    .transaction
+    .transaction_id;
+    // RetroArch has B open: the Undo holds B back, A and C go back.
+    TEST_LIVE_LOCATIONS.with(|l| {
+        *l.borrow_mut() = RetroArchSaveLocations {
+            retroarch_running: true,
+            retroarch_open: vec![games[1].1.clone()],
+            ..Default::default()
+        }
+    });
+    let _ = undo_rename_by_id(&lib.journal(), &id, &no_cancel());
+    TEST_LIVE_LOCATIONS.with(|l| *l.borrow_mut() = RetroArchSaveLocations::default());
+    assert!(games[0].0.exists() && games[2].0.exists() && games[1].1.exists());
+    let journal_file = crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap();
+    let journal = || crate::dat::rename_apply::read_journal(&journal_file).unwrap();
+    assert_eq!(journal().state, TransactionState::Applied);
+    assert_eq!(
+        names_an_undo_needs(&journal()),
+        vec![(games[1].0.clone(), games[1].1.clone())]
+    );
+    assert!(!is_unfinished_rename(&journal()));
+
+    // Another game may not take "b.nes" (B.nes on a drive that ignores case).
+    let c_as_b = preview_game_rename(&lib.db, &games[2].0, "b", 1, &none()).unwrap();
+    let why = refuse_if_unfinished_rename(&c_as_b, &lib.journal()).unwrap_err();
+    assert!(why.contains("B.nes is the old name"), "{why}");
+    assert!(games[2].0.exists());
+
+    // An export's links share History; their source is the real game.
+    let mut export = journal();
+    for entry in &mut export.entries {
+        entry.operation = TransactionOperation::CreateSymlink {
+            expected_target: entry.source_path.clone(),
+            destination_root: lib.root.clone(),
+        };
+    }
+    assert!(names_an_undo_needs(&export).is_empty());
+
+    // B renamed back by hand: allowed, and the reservation is over.
+    let back = preview_game_rename(&lib.db, &games[1].1, "B", 1, &none()).unwrap();
+    refuse_if_unfinished_rename(&back, &lib.journal()).unwrap();
+    apply_game_rename(&back, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    assert!(games[1].0.exists());
+    assert!(names_an_undo_needs(&journal()).is_empty());
+}

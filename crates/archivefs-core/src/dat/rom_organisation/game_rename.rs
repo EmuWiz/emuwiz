@@ -2649,28 +2649,58 @@ pub fn earlier_paths_from_history(journal_dir: &Path, path: &Path) -> Result<Vec
 /// one of its saves not (recovery proved that save's rename never ran).
 /// Undo of that History entry puts the game and its saves back.
 pub fn is_unfinished_rename(transaction: &RenameTransaction) -> bool {
-    unfinished_rename_paths(transaction).is_some() || !names_an_undo_needs(transaction).is_empty()
+    unfinished_rename_paths(transaction).is_some()
 }
 
-/// After an Undo that did not finish: each file not yet back, as (its old
-/// name, where it is now). The old names stay reserved for that Undo: no
-/// other game may take one, though the game itself may be renamed back.
+/// After an Undo that did not finish, or one that held games back: each
+/// renamed file not yet back whose old name is still free, as (its old name,
+/// where it is now). Those names stay reserved for that Undo: no other file
+/// may take one, though the game itself may be renamed back. The reservation
+/// ends by itself when the Undo finishes or the old name is no longer free
+/// (the game renamed back by hand, for example). An ordinary rename never
+/// undone, and an export's links (whose source is the real game), reserve
+/// nothing. One bounded look per name; no answer keeps it reserved.
 pub fn names_an_undo_needs(transaction: &RenameTransaction) -> Vec<(PathBuf, PathBuf)> {
-    use crate::dat::rename_apply::model::{EntryState, TransactionState};
-    if transaction.state != TransactionState::RollbackFailed {
+    use crate::dat::rename_apply::model::{EntryState, TransactionOperation, TransactionState};
+    use crate::source_availability::Bounded;
+    let undo_started = match transaction.state {
+        TransactionState::RollbackFailed => true,
+        // A held game: the Undo put the others back and kept the
+        // transaction Applied for it.
+        TransactionState::Applied => transaction
+            .entries
+            .iter()
+            .any(|entry| entry.state == EntryState::RolledBack),
+        _ => false,
+    };
+    if !undo_started {
         return Vec::new();
     }
+    let prober = crate::source_availability::SourceProber::live();
     transaction
         .entries
         .iter()
         .filter(|entry| {
-            matches!(
-                entry.state,
-                EntryState::Applied | EntryState::RollbackFailed
+            matches!(entry.operation, TransactionOperation::RenameMove)
+                && matches!(
+                    entry.state,
+                    EntryState::Applied | EntryState::RollbackFailed
+                )
+        })
+        .filter(|entry| {
+            !matches!(
+                prober.stat_bounded(&entry.source_path, false),
+                Bounded::Answered(_)
             )
         })
         .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
         .collect()
+}
+
+/// A path as compared for reserved names: without regard to case (a drive
+/// may ignore it; refusing a little more is harmless).
+fn fold_case(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 /// The paths of what is unfinished in `transaction`, or `None` when it is
@@ -2777,7 +2807,9 @@ pub fn refuse_if_unfinished_rename(
     }
     for transaction in journals.iter() {
         for (old, now) in names_an_undo_needs(transaction) {
-            if moves.iter().any(|(from, to)| *to == old && *from != now) {
+            if moves.iter().any(|(from, to)| {
+                fold_case(to) == fold_case(&old) && fold_case(from) != fold_case(&now)
+            }) {
                 return Err(format!(
                     "{} is the old name of a file that an earlier Undo could not put back yet (History: {}). Choose another name, or finish that Undo first in History. Nothing was changed.",
                     file_name_of(&old),
