@@ -15,7 +15,7 @@ use archivefs_core::standalone_patch::{StandalonePatchFormat, inspect_standalone
 use eframe::egui;
 
 use super::place::Place;
-use super::{Reviewed, free_destination, shared_for, show_workflow, start_review};
+use super::{Reviewed, file_name, free_destination, shared_for, show_workflow, start_review};
 
 /// Unrelated files Core would copy along with the disc. A small sidecar
 /// (notes, a playlist, artwork) is fine; another game is not.
@@ -187,24 +187,16 @@ pub(super) fn review(
             copy_mib.max(1),
             (component.size_bytes.saturating_mul(2) >> 20).max(1)
         ),
+        format!("Patch: {}", file_name(patch)),
         format!(
-            "Patch: {} ({:?}, {} bytes)",
-            patch.display(),
-            inspection.format,
-            inspection.patch_size
-        ),
-        format!("Patch SHA-256: {}", inspection.patch_sha256),
-        format!(
-            "Changes only: track {:02} file {} ({} bytes, same length afterwards)",
+            "Changes only: track {:02}, file {} (same length afterwards)",
             track.number,
             component
                 .path
                 .file_name()
                 .unwrap_or_default()
-                .to_string_lossy(),
-            component.size_bytes
+                .to_string_lossy()
         ),
-        format!("Track file SHA-256 now: {}", component.sha256),
         "Audio tracks, the CUE sheet and the track layout are copied unchanged and verified."
             .to_string(),
     ];
@@ -222,6 +214,19 @@ pub(super) fn review(
         }
         _ => "This patch format carries no checksum of the file it was made for. EmuWiz cannot prove it was made for this exact disc: your confirmation below is the only check, and the result is not a verified game.".to_string(),
     });
+    let details = vec![
+        format!(
+            "Patch file: {} ({:?}, {} bytes)",
+            patch.display(),
+            inspection.format,
+            inspection.patch_size
+        ),
+        format!("Patch SHA-256: {}", inspection.patch_sha256),
+        format!(
+            "Track file SHA-256 now: {} ({} bytes)",
+            component.sha256, component.size_bytes
+        ),
+    ];
     let work = unpacked.as_ref().map(|zip| zip.work_folder().to_owned());
     let prepare: super::Prepare = match unpacked {
         None => Arc::new(move || plan.prepare()),
@@ -239,6 +244,7 @@ pub(super) fn review(
     };
     Ok(Reviewed {
         lines,
+        details,
         destination,
         work,
         prepare,

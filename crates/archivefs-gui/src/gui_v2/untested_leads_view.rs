@@ -11,16 +11,20 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 
 use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
 use archivefs_core::patch_manager::{
     CheatCandidateArchive, CheatCandidateEvidenceKind, CheatCandidateOptions,
-    build_cheat_candidates, default_cheat_source_cache_root, inspect_retroarch_cheat_source,
-    load_cheat_catalogue_snapshot, trusted_retroarch_cheat_sources,
+    CheatCatalogueSnapshot, build_cheat_candidates, default_cheat_source_cache_root,
+    inspect_retroarch_cheat_source, load_cheat_catalogue_snapshot, trusted_retroarch_cheat_sources,
 };
 use eframe::egui;
 
+mod index;
+
 use super::library::Game;
+use crate::ui::page_kit as kit;
 
 /// What the installed list says about one game.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,10 +35,9 @@ pub(super) enum Lead {
     Unreadable,
     /// A list is installed and has nothing for this game.
     NoMatch,
-    /// A list is installed and has `sets` file(s) with `cheats` codes for it.
+    /// A list is installed and has `sets` file(s) that may fit this game.
     Found {
         sets: usize,
-        cheats: usize,
         /// A set declares this game's own fingerprint. Never true for a name match.
         exact: bool,
         /// The list of matches hit its size limit, so there may be more.
@@ -42,38 +45,80 @@ pub(super) enum Lead {
     },
 }
 
-/// The words shown for `lead`. Never says a code works.
+/// The one plain sentence shown for `lead`. Never says a code works.
 pub(super) fn lead_line(lead: &Lead) -> String {
     match lead {
-        Lead::NoList => "A public list of cheat codes (libretro, CC BY-SA 4.0) can be downloaded in Cheats & Mods. Until it is, EmuWiz cannot say whether it has codes for this game.".to_string(),
-        Lead::Unreadable => "The public cheat list (libretro, CC BY-SA 4.0) is installed but could not be read, so EmuWiz cannot say whether it has codes for this game. Check it in Cheats & Mods.".to_string(),
-        Lead::NoMatch => "The installed public cheat list (libretro, CC BY-SA 4.0) has no codes for this game.".to_string(),
-        Lead::Found { sets, cheats, exact, at_least } => format!(
-            "Untested lead: the public cheat list (libretro, CC BY-SA 4.0) has {}{cheats} code{} for this game in {}{sets} file{}. Not tested by EmuWiz.{}",
-            if *at_least { "at least " } else { "" },
-            if *cheats == 1 && !*at_least { "" } else { "s" },
-            if *at_least { "at least " } else { "" },
+        Lead::NoList => "EmuWiz has not downloaded the public cheat list yet, so it cannot say whether it has codes for this game.".to_string(),
+        Lead::Unreadable => "The public cheat list is installed but could not be read, so EmuWiz cannot say whether it has codes for this game.".to_string(),
+        Lead::NoMatch => "The public cheat list has no codes for this game.".to_string(),
+        Lead::Found { sets, at_least, .. } => format!(
+            "{}{sets} cheat file{} in the public list may fit this game. EmuWiz hasn't tested them.",
+            if *at_least { "At least " } else { "" },
             if *sets == 1 && !*at_least { "" } else { "s" },
-            if *exact {
-                " The file names this game's own fingerprint."
-            } else {
-                " Matched by name and system only, so it may differ per version."
-            }
         ),
     }
 }
 
+/// The button's label for `lead`.
+pub(super) fn lead_button(lead: &Lead) -> &'static str {
+    match lead {
+        Lead::Found { .. } => "See the codes",
+        Lead::NoList => "Download the list",
+        Lead::NoMatch | Lead::Unreadable => "Open Cheats & Mods",
+    }
+}
+
+/// Where the card's button goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Destination {
+    /// This game's codes in Cheats & Mods.
+    GameCodes,
+    /// The "Cheat catalogues" tab, where the public list is downloaded.
+    Catalogues,
+    /// Cheats & Mods itself.
+    CheatsAndMods,
+}
+
+/// The place the button for `lead` opens; always matches `lead_button`.
+pub(super) fn lead_destination(lead: &Lead) -> Destination {
+    match lead {
+        Lead::Found { .. } => Destination::GameCodes,
+        Lead::NoList => Destination::Catalogues,
+        Lead::NoMatch | Lead::Unreadable => Destination::CheatsAndMods,
+    }
+}
+
+/// Under Details: how well the list matched this game.
+pub(super) fn lead_details(lead: &Lead) -> String {
+    match lead {
+        Lead::Found { exact, .. } => if *exact {
+            "A file names this game's own fingerprint."
+        } else {
+            "Matched by name and system only, so a code may differ per version of the game."
+        }
+        .to_string(),
+        _ => "Looking this up reads the list on this computer; nothing is downloaded or changed."
+            .to_string(),
+    }
+}
+
 /// Looks the game up in the catalogue folder `catalogue_root`. Read-only.
+#[cfg(test)]
 pub(super) fn look_in(catalogue_root: &Path, archive: &CheatCandidateArchive) -> Lead {
-    let snapshot =
-        load_cheat_catalogue_snapshot(&HostReadOnlyFilesystem, "trusted-catalogue", catalogue_root);
+    look_with(catalogue_root, None, archive)
+}
+
+fn look_with(
+    catalogue_root: &Path,
+    saved_in: Option<&Path>,
+    archive: &CheatCandidateArchive,
+) -> Lead {
+    let snapshot = snapshot_of(catalogue_root, saved_in);
     let list = build_cheat_candidates(&snapshot, archive, &CheatCandidateOptions::default());
     let mut sets = 0;
-    let mut cheats = 0;
     let mut exact = false;
     for candidate in list.candidates.iter().filter(|c| c.manually_selectable) {
         sets += 1;
-        cheats += candidate.cheat_count;
         exact |= candidate.evidence.iter().any(|e| {
             matches!(
                 e.kind,
@@ -87,11 +132,60 @@ pub(super) fn look_in(catalogue_root: &Path, archive: &CheatCandidateArchive) ->
     } else {
         Lead::Found {
             sets,
-            cheats,
             exact,
             at_least: list.truncated,
         }
     }
+}
+
+/// The small index of the list, kept for as long as the list is the same
+/// (a list update is a new snapshot folder). The first game page builds it
+/// (or loads the copy saved in the cache); every later page reuses it. The
+/// full list with all its code text is dropped as soon as it is reduced.
+/// Callers run on a worker thread, never the window thread; the lock is held
+/// while building so two pages never both read the whole list.
+fn snapshot_of(catalogue_root: &Path, saved_in: Option<&Path>) -> Arc<CheatCatalogueSnapshot> {
+    static KEPT: Mutex<Option<(PathBuf, Arc<CheatCatalogueSnapshot>)>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((root, snapshot)) = kept.as_ref()
+        && root == catalogue_root
+    {
+        return snapshot.clone();
+    }
+    let file = saved_in.map(|dir| dir.join(index_file_name(catalogue_root)));
+    let snapshot = file
+        .as_deref()
+        .and_then(|f| index::load(f, catalogue_root))
+        .unwrap_or_else(|| {
+            let full = load_cheat_catalogue_snapshot(
+                &HostReadOnlyFilesystem,
+                "trusted-catalogue",
+                catalogue_root,
+            );
+            let small = index::slim(full);
+            if let Some(f) = file.as_deref() {
+                index::save(f, catalogue_root, &small);
+            }
+            small
+        });
+    let snapshot = Arc::new(snapshot);
+    *kept = Some((catalogue_root.to_path_buf(), snapshot.clone()));
+    snapshot
+}
+
+/// One saved index per snapshot folder: the folder's own name, made safe.
+fn index_file_name(catalogue_root: &Path) -> String {
+    let text = catalogue_root.to_string_lossy();
+    let safe: String = text
+        .chars()
+        .rev()
+        .take(80)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("{safe}.json")
 }
 
 /// Finds the installed catalogue under `cache_root` and looks the game up.
@@ -109,7 +203,8 @@ pub(super) fn look(cache_root: &Path, archive: &CheatCandidateArchive) -> Lead {
         if path.lossy {
             return Lead::Unreadable;
         }
-        return look_in(Path::new(&path.display), archive);
+        let saved_in = cache_root.join("leads-index");
+        return look_with(Path::new(&path.display), Some(&saved_in), archive);
     }
     Lead::NoList
 }
@@ -136,7 +231,8 @@ fn archive_for(game: &Game) -> CheatCandidateArchive {
 pub(super) struct UntestedLeads {
     known: HashMap<i64, Lead>,
     asking: HashMap<i64, Receiver<Lead>>,
-    open_cheats: Option<i64>,
+    /// The game whose button was pressed, and where it goes.
+    open_cheats: Option<(i64, Destination)>,
     cache_root: Option<PathBuf>,
 }
 
@@ -147,8 +243,8 @@ impl UntestedLeads {
         self.asking.clear();
     }
 
-    /// The game whose "Open in Cheats" was pressed, once.
-    pub(super) fn take_open_cheats(&mut self) -> Option<i64> {
+    /// The game whose button was pressed and where it goes, once.
+    pub(super) fn take_open_cheats(&mut self) -> Option<(i64, Destination)> {
         self.open_cheats.take()
     }
 
@@ -196,15 +292,23 @@ impl UntestedLeads {
             }
             Some(lead) => {
                 ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(lead_line(lead));
-                    let label = match lead {
-                        Lead::Found { .. } => "Open in Cheats",
-                        _ => "Open Cheats & Mods",
-                    };
-                    if ui.button(label).clicked() {
-                        self.open_cheats = Some(id);
-                    }
+                kit::card_frame(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(lead_line(lead));
+                        if kit::secondary_button(ui, lead_button(lead)).clicked() {
+                            self.open_cheats = Some((id, lead_destination(lead)));
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new("Source: libretro cheat database, CC BY-SA 4.0.")
+                            .size(kit::SMALL)
+                            .weak(),
+                    );
+                    egui::CollapsingHeader::new("Details")
+                        .id_salt(("untested_leads_details", id))
+                        .show(ui, |ui| {
+                            ui.label(lead_details(lead));
+                        });
                 });
             }
         }
