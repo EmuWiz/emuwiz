@@ -482,7 +482,9 @@ impl App {
                 });
             self.app_chrome(context);
             match chosen {
-                Some(super::nav_groups::NavChoice::Open(route)) => self.go_from_sidebar(route),
+                Some(super::nav_groups::NavChoice::Open(route)) => {
+                    self.go_from_sidebar(route, context)
+                }
                 Some(super::nav_groups::NavChoice::OpenTools) => self.open_all_tools(),
                 None => {}
             }

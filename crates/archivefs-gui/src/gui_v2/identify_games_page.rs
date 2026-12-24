@@ -72,10 +72,11 @@ impl App {
     /// Opens a page from the sidebar. Its own entry, clicked while Identify
     /// Games shows one system or one list, goes back to the top of that page.
     /// Coming from another page keeps what was open there.
-    pub(super) fn go_from_sidebar(&mut self, route: Route) {
+    pub(super) fn go_from_sidebar(&mut self, route: Route, context: &egui::Context) {
         if route == Route::Section(Section::Check) && self.router.current == route {
             self.check_platform = None;
             self.verification = None;
+            super::page_memory::go_to_top(context);
         }
         self.go(route);
     }
