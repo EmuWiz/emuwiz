@@ -362,10 +362,13 @@ thread_local! {
     pub(crate) static LIVE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// A mount table and when it was read.
+type ReadTable = (std::time::Instant, Arc<Mounts>);
+
 thread_local! {
     /// Inside [`for_one_search`] on this thread: the table last read and
     /// when (`Some(None)` before the first read).
-    static SEARCH_TABLE: std::cell::RefCell<Option<Option<(std::time::Instant, Arc<Mounts>)>>> =
+    static SEARCH_TABLE: std::cell::RefCell<Option<Option<ReadTable>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -377,7 +380,7 @@ thread_local! {
 /// the read after it. Never around a save the person acts on: everywhere
 /// else a guard reads the table as it is at that moment.
 pub fn for_one_search<T>(search: impl FnOnce() -> T) -> T {
-    struct Leave(Option<Option<(std::time::Instant, Arc<Mounts>)>>);
+    struct Leave(Option<Option<ReadTable>>);
     impl Drop for Leave {
         fn drop(&mut self) {
             let before = self.0.take();
