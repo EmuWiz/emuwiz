@@ -244,6 +244,16 @@ pub fn managed_program(root: &Path) -> Option<PathBuf> {
     managed_appimage_install(root, &SPEC)
 }
 
+/// The version of the Ratarmount EmuWiz installed (its release tag), when it is
+/// there and made by EmuWiz; `None` otherwise.
+#[must_use]
+pub fn installed_version(root: &Path) -> Option<String> {
+    managed_program(root)?;
+    let record = root.join("emulators").join(ID).join("install.json");
+    let recorded: InstallProvenance = serde_json::from_slice(&fs::read(record).ok()?).ok()?;
+    (recorded.emulator == ID).then_some(recorded.version)
+}
+
 /// Which Ratarmount EmuWiz runs. What the person configured always wins: a
 /// name other than the plain default is returned as it is (a wrong path stays a
 /// wrong setting). The plain default `ratarmount` is returned as it is when it
