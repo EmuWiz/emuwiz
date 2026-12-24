@@ -78,6 +78,10 @@ fn inventory_profiles(
             // default folder DuckStation is not using.
             if let Err(refusal) = crate::patch_manager::resolve_duckstation_memory_cards_folder(
                 &profile.configuration_path,
+            ) && !matches!(
+                &refusal,
+                crate::patch_manager::DuckStationNativeRefusal::UnsafeCustomFolder { reason, .. }
+                    if reason == crate::patch_manager::duckstation_native::FOLDER_NOT_ANSWERING
             ) {
                 unavailable.push(UnavailableStateRoot {
                     emulator: StateEmulator::DuckStation,

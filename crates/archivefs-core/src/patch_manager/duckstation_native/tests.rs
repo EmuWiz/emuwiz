@@ -1880,3 +1880,51 @@ fn unsafe_or_ambiguous_memory_card_folders_are_refused() {
         DuckStationNativeRefusal::InvalidDuckStationProfile { .. }
     ));
 }
+
+/// Real window 2026-12-24: DuckStation's card folder on a drive that does
+/// not answer held the Save Centre's check for ever. Resolved through the
+/// check's gate, it is refused for now at once and noted for the check.
+#[test]
+fn a_card_folder_on_a_silent_drive_is_refused_for_now_and_noted() {
+    use crate::bounded_paths::{PathGate, Storage, with_gate};
+    use crate::repair::duplicate_storage::StorageMap;
+    use std::time::{Duration, Instant};
+    let profile = tempfile::tempdir().unwrap();
+    std::fs::write(
+        profile.path().join("settings.ini"),
+        "[MemoryCards]\nDirectory = /net-ds-silent-test/cards\n",
+    )
+    .unwrap();
+    let gate = std::sync::Arc::new(PathGate::with(
+        StorageMap::from_mountinfo(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:55 / /net-ds-silent-test rw - nfs4 a:/x rw\n",
+        ),
+        Duration::from_millis(200),
+        Duration::MAX,
+    ));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let _ = gate.ask(std::path::Path::new("/net-ds-silent-test/x"), move || {
+        held.recv().is_ok()
+    });
+    let started = Instant::now();
+    let refused = with_gate(&gate, || {
+        resolve_duckstation_memory_cards_folder(profile.path())
+    });
+    assert!(started.elapsed() < Duration::from_secs(2), "held up");
+    assert!(
+        matches!(
+            &refused,
+            Err(DuckStationNativeRefusal::UnsafeCustomFolder { reason, .. })
+                if reason == super::FOLDER_NOT_ANSWERING
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        gate.not_answering(),
+        [(
+            std::path::PathBuf::from("/net-ds-silent-test/cards"),
+            Storage::NotAnswering
+        )]
+    );
+    let _ = release.send(());
+}
