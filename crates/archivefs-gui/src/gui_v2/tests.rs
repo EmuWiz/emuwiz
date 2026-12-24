@@ -186,6 +186,11 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         repair_confirm: false,
         repair_job: None,
         repair_history: Vec::new(),
+        // Tests start with the rename history read, as after the first answer.
+        repair_history_read: true,
+        history_looked_again: None,
+        history_asked_again: false,
+        repair_history_failed: None,
         undo_confirm: None,
         undo_job: None,
         undo_generation: 0,
@@ -8239,6 +8244,11 @@ fn failed_initial_load_shows_no_spinner_and_no_authoritative_zero_games() {
         assert!(!has(&strings, "No games have been added yet"), "{route:?}");
         assert!(!has(&strings, "Your games can go here"), "{route:?}");
         assert!(!has(&strings, "0 games"), "{route:?}");
+        // The reason stands there, never a count that goes on for ever.
+        assert!(
+            !has(&strings, super::browse_play::COUNTING_GAMES),
+            "{route:?}"
+        );
         assert!(!has(&strings, "no games in the catalogue"), "{route:?}");
         assert!(has(&strings, "Retry"), "{route:?}");
         assert!(has(&strings, "Technical details"), "{route:?}");
@@ -8665,6 +8675,56 @@ fn applied_rename_history_links_a_renamed_file_to_its_new_name() {
         moved_row(2, "atari2600/A-Team, The (1984)(Atari).zip", 100, false),
     ]);
     assert_eq!(without.games.len(), 2);
+}
+
+#[test]
+fn a_rename_held_back_at_the_check_lists_its_row_again_exactly_once() {
+    // Row 1 is on a folder no longer configured (an old location), present:
+    // never "missing", so the number and the list count the same games.
+    let rows = || {
+        let mut old = moved_row(1, "atari2600/A-Team, The (USA) (Proto).zip", 100, false);
+        old.source_folder_id = 2;
+        vec![
+            old,
+            moved_row(2, "atari2600/A-Team, The (1984)(Atari).zip", 100, false),
+            moved_row(3, "atari2600/Other (USA).zip", 50, false),
+        ]
+    };
+    let configured: std::collections::HashSet<i64> = [1].into_iter().collect();
+    let recorded = [(
+        "/fixture/atari2600/A-Team, The (USA) (Proto).zip".into(),
+        "/fixture/atari2600/A-Team, The (1984)(Atari).zip".into(),
+    )];
+    // The first rows, split by what the journals record: row 1 is an older
+    // location of row 2.
+    let mut library =
+        Library::with_history_retiring(rows(), &recorded, Some(&configured), |_| false);
+    assert_eq!(library.games.len(), 2);
+    assert_eq!(library.resolve(1), 2);
+    // The check holds that journal back (its folder redirected, or its drive
+    // silent): the split is made again without it.
+    library.split_again(&[], Some(&configured), |_| false);
+    let mut listed: Vec<i64> = library.games.iter().map(|g| g.archive.id).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, vec![1, 2, 3], "row 1 listed again, exactly once");
+    assert_eq!(
+        library.total(),
+        library.games.len(),
+        "the number matches the list"
+    );
+    assert!(library.historical.is_empty() && library.retired.is_empty());
+    assert_eq!(library.by_id.len(), 3);
+    // Agreeing again hides it again: no game is lost either way.
+    library.split_again(&recorded, Some(&configured), |_| false);
+    assert_eq!(library.games.len(), 2);
+    let mut every: Vec<i64> = (library.games.iter())
+        .chain(&library.historical)
+        .chain(&library.retired)
+        .map(|g| g.archive.id)
+        .collect();
+    every.sort_unstable();
+    assert_eq!(every, vec![1, 2, 3], "none lost, none twice");
+    assert_eq!(library.total(), library.games.len());
 }
 
 #[test]

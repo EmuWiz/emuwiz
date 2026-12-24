@@ -973,6 +973,70 @@ impl Library {
         }
     }
 
+    /// The split made again from `renames` (the checked answer): every row
+    /// this library holds, listed, older location or retired, is placed
+    /// again, so none is lost and none is listed twice.
+    pub(super) fn split_again(
+        &mut self,
+        renames: &[(std::path::PathBuf, std::path::PathBuf)],
+        configured_sources: Option<&std::collections::HashSet<i64>>,
+        is_absent: impl Fn(&std::path::Path) -> bool,
+    ) {
+        let archives: Vec<PersistedArchive> = (self.games.iter())
+            .chain(&self.historical)
+            .chain(&self.retired)
+            .map(|game| game.archive.clone())
+            .collect();
+        self.take_split(Self::with_history_retiring(
+            archives,
+            renames,
+            configured_sources,
+            is_absent,
+        ));
+    }
+
+    /// Takes the split of `rebuilt` (which rows are listed, older locations
+    /// and retired rows, with their indexes), keeping everything else this
+    /// library already holds. Every listed row again waits for its checks
+    /// and storage; installed rows keep their last answer.
+    pub(super) fn take_split(&mut self, rebuilt: Library) {
+        let Library {
+            games,
+            by_id,
+            by_platform,
+            title_twins,
+            platforms,
+            platform_sources,
+            attention,
+            historical,
+            historical_links,
+            historical_of,
+            retired,
+            retired_reasons,
+            ..
+        } = rebuilt;
+        self.games = games;
+        self.by_id = by_id;
+        self.by_platform = by_platform;
+        self.title_twins = title_twins;
+        self.platforms = platforms;
+        self.platform_sources = platform_sources;
+        self.attention = attention;
+        self.historical = historical;
+        self.historical_links = historical_links;
+        self.historical_of = historical_of;
+        self.retired = retired;
+        self.retired_reasons = retired_reasons;
+        for game in &mut self.games {
+            game.installed_unchecked = self.installed.get(&game.archive.id).is_some_and(|row| {
+                row.last_check == archivefs_core::InstalledCheck::CouldNotBeChecked
+            });
+        }
+        self.mark_storage_pending();
+        self.mark_checks_pending();
+        self.verification = VerificationCounts::of(&self.games);
+    }
+
     /// Storage not looked at yet (see [`Game::storage_pending`]).
     pub(super) fn mark_storage_pending(&mut self) {
         for game in &mut self.games {
