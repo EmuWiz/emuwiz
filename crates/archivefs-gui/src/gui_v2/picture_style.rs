@@ -252,15 +252,6 @@ impl Route<'_> {
                             .join("\n");
                         ui.label("Dolphin options added at launch only (Dolphin's settings files are not changed):");
                         ui.monospace(text);
-                        let shadowed = panel
-                            .game_ini
-                            .as_deref()
-                            .map(|ini| shadowed_by_game_file(preset, ini))
-                            .unwrap_or_default();
-                        if let Some(note) = game_file_note(&shadowed) {
-                            ui.label(note);
-                        }
-                        ui.label(DOLPHIN_SESSION_NOTICE);
                     }
                     Some(_) => {}
                     None => {
@@ -880,6 +871,27 @@ pub(super) fn show(
             _ => ui.visuals().text_color(),
         };
         ui.label(egui::RichText::new(text).color(colour));
+    }
+
+    if let Route::Dolphin(panel) = &route
+        && let Some(preset) = selected
+        && panel
+            .capabilities
+            .as_ref()
+            .is_some_and(|c| c.supports(preset))
+    {
+        ui.label(
+            "If this game starts with a Dolphin EmuWiz can confirm (2503 or newer), it is shown with this style; otherwise it starts as usual.",
+        );
+        let shadowed = panel
+            .game_ini
+            .as_deref()
+            .map(|ini| shadowed_by_game_file(preset, ini))
+            .unwrap_or_default();
+        if let Some(note) = game_file_note(&shadowed) {
+            ui.label(note);
+        }
+        ui.label(DOLPHIN_SESSION_NOTICE);
     }
 
     technical_details(ui, ("apollo_picture_details", game_id), |ui| {
