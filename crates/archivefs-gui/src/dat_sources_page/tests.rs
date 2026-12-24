@@ -1441,6 +1441,13 @@ fn a_refused_save_names_the_button_that_helps() {
     assert!(!rendered_text_contains(&output, "Reload"));
     assert!(!rendered_text_contains(&output, "Try Save again"));
     assert_eq!(std::fs::read(&fixture.config_path).unwrap(), on_disk);
+
+    // Another save still runs: waiting is enough, the changes stay.
+    let busy = DatSourcesSaveError::Busy.to_string();
+    page.save_state = DatSaveState::Failed(busy.clone());
+    let output = render(&page.view(), &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(&output, &busy));
+    assert!(!rendered_text_contains(&output, "Read the list again"));
 }
 
 /// Another program or a check wrote the file: nothing is overwritten, the

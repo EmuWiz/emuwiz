@@ -415,7 +415,7 @@ fn show_unsaved(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
     }
     if let DatSaveState::Failed(message) = &view.save_state {
         widgets::banner(ui, "Save failed", message, widgets::StatusTone::Blocked);
-        action = action.or(show_read_again(ui, view));
+        action = action.or(show_read_again(ui, view, message));
         ui.add_space(8.0);
     }
     action

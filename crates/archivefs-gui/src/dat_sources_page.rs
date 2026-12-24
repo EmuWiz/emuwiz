@@ -85,9 +85,9 @@ use archivefs_core::dat::sources::audit_targets::RemoteCount;
 use archivefs_core::dat::sources::recognition::CatalogueUse;
 use archivefs_core::dat::sources::{
     DatFileOutcome, DatHealthState, DatSourceEntry, DatSourceHealth, DatSourceKind,
-    DatSourceRegistry, DatSourcesRevision, DatValidationReport, UnresolvedDatSetting,
-    load_dat_sources_config_with_revision, save_dat_sources_config_if_unchanged,
-    suggest_display_name, validate_dat_source,
+    DatSourceRegistry, DatSourcesRevision, DatSourcesSaveError, DatValidationReport,
+    UnresolvedDatSetting, load_dat_sources_config_with_revision,
+    save_dat_sources_config_if_unchanged, suggest_display_name, validate_dat_source,
 };
 use archivefs_core::dat::tosec_release_pack::{
     PackAvailability, PersistedTosecPack, TosecManagedCandidate, TosecManagedSnapshotStore,
@@ -14072,7 +14072,7 @@ fn show_needs_system_line(
         }
         if let DatSaveState::Failed(error) = &view.save_state {
             ui.colored_label(widgets::StatusTone::Warning.color(ui), not_saved(error));
-            if let Some(again) = show_read_again(ui, view) {
+            if let Some(again) = show_read_again(ui, view, error) {
                 return Some(again);
             }
         }
@@ -14086,8 +14086,17 @@ fn not_saved(error: &str) -> String {
     format!("Not saved: {}.", why.trim_end_matches('.'))
 }
 
-/// The way out when the list on disk is not the one this page read.
-fn show_read_again(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
+/// The way out when the list on disk is not the one this page read. Any other
+/// refusal passes by itself or is not helped by reading: no button that would
+/// throw the waiting changes away for nothing.
+fn show_read_again(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    error: &str,
+) -> Option<DatSourcesPageAction> {
+    if !error.contains(&DatSourcesSaveError::ChangedElsewhere.to_string()) {
+        return None;
+    }
     let label = if view.dirty {
         "Read the list again, without these changes"
     } else {
@@ -14116,7 +14125,7 @@ fn show_choice_answer(
         }
         Err(error) => {
             ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
-            show_read_again(ui, view)
+            show_read_again(ui, view, error)
         }
     }
 }
