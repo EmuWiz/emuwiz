@@ -368,7 +368,10 @@ fn the_records_are_read_on_a_worker_not_by_the_drawing_thread() {
     let root = tempfile::tempdir().unwrap();
     let mut page = EmulatorInventoryPageState::default();
     // Production path: the read is started, and nothing is read yet.
-    page.start_records_read(EmulatorInventory::default(), vec![root.path().into()]);
+    page.start_records_read(
+        InventorySource::Given(EmulatorInventory::default()),
+        vec![root.path().into()],
+    );
     assert!(page.records_checking());
     assert!(page.records.is_empty() && page.undo_targets.is_empty());
     // Undo and Recover are not offered while it runs, and the answer is
@@ -386,6 +389,7 @@ fn the_records_are_read_on_a_worker_not_by_the_drawing_thread() {
             ..Default::default()
         },
         silent: Vec::new(),
+        inventory: None,
     })
     .unwrap();
     page.blue.records_job = Some(rx);
