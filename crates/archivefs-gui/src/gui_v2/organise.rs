@@ -569,6 +569,9 @@ impl State {
                     archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
                         .map_err(|e| e.to_string())?;
                 org::hold_reserved_names(&mut plans, &mut folder_previews, &journal)?;
+                // A game whose saves the move would leave behind stays put,
+                // with the reason (PANTHEON-SAVES); Apply asks again.
+                org::hold_for_saves(&mut plans);
                 // Ask the disk once, here: drawing the preview never does.
                 let mut watch = DriveWatch::new();
                 let mut looks = FolderLooks::default();

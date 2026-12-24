@@ -412,7 +412,7 @@ fn other_owner(
 
 /// Whether RetroArch keeps `save` in a folder named after the game's folder,
 /// before or after the move, when that name changes.
-fn kept_by_folder_name(save: &Path, folder: &Path, destination_dir: &Path) -> bool {
+pub(crate) fn kept_by_folder_name(save: &Path, folder: &Path, destination_dir: &Path) -> bool {
     let (old, new) = (folder.file_name(), destination_dir.file_name());
     old != new
         && save
@@ -431,7 +431,7 @@ pub(crate) const FIRST_SAVE_MAYBE: &str = "RetroArch was open. If you were playi
 /// Whether a first save of `games` could land beside them in the old folder
 /// while RetroArch has them: only where a RetroArch profile keeps a first
 /// save beside the game (decided per profile from its `savefile_directory`).
-fn first_save_risk(games: &[&Path], locations: &RetroArchSaveLocations) -> RetroArchHas {
+pub(crate) fn first_save_risk(games: &[&Path], locations: &RetroArchSaveLocations) -> RetroArchHas {
     if !locations.first_save_beside {
         return RetroArchHas::NotRunning;
     }
@@ -614,7 +614,7 @@ pub(crate) fn no_progress_made_since_move(plan: &Plan) -> Result<Option<&'static
     Ok(notice)
 }
 
-fn save_locations() -> RetroArchSaveLocations {
+pub(crate) fn save_locations() -> RetroArchSaveLocations {
     // Unit tests never read this machine's RetroArch.
     #[cfg(test)]
     return TEST_SAVE_LOCATIONS.with(|l| l.borrow().clone());

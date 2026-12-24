@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 pub mod folder_move;
+mod save_guard;
 
 /// Literal destination for checked games with no identifiable platform.
 pub const UNKNOWN_FOLDER: &str = "Unnamed/Unknown";
@@ -623,11 +624,15 @@ pub fn apply(
         true,
     )
     .map_err(|e| (ApplyError::Journal(e), None))?;
+    // And a game whose saves the move would now leave behind (played since
+    // the preview, RetroArch opened it, a save drive went away) is held with
+    // the reason too.
+    let saves = saves_gate(root_plan, crate::transform::plan::save_locations());
     let _hold_back = crate::dat::rename_apply::executor::HoldBack::enter(
         crate::dat::rom_organisation::rename_guard::reserved_names_gate(
             watch,
             &transaction.entries,
-            None,
+            Some(saves),
         ),
     );
     std::fs::create_dir_all(journal_dir).map_err(|e| (ApplyError::Journal(e.to_string()), None))?;
@@ -728,6 +733,82 @@ pub fn hold_reserved_names(
         }
     }
     Ok(())
+}
+
+/// In the preview: every game whose saves the move would leave behind (see
+/// [`save_guard`]) is held with the reason; the rest go on. [`apply`] asks
+/// again directly before each game moves. Reads RetroArch's settings once;
+/// run it off the window thread. Game folders keep every name, so none is
+/// held for its saves.
+pub fn hold_for_saves(plans: &mut [RootPlan]) {
+    let locations = crate::transform::plan::save_locations();
+    hold_for_saves_with(plans, &locations);
+}
+
+fn hold_for_saves_with(
+    plans: &mut [RootPlan],
+    locations: &crate::dat::rom_organisation::game_rename::RetroArchSaveLocations,
+) {
+    use crate::dat::rom_organisation::OrganisationStatus;
+    for root_plan in plans {
+        let sets = &root_plan.sets;
+        for entry in &mut root_plan.plan.entries {
+            if entry.status != OrganisationStatus::Suggested {
+                continue;
+            }
+            let members: Vec<&Path> = sets
+                .get(&entry.source_path)
+                .map(|m| m.iter().map(|m| m.path.as_path()).collect())
+                .unwrap_or_default();
+            if let Some(why) = save_guard::why_held(
+                &entry.source_path,
+                &entry.destination_path,
+                &members,
+                locations,
+            ) {
+                entry.status = OrganisationStatus::Blocked;
+                entry.reason = Some(why);
+            }
+        }
+    }
+}
+
+/// The gate [`apply`] asks directly before each entry: a game (with its
+/// set) whose saves the move would now leave behind is held with the reason.
+/// Decided once per game, so a set is never split.
+fn saves_gate(
+    root_plan: &RootPlan,
+    locations: crate::dat::rom_organisation::game_rename::RetroArchSaveLocations,
+) -> crate::dat::rename_apply::executor::HoldBackGate {
+    let mut lead_of: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut games: BTreeMap<PathBuf, (PathBuf, Vec<PathBuf>)> = BTreeMap::new();
+    for entry in &root_plan.plan.entries {
+        let members: Vec<PathBuf> = root_plan
+            .sets
+            .get(&entry.source_path)
+            .map(|m| m.iter().map(|m| m.path.clone()).collect())
+            .unwrap_or_default();
+        for member in &members {
+            lead_of.insert(member.clone(), entry.source_path.clone());
+        }
+        lead_of.insert(entry.source_path.clone(), entry.source_path.clone());
+        games.insert(
+            entry.source_path.clone(),
+            (entry.destination_path.clone(), members),
+        );
+    }
+    let mut decided: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+    Box::new(move |entry| {
+        let lead = lead_of.get(&entry.source_path)?.clone();
+        decided
+            .entry(lead.clone())
+            .or_insert_with(|| {
+                let (destination, members) = games.get(&lead)?;
+                let members: Vec<&Path> = members.iter().map(PathBuf::as_path).collect();
+                save_guard::why_held(&lead, destination, &members, &locations)
+            })
+            .clone()
+    })
 }
 
 /// PS3 disc folders found by layout in the library roots (read-only).

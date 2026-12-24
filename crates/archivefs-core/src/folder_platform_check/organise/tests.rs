@@ -3216,3 +3216,283 @@ fn a_folder_does_not_move_where_an_unfinished_undo_needs_a_name() {
         assert!(!game.exists() && plan.destination.exists());
     }
 }
+
+/// Organise and saves (ORACLE 2026-12-24): the case of each game, through the
+/// real preview and Apply, with made-up RetroArch save folders.
+mod saves {
+    use super::*;
+    use crate::dat::rename_apply::model::EntryState;
+    use crate::dat::rom_organisation::game_rename::{
+        FolderKind, RetroArchSaveLocations, UnavailableSaveFolder,
+    };
+    use crate::transform::plan::TEST_SAVE_LOCATIONS;
+
+    /// Two NES games in `snes`; `with` sets RetroArch's save folders.
+    struct Scene {
+        lib: Library,
+        saves: PathBuf,
+    }
+
+    fn scene() -> Scene {
+        let lib = library(&["snes/Dat Game.zip", "snes/Homebrew.zip"]);
+        let saves = lib.root.parent().unwrap().join("retroarch-saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        Scene { lib, saves }
+    }
+
+    impl Scene {
+        fn s(&self, f: &str) -> PathBuf {
+            self.lib.root.join(f)
+        }
+        fn place(&self, name: &str) -> PathBuf {
+            self.lib
+                .root
+                .join(crate::platform::canonical_layout_folder("NES").unwrap())
+                .join(name)
+        }
+        fn plans(&self) -> Vec<RootPlan> {
+            let findings = [
+                finding(&self.s("snes/Dat Game.zip"), Tier::Confirmed, "NES"),
+                finding(&self.s("snes/Homebrew.zip"), Tier::Confirmed, "NES"),
+            ];
+            let refs: Vec<&Finding> = findings.iter().collect();
+            plan_organisation(&refs, &[], std::slice::from_ref(&self.lib.root), 1)
+        }
+        /// The preview as the window makes it; `Dat Game`'s reason, if held.
+        fn preview(&self) -> (Vec<RootPlan>, Option<String>) {
+            let mut plans = self.plans();
+            hold_for_saves(&mut plans);
+            let mut why = None;
+            for entry in &plans[0].plan.entries {
+                if entry.source_path == self.s("snes/Dat Game.zip") {
+                    if entry.status == OrganisationStatus::Blocked {
+                        why = entry.reason.clone();
+                    } else {
+                        assert_eq!(entry.status, OrganisationStatus::Suggested);
+                    }
+                } else {
+                    assert_eq!(entry.status, OrganisationStatus::Suggested, "{entry:?}");
+                }
+            }
+            (plans, why)
+        }
+        /// Applies a preview made before anything was known (everything
+        /// approved); `Dat Game`'s entry.
+        fn apply_unchecked(&self) -> crate::dat::rename_apply::model::TransactionEntry {
+            let mut plans = self.plans();
+            prepare(&mut plans[0], &self.lib.db).unwrap();
+            let approved = approve_all(&plans[0]);
+            assert_eq!(approved.len(), 2);
+            let outcome = apply(
+                &plans[0],
+                &approved,
+                &self.lib.db,
+                &self.lib.journal,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert!(self.place("Homebrew.zip").exists(), "the other game moves");
+            outcome
+                .transaction
+                .entries
+                .iter()
+                .find(|e| e.source_path == self.s("snes/Dat Game.zip"))
+                .unwrap()
+                .clone()
+        }
+    }
+
+    fn with(locations: RetroArchSaveLocations, test: impl FnOnce()) {
+        TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = locations);
+        test();
+        TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = Default::default());
+    }
+
+    fn held(scene: &Scene, why: &str, contains: &str) {
+        let (_, held) = scene.preview();
+        assert!(held.as_deref().unwrap_or("").contains(contains), "{held:?}");
+        let entry = scene.apply_unchecked();
+        assert_eq!(entry.state, EntryState::Skipped, "{entry:?}");
+        assert!(
+            entry
+                .failure_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains(contains),
+            "{why}: {entry:?}"
+        );
+        assert!(
+            scene.s("snes/Dat Game.zip").exists(),
+            "{why}: the game stays"
+        );
+        assert!(!scene.place("Dat Game.zip").exists(), "{why}");
+    }
+
+    #[test]
+    fn a_game_with_saves_beside_it_stays_and_says_where_to_move_it_with_them() {
+        let scene = scene();
+        std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
+        std::fs::write(scene.s("snes/Dat Game.state1"), b"made-up state").unwrap();
+        with(RetroArchSaveLocations::default(), || {
+            held(
+                &scene,
+                "beside",
+                "This game has 2 saves beside it. Organise would leave them behind, so the game stays where it is.",
+            );
+            let (_, why) = scene.preview();
+            #[cfg(target_os = "linux")]
+            assert!(why.unwrap().contains("Move a game between library folders"));
+        });
+        assert_eq!(
+            std::fs::read(scene.s("snes/Dat Game.srm")).unwrap(),
+            b"made-up save"
+        );
+    }
+
+    #[test]
+    fn a_game_with_saves_in_retroarchs_own_flat_folder_moves() {
+        let scene = scene();
+        let save = scene.saves.join("Dat Game.srm");
+        std::fs::write(&save, b"made-up save").unwrap();
+        with(
+            RetroArchSaveLocations {
+                directories: vec![scene.saves.clone()],
+                ..Default::default()
+            },
+            || {
+                let (_, why) = scene.preview();
+                assert_eq!(why, None, "found by its file name, which Organise keeps");
+                let entry = scene.apply_unchecked();
+                assert_eq!(entry.state, EntryState::Applied, "{entry:?}");
+                assert!(scene.place("Dat Game.zip").exists());
+            },
+        );
+        assert_eq!(std::fs::read(&save).unwrap(), b"made-up save");
+    }
+
+    #[test]
+    fn saves_sorted_by_the_games_folder_name_hold_the_game() {
+        let scene = scene();
+        std::fs::create_dir_all(scene.saves.join("snes")).unwrap();
+        std::fs::write(scene.saves.join("snes/Dat Game.srm"), b"made-up save").unwrap();
+        with(
+            RetroArchSaveLocations {
+                directories: vec![scene.saves.clone()],
+                ..Default::default()
+            },
+            || {
+                held(
+                    &scene,
+                    "sorted",
+                    "in a folder named after the game's folder (snes)",
+                )
+            },
+        );
+    }
+
+    #[test]
+    fn a_game_retroarch_has_open_without_a_save_yet_stays() {
+        let scene = scene();
+        with(
+            RetroArchSaveLocations {
+                retroarch_running: true,
+                retroarch_open: vec![scene.s("snes/Dat Game.zip")],
+                first_save_beside: true,
+                ..Default::default()
+            },
+            || {
+                held(
+                    &scene,
+                    "first save",
+                    "RetroArch has this game open and it has no save yet",
+                )
+            },
+        );
+    }
+
+    #[test]
+    fn a_save_folder_away_or_not_answering_holds_the_game_with_its_own_words() {
+        for (no_answer, words) in [
+            (false, "is not available (is its drive connected?)"),
+            (true, "could not look into your save folder"),
+        ] {
+            let scene = scene();
+            with(
+                RetroArchSaveLocations {
+                    unavailable: vec![UnavailableSaveFolder {
+                        folder: PathBuf::from("/mnt/emuwiz-made-up-drive/saves"),
+                        setting: "savefile_directory in retroarch.cfg".into(),
+                        no_answer,
+                        kind: FolderKind::Saves,
+                    }],
+                    ..Default::default()
+                },
+                || {
+                    held(&scene, words, words);
+                    let (_, why) = scene.preview();
+                    assert!(why.unwrap().contains("Nothing was moved"));
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn a_save_made_beside_the_game_after_the_preview_holds_it_at_apply() {
+        let scene = scene();
+        with(RetroArchSaveLocations::default(), || {
+            let (mut plans, why) = scene.preview();
+            assert_eq!(why, None);
+            prepare(&mut plans[0], &scene.lib.db).unwrap();
+            let approved = approve_all(&plans[0]);
+            // Played since the preview: a save appears beside it.
+            std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
+            let outcome = apply(
+                &plans[0],
+                &approved,
+                &scene.lib.db,
+                &scene.lib.journal,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let entry = outcome
+                .transaction
+                .entries
+                .iter()
+                .find(|e| e.source_path == scene.s("snes/Dat Game.zip"))
+                .unwrap();
+            assert_eq!(entry.state, EntryState::Skipped);
+            assert!(scene.s("snes/Dat Game.zip").exists());
+            assert!(scene.place("Homebrew.zip").exists());
+        });
+    }
+
+    /// A game folder keeps its own name and every name inside: a save in it
+    /// goes along and comes back with Undo.
+    #[test]
+    fn a_game_folder_takes_a_save_inside_it_along_and_back() {
+        let lib = library(&["mixed/Some.zip"]);
+        let game = lib.root.join("mixed/Great Game [BLES00001]");
+        ps3_folder(&game, "BLES00001");
+        std::fs::write(game.join("Great Game.sav"), b"made-up save").unwrap();
+        let found = found_game_folders(std::slice::from_ref(&lib.root));
+        let previews = preview_folders(&lib.db, std::slice::from_ref(&lib.root), &found);
+        let folder_move::FolderPreview::Move(plan) = &previews[0].1 else {
+            panic!("expected a move, got {:?}", previews[0].1);
+        };
+        let mut record = folder_move::apply(plan, lib.db.path(), &lib.journal).unwrap();
+        assert_eq!(
+            std::fs::read(record.destination.join("Great Game.sav")).unwrap(),
+            b"made-up save"
+        );
+        assert_eq!(
+            record.destination.file_name(),
+            game.file_name(),
+            "the folder keeps its name"
+        );
+        folder_move::undo(&mut record, &lib.journal).unwrap();
+        assert_eq!(
+            std::fs::read(game.join("Great Game.sav")).unwrap(),
+            b"made-up save"
+        );
+    }
+}
