@@ -242,10 +242,10 @@ impl EmulatorInventoryPageState {
             None => InventorySource::ReadOnly,
         };
         self.review_journal = None;
+        self.error = None;
         self.start_records_read(source, roots);
         #[cfg(test)]
         self.wait_for_records();
-        self.error = None;
     }
 
     fn refresh_with_inventory(
@@ -258,11 +258,11 @@ impl EmulatorInventoryPageState {
         // BEFORE the read: its answer may bring the review of an update just
         // finished (`undo_review_wanted`), which must not be wiped after it.
         self.review_journal = None;
+        self.error = None;
         self.start_records_read(InventorySource::Given(inventory.clone()), roots);
         #[cfg(test)]
         self.wait_for_records();
         self.inventory = Some(inventory);
-        self.error = None;
     }
 
     /// Fresh evidence: EmuWiz's own launch tracking AND a process scan for the
