@@ -522,6 +522,7 @@ pub(super) mod folder_mounts {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
+    #[cfg_attr(test, allow(dead_code))]
     pub(in super::super) fn default_path() -> Option<PathBuf> {
         archivefs_core::app_dirs::data_path("save-folder-mounts.json").ok()
     }
