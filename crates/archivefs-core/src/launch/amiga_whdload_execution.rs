@@ -74,15 +74,17 @@ fn amiberry_kickstart_arguments(
     let refused = |detail: &str| AmigaWHDLoadLaunchError {
         detail: detail.into(),
     };
-    let places = KickstartPlaces::read();
-    let (settings, slave, executable) = (
+    let places = KickstartPlaces::reader();
+    let (settings, package, slave, executable) = (
         command.profile_configuration.clone(),
+        command.target.clone(),
         command.slave.clone(),
         command.executable.clone(),
     );
     let (sender, answer) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let start = check_amiberry_helpers(&settings, &slave, Some(&executable), &places);
+        let start =
+            check_amiberry_helpers(&settings, &package, &slave, Some(&executable), &places());
         let same = start.still_the_same();
         let _ = sender.send((start, same));
     });
@@ -110,7 +112,7 @@ pub fn preflight_amiga_whdload_launch(
         .command
         .as_ref()
         .ok_or_else(|| AmigaWHDLoadLaunchError {
-            detail: format!("WHDLoad launch blocked: {:?}", plan.blockers),
+            detail: super::amiga_whdload_command::blocked_message(&plan.blockers),
         })?;
     regular_file(&command.executable, "emulator executable")?;
     regular_file(&command.profile_configuration, "WHDLoad emulator profile")?;
