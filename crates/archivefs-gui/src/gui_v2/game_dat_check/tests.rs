@@ -686,9 +686,13 @@ mod one_action_in_game_details {
         assert!(
             strings
                 .iter()
-                .any(|line| line == "Verification: Not checked yet")
+                .any(|line| line == "Catalogue check: Not checked yet")
         );
-        assert!(!strings.iter().any(|line| line == "Verification: Verified"));
+        assert!(
+            !strings
+                .iter()
+                .any(|line| line == "Catalogue check: Verified")
+        );
         // Bound already, so painting the check page reads no real inventory.
         app.game_dat_check.target = Some(Target::of(&game));
         click(&context, &mut app, "Verify this game");
@@ -706,7 +710,11 @@ mod one_action_in_game_details {
         let strings = shown(&context, &mut app);
         assert_eq!(count(&strings, "Re-check this game"), 1, "{strings:?}");
         assert_eq!(count(&strings, "Verify this game"), 0);
-        assert!(strings.iter().any(|line| line == "Verification: Verified"));
+        assert!(
+            strings
+                .iter()
+                .any(|line| line == "Catalogue check: Verified")
+        );
         // The card's own action is the saved result, not another check.
         assert!(
             strings
@@ -723,7 +731,11 @@ mod one_action_in_game_details {
         let mut app = details(&context, f.library(), legacy.archive.id, card);
         let strings = shown(&context, &mut app);
         assert_eq!(count(&strings, "Re-check this game"), 1, "{strings:?}");
-        assert!(!strings.iter().any(|line| line == "Verification: Verified"));
+        assert!(
+            !strings
+                .iter()
+                .any(|line| line == "Catalogue check: Verified")
+        );
         assert!(strings.iter().any(|line| line
             == "To check it, use Re-check this game under More for this game."));
         app.game_dat_check.target = Some(Target::of(&legacy));
@@ -858,9 +870,13 @@ mod one_action_in_game_details {
         assert!(
             strings
                 .iter()
-                .any(|line| line == "Verification: Needs setup")
+                .any(|line| line == "Catalogue check: No game list for this system yet")
         );
-        assert!(!strings.iter().any(|line| line == "Verification: Verified"));
+        assert!(
+            !strings
+                .iter()
+                .any(|line| line == "Catalogue check: Verified")
+        );
         click(&context, &mut app, "Set up verification");
         assert_eq!(app.router.current, Route::PlatformCheck("SNES".into()));
     }

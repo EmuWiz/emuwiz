@@ -770,7 +770,8 @@ impl FirstMatchPlan {
 /// locations and retired rows of sources no longer configured (see
 /// `Library::with_history_retiring` in the GUI, which applies the same two
 /// rules). Reads EmuWiz's own rename journals beside the database and, for
-/// rows of removed sources only, whether their old path still exists.
+/// rows of removed sources only, whether their old path still exists. Every
+/// page that lists or counts games leaves these out by this one rule.
 pub(crate) fn old_location_rows(
     db: &Database,
     database_path: &Path,
