@@ -346,6 +346,7 @@ pub mod scan_links;
 pub mod scummvm_detection;
 pub mod text_damage;
 pub mod zip_cartridge_stage;
+pub mod zip_disc_set;
 pub mod zip_floppy_set;
 
 pub mod pico_storyware;
