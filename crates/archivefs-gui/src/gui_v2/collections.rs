@@ -967,7 +967,7 @@ impl App {
         match &mut self.collections.dialog {
             Dialog::None => {}
             Dialog::Create { name, game } => {
-                egui::Window::new("New collection")
+                crate::ui::components::centered_window("New collection")
                     .collapsible(false)
                     .resizable(false)
                     .show(context, |ui| {
@@ -995,7 +995,7 @@ impl App {
                 seen,
                 name,
             } => {
-                egui::Window::new("Rename collection")
+                crate::ui::components::centered_window("Rename collection")
                     .collapsible(false)
                     .resizable(false)
                     .show(context, |ui| {
@@ -1019,7 +1019,7 @@ impl App {
             }
             Dialog::Delete { collection } => {
                 let (name, count, _) = selected.unwrap_or_default();
-                egui::Window::new("Delete collection")
+                crate::ui::components::centered_window("Delete collection")
                     .collapsible(false)
                     .resizable(false)
                     .show(context, |ui| {
@@ -1047,7 +1047,7 @@ impl App {
                 let collection = *collection;
                 let (name, _, rows) = selected.unwrap_or_default();
                 let mut open = true;
-                egui::Window::new("No longer in the library")
+                crate::ui::components::centered_window("No longer in the library")
                     .open(&mut open)
                     .default_width(460.0)
                     .show(context, |ui| {

@@ -1358,8 +1358,14 @@ fn run_undo(
         } else {
             "Undo could not put everything back"
         };
+        // The bracket only when games were left out: never "(0 game(s) not reached)".
+        let not_reached = if not_reached_games > 0 {
+            format!(" ({not_reached_games} game(s) not reached)")
+        } else {
+            String::new()
+        };
         message = format!(
-            "{why}: {restored} move(s) are back, {not_put_back} record(s) ({not_reached_games} game(s) not reached) are not put back yet and stay journalled. Press Undo again to finish them.{}",
+            "{why}: {restored} move(s) are back, {not_put_back} record(s){not_reached} are not put back yet and stay journalled. Press Undo again to finish them.{}",
             if problems.is_empty() {
                 String::new()
             } else {
@@ -2167,10 +2173,10 @@ mod tests {
         );
         let ids: Vec<_> = outcome.left_folders.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["a", "b"], "order kept, nothing dropped");
+        assert!(outcome.message.contains("2 record(s) are not put back yet"));
         assert!(
-            outcome
-                .message
-                .contains("2 record(s) (0 game(s) not reached) are not put back yet")
+            !outcome.message.contains("not reached"),
+            "no bracket when no game was left out"
         );
         assert!(outcome.message.contains("Press Undo again"));
         assert_eq!(progress.done.load(Ordering::Relaxed), 0);

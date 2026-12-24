@@ -648,7 +648,7 @@ pub(super) fn show_library_views_editor(
         };
         let dialog_size =
             library_view_dialog_size(ui.ctx().input(|input| input.screen_rect().size()));
-        egui::Window::new(title)
+        crate::ui::components::centered_window(title)
             .collapsible(false)
             .resizable(true)
             .default_size(dialog_size)

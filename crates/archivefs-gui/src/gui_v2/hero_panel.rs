@@ -31,8 +31,8 @@ pub(super) fn hero_panel(
 ) {
     let compact = blue_compact(ui);
     let height = if compact { COMPACT_HEIGHT } else { HEIGHT };
-    // Keep the page's margin on the right, where the scroll bar sits.
-    let width = (ui.available_width() - 14.0).max(120.0);
+    // As wide as the page's cards, so the right edges line up.
+    let width = ui.available_width().max(120.0);
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let art = front::bundled_art(ui.ctx(), art_name, art_bytes);
     front::paint_hero(ui.painter(), rect, art.as_ref());
@@ -56,13 +56,15 @@ pub(super) fn hero_panel(
                 .color(Color32::WHITE),
         );
     });
+    // The sentence wraps within the words' width: a long one is shown whole
+    // on a second line, never cut off with an ellipsis.
     words.add(
         egui::Label::new(
             RichText::new(subtitle)
                 .size(kit::BODY)
                 .color(blue::PRIMARY_TEXT),
         )
-        .truncate(),
+        .wrap(),
     );
     words.add_space(if compact { 6.0 } else { 12.0 });
     words.horizontal_wrapped(|ui| {
@@ -189,5 +191,48 @@ mod tests {
         // Nothing may move between them.
         assert_eq!(used[0], used[1], "the hero must not change height");
         assert!(used[1] >= HEIGHT.min(COMPACT_HEIGHT));
+    }
+
+    /// The Save Centre's sentence is long: at 1280 it is shown whole (wrapped),
+    /// never cut off with an ellipsis, and the hero keeps its height.
+    #[test]
+    fn a_long_subtitle_wraps_instead_of_being_cut_off() {
+        let sentence = "Your game saves, memory cards and save states in one place. Inspection never changes them.";
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(1008.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut elided = None;
+        let mut used = 0.0;
+        for _ in 0..2 {
+            let output = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let before = ui.cursor().top();
+                    hero_panel(
+                        ui,
+                        "hero-wrap",
+                        &[],
+                        NavIcon::Card,
+                        "Title",
+                        sentence,
+                        |_| {},
+                    );
+                    used = ui.cursor().top() - before;
+                });
+            });
+            for clipped in &output.shapes {
+                if let egui::epaint::Shape::Text(text) = &clipped.shape
+                    && text.galley.job.text == sentence
+                {
+                    elided = Some(text.galley.elided);
+                }
+            }
+        }
+        assert_eq!(elided, Some(false), "the sentence must not be elided");
+        assert!(used >= HEIGHT.min(COMPACT_HEIGHT));
     }
 }

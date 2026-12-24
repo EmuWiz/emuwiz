@@ -2282,7 +2282,7 @@ impl super::App {
                 let mut cancelled = false;
                 let busy = self.storage.recompress.job.is_some()
                     || self.storage.recompress.undo_job.is_some();
-                egui::Window::new("Confirm undo")
+                crate::ui::components::centered_window("Confirm undo")
                     .collapsible(false)
                     .resizable(false)
                     .show(ui.ctx(), |ui| {

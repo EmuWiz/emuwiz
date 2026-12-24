@@ -342,7 +342,7 @@ impl BiosProjectionPageState {
             return;
         };
         let mut close = false;
-        egui::Window::new("Preview BIOS setup")
+        crate::ui::components::centered_window("Preview BIOS setup")
             .collapsible(false)
             .show(ui.ctx(), |ui| {
                 ui.label(format!("Emulator: {}", dialog.plan.emulator));
@@ -415,7 +415,7 @@ impl BiosProjectionPageState {
             return;
         };
         let mut close = false;
-        egui::Window::new("Undo BIOS setup")
+        crate::ui::components::centered_window("Undo BIOS setup")
             .collapsible(false)
             .show(ui.ctx(), |ui| {
                 ui.label(format!("Emulator: {}", dialog.transaction.emulator));

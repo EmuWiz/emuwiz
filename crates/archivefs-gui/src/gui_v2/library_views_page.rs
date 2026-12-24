@@ -180,7 +180,7 @@ impl App {
         let mut confirmed = false;
         let mut cancelled = false;
         if let Some(action) = &state.confirmation {
-            egui::Window::new("Confirm Library View changes")
+            crate::ui::components::centered_window("Confirm Library View changes")
                 .collapsible(false).resizable(false).show(ui.ctx(), |ui| {
                     if let Some((view, plan)) = &app.library_view_last_plan {
                         ui.label(format!("View: {}", view.name));
