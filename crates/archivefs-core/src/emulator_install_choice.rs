@@ -641,6 +641,27 @@ fn ignoring_choices() -> bool {
     IGNORE_CHOICES.with(std::cell::Cell::get)
 }
 
+/// [`get`], but nothing inside [`without_choice`]: the choice in force for
+/// the decision being made now.
+#[must_use]
+pub fn get_in_force(emulator_id: &str) -> Option<Choice> {
+    if ignoring_choices() {
+        None
+    } else {
+        get(emulator_id)
+    }
+}
+
+/// [`choices_unreadable`], but nothing inside [`without_choice`].
+#[must_use]
+pub fn choices_unreadable_in_force() -> Option<PathBuf> {
+    if ignoring_choices() {
+        None
+    } else {
+        choices_unreadable()
+    }
+}
+
 /// Runs `work` with every finder on this thread reporting all the
 /// installations it finds, whatever the player chose. Emulator Setup checks
 /// each copy this way, so a copy that is not the chosen one can still be
@@ -706,6 +727,22 @@ pub enum ChosenCopyProblem {
     FlatpakNotStartable,
 }
 
+/// Why a program the player set (a saved choice, or an older program setting)
+/// leaves Play nothing to start: gone, on an unplugged drive, or there but
+/// not startable yet.
+#[must_use]
+pub fn program_problem(path: &Path) -> ChosenCopyProblem {
+    if path.is_file() {
+        return ChosenCopyProblem::NotReady;
+    }
+    match path.parent() {
+        Some(folder) if !folder.is_dir() => ChosenCopyProblem::PlaceUnavailable {
+            folder: folder.to_path_buf(),
+        },
+        _ => ChosenCopyProblem::Gone,
+    }
+}
+
 /// Why `emulator_id`'s saved choice leaves Play nothing to start. Call it
 /// only when no settings folder of that emulator can be started. `None`
 /// when nothing is chosen.
@@ -727,17 +764,7 @@ pub fn chosen_copy_problem_for(
         return Some(ChosenCopyProblem::ChoicesUnreadable { kept_copy });
     }
     match choice? {
-        Choice::Path { path } => {
-            if path.is_file() {
-                return Some(ChosenCopyProblem::NotReady);
-            }
-            match path.parent() {
-                Some(folder) if !folder.is_dir() => Some(ChosenCopyProblem::PlaceUnavailable {
-                    folder: folder.to_path_buf(),
-                }),
-                _ => Some(ChosenCopyProblem::Gone),
-            }
-        }
+        Choice::Path { path } => Some(program_problem(&path)),
         Choice::Flatpak { app_id } => {
             let roots = crate::launch::installation_known::KnownInstallRoots::from_environment()?;
             Some(flatpak_problem(emulator_id, &app_id, &roots))

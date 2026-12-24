@@ -256,10 +256,70 @@ pub(crate) fn gone_with_other_copy(
     )
 }
 
+/// The question text when more than one xemu is there and none is chosen.
+pub(crate) const XEMU_ASK_START: &str = "there is more than one xemu here";
+const ONCE_PROGRAM_AT: &str = " You can play once with the xemu at ";
+const ONCE_FLATPAK: &str = " You can play once with the xemu Flatpak.";
+const ONCE_SEVERAL: &str =
+    " More than one other xemu was found; open Emulator Setup to choose which one.";
+
+/// What the card says about playing once with another xemu: the one other
+/// that can start, with its drive named when it differs, or where to go when
+/// there are several. Empty when there is none.
+#[must_use]
+pub(crate) fn xemu_once_sentence(
+    others: &[archivefs_core::patch_manager::XemuOnce],
+    chosen_flatpak: bool,
+) -> String {
+    use archivefs_core::patch_manager::XemuOnce;
+    match others {
+        [] => String::new(),
+        [XemuOnce::Program(path)] => format!(
+            "{ONCE_PROGRAM_AT}{}.{}",
+            path.display(),
+            if chosen_flatpak {
+                " It uses xemu's own drive and saves, not the Flatpak's."
+            } else {
+                ""
+            }
+        ),
+        [XemuOnce::Flatpak] => format!("{ONCE_FLATPAK} It uses the Flatpak's own drive and saves."),
+        _ => ONCE_SEVERAL.to_owned(),
+    }
+}
+
+/// The one-time xemu a refusal's text offers, and the button's label.
+#[must_use]
+pub(crate) fn xemu_once_from(
+    detail: &str,
+) -> Option<(archivefs_core::patch_manager::XemuOnce, String)> {
+    use archivefs_core::patch_manager::XemuOnce;
+    if let Some((_, rest)) = detail.split_once(ONCE_PROGRAM_AT) {
+        let path = rest.split(". It uses ").next().unwrap_or(rest);
+        let path = path.strip_suffix('.').unwrap_or(path);
+        let note = if rest.contains("not the Flatpak's") {
+            " (its own drive and saves, not the Flatpak's)"
+        } else {
+            ""
+        };
+        return Some((
+            XemuOnce::Program(PathBuf::from(path)),
+            format!("Play once using xemu at {path}{note}"),
+        ));
+    }
+    detail.contains(ONCE_FLATPAK).then(|| {
+        (
+            XemuOnce::Flatpak,
+            "Play once using the xemu Flatpak (its own drive and saves)".to_owned(),
+        )
+    })
+}
+
 /// Whether a blocker's text is one of these refusals.
 #[must_use]
 pub(crate) fn is_refusal(detail: &str) -> bool {
-    (detail.starts_with(GONE_START) && detail.contains(" you chose "))
+    detail.starts_with(XEMU_ASK_START)
+        || (detail.starts_with(GONE_START) && detail.contains(" you chose "))
         || flatpak_not_startable(detail).is_some()
 }
 
@@ -286,7 +346,16 @@ fn refusal_entry(detail: &str) -> Option<&'static Choosable> {
 pub(crate) fn offered_copy(detail: &str) -> Option<(&'static str, PathBuf)> {
     let entry = refusal_entry(detail)?;
     let (_, other) = detail.rsplit_once(OTHER_COPY_AT)?;
-    let other = other.strip_suffix('.').unwrap_or(other);
+    // The path ends where the "Play once" words begin (they follow it).
+    let other = [ONCE_PROGRAM_AT, ONCE_FLATPAK, ONCE_SEVERAL]
+        .iter()
+        .filter_map(|marker| other.find(marker))
+        .min()
+        .map_or(other, |end| &other[..end]);
+    let other = other
+        .trim_end()
+        .strip_suffix('.')
+        .unwrap_or(other.trim_end());
     (!other.is_empty()).then(|| (entry.choice_id, PathBuf::from(other)))
 }
 
@@ -3085,5 +3154,35 @@ mod tests {
         // No choice: nothing is explained.
         let unchosen = unusable(&[folder(false)], |_| None, |_| None, |_| None);
         assert!(unchosen.is_empty(), "{unchosen:?}");
+    }
+
+    /// Reviewer A point 4: the card's words name the one other xemu that can
+    /// play once, and its drive when it differs; several send to Emulator
+    /// Setup; the button parses back exactly what the words said.
+    #[test]
+    fn the_play_once_words_round_trip_and_name_the_other_drive() {
+        use archivefs_core::patch_manager::XemuOnce;
+        let program = XemuOnce::Program("/home/p/Applications/xemu-kvm".into());
+        let said = xemu_once_sentence(std::slice::from_ref(&program), true);
+        let (once, label) =
+            xemu_once_from(&format!("The copy of xemu you chose can't be found.{said}"))
+                .expect("offered");
+        assert_eq!(once, program);
+        assert!(label.contains("/home/p/Applications/xemu-kvm"), "{label}");
+        assert!(label.contains("not the Flatpak's"), "{label}");
+        // Both native: the same settings folder, nothing to say about a drive.
+        let same = xemu_once_sentence(std::slice::from_ref(&program), false);
+        let (_, label) = xemu_once_from(&same).unwrap();
+        assert!(!label.contains("drive"), "{label}");
+        // The Flatpak: its own drive and saves, named.
+        let flatpak = xemu_once_sentence(&[XemuOnce::Flatpak], false);
+        let (once, label) = xemu_once_from(&flatpak).unwrap();
+        assert_eq!(once, XemuOnce::Flatpak);
+        assert!(label.contains("own drive and saves"), "{label}");
+        // Several, or none: no button, and the words say where to go.
+        assert!(
+            xemu_once_from(&xemu_once_sentence(&[XemuOnce::Flatpak, program], false)).is_none()
+        );
+        assert!(xemu_once_sentence(&[], false).is_empty());
     }
 }

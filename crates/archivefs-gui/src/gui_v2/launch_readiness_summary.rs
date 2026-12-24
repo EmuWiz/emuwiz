@@ -361,6 +361,39 @@ pub(crate) fn play_once_route<'plan>(
     })
 }
 
+/// The one-time xemu "Play once" offers on a held xemu card, with the
+/// button's label: the other xemu the card's text names. Used for this start
+/// only.
+#[must_use]
+pub(crate) fn xemu_once_offer(
+    plan: &LaunchPlan,
+) -> Option<(archivefs_core::patch_manager::XemuOnce, String)> {
+    plan.candidates.iter().find_map(|candidate| {
+        let LaunchTarget::Standalone { adapter_id, .. } = &candidate.target else {
+            return None;
+        };
+        if *adapter_id != "xemu" {
+            return None;
+        }
+        candidate
+            .blockers
+            .iter()
+            .map(|blocker| blocker.detail.as_str())
+            // A refused game or system choice holds the card with a warning
+            // that carries the same words.
+            .chain(
+                candidate
+                    .warnings
+                    .iter()
+                    .filter(|warning| {
+                        warning.kind == LaunchWarningKind::PreferredLaunchChoiceUnavailable
+                    })
+                    .map(|warning| warning.detail.as_str()),
+            )
+            .find_map(crate::emulator_setup::chosen_copy::xemu_once_from)
+    })
+}
+
 /// The one-time choice "Play once using …" makes: kept in memory for the
 /// next launch of this game only, never saved (no default, no installation
 /// choice, no remembered profile). `launchable` as in [`play_once_route`].
@@ -435,6 +468,36 @@ pub(crate) fn held_choice_gated(
             )
         });
     let Some(stopped) = stopped else {
+        // An xemu that was asked or refused by the one xemu decision (a gone
+        // game or system choice, say): its own reason, Fix, and the one other
+        // xemu it names for Play once; never "can't be read". A saved-choices
+        // file that cannot be read is not xemu's to fix: it keeps its own line
+        // below (no "Fix xemu" that cannot repair it).
+        let xemu_warning = plan.candidates.iter().find_map(|candidate| {
+            matches!(&candidate.target, LaunchTarget::Standalone { adapter_id, .. } if *adapter_id == "xemu")
+                .then(|| {
+                    candidate.warnings.iter().find(|warning| {
+                        warning.kind == LaunchWarningKind::PreferredLaunchChoiceUnavailable
+                    })
+                })
+                .flatten()
+        });
+        if let Some(warning) = xemu_warning
+            && !warning
+                .detail
+                .starts_with("Saved emulator choices cannot be read")
+            && !chosen_copy::is_choices_unreadable_text(&warning.detail)
+        {
+            return Some(HeldChoice {
+                line: warning.detail.clone(),
+                name: Some("xemu".to_owned()),
+                adapter: Some("xemu"),
+                fixes: vec![(ReadinessAction::SetUpEmulator, "Fix xemu".to_owned())],
+                unfixable: None,
+                play_once: xemu_once_offer(plan).map(|(_, label)| (label, "xemu-once".to_owned())),
+                saved_default: true,
+            });
+        }
         // Held by a saved emulator choice that can't be used, or by saved
         // choices that can't be read (nothing in Emulator Setup helps there).
         let Some(saved) = saved else {
@@ -500,12 +563,23 @@ pub(crate) fn held_choice_gated(
         // The saved choices can't be read, so the player may never have
         // chosen this emulator: say that, never that a chosen copy is gone.
         detail.to_owned()
+    } else if detail.starts_with(chosen_copy::XEMU_ASK_START) {
+        // Nothing is chosen and several are there: the question itself.
+        let mut question = detail.to_owned();
+        if let Some(first) = question.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        format!("{}.", question.trim_end_matches('.'))
     } else {
         chosen_copy::held_sentence(display_name, detail)
     };
     if let Some(own) = own {
         line.push_str(&format!(" {display_name}'s own check: {own}."));
     }
+    // A held xemu: "Play once using <the other xemu>" (named by its place),
+    // starting that one for this game once and saving nothing.
+    let play_once = play_once
+        .or_else(|| xemu_once_offer(plan).map(|(_, label)| (label, "xemu-once".to_owned())));
     Some(HeldChoice {
         line,
         name: Some(display_name.to_owned()),

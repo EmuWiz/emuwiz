@@ -49,6 +49,8 @@ use crate::launch_readiness_page::held_look::{Held, Looker};
 pub(crate) enum FactKind {
     /// Whether the copy the player chose can be used, and the other copies.
     Copies,
+    /// Which xemu starts for an Xbox game, and the settings it may use.
+    Xemu,
 }
 
 /// What a worker found out about installed programs.
@@ -62,6 +64,38 @@ pub(crate) enum ProgramFacts {
         problem: Option<ChosenCopyProblem>,
         others: Vec<PathBuf>,
     },
+    /// xemu's one decision with the settings folders it allows.
+    Xemu(Box<XemuLook>),
+}
+
+/// What a worker worked out about xemu for one Xbox game: the one decision
+/// (`decide_xemu`) and the settings folders Play may use, all plain values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct XemuLook {
+    pub(crate) decision: archivefs_core::launch::XemuDecision,
+    pub(crate) inputs: Vec<archivefs_core::launch::StandaloneProfileInput>,
+    pub(crate) default_profile: Option<String>,
+    /// The roots that start exactly the decided xemu (see `roots_for_decided`).
+    pub(crate) roots: archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+    /// The settings found with `roots`.
+    pub(crate) discovery: archivefs_core::patch_manager::XemuProfileDiscovery,
+    /// Every other xemu that could be chosen for this game, with what
+    /// starting exactly it needs.
+    pub(crate) alternatives: Vec<XemuAlternative>,
+    /// What is wrong with the installation chosen in Emulator Setup (or the
+    /// older program setting), read where the disk is read.
+    pub(crate) chosen_problem: Option<ChosenCopyProblem>,
+    /// Other copies of xemu a renamed or moved one may be replaced by
+    /// ("Use ... instead"); read where the disk is read, never in a test.
+    pub(crate) other_copies: Vec<PathBuf>,
+}
+
+/// What starting one particular xemu, other than the decided one, needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct XemuAlternative {
+    pub(crate) profile_id: String,
+    pub(crate) discovery: archivefs_core::patch_manager::XemuProfileDiscovery,
+    pub(crate) roots: archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
 }
 
 /// What an answer depends on. Built from values already in memory.
