@@ -3628,7 +3628,16 @@ impl App {
         // Identification confidence only; requirements and Play stay on the card.
         if let Some(identity) = self.detail_identity_wording(game) {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(format!("Identity: {}", identity.label));
+                // One status line. The catalogue (DAT) half is added only where
+                // it says something else; both facts are in the hover text.
+                let dat = game.dat_identity_summary();
+                ui.strong(format!("Identity: {}", identity.label))
+                    .on_hover_text(super::status_words::hover(game));
+                if dat != identity.label
+                    && super::status_words::dat_adds_something(identity.label, dat)
+                {
+                    ui.small(format!("· Catalogue (DAT): {dat}"));
+                }
                 let label = if identity.is_verified() {
                     "View evidence"
                 } else {
