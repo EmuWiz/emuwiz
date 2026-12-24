@@ -14,7 +14,6 @@ use eframe::egui;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Action {
-    DismissWelcome,
     DismissAndGoHome,
     /// The one first step: dismiss this page and open the folder picker.
     DismissAndAddFolder,

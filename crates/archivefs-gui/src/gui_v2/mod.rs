@@ -2324,10 +2324,6 @@ impl App {
     ) {
         match action {
             None => {}
-            Some(onboarding::Action::DismissWelcome) => {
-                self.welcome_dismissed = true;
-                self.preferences_dirty = Some(Instant::now());
-            }
             Some(onboarding::Action::DismissAndAddFolder) => {
                 self.welcome_dismissed = true;
                 self.preferences_dirty = Some(Instant::now());
