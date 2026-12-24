@@ -1197,7 +1197,10 @@ impl App {
 
     pub(super) fn rename_rule_card(&mut self, ui: &mut egui::Ui) {
         let has_games = self.has_rule_games();
-        let busy = self.rename_rule.busy() || self.canonical_organisation_job.is_some();
+        let busy = self.rename_rule.busy()
+            || self.canonical_organisation_job.is_some()
+            // The Organise Library page is moving games or putting them back.
+            || self.folder_check.organise.changing();
         if !self.rename_rule.permissions.checked {
             self.rename_rule.permissions.checked = true;
             if let Ok((_, journal, _)) = self.rename_rule.locations() {
@@ -1232,8 +1235,14 @@ impl App {
             self.rename_rule.start_preview(games);
         }
         if actions.apply && self.load_job.is_none() {
-            self.rename_rule.start_apply();
-            self.track_rename_activity();
+            if self.folder_check.organise.changing() {
+                // Said on screen, never dropped quietly.
+                self.rename_rule.message =
+                    Some(super::rename_scope::ORGANISE_RUNNING_NOTICE.into());
+            } else {
+                self.rename_rule.start_apply();
+                self.track_rename_activity();
+            }
         }
         if actions.undo {
             self.rename_rule.start_undo();

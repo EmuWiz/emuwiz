@@ -298,32 +298,114 @@ fn a_chosen_program_that_has_gone_is_all_that_is_said_of_its_emulator() {
         explicit_executables: Vec::new(),
         known_version_outputs: Default::default(),
     });
-    for (saved_under, adapter) in [("Amiberry", "amiberry"), ("FS-UAE", "fsuae")] {
-        let gone = game
-            .root
-            .path()
-            .join(format!("{saved_under}-gone.AppImage"));
-        set_in_memory_for_test(saved_under, Some(Choice::Path { path: gone.clone() }));
-        let input = game.input();
-        set_in_memory_for_test(saved_under, None);
-        let candidate = candidate_of(adapter, &input).expect("the emulator is named");
-        assert_eq!(candidate.readiness, LaunchReadiness::Blocked, "{adapter}");
-        assert!(!candidate.blockers.is_empty(), "{adapter}");
-        for blocker in &candidate.blockers {
-            assert_eq!(
-                blocker.kind,
-                LaunchBlockerKind::ProfileIneligible,
-                "{adapter}: {}",
-                blocker.detail
-            );
-            assert!(
-                crate::emulator_setup::chosen_copy::is_refusal(&blocker.detail)
-                    && blocker.detail.contains(&gone.display().to_string()),
-                "{adapter}: {}",
-                blocker.detail
-            );
+    // What the computer has on its own PATH (FS-UAE in /usr/bin, say) is
+    // shut out, so the test proves the same on every computer. A made-up
+    // other copy is not offered here: the worker that looks for the programs
+    // cannot see a test's in-memory choice, so it would not know which copy
+    // was chosen (the real app's choices are global). That a gone chosen
+    // program leaves no other copy found is
+    // `amiga_chosen_tests::a_chosen_program_that_is_gone_is_named_and_no_other_takes_its_place`.
+    {
+        let _search = archivefs_core::patch_manager::search_path_for_test(Vec::new());
+        // The set-ups found stand until asked for again.
+        launch_readiness_page::amiga_boot::look_again();
+        for (saved_under, adapter) in [("Amiberry", "amiberry"), ("FS-UAE", "fsuae")] {
+            let gone = game
+                .root
+                .path()
+                .join(format!("{saved_under}-gone.AppImage"));
+            set_in_memory_for_test(saved_under, Some(Choice::Path { path: gone.clone() }));
+            let input = game.input();
+            set_in_memory_for_test(saved_under, None);
+            let candidate = candidate_of(adapter, &input).expect("the emulator is named");
+            assert_eq!(candidate.readiness, LaunchReadiness::Blocked, "{adapter}");
+            assert!(!candidate.blockers.is_empty(), "{adapter}");
+            for blocker in &candidate.blockers {
+                assert_eq!(
+                    blocker.kind,
+                    LaunchBlockerKind::ProfileIneligible,
+                    "{adapter}: {}",
+                    blocker.detail
+                );
+                assert!(
+                    crate::emulator_setup::chosen_copy::is_refusal(&blocker.detail)
+                        && blocker.detail.contains(&gone.display().to_string()),
+                    "{adapter}: {}",
+                    blocker.detail
+                );
+            }
         }
     }
+}
+
+/// A chosen FS-UAE that has gone holds the game with the chosen program's own
+/// sentence (never "no start-up set", never another emulator on its own); an
+/// FS-UAE that is there but has no WHDLoad start-up set still says so.
+#[test]
+fn a_gone_fs_uae_holds_the_game_and_one_that_is_there_still_names_its_helper_set() {
+    use archivefs_core::emulator_install_choice::{Choice, set_in_memory_for_test};
+    let Some(game) = Game::new() else {
+        return;
+    };
+    let _worker = crate::storage_gate::as_worker();
+    launch_readiness_page::amiga_boot::use_roots(AmigaProfileDiscoveryRoots {
+        home: game.root.path().to_path_buf(),
+        xdg_config_home: game.root.path().join("config"),
+        xdg_data_home: game.root.path().join("data"),
+        explicit_configuration_roots: Vec::new(),
+        portable_configuration_roots: Vec::new(),
+        explicit_executables: Vec::new(),
+        known_version_outputs: Default::default(),
+    });
+    // Nothing chosen: a made-up FS-UAE of its own (never what the computer
+    // has installed) is there but has no WHDLoad start-up set, and says so.
+    let programs = game.root.path().join("made-up-programs");
+    std::fs::create_dir_all(&programs).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let program = programs.join("fs-uae");
+        std::fs::write(&program, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    set_in_memory_for_test("FS-UAE", None);
+    let plain = {
+        let _search = archivefs_core::patch_manager::search_path_for_test(vec![programs]);
+        launch_readiness_page::amiga_boot::look_again();
+        game.input()
+    };
+    let candidate = candidate_of("fsuae", &plain).expect("FS-UAE is named");
+    assert!(
+        candidate
+            .blockers
+            .iter()
+            .any(|blocker| blocker.kind == LaunchBlockerKind::WhdloadHelperMissing),
+        "{:?}",
+        candidate.blockers
+    );
+    // The chosen FS-UAE has gone and no other copy is found (the worker that
+    // looks cannot see a test's in-memory choice, so none is offered here).
+    let _search = archivefs_core::patch_manager::search_path_for_test(Vec::new());
+    launch_readiness_page::amiga_boot::look_again();
+    // The game is held with that program's sentence.
+    let gone = game.root.path().join("FS-UAE-gone.AppImage");
+    set_in_memory_for_test("FS-UAE", Some(Choice::Path { path: gone.clone() }));
+    let input = game.input();
+    set_in_memory_for_test("FS-UAE", None);
+    let candidate = candidate_of("fsuae", &input).expect("FS-UAE is named");
+    assert!(
+        candidate
+            .blockers
+            .iter()
+            .all(|blocker| blocker.kind != LaunchBlockerKind::WhdloadHelperMissing),
+        "{:?}",
+        candidate.blockers
+    );
+    let held = card(&input).held_choice.expect("the game is held");
+    assert!(
+        held.line.contains("FS-UAE") && !held.line.contains("start-up set"),
+        "{}",
+        held.line
+    );
 }
 
 /// One healthy floppy image on a made-up computer with FS-UAE and Amiberry.

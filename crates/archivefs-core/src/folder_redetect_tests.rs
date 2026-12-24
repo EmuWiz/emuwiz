@@ -380,11 +380,17 @@ fn a_folder_that_disagrees_with_one_above_or_inside_still_asks() {
 }
 
 #[test]
-fn the_iigs_and_pc_folders_stay_out_of_the_automatic_pass() {
+fn the_pc_folder_stays_out_of_the_automatic_pass() {
     let mut lib = Lib::new();
-    lib.game("apple-iigs/Game.iso", Some(("Apple II", "folder_alias")));
     lib.game("pc/Game.iso", Some(("PC", "folder_alias")));
     assert_eq!(auto(&mut lib), None);
+}
+
+#[test]
+fn an_apple_iigs_folder_is_settled_by_its_name_once_the_iigs_is_a_system() {
+    let mut lib = Lib::new();
+    lib.game("apple-iigs/Game.iso", Some(("Apple IIGS", "folder_alias")));
+    assert_eq!(auto(&mut lib).unwrap().folders, 1);
 }
 
 #[test]
@@ -535,4 +541,443 @@ fn a_folder_left_to_the_person_is_never_confirmed_by_its_name() {
     keep_asking_about(&lib.db_path, &lib.root.join("amiga")).unwrap();
     assert_eq!(auto(&mut lib), None);
     assert_eq!(lib.system_of("amiga/Ants.adf"), folder_alias("Amiga"));
+}
+
+#[test]
+fn a_moved_system_is_corrected_with_undo_but_stronger_sources_stay() {
+    let mut lib = Lib::new();
+    // Earlier lists folded the IIGS into Apple II.
+    lib.game("apple-iigs/Old.iso", Some(("Apple II", "folder_alias")));
+    lib.game("apple-iigs/Chosen.iso", Some(("Apple II", "manual")));
+    lib.game(
+        "apple-iigs/Verified.iso",
+        Some(("Apple II", "verified_dat")),
+    );
+    lib.game(
+        "apple-iigs/Header.iso",
+        Some(("Apple II", "header_identity")),
+    );
+    let looked = look_again_if_due(&mut lib.db, &lib.db_path, &lib.store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(looked.set, 1);
+    assert_eq!(
+        lib.system_of("apple-iigs/Old.iso"),
+        folder_alias("Apple IIGS")
+    );
+    for stays in ["Chosen", "Verified", "Header"] {
+        let (platform, _) = lib.system_of(&format!("apple-iigs/{stays}.iso")).unwrap();
+        assert_eq!(platform, "Apple II", "{stays} must stay put");
+    }
+    // The one Undo takes it back to Apple II.
+    assert_eq!(undo(&mut lib.db, &lib.db_path, &lib.store).unwrap(), 1);
+    assert_eq!(
+        lib.system_of("apple-iigs/Old.iso"),
+        folder_alias("Apple II")
+    );
+    // Exactly the earlier state: what the person set by hand is still theirs.
+    assert_eq!(
+        lib.system_of("apple-iigs/Chosen.iso"),
+        Some(("Apple II".to_string(), "manual".to_string()))
+    );
+    assert_eq!(
+        lib.system_of("apple-iigs/Verified.iso"),
+        Some(("Apple II".to_string(), "verified_dat".to_string()))
+    );
+}
+
+#[test]
+fn an_apple_ii_game_in_an_apple_ii_folder_stays_apple_ii() {
+    let mut lib = Lib::new();
+    lib.game("apple-ii/Old.iso", Some(("Apple II", "folder_alias")));
+    let looked = look_again_if_due(&mut lib.db, &lib.db_path, &lib.store).unwrap();
+    assert!(looked.is_none_or(|looked| looked.set == 0));
+    assert_eq!(lib.system_of("apple-ii/Old.iso"), folder_alias("Apple II"));
+}
+
+#[test]
+fn a_filled_in_choice_saves_nothing_until_the_person_presses_the_button() {
+    let mut lib = Lib::new();
+    lib.game("msx-turbo/Disk.dsk", None);
+    lib.game("msxy-things/Other.dsk", None);
+    let before: Vec<_> = lib
+        .db
+        .all_folder_games()
+        .unwrap()
+        .into_iter()
+        .map(|g| g.current)
+        .collect();
+    let found = crate::unsystemed_folders::unsystemed_folders(
+        &lib.db,
+        &lib.store,
+        &crate::source_availability::SourceProber::live(),
+    )
+    .unwrap();
+    let suggested = |name: &str| {
+        found
+            .folders
+            .iter()
+            .find(|folder| folder.folder.ends_with(name))
+            .and_then(|folder| folder.suggested.clone())
+    };
+    assert_eq!(suggested("msx-turbo").as_deref(), Some("MSX"));
+    // A short system name at the start of an ordinary word fills in nothing.
+    assert_eq!(suggested("msxy-things"), None);
+    // Nothing was saved by showing the choice.
+    let after: Vec<_> = lib
+        .db
+        .all_folder_games()
+        .unwrap()
+        .into_iter()
+        .map(|g| g.current)
+        .collect();
+    assert_eq!(before, after);
+    assert!(after.iter().all(Option::is_none));
+}
+
+#[test]
+fn a_file_ending_alone_never_sets_the_iigs_and_a_folder_name_does() {
+    let root = std::path::Path::new("/lib");
+    assert_eq!(
+        system_from_folder_name(&root.join("stuff/Game.2mg"), root),
+        FolderNameSays::Ask {
+            reason: "No system in the list goes by this folder's name.".into()
+        }
+    );
+    assert_eq!(
+        system_from_folder_name(&root.join("apple-iigs/Game.2mg"), root),
+        FolderNameSays::System("Apple IIGS".into())
+    );
+    assert!(matches!(
+        system_from_folder_name(&root.join("roms/Game.2mg"), root),
+        FolderNameSays::Ask { reason } if reason == "This name does not say a system."
+    ));
+}
+
+#[test]
+fn the_daphne_name_takes_no_game_from_a_system_that_has_it_and_sets_nothing_by_ending() {
+    // Folder name only: the system claims no file ending at all.
+    let daphne = crate::platform::PLATFORMS
+        .iter()
+        .find(|platform| platform.id == "Daphne")
+        .unwrap();
+    assert!(daphne.strong_extensions.is_empty() && daphne.weak_extensions.is_empty());
+    let mut lib = Lib::new();
+    lib.game("daphne/Verified.iso", Some(("Arcade", "verified_dat")));
+    lib.game("daphne/Chosen.iso", Some(("Arcade", "manual")));
+    lib.game("daphne/Plain.iso", None);
+    // An ordinary Arcade game elsewhere is not touched by the name.
+    lib.game("arcade/Other.iso", Some(("Arcade", "folder_alias")));
+    look_again_if_due(&mut lib.db, &lib.db_path, &lib.store).unwrap();
+    assert_eq!(
+        lib.system_of("daphne/Verified.iso"),
+        Some(("Arcade".to_string(), "verified_dat".to_string()))
+    );
+    assert_eq!(
+        lib.system_of("daphne/Chosen.iso"),
+        Some(("Arcade".to_string(), "manual".to_string()))
+    );
+    assert_eq!(lib.system_of("daphne/Plain.iso"), folder_alias("Daphne"));
+    assert_eq!(lib.system_of("arcade/Other.iso"), folder_alias("Arcade"));
+}
+
+#[test]
+fn a_folder_named_system_without_endings_never_takes_files_that_clearly_belong_to_another() {
+    let mut lib = Lib::new();
+    lib.game("apple-iigs/Game.iso", Some(("Apple IIGS", "folder_alias")));
+    lib.game("apple-iigs/Other.nes", Some(("Apple IIGS", "folder_alias")));
+    lib.game("apple-iigs/Disk.d64", Some(("Apple IIGS", "folder_alias")));
+    let candidates = folders::preview(&lib.db, &lib.store).unwrap();
+    let iigs = candidates
+        .iter()
+        .find(|candidate| candidate.folder.ends_with("apple-iigs"))
+        .unwrap();
+    assert_eq!(iigs.games, 1, "only the file no other system owns");
+    assert_eq!(iigs.left_out, 2, "the .nes and the .d64 stay out");
+}
+
+#[test]
+fn the_look_writes_in_short_steps_stops_between_them_and_resumes_without_repeats() {
+    use std::cell::Cell;
+    let mut lib = Lib::new();
+    let games = crate::database::confirmed_folders::WRITE_BATCH * 2 + 30;
+    for index in 0..games {
+        lib.game(&format!("amiga/Game{index}.iso"), None);
+    }
+    lib.game("amiga/Mine.iso", Some(("Atari 2600", "manual")));
+    // Stopped after the first step (the window closing).
+    let asked = Cell::new(0);
+    let first = look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| {
+        asked.set(asked.get() + 1);
+        asked.get() > 1
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(first.set, crate::database::confirmed_folders::WRITE_BATCH);
+    // The rest follows at the next start; nothing is written twice.
+    let rest = look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.set + rest.set, games);
+    // A second start writes nothing at all.
+    assert!(
+        look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| false)
+            .unwrap()
+            .is_none()
+    );
+    // Everything is one Undo, and the person's own choice was never touched.
+    assert_eq!(
+        lib.system_of("amiga/Mine.iso"),
+        Some(("Atari 2600".to_string(), "manual".to_string()))
+    );
+    assert_eq!(undoable(&lib.db, &lib.db_path), games);
+}
+
+#[test]
+fn a_stopped_confirmation_keeps_what_it_wrote_and_the_next_start_finishes_it() {
+    let mut lib = Lib::new();
+    let games = crate::database::confirmed_folders::WRITE_BATCH * 2 + 30;
+    for index in 0..games {
+        lib.game(
+            &format!("amiga/Game{index}.adf"),
+            Some(("Amiga", "folder_alias")),
+        );
+    }
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    assert!(
+        confirm_named_stoppable(&mut lib.db, &lib.db_path, &lib.store, &stop)
+            .unwrap()
+            .is_none()
+    );
+    stop.store(false, std::sync::atomic::Ordering::Relaxed);
+    let done = confirm_named_stoppable(&mut lib.db, &lib.db_path, &lib.store, &stop).unwrap();
+    // Every game has the folder's system, once, and the stopped run is not
+    // repeated at a third start.
+    let all = lib.db.all_folder_games().unwrap();
+    assert_eq!(
+        all.iter()
+            .filter(|game| game
+                .current
+                .as_ref()
+                .is_some_and(|(_, source)| source == "folder_name_auto"))
+            .count(),
+        games
+    );
+    assert!(done.is_some() || undoable(&lib.db, &lib.db_path) == games);
+    assert!(
+        confirm_named_stoppable(&mut lib.db, &lib.db_path, &lib.store, &stop)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_record_written_before_the_library_changes_nothing_when_the_library_never_follows() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Game.iso", None);
+    lib.game("amiga/Mine.iso", Some(("Atari 2600", "manual")));
+    let names = from_folder_names(&lib.db, &lib.db_path, &[]).unwrap();
+    let planned = lib.db.plan_from_folder_names(&names).unwrap();
+    assert_eq!(planned.len(), 1, "only the game without a system");
+    // The crash: the record has the step, the library does not.
+    let mut record = Record::default();
+    record.last.items.extend(
+        planned
+            .into_iter()
+            .map(|(archive_id, platform, before)| Item {
+                archive_id,
+                platform,
+                before,
+            }),
+    );
+    save(&record_path(&lib.db_path), &record).unwrap();
+    let undone = undo_counted(&mut lib.db, &lib.db_path, &lib.store).unwrap();
+    assert_eq!(undone.back, 0);
+    assert_eq!(lib.system_of("amiga/Game.iso"), None);
+    assert_eq!(
+        lib.system_of("amiga/Mine.iso"),
+        Some(("Atari 2600".to_string(), "manual".to_string()))
+    );
+    // And the next start still does the whole step.
+    let looked = look_again_if_due(&mut lib.db, &lib.db_path, &lib.store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(looked.set, 1);
+}
+
+#[test]
+fn undo_takes_a_game_changed_twice_back_to_its_first_state() {
+    let mut lib = Lib::new();
+    lib.game("apple-iigs/Game.iso", None);
+    let id = lib.db.all_folder_games().unwrap()[0].archive_id;
+    // Two looks: none → Apple II, then Apple II → Apple IIGS; and the second
+    // step planned twice (a crash between plan and write).
+    let first = lib
+        .db
+        .set_from_folder_names(&[(id, "Apple II".to_string())])
+        .unwrap();
+    let second = lib
+        .db
+        .set_from_folder_names(&[(id, "Apple IIGS".to_string())])
+        .unwrap();
+    let mut record = Record::default();
+    for (archive_id, platform, before) in first.into_iter().chain(second.clone()).chain(second) {
+        record.last.items.push(Item {
+            archive_id,
+            platform,
+            before,
+        });
+    }
+    save(&record_path(&lib.db_path), &record).unwrap();
+    let undone = undo_counted(&mut lib.db, &lib.db_path, &lib.store).unwrap();
+    assert_eq!((undone.back, undone.left), (1, 0));
+    assert_eq!(lib.system_of("apple-iigs/Game.iso"), None);
+}
+
+#[test]
+fn steps_are_appended_not_rewritten_and_undo_reads_them_all() {
+    let mut lib = Lib::new();
+    let games = crate::database::confirmed_folders::WRITE_BATCH * 2 + 5;
+    for index in 0..games {
+        lib.game(&format!("amiga/Game{index}.iso"), None);
+    }
+    let asked = std::cell::Cell::new(0);
+    look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| {
+        asked.set(asked.get() + 1);
+        asked.get() > 2
+    })
+    .unwrap();
+    // Two steps are in the journal, the record file itself was not rewritten.
+    let journal = steps_path(&record_path(&lib.db_path));
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap().lines().count(),
+        2
+    );
+    assert!(!record_path(&lib.db_path).exists());
+    assert_eq!(
+        undoable(&lib.db, &lib.db_path),
+        crate::database::confirmed_folders::WRITE_BATCH * 2
+    );
+    // Finishing merges them into the record and removes the journal.
+    look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| false).unwrap();
+    assert!(!journal.exists());
+    assert_eq!(undoable(&lib.db, &lib.db_path), games);
+}
+
+#[test]
+fn a_cut_last_line_is_cut_away_before_the_next_step_and_nothing_is_lost() {
+    let mut lib = Lib::new();
+    let games = crate::database::confirmed_folders::WRITE_BATCH + 20;
+    for index in 0..games {
+        lib.game(&format!("amiga/Game{index}.iso"), None);
+    }
+    let journal = steps_path(&record_path(&lib.db_path));
+    // A crash left half a line (planned, never applied).
+    std::fs::write(&journal, b"[{\"archive_id\":1,\"platform\":\"Am").unwrap();
+    look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| false).unwrap();
+    assert_eq!(undoable(&lib.db, &lib.db_path), games);
+}
+
+#[test]
+fn an_unreadable_line_in_the_middle_is_an_error_and_the_file_stays() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Game.iso", None);
+    let journal = steps_path(&record_path(&lib.db_path));
+    std::fs::write(&journal, b"[]\nnot json\n[]\n").unwrap();
+    assert!(look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| false).is_err());
+    assert!(journal.exists());
+    assert_eq!(std::fs::read(&journal).unwrap(), b"[]\nnot json\n[]\n");
+}
+
+#[test]
+fn steps_left_after_the_record_was_saved_count_twice_but_undo_once() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Game.iso", None);
+    let journal = steps_path(&record_path(&lib.db_path));
+    look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| false).unwrap();
+    let record = load(&record_path(&lib.db_path)).unwrap();
+    // A crash between saving the record and removing the steps file.
+    let line = serde_json::to_string(&record.last.items).unwrap();
+    std::fs::write(&journal, format!("{line}\n")).unwrap();
+    assert_eq!(undoable(&lib.db, &lib.db_path), 1);
+    let undone = undo_counted(&mut lib.db, &lib.db_path, &lib.store).unwrap();
+    assert_eq!((undone.back, undone.left), (1, 0));
+    assert_eq!(lib.system_of("amiga/Game.iso"), None);
+}
+
+#[test]
+fn a_line_cut_in_a_multi_byte_character_is_only_a_cut_line() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Game.iso", None);
+    let journal = steps_path(&record_path(&lib.db_path));
+    // "é" is two bytes; the line stops after the first.
+    let mut cut = b"[{\"archive_id\":1,\"platform\":\"".to_vec();
+    cut.push(0xC3);
+    std::fs::write(&journal, cut).unwrap();
+    assert!(load(&record_path(&lib.db_path)).is_ok());
+    look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| false).unwrap();
+    assert_eq!(undoable(&lib.db, &lib.db_path), 1);
+}
+
+/// Measures the passes on a COPY of a library (never the live one). Run by
+/// hand: `MORPHEUS_MEASURE_DIR=<0700 scratch dir with data/library.sqlite3>`.
+#[test]
+#[ignore]
+fn measure_the_automatic_passes_on_a_library_copy() {
+    use std::time::Instant;
+    let Some(dir) = std::env::var_os("MORPHEUS_MEASURE_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let db_path = dir.join("data/library.sqlite3");
+    std::fs::create_dir_all(dir.join("cfg")).unwrap();
+    let store = dir.join("cfg/confirmed-platform-folders.json");
+    let mut db = Database::open_or_create(&db_path).unwrap();
+    for run in 1..=2 {
+        let started = Instant::now();
+        let last = std::cell::Cell::new(Instant::now());
+        let longest = std::cell::Cell::new(std::time::Duration::ZERO);
+        let steps = std::cell::Cell::new(0usize);
+        let looked = look_again_stoppable(&mut db, &db_path, &store, &|| {
+            longest.set(longest.get().max(last.get().elapsed()));
+            last.set(Instant::now());
+            steps.set(steps.get() + 1);
+            false
+        })
+        .unwrap();
+        let look_time = started.elapsed();
+        let started = Instant::now();
+        let tick = std::cell::Cell::new(Instant::now());
+        let slowest = std::cell::Cell::new(std::time::Duration::ZERO);
+        let batches = std::cell::Cell::new(0usize);
+        let confirmed = confirm_named_watched(
+            &mut db,
+            &db_path,
+            &store,
+            &std::sync::atomic::AtomicBool::new(false),
+            &mut |_| {
+                slowest.set(slowest.get().max(tick.get().elapsed()));
+                tick.set(Instant::now());
+                batches.set(batches.get() + 1);
+            },
+        )
+        .unwrap();
+        println!(
+            "MEASURE run {run}: confirm steps {} slowest step (incl. 3 ms pause and planning) {:?}",
+            batches.get(),
+            slowest.get()
+        );
+        println!(
+            "MEASURE run {run}: look {:?} ({} steps, longest step incl. pause {:?}, set {:?}); confirm {:?} ({:?})",
+            look_time,
+            steps.get(),
+            longest.get(),
+            looked.map(|l| l.set),
+            started.elapsed(),
+            confirmed.map(|c| (c.folders, c.games)),
+        );
+        for name in [FILE_NAME, "folder-name-systems.steps"] {
+            let size = std::fs::metadata(db_path.with_file_name(name)).map_or(0, |m| m.len());
+            println!("MEASURE run {run}: {name} {size} bytes");
+        }
+    }
 }
