@@ -1,4 +1,5 @@
 //! Coverage proofs and explicit presence-only reconciliation. No cleanup or relink.
+use super::checks_follow_drive::Carried;
 use super::*;
 use crate::catalogue_health::{
     BoundRoot, CatalogueHealthReport, NestedBoundaryObservation, NestedState, REBIND_REVIEW_AGAIN,
@@ -688,6 +689,16 @@ impl Database {
         Ok((looked, found))
     }
 
+    /// Before the confirmation: see [`super::checks_follow_drive`].
+    pub(crate) fn carry_saved_checks(&mut self, review: &SourceRebindReview) -> Carried {
+        super::checks_follow_drive::carry(self, review)
+    }
+
+    /// After it.
+    pub(crate) fn finish_saved_checks(&self, source: i64, carried: &Carried) {
+        super::checks_follow_drive::finish(&self.path, source, carried);
+    }
+
     /// Commits a reviewed rebind. Every part of the review is checked again
     /// inside one immediate transaction: the source is still configured at the
     /// same path, its accepted generation and recorded binding are exactly what
@@ -697,6 +708,9 @@ impl Database {
     /// Writes only `source_scan_bindings`. It never edits archives, identity,
     /// observations, coverage or Missing evidence, and it records no scan: a new
     /// complete scan is still required before anything can be marked Missing.
+    ///
+    /// [`crate::rebind_source_after_review_at`] also keeps the saved checks of a
+    /// proven drive.
     pub fn confirm_source_rebind(&mut self, review: &SourceRebindReview) -> Result<()> {
         let stale = || ArchiveFsError::Database(REBIND_REVIEW_AGAIN.into());
         if SourceRootBinding::inspect(&review.path).as_ref() != Some(&review.current) {

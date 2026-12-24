@@ -138,7 +138,35 @@ pub(crate) fn undo_matches_relocation(ctx: &Context<'_>, undo: &Plan) -> Result<
         Some(sum) if !of_complete_sum.is_empty() && sum == *of_complete_sum => {}
         _ => return refuse("the relocation's recorded outcome"),
     }
-    let companions = fwd.companions.len() == undo.companions.len()
+    // Saves made beside the game since the move, which the Undo takes back
+    // with it (owner 2026-12-22): only after every file of the relocation,
+    // only same-drive, each a plain save with no library row or kept
+    // original, from the game's new folder back to its old one under the
+    // same name, and never a file of the relocation itself.
+    let carried = undo
+        .companions
+        .get(fwd.companions.len()..)
+        .unwrap_or_default();
+    let fwd_paths: Vec<&std::path::Path> = fwd
+        .members()
+        .flat_map(|m| [m.source_path.as_path(), m.destination_path.as_path()])
+        .collect();
+    let carried_ok = carried.is_empty()
+        || (fwd.strategy == Strategy::AtomicRename
+            && carried.iter().all(|c| {
+                c.role == CompanionRole::Save
+                    && c.catalogue_binding.is_none()
+                    && c.retired_path.is_none()
+                    && c.published_identity.as_ref() == Some(&c.source_identity)
+                    && c.source_path.parent() == fwd.source_path.parent()
+                    && c.destination_path.parent() == fwd.destination_path.parent()
+                    && c.source_path.file_name().is_some()
+                    && c.source_path.file_name() == c.destination_path.file_name()
+                    && !fwd_paths.contains(&c.source_path.as_path())
+                    && !fwd_paths.contains(&c.destination_path.as_path())
+            }));
+    let companions = carried_ok
+        && fwd.companions.len() <= undo.companions.len()
         && fwd
             .companions
             .iter()
@@ -239,20 +267,35 @@ pub fn plan_undo(ctx: &Context<'_>, txn_id: &str) -> Result<Plan, String> {
         }
         published.push(identity);
     }
-    let retired: Vec<_> = fwd.members().map(|m| m.retired_path.cloned()).collect();
+    let carried = super::plan::newer_saves_to_carry(fwd)?;
+    let mut retired: Vec<_> = fwd.members().map(|m| m.retired_path.cloned()).collect();
+    retired.extend(carried.iter().map(|_| None));
+    let mut companions = fwd.companions.clone();
+    for (c, identity) in companions.iter_mut().zip(&published[1..]) {
+        c.published_identity = Some(identity.clone());
+    }
+    let carried_any = !carried.is_empty();
+    companions.extend(carried);
+    let mut moving = super::shape::moving(fwd);
+    moving.extend(
+        companions[fwd.companions.len()..]
+            .iter()
+            .map(|c| super::shape::Moving {
+                source: c.source_path.clone(),
+                destination: c.destination_path.clone(),
+                bound: false,
+                released: false,
+            }),
+    );
     let (steps, pnr) = super::shape::undo(
         fwd.strategy,
-        &super::shape::moving(fwd),
+        &moving,
         &retired,
         &fwd.source_root.path,
         &fwd.destination_root.path,
         &undo_id,
     )?;
-    let mut companions = fwd.companions.clone();
-    for (c, identity) in companions.iter_mut().zip(&published[1..]) {
-        c.published_identity = Some(identity.clone());
-    }
-    Ok(Plan {
+    let mut plan = Plan {
         format: PLAN_FORMAT.into(),
         version: PLAN_VERSION,
         engine: ENGINE.into(),
@@ -275,15 +318,23 @@ pub fn plan_undo(ctx: &Context<'_>, txn_id: &str) -> Result<Plan, String> {
         point_of_no_return: pnr,
         retention: fwd.retention,
         dependency_digest: fwd.dependency_digest.clone(),
-        effects: vec![
-            "restores the original to its library location and the catalogue to name it".into(),
-        ],
+        effects: std::iter::once(
+            "restores the original to its library location and the catalogue to name it",
+        )
+        .chain(carried_any.then_some("takes the progress saved since the move back with the game"))
+        .map(String::from)
+        .collect(),
         filesystems: filesystems(fwd)?,
         filesystem_policy: fwd.filesystem_policy,
         published_identity: published.into_iter().next(),
         retired_path: fwd.retired_path.clone(),
         companions,
-    })
+    };
+    // Checked on the plan itself, which now takes the newer saves back.
+    if let Some(notice) = super::plan::no_progress_made_since_move(&plan)? {
+        plan.effects.push(notice.into());
+    }
+    Ok(plan)
 }
 
 /// Why Undo is not offered for `txn_id` now, or `None` when it is (I8).

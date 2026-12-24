@@ -287,3 +287,270 @@ fn a_chosen_program_that_has_gone_is_all_that_is_said_of_its_emulator() {
         }
     }
 }
+
+/// One healthy floppy image on a made-up computer with FS-UAE and Amiberry.
+struct Floppy {
+    game: Game,
+    roots: AmigaProfileDiscoveryRoots,
+    fs_uae: PathBuf,
+    amiberry: PathBuf,
+}
+
+impl Floppy {
+    /// `amiberry_set_up`: whether Amiberry has a saved configuration that can
+    /// start a floppy. Without one it is there and can start none.
+    fn new(amiberry_set_up: bool) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let place = |name: &str| root.path().join(name);
+        // The ordinary places for settings and programs, nothing set by hand.
+        for folder in [
+            "Amiga",
+            "config/fs-uae",
+            "config/amiberry/configs",
+            "home/Applications",
+        ] {
+            std::fs::create_dir_all(place(folder)).unwrap();
+        }
+        let path = place("Amiga/SunnyQuest.adf");
+        let mut floppy = vec![0_u8; 901_120];
+        floppy[..4].copy_from_slice(b"DOS\0");
+        std::fs::write(&path, floppy).unwrap();
+        let rom = place("made-up.rom");
+        std::fs::write(&rom, b"not a real ROM").unwrap();
+        std::fs::write(
+            place("config/fs-uae/fs-uae.conf"),
+            format!("amiga_model = A500\nkickstart_file = {}\n", rom.display()),
+        )
+        .unwrap();
+        std::fs::write(place("config/amiberry/amiberry.conf"), "").unwrap();
+        if amiberry_set_up {
+            std::fs::write(
+                place("config/amiberry/configs/A500.uae"),
+                format!(
+                    "config_description=A500\nchipset_compatible=A500\nkickstart_rom_file={}\njoyport1=joy0\n",
+                    rom.display()
+                ),
+            )
+            .unwrap();
+        }
+        let (fs_uae, amiberry) = (
+            place("home/Applications/fs-uae"),
+            place("home/Applications/Amiberry.AppImage"),
+        );
+        for program in [&fs_uae, &amiberry] {
+            crate::arcade_mame_probe::tests::write_script(program, "#!/bin/sh\nexit 0\n");
+        }
+        let roots = AmigaProfileDiscoveryRoots {
+            home: place("home"),
+            xdg_config_home: place("config"),
+            xdg_data_home: place("data"),
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: Vec::new(),
+            known_version_outputs: Default::default(),
+        };
+        let report =
+            selected_evidence_page::gather_selected_evidence_fast(&path, Some("Amiga")).unwrap();
+        Self {
+            game: Game {
+                root,
+                path,
+                evidence: selected_evidence_page::SelectedEvidenceState::Ready {
+                    generation: 1,
+                    report: Box::new(report),
+                    hasheous: selected_evidence_page::HasheousState::Idle,
+                },
+                readiness: EmulatorReadinessState::default(),
+            },
+            roots,
+            fs_uae,
+            amiberry,
+        }
+    }
+
+    /// The page's answer, with the disk known to a catalogue or to none and,
+    /// if given, `(emulator, program)` picked as the copy in Emulator Setup.
+    fn input(
+        &self,
+        known: bool,
+        copy: Option<(&str, &Path)>,
+    ) -> launch_readiness_page::LaunchReadinessInput {
+        use archivefs_core::dat::amiga_adf_identity::{AmigaAdfLaunchIdentity, StandaloneEvidence};
+        use archivefs_core::emulator_install_choice::{Choice, set_in_memory_for_test};
+        let identity = known.then(|| AmigaAdfLaunchIdentity {
+            game_key: "adf-sha1:00".into(),
+            source_id: "tosec-amiga".into(),
+            source_revision: "2026-10-01".into(),
+            catalogue_sha256: "0".repeat(64),
+            entry_name: "Sunny Quest (1988)(Made Up)(Disk 1 of 1)".into(),
+            matched_algorithm: "SHA-1".into(),
+            matched_value: "00".into(),
+            standalone: StandaloneEvidence::TosecSingleMedium,
+        });
+        let _worker = crate::storage_gate::as_worker();
+        let computer = &crate::emulator_setup::amiga_adf::TEST_COMPUTER;
+        let database = self.game.root.path().join("no-library.sqlite3");
+        let mut roots = self.roots.clone();
+        if let Some((emulator, program)) = copy {
+            let path = program.to_path_buf();
+            // A picked program is looked at wherever it is.
+            let kind = if emulator == "Amiberry" {
+                AmigaEmulatorKind::Amiberry
+            } else {
+                AmigaEmulatorKind::FsUae
+            };
+            roots.explicit_executables.push((kind, path.clone()));
+            set_in_memory_for_test(emulator, Some(Choice::Path { path }));
+        }
+        computer.set(Some((roots, database, identity)));
+        let input = self.game.input();
+        if let Some((emulator, _)) = copy {
+            set_in_memory_for_test(emulator, None);
+        }
+        computer.set(None);
+        input
+    }
+
+    /// Chooses Amiberry with the page's own choice, for this game or for
+    /// every Amiga game.
+    fn choose_amiberry(
+        &mut self,
+        input: &launch_readiness_page::LaunchReadinessInput,
+        for_this_game: bool,
+    ) {
+        use archivefs_core::launch::launch_choice::{LaunchPreference, launch_option_id};
+        let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = input else {
+            panic!("no plan");
+        };
+        let option = launch_option_id(&amiberry(input).expect("Amiberry is named").target);
+        let system = plan.platform_id.as_deref().unwrap();
+        self.game.readiness.launch_choices.preferences = Ok(vec![if for_this_game {
+            LaunchPreference::game(system, plan.game_key.as_deref().unwrap(), &option)
+        } else {
+            LaunchPreference::system(system, &option)
+        }]);
+    }
+}
+
+/// The emulator Play starts by itself.
+fn plays(input: &launch_readiness_page::LaunchReadinessInput) -> Option<&'static str> {
+    use archivefs_core::launch::CandidatePreference as P;
+    let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = input else {
+        return None;
+    };
+    plan.candidates.iter().find_map(
+        |candidate| match (&candidate.target, candidate.preference) {
+            (LaunchTarget::Standalone { adapter_id, .. }, P::SoleEligible | P::Remembered)
+                if candidate.readiness != LaunchReadiness::Blocked =>
+            {
+                Some(*adapter_id)
+            }
+            _ => None,
+        },
+    )
+}
+
+fn card(
+    input: &launch_readiness_page::LaunchReadinessInput,
+) -> crate::gui_v2::launch_readiness_summary::GameReadinessSummary {
+    use crate::gui_v2::launch_readiness_summary::{ReadinessFreshness, project};
+    project(input, ReadinessFreshness::Current)
+}
+
+/// Blue has no live library record: FS-UAE is offered from the library row's
+/// system alone, and plays while nothing is chosen, with Amiberry beside it.
+#[test]
+fn a_floppy_plays_with_fs_uae_when_nothing_is_chosen() {
+    for known in [false, true] {
+        let input = Floppy::new(true).input(known, None);
+        assert_eq!(plays(&input), Some("fsuae"), "known: {known}");
+        let amiberry = amiberry(&input).expect("Amiberry is offered too");
+        assert_ne!(amiberry.readiness, LaunchReadiness::Blocked, "{amiberry:?}");
+        let card = card(&input);
+        assert_eq!(card.held_choice, None);
+        assert_eq!(card.chosen_copy_aside, None);
+    }
+}
+
+/// Picking a copy in Emulator Setup says which Amiberry (or FS-UAE), never
+/// that Amiga games should start with it. A picked Amiberry that can't start
+/// the floppy is named with its own reason and what to do.
+#[test]
+fn a_picked_copy_alone_does_not_change_what_plays_a_floppy() {
+    for known in [false, true] {
+        let floppy = Floppy::new(true);
+        let input = floppy.input(known, Some(("Amiberry", &floppy.amiberry)));
+        assert_eq!(plays(&input), Some("fsuae"), "known: {known}");
+        assert_eq!(card(&input).held_choice, None);
+
+        let input = floppy.input(known, Some(("FS-UAE", &floppy.fs_uae)));
+        assert_eq!(plays(&input), Some("fsuae"), "known: {known}");
+        assert_eq!(card(&input).held_choice, None);
+
+        let floppy = Floppy::new(false);
+        let input = floppy.input(known, Some(("Amiberry", &floppy.amiberry)));
+        assert_eq!(plays(&input), Some("fsuae"), "known: {known}");
+        let card = card(&input);
+        assert_eq!(card.held_choice, None);
+        assert_eq!(
+            card.chosen_copy_aside.map(|aside| aside.line).as_deref(),
+            Some(
+                "FS-UAE plays this game. The Amiberry you picked in Emulator Setup can't start it yet: \
+                 No Amiberry .uae profile was found. Save one for an ordinary Amiga with your \
+                 Kickstart, then check again."
+            ),
+            "known: {known}"
+        );
+    }
+}
+
+/// Amiberry chosen for the game or for Amiga is what Play starts, also for a
+/// disk no catalogue knows.
+#[test]
+fn amiberry_chosen_for_a_floppy_or_for_amiga_is_used() {
+    for known in [false, true] {
+        for for_this_game in [false, true] {
+            let mut floppy = Floppy::new(true);
+            let before = floppy.input(known, None);
+            floppy.choose_amiberry(&before, for_this_game);
+            let input = floppy.input(known, None);
+            assert_eq!(
+                plays(&input),
+                Some("amiberry"),
+                "known: {known}, this game: {for_this_game}"
+            );
+            assert_eq!(card(&input).held_choice, None);
+        }
+    }
+}
+
+/// Where the chosen Amiberry can't start the disk, nothing else starts by
+/// itself: the game is held, FS-UAE only as its own "Play once" button.
+#[test]
+fn a_floppy_is_held_when_the_chosen_amiberry_cannot_start_it() {
+    for known in [false, true] {
+        for for_this_game in [false, true] {
+            for copy_picked in [false, true] {
+                let mut floppy = Floppy::new(false);
+                let copy = floppy.amiberry.clone();
+                let copy = copy_picked.then_some(("Amiberry", copy.as_path()));
+                let before = floppy.input(known, copy);
+                floppy.choose_amiberry(&before, for_this_game);
+                let input = floppy.input(known, copy);
+                let case = format!("{known} {for_this_game} {copy_picked}");
+                assert_eq!(plays(&input), None, "{case}");
+                let held = card(&input).held_choice.expect("the game is held");
+                assert_eq!(
+                    held.play_once.map(|(label, _)| label).as_deref(),
+                    Some("Play once using FS-UAE"),
+                    "{case}"
+                );
+                assert!(
+                    !held.fixes.is_empty() && held.line.to_lowercase().contains("amiberry"),
+                    "{case}: {}",
+                    held.line
+                );
+            }
+        }
+    }
+}
