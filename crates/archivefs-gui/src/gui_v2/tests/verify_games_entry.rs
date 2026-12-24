@@ -89,10 +89,18 @@ fn library_verify_games_keeps_the_chosen_system() {
         strings.iter().any(|line| line == "SNES games"),
         "{strings:?}"
     );
-    // The existing tally, from saved results only: nothing is checked yet,
-    // so nothing is called verified.
+    // The collection is not counted yet: the page says so and gives no
+    // number of identified games.
     assert!(
-        strings.iter().any(|line| line == "0 verified"),
+        strings
+            .iter()
+            .any(|line| line == "Checking\u{2026} 2 games here."),
+        "{strings:?}"
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|line| line.contains("identified,") || line.ends_with("games identified.")),
         "{strings:?}"
     );
     assert!(

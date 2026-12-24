@@ -531,7 +531,7 @@ fn when_a_missing_game_leaves_the_list_at_completion_the_view_stays_on_the_same_
     archives[3].last_verified_missing_at = Some("2026-12-01T00:00:00Z".into());
     let mut first = Library::new(archives.clone());
     first.mark_storage_pending();
-    // While storage is pending every game is listed, the missing one too.
+    // A list that still holds the missing one (an older shelf).
     let shown_first: Vec<usize> = (0..first.games.len()).collect();
     let anchor = first.games[5_000].archive.id;
     app.library = Arc::new(first);
@@ -604,4 +604,123 @@ fn a_shelf_that_was_never_scrolled_stays_at_the_top_when_games_arrive_before_the
     assert!(app.browse_play.reset_scroll, "still at the very top");
     assert_eq!(app.browse_play.scroll_to, None);
     assert_eq!(app.browse_play.focus_game, None);
+}
+
+#[test]
+fn a_game_marked_missing_is_left_out_until_its_storage_answers_never_listed_and_taken_away() {
+    let temp = dat_fixture(&names(1));
+    let template = load_library(&temp.db).unwrap().games[0].archive.clone();
+    let mut archives = many_archives(&template, 6);
+    archives[1].last_verified_missing_at = Some("2026-12-01T00:00:00Z".into());
+    archives[4].last_verified_missing_at = Some("2026-12-01T00:00:00Z".into());
+    let listed = |library: &Library| -> Vec<i64> {
+        (library.filter(&Filter::default()).iter())
+            .map(|&i| library.games[i].archive.id)
+            .collect()
+    };
+    let marked = [archives[1].id, archives[4].id];
+    // Storage not looked at yet: the marked games cannot be judged, so they
+    // are not listed (and nothing is called missing).
+    let mut first = Library::new(archives.clone());
+    first.mark_storage_pending();
+    let early = listed(&first);
+    assert_eq!(early.len(), 4);
+    assert!(marked.iter().all(|id| !early.contains(id)));
+    assert!(first.games.iter().all(|g| !g.known_missing()));
+    // Gone indeed (storage there, file not): still not listed.
+    let mut gone = Library::new(archives.clone());
+    gone.set_storage(&[]);
+    assert_eq!(listed(&gone), early, "nothing taken away");
+    // Its drive is away: listed now, as unavailable, added, never removed.
+    let folder = archives[1].absolute_path.parent().unwrap().to_path_buf();
+    let mut away = Library::new(archives.clone());
+    away.set_storage(&[archivefs_core::catalogue_health::FolderFinding {
+        folder,
+        state: archivefs_core::catalogue_health::FolderState::Away,
+    }]);
+    let later = listed(&away);
+    assert!(early.iter().all(|id| later.contains(id)), "only added");
+    assert!(marked.iter().all(|id| later.contains(id)));
+    // "Show missing" and Needs attention still list every game at once.
+    let filter = Filter {
+        show_missing: true,
+        ..Filter::default()
+    };
+    assert_eq!(first.filter(&filter).len(), 6);
+}
+
+#[test]
+fn the_whole_list_replacing_the_early_cards_keeps_the_first_visible_game_not_the_pixels() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let temp = dat_fixture(&names(1));
+    let template = load_library(&temp.db).unwrap().games[0].archive.clone();
+    let count = crate::gui_v2::browse_play::IMMEDIATE_FILTER_LIMIT + 50;
+    let mut archives = many_archives(&template, count);
+    // Two games above the visible place were gone at the last scan.
+    archives[20].last_verified_missing_at = Some("2026-12-01T00:00:00Z".into());
+    archives[40].last_verified_missing_at = Some("2026-12-01T00:00:00Z".into());
+    let mut page_library = Library::new(archives[..300].to_vec());
+    page_library.mark_checks_pending();
+    page_library.mark_storage_pending();
+    let page = start_page::StartPage {
+        indices: Arc::new((0..300).collect()),
+        library: Arc::new(page_library),
+        total: None,
+        view: start_page::view_of(&Filter::default(), false, false).unwrap(),
+    };
+    let (sender, id) = show_start_page(&context, &mut app, page);
+    let mut first = Library::new(archives);
+    first.mark_checks_pending();
+    first.mark_storage_pending();
+    sender
+        .send(crate::gui_v2::backend::Event::FirstRows {
+            id,
+            library: Arc::new(first),
+        })
+        .unwrap();
+    app.poll(&context);
+    frame(&context, &mut app, [1400.0, 900.0]);
+    assert!(app.browse_play.start_shown.is_some(), "early cards kept");
+    // The person has scrolled down to the 100th early card.
+    app.browse_play.scroll_to = Some(100);
+    frame(&context, &mut app, [1400.0, 900.0]);
+    frame(&context, &mut app, [1400.0, 900.0]);
+    assert!(!app.browse_play.at_top, "scrolled");
+    let anchor = app.browse_play.top_visible.expect("a game at the top");
+    let early_position = (anchor - 1_000_000) as usize;
+    assert!((50..=100).contains(&early_position), "{early_position}");
+    // The list request goes out; its answer is what the worker would send.
+    app.filter_dirty = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    app.poll(&context);
+    assert!(app.filter_inflight, "the list was asked for");
+    sender
+        .send(crate::gui_v2::backend::Event::Finished {
+            id: crate::gui_v2::backend::LIST_REQUEST_ID,
+            outcome: Ok(crate::gui_v2::backend::Payload::Filter {
+                indices: app.library.filter(&app.filter),
+                generation: app.filter_generation,
+            }),
+        })
+        .unwrap();
+    app.poll(&context);
+    frame(&context, &mut app, [1400.0, 900.0]);
+    assert!(app.browse_play.start_shown.is_none(), "the answer arrived");
+    frame(&context, &mut app, [1400.0, 900.0]);
+    frame(&context, &mut app, [1400.0, 900.0]);
+    let games = &app.library.games;
+    let ids: Vec<i64> = (app.browse_play.indices.iter())
+        .map(|&i| games[i].archive.id)
+        .collect();
+    assert_eq!(ids.len(), count - 2, "the two unjudged games are left out");
+    let position = ids.iter().position(|&i| i == anchor).unwrap();
+    assert_eq!(position, early_position - 2, "two places moved up");
+    // The same game is still in the top row: kept by game, not by pixels.
+    let top = app.browse_play.top_visible.expect("a game at the top");
+    let top_position = ids.iter().position(|&i| i == top).unwrap();
+    assert!(
+        top_position <= position && position - top_position < 12,
+        "top row starts at {top_position}, the game is at {position}"
+    );
+    assert!(!app.browse_play.at_top, "never back to the top");
 }

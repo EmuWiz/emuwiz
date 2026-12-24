@@ -538,6 +538,14 @@ impl Game {
                 None | Some(FolderState::FolderGone | FolderState::FolderEmpty)
             )
     }
+    /// Confirmed gone, or marked gone by a scan while its storage has not been
+    /// looked at yet. A list leaves such a game out until it can be judged:
+    /// a game is added once its storage says it is there, never listed first
+    /// and then taken away.
+    pub fn may_be_missing(&self) -> bool {
+        self.known_missing()
+            || (self.storage_pending && self.archive.last_verified_missing_at.is_some())
+    }
     /// Its storage is not connected or not answering.
     pub fn storage_away(&self) -> bool {
         self.storage.is_some_and(FolderState::is_away)
@@ -658,8 +666,8 @@ impl Game {
         match self.dat_state {
             Some(LibraryDatState::Verified) | Some(LibraryDatState::Probable) => "Possible match",
             Some(LibraryDatState::Ambiguous) => AMBIGUOUS_MATCH,
-            Some(LibraryDatState::KnownBadDump) => {
-                archivefs_core::dat::title_choice::KNOWN_BAD_DUMP
+            Some(state @ (LibraryDatState::KnownBadDump | LibraryDatState::PartOfDisc)) => {
+                state.short_label().unwrap_or(AMBIGUOUS_MATCH)
             }
             Some(LibraryDatState::NoMatch) => "No catalogue match",
             None => match &self.weak_storage {
@@ -1207,7 +1215,7 @@ impl Library {
         let matches = |game: &Game| {
             filter.admits_before_check(game)
                 && (!filter.installed_only || game.is_installed_game())
-                && (filter.shows_missing() || !game.known_missing())
+                && (filter.shows_missing() || !game.may_be_missing())
                 && (!filter.unverified_only || !game.identified)
                 && words.iter().all(|word| game.search.contains(word))
         };

@@ -1353,6 +1353,15 @@ impl App {
         self.send(job, Command::LookAtFolderNames);
     }
 
+    /// What waited for the complete library, however it was put in place.
+    fn complete_library_is_in(&mut self) {
+        self.library_repair.library_loaded();
+        if self.saved_recheck.waits_for_library() {
+            self.saved_recheck.list();
+        }
+        self.look_at_folder_names_if_due();
+    }
+
     fn library_loaded(&mut self, id: u64, library: SharedLibrary) {
         self.scan_pause
             .library_arrived(library.scan_stopped_at.as_ref());
@@ -1402,9 +1411,7 @@ impl App {
                 // Only now has the load really opened the library.
                 self.quiet_reload = false;
                 self.first_rows_completed(library);
-                self.library_repair.library_loaded();
-                // The complete library is in: only now is the look decided.
-                self.look_at_folder_names_if_due();
+                self.complete_library_is_in();
                 return;
             }
             // Different games (one was installed meanwhile): an ordinary
@@ -1440,8 +1447,7 @@ impl App {
         let after = self.router.current.game();
         self.moved_game = (before != after).then_some(after).flatten();
         self.library_failure = None;
-        self.library_repair.library_loaded();
-        self.look_at_folder_names_if_due();
+        self.complete_library_is_in();
         self.problem_summary = None;
         self.missing.plan = None;
         self.loaded = true;
@@ -3535,6 +3541,7 @@ impl App {
                                     suggestions,
                                     content_hints,
                                     modified,
+                                    card_looks,
                                     change_epoch,
                                     generation,
                                 } => {
@@ -3560,6 +3567,7 @@ impl App {
                                         self.saves_states.suggestions = suggestions;
                                         self.saves_states.content_hints = content_hints;
                                         self.saves_states.modified = modified;
+                                        self.saves_states.card_looks = card_looks;
                                         self.saves_states.row_games = self
                                             .saves_states
                                             .inventory
@@ -3957,6 +3965,15 @@ impl App {
                                     );
                                     self.finish_system_assignment(archive_id);
                                 }
+                                Payload::TitlesSaved(saved) => {
+                                    let settled = if saved.stayed.is_empty() {
+                                        activity::Settled::Done
+                                    } else {
+                                        activity::Settled::Failed(saved.sentence())
+                                    };
+                                    self.activity.settle(id, saved.sentence(), settled);
+                                    self.finish_titles(saved);
+                                }
                                 Payload::TitleChoiceUndone { archive_id } => {
                                     self.activity.settle(
                                         id,
@@ -4002,6 +4019,9 @@ impl App {
                                 // "The check changed, look again": the page reads
                                 // the saved check again instead of showing the old one.
                                 self.review.invalidate();
+                            }
+                            if self.identify_games.titles_job == Some(id) {
+                                self.identify_games.titles_job = None;
                             }
                             if self.folder_systems.job == Some(id) {
                                 self.finish_folder_systems(Err(error.clone()));
