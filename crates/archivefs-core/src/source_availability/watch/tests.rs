@@ -459,7 +459,7 @@ fn a_place_is_worked_out_without_holding_the_table_and_agrees_with_the_direct_wa
     let live = Mounts::live();
     for path in &paths {
         assert_eq!(
-            classify_with(&table, Mounts::live, path),
+            classify_with(&table, Mounts::live, Some(dir.path()), path),
             live.place(path),
             "{path:?}"
         );
@@ -468,10 +468,59 @@ fn a_place_is_worked_out_without_holding_the_table_and_agrees_with_the_direct_wa
         for _ in 0..8 {
             scope.spawn(|| {
                 for path in &paths {
-                    assert_eq!(classify_with(&table, Mounts::live, path), live.place(path));
+                    assert_eq!(
+                        classify_with(&table, Mounts::live, Some(dir.path()), path),
+                        live.place(path)
+                    );
                 }
             });
         }
     });
     assert!(table.try_lock().is_ok(), "the table is not left locked");
+}
+
+fn table_with_a_second_disk_at(folder: &Path) -> Mounts {
+    Mounts::parse(
+        format!(
+            "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n30 1 8:17 / {} rw - ext4 /dev/sdb1 rw\n",
+            folder.display()
+        )
+        .as_bytes(),
+    )
+}
+
+/// A second disk is not looked at by the window: its place is worked out from
+/// the mount table alone (a name that is not there is not called missing), and
+/// it is not read in place.
+#[test]
+fn a_second_disk_is_placed_without_looking_at_anything_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = table_with_a_second_disk_at(dir.path());
+    let own = mounts.own_disks(Some(Path::new("/home/someone")));
+    let memo = Mutex::new(FolderMemo::default());
+    let game = dir.path().join("not-looked-at").join("game.bin");
+    let place = mounts.place_remembering_shared(&game, &memo, Some(&own));
+    assert_eq!(place.storage, Storage::Local);
+    assert!(place.mount_id.is_some(), "{place:?}");
+    assert!(!place.reads_in_place());
+    assert!(!place.absent, "nothing on that disk was looked at");
+    assert!(!in_place(&place));
+    // The system disk is still read in place, as before.
+    let system = mounts.place_remembering_shared(Path::new("/usr/lib"), &memo, Some(&own));
+    assert!(system.reads_in_place(), "{system:?}");
+    // Without a rule for second disks, the walk is as it always was.
+    let before = mounts.place_remembering_shared(&dir.path().join("x"), &memo, None);
+    assert!(before.reads_in_place() || before.absent, "{before:?}");
+}
+
+/// The home folder's disk is never a second disk, wherever it is mounted.
+#[test]
+fn the_disk_of_the_home_folder_is_not_a_second_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = table_with_a_second_disk_at(dir.path());
+    let own = mounts.own_disks(Some(dir.path()));
+    let memo = Mutex::new(FolderMemo::default());
+    let place = mounts.place_remembering_shared(&dir.path().join("game.bin"), &memo, Some(&own));
+    assert!(place.reads_in_place() || place.absent, "{place:?}");
+    assert_eq!(place.mount_id, None);
 }

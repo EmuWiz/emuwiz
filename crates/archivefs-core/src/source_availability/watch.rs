@@ -21,7 +21,7 @@ use super::{
     Availability, Bounded, ChangeEvidence, FileFacts, Ledger, MountState, ProbeResult, Slot,
     SourceProber,
 };
-use crate::save_library::storage::{FolderMemo, Mounts, Place, Storage};
+use crate::save_library::storage::{FolderMemo, Mounts, OwnDisks, Place, Storage};
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -146,7 +146,9 @@ type Found = (u64, ChangeEvidence, Remembered, Instant);
 /// that is not (a name missing from a local folder, a path that is not
 /// absolute). Looking such a path up was already answered by local storage.
 fn in_place(place: &Place) -> bool {
-    place.storage == Storage::Local || place.mount_id.is_none()
+    // A disk of its own (a second or removable disk) is on a mount, so it is
+    // not read in place however local it is.
+    place.mount_id.is_none()
 }
 
 const LOCAL: Place = Place {
@@ -203,29 +205,37 @@ pub struct StorageWatch(Arc<Shared>);
 
 /// The mount table read at most every [`PLACE_LASTS`], with the folders that
 /// were resolved against it.
-type LiveTable = (Arc<Mounts>, Instant, Arc<Mutex<FolderMemo>>);
+type LiveTable = (Arc<Mounts>, Instant, Arc<Mutex<FolderMemo>>, OwnDisks);
 
 /// Where `path` is kept, by the table in `table` (read again when older than
 /// [`PLACE_LASTS`], by `read`). The lock on `table` is held only to take the
 /// table and its folder memo: never while a link is read or a name looked at,
 /// so a drive that is slow to answer cannot hold every other caller up.
-fn classify_with(table: &Mutex<Option<LiveTable>>, read: fn() -> Mounts, path: &Path) -> Place {
-    let (mounts, folders) = {
+fn classify_with(
+    table: &Mutex<Option<LiveTable>>,
+    read: fn() -> Mounts,
+    home: Option<&Path>,
+    path: &Path,
+) -> Place {
+    let (mounts, folders, own) = {
         let mut table = table.lock().unwrap_or_else(PoisonError::into_inner);
         if !table
             .as_ref()
-            .is_some_and(|(_, at, _)| at.elapsed() < PLACE_LASTS)
+            .is_some_and(|(_, at, _, _)| at.elapsed() < PLACE_LASTS)
         {
+            let mounts = Arc::new(read());
+            let own = mounts.own_disks(home);
             *table = Some((
-                Arc::new(read()),
+                mounts,
                 Instant::now(),
                 Arc::new(Mutex::new(FolderMemo::default())),
+                own,
             ));
         }
-        let (mounts, _, folders) = table.as_ref().expect("just read");
-        (mounts.clone(), folders.clone())
+        let (mounts, _, folders, own) = table.as_ref().expect("just read");
+        (mounts.clone(), folders.clone(), *own)
     };
-    mounts.place_remembering_shared(path, &folders)
+    mounts.place_remembering_shared(path, &folders, Some(&own))
 }
 
 static SHARED: LazyLock<StorageWatch> = LazyLock::new(|| {
@@ -235,9 +245,10 @@ static SHARED: LazyLock<StorageWatch> = LazyLock::new(|| {
     // a library's games share a few thousand folders, and looking at every
     // folder above every game again made 1.7 million lookups on a first start.
     let table: Mutex<Option<LiveTable>> = Mutex::new(None);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     StorageWatch::new(
         SourceProber::live(),
-        Arc::new(move |path: &Path| classify_with(&table, Mounts::live, path)),
+        Arc::new(move |path: &Path| classify_with(&table, Mounts::live, home.as_deref(), path)),
     )
 });
 
