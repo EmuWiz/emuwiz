@@ -838,6 +838,8 @@ impl RomOrganisationPageState {
             self.plan = None;
             return true;
         };
+        // Moving and linking read the library (or link) folder for each
+        // platform folder: asked first, never read on a silent drive.
         if let Some(refusal) = library_folder_not_answering(&master_root) {
             self.error = Some(refusal);
             self.plan = None;
@@ -926,16 +928,14 @@ impl RomOrganisationPageState {
             self.plan = None;
             return true;
         };
+        // Renaming in place never reads the library folder (no platform
+        // folder, no disc sets, collisions from the plan alone), so a silent
+        // library folder does not stop it: the games' own drive decides.
         let Some(master_root) = self.effective_root() else {
             self.error = Some("configure a master ROM root first".to_string());
             self.plan = None;
             return true;
         };
-        if let Some(refusal) = library_folder_not_answering(&master_root) {
-            self.error = Some(refusal);
-            self.plan = None;
-            return true;
-        }
         // Always listed again: a preview describes the files as they are now.
         // Every look of the walk goes through the storage gate: a drive that
         // stops answering is named and left out, never waited on for ever.
@@ -2305,22 +2305,35 @@ pub(crate) enum Listed {
 }
 
 /// One folder's entries, each with its own (link-level) metadata.
-pub(crate) type ListedEntries = Vec<Option<(PathBuf, std::io::Result<std::fs::Metadata>)>>;
+pub(crate) type ListedEntries = Vec<ListedEntry>;
 
 /// How many entries one look of a listing reads before Cancel and the
 /// caller's limit are checked again.
 const LISTING_PORTION: usize = 256;
+
+/// One listed entry: its path and its own (link-level) metadata, or `None`
+/// for an entry that could not be read.
+pub(crate) type ListedEntry = Option<(PathBuf, std::io::Result<std::fs::Metadata>)>;
+
+/// A limit on a listing: stop once more than `games` entries for which
+/// `counts` holds were read (folders, covers and unreadable entries never
+/// count, so they never cut a folder short).
+#[derive(Clone, Copy)]
+pub(crate) struct ListingLimit {
+    pub games: usize,
+    pub counts: fn(&ListedEntry) -> bool,
+}
 
 /// Lists `dir` and looks at each entry (links not followed) through this
 /// thread's storage gate, in portions: each portion is one long look that
 /// says it is getting on after every entry, so a very large folder on a slow
 /// but healthy drive is read to the end, while a drive that stops answering,
 /// even in the middle of the folder, gives up that folder instead of holding
-/// the walk. Between portions Cancel and `limit` (entries at most) are
-/// checked: neither waits for the whole folder.
+/// the walk. Between portions Cancel is checked; with a limit, the listing
+/// stops just after the first counted entry past it ([`Listed::Cut`]).
 pub(crate) fn gated_listing(
     dir: &Path,
-    limit: Option<usize>,
+    limit: Option<ListingLimit>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Listed {
     listing_through_gate(dir, limit, cancel, |asked| {
@@ -2337,13 +2350,12 @@ pub(crate) fn gated_listing(
 }
 
 /// A listing being read, one entry at a time.
-pub(crate) type ListingEntries =
-    Box<dyn Iterator<Item = Option<(PathBuf, std::io::Result<std::fs::Metadata>)>> + Send>;
+pub(crate) type ListingEntries = Box<dyn Iterator<Item = ListedEntry> + Send>;
 
 /// [`gated_listing`] with the listing itself given (tests give a slow one).
 fn listing_through_gate(
     dir: &Path,
-    limit: Option<usize>,
+    limit: Option<ListingLimit>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     open: impl FnOnce(&Path) -> std::io::Result<ListingEntries> + Send + 'static,
 ) -> Listed {
@@ -2355,38 +2367,55 @@ fn listing_through_gate(
         Looked::NotAnswering => return Listed::NotAnswering,
     };
     let mut entries = ListedEntries::new();
+    let mut counted = 0_usize;
     loop {
         if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
             return Listed::Cancelled;
         }
-        let room = limit.map_or(LISTING_PORTION, |limit| {
-            limit.saturating_sub(entries.len()).min(LISTING_PORTION)
-        });
-        if room == 0 {
-            return Listed::Cut(entries);
-        }
-        let portion = match look_while_progressing(dir, move || {
+        let answer = look_while_progressing(dir, move || {
             let mut portion = ListedEntries::new();
+            let mut over = false;
+            let mut ended = true;
             for entry in listing.by_ref() {
+                if let Some(limit) = limit
+                    && (limit.counts)(&entry)
+                {
+                    counted += 1;
+                    over = counted > limit.games;
+                }
                 portion.push(entry);
                 still_going();
-                if portion.len() >= room {
+                if over || portion.len() >= LISTING_PORTION {
+                    ended = false;
                     break;
                 }
             }
-            (portion, listing)
-        }) {
+            (portion, listing, counted, over, ended)
+        });
+        let (portion, rest, now_counted, over, ended) = match answer {
             Looked::Answered(answer) => answer,
             Looked::NotAnswering => return Listed::NotAnswering,
         };
-        let (portion, rest) = portion;
-        let finished = portion.len() < room;
         entries.extend(portion);
-        listing = rest;
-        if finished {
+        if over {
+            return Listed::Cut(entries);
+        }
+        if ended {
             return Listed::Entries(entries);
         }
+        listing = rest;
+        counted = now_counted;
     }
+}
+
+/// What the source walk keeps as a candidate (and so counts towards its
+/// file limit): a file or a link, never a folder or supporting media.
+fn is_source_candidate(entry: &ListedEntry) -> bool {
+    entry.as_ref().is_some_and(|(path, metadata)| {
+        metadata.as_ref().is_ok_and(|metadata| {
+            (metadata.is_file() || metadata.file_type().is_symlink()) && !is_supporting_file(path)
+        })
+    })
 }
 
 /// One link-level look at `path` through this thread's storage gate
@@ -2502,12 +2531,14 @@ pub(crate) fn collect_source_files_reported(
                 incomplete.push(format!("scan reached the {max_files}-file limit"));
                 break;
             }
-            let entries = match gated_listing(&dir, Some(max_files - out.len()), None) {
-                Listed::Entries(entries) => entries,
-                Listed::Cut(entries) => {
-                    incomplete.push(format!("scan reached the {max_files}-file limit"));
-                    entries
-                }
+            let limit = ListingLimit {
+                games: max_files - out.len(),
+                counts: is_source_candidate,
+            };
+            let entries = match gated_listing(&dir, Some(limit), None) {
+                // Cut: one game past the limit was read, and the loop below
+                // names the limit when it reaches it.
+                Listed::Entries(entries) | Listed::Cut(entries) => entries,
                 Listed::Cancelled => break,
                 Listed::Failed(error) => {
                     incomplete.push(format!("could not read {}: {error}", dir.display()));
@@ -5447,7 +5478,11 @@ mod tests {
         let dir = PathBuf::from("/a-large-local-folder-test");
         let read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = std::sync::Arc::clone(&read);
-        let listed = listing_through_gate(&dir, Some(300), None, move |dir| {
+        let every_entry = ListingLimit {
+            games: 300,
+            counts: |_| true,
+        };
+        let listed = listing_through_gate(&dir, Some(every_entry), None, move |dir| {
             let dir = dir.to_path_buf();
             Ok(Box::new((0..100_000).map(move |n| {
                 counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5460,8 +5495,9 @@ mod tests {
         let Listed::Cut(entries) = listed else {
             panic!("a listing past the limit is cut and says so");
         };
-        assert_eq!(entries.len(), 300);
-        assert!(read.load(std::sync::atomic::Ordering::Relaxed) <= 300);
+        // Stops just after the first entry past the limit.
+        assert_eq!(entries.len(), 301);
+        assert!(read.load(std::sync::atomic::Ordering::Relaxed) <= 301);
         let cancel = std::sync::atomic::AtomicBool::new(true);
         let listed = listing_through_gate(&dir, None, Some(&cancel), |dir| {
             let dir = dir.to_path_buf();
@@ -5487,6 +5523,71 @@ mod tests {
         assert!(matches!(listed, Listed::NotAnswering));
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
         assert!(did_not_answer(&dir).contains("did not answer"));
+    }
+
+    #[test]
+    fn folders_and_covers_never_count_towards_the_file_limit() {
+        // More subfolders and covers than the limit, and a few games: read
+        // completely, every game listed, nothing incomplete.
+        let here = tempfile::tempdir().unwrap();
+        let source = here.path().join("snes");
+        std::fs::create_dir_all(&source).unwrap();
+        for n in 0..60 {
+            std::fs::create_dir(source.join(format!("folder {n:03}"))).unwrap();
+            std::fs::write(source.join(format!("cover {n:03}.png")), b"x").unwrap();
+        }
+        for n in 0..3 {
+            std::fs::write(source.join(format!("game {n}.sfc")), b"x").unwrap();
+        }
+        let scan = collect_source_files_reported(std::slice::from_ref(&source), 50, 4);
+        assert_eq!(scan.files.len(), 3, "{:?}", scan.files);
+        assert!(scan.incomplete.is_empty(), "{:?}", scan.incomplete);
+        // More games than the limit is still cut and named.
+        for n in 3..60 {
+            std::fs::write(source.join(format!("game {n}.sfc")), b"x").unwrap();
+        }
+        let scan = collect_source_files_reported(std::slice::from_ref(&source), 50, 4);
+        assert_eq!(scan.files.len(), 50);
+        assert!(
+            scan.incomplete
+                .iter()
+                .any(|reason| reason.contains("50-file limit"))
+        );
+    }
+
+    #[test]
+    fn renaming_in_place_is_not_stopped_by_a_silent_library_folder() {
+        // The games are on a healthy drive; only the library folder's drive
+        // is silent. Renaming in place never reads that folder, so the
+        // preview goes on (here to the test library's own answer).
+        archivefs_core::test_environment::isolate_test_data();
+        let mounted = "/rename-in-place-silent-library-test";
+        let gate = slow_drive_gate(mounted);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let library = PathBuf::from(format!("{mounted}/library"));
+        assert_eq!(gate.ask(&library, move || held.recv().is_ok()), None);
+        let here = tempfile::tempdir().unwrap();
+        let games = here.path().join("snes");
+        std::fs::create_dir_all(&games).unwrap();
+        std::fs::write(games.join("game.sfc"), b"x").unwrap();
+        let mut state = RomOrganisationPageState {
+            mode: OrganisationMode::RenameInPlace,
+            saved_master_root: Some(library),
+            ..RomOrganisationPageState::default()
+        }
+        .with_deferred_source_roots(vec![games.clone()]);
+        state.set_scope(Some(scope::OrganisationScope::Folders(vec![games])));
+        let mut ignore = |_: archivefs_core::job_progress::JobProgress| {};
+        let mut progress = archivefs_core::job_progress::ProgressReporter::new(&mut ignore);
+        let started = std::time::Instant::now();
+        archivefs_core::bounded_paths::with_gate(&gate, || {
+            state.generate_plan_reporting(None, &mut progress)
+        });
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let error = state.error.clone().unwrap_or_default();
+        assert!(!error.contains("did not answer"), "{error}");
+        assert!(!error.contains("library folder"), "{error}");
+        release.send(()).unwrap();
     }
 
     #[test]
