@@ -77,6 +77,19 @@ pub(crate) struct XemuLook {
     pub(crate) default_profile: Option<String>,
     /// The roots that start exactly the decided xemu (see `roots_for_decided`).
     pub(crate) roots: archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+    /// The settings found with `roots`.
+    pub(crate) discovery: archivefs_core::patch_manager::XemuProfileDiscovery,
+    /// Every other xemu that could be chosen for this game, with what
+    /// starting exactly it needs.
+    pub(crate) alternatives: Vec<XemuAlternative>,
+}
+
+/// What starting one particular xemu, other than the decided one, needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct XemuAlternative {
+    pub(crate) profile_id: String,
+    pub(crate) discovery: archivefs_core::patch_manager::XemuProfileDiscovery,
+    pub(crate) roots: archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
 }
 
 impl ProgramFacts {

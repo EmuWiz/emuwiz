@@ -1804,6 +1804,12 @@ pub(crate) struct XemuLaunchContext {
     pub(crate) discovery: archivefs_core::patch_manager::XemuProfileDiscovery,
     pub(crate) roots: archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
     pub(crate) verified_xbox_title_id: Option<String>,
+    /// Other xemus that could be chosen for this game, each with the
+    /// settings and roots that start exactly it.
+    pub(crate) alternatives: Vec<crate::emulator_setup::program_facts::XemuAlternative>,
+    /// The player pressed "Play once" with this xemu: the start is not
+    /// checked against the stored choice again.
+    pub(crate) once_by_player: bool,
 }
 #[derive(Clone)]
 pub(crate) struct XeniaLaunchContext {
@@ -2772,9 +2778,13 @@ pub(crate) enum StandaloneLaunchRequest {
         Rpcs3LaunchRequest,
         archivefs_core::patch_manager::Rpcs3ProfileDiscoveryRoots,
     ),
+    /// The request, its roots, and whether the player pressed "Play once"
+    /// with this very xemu (otherwise the stored choice is checked again
+    /// directly before the start).
     Xemu(
         XemuLaunchRequest,
         archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+        bool,
     ),
     Xenia(
         XeniaLaunchRequest,
@@ -2827,7 +2837,7 @@ impl StandaloneLaunchRequest {
             Self::Ppsspp(_, _) => "PPSSPP",
             Self::MelonDs(_, _) => "melonDS",
             Self::Rpcs3(_, _) => "RPCS3",
-            Self::Xemu(_, _) => "xemu",
+            Self::Xemu(..) => "xemu",
             Self::Xenia(_, _) => "Xenia",
             Self::DiscZip(request) => match request.adapter() {
                 "xemu" => "xemu",
@@ -2879,7 +2889,7 @@ impl StandaloneLaunchRequest {
             Self::Ppsspp(r, _) => (r.selected_content_path.clone(), "ppsspp".into()),
             Self::MelonDs(r, _) => (r.selected_content_path.clone(), "melonds".into()),
             Self::Rpcs3(r, _) => (r.selected_content_path.clone(), "rpcs3".into()),
-            Self::Xemu(r, _) => (r.selected_content_path.clone(), "xemu".into()),
+            Self::Xemu(r, ..) => (r.selected_content_path.clone(), "xemu".into()),
             Self::Xenia(r, _) => (r.selected_content_path.clone(), "xenia".into()),
             Self::DiscZip(r) => (r.zip.clone(), r.adapter().into()),
             Self::FsUaeAdf(r) => (r.fsuae.selected_content_path.clone(), "fsuae".into()),
@@ -2959,9 +2969,19 @@ impl StandaloneLaunchRequest {
             Self::Rpcs3(r, roots) => preflight_and_launch_rpcs3(&r, &roots)
                 .map(StandaloneProcess::Rpcs3)
                 .map_err(|e: Rpcs3LaunchExecutionError| format!("{e:?}")),
-            Self::Xemu(r, roots) => preflight_and_launch_xemu(&r, &roots)
-                .map(StandaloneProcess::Xemu)
-                .map_err(|e: XemuLaunchExecutionError| format!("{e:?}")),
+            Self::Xemu(r, roots, by_player) => {
+                // Directly before the start, once more: the choice stored now
+                // must still decide the xemu this card was drawn for. A
+                // one-time xemu the player pressed is its own decision.
+                #[cfg(not(test))]
+                if !by_player {
+                    crate::emulator_setup::readiness_input::xemu_still_decided(&r, &roots)?;
+                }
+                let _ = by_player;
+                preflight_and_launch_xemu(&r, &roots)
+                    .map(StandaloneProcess::Xemu)
+                    .map_err(|e: XemuLaunchExecutionError| format!("{e:?}"))
+            }
             Self::ScummVm(r) => archivefs_core::launch::preflight_and_launch_scummvm(&r)
                 .map(StandaloneProcess::ScummVm)
                 .map_err(|error| scummvm_launch_error_message(&error)),
@@ -6974,8 +6994,15 @@ fn standalone_launch_request(
         "xemu" => {
             let context = xemu?;
             let title_id = context.verified_xbox_title_id.clone()?;
-            let profile = context
-                .discovery
+            // Another xemu than the decided one: its own settings and roots.
+            let (discovery, roots) = context
+                .alternatives
+                .iter()
+                .find(|other| &other.profile_id == profile_id)
+                .map_or((&context.discovery, &context.roots), |other| {
+                    (&other.discovery, &other.roots)
+                });
+            let profile = discovery
                 .profiles
                 .iter()
                 .find(|p| &p.profile_id == profile_id)?;
@@ -6990,7 +7017,8 @@ fn standalone_launch_request(
                     profile_id: profile.profile_id.clone(),
                     expected_executable: binding.executable,
                 },
-                context.roots.clone(),
+                roots.clone(),
+                context.once_by_player,
             ))
         }
         "xenia" => {

@@ -44,25 +44,64 @@ pub struct XemuStart {
     pub managed: Vec<PathBuf>,
     /// The xemu setup Play remembers.
     pub remembered: Option<String>,
-    /// The xemu setup the player's saved choice for the system names.
-    pub choice_profile: Option<String>,
-    /// The xemu setups the player chose for single games: (the game's key as
-    /// saved, the setup). A game's own choice stands above the system's.
-    pub game_choices: Vec<(String, String)>,
+    /// The player's saved emulator choices. `None`: not loaded (nothing is
+    /// known, so nothing starts); `Err`: the file cannot be read (nothing
+    /// starts either); `Ok`: what is saved, by the same precedence the game's
+    /// card uses (a game's own choice above the system's).
+    pub saved_choices: Option<Result<Vec<crate::launch::launch_choice::LaunchPreference>, String>>,
 }
 
-impl XemuStart {
-    /// The setup chosen for the game with this Xbox title ID: its own choice,
-    /// else the system's.
-    #[must_use]
-    pub fn choice_for(&self, title_id: &str) -> Option<&str> {
-        let key = crate::launch::launch_choice::preference_game_key(title_id);
-        self.game_choices
-            .iter()
-            .find(|(game, _)| *game == key || game.eq_ignore_ascii_case(title_id))
-            .map(|(_, profile)| profile.as_str())
-            .or(self.choice_profile.as_deref())
-    }
+/// The xemu setup the saved choices name for the Xbox game with this title
+/// ID, by the card's own precedence (`effective_choice`: the game's own
+/// choice, including one saved under an earlier key of the same disc, then
+/// the system's). `Err` when the choices were not loaded or cannot be read:
+/// that is not "nothing chosen".
+///
+/// # Errors
+/// The reason nothing may be started.
+pub fn xemu_choice_from_saved(
+    saved: &Option<Result<Vec<crate::launch::launch_choice::LaunchPreference>, String>>,
+    title_id: &str,
+) -> Result<Option<String>, String> {
+    let preferences = match saved {
+        None => {
+            return Err(
+                "EmuWiz has not loaded your saved emulator choices yet, so it cannot \
+                        tell which xemu you chose. Nothing was started; try again in a moment"
+                    .into(),
+            );
+        }
+        Some(Err(why)) => {
+            return Err(format!(
+                "EmuWiz could not read your saved emulator choices ({why}), so it will not \
+                 guess which xemu to start. Nothing was started"
+            ));
+        }
+        Some(Ok(all)) => all,
+    };
+    let chosen = crate::launch::launch_choice::effective_choice(
+        crate::launch::XEMU_SUPPORTED_PLATFORM_ID,
+        Some(title_id),
+        crate::launch::launch_choice::LaunchChoiceInputs {
+            once: None,
+            preferences: Ok(preferences),
+        },
+    )?;
+    Ok(chosen.and_then(|(_, option)| option.strip_prefix("standalone/xemu/").map(str::to_owned)))
+}
+
+/// The Xbox title ID of a disc, read from the disc itself (bounded, nothing
+/// started), or `None` when it cannot be confirmed.
+#[must_use]
+pub fn disc_title_id(content: &std::path::Path) -> Option<String> {
+    crate::game_identity::inspect_catalogued_game_identity_in_roots_with_budget(
+        content,
+        Some("xbox"),
+        &crate::safe_read::TrustedRoots::none(),
+        disc_key::BUDGET,
+    )
+    .verified_xbox_title_id()
+    .map(str::to_owned)
 }
 
 fn refusal(reason: impl Into<String>) -> StartFailure {
@@ -225,11 +264,15 @@ pub fn start_for_player(
     }
     // ONE decision for Play and this session (`decide_xemu`): the xemu Play
     // would start, or nothing starts and the reason is said.
+    let choice = xemu_choice_from_saved(
+        &options.saved_choices,
+        identity.verified_xbox_title_id().unwrap_or_default(),
+    )
+    .map_err(refusal)?;
     let (play_profile, play_program) = match crate::launch::decide_xemu(
         &roots,
         crate::launch::XemuDecisionInputs {
-            choice_profile: options
-                .choice_for(identity.verified_xbox_title_id().unwrap_or_default()),
+            choice_profile: choice.as_deref(),
             remembered: options.remembered.as_deref(),
         },
     ) {
@@ -358,25 +401,29 @@ mod tests {
     use super::*;
 
     /// A game's own choice stands above the system's; a game without one
-    /// takes the system's; with neither, nothing is chosen.
+    /// takes the system's; unreadable or unloaded choices are an error, not
+    /// "nothing chosen".
     #[test]
     fn a_games_own_xemu_choice_beats_the_systems() {
-        let start = |system: Option<&str>, own: &[(&str, &str)]| XemuStart {
-            choice_profile: system.map(str::to_owned),
-            game_choices: own
-                .iter()
-                .map(|(game, profile)| ((*game).to_owned(), (*profile).to_owned()))
-                .collect(),
-            ..XemuStart::default()
-        };
-        let both = start(Some("xemu:/flatpak"), &[("4D530002", "xemu:/native")]);
-        assert_eq!(both.choice_for("4D530002"), Some("xemu:/native"));
-        assert_eq!(both.choice_for("4D530003"), Some("xemu:/flatpak"));
-        assert_eq!(start(None, &[]).choice_for("4D530002"), None);
+        use crate::launch::launch_choice::LaunchPreference as P;
+        let saved = Some(Ok(vec![
+            P::system("Xbox", "standalone/xemu/xemu:/flatpak"),
+            P::game("Xbox", "4D530002", "standalone/xemu/xemu:/native"),
+        ]));
         assert_eq!(
-            start(None, &[("4D530002", "xemu:/native")]).choice_for("4D530003"),
-            None
+            xemu_choice_from_saved(&saved, "4D530002"),
+            Ok(Some("xemu:/native".into()))
         );
+        assert_eq!(
+            xemu_choice_from_saved(&saved, "4D530003"),
+            Ok(Some("xemu:/flatpak".into()))
+        );
+        assert_eq!(
+            xemu_choice_from_saved(&Some(Ok(Vec::new())), "4D530002"),
+            Ok(None)
+        );
+        assert!(xemu_choice_from_saved(&None, "4D530002").is_err());
+        assert!(xemu_choice_from_saved(&Some(Err("bad".into())), "4D530002").is_err());
     }
 
     /// The owner's rule (2026-12-22): the Flatpak is an alternative, never a

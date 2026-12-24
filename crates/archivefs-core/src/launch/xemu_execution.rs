@@ -1034,9 +1034,53 @@ pub fn decide_xemu_from(facts: &XemuFacts) -> XemuDecision {
     }
     // 2. The choice for this game or its system.
     if let Some(id) = &facts.game_choice {
-        return match facts.setups.iter().find(|one| &one.profile_id == id) {
-            Some(one) => start(one),
-            None => cannot("the xemu you chose for this game can't be started".into()),
+        let mut fits: Vec<XemuSetupFact> = facts
+            .setups
+            .iter()
+            .filter(|one| &one.profile_id == id)
+            .cloned()
+            .collect();
+        // Settings that two programs share are ambiguous without a pinned
+        // program, so only the pinned (chosen) program finds them startable.
+        for one in facts
+            .chosen_setups
+            .iter()
+            .filter(|one| &one.profile_id == id)
+        {
+            if !fits.contains(one) {
+                fits.push(one.clone());
+            }
+        }
+        // The settings the choice names may fit more than one program (xemu
+        // and xemu-kvm in one folder): the program chosen in Emulator Setup
+        // is the one that starts; with none chosen the programs' own
+        // settings folders decide, else nothing is guessed.
+        let by_chosen_program = facts.chosen_program.as_ref().and_then(|chosen| {
+            let mut same = fits
+                .iter()
+                .filter(|one| crate::emulator_install_choice::same_program(chosen, &one.program));
+            match (same.next(), same.next()) {
+                (Some(one), None) => Some(one),
+                _ => None,
+            }
+        });
+        let one_program = fits
+            .windows(2)
+            .all(|pair| pair[0].program == pair[1].program);
+        return match (by_chosen_program, fits.as_slice()) {
+            (Some(one), _) => start(one),
+            (None, []) => cannot("the xemu you chose for this game can't be started".into()),
+            (None, [one]) => start(one),
+            (None, _) if one_program => match pick_setup(&fits) {
+                Ok(Some(one)) => start(one),
+                Ok(None) => cannot("the xemu you chose for this game can't be started".into()),
+                Err(reason) => cannot(reason),
+            },
+            (None, _) => cannot(
+                "more than one xemu program uses the settings you chose for this game; choose \
+                 which program in Emulator Setup"
+                    .into(),
+            ),
         };
     }
     // 3. The installation chosen in Emulator Setup: only that program (or

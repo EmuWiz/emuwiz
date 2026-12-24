@@ -572,8 +572,12 @@ pub fn run(args: Vec<String>) -> Outcome {
                 program_setting: None,
                 managed: Vec::new(),
                 remembered: None,
-                choice_profile: None,
-                game_choices: Vec::new(),
+                saved_choices: Some(
+                    archivefs_core::launch::launch_choice::default_launch_preferences_path()
+                        .and_then(|path| {
+                            archivefs_core::launch::launch_choice::load_launch_preferences_at(&path)
+                        }),
+                ),
             },
         );
         return match run {

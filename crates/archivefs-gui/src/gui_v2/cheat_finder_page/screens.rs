@@ -222,20 +222,15 @@ impl App {
                 &archivefs_core::diagnostics::profiles::discover_managed_appimage_installations(),
                 "xemu",
             );
-            options.choice_profile = self.native_workflows.as_ref().and_then(|workflows| {
-                crate::emulator_setup::readiness_input::xemu_system_choice(
-                    workflows.app.emulator_readiness.launch_choices.inputs(),
-                )
+            // Not loaded is not "nothing chosen": the start refuses.
+            options.saved_choices = self.native_workflows.as_ref().map(|workflows| {
+                workflows
+                    .app
+                    .emulator_readiness
+                    .launch_choices
+                    .preferences
+                    .clone()
             });
-            options.game_choices = self
-                .native_workflows
-                .as_ref()
-                .map(|workflows| {
-                    crate::emulator_setup::readiness_input::xemu_game_choices(
-                        workflows.app.emulator_readiness.launch_choices.inputs(),
-                    )
-                })
-                .unwrap_or_default();
             options.remembered = self.native_workflows.as_ref().and_then(|workflows| {
                 workflows
                     .app

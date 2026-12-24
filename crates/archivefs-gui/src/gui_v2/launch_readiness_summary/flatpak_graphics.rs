@@ -298,6 +298,8 @@ mod tests {
             .clone();
         (
             XemuLaunchContext {
+                alternatives: Vec::new(),
+                once_by_player: false,
                 discovery,
                 roots,
                 verified_xbox_title_id: Some("4D530002".into()),
