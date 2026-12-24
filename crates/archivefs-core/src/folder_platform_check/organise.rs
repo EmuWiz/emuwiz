@@ -627,6 +627,15 @@ pub fn apply(
             continue;
         }
         for save in saves {
+            // The save as it is now. A save played (or gone) since the
+            // preview must hold only its own game: the saves gate compares
+            // this with the preview's identity and holds the game. Sealing the
+            // preview's identity here would instead fail the whole batch's
+            // preflight and refuse every game of the run.
+            let Ok(identity) = crate::dat::rename_apply::identity::capture_identity(&save.path)
+            else {
+                continue;
+            };
             transaction
                 .entries
                 .push(crate::dat::rom_organisation::game_rename::save_entry(
@@ -634,7 +643,7 @@ pub fn apply(
                     &crate::dat::rom_organisation::game_rename::SaveRename {
                         source: save.path.clone(),
                         destination: save.destination.clone(),
-                        identity: save.identity.clone(),
+                        identity,
                     },
                 ));
         }

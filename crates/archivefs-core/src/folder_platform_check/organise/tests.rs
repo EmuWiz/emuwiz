@@ -3274,8 +3274,20 @@ mod saves {
                     } else {
                         assert_eq!(entry.status, OrganisationStatus::Suggested);
                     }
-                } else {
-                    assert_eq!(entry.status, OrganisationStatus::Suggested, "{entry:?}");
+                }
+            }
+            // Another game is held only for a reason that holds the whole
+            // run (a save folder away or not answering), in the same words.
+            for entry in &plans[0].plan.entries {
+                if entry.source_path != self.s("snes/Dat Game.zip")
+                    && entry.status != OrganisationStatus::Suggested
+                {
+                    assert_eq!(entry.status, OrganisationStatus::Blocked, "{entry:?}");
+                    assert!(
+                        why.as_deref().is_some_and(|w| w.contains("save folder")),
+                        "{entry:?}"
+                    );
+                    assert_eq!(entry.reason, why, "{entry:?}");
                 }
             }
             (plans, why)
@@ -3312,14 +3324,33 @@ mod saves {
                 &AtomicBool::new(false),
             )
             .unwrap();
-            assert!(self.place("Homebrew.zip").exists(), "the other game moves");
-            outcome
-                .transaction
-                .entries
-                .iter()
-                .find(|e| e.source_path == self.s("snes/Dat Game.zip"))
-                .unwrap()
-                .clone()
+            let find = |path: PathBuf| {
+                outcome
+                    .transaction
+                    .entries
+                    .iter()
+                    .find(|e| e.source_path == path)
+                    .unwrap()
+                    .clone()
+            };
+            let held = find(self.s("snes/Dat Game.zip"));
+            let other = find(self.s("snes/Homebrew.zip"));
+            // The other game moves, unless the reason holds the whole run (a
+            // save folder away or not answering): then it is held in the
+            // same words.
+            if other.state == EntryState::Skipped {
+                assert!(
+                    held.failure_reason
+                        .as_deref()
+                        .is_some_and(|w| w.contains("save folder")),
+                    "{other:?}"
+                );
+                assert_eq!(other.failure_reason, held.failure_reason, "{other:?}");
+                assert!(self.s("snes/Homebrew.zip").exists());
+            } else {
+                assert!(self.place("Homebrew.zip").exists(), "the other game moves");
+            }
+            held
         }
     }
 
@@ -3466,6 +3497,8 @@ mod saves {
     fn a_save_played_since_the_preview_holds_the_game_at_apply() {
         let scene = scene();
         std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
+        // The other game has its own save, untouched since the preview.
+        std::fs::write(scene.s("snes/Homebrew.srm"), b"other save").unwrap();
         with(RetroArchSaveLocations::default(), || {
             let (mut plans, why) = scene.preview();
             assert_eq!(why, None);
@@ -3491,7 +3524,20 @@ mod saves {
                 scene.read(&scene.s("snes/Dat Game.srm")).as_deref(),
                 Some(&b"played since, longer"[..])
             );
+            // Only that game is held: the run is not refused as a whole, and
+            // the other game moves with its save, on disk.
             assert!(scene.place("Homebrew.zip").exists(), "the other game moves");
+            assert!(!scene.s("snes/Homebrew.zip").exists());
+            assert_eq!(
+                scene.read(&scene.place("Homebrew.srm")).as_deref(),
+                Some(&b"other save"[..]),
+                "its save goes with it"
+            );
+            assert!(!scene.s("snes/Homebrew.srm").exists());
+            assert!(
+                !scene.place("Dat Game.srm").exists(),
+                "the held game's save stays"
+            );
         });
     }
 
