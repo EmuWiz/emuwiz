@@ -1704,8 +1704,13 @@ impl App {
         root: std::path::PathBuf,
         targets: Vec<save_snapshots::SnapshotTarget>,
         game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
+        for_key: (i64, u64),
     ) {
         let generation = self.saves_states.generation;
+        // Every read says whose it is: its answer is listed only while that
+        // game is still the one shown.
+        self.saves_states.snapshots.history_for = Some(for_key);
+        self.saves_states.snapshots.history_started = Some(std::time::Instant::now());
         let id = self.activity.queue(
             "Checking save snapshots",
             Route::Section(Section::Saves),

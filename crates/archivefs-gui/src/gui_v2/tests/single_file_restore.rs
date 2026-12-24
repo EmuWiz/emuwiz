@@ -1678,7 +1678,8 @@ fn an_untied_check_that_never_answers_holds_up_nothing_and_claims_nothing() {
     app.start_untied_check(vec![(StateEmulator::RetroArch, hung)], (1, 0));
     let stuck = app.saves_states.snapshots.untied.job;
     app.saves_states.snapshots.report = None;
-    app.start_snapshot_history(world.root(), vec![target], None);
+    let shown_game = app.saves_states.snapshots.wanted.expect("a game is shown");
+    app.start_snapshot_history(world.root(), vec![target], None, shown_game);
     for _ in 0..500 {
         app.poll(&context);
         if app.saves_states.snapshots.report.is_some() {

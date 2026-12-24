@@ -164,6 +164,9 @@ pub(super) struct SnapshotPanelState {
     /// EmuWiz's managed snapshot root. `None` in tests unless a fixture sets it.
     pub(super) root: Option<PathBuf>,
     pub(super) root_resolved: bool,
+    /// The screen pass the Saves page was last drawn in: a page opened
+    /// again (not drawn in the pass before) reads its list afresh.
+    pub(super) drawn_in: Option<u64>,
     /// (game, inventory generation) the current report belongs to.
     pub(super) loaded_for: Option<(i64, u64)>,
     /// Only ever the history of `wanted`, the game page shown now: cleared
@@ -388,6 +391,59 @@ pub(super) fn history_report_in(
     report
 }
 
+/// What one bounded look at a folder found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Look {
+    Folder,
+    NotAFolder,
+    Absent,
+    Unreadable(String),
+    NotAnswering,
+    NotChecked,
+}
+
+/// One bounded look at `path` (links followed). In EmuWiz this is the
+/// shared bounded reader, which runs EmuWiz itself as its helper; a test
+/// program is not that helper, so tests look directly, and may name a folder
+/// whose drive does not answer ([`tests_folder_not_answering`]).
+#[cfg(not(test))]
+fn look(path: &std::path::Path) -> Look {
+    use archivefs_core::source_availability::{Bounded, FileKind, SourceProber};
+    match SourceProber::live().stat_bounded(path, true) {
+        Bounded::Answered(facts) if facts.kind == FileKind::Folder => Look::Folder,
+        Bounded::Answered(_) => Look::NotAFolder,
+        Bounded::Absent => Look::Absent,
+        Bounded::Unreadable(why) => Look::Unreadable(why.to_string()),
+        Bounded::Stalled => Look::NotAnswering,
+        _ => Look::NotChecked,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static NOT_ANSWERING: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests: from now on on this thread, `folder` behaves like a drive that
+/// does not answer.
+#[cfg(test)]
+pub(super) fn tests_folder_not_answering(folder: &std::path::Path) {
+    NOT_ANSWERING.with(|folders| folders.borrow_mut().push(folder.to_path_buf()));
+}
+
+#[cfg(test)]
+fn look(path: &std::path::Path) -> Look {
+    if NOT_ANSWERING.with(|folders| folders.borrow().iter().any(|f| f == path)) {
+        return Look::NotAnswering;
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => Look::Folder,
+        Ok(_) => Look::NotAFolder,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Look::Absent,
+        Err(error) => Look::Unreadable(error.to_string()),
+    }
+}
+
 /// Worker: whether this game's save folders and the backups' folder can be
 /// read (one bounded look each). Says a drive is not answering only when
 /// that was found out.
@@ -395,14 +451,6 @@ fn unreadable_places(
     root: &std::path::Path,
     targets: &[SnapshotTarget],
 ) -> (Option<String>, BTreeMap<PathBuf, String>) {
-    use archivefs_core::source_availability::{Bounded, FileKind, SourceProber};
-    let prober = SourceProber::live();
-    let not_answering = |folder: &std::path::Path| {
-        format!(
-            "the drive with {} is not answering. If it is disconnected, connect it",
-            folder.display()
-        )
-    };
     let mut saves = BTreeMap::new();
     // Each folder is looked at once, however many saves it holds.
     let mut looked: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
@@ -412,23 +460,26 @@ fn unreadable_places(
         };
         let answer = looked
             .entry(folder.to_path_buf())
-            .or_insert_with(|| folder_problem(&prober, folder));
+            .or_insert_with(|| folder_problem(folder));
         if let Some(why) = answer {
             saves.insert(target.location.path.clone(), why.clone());
         }
     }
-    let whole = match prober.stat_bounded(root, true) {
-        Bounded::Answered(facts) if facts.kind != FileKind::Folder => Some(format!(
+    let whole = match look(root) {
+        Look::Folder | Look::Absent => None,
+        Look::NotAFolder => Some(format!(
             "the folder EmuWiz keeps backups in, {}, is not a folder",
             root.display()
         )),
-        Bounded::Answered(_) | Bounded::Absent => None,
-        Bounded::Unreadable(why) => Some(format!(
+        Look::Unreadable(why) => Some(format!(
             "the folder EmuWiz keeps backups in, {}, cannot be read ({why})",
             root.display()
         )),
-        Bounded::Stalled => Some(not_answering(root)),
-        _ => Some(format!(
+        Look::NotAnswering => Some(format!(
+            "the drive with {} is not answering. If it is disconnected, connect it",
+            root.display()
+        )),
+        Look::NotChecked => Some(format!(
             "the folder EmuWiz keeps backups in, {}, could not be checked just now",
             root.display()
         )),
@@ -437,30 +488,26 @@ fn unreadable_places(
 }
 
 /// Worker: why one save folder cannot be read now (one bounded look).
-fn folder_problem(
-    prober: &archivefs_core::source_availability::SourceProber,
-    folder: &std::path::Path,
-) -> Option<String> {
-    use archivefs_core::source_availability::{Bounded, FileKind};
-    Some(match prober.stat_bounded(folder, true) {
-        Bounded::Answered(facts) if facts.kind != FileKind::Folder => format!(
+fn folder_problem(folder: &std::path::Path) -> Option<String> {
+    Some(match look(folder) {
+        Look::Folder => return None,
+        Look::NotAFolder => format!(
             "the folder of this save, {}, is not a folder",
             folder.display()
         ),
-        Bounded::Answered(_) => return None,
-        Bounded::Absent => format!(
+        Look::Absent => format!(
             "the folder of this save, {}, cannot be found. If it is on a drive that is not connected, connect it",
             folder.display()
         ),
-        Bounded::Unreadable(why) => format!(
+        Look::Unreadable(why) => format!(
             "the folder of this save, {}, cannot be read ({why})",
             folder.display()
         ),
-        Bounded::Stalled => format!(
+        Look::NotAnswering => format!(
             "the drive with {} is not answering. If it is disconnected, connect it",
             folder.display()
         ),
-        _ => format!(
+        Look::NotChecked => format!(
             "the folder of this save, {}, could not be checked just now",
             folder.display()
         ),
@@ -921,6 +968,25 @@ pub(super) fn page_shows(
     }
 }
 
+/// The Saves page is drawn in screen pass `pass`. Opened again after it
+/// was away (another page, a game played, a drive taken away meanwhile):
+/// the list read before is dropped and read afresh, and nothing is offered
+/// until that answer is there. A read still running is left to end; its
+/// answer is kept only if it is still for the game shown.
+pub(super) fn page_drawn(app: &mut App, pass: u64) {
+    let panel = &mut app.saves_states.snapshots;
+    let returned = panel
+        .drawn_in
+        .is_some_and(|last| pass != last && pass != last.wrapping_add(1));
+    panel.drawn_in = Some(pass);
+    if returned {
+        panel.report = None;
+        panel.report_for = None;
+        panel.history_problem = None;
+        panel.loaded_for = None;
+    }
+}
+
 /// Called after the selected game's records are known. Starts a read-only
 /// history check when the report is missing or belongs to another game or
 /// inventory generation.
@@ -940,17 +1006,22 @@ pub(super) fn ensure_history(
         return;
     };
     panel.loaded_for = Some(key);
-    panel.report = None;
-    panel.report_for = None;
+    // A list read for another game (or inventory) goes at once. This game's
+    // own list stays while it is read again after a step of its own (the
+    // preview and the result are shown in it); the worker checks every step
+    // against a fresh read anyway. Returning to the page drops it
+    // ([`page_drawn`]).
+    if panel.report_for != Some(key) {
+        panel.report = None;
+        panel.report_for = None;
+    }
     panel.history_problem = None;
     if targets.is_empty() && game_content.is_none() {
         panel.report = Some(SnapshotReport::default());
         panel.report_for = Some(key);
         return;
     }
-    panel.history_for = Some(key);
-    panel.history_started = Some(std::time::Instant::now());
-    app.start_snapshot_history(root, targets, game_content);
+    app.start_snapshot_history(root, targets, game_content, key);
 }
 
 /// A history result (or failure) for job `id`: kept only when it is for the

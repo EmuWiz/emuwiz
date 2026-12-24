@@ -251,8 +251,10 @@ fn belongs_to_shown_game(
             .as_ref()
             .map(|dirs| (dirs.receipt_root.as_path(), dirs.backup_root.as_path())),
     );
-    let snapshot_listed = |snapshot: &SaveSnapshot| {
-        report.records.values().any(|record| {
+    // Listed under exactly the save it is to be written to (a backup of
+    // another save of the same game is not enough).
+    let snapshot_listed = |snapshot: &SaveSnapshot, save: &Path| {
+        report.records.get(save).is_some_and(|record| {
             record
                 .entries
                 .iter()
@@ -300,10 +302,16 @@ fn belongs_to_shown_game(
     let listed = match job {
         Job::Prepare {
             snapshot,
+            target,
             working_copy,
             ..
         } => {
-            snapshot_listed(snapshot)
+            let save = working_copy
+                .as_deref()
+                .map_or(target.location.path.as_path(), |copy| {
+                    copy.original.as_path()
+                });
+            snapshot_listed(snapshot, save)
                 && working_copy
                     .as_deref()
                     .is_none_or(|copy| copy_listed(&copy.original, &copy.copy))
@@ -314,9 +322,10 @@ fn belongs_to_shown_game(
             Some(original) => {
                 let mut snapshot = preview.snapshot.clone();
                 snapshot.manifest.original_save_path = original.clone();
-                snapshot_listed(&snapshot) && copy_listed(original, &preview.target.location.path)
+                snapshot_listed(&snapshot, original)
+                    && copy_listed(original, &preview.target.location.path)
             }
-            None => snapshot_listed(&preview.snapshot),
+            None => snapshot_listed(&preview.snapshot, &preview.target.location.path),
         },
         Job::Undo { receipt, .. } => receipt_listed(receipt) || carried_listed(receipt),
         Job::UndoKeepingNewer { receipt, .. } => receipt_listed(receipt),

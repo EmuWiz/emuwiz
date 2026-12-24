@@ -777,3 +777,77 @@ fn an_unreadable_backup_folder_fails_the_whole_games_read() {
         "{shown:?}"
     );
 }
+
+/// Owner 2026-12-24 ("missing save folders are handled safely"): a save
+/// folder whose drive does not answer is named as such, and nothing of that
+/// save is listed, so there is nothing to restore by mistake.
+#[test]
+fn a_save_folder_whose_drive_does_not_answer_is_named_and_lists_nothing() {
+    use super::super::save_snapshots::{history_report_in, tests_folder_not_answering};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("snapshots");
+    let folder = dir.path().join("silent-drive/saves");
+    std::fs::create_dir_all(&folder).unwrap();
+    let save = folder.join("Game A.srm");
+    std::fs::write(&save, b"made-up save").unwrap();
+    let target = target_for(&save, StateEmulator::RetroArch);
+    // Answers normally first: the save is listed.
+    let healthy = history_report_in(
+        &root,
+        std::slice::from_ref(&target),
+        None,
+        &Observed(EmulatorQuiescence::Closed),
+        None,
+    );
+    assert!(
+        healthy.unreadable_saves.is_empty(),
+        "{:?}",
+        healthy.unreadable_saves
+    );
+    assert!(healthy.records.contains_key(&save));
+    tests_folder_not_answering(&folder);
+    let report = history_report_in(
+        &root,
+        std::slice::from_ref(&target),
+        None,
+        &Observed(EmulatorQuiescence::Closed),
+        None,
+    );
+    assert!(report.unreadable.is_none());
+    assert!(!report.records.contains_key(&save));
+    let why = &report.unreadable_saves[&save];
+    assert!(why.contains("not answering"), "{why}");
+}
+
+/// ORACLE 5 / owner: the Saves page opened again (after another page, a game
+/// played or a drive taken away) drops the list it read before and reads it
+/// afresh; nothing is listed, so nothing can be restored, until then.
+#[test]
+fn a_saves_page_opened_again_reads_its_list_afresh() {
+    use super::super::save_snapshots::{ensure_history, history_received, page_drawn};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("snapshots");
+    app.saves_states.snapshots.root = Some(root.clone());
+    app.saves_states.snapshots.root_resolved = true;
+    let generation = app.saves_states.generation;
+    let save = dir.path().join("Game A.srm");
+    std::fs::write(&save, b"made-up save").unwrap();
+    let target = target_for(&save, StateEmulator::RetroArch);
+    ensure_history(&mut app, 1, vec![target], None);
+    let job = app.saves_states.snapshots.history_job.unwrap_or(51);
+    app.saves_states.snapshots.history_job = Some(job);
+    history_received(&mut app, job, Ok((Default::default(), generation)));
+    assert!(app.saves_states.snapshots.report.is_some());
+    // Drawn pass after pass: the list stays.
+    page_drawn(&mut app, 10);
+    page_drawn(&mut app, 11);
+    page_drawn(&mut app, 11);
+    assert!(app.saves_states.snapshots.report.is_some());
+    // Away for a while, then opened again: dropped, to be read afresh.
+    page_drawn(&mut app, 40);
+    assert!(app.saves_states.snapshots.report.is_none());
+    assert!(app.saves_states.snapshots.report_for.is_none());
+    assert!(app.saves_states.snapshots.loaded_for.is_none());
+}

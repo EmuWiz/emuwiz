@@ -1093,6 +1093,7 @@ fn show_records(
         let key = super::save_snapshots::pre_cheat_key(game);
         // Always: another game's list and confirmations go at once, also
         // while a list from before is on screen; only the reading waits.
+        super::save_snapshots::page_drawn(app, ui.ctx().cumulative_pass_nr());
         super::save_snapshots::page_shows(app, game.archive.id, &targets, key.as_ref());
         if !app.saves_states.showing_past_list() {
             super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
