@@ -168,13 +168,13 @@ mod tests {
         };
         let mut used = [0.0_f32; 2];
         let mut texts = String::new();
-        for pass in 0..2 {
+        for slot in &mut used {
             texts.clear();
             let output = ctx.run(input.clone(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let before = ui.cursor().top();
                     page_hero(ui, PageHero::Emulators, "Emulators", "Check them.");
-                    used[pass] = ui.cursor().top() - before;
+                    *slot = ui.cursor().top() - before;
                 });
             });
             for clipped in &output.shapes {
