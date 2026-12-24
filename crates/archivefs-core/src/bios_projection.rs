@@ -632,6 +632,36 @@ pub const SUPPORTED_ADAPTERS: &[&str] = &[
     "Ryubing",
 ];
 
+/// What the emulator with this adapter id usually needs besides itself, from
+/// the same table BIOS Setup plans with: the one BIOS file kind (for example
+/// "PS2 BIOS"), only when that is all the table lists for it and it is a plain
+/// file the player supplies. `None` for every emulator whose needs are more,
+/// different or depend on how it is used.
+#[must_use]
+pub fn usual_bios_file_kind(adapter_id: &str) -> Option<String> {
+    let emulator = match adapter_id {
+        "pcsx2" => "PCSX2",
+        "duckstation" => "DuckStation",
+        "fsuae" => "FS-UAE",
+        "hatari" => "Hatari",
+        "caprice32" => "Caprice32",
+        _ => return None,
+    };
+    match requirements(emulator).as_slice() {
+        [only]
+            if only.content_class == BiosContentClass::ImmutableFirmware
+                && matches!(
+                    only.method,
+                    BiosProjectionMethod::SymlinkFile | BiosProjectionMethod::DirectPath
+                )
+                && !only.expected_filenames.is_empty() =>
+        {
+            Some(only.name.clone())
+        }
+        _ => None,
+    }
+}
+
 pub fn plan_projections(inventory: &BiosMasterInventory) -> BiosProjectionResult {
     let plans = SUPPORTED_ADAPTERS
         .iter()
@@ -1114,6 +1144,23 @@ mod tests {
     fn file(root: &Path, name: &str, bytes: &[u8]) {
         fs::write(root.join(name), bytes).unwrap();
     }
+    #[test]
+    fn only_plain_single_file_bios_needs_are_named() {
+        assert_eq!(usual_bios_file_kind("pcsx2").as_deref(), Some("PS2 BIOS"));
+        assert_eq!(
+            usual_bios_file_kind("duckstation").as_deref(),
+            Some("PS1 BIOS")
+        );
+        assert_eq!(
+            usual_bios_file_kind("hatari").as_deref(),
+            Some("Atari ST TOS")
+        );
+        // Several parts, writable state, external data or no table row.
+        for adapter in ["xemu", "dolphin", "atari800", "rpcs3", "ppsspp", "none", ""] {
+            assert_eq!(usual_bios_file_kind(adapter), None, "{adapter}");
+        }
+    }
+
     #[test]
     fn scans_deterministically_and_preserves_source() {
         let dir = tempdir().unwrap();
