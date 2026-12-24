@@ -91,6 +91,10 @@ pub(super) fn short_window(context: &egui::Context) -> bool {
     context.content_rect().height() < SHORT_GAME_WINDOW
 }
 
+/// Game details opened before the game list is read.
+const DETAILS_AFTER_LOADING: &str =
+    "Loading your game list. This game's details open as soon as it is ready.";
+
 impl App {
     fn romm_library_page(&mut self, ui: &mut egui::Ui) {
         ui.label("Read-only provider browsing. Local EmuWiz evidence is never replaced by RomM metadata.");
@@ -1980,7 +1984,7 @@ impl App {
             }
         });
         if !self.filter.platform.is_empty() {
-            ui.label(format!("{}: {} catalogued games before search or health filters. Other systems remain separate.", self.filter.platform, self.library.systems(self.filter.shows_missing()).find(|(name, _)| **name == self.filter.platform).map_or(0, |(_, games)| games)));
+            ui.label(format!("{}: {} catalogued games before search or health filters. Other systems remain separate.", archivefs_core::platform::display_name_for(&self.filter.platform), self.library.systems(self.filter.shows_missing()).find(|(name, _)| **name == self.filter.platform).map_or(0, |(_, games)| games)));
             if self.filter.platform == "Arcade" {
                 ui.label("This is the saved game list, not a count of files on disk. Extracted arcade ROM parts may not be catalogued as games.");
             }
@@ -2348,15 +2352,17 @@ impl App {
             .get(&selected_platform)
             .map_or(&[][..], Vec::as_slice);
         let games: std::borrow::Cow<'_, [usize]> =
-            if with_missing || !library.known_missing.contains_key(&selected_platform) {
+            if with_missing || library.left_out(Some(&selected_platform)) == 0 {
                 games.into()
             } else {
-                let here = |at: &&usize| !library.games[**at].known_missing();
+                let here = |at: &&usize| !library.games[**at].may_be_missing();
                 games.iter().filter(here).copied().collect()
             };
         ui.add_space(theme::SPACE_SM);
         ui.horizontal_wrapped(|ui| {
-            ui.label(theme::card_title(&selected_platform));
+            ui.label(theme::card_title(
+                archivefs_core::platform::display_name_for(&selected_platform),
+            ));
             ui.label(format!("{} title(s) in the current catalogue", games.len()));
             if ui.button("Open this platform in Games").clicked() {
                 self.go(Route::Section(Section::Games));
@@ -3048,6 +3054,16 @@ impl App {
 
     fn game_detail(&mut self, ui: &mut egui::Ui, id: i64) {
         let library = self.library.clone();
+        if !self.loaded && library.game(id).is_none() {
+            // Opened from a remembered card: its details open with the list.
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(DETAILS_AFTER_LOADING);
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        }
         let Some(game) = library.game(id) else {
             ui.label("This game is not in the current game list. It may have moved or its folder may be disconnected.");
             if primary(ui, "Return to games") {

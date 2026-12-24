@@ -80,7 +80,7 @@ pub(super) fn summarize_platform(
     for game in library
         .games
         .iter()
-        .filter(|game| game.platform == platform && !game.known_missing())
+        .filter(|game| game.platform == platform && !game.may_be_missing())
     {
         let review = review_for(game, &library.identity_context, None);
         match review.state {

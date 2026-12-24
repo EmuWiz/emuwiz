@@ -128,7 +128,7 @@ pub(super) fn candidates(
             .platform
             .as_deref()
             .is_none_or(|platform| game.platform == platform)
-            && !game.known_missing()
+            && !game.may_be_missing()
             && (!filter.ready_to_try || ready_to_try(game, cache))
     };
     match filter.platform.as_deref() {
@@ -242,7 +242,7 @@ impl SurpriseState {
             .platform
             .as_deref()
             .is_none_or(|platform| game.platform == platform)
-            && !game.known_missing()
+            && !game.may_be_missing()
             && (!self.filter.ready_to_try || ready_to_try(game, cache));
         still_allowed.then_some(game)
     }

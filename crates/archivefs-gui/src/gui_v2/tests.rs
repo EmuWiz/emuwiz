@@ -9057,6 +9057,7 @@ pub(super) fn drain(
             .unwrap()
         {
             super::backend::Event::Started(_)
+            | super::backend::Event::StartPage { .. }
             | super::backend::Event::FirstRows { .. }
             | super::backend::Event::RestFailed { .. } => {}
             super::backend::Event::Progress {
@@ -12830,6 +12831,7 @@ mod installed_games_retry;
 mod organisation_outcomes;
 mod progressive_load;
 mod ready_filter_consistency;
+mod remembered_start_page;
 mod simple_shell_ui;
 mod slice2b_layout;
 mod spectrum_preservation;

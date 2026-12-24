@@ -16,7 +16,9 @@ pub(super) fn collection_summary(library: &Library) -> CollectionSummary {
     CollectionSummary {
         games: Some(library.total()),
         verified_games: Some(v.verified),
-        unavailable_games: Some(library.unavailable.values().sum()),
+        // Not known before storage has been looked at.
+        unavailable_games: (!library.games.iter().any(|game| game.storage_pending))
+            .then(|| library.unavailable.values().sum()),
         systems_without_catalogue: systems_without_catalogue(library),
         // Emulators and unlinked saves live elsewhere in the app: left unset
         // until their owners pass them in.

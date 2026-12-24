@@ -287,6 +287,7 @@ impl App {
         // for artwork (owner decision 2026-11-15).
         let can_favourite = self.collections.ready() && !self.batch_selecting;
         let is_favourite = self.collections.is_favourite(game);
+        let listed = self.library.game(game).is_some();
         response.context_menu(|ui| {
             if can_favourite {
                 let text = if is_favourite {
@@ -312,9 +313,17 @@ impl App {
                 });
                 ui.close();
             }
-            if ui.button("Rename\u{2026}").clicked() {
+            // A card shown before the library is read cannot be renamed yet.
+            if ui
+                .add_enabled(listed, egui::Button::new("Rename\u{2026}"))
+                .on_disabled_hover_text(super::library::APPLY_AFTER_LOADING)
+                .clicked()
+            {
                 chosen = true;
                 ui.close();
+            }
+            if !listed {
+                ui.small(super::library::APPLY_AFTER_LOADING);
             }
         });
         if favourite {

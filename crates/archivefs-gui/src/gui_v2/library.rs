@@ -84,6 +84,8 @@ pub(super) struct LibraryBreakdown {
     pub(super) filtered: usize,
     /// Games whose files were gone at the last scan, hidden until asked for.
     pub(super) missing_hidden: usize,
+    /// Storage not looked at yet: missing and unreachable are not known.
+    pub(super) storage_pending: bool,
     /// Older records a current game replaces.
     pub(super) older_versions: usize,
     /// Records of removed library locations, kept but not listed.
@@ -134,7 +136,7 @@ impl Library {
         let missing_hidden = if missing_listed {
             0
         } else {
-            missing.min(games)
+            self.left_out(None).min(games)
         };
         let before_grouping = before_grouping.min(games - missing_hidden);
         let shown = shown.min(before_grouping);
@@ -148,6 +150,7 @@ impl Library {
             removed_locations: self.retired.len(),
             unreachable,
             missing,
+            storage_pending: self.games.iter().any(|game| game.storage_pending),
         }
     }
 }
@@ -366,6 +369,9 @@ pub(super) struct Game {
     /// The library is still reading this game's saved catalogue results:
     /// nothing about them is known yet (never "verified", never "no match").
     pub checks_pending: bool,
+    /// A remembered card shown before this start has looked at storage:
+    /// whether its file is there is not known yet.
+    pub storage_pending: bool,
     /// An installed game whose installer's folder could not be read at the
     /// last look: it stays listed, and is not offered for play until it can.
     pub installed_unchecked: bool,
@@ -422,6 +428,7 @@ pub(super) const LOOKUP_AFTER_CHECKS: &str =
     "Checking which games are already verified. The lookup list appears as soon as that is done.";
 pub(super) const LOOKUP_AFTER_FAILED_CHECKS: &str = "EmuWiz could not read which games are verified, so nothing is offered for a lookup. Try loading the library again.";
 pub(super) const DETAILS_UNAVAILABLE: &str = "Descriptions and pictures from ScreenScraper could not be read this time; verification is complete and nothing was changed.";
+pub(super) const CHECKING_STORAGE: &str = "Checking storage…";
 pub(crate) const APPLY_AFTER_LOADING: &str =
     "Your library is being read. This can start as soon as that is done.";
 pub(super) const DUPLICATES_AFTER_FAILED_CHECKS: &str = "Comparing needs the catalogue matches, which could not be read. It starts once the library loads completely.";
@@ -535,15 +542,26 @@ impl Game {
             storage: None,
             screenscraper: None,
             checks_pending: false,
+            storage_pending: false,
             installed_unchecked: false,
             search,
         }
     }
     /// Confirmed gone by a complete scan, on storage that is there now. Files on
-    /// storage that is away are not this.
+    /// storage that is away are not this, and nothing is until its storage has
+    /// been looked at.
     pub fn known_missing(&self) -> bool {
-        self.archive.last_verified_missing_at.is_some()
+        !self.storage_pending
+            && self.archive.last_verified_missing_at.is_some()
             && archivefs_core::catalogue_health::missing_is_known(self.storage)
+    }
+    /// Confirmed gone, or marked gone by a scan while its storage has not been
+    /// looked at yet. A list leaves such a game out until it can be judged:
+    /// a game is added once its storage says it is there, never listed first
+    /// and then taken away.
+    pub fn may_be_missing(&self) -> bool {
+        self.known_missing()
+            || (self.storage_pending && self.archive.last_verified_missing_at.is_some())
     }
     /// Its storage is not connected or not answering.
     pub fn storage_away(&self) -> bool {
@@ -559,6 +577,9 @@ impl Game {
     }
     /// Why it is not there now, if it is not.
     pub fn not_here(&self) -> Option<&'static str> {
+        if self.storage_pending {
+            return Some(CHECKING_STORAGE);
+        }
         match self.storage {
             Some(FolderState::Away) => Some("Storage not connected"),
             Some(FolderState::NotResponding) => Some("Storage not responding"),
@@ -792,6 +813,10 @@ pub(super) struct Library {
     pub(super) by_platform: BTreeMap<String, Vec<usize>>,
     /// Games known to be missing, by system.
     pub(super) known_missing: BTreeMap<String, usize>,
+    /// While storage has not been looked at: the games a scan marked missing,
+    /// by system. Lists leave them out until then ([`Game::may_be_missing`]),
+    /// so the numbers do too and never start higher than they end.
+    pub(super) held_back: BTreeMap<String, usize>,
     /// Games that are not there now but not known to be gone, by system.
     pub(super) unavailable: BTreeMap<String, usize>,
     /// Folders whose storage or contents are not there, and how many games
@@ -810,6 +835,9 @@ pub(super) struct Library {
     /// The catalogue results could not be read for this list: no game is
     /// verified by it, and none waits for it any longer.
     pub results_failed: bool,
+    /// What the library was read from (see `start_page`): set by a load,
+    /// so a complete list can be remembered for the next start.
+    pub start_stamp: Option<super::start_page::Stamp>,
     /// The saved ScreenScraper details could not be read: verification is
     /// complete, only descriptions and pictures from it are left out.
     pub details_unavailable: bool,
@@ -895,8 +923,31 @@ impl Library {
         }
     }
 
+    /// Storage not looked at yet (see [`Game::storage_pending`]).
+    pub(super) fn mark_storage_pending(&mut self) {
+        for game in &mut self.games {
+            game.storage_pending = true;
+        }
+        // No count, colour or sentence about missing or away games until
+        // storage has answered.
+        self.known_missing.clear();
+        self.unavailable.clear();
+        self.storage_findings.clear();
+        self.held_back.clear();
+        for game in self.games.iter().filter(|game| game.may_be_missing()) {
+            *self.held_back.entry(game.platform.clone()).or_default() += 1;
+        }
+    }
+
     /// The rest of the read failed: nothing is verified, nothing waits.
+    /// Storage never looked at counts as not confirmed.
     pub(super) fn checks_failed(&mut self) {
+        if self.games.iter().any(|game| game.storage_pending) {
+            self.set_storage(&[FolderFinding {
+                folder: "/".into(),
+                state: FolderState::NotConfirmed,
+            }]);
+        }
         self.checks_done();
         self.results_failed = true;
         self.verification = VerificationCounts::of(&self.games);
@@ -1062,8 +1113,16 @@ impl Library {
     /// The number of games the person has, the same on every page: without the
     /// ones known to be missing, which are listed only on request.
     pub fn total(&self) -> usize {
-        let missing: usize = self.known_missing.values().sum();
-        self.games.len().saturating_sub(missing)
+        self.games.len().saturating_sub(self.left_out(None))
+    }
+    /// How many games of `system` (of all of them: `None`) a list leaves out
+    /// as missing.
+    pub(super) fn left_out(&self, system: Option<&str>) -> usize {
+        let of = |counts: &BTreeMap<String, usize>| match system {
+            Some(system) => counts.get(system).copied().unwrap_or(0),
+            None => counts.values().sum(),
+        };
+        of(&self.known_missing) + of(&self.held_back)
     }
     /// [`Self::total`] system by system.
     pub(super) fn totals(&self) -> impl Iterator<Item = (&String, usize)> {
@@ -1076,7 +1135,7 @@ impl Library {
         self.platforms.iter().map(move |(name, all)| {
             let missing = match with_missing {
                 true => 0,
-                false => self.known_missing.get(name).copied().unwrap_or(0),
+                false => self.left_out(Some(name)),
             };
             (name, all.saturating_sub(missing))
         })
@@ -1110,7 +1169,11 @@ impl Library {
     /// Marks games on storage that cannot be relied on now.
     pub fn set_storage(&mut self, findings: &[FolderFinding]) {
         self.known_missing.clear();
+        self.held_back.clear();
         self.unavailable.clear();
+        for game in &mut self.games {
+            game.storage_pending = false;
+        }
         let mut affected = vec![0; findings.len()];
         for game in &mut self.games {
             let path = &game.archive.absolute_path;
@@ -1169,7 +1232,7 @@ impl Library {
         let matches = |game: &Game| {
             filter.admits_before_check(game)
                 && (!filter.installed_only || game.is_installed_game())
-                && (filter.shows_missing() || !game.known_missing())
+                && (filter.shows_missing() || !game.may_be_missing())
                 && (!filter.unverified_only || !game.identified)
                 && words.iter().all(|word| game.search.contains(word))
         };

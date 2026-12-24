@@ -141,6 +141,32 @@ fn every_page_names_the_same_number_of_games() {
     let line = super::auto_identify::counts_text(&counts);
     assert!(line.contains(&format!("{GAMES} current games")), "{line}");
     assert!(line.contains(says), "{line}");
+
+    // The first pictures of a start, before any storage was looked at: the
+    // numbers are those of the lists, and nothing is taken away afterwards.
+    let mut early = library.clone();
+    early.mark_storage_pending();
+    let all = super::library::Filter::default();
+    let listed = early.filter(&all).len();
+    assert_eq!((early.total(), listed), (GAMES - 1, GAMES - 1));
+    assert_eq!(
+        early.totals().map(|(_, games)| games).sum::<usize>(),
+        listed
+    );
+    let lines = early.breakdown(listed, listed, false);
+    assert_eq!((lines.filtered, lines.missing_hidden), (0, 2));
+    assert_eq!(lines.accounted(), lines.records);
+    let with_missing = super::library::Filter {
+        show_missing: true,
+        ..Default::default()
+    };
+    let listed = early.filter(&with_missing).len();
+    let systems = early.systems(true).map(|(_, games)| games);
+    assert_eq!(systems.sum::<usize>(), listed);
+    let said = super::ask_wizzy_state::collection_summary(&early);
+    assert_eq!(said.unavailable_games, None, "not known yet");
+    early.set_storage(&[]);
+    assert_eq!(early.left_out(None), 2, "both, once storage has answered");
     app.library = Arc::new(library);
 
     let by_size = vec![(system.clone(), OF_THE_SYSTEM), (ps3.clone(), 1)];
@@ -182,13 +208,14 @@ fn every_page_names_the_same_number_of_games() {
         assert_eq!(rows, expected, "Big Picture");
         app.filter.platform = system.clone();
         let shown = draw(&mut app, |app, ui| app.games(ui)).join("\n");
-        let says = format!("{system}: {here} catalogued games");
+        let name = archivefs_core::platform::display_name_for(&system).to_string();
+        let says = format!("{name}: {here} catalogued games");
         assert!(shown.contains(&says), "{shown}");
         let shown = draw(&mut app, |app, ui| app.museum(ui)).join("\n");
         for says in [
             format!("{listed} catalogued games"),
             format!("All systems ({listed})"),
-            format!("{system} ({here})"),
+            format!("{name} ({here})"),
             format!("{here} title(s)"),
         ] {
             assert!(shown.contains(&says), "{says}: {shown}");
