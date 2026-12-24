@@ -166,7 +166,7 @@ fn undo_puts_the_file_back_exactly_when_nothing_else_changed() {
     let f = fixture(Some(OWNER_SOTC));
     let p = plan(Some(Ps2Look::Sharp), ctx(GpuTier::High, GameWeight::Heavy));
     apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false, &stopped).unwrap();
-    assert!(can_undo(&f.stores, &f.ini, &stopped));
+    assert!(can_undo(&f.stores, &f.ini));
     let undone = undo(&f.stores, &f.ini, &stopped).unwrap().unwrap();
     assert!(undone.kept_as_you_set.is_empty());
     let after = IniText::parse(&fs::read_to_string(&f.ini).unwrap());
@@ -174,7 +174,7 @@ fn undo_puts_the_file_back_exactly_when_nothing_else_changed() {
     for (s, k) in TUNING_KEYS {
         assert_eq!(after.get(s, k).unwrap(), before.get(s, k).unwrap(), "{k}");
     }
-    assert!(!can_undo(&f.stores, &f.ini, &stopped));
+    assert!(!can_undo(&f.stores, &f.ini));
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn undo_finds_a_change_made_in_another_pcsx2_through_the_journal_path() {
         ._dir
         .path()
         .join("elsewhere/gamesettings/SCUS-97472_C19A374E.ini");
-    assert!(!can_undo(&f.stores, &other, &stopped));
+    assert!(!can_undo(&f.stores, &other));
     let target = undo_target(&f.stores, &other).unwrap();
     assert_eq!(target, f.ini);
     assert!(undo(&f.stores, &target, &stopped).unwrap().is_some());
