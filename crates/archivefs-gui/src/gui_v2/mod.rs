@@ -217,6 +217,7 @@ mod retroarch_journey_tests;
 mod romm_library;
 mod routes;
 mod saturn_manifest;
+mod save_centre_kept;
 mod save_centre_rows;
 mod save_compatibility;
 mod save_content_hints;
@@ -1002,7 +1003,14 @@ impl App {
         app
     }
     fn send(&mut self, id: u64, command: Command) -> bool {
+        match command.save_change() {
+            backend::SaveChange::WhileRunning => self.saves_states.change_started(id),
+            backend::SaveChange::OnceFinished => self.saves_states.quiet_change_started(id),
+            backend::SaveChange::WritesChoices => self.saves_states.choices_write_started(id),
+            backend::SaveChange::None => {}
+        }
         if let Err(error) = self.backend.send(id, command) {
+            self.saves_states.change_finished(id);
             self.activity.finish(
                 id,
                 "This action could not start. Reopen GUI v2 to retry.".into(),
@@ -1886,8 +1894,18 @@ impl App {
                 .settle(id, message.clone(), activity::Settled::Failed(message));
         }
     }
+    /// The game list the Save Centre matches saves against is there: loaded,
+    /// or it failed to load (saves are still listed, without game names).
+    /// Only with every row known: a partial first page (`Library::arriving`)
+    /// would show saves as unmatched and read the folders again later.
+    fn library_ready_for_saves(&self) -> bool {
+        (self.loaded && !self.library.still_loading()) || self.library_failure.is_some()
+    }
     fn start_saves_inventory(&mut self) {
-        if self.saves_states.loading {
+        if self.saves_states.loading
+            || !self.library_ready_for_saves()
+            || !self.saves_states.changing.is_empty()
+        {
             return;
         }
         self.saves_states.generation = self.saves_states.generation.wrapping_add(1);
@@ -1899,7 +1917,7 @@ impl App {
         );
         self.saves_states.loading = true;
         self.saves_states.job = Some(id);
-        self.saves_states.matched_library = Some(Arc::as_ptr(&self.library) as usize);
+        self.saves_states.matched_library = Some(self.library_number);
         // Xbox drives are read again with the saves.
         self.saves_states.xbox.drives = None;
         // A failed title-ID read is tried again (its drive may be back).
@@ -1908,11 +1926,19 @@ impl App {
         // Finding the save locations, reading the person's remembered game
         // choices and matching states by file name all happen in the worker
         // (review of #780: no filesystem work on this thread).
+        let library_stamp = self.library_number;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.saves_states.cancel = Some(cancel.clone());
+        self.saves_states.started_epoch = Some(self.saves_states.change_epoch);
         if !self.send(
             id,
             Command::PersistentStateInventory {
                 roots: Vec::new(),
                 snes9x_keys: saves_states::verified_cartridge_keys(&self.library.games),
+                queued_at: std::time::Instant::now(),
+                library_stamp,
+                change_epoch: self.saves_states.change_epoch,
+                cancel,
                 games: saves_states::name_candidates(&self.library.games),
                 titles: self
                     .library
@@ -3272,6 +3298,7 @@ impl App {
                     }
                 }
                 Event::Finished { id, outcome } => {
+                    self.saves_states.change_finished(id);
                     let was_load_job = self.load_job == Some(id);
                     if was_load_job {
                         self.load_job = None;
@@ -3357,13 +3384,25 @@ impl App {
                                     suggestions,
                                     content_hints,
                                     modified,
+                                    change_epoch,
                                     generation,
                                 } => {
                                     if self.saves_states.job == Some(id) {
                                         self.saves_states.job = None;
                                         self.saves_states.loading = false;
+                                        self.saves_states.cancel = None;
                                     }
-                                    if generation == self.saves_states.generation {
+                                    if self.saves_states.accepts_check(generation, change_epoch) {
+                                        // A fresh check replaces the kept one whole.
+                                        self.saves_states.fresh_list_shown();
+                                        // Kept for the next opening: only a check
+                                        // that was shown, written off this thread.
+                                        #[cfg(not(test))]
+                                        save_centre_kept::keep_in_background(
+                                            inventory.clone(),
+                                            modified.clone(),
+                                            name_matches.clone(),
+                                        );
                                         self.saves_states.inventory = Some(inventory);
                                         self.saves_states.state_names = state_names;
                                         self.saves_states.name_matches = name_matches;
@@ -3392,6 +3431,18 @@ impl App {
                                     } else {
                                         self.activity.finish(id, "An older save inventory was discarded; refresh to check the current locations.".into(), None);
                                     }
+                                }
+                                Payload::SaveCheckSuperseded => {
+                                    if self.saves_states.job == Some(id) {
+                                        self.saves_states.job = None;
+                                        self.saves_states.loading = false;
+                                        self.saves_states.cancel = None;
+                                    }
+                                    self.activity.finish(
+                                        id,
+                                        "An older save check stopped; a newer one replaces it. No files were changed.".into(),
+                                        None,
+                                    );
                                 }
                                 Payload::SaveSnapshotHistory { report, generation } => {
                                     let panel = &mut self.saves_states.snapshots;
@@ -3827,6 +3878,9 @@ impl App {
                             if self.saves_states.job == Some(id) {
                                 self.saves_states.job = None;
                                 self.saves_states.loading = false;
+                                self.saves_states.cancel = None;
+                                // Said beside the list, which stays as it was.
+                                self.saves_states.error = Some(error.clone());
                             }
                             if self.saves_states.snapshots.history_job == Some(id) {
                                 self.saves_states.snapshots.history_job = None;
