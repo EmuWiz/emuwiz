@@ -1750,7 +1750,25 @@ impl PathInspection {
     }
 }
 
+/// Looks at a configured folder through the storage gate: a folder on a
+/// drive that does not answer is reported as not checked (never as missing),
+/// instead of holding the setup check (and the Home summary waiting on it)
+/// for as long as the drive is silent. A gate of its own when the caller has
+/// none; a mount already known not to answer is not waited on again.
 fn inspect_path(path: &Path) -> PathInspection {
+    use crate::bounded_paths::{Looked, PathGate, current_gate, look, with_gate};
+    let gate = current_gate().unwrap_or_else(|| std::sync::Arc::new(PathGate::new()));
+    let asked = path.to_path_buf();
+    match with_gate(&gate, || look(path, move || inspect_path_directly(&asked))) {
+        Looked::Answered(found) => found,
+        Looked::NotAnswering => PathInspection::MetadataError(
+            "its drive did not answer, so it was not checked; it is checked again on the next refresh"
+                .to_string(),
+        ),
+    }
+}
+
+fn inspect_path_directly(path: &Path) -> PathInspection {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => PathInspection::Directory,
         Ok(_) => PathInspection::Other,
@@ -11847,6 +11865,37 @@ fn read_bounded_output(mut reader: impl Read) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_setup_check_names_a_folder_on_a_silent_drive_and_does_not_wait_for_it() {
+        use crate::bounded_paths::{PathGate, with_gate};
+        use crate::repair::duplicate_storage::StorageMap;
+        let mounted = "/setup-check-silent-drive-test";
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_secs(30),
+        ));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let folder = PathBuf::from(format!("{mounted}/games"));
+        assert_eq!(gate.ask(&folder, move || held.recv().is_ok()), None);
+        let started = std::time::Instant::now();
+        let found = with_gate(&gate, || inspect_path(&folder));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(!found.is_confirmed_missing(), "never reported as missing");
+        assert!(
+            found
+                .error_detail()
+                .is_some_and(|detail| detail.contains("did not answer")),
+            "{found:?}"
+        );
+        // A healthy folder is still seen as it is.
+        let here = tempfile::tempdir().unwrap();
+        assert!(inspect_path(here.path()).is_directory());
+        release.send(()).unwrap();
+    }
 
     #[test]
     fn central_error_display_preserves_selection_messages() {
