@@ -245,16 +245,15 @@ pub fn metainfo_candidates(flatpak: bool, executable: &Path, home: Option<&Path>
     } else if executable.starts_with("/usr") {
         folders.push(PathBuf::from("/usr/share"));
     }
-    folders
-        .into_iter()
-        .flat_map(|f| {
-            ["metainfo", "appdata"].into_iter().flat_map(move |sub| {
-                METAINFO_NAMES
-                    .iter()
-                    .map(move |name| f.join(sub).join(name))
-            })
-        })
-        .collect()
+    let mut found = Vec::new();
+    for folder in &folders {
+        for sub in ["metainfo", "appdata"] {
+            for name in METAINFO_NAMES {
+                found.push(folder.join(sub).join(name));
+            }
+        }
+    }
+    found
 }
 
 /// The installed version text from the package description, if any.
