@@ -1107,7 +1107,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         }
     }
     if !app.saves_states.vault_open {
-        super::single_file_restore::show_carried(ui, app);
+        super::single_file_restore::show_carried(ui, app, game_id);
     }
     if app.saves_states.vault_open {
         ui.horizontal(|ui| {
@@ -1352,6 +1352,10 @@ fn show_records(
                 .ps1_unique(game.archive.id, app.library_number),
         );
         let key = super::save_snapshots::pre_cheat_key(game);
+        // Always: another game's list and confirmations go at once, also
+        // while a list from before is on screen; only the reading waits.
+        super::save_snapshots::page_drawn(app, ui.ctx().cumulative_pass_nr());
+        super::save_snapshots::page_shows(app, game.archive.id, &targets, key.as_ref());
         if !app.saves_states.showing_past_list() {
             super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
             super::save_snapshots::ensure_untied(app, game.archive.id, untied);

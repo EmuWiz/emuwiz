@@ -391,6 +391,18 @@ fn busy_lock_retains_unsaved_choice_and_retry_succeeds_after_release() {
     assert_eq!(f.state().choices.get(&0), Some(&ReviewChoice::Skip));
 }
 
+/// A program being started at that moment still has a copy of the open file.
+#[test]
+fn a_save_that_ended_does_not_make_the_next_one_busy() {
+    let f = Fixture::new();
+    let first = f.store().lock().unwrap();
+    let copy = first.0.try_clone().unwrap();
+    assert!(f.store().lock().is_err(), "held until it is let go");
+    drop(first);
+    assert!(f.store().lock().is_ok());
+    drop(copy);
+}
+
 #[test]
 fn interrupted_temp_output_is_ignored_and_previous_state_survives() {
     let f = Fixture::new();

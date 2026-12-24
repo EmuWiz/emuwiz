@@ -8838,6 +8838,7 @@ mod tests {
     #[test]
     fn library_scan_report_shows_each_stored_skip_reason_apart() {
         let summary = ScanPersistSummary {
+            arcade_check_note: None,
             scummvm: Default::default(),
             scan_run_id: 211,
             counts: archivefs_core::ScanRunCounts {
