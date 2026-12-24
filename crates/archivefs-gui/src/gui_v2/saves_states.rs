@@ -412,9 +412,69 @@ pub(super) fn memory_card_roots(
     }
 }
 
+/// The end of a warning for a save folder whose storage did not answer.
+pub(super) const DID_NOT_ANSWER: &str = "did not answer in time, so it was not read. Its saves are not listed here; nothing was changed.";
+
+/// The save folders whose storage answers, and a warning naming each that
+/// did not: a network share or other mount that hangs holds up neither the
+/// check nor the other folders, and is never shown as empty. `look` is the
+/// first look at a folder (its entry and first item), made through `gate`
+/// (the shared stuck-reader management: given up after a few seconds, and
+/// that mount not asked again).
+pub(super) fn roots_that_answer(
+    roots: Vec<PersistentStateRoot>,
+    gate: &archivefs_core::bounded_paths::PathGate,
+    look: impl Fn(std::path::PathBuf) + Clone + Send + 'static,
+) -> (Vec<PersistentStateRoot>, Vec<String>) {
+    let mut silent = Vec::new();
+    let answering = roots
+        .into_iter()
+        .filter(|root| {
+            let path = root.path.clone();
+            let look = look.clone();
+            let answered = gate.ask(&root.path, move || look(path)).is_some();
+            if !answered {
+                silent.push(format!(
+                    "{}: {} {DID_NOT_ANSWER}",
+                    root.emulator.as_str(),
+                    root.path.display()
+                ));
+            }
+            answered
+        })
+        .collect();
+    (answering, silent)
+}
+
+/// The first look at a save folder: its own entry and, for a folder, its
+/// first item. Nothing is opened for reading.
+pub(super) fn first_look(path: std::path::PathBuf) {
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+        let _ = std::fs::read_dir(&path).map(|mut items| items.next());
+    }
+}
+
 /// Says, above the list, that storage protections left places unread, so a
 /// shorter list is not mistaken for missing saves.
 fn storage_note(ui: &mut egui::Ui, warnings: &[String]) {
+    let silent: Vec<&String> = warnings
+        .iter()
+        .filter(|line| line.ends_with(DID_NOT_ANSWER))
+        .collect();
+    if !silent.is_empty() {
+        ui.colored_label(
+            theme::warning(ui),
+            format!(
+                "{} save location(s) did not answer in time and were not read, so any saves there are not listed. The others are. Your files are unchanged; Refresh tries again.",
+                silent.len()
+            ),
+        );
+        ui.collapsing("Which locations did not answer", |ui| {
+            for line in &silent {
+                ui.label(line.as_str());
+            }
+        });
+    }
     use archivefs_core::memory_card_manager::discovery::LOCAL_STORAGE_ONLY;
     let unread: Vec<&String> = warnings
         .iter()
@@ -1359,7 +1419,9 @@ fn show_records(
     let records: Vec<PersistentStateRecord> = records.into_iter().cloned().collect();
     // Cheat-tracking failures are shown per game below; the rest are
     // location warnings.
-    let (_, inventory_warnings) = split_cheat_tracking(&inventory.warnings);
+    let (_, mut inventory_warnings) = split_cheat_tracking(&inventory.warnings);
+    // Said above the list already (storage_note), with what it means.
+    inventory_warnings.retain(|warning| !warning.ends_with(DID_NOT_ANSWER));
     if selected_game.is_none() {
         // Every eligible card in the inventory, not only the ones the current
         // search/filter shows: history is loaded once per inventory, so a
@@ -4084,6 +4146,47 @@ mod tests {
             ),
             Some(GameAssociation::MatchedBySaveSerial)
         );
+    }
+
+    /// A save folder on storage that hangs (a network share that stopped
+    /// answering) holds up neither the check nor the other folders: it is
+    /// left out and named, never shown as empty.
+    #[test]
+    fn a_save_folder_that_hangs_is_named_and_the_others_are_read() {
+        use archivefs_core::bounded_paths::PathGate;
+        use archivefs_core::repair::StorageMap;
+        let table =
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /net-hang-saves rw - nfs4 server:/x rw\n";
+        let gate = PathGate::with(
+            StorageMap::from_mountinfo(table),
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        );
+        let local = std::path::PathBuf::from("/tmp/local-saves");
+        let hanging = std::path::PathBuf::from("/net-hang-saves/retroarch/saves");
+        let roots = vec![
+            PersistentStateRoot::configured(StateEmulator::RetroArch, hanging.clone(), None),
+            PersistentStateRoot::configured(StateEmulator::DuckStation, local.clone(), None),
+        ];
+        // The share never answers; the local look returns at once.
+        let look = |path: std::path::PathBuf| {
+            if path.starts_with("/net-hang-saves") {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+        };
+        let started = std::time::Instant::now();
+        let (answering, silent) = roots_that_answer(roots, &gate, look);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(
+            answering
+                .iter()
+                .map(|root| root.path.clone())
+                .collect::<Vec<_>>(),
+            [local]
+        );
+        assert_eq!(silent.len(), 1);
+        assert!(silent[0].contains(&hanging.display().to_string()));
+        assert!(silent[0].ends_with(DID_NOT_ANSWER));
     }
 
     /// R6 (review C): a PS2 Save Vault restore or a Save Editor Apply/Undo

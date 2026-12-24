@@ -2070,6 +2070,17 @@ pub(super) fn execute(
             let keys = snes9x_keys.len();
             roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
             stage("EmuWiz Snes9x folders", keys);
+            // A folder on storage that hangs is named and left out; the rest
+            // are read (shared stuck-reader management, one gate per check).
+            let gate = archivefs_core::bounded_paths::PathGate::new();
+            let (answering, silent) = super::saves_states::roots_that_answer(
+                roots,
+                &gate,
+                super::saves_states::first_look,
+            );
+            roots = answering;
+            stage("save folders answering", silent.len());
+            stop_if_superseded!();
             let (card_roots, cards_unread) = super::saves_states::memory_card_roots(&roots);
             roots.extend(card_roots);
             stage("memory cards found", roots.len());
@@ -2082,6 +2093,7 @@ pub(super) fn execute(
                 archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
             inventory.keep_cards_as_cards();
             inventory.warnings.extend(cards_unread);
+            inventory.warnings.extend(silent);
             stage("saves read", inventory.records.len());
             stop_if_superseded!();
             // States EmuWiz saw written while it ran a game are tied to it.
