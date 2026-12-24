@@ -925,7 +925,19 @@ pub(super) fn begin_preview_into(
 
 /// Preview / Done / feedback for the record at `path`.
 pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
+    // A step already running goes on; a new one waits for this game's own
+    // list to be read again (owner: "until the current game's history loads
+    // successfully").
+    let reading = super::save_snapshots::own_list_being_read(&app.saves_states.snapshots);
+    // Cancel and Dismiss write nothing: never held up by the reading.
     let busy = app.saves_states.single_file.job.is_some();
+    let step_busy = busy || reading;
+    if reading
+        && app.saves_states.single_file.job.is_none()
+        && app.saves_states.single_file.flow.path() == Some(path)
+    {
+        ui.weak(super::save_snapshots::READ_AGAIN_WAIT);
+    }
     if let Some((feedback_path, ok, message)) = &app.saves_states.single_file.feedback
         && feedback_path == path
     {
@@ -1033,7 +1045,7 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                 ui.horizontal_wrapped(|ui| {
                     confirm = ui
                         .add_enabled(
-                            !busy
+                            !step_busy
                                 && preview.preflight.ready()
                                 && !preview.identical
                                 && (!preview.target.owner_unproven
@@ -1068,7 +1080,7 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                 ui.weak("EmuWiz refuses if RetroArch is running or the save is open. Nothing happens until you confirm.");
                 ui.horizontal_wrapped(|ui| {
                     confirm = ui
-                        .add_enabled(!busy, egui::Button::new("Undo and keep my newer progress"))
+                        .add_enabled(!step_busy, egui::Button::new("Undo and keep my newer progress"))
                         .clicked();
                     cancel = ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked();
                 });
@@ -1107,7 +1119,7 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                     app.saves_states.single_file.flow = Flow::Idle;
                 }
             } else if ui
-                .add_enabled(!busy, egui::Button::new("Undo this restore"))
+                .add_enabled(!step_busy, egui::Button::new("Undo this restore"))
                 .on_hover_text("Puts back the save you had before this restore, if the file has not changed since.")
                 .clicked()
             {

@@ -851,3 +851,79 @@ fn a_saves_page_opened_again_reads_its_list_afresh() {
     assert!(app.saves_states.snapshots.report_for.is_none());
     assert!(app.saves_states.snapshots.loaded_for.is_none());
 }
+
+/// ORACLE 2 / owner "until the current game's history loads successfully": a
+/// read of the game shown that has not ended after the patience does not keep
+/// its list on offer; the page names it and Try again starts a fresh read.
+#[test]
+fn a_slow_own_read_drops_its_list_and_try_again_reads_afresh() {
+    use super::super::save_snapshots::{
+        HISTORY_PATIENCE, own_list_being_read, page_drawn, read_again_now,
+    };
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let generation = app.saves_states.generation;
+    let key = Some((1, generation));
+    let panel = &mut app.saves_states.snapshots;
+    panel.wanted = key;
+    panel.report = Some(Default::default());
+    panel.report_for = key;
+    panel.loaded_for = key;
+    panel.history_job = Some(61);
+    panel.history_for = key;
+    panel.history_started = Some(std::time::Instant::now());
+    // Within the patience: the list stays readable, but it is being read.
+    page_drawn(&mut app, 1);
+    assert!(app.saves_states.snapshots.report.is_some());
+    assert!(own_list_being_read(&app.saves_states.snapshots));
+    // Past it: the list goes, the slow read is named with Try again.
+    app.saves_states.snapshots.history_started =
+        Some(std::time::Instant::now() - HISTORY_PATIENCE - std::time::Duration::from_secs(1));
+    page_drawn(&mut app, 2);
+    assert!(app.saves_states.snapshots.report.is_none());
+    assert!(app.saves_states.snapshots.report_for.is_none());
+    let shown = render_backups(&context, &mut app);
+    assert!(has_text(&shown, "taking unusually long"), "{shown:?}");
+    assert!(has_text(&shown, "Try again"), "{shown:?}");
+    // Try again sets the stuck read aside: a fresh one is started next, and
+    // the old one's answer, if it ever comes, is not listed.
+    read_again_now(&mut app);
+    let panel = &app.saves_states.snapshots;
+    assert!(panel.history_job.is_none() && panel.loaded_for.is_none());
+    super::super::save_snapshots::history_received(
+        &mut app,
+        61,
+        Ok((Default::default(), generation)),
+    );
+    assert!(app.saves_states.snapshots.report.is_none());
+}
+
+fn has_text(strings: &[String], wanted: &str) -> bool {
+    strings.iter().any(|value| value.contains(wanted))
+}
+
+/// The last check before a Restore or Undo from the list: a list read for
+/// another game (however it got there) starts nothing; it is dropped, read
+/// again for the game shown, and the page says so.
+#[test]
+fn a_list_of_another_game_starts_no_restore_or_undo() {
+    use super::super::save_snapshots::list_is_for_shown_game;
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let generation = app.saves_states.generation;
+    let panel = &mut app.saves_states.snapshots;
+    panel.wanted = Some((2, generation));
+    panel.report = Some(Default::default());
+    panel.report_for = Some((1, generation));
+    panel.loaded_for = Some((1, generation));
+    assert!(!list_is_for_shown_game(&mut app));
+    let panel = &app.saves_states.snapshots;
+    assert!(panel.report.is_none() && panel.report_for.is_none() && panel.loaded_for.is_none());
+    let said = &panel.feedback.as_ref().expect("the page says why").1;
+    assert!(said.contains("not read for the game shown now"), "{said}");
+    // Its own list, read and not being read again: goes ahead.
+    let panel = &mut app.saves_states.snapshots;
+    panel.report = Some(Default::default());
+    panel.report_for = Some((2, generation));
+    assert!(list_is_for_shown_game(&mut app));
+}

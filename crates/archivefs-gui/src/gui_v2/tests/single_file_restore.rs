@@ -1902,3 +1902,55 @@ fn a_gone_save_folder_never_blocks_the_games_healthy_save() {
         "{why}"
     );
 }
+
+/// ORACLE 2 / owner "until the current game's history loads successfully":
+/// while the game's own list is being read again, Confirm restore is off with
+/// the reason beside it and starts nothing; a step from the list is refused
+/// too. Once the read is in, the same press goes ahead.
+#[test]
+fn a_new_step_waits_while_the_games_own_list_is_read_again() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    std::fs::write(&world.save, b"CHECKPOINT-TWO-LATER").unwrap();
+    let mut app = world.app(&context);
+    prepare(&world, &mut app, &CLOSED);
+    world.reload_history(&mut app);
+    let wanted = app.saves_states.snapshots.wanted;
+    app.saves_states.snapshots.history_job = Some(4_242);
+    app.saves_states.snapshots.history_for = wanted;
+    app.saves_states.snapshots.history_started = Some(std::time::Instant::now());
+    let strings = shown(&context, &mut app);
+    assert!(
+        has(&strings, save_snapshots::READ_AGAIN_WAIT),
+        "{strings:?}"
+    );
+    assert!(
+        has(&strings, "Review this restore"),
+        "the preview stays readable: {strings:?}"
+    );
+    click(&context, &mut app, "Confirm restore");
+    assert!(
+        app.saves_states.single_file.job.is_none(),
+        "nothing started while the list is read again"
+    );
+    assert!(!save_snapshots::list_is_for_shown_game(&mut app));
+    assert!(
+        app.saves_states.snapshots.report.is_some(),
+        "the list is not thrown away"
+    );
+    // The read is in: the same press goes ahead.
+    app.saves_states.snapshots.history_job = None;
+    app.saves_states.snapshots.history_for = None;
+    let strings = shown(&context, &mut app);
+    assert!(
+        !has(&strings, save_snapshots::READ_AGAIN_WAIT),
+        "{strings:?}"
+    );
+    click(&context, &mut app, "Confirm restore");
+    assert!(
+        app.saves_states.single_file.job.is_some(),
+        "the restore starts once the list is in"
+    );
+}

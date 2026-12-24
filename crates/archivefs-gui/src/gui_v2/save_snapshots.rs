@@ -399,6 +399,7 @@ pub(super) enum Look {
     Absent,
     Unreadable(String),
     NotAnswering,
+    #[cfg_attr(test, allow(dead_code))]
     NotChecked,
 }
 
@@ -826,6 +827,9 @@ pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
     if let Some(waiting) = waiting_for_another_games_read(&app.saves_states.snapshots) {
         ui.add_space(theme::SPACE_XS);
         ui.colored_label(theme::WARNING, waiting);
+        if own_list_being_read(&app.saves_states.snapshots) && ui.button("Try again").clicked() {
+            read_again_now(app);
+        }
     }
     if let Some(problem) = app.saves_states.snapshots.history_problem.clone() {
         ui.add_space(theme::SPACE_XS);
@@ -979,6 +983,8 @@ pub(super) fn page_drawn(app: &mut App, pass: u64) {
         .drawn_in
         .is_some_and(|last| pass != last && pass != last.wrapping_add(1));
     panel.drawn_in = Some(pass);
+    drop_list_of_slow_own_read(app);
+    let panel = &mut app.saves_states.snapshots;
     if returned {
         panel.report = None;
         panel.report_for = None;
@@ -1093,11 +1099,55 @@ pub(super) fn history_try_again(app: &mut App) {
     panel.loaded_for = None;
 }
 
+/// The sentence beside steps that wait for this game's list to be read again.
+pub(super) const READ_AGAIN_WAIT: &str =
+    "Your saves are being read again; this is offered again when that ends. Nothing was changed.";
+
+/// The game shown has its own list being read again (after one of its own
+/// steps, or on returning to the page). Until that answer is there no new
+/// Restore or Undo starts; one already running goes on.
+pub(super) fn own_list_being_read(panel: &SnapshotPanelState) -> bool {
+    panel.history_job.is_some() && panel.history_for.is_some() && panel.history_for == panel.wanted
+}
+
+/// The game shown's own read has taken longer than [`HISTORY_PATIENCE`]: its
+/// list goes (nothing offered from it), the page names the slow read and
+/// offers Try again ([`read_again_now`]).
+pub(super) fn drop_list_of_slow_own_read(app: &mut App) {
+    let panel = &mut app.saves_states.snapshots;
+    let slow = own_list_being_read(panel)
+        && panel
+            .history_started
+            .is_some_and(|started| started.elapsed() >= HISTORY_PATIENCE);
+    if slow {
+        panel.report = None;
+        panel.report_for = None;
+    }
+}
+
+/// Try again for a read that has not ended: it is set aside (its answer, if
+/// it ever comes, is not listed) and a fresh one is started for the game shown.
+pub(super) fn read_again_now(app: &mut App) {
+    let panel = &mut app.saves_states.snapshots;
+    panel.history_job = None;
+    panel.history_for = None;
+    panel.history_started = None;
+    panel.report = None;
+    panel.report_for = None;
+    panel.history_problem = None;
+    panel.loaded_for = None;
+}
+
 /// Directly before a Restore or Undo from this page: the listed backups
 /// must have been read for the game shown now. Otherwise nothing starts and
 /// the page says so.
 pub(super) fn list_is_for_shown_game(app: &mut App) -> bool {
     let panel = &mut app.saves_states.snapshots;
+    // Its buttons are off with the reason beside them while it is read
+    // again; a press that still arrives starts nothing.
+    if own_list_being_read(panel) {
+        return false;
+    }
     let ok =
         panel.report.is_some() && panel.report_for.is_some() && panel.report_for == panel.wanted;
     if !ok {
