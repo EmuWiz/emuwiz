@@ -704,18 +704,25 @@ fn put_back_by_a_restore(roots: &Snes9xSaveRoots, inside: &Path, inside_sha: &st
         return true;
     };
     receipts.iter().any(|receipt| {
-        let target = receipt
-            .pointer("/target_binding/target_path")
-            .and_then(serde_json::Value::as_str);
-        let Some(target) = target else { return true };
-        if !same_save(Path::new(target), inside) {
-            return false;
-        }
+        // The fingerprints first (memory only): the place is looked up only for
+        // a receipt that names these very bytes, so a receipt of another save
+        // (on a drive that may hang) is never touched.
         let wrote =
             |key: &str| receipt.get(key).and_then(serde_json::Value::as_str) == Some(inside_sha);
-        wrote("post_restore_actual_sha256")
+        let names_these_bytes = wrote("post_restore_actual_sha256")
             || wrote("post_restore_expected_sha256")
-            || wrote("pre_restore_target_sha256")
+            || wrote("pre_restore_target_sha256");
+        if !names_these_bytes {
+            return false;
+        }
+        match receipt
+            .pointer("/target_binding/target_path")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(target) => same_save(Path::new(target), inside),
+            // These bytes, and no way to tell which save: no date.
+            None => true,
+        }
     })
 }
 
