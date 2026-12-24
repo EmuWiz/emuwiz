@@ -4541,8 +4541,6 @@ impl eframe::App for App {
             setup_target::request(ui.ctx(), "PCSX2");
             self.go(Route::Section(Section::Emulators));
         }
-        self.hold_exit_during_apt(ui.ctx());
-        self.hold_exit_during_undo(ui.ctx());
         // A frame that stalls says where it was (never in tests).
         if !cfg!(test) {
             let action = ui.input(|input| {

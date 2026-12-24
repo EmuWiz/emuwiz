@@ -1167,7 +1167,7 @@ pub(super) fn stopped_run_line(run: &StoppedRun) -> String {
 /// games. Pure so it can be tested.
 pub(super) fn folder_move_line(record: &FolderMoveRecord) -> String {
     format!(
-        "{} → {} · {} game(s) · {}",
+        "{} to {} · {} game(s) · {}",
         record.source.display(),
         record.destination.display(),
         record.entries,
@@ -2208,7 +2208,11 @@ mod tests {
         );
         let ids: Vec<_> = outcome.left_folders.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["a", "b"], "order kept, nothing dropped");
-        assert!(outcome.message.contains("2 record(s) are not put back yet"));
+        assert!(
+            outcome
+                .message
+                .contains("2 record(s) (0 game(s) not reached) are not put back yet")
+        );
         assert!(outcome.message.contains("Press Undo again"));
         assert_eq!(progress.done.load(Ordering::Relaxed), 0);
     }
