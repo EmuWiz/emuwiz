@@ -172,7 +172,7 @@ fn all_supported_formats_preserve_audio_layout_and_sources() {
             fs::read(plan.source.join("audio.bin")).unwrap()
         );
         assert_eq!(
-            fs::read(destination.join("game - patched.cue")).unwrap(),
+            fs::read(destination.join("published - patched.cue")).unwrap(),
             fs::read(plan.source.join("game.cue")).unwrap()
         );
         plan.original
@@ -740,5 +740,22 @@ fn ips_record_past_eof_grows_in_the_engine_but_never_publishes() {
     assert_eq!(
         crate::optical_patch_tree::contract::snapshot(&plan.source),
         before
+    );
+}
+
+#[test]
+fn a_copy_takes_its_folders_name_only_when_the_sheet_says_nothing() {
+    let copy = Path::new("/library/Example Racer (Japan) - patched 2");
+    assert_eq!(
+        output_cue_name("GAME", copy),
+        "Example Racer (Japan) - patched 2.cue"
+    );
+    assert_eq!(
+        output_cue_name("disc", Path::new("/library/Example")),
+        "Example - patched.cue"
+    );
+    assert_eq!(
+        output_cue_name("Example Racer (Japan) (Disc 1)", copy),
+        "Example Racer (Japan) (Disc 1) - patched.cue"
     );
 }

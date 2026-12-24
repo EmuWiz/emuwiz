@@ -276,13 +276,12 @@ fn review(
         .strip_prefix(&source)
         .map_err(refuse)?
         .to_owned();
-    let output_cue = cue.with_file_name(format!(
-        "{} - patched.cue",
-        cue.file_stem()
-            .ok_or_else(|| refuse("CUE name missing"))?
-            .to_str()
-            .ok_or_else(|| refuse("the CUE's name is not readable text"))?
-    ));
+    let stem = cue
+        .file_stem()
+        .ok_or_else(|| refuse("CUE name missing"))?
+        .to_str()
+        .ok_or_else(|| refuse("the CUE's name is not readable text"))?;
+    let output_cue = cue.with_file_name(output_cue_name(stem, destination));
     if original.0.contains_key(&output_cue) {
         return Err(refuse("this disc is already a patched copy"));
     }
@@ -301,6 +300,25 @@ fn review(
     };
     plan.verify_raw_headers(&plan.source)?;
     Ok(plan)
+}
+/// The library lists a disc by its sheet's name. A sheet named only "game" or
+/// "disc" says nothing, so the copy's sheet then takes the copy's folder name;
+/// any other name is kept, since it may say which disc of a set this is.
+fn output_cue_name(stem: &str, destination: &Path) -> String {
+    const SAYS_NOTHING: [&str; 9] = [
+        "game", "disc", "disk", "image", "cd", "cdimage", "track", "data", "saturn",
+    ];
+    let folder = destination.file_name().and_then(|name| name.to_str());
+    match folder {
+        Some(folder) if SAYS_NOTHING.contains(&&*stem.to_ascii_lowercase()) => {
+            if folder.contains(" - patched") {
+                format!("{folder}.cue")
+            } else {
+                format!("{folder} - patched.cue")
+            }
+        }
+        _ => format!("{stem} - patched.cue"),
+    }
 }
 impl SaturnPatchPlan {
     pub fn max_total_bytes(&self) -> u64 {

@@ -332,6 +332,9 @@ struct Workflow {
     pending: Option<(PathBuf, Action)>,
     pending_confirmed: bool,
     note: Option<String>,
+    /// The note has just been written and is brought into view once: what
+    /// Undo takes off the page would otherwise leave it out of sight.
+    note_is_new: bool,
     /// Moves on every input change. A review that started under an older
     /// value describes inputs the person has since changed.
     generation: u64,
@@ -648,7 +651,10 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, place: &Plac
             refresh = true;
         }
         if let Some(note) = &state.note {
-            ui.label(note);
+            let said = ui.label(note);
+            if std::mem::take(&mut state.note_is_new) {
+                said.scroll_to_me(Some(egui::Align::Center));
+            }
         }
         if let Some(history) = &state.history {
             let (found, unreadable) = (&history.found, &history.unreadable);
@@ -791,6 +797,7 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, place: &Plac
                 Some(note) => format!("{said} {note}"),
                 None => said,
             });
+            state.note_is_new = true;
             state.pending = None;
             state.pending_confirmed = false;
             state.applied = None;

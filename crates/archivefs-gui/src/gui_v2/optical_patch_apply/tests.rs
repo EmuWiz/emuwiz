@@ -129,7 +129,7 @@ fn saturn_patch_makes_a_new_verified_copy_lists_it_and_undo_keeps_everything() {
         vec![0x55; 2352 * 2]
     );
     assert_eq!(
-        fs::read(applied.destination.join("game - patched.cue")).unwrap(),
+        fs::read(applied.destination.join("Game (Japan) - patched.cue")).unwrap(),
         fs::read(&f.cue).unwrap()
     );
     assert_eq!(snapshot(&f.folder), before, "original set unchanged");
@@ -540,6 +540,46 @@ fn workflow_panel_needs_a_preview_and_an_explicit_confirmation() {
     assert!(!render(&shared).contains("Create patched copy"));
 }
 
+#[test]
+fn what_undo_did_is_brought_into_view_once() {
+    let f = saturn();
+    let shared = Shared::default();
+    let library = f.temp.path().join("library");
+    let context = egui::Context::default();
+    let offset = || {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let mut offset = 0.0;
+        let _ = context.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let page = egui::ScrollArea::vertical().animated(false).show(ui, |ui| {
+                    ui.add_space(2000.0);
+                    show_workflow(ui, &shared, "I confirm", &beside(&library, &f.folder));
+                    ui.add_space(2000.0);
+                });
+                offset = page.state.offset.y;
+            });
+        });
+        offset
+    };
+    assert_eq!(offset(), 0.0);
+    {
+        let mut state = shared.lock().unwrap();
+        state.note = Some(UNDONE.into());
+        state.note_is_new = true;
+    }
+    offset();
+    let seen = offset();
+    assert!((1700.0..2200.0).contains(&seen), "{seen}");
+    // Only once: afterwards the page is the person's to scroll.
+    assert!(!shared.lock().unwrap().note_is_new);
+}
+
 fn render_workflow(shared: &Shared, parent: &Path, bound: &Path) -> String {
     let context = egui::Context::default();
     let output = context.run(Default::default(), |ctx| {
@@ -781,7 +821,12 @@ fn a_zipped_saturn_game_gets_a_patched_copy_with_undo_and_no_leftovers() {
     run(Action::Undo, &applied.journal).unwrap();
     assert!(!applied.destination.exists());
     run(Action::Publish, &applied.journal).unwrap();
-    assert!(applied.destination.join("game - patched.cue").is_file());
+    assert!(
+        applied
+            .destination
+            .join("Zipped Game (v1.0) (Japan) - patched.cue")
+            .is_file()
+    );
     assert_eq!(fs::read(&source).unwrap(), before);
     assert_eq!(snapshot(&f.home()), games, "the game folder is only read");
 }
