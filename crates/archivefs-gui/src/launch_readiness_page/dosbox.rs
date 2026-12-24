@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use archivefs_core::launch::dosbox_autoexec::AutoexecEffect;
+use archivefs_core::launch::dosbox_overlay::{Counted, count};
 use archivefs_core::launch::dosbox_sandbox::sandboxed_command;
 use archivefs_core::launch::planning::CanonicalIdentityStatus;
 use archivefs_core::launch::{
@@ -72,9 +73,9 @@ pub(crate) struct LinkedReady {
     /// How the game's changes are kept apart from the original.
     pub(crate) kept_by: KeptBy,
     /// The space each earlier saved disk uses, measured when it was checked.
-    pub(crate) sizes: Vec<(PathBuf, u64)>,
+    pub(crate) sizes: Vec<(PathBuf, Counted)>,
     /// Unfinished copies left by a copy that was interrupted, with sizes.
-    pub(crate) unfinished: Vec<(PathBuf, u64)>,
+    pub(crate) unfinished: Vec<(PathBuf, Counted)>,
     /// What is left of removals that did not end, with sizes.
     pub(crate) removals: Vec<(PathBuf, u64)>,
     /// A "Use this one again" that was stopped halfway.
@@ -255,32 +256,28 @@ pub(crate) fn check_dosbox_game_in(
     if let Some(game) = linked {
         match linked_game_layer(&game, &review, bwrap, overlays) {
             Ok((changes, replaced, kept_by)) => {
-                use archivefs_core::launch::dosbox_overlay::bytes_in;
-                let sizes = changes.as_ref().map_or_else(Vec::new, |changes| {
-                    changes
-                        .earlier()
-                        .into_iter()
-                        .map(|aside| {
-                            let bytes = bytes_in(&aside.path);
-                            (aside.path, bytes)
-                        })
-                        .collect()
-                });
                 let sized = |folders: Vec<PathBuf>| {
                     folders
                         .into_iter()
                         .map(|folder| {
-                            let bytes = bytes_in(&folder);
-                            (folder, bytes)
+                            let counted = count(&folder);
+                            (folder, counted)
                         })
                         .collect::<Vec<_>>()
                 };
+                let sizes = changes.as_ref().map_or_else(Vec::new, |changes| {
+                    sized(changes.earlier().into_iter().map(|a| a.path).collect())
+                });
                 let unfinished = changes
                     .as_ref()
                     .map_or_else(Vec::new, |changes| sized(changes.unfinished_copies()));
-                let removals = changes
-                    .as_ref()
-                    .map_or_else(Vec::new, |changes| sized(changes.unfinished_removals()));
+                // Always given as "at least": see `least_left`.
+                let removals = changes.as_ref().map_or_else(Vec::new, |changes| {
+                    sized(changes.unfinished_removals())
+                        .into_iter()
+                        .map(|(left, counted)| (left, counted.bytes))
+                        .collect()
+                });
                 let interrupted = changes
                     .as_ref()
                     .and_then(|changes| changes.interrupted_use_again());
@@ -974,7 +971,7 @@ fn show_kept_storage(
                 .sizes
                 .iter()
                 .find(|(path, _)| *path == aside.path)
-                .map(|(_, bytes)| *bytes),
+                .map(|(_, counted)| *counted),
             ..EarlierRow::from(aside)
         })
         .collect();
@@ -987,11 +984,11 @@ fn show_kept_storage(
         }
         None => {}
     }
-    for (partial, bytes) in &linked.unfinished {
+    for (partial, counted) in &linked.unfinished {
         ui.horizontal(|ui| {
             ui.label(format!(
                 "An unfinished copy of this game is left over ({}). It holds no progress.",
-                archivefs_core::launch::dosbox_folder_copy::size_words(*bytes)
+                counted.words()
             ));
             if ui.button("Remove…").clicked() {
                 state.dosbox.confirm_remove = Some(Removal::Unfinished(partial.clone()));
@@ -1043,8 +1040,8 @@ fn show_kept_storage(
         Some(Removal::Unfinished(path)) => {
             match linked.unfinished.iter().find(|(found, _)| *found == path) {
                 None => state.dosbox.confirm_remove = None,
-                Some((_, bytes)) => {
-                    let question = kept_disk::remove_unfinished_question(&game, *bytes);
+                Some((_, counted)) => {
+                    let question = kept_disk::remove_unfinished_question(&game, *counted);
                     match kept_disk::confirm_removal(
                         ui.ctx(),
                         &question,
