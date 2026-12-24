@@ -474,9 +474,12 @@ pub fn find_configured_cards() -> CardSearch {
     // custom folder). Its search is the most complete, so its cards are
     // listed here too and the two pages agree.
     part("standard folders", cards.len());
-    let (found, skipped) = crate::save_library::search_cards(
-        &crate::save_library::SearchRoots::live(crate::save_library::storage::Guard::default()),
-    );
+    // One read-only search over many files: the mount table is read again
+    // every quarter second, not for every file (10 s -> see the log).
+    let (found, skipped) =
+        crate::save_library::search_cards(&crate::save_library::SearchRoots::live(
+            crate::save_library::storage::Guard::for_one_search(),
+        ));
     part("emulator installs searched", found.len());
     cards.extend(found);
     let cards = without_duplicates(cards);
