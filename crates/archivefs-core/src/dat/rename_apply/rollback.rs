@@ -348,60 +348,121 @@ fn set_groups(transaction: &RenameTransaction) -> Vec<Option<String>> {
         .collect()
 }
 
-/// How the reason of a game held by [`saves_played_before_settling`] begins,
-/// so Undo's message can name it with its save.
-pub const PLAYED_SINCE_HOLD: &str = "your newest save ";
+/// How the reason of a game held by [`saves_played_before_settling`] begins.
+/// It is a marker, never shown: Undo's message takes the words after it.
+pub const PLAYED_SINCE_HOLD: &str = "save held: ";
 
-/// The games to hold, with why, when every unsettled entry is a save still
-/// in flight whose files changed since (played before recovery review
-/// settled it): `None` when any unsettled entry is something else, or the
-/// saves cannot be told apart by game (then nothing goes back, as before).
+/// The games to hold, with why, when every unsettled entry is a save that
+/// its place on disk could not settle (both names there, neither, or the
+/// save and its game apart). `None` when any unsettled entry is something
+/// else (a game, or evidence that could not be read): then nothing goes
+/// back, as before. Holds only that game, also when it is the only one.
 fn saves_played_before_settling(
     transaction: &RenameTransaction,
     issues: &[super::reconcile::RecoveryIssue],
 ) -> Option<std::collections::BTreeMap<String, String>> {
     use super::reconcile::RecoveryIssueKind as K;
     let groups = undo_groups(transaction);
-    let distinct = groups
-        .iter()
-        .collect::<std::collections::BTreeSet<_>>()
-        .len()
-        > 1;
     let mut hold = std::collections::BTreeMap::new();
     for issue in issues {
         match issue.kind {
             K::RenameDidNotHappen | K::RenameConfirmed => continue,
             K::DestinationIdentityChanged
             | K::SourceIdentityChanged
-            | K::BothSourceAndDestination => {}
+            | K::BothSourceAndDestination
+            | K::BothAbsent => {}
             _ => return None,
         }
         let entry = transaction.entries.get(issue.entry_index)?;
         let lead = groups.get(issue.entry_index)?.clone()?;
-        if !is_save(entry) || !distinct {
+        if !is_save(entry) {
             return None;
         }
-        let name = |path: &std::path::Path| {
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        };
-        let why = match issue.kind {
-            K::BothSourceAndDestination => format!(
-                "is {} (made since); the older one is still {}. It stays under its new name with your newest save and nothing was changed for it",
-                name(&entry.destination_path),
-                name(&entry.source_path)
-            ),
-            _ => format!(
-                "is {} (played since EmuWiz stopped). It stays under its new name with your newest save and nothing was changed for it",
-                name(&entry.destination_path)
-            ),
-        };
-        hold.entry(lead).or_insert(format!(
-            "{PLAYED_SINCE_HOLD}{why}. To put it back too, move aside the save you do not want, then press Try Undo again"
-        ));
+        hold.entry(lead).or_insert_with(|| {
+            format!("{PLAYED_SINCE_HOLD}{}", held_save_words(transaction, entry))
+        });
     }
     (!hold.is_empty()).then_some(hold)
+}
+
+/// Where a held save and its game are, read from disk, in plain words, with
+/// where the newest save is and what to do.
+fn held_save_words(
+    transaction: &RenameTransaction,
+    save: &super::model::TransactionEntry,
+) -> String {
+    let name = |path: &std::path::Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let here = |path: &std::path::Path| std::fs::symlink_metadata(path).ok();
+    let game =
+        save.unknown
+            .get(crate::database::organisation_paths::SAVE_KEY)
+            .and_then(|value| value.get("game"))
+            .and_then(|value| value.as_str())
+            .and_then(|game| {
+                transaction.entries.iter().find(|entry| {
+                    entry.source_path == std::path::Path::new(game) && !is_save(entry)
+                })
+            });
+    let game_words = match game {
+        Some(game) => match (
+            here(&game.source_path).is_some(),
+            here(&game.destination_path).is_some(),
+        ) {
+            (false, true) => format!("{} (its new name)", name(&game.destination_path)),
+            (true, false) => format!("{} (its old name)", name(&game.source_path)),
+            (true, true) => format!(
+                "both {} and {}",
+                name(&game.source_path),
+                name(&game.destination_path)
+            ),
+            (false, false) => format!(
+                "neither {} nor {} (EmuWiz cannot find it)",
+                name(&game.source_path),
+                name(&game.destination_path)
+            ),
+        },
+        None => "where the rename left it".into(),
+    };
+    let (old, new) = (name(&save.source_path), name(&save.destination_path));
+    match (here(&save.source_path), here(&save.destination_path)) {
+        (Some(before), Some(after)) => {
+            // Dates only for the words: a sync program can give a new file an
+            // old date, so nothing is decided on them.
+            let when = |meta: &std::fs::Metadata| {
+                meta.modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|since| {
+                        let text =
+                            crate::database::format_unix_timestamp_utc(since.as_secs() as i64);
+                        format!(" (saved {} {} UTC)", &text[..10], &text[11..16])
+                    })
+                    .unwrap_or_default()
+            };
+            let newer = match (before.modified(), after.modified()) {
+                (Ok(a), Ok(b)) if a > b => &old,
+                _ => &new,
+            };
+            format!(
+                "The game is {game_words}. Its save is there twice: {old}{} and {new}{}; the newer one by date is {newer}. Both are kept and nothing was changed for this game. Move aside the save you do not want, then press Try Undo again",
+                when(&before),
+                when(&after)
+            )
+        }
+        (None, Some(_)) => format!(
+            "The game is {game_words}, but its save is {new} (its new name), apart from it. Your newest save is {new}; it is kept and nothing was changed for this game. Give the save the same name as the game, then press Try Undo again"
+        ),
+        (Some(_), None) => format!(
+            "The game is {game_words}, but its save is {old} (its old name), apart from it. Your newest save is {old}; it is kept and nothing was changed for this game. Give the save the same name as the game, then press Try Undo again"
+        ),
+        (None, None) => format!(
+            "The game is {game_words}. Its save is neither {old} nor {new}: EmuWiz cannot find it, so nothing was changed for this game. If you moved the save, put it back beside the game under the game's name, then press Try Undo again"
+        ),
+    }
 }
 
 fn is_save(entry: &super::model::TransactionEntry) -> bool {
@@ -1059,7 +1120,8 @@ fn rollback_transaction_inner(
     let groups = undo_groups(transaction);
     let what = group_words(transaction);
     let mut held = disc_sets_to_keep(transaction);
-    held.extend(saves_in_play.unwrap_or_default());
+    let played_holds = saves_in_play.unwrap_or_default();
+    held.extend(played_holds.clone());
     // A set the library could not follow is left whole too, so one such file
     // never stops the others.
     for (index, problem) in crate::database::organisation_paths::undo_problems(transaction) {
@@ -1563,11 +1625,26 @@ fn rollback_transaction_inner(
         failed.push((std::path::PathBuf::from(lead), report));
     }
 
+    // A game held for its save is named once, with why, even when none of
+    // its entries is still Applied (its save in flight, its game back).
+    for (lead, reason) in &played_holds {
+        if !failed.iter().any(|(_, why)| why == reason) {
+            failed.push((std::path::PathBuf::from(lead), reason.clone()));
+        }
+    }
+
+    // An entry still in flight is never complete: the journal is never
+    // recorded as put back while one is.
     let remaining_incomplete: Vec<std::path::PathBuf> = transaction
         .entries
         .iter()
         .filter(|entry| in_scope(entry))
-        .filter(|entry| matches!(entry.state, EntryState::Applied | EntryState::RollingBack))
+        .filter(|entry| {
+            matches!(
+                entry.state,
+                EntryState::Applied | EntryState::RollingBack | EntryState::Applying
+            )
+        })
         .map(|entry| entry.source_path.clone())
         .collect();
 

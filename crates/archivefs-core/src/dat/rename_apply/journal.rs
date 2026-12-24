@@ -63,7 +63,16 @@ struct LiveState {
     undoing: std::collections::BTreeSet<LiveKey>,
     /// The cross-process lock of each transaction live here, held open for
     /// as long as any operation of this process runs it.
-    locks: std::collections::BTreeMap<LiveKey, (std::fs::File, Option<(PathBuf, Option<PathBuf>)>)>,
+    locks: std::collections::BTreeMap<LiveKey, HeldLock>,
+}
+
+/// The lock of a transaction live here.
+struct HeldLock {
+    file: std::fs::File,
+    /// This run made the lock file: removed again when the run ends before
+    /// its journal (this path) exists.
+    made_for: Option<PathBuf>,
+    lock_path: PathBuf,
 }
 
 type LiveKey = (PathBuf, String);
@@ -250,9 +259,19 @@ pub fn mark_transaction_live(
                     // A lock file this run made is removed again (while still
                     // held) if the run ends before its journal exists: a run
                     // refused by its checks leaves no file behind.
-                    let tidy =
-                        fresh.then(|| (path.clone(), journal_path(journal_dir, transaction_id)));
-                    state.locks.insert(key.clone(), (file, tidy));
+                    let made_for = if fresh {
+                        journal_path(journal_dir, transaction_id)
+                    } else {
+                        None
+                    };
+                    state.locks.insert(
+                        key.clone(),
+                        HeldLock {
+                            file,
+                            made_for,
+                            lock_path: path.clone(),
+                        },
+                    );
                 }
                 Err(std::fs::TryLockError::WouldBlock) => return Err(LIVE_ELSEWHERE.into()),
                 // A file system without locks (some network shares): the run is
@@ -287,13 +306,11 @@ impl Drop for LiveTransactionGuard {
             // Closing the last open of it releases the lock; the file stays,
             // unless this run made it and never wrote its journal (refused
             // by its checks): then it is removed while still held.
-            if let Some((file, tidy)) = state.locks.remove(&self.key) {
-                if let Some((lock, Some(journal))) = tidy
-                    && !journal.exists()
-                {
-                    let _ = std::fs::remove_file(lock);
+            if let Some(held) = state.locks.remove(&self.key) {
+                if held.made_for.is_some_and(|journal| !journal.exists()) {
+                    let _ = std::fs::remove_file(&held.lock_path);
                 }
-                drop(file);
+                drop(held.file);
             }
         }
         drop(state);

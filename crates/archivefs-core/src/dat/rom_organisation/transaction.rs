@@ -1294,10 +1294,33 @@ pub fn rollback_organisation_transaction(
         journal_dir,
         &transaction.transaction_id,
     )?;
+    // Judged from the journal as it is now that this Undo holds the lock: a
+    // copy read before (History's) that another window has changed since is
+    // never acted on or written back.
+    if let Some(path) =
+        crate::dat::rename_apply::journal::journal_path(journal_dir, &transaction.transaction_id)
+        && let Ok(current) = crate::dat::rename_apply::journal::read_journal(&path)
+        && current != *transaction
+    {
+        return Err("This change was changed elsewhere (another EmuWiz window) since it was shown here, so nothing was undone. Look at it again in History, then press Undo again.".into());
+    }
     // First of all, or every file on a drive that got another number would look
     // changed to the save checks below.
     #[cfg(unix)]
     crate::dat::rename_apply::rollback::put_drive_numbers_on_record(transaction, journal_dir)?;
+    // Anything EmuWiz ended in the middle of is settled from the disk before
+    // the save checks: a save that moved and was played since is then
+    // Applied, and the checks below take the newest save back with its game
+    // (or hold it) like any save played after a rename.
+    if transaction.entries.iter().any(|entry| {
+        matches!(
+            entry.state,
+            crate::dat::rename_apply::model::EntryState::Applying
+                | crate::dat::rename_apply::model::EntryState::RollingBack
+        )
+    }) {
+        crate::dat::rename_apply::reconcile::reconcile_owned(transaction, journal_dir)?;
+    }
     // O8: never while RetroArch may write saves this Undo takes back; a game
     // it has loaded, or with progress made since, stays as it is. Saves made
     // since and saves changed by playing are recorded first, so every later
