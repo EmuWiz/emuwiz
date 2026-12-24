@@ -1181,7 +1181,12 @@ fn detected_systems(
                             ui.set_width(150.0);
                             ui.vertical_centered(|ui| {
                                 imagery.platform_icon(ui, platform, 96.0);
-                                ui.label(egui::RichText::new(platform).strong());
+                                ui.label(
+                                    egui::RichText::new(
+                                        archivefs_core::platform::display_name_for(platform),
+                                    )
+                                    .strong(),
+                                );
                                 ui.label(
                                     egui::RichText::new(format!("{count} games"))
                                         .size(13.0)
@@ -1216,7 +1221,7 @@ fn platform_details(
         ui.horizontal(|ui| {
             imagery.platform_icon(ui, platform, 64.0);
             ui.vertical(|ui| {
-                ui.heading(platform);
+                ui.heading(archivefs_core::platform::display_name_for(platform));
                 ui.label(format!("{} game(s) in this system", games.len()));
             });
         });

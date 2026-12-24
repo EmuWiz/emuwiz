@@ -156,6 +156,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = TILE_GAP;
             for (platform, count) in &systems {
+                let shown = archivefs_core::platform::display_name_for(platform);
                 let (rect, response) = ui.allocate_exact_size(SYSTEM_TILE, egui::Sense::click());
                 if !ui.is_rect_visible(rect) {
                     continue;
@@ -164,7 +165,7 @@ impl App {
                     egui::WidgetInfo::labeled(
                         egui::WidgetType::Button,
                         true,
-                        format!("{platform}, {count} games"),
+                        format!("{shown}, {count} games"),
                     )
                 });
                 let hovered = response.hovered();
@@ -194,12 +195,14 @@ impl App {
                 ui.painter().rect_filled(plate, 8.0, theme::deep_fill(ui));
                 self.imagery
                     .paint_platform(ui, plate.shrink(6.0), platform, egui::Color32::WHITE);
-                let name = ui.painter().layout(
-                    platform.clone(),
+                // One line: a second one would cover the number below.
+                let mut name = egui::text::LayoutJob::simple_singleline(
+                    shown.to_owned(),
                     egui::FontId::proportional(theme::BODY_SIZE),
                     theme::PRIMARY_TEXT,
-                    rect.width() - 12.0,
                 );
+                name.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 16.0);
+                let name = ui.painter().layout_job(name);
                 let name_pos = egui::pos2(rect.min.x + 8.0, plate.max.y + 4.0);
                 ui.painter().with_clip_rect(rect.shrink(4.0)).galley(
                     name_pos,
@@ -214,7 +217,7 @@ impl App {
                     theme::SECONDARY_TEXT,
                 );
                 if response
-                    .on_hover_text(format!("Browse {platform} games"))
+                    .on_hover_text(format!("Browse {shown} games"))
                     .clicked()
                 {
                     chosen = Some(platform.clone());
@@ -392,7 +395,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(platform)
+                                RichText::new(archivefs_core::platform::display_name_for(platform))
                                     .size(theme::SECTION_TITLE_SIZE)
                                     .strong(),
                             )
@@ -416,7 +419,10 @@ impl App {
                                         .fill(theme::primary_action_fill(ui))
                                         .min_size(egui::vec2(120.0, 38.0)),
                                 )
-                                .on_hover_text(format!("View {platform} games"))
+                                .on_hover_text(format!(
+                                    "View {} games",
+                                    archivefs_core::platform::display_name_for(platform)
+                                ))
                                 .clicked()
                             {
                                 choice = Some(true);

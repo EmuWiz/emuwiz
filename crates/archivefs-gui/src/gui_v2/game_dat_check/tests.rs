@@ -820,7 +820,10 @@ mod one_action_in_game_details {
         let mut app = open(&context);
         let strings = shown(&context, &mut app);
         let summary = crate::gui_v2::pages::system_check_summary_label("SNES");
-        assert_eq!(summary, "View SNES check summary");
+        assert_eq!(
+            summary,
+            "View Super Nintendo Entertainment System check summary"
+        );
         assert_eq!(
             count(&strings, "View verification result"),
             1,

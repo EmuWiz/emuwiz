@@ -454,7 +454,11 @@ impl App {
                 ui.label(group.meaning());
                 if matches!(group, Group::CanShrink | Group::NeedsTool) {
                     for (platform, (count, size)) in &totals.per_platform {
-                        ui.small(format!("{platform}: {count} item(s), {}", bytes(*size)));
+                        ui.small(format!(
+                            "{}: {count} item(s), {}",
+                            archivefs_core::platform::display_name_for(platform),
+                            bytes(*size)
+                        ));
                     }
                 }
                 if group == Group::CanShrink
@@ -481,7 +485,7 @@ impl App {
                             ui.label(RichText::new(file_name(&item.path)).strong());
                             ui.small(format!(
                                 "{} · {} · {}",
-                                item.platform,
+                                archivefs_core::platform::display_name_for(&item.platform),
                                 item.format,
                                 item.logical.map_or("size unknown".into(), bytes)
                             ));

@@ -924,20 +924,24 @@ fn show_suggested(
 }
 
 pub(super) fn suggested_reason(platform: &str) -> String {
+    let platform = archivefs_core::platform::display_name_for(platform);
     format!(
         "Its header says {platform}, but no system is saved for it. Choosing it here tries it for this game only; this check saves that system only if the game is verified and you say Yes."
     )
 }
 
 pub(super) fn remember_question(name: &str, platform: &str) -> String {
+    let platform = archivefs_core::platform::display_name_for(platform);
     format!("Use {name} for {platform} from now on?")
 }
 
 pub(super) fn use_for_system_label(platform: &str) -> String {
+    let platform = archivefs_core::platform::display_name_for(platform);
     format!("Yes — use for {platform}")
 }
 
 pub(super) fn choose_for_system_label(platform: &str) -> String {
+    let platform = archivefs_core::platform::display_name_for(platform);
     format!("Choose a catalogue for {platform}")
 }
 
@@ -945,6 +949,7 @@ pub(super) fn choose_for_system_label(platform: &str) -> String {
 /// the system's primary provider is preselected when it is clearly the best;
 /// otherwise the person is asked.
 pub(super) fn catalogue_choice_note(count: usize, platform: &str) -> String {
+    let platform = archivefs_core::platform::display_name_for(platform);
     if count == 1 {
         format!("Selected for you: the only catalogue confirmed for {platform}.")
     } else {
@@ -991,7 +996,11 @@ pub(super) fn show(
         );
     }
     ui.heading("Check this game against a DAT");
-    ui.label(format!("{} · {}", target.title, target.platform));
+    ui.label(format!(
+        "{} · {}",
+        target.title,
+        archivefs_core::platform::display_name_for(&target.platform)
+    ));
     ui.small(target.path.display().to_string());
     ui.label("Only this game's file is read. No other game is checked or changed, and the file itself is never modified.");
     ui.add_space(8.0);
@@ -1160,7 +1169,8 @@ pub(super) fn show(
                 ui.group(|ui| {
                     ui.strong(remember_question(&name, &platform));
                     ui.label(format!(
-                        "Its catalogue header identifies {platform} and the check you confirmed verified this game. Saving keeps it selected after a restart and lets launch checks use it. Your games are not changed."
+                        "Its catalogue header identifies {} and the check you confirmed verified this game. Saving keeps it selected after a restart and lets launch checks use it. Your games are not changed.",
+                        archivefs_core::platform::display_name_for(&platform)
                     ));
                     ui.horizontal(|ui| {
                         if ui.button(use_for_system_label(&platform)).clicked() {

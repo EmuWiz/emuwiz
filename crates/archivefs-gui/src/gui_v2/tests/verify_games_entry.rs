@@ -86,7 +86,9 @@ fn library_verify_games_keeps_the_chosen_system() {
     assert_eq!(app.check_platform.as_deref(), Some("SNES"));
     let strings = shown(&context, &mut app, DESKTOP);
     assert!(
-        strings.iter().any(|line| line == "SNES games"),
+        strings
+            .iter()
+            .any(|line| line == "Super Nintendo Entertainment System games"),
         "{strings:?}"
     );
     // The collection is not counted yet: the page says so and gives no

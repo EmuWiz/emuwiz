@@ -3114,7 +3114,7 @@ impl NativeWorkflows {
             .show(ui, |ui| {
                 if let Some((title, _, platform)) = selected {
                     ui.heading("Tape Inspector");
-                    ui.label(format!("Selected media: {title} · {platform}"));
+                    ui.label(format!("Selected media: {title} · {}", archivefs_core::platform::display_name_for(platform)));
                     ui.label("Read-only bounded analysis. The source file is not modified.");
                     ui.add_space(8.0);
                 }
@@ -4172,7 +4172,11 @@ impl NativeWorkflows {
             }
             return None;
         }
-        ui.label(format!("On the bench: {} · {}", game.title, game.platform));
+        ui.label(format!(
+            "On the bench: {} · {}",
+            game.title,
+            game.system_name()
+        ));
         ui.label(match workflow.adapter.display_name() {
             Some(adapter) => format!("Cheat controls ready for {adapter}"),
             None => "This game has no automatic cheat location yet".to_string(),

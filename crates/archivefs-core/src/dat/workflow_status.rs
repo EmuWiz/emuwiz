@@ -47,8 +47,8 @@ pub struct StatusFacts {
     /// both would be wrong.
     pub lists_outdated: bool,
     /// The library was loaded again after that count, or the count is from
-    /// before this start: the last number is shown as such, and no button
-    /// acts on it until it is counted again.
+    /// before this start: the last number is shown as such. A button that
+    /// acts on it names the lists as they are now, so it stays usable.
     pub lists_last_known: bool,
     /// Counting them failed, so "counting" would be wrong as well.
     pub catalogues_unreadable: bool,

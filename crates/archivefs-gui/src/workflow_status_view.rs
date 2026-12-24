@@ -378,21 +378,13 @@ fn show_need(
             } else {
                 step.label()
             };
-            let old_number = status.lists_last_known
-                && matches!(
-                    step,
-                    Step::UseForNamedSystems { .. }
-                        | Step::SetSystems { .. }
-                        | Step::SwitchOn { .. }
-                );
-            let can = !(old_number
-                || (state.unsaved || state.counting)
-                    && matches!(step, Step::UseForNamedSystems { .. }));
+            let can = !((state.unsaved || state.counting)
+                && matches!(step, Step::UseForNamedSystems { .. }));
             let clicked = widgets::action_button(ui, label, style, can)
                 .on_disabled_hover_text(if state.unsaved {
                     "Save or discard the other changes first."
                 } else {
-                    "Possible as soon as EmuWiz has counted your games again."
+                    "EmuWiz is counting your catalogues again."
                 })
                 .clicked();
             match step {

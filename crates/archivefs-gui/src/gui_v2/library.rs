@@ -482,6 +482,12 @@ impl Game {
 
     /// The title for cards and headings. Never for a file name, a rename or a
     /// comparison with a stored title: those use `title`.
+    /// The system as people know it. `platform` is the stored id, which is
+    /// for comparing, never for reading.
+    pub fn system_name(&self) -> &str {
+        archivefs_core::platform::display_name_for(&self.platform)
+    }
+
     pub fn shown_title(&self) -> String {
         clean_title(&self.title, &self.platform)
     }
@@ -508,7 +514,9 @@ impl Game {
                 archive.last_known_health.as_str(),
                 "missing" | "corrupt" | "damaged" | "error"
             );
-        let search = format!("{title} {platform}").to_lowercase();
+        // Found by the stored id and by the name that is shown.
+        let shown = archivefs_core::platform::display_name_for(&platform);
+        let search = format!("{title} {platform} {shown}").to_lowercase();
         Self {
             archive,
             title,

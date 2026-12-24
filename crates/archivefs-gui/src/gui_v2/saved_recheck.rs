@@ -329,7 +329,11 @@ impl State {
                         } => {
                             running.done = done;
                             running.planned = planned;
-                            running.line = format!("Reading {} {platform} games…", count(n));
+                            running.line = format!(
+                                "Reading {} {} games…",
+                                count(n),
+                                archivefs_core::platform::display_name_for(&platform)
+                            );
                         }
                         ReauditProgress::Audit(DatAuditProgress::Hashing { file_name, .. }) => {
                             running.line = format!("Reading {file_name}…");
@@ -617,7 +621,7 @@ fn show_plan(ui: &mut egui::Ui, plan: &ReauditPlan) {
             ui.label(format!(
                 "  {} {} against {}",
                 count(group.items.len()),
-                group.platform,
+                archivefs_core::platform::display_name_for(&group.platform),
                 group.catalogue_name
             ));
         }

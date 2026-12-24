@@ -364,6 +364,17 @@ pub const IN_COLLECTION_ARCHIVE: &str =
 pub const KEEPS_ITS_NAME_ROW: &str =
     "Title only, the file keeps its name (7z and RAR archives keep the file name they have)";
 
+/// Whether a row's reason says that the file simply keeps its name: nothing is
+/// wrong with it, nothing is waited for, and no check would change that.
+pub fn keeps_its_file_name(why: &str) -> bool {
+    [
+        IN_COLLECTION_ARCHIVE,
+        KEEPS_ITS_NAME_ROW,
+        crate::database::SOFTWARE_LIST_NAMES_NO_FILE,
+    ]
+    .contains(&why)
+}
+
 /// One game's row in a rename by rule: what it is now, what the rule would
 /// make it, and the reviewed one-game rename (or why there is none).
 #[derive(Debug, Clone)]

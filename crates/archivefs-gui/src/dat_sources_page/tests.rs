@@ -11424,3 +11424,104 @@ fn a_pack_with_no_readable_catalogue_is_not_imported() {
     let error = page.tosec_action_error.unwrap();
     assert!(error.contains("Nothing imported"), "{error}");
 }
+
+/// A cartridge list in use has nothing left to do: no "Next", no disc order,
+/// and what the check noted is said in words or left under the details.
+#[test]
+fn a_list_in_use_says_so_and_asks_for_nothing() {
+    let noted = |code: &'static str| {
+        diagnostic(DiagnosticSeverity::Warning, code, "as the parser words it")
+    };
+    let card = |diagnostics: Vec<DatDiagnostic>, change: fn(&mut DatSourceRowView)| {
+        let state = if diagnostics.is_empty() {
+            DatHealthState::Valid
+        } else {
+            DatHealthState::ValidWithWarnings
+        };
+        let (_fixture, page) = page_with_report(vec![diagnostics], state, false, None);
+        let mut view = page.view();
+        view.rows[0].catalogue_use = CatalogueUse::InUse;
+        view.rows[0].use_unsaved = false;
+        view.rows[0].audit_readiness =
+            Some("Validated. Next: Audit your library against this catalogue".into());
+        change(&mut view.rows[0]);
+        render(&view, &mut DatSourcesPageUi::default())
+    };
+
+    for (codes, words) in [
+        (vec![], None),
+        (
+            vec!["checksum_dropped"],
+            Some("Some checksums in it are damaged."),
+        ),
+        (
+            vec!["never_heard_of"],
+            Some("There is nothing for you to do."),
+        ),
+    ] {
+        let output = card(codes.iter().map(|code| noted(code)).collect(), |_| {});
+        assert!(rendered_text_contains(&output, "In use"), "{codes:?}");
+        for gone in ["with warnings", "catalogue issue", "Next:", "disc order"] {
+            assert!(!rendered_text_contains(&output, gone), "{codes:?}: {gone}");
+        }
+        if let Some(words) = words {
+            assert!(rendered_text_contains(&output, words), "{codes:?}");
+        }
+    }
+
+    // A file that ends too early is no quiet matter.
+    let output = card(vec![noted("document_truncated")], |_| {});
+    assert!(rendered_text_contains(&output, "Valid, with warnings"));
+    assert!(rendered_text_contains(&output, "The file ends too early"));
+
+    // After a start only the verdict is known, and that is said.
+    let output = card(vec![noted("document_truncated")], |row| row.groups.clear());
+    assert!(rendered_text_contains(
+        &output,
+        "The last check noted something"
+    ));
+
+    // Not saved yet, or its file changed: the step is still shown.
+    for change in [
+        (|row: &mut DatSourceRowView| row.use_unsaved = true) as fn(&mut DatSourceRowView),
+        |row: &mut DatSourceRowView| row.health_stale = true,
+    ] {
+        assert!(rendered_text_contains(&card(Vec::new(), change), "Next:"));
+    }
+}
+
+/// A MAME software list names its own description file. That is how all of
+/// them begin, so it is no warning; and a cartridge list has no disc order.
+#[test]
+fn a_mame_cartridge_list_is_valid_and_has_no_disc_order() {
+    let fixture = Fixture::new();
+    let dat = fixture.write(
+        "gx4000.xml",
+        r#"<?xml version="1.0"?>
+<!DOCTYPE softwarelist SYSTEM "softwarelist.dtd">
+<softwarelist name="gx4000" description="Amstrad GX4000 cartridges">
+  <software name="blockpop">
+    <description>Block Pop</description>
+    <part name="cart" interface="gx4000_cart">
+      <dataarea name="rom" size="4">
+        <rom name="blockpop.bin" size="4" crc="01020304" sha1="0102030405060708090a0b0c0d0e0f1011121314"/>
+      </dataarea>
+    </part>
+  </software>
+</softwarelist>"#,
+    );
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::AddFile { path: dat });
+    page.draft.get_mut("gx4000").unwrap().platform = Some("AmstradGX4000".into());
+    let readiness = |page: &DatSourcesPageState| page.view().rows[0].audit_readiness.clone();
+    assert!(readiness(&page).is_some_and(|text| !text.contains("disc order")));
+
+    page.apply(DatSourcesPageAction::Validate {
+        id: "gx4000".to_string(),
+    });
+    run_to_completion(&mut page);
+    let row = page.view().rows.remove(0);
+    assert_eq!(row.health_state, DatHealthState::Valid);
+    assert_eq!(row.diagnostic_types(DiagnosticSeverity::Warning), 0);
+    assert_eq!(row.audit_readiness, None);
+}

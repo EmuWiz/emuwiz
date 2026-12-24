@@ -578,26 +578,6 @@ fn an_old_number_of_catalogues_is_neither_shown_nor_pressed() {
         assert!(std::time::Instant::now() < deadline, "no button");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    // Only the library was loaded again: the last number stays, as such, and
-    // its button waits.
-    app.auto_identify.count_is_old_for_test(false);
-    let output = frame(&context, &mut app, DAT_WINDOW);
-    let page = text(&output);
-    let mut old = page.iter();
-    assert!(
-        old.any(|one| one.contains("3 catalogues for games")),
-        "{page:#?}"
-    );
-    let marked = |one: &String| one.contains("(updating\u{2026})") || one.contains("(last known)");
-    assert!(page.iter().any(marked), "{page:#?}");
-    let button = seen(&output, "Use all 3").expect("the button stays");
-    click(&context, &mut app, DAT_WINDOW, button.center());
-    let output = settled(&context, &mut app);
-    assert!(
-        seen(&output, "Use all 3").is_some(),
-        "nothing was pressed: {:#?}",
-        text(&output)
-    );
     // Other catalogues: already in the next picture.
     app.auto_identify.count_is_old_for_test(true);
     let output = frame(&context, &mut app, DAT_WINDOW);
@@ -613,6 +593,61 @@ fn an_old_number_of_catalogues_is_neither_shown_nor_pressed() {
     let output = settled(&context, &mut app);
     let back = seen(&output, "Use all 3");
     assert!(back.is_some(), "{:#?}", text(&output));
+}
+
+/// After a start the games were counted before, the catalogues are the same:
+/// the press sets exactly the lists it names, and Undo takes exactly those
+/// back.
+#[test]
+fn a_press_with_an_older_count_sets_exactly_the_lists_it_names() {
+    let context = egui::Context::default();
+    let one = ("Nintendo - Game Boy (Private)", "");
+    let set = ("Nintendo - Game Boy (Private)", "platform = \"Game Boy\"");
+    let other = ("Sega - Mega Drive - Genesis (Private)", "");
+    let lists = [one, other, one, set, one];
+    let (folder, mut app) = dat_page(&context, &lists, &["Game Boy"]);
+    let with_system = || {
+        let file = folder.path().join("dat_sources.toml");
+        let read = archivefs_core::dat::sources::load_dat_sources_config_from(&file);
+        let all = read.unwrap().sources.unwrap();
+        let all = all.into_iter().filter(|one| one.platform.is_some());
+        all.map(|one| one.id).collect::<Vec<_>>()
+    };
+    assert_eq!(with_system(), ["3"]);
+    app.auto_identify.count_is_old_for_test(false);
+    press(&context, &mut app, "Use all 3");
+    let output = settled(&context, &mut app);
+    let used = "3 catalogues are now used for the system named in them.";
+    assert!(
+        text(&output).iter().any(|one| one.contains(used)),
+        "{:#?}",
+        text(&output)
+    );
+    assert_eq!(with_system(), ["0", "2", "3", "4"]);
+    press(&context, &mut app, "Undo");
+    settled(&context, &mut app);
+    assert_eq!(with_system(), ["3"]);
+}
+
+/// Beside such a number stands that it is an older one.
+#[test]
+fn an_older_count_is_marked_and_its_button_stays() {
+    let context = egui::Context::default();
+    let lists = [("Nintendo - Game Boy (Private)", ""); 3];
+    let (_folder, mut app) = dat_page(&context, &lists, &["Game Boy"]);
+    draw_until(&context, &mut app, "the count", |app| {
+        let shown = app.native_workflows.as_ref().unwrap();
+        shown.lists_without_system().is_some()
+    });
+    app.auto_identify.count_is_old_for_test(false);
+    let output = settled(&context, &mut app);
+    let page = text(&output);
+    let marked = |one: &String| {
+        one.contains("3 catalogues for games")
+            && (one.contains("(updating\u{2026})") || one.contains("(last known)"))
+    };
+    assert!(page.iter().any(marked), "{page:#?}");
+    assert!(seen(&output, "Use all 3").is_some(), "{page:#?}");
 }
 
 /// Far down in a long list: what became of a choice, and Undo, are where the
@@ -890,7 +925,6 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
 
     // Chosen beside the edit: not saved, and taken back the same way.
     press(&context, &mut app, "Use it for Sega Dreamcast");
-    let output = whole_page(&context, &mut app);
     assert_eq!(
         listed(&whole_page(&context, &mut app)),
         ["Catalogue 0", "Catalogue 2"]

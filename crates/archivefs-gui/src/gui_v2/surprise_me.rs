@@ -351,7 +351,7 @@ impl App {
             let selected = filter
                 .platform
                 .as_deref()
-                .unwrap_or(ALL_SYSTEMS)
+                .map_or(ALL_SYSTEMS, archivefs_core::platform::display_name_for)
                 .to_string();
             egui::ComboBox::from_id_salt("v2_surprise_me_platform")
                 .selected_text(selected)
@@ -364,7 +364,10 @@ impl App {
                             .selectable_value(
                                 &mut filter.platform,
                                 Some(platform.clone()),
-                                format!("{platform} ({count})"),
+                                format!(
+                                    "{} ({count})",
+                                    archivefs_core::platform::display_name_for(platform)
+                                ),
                             )
                             .changed();
                     }
@@ -421,7 +424,7 @@ impl App {
                         .color(theme::SECONDARY_TEXT),
                 );
                 super::title_fit::title_label(ui, &game.title, theme::TextRole::SectionTitle, 2);
-                ui.label(RichText::new(&game.platform).color(theme::SECONDARY_TEXT));
+                ui.label(RichText::new(game.system_name()).color(theme::SECONDARY_TEXT));
                 ui.small(game.status());
                 ui.add_space(theme::SPACE_SM);
                 ui.horizontal_wrapped(|ui| {

@@ -665,7 +665,11 @@ fn museum_route_is_native_and_does_not_use_the_legacy_handoff() {
             .iter()
             .any(|value| value.contains("1 catalogued games"))
     );
-    assert!(strings.iter().any(|value| value.contains("SNES (1)")));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("Super Nintendo Entertainment System (1)"))
+    );
 }
 
 #[test]
@@ -5721,7 +5725,7 @@ fn gui_v2_game_details_keep_artwork_actions_and_metadata_together() {
     // content; they must remain reachable with ordinary page scrolling.
     let expected = [
         "Play",
-        "PSX · Game image",
+        "Sony PlayStation · Game image",
         "Verify this game",
         "Open Folder",
         "No screenshots found for this game.",

@@ -729,8 +729,8 @@ impl App {
                     continue;
                 };
                 let when = match played.at.and_then(|at| played_ago(at, now)) {
-                    Some(ago) => format!("{} • {ago}", game.platform),
-                    None => game.platform.clone(),
+                    Some(ago) => format!("{} • {ago}", game.system_name()),
+                    None => game.system_name().to_owned(),
                 };
                 let featured = index == 0 && row.played;
                 // Two editions of one game say which is which.

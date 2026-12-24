@@ -2395,7 +2395,10 @@ impl App {
             .cloned()
             .collect::<Vec<_>>();
         let id = self.activity.queue(
-            &format!("Checking {platform}"),
+            &format!(
+                "Checking {}",
+                archivefs_core::platform::display_name_for(&platform)
+            ),
             Route::Section(Section::Check),
             true,
         );

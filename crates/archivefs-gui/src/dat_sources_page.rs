@@ -585,6 +585,18 @@ fn sha256_and_prefix(path: &Path) -> std::io::Result<(String, Vec<u8>)> {
 }
 
 impl DatSourceRowView {
+    /// A list games are checked against, as it was last checked. What that
+    /// check noted about it does not stop it; see [`noted_in_plain_words`].
+    pub(crate) fn in_use_as_checked(&self) -> bool {
+        matches!(
+            self.health_state,
+            DatHealthState::Valid | DatHealthState::ValidWithWarnings
+        ) && !self.health_stale
+            && !self.incomplete_load
+            && !self.use_unsaved
+            && self.catalogue_use == CatalogueUse::InUse
+    }
+
     /// Its last check passed, but no system's games are checked against it.
     pub(crate) fn readable_but_unused(&self) -> bool {
         matches!(
@@ -9809,11 +9821,20 @@ impl DatSourcesPageState {
                 .health
                 .is_stale_now(entry.kind, facts.size, facts.modified)
         });
+        let without_discs = entry
+            .platform
+            .as_deref()
+            .and_then(archivefs_core::canonical_platform_for_alias)
+            .is_some_and(archivefs_core::platform::comes_without_discs);
         let audit_readiness = if health_stale {
             Some("This DAT has changed since it was validated. Validate it again to refresh source health, or Audit to check games against its current bytes.".to_string())
         } else if entry.health.last_validated_unix_seconds.is_none() {
-            Some("Not validated yet. Validate to inspect the catalogue, or Audit to check games and save verified disc order.".to_string())
-        } else if self.validated_awaiting_audit.contains(&entry.id) {
+            Some(if without_discs {
+                "Not validated yet. Validate to inspect the catalogue, or Audit to check games."
+            } else {
+                "Not validated yet. Validate to inspect the catalogue, or Audit to check games and save verified disc order."
+            }.to_string())
+        } else if !without_discs && self.validated_awaiting_audit.contains(&entry.id) {
             Some("Validated. Next: Audit your library against this catalogue to save verified disc order.".to_string())
         } else {
             None
@@ -14266,7 +14287,7 @@ fn show_source_row(
             if !row.enabled {
                 widgets::status_badge(ui, "Disabled", widgets::StatusTone::Pending);
             }
-            widgets::status_badge(ui, health_label(row), health_tone(row.health_state));
+            widgets::status_badge(ui, health_label(row), row_health_tone(row));
             if row.changed {
                 widgets::status_badge(ui, "Changed", widgets::StatusTone::Warning);
             }
@@ -14362,8 +14383,14 @@ fn show_source_row(
 
         show_diagnostics_summary(ui, row, ui_state);
 
-        // Points at the existing Validate button below; never validates by itself.
-        if let Some(readiness) = &row.audit_readiness {
+        // Points at the existing Validate button below; never validates by
+        // itself. A list in use needs no step: EmuWiz checks games against it
+        // by itself, and saves the disc order while it does.
+        if let Some(readiness) = row
+            .audit_readiness
+            .as_ref()
+            .filter(|_| !row.in_use_as_checked())
+        {
             ui.add_space(4.0);
             ui.colored_label(ui.visuals().warn_fg_color, readiness);
         }
@@ -14595,7 +14622,56 @@ pub(crate) fn not_used_yet_label(state: DatHealthState) -> &'static str {
 const NO_CHECKSUMS: &str =
     "EmuWiz can\u{2019}t check games against it: it has no MD5 or SHA-1 checksums for game files.";
 
+const NOTED_EARLIER: &str =
+    "The last check noted something in this catalogue. Validate shows what it was.";
+
+/// The file ends too early: games are missing from it, so it does matter.
+const CUT_OFF: &str = "document_truncated";
+
+/// What the last check noted about a list that is in use, one short sentence
+/// for each kind. `None` for a note this build has no plain words for.
+fn noted_in_plain_words(code: &str) -> Option<&'static str> {
+    Some(match code {
+        CUT_OFF => "The file ends too early, so games may be missing from it. Download it again.",
+        "checksum_dropped" => {
+            "Some checksums in it are damaged. EmuWiz leaves those out and uses the rest."
+        }
+        "nodump_with_hash" => {
+            "Some entries are marked as never copied properly. EmuWiz does not use those."
+        }
+        "rom_missing_name" => "Some entries have no file name.",
+        "description_truncated" | "game_description_truncated" => {
+            "Some descriptions in it are very long and were shortened."
+        }
+        "entity_unresolved_text" | "entity_unrecognized" | "entity_unresolved_attribute" => {
+            "Some names in it contain characters EmuWiz can\u{2019}t read."
+        }
+        "unsafe_or_unknown_doctype_ignored" => {
+            "It names a description file EmuWiz does not know. That is not needed."
+        }
+        _ => return None,
+    })
+}
+
+/// In use, and nothing is wrong with it that a person has to know at a glance.
+fn quietly_in_use(row: &DatSourceRowView) -> bool {
+    row.in_use_as_checked()
+        && row.groups_of(DiagnosticSeverity::Error).is_empty()
+        && !row.groups.iter().any(|group| group.code == CUT_OFF)
+}
+
+fn row_health_tone(row: &DatSourceRowView) -> widgets::StatusTone {
+    if quietly_in_use(row) {
+        widgets::StatusTone::Success
+    } else {
+        health_tone(row.health_state)
+    }
+}
+
 fn health_label(row: &DatSourceRowView) -> String {
+    if quietly_in_use(row) {
+        return "In use".to_string();
+    }
     if row.readable_but_unused() {
         return not_used_yet_label(row.health_state).to_string();
     }
@@ -14716,6 +14792,15 @@ fn show_diagnostics_summary(
     ui_state: &mut DatSourcesPageUi,
 ) {
     if row.groups.is_empty() {
+        // Only the verdict is kept from one start to the next, not what it was
+        // for, and that is not left out.
+        if row.in_use_as_checked() && row.health_state == DatHealthState::ValidWithWarnings {
+            ui.label(
+                egui::RichText::new(NOTED_EARLIER)
+                    .color(theme::muted(ui))
+                    .small(),
+            );
+        }
         return;
     }
 
@@ -14731,27 +14816,53 @@ fn show_diagnostics_summary(
         // so truthfully instead of reassuring the user past a real problem.
         let has_errors = error_issues > 0;
         ui.add_space(6.0);
-        widgets::status_badge(
-            ui,
-            format!(
-                "{attention_issues} catalogue issue{} found",
-                if attention_issues == 1 { "" } else { "s" }
-            ),
-            if has_errors {
-                widgets::StatusTone::Blocked
-            } else {
-                widgets::StatusTone::Warning
-            },
-        );
-        ui.label(
-            egui::RichText::new(if has_errors {
-                "Some files could not be used and need your attention."
-            } else {
-                "The catalogue still works. Files that could not be used were skipped."
-            })
-            .color(theme::muted(ui))
-            .small(),
-        );
+        if row.in_use_as_checked() && !has_errors {
+            // It works, so each thing noted is said in words instead of being
+            // counted; what has no plain words stays under the details.
+            let mut said: Vec<&str> = Vec::new();
+            for group in row.groups_of(DiagnosticSeverity::Warning) {
+                if let Some(words) = noted_in_plain_words(group.code)
+                    && !said.contains(&words)
+                {
+                    said.push(words);
+                    let color = if group.code == CUT_OFF {
+                        widgets::StatusTone::Warning.color(ui)
+                    } else {
+                        theme::muted(ui)
+                    };
+                    ui.label(egui::RichText::new(words).color(color).small());
+                }
+            }
+            if said.is_empty() {
+                ui.label(
+                    egui::RichText::new("The catalogue works. There is nothing for you to do.")
+                        .color(theme::muted(ui))
+                        .small(),
+                );
+            }
+        } else {
+            widgets::status_badge(
+                ui,
+                format!(
+                    "{attention_issues} catalogue issue{} found",
+                    if attention_issues == 1 { "" } else { "s" }
+                ),
+                if has_errors {
+                    widgets::StatusTone::Blocked
+                } else {
+                    widgets::StatusTone::Warning
+                },
+            );
+            ui.label(
+                egui::RichText::new(if has_errors {
+                    "Some files could not be used and need your attention."
+                } else {
+                    "The catalogue still works. Files that could not be used were skipped."
+                })
+                .color(theme::muted(ui))
+                .small(),
+            );
+        }
     }
 
     egui::CollapsingHeader::new("What happened?")

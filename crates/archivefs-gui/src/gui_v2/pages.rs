@@ -1886,7 +1886,7 @@ impl App {
                 .selected_text(if self.filter.platform.is_empty() {
                     "All systems"
                 } else {
-                    &self.filter.platform
+                    archivefs_core::platform::display_name_for(&self.filter.platform)
                 })
                 .show_ui(ui, |ui| {
                     changed |= ui
@@ -1897,7 +1897,10 @@ impl App {
                             .selectable_value(
                                 &mut self.filter.platform,
                                 platform.clone(),
-                                format!("{platform} ({count})"),
+                                format!(
+                                    "{} ({count})",
+                                    archivefs_core::platform::display_name_for(platform)
+                                ),
                             )
                             .changed();
                     }
@@ -1993,7 +1996,7 @@ impl App {
         }
         ui.collapsing("Advanced details", |ui| {
             egui::ScrollArea::vertical().id_salt("v2_filter_details").max_height(150.0).show(ui, |ui| {
-            ui.label(format!("Selected platform ID: {} · display label: {}", self.filter.platform, self.filter.platform));
+            ui.label(format!("Selected platform ID: {} · display label: {}", self.filter.platform, archivefs_core::platform::display_name_for(&self.filter.platform)));
             ui.label("Platform IDs are the catalogue's exact current assignments; no alias grouping or artwork filter is applied.");
             ui.label(format!("Search: {:?} · readiness: {} · source/path filter: none", self.filter.search, self.filter.readiness.label()));
             ui.label(format!("Logical filtered rows: {} · updating: {}", self.indices.len(), self.filter_inflight || self.filter_dirty.is_some()));
@@ -2099,8 +2102,8 @@ impl App {
                                                         ui.add(
                                                             egui::Label::new(format!(
                                                                 "{} · {}",
-                                                                game.platform,
-                                                                game.status()
+                                                                game.status(),
+                                                                game.system_name()
                                                             ))
                                                             .truncate(),
                                                         );
@@ -2115,7 +2118,9 @@ impl App {
                                                 );
                                                 self.game_link(ui, game);
                                                 self.duplicate_badge(ui, game);
-                                                ui.add(egui::Label::new(&game.platform).truncate());
+                                                ui.add(
+                                                    egui::Label::new(game.system_name()).truncate(),
+                                                );
                                                 ui.add(egui::Label::new(game.status()).truncate());
                                             }
                                         });
@@ -2318,7 +2323,10 @@ impl App {
                 if ui
                     .selectable_label(
                         selected_platform == *platform,
-                        format!("{platform} ({count})"),
+                        format!(
+                            "{} ({count})",
+                            archivefs_core::platform::display_name_for(platform)
+                        ),
                     )
                     .clicked()
                 {
@@ -2539,7 +2547,10 @@ impl App {
             return;
         }
         let platform = self.check_platform.clone().unwrap_or_default();
-        ui.label(theme::card_title(format!("{platform} games")));
+        ui.label(theme::card_title(format!(
+            "{} games",
+            archivefs_core::platform::display_name_for(&platform)
+        )));
         let tally = self.system_tally(&platform);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -2713,7 +2724,7 @@ impl App {
                     .and_then(|game| self.detail_identity_wording(game));
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.heading(&title);
-                    ui.label(format!("Problems for this game · {platform}"));
+                    ui.label(format!("Problems for this game · {}", archivefs_core::platform::display_name_for(&platform)));
                     if let Some(identity) = &identity {
                         ui.label(format!("Identity: {}", identity.label));
                         if !identity.is_verified() && ui.button("Review identity").clicked() {
@@ -3285,7 +3296,7 @@ impl App {
             ui.label(
                 RichText::new(format!(
                     "{} · {}",
-                    game.platform,
+                    game.system_name(),
                     media_kind_label(&game.archive.archive_kind)
                 ))
                 .color(theme::muted(ui)),
@@ -4170,7 +4181,7 @@ impl App {
                     ui.horizontal(|ui| {
                         self.imagery.platform_icon(ui, &game.platform, 40.0);
                         ui.vertical(|ui| {
-                            ui.label(format!("Platform: {}", game.platform));
+                            ui.label(format!("Platform: {}", game.system_name()));
                             ui.label(format!(
                                 "Media: {}",
                                 media_kind_label(&game.archive.archive_kind)
@@ -4381,7 +4392,10 @@ impl App {
         egui::Frame::group(ui.style()).stroke(mark).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.heading(format!("Catalogues for {platform}"));
+                ui.heading(format!(
+                    "Catalogues for {}",
+                    archivefs_core::platform::display_name_for(&platform)
+                ));
                 if ui.button("Back to the game").clicked() {
                     self.review.dat_context = None;
                     self.go(Route::ReviewIdentity(game));
@@ -4564,7 +4578,7 @@ impl App {
                                     self.picture(ui, game, Kind::Cover, egui::vec2(72.0, 96.0));
                                     ui.vertical(|ui| {
                                         ui.strong(&game.title);
-                                        ui.label(&game.platform);
+                                        ui.label(game.system_name());
                                         ui.label(self.artwork_summary(game.archive.id, game.screenscraper.is_some()));
                                         if ui.button("View artwork, manuals & extras").clicked() {
                                             self.go(Route::Task { section: Section::Artwork, game: game.archive.id });
@@ -4582,7 +4596,7 @@ impl App {
                     return;
                 };
                 ui.heading(&game.title);
-                ui.label(&game.platform);
+                ui.label(game.system_name());
                 ui.label("Artwork and documents shown here use the selected game's existing identity and association evidence.");
                 let workflows = self.native_workflows.get_or_insert_with(|| {
                     Box::new(super::native_workflows::NativeWorkflows::new(ui.ctx().clone()))
@@ -5444,7 +5458,10 @@ pub(super) fn system_check_summary_label(platform: &str) -> String {
     if platform.trim().is_empty() {
         "View Check Games summary".into()
     } else {
-        format!("View {platform} check summary")
+        format!(
+            "View {} check summary",
+            archivefs_core::platform::display_name_for(platform)
+        )
     }
 }
 
