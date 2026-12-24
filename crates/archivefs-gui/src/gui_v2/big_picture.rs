@@ -1264,7 +1264,13 @@ impl App {
         library: &Arc<Library>,
     ) {
         if library.games.is_empty() {
-            let (title, body) = if self.loaded {
+            let failed = self.library_read_failed();
+            let (title, body) = if failed {
+                (
+                    "Your game library could not be loaded",
+                    "Open the Library in the desktop view to see why and what helps.",
+                )
+            } else if self.loaded {
                 (
                     "No games have been added yet",
                     "Add a game folder in the desktop view, then scan it into your library.",
@@ -1272,7 +1278,7 @@ impl App {
             } else {
                 ("Loading your game list…", "Nothing is being changed.")
             };
-            centred_message(ui, title, body, !self.loaded);
+            centred_message(ui, title, body, !self.loaded && !failed);
             return;
         }
         if library.games.len() > super::browse_play::IMMEDIATE_FILTER_LIMIT

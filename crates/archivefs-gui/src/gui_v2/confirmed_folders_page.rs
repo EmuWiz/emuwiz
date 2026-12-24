@@ -543,6 +543,9 @@ pub(super) fn state_text(state: RuleState) -> &'static str {
     }
 }
 
+/// The activity of reading this page.
+pub(super) const READING_FOLDER_SYSTEMS: &str = "Reading folder systems";
+
 /// Said where no confirmed folder is listed: "None yet." is an answer, so it
 /// waits for one.
 fn no_confirmed_folder(state: &State) -> &'static str {
@@ -578,7 +581,7 @@ impl App {
             return;
         }
         let label = match action {
-            FolderAction::Load => "Reading folder systems",
+            FolderAction::Load => READING_FOLDER_SYSTEMS,
             FolderAction::Confirm(_) => "Confirming folder systems",
             FolderAction::Undo(_) => "Removing a folder's system",
             FolderAction::Review(..) => "Reading why some games stay as they are",
@@ -601,6 +604,10 @@ impl App {
     }
 
     pub(super) fn finish_folder_systems(&mut self, result: Result<FolderSystems, String>) {
+        // A count alone (`effect`) does not read the folders again.
+        if result.as_ref().is_ok_and(|found| found.effect.is_none()) {
+            self.reading_succeeded(READING_FOLDER_SYSTEMS);
+        }
         let state = &mut self.folder_systems;
         state.job = None;
         // A library change that arrived during this read is not lost: the

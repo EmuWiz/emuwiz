@@ -1529,6 +1529,19 @@ impl App {
         {
             return;
         }
+        // Emulators takes the hero in place of the heading. DAT Catalogues does
+        // not: with a hero its first catalogue row would leave a 1280x720 window.
+        if self.simple.simple_navigation()
+            && self.router.current == Route::Section(Section::EmulatorsFamily)
+        {
+            super::hero_panel::page_hero(
+                ui,
+                super::hero_panel::PageHero::Emulators,
+                FeatureFamily::Emulators.label(),
+                FeatureFamily::Emulators.purpose(),
+            );
+            return;
+        }
         // Cheats Centre draws its own page-kit header; the old "Cheats & Mods"
         // family title stays for the jump-to list and search.
         if self.router.current == Route::Section(Section::CheatsMods) {

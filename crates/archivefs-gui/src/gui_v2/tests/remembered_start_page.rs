@@ -12,6 +12,7 @@ fn remember(db: &std::path::Path, ids: Vec<i64>, total: usize) {
         view: start_page::view_of(&Filter::default(), false, false).unwrap(),
         total,
         ids,
+        systems: None,
     })
     .unwrap();
 }
@@ -103,12 +104,19 @@ fn remembered_cards_show_at_once_on_the_shelf_only_and_hand_over_to_the_first_ro
 
     app.router.current = Route::BrowsePlay;
     frame(&context, &mut app, [1400.0, 900.0]);
-    let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
+    let output = frame(&context, &mut app, [1400.0, 900.0]);
+    let strings = text(&output);
     assert!(
         strings
             .iter()
             .any(|s| s == crate::gui_v2::browse_play::START_PAGE_NOTE)
     );
+    // On one line, so it is never taller than the letters that replace it.
+    assert_eq!(note_rows(&output), Some(1), "the note never wraps");
+    frame(&context, &mut app, [800.0, 900.0]);
+    let narrow = frame(&context, &mut app, [800.0, 900.0]);
+    assert_eq!(note_rows(&narrow), Some(1), "nor in a narrow window");
+    frame(&context, &mut app, [1400.0, 900.0]);
     assert!(
         strings
             .iter()
@@ -176,6 +184,38 @@ fn cards_for_another_view_or_an_older_start_are_never_shown() {
         .unwrap();
     app.poll(&context);
     assert!(app.browse_play.start_page.is_none());
+}
+
+#[test]
+fn another_test_writing_its_page_meanwhile_never_replaces_this_tests_page() {
+    let _scope = archivefs_core::test_environment::isolate_test_data();
+    let temp = dat_fixture(&names(3));
+    let whole = load_library(&temp.db).unwrap();
+    remember(
+        &temp.db,
+        whole.games.iter().map(|g| g.archive.id).collect(),
+        whole.games.len(),
+    );
+    assert!(start_page::for_start(&temp.db).is_some(), "its own page");
+    // Another test, side by side in this process, remembers its own library
+    // between this test's steps.
+    std::thread::spawn(|| {
+        let _other = archivefs_core::test_environment::isolate_test_data();
+        let other = dat_fixture(&names(2));
+        let theirs = load_library(&other.db).unwrap();
+        remember(
+            &other.db,
+            theirs.games.iter().map(|g| g.archive.id).collect(),
+            theirs.games.len(),
+        );
+        assert!(start_page::for_start(&other.db).is_some());
+    })
+    .join()
+    .unwrap();
+    assert!(
+        start_page::for_start(&temp.db).is_some(),
+        "this test's page is still there"
+    );
 }
 
 #[test]
@@ -380,6 +420,7 @@ fn a_removed_folder_is_never_on_the_live_page_and_an_unknown_card_never_empties_
         indices: Arc::new(indices),
         total: None,
         view: page.view.clone(),
+        systems: None,
     };
     let (sender, id) = show_start_page(&context, &mut app, page);
     let (first, _rest) = crate::gui_v2::backend::library_first_rows(&temp.db).unwrap();
@@ -451,6 +492,7 @@ fn a_search_typed_before_the_first_answer_never_keeps_the_early_cards_in_a_large
         library: Arc::new(page_library),
         total: None,
         view: start_page::view_of(&Filter::default(), false, false).unwrap(),
+        systems: None,
     };
     let (sender, id) = show_start_page(&context, &mut app, page);
     let mut first = whole.clone();
@@ -668,6 +710,7 @@ fn the_whole_list_replacing_the_early_cards_keeps_the_first_visible_game_not_the
         library: Arc::new(page_library),
         total: None,
         view: start_page::view_of(&Filter::default(), false, false).unwrap(),
+        systems: None,
     };
     let (sender, id) = show_start_page(&context, &mut app, page);
     let mut first = Library::new(archives);
@@ -723,4 +766,279 @@ fn the_whole_list_replacing_the_early_cards_keeps_the_first_visible_game_not_the
         "top row starts at {top_position}, the game is at {position}"
     );
     assert!(!app.browse_play.at_top, "never back to the top");
+}
+
+#[test]
+fn the_wide_layout_measures_its_systems_rows_and_an_older_file_still_reads() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let temp = dat_fixture(&names(3));
+    app.library = Arc::new(load_library(&temp.db).unwrap());
+    app.loaded = true;
+    app.router.current = Route::BrowsePlay;
+    frame(&context, &mut app, [1920.0, 1080.0]);
+    frame(&context, &mut app, [1920.0, 1080.0]);
+    let (width, height) = app
+        .browse_play
+        .systems_measured
+        .expect("the wide layout drew its systems rows");
+    assert!(width > 1000.0 && height > 0.0, "{width} {height}");
+    // A file written before the height was kept: still used, one row reserved.
+    let old = serde_json::json!({
+        "stamp": {"program": "p", "database": "d", "counter": 1, "renames": "none", "installed": "i"},
+        "view": start_page::view_of(&Filter::default(), false, false).unwrap(),
+        "total": 3,
+        "ids": [1, 2, 3],
+    });
+    let remembered: Remembered = serde_json::from_value(old).unwrap();
+    assert_eq!(remembered.systems, None);
+}
+
+#[test]
+fn a_library_still_loading_never_says_0_games() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = false;
+    app.library = Arc::new(Library::default());
+    app.router.current = Route::BrowsePlay;
+    let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|s| s == crate::gui_v2::browse_play::COUNTING_GAMES),
+        "{strings:?}"
+    );
+    assert!(!strings.iter().any(|s| s == "0 games"), "{strings:?}");
+}
+
+/// The Library's list request goes out and is answered as the load's worker
+/// would (`show_start_page` gave the app its own channel, so the fixture's
+/// worker cannot): the answer the window waits for, then a frame.
+fn answer_the_list_request(
+    context: &egui::Context,
+    app: &mut App,
+    sender: &std::sync::mpsc::Sender<crate::gui_v2::backend::Event>,
+    size: [f32; 2],
+) {
+    if app.filter_dirty.is_some() {
+        app.filter_dirty = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    }
+    app.poll(context);
+    assert!(app.filter_inflight, "the list was asked for");
+    sender
+        .send(crate::gui_v2::backend::Event::Finished {
+            id: crate::gui_v2::backend::LIST_REQUEST_ID,
+            outcome: Ok(crate::gui_v2::backend::Payload::Filter {
+                indices: app.library.filter(&app.filter),
+                generation: app.filter_generation,
+            }),
+        })
+        .unwrap();
+    app.poll(context);
+    assert!(!app.filter_inflight, "answered");
+    frame(context, app, size);
+}
+
+/// Where `needle` is drawn in `output` (its first appearance).
+fn drawn_at(output: &egui::FullOutput, needle: &str) -> Option<egui::Rect> {
+    fn visit(shape: &egui::Shape, needle: &str) -> Option<egui::Rect> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == needle => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            egui::Shape::Vec(v) => v.iter().find_map(|s| visit(s, needle)),
+            _ => None,
+        }
+    }
+    output.shapes.iter().find_map(|s| visit(&s.shape, needle))
+}
+
+#[test]
+fn letters_typed_into_the_search_while_only_the_first_rows_are_there_stay_and_are_answered() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let temp = dat_fixture(&names(1));
+    let template = load_library(&temp.db).unwrap().games[0].archive.clone();
+    let count = crate::gui_v2::browse_play::IMMEDIATE_FILTER_LIMIT + 50;
+    let archives = many_archives(&template, count);
+    let mut page_library = Library::new(archives[..300].to_vec());
+    page_library.mark_checks_pending();
+    page_library.mark_storage_pending();
+    let page = start_page::StartPage {
+        indices: Arc::new((0..300).collect()),
+        library: Arc::new(page_library),
+        total: None,
+        view: start_page::view_of(&Filter::default(), false, false).unwrap(),
+        systems: None,
+    };
+    let (sender, id) = show_start_page(&context, &mut app, page);
+    let mut first = Library::new(archives.clone());
+    first.mark_checks_pending();
+    first.mark_storage_pending();
+    sender
+        .send(crate::gui_v2::backend::Event::FirstRows {
+            id,
+            library: Arc::new(first),
+        })
+        .unwrap();
+    app.poll(&context);
+    let size = [1400.0, 900.0];
+    let shown = frame(&context, &mut app, size);
+    assert!(app.browse_play.start_shown.is_some(), "only the first rows");
+    assert!(!app.library.settled(), "the list is still loading");
+    // A click into the search box, as a person does.
+    let at = drawn_at(&shown, "Search games")
+        .expect("the search box is drawn while loading")
+        .center();
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame_with_events(
+        &context,
+        &mut app,
+        size,
+        vec![egui::Event::PointerMoved(at), button(true)],
+    );
+    frame_with_events(&context, &mut app, size, vec![button(false)]);
+    frame(&context, &mut app, size);
+    assert!(context.text_edit_focused(), "the click focuses the search");
+    // Letters typed while loading, one at a time and in a burst.
+    for letters in ["G", "ame", " ", "0000", "7"] {
+        frame_with_events(
+            &context,
+            &mut app,
+            size,
+            vec![egui::Event::Text(letters.into())],
+        );
+    }
+    assert_eq!(app.filter.search, "Game 00007", "every letter is kept");
+    assert!(context.text_edit_focused(), "the box keeps the focus");
+    // The search is answered on the first rows.
+    answer_the_list_request(&context, &mut app, &sender, size);
+    assert!(
+        app.browse_play.start_shown.is_none(),
+        "the early cards are gone"
+    );
+    assert_eq!(app.browse_play.indices.len(), 1, "the game searched for");
+    assert_eq!(app.filter.search, "Game 00007");
+    assert!(context.text_edit_focused(), "still typing in the box");
+    // The whole list arrives: the text, the focus and the answer stay.
+    sender
+        .send(crate::gui_v2::backend::Event::Finished {
+            id,
+            outcome: Ok(crate::gui_v2::backend::Payload::Library(Arc::new(
+                Library::new(archives),
+            ))),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.library.settled(), "the whole list is in");
+    frame(&context, &mut app, size);
+    if app.filter_inflight || app.filter_dirty.is_some() {
+        answer_the_list_request(&context, &mut app, &sender, size);
+    }
+    assert_eq!(
+        app.browse_play.indices.len(),
+        1,
+        "answered on the whole list"
+    );
+    assert_eq!(app.filter.search, "Game 00007");
+    assert!(context.text_edit_focused(), "still typing in the box");
+    let game = &app.library.games[app.browse_play.indices[0]];
+    assert_eq!(game.archive.id, 1_000_007, "the game searched for");
+}
+
+/// How many lines the "first games" note takes in `output`.
+fn note_rows(output: &egui::FullOutput) -> Option<usize> {
+    fn visit(shape: &egui::Shape) -> Option<usize> {
+        match shape {
+            egui::Shape::Text(t)
+                if t.galley.text() == crate::gui_v2::browse_play::START_PAGE_NOTE =>
+            {
+                Some(t.galley.rows.len())
+            }
+            egui::Shape::Vec(v) => v.iter().find_map(visit),
+            _ => None,
+        }
+    }
+    output.shapes.iter().find_map(|s| visit(&s.shape))
+}
+
+#[test]
+fn a_damaged_remembered_systems_height_never_pushes_the_cards_off_the_page() {
+    use crate::gui_v2::browse_play::reserved_systems_height as kept;
+    let one_row = 40.0;
+    assert_eq!(kept(120.0, one_row), 120.0, "a sensible height is kept");
+    assert_eq!(kept(0.0, one_row), 0.0);
+    assert_eq!(kept(400.0, one_row), 400.0);
+    for damaged in [f32::NAN, f32::INFINITY, -f32::INFINITY, -5.0, 401.0, 1.0e9] {
+        assert_eq!(kept(damaged, one_row), one_row, "{damaged}");
+    }
+}
+
+#[test]
+fn the_first_card_stays_in_place_when_the_letters_take_the_place_of_the_note() {
+    // Compact (below 920 high).
+    let (moved, _) = first_card_move([1400.0, 900.0], None);
+    assert!(
+        moved.abs() < 0.5,
+        "compact: the first card moved {moved} px"
+    );
+    // Wide, with the systems height remembered from a complete list.
+    let (_, measured) = first_card_move([1400.0, 1000.0], None);
+    assert!(measured.is_some(), "measured when complete");
+    let (moved, _) = first_card_move([1400.0, 1000.0], measured);
+    assert!(moved.abs() < 0.5, "wide: the first card moved {moved} px");
+}
+
+/// How far the first card moves when the whole list's answer replaces the
+/// early cards, and the systems height measured after it.
+fn first_card_move(size: [f32; 2], systems: Option<(f32, f32)>) -> (f32, Option<(f32, f32)>) {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let temp = dat_fixture(&names(1));
+    let template = load_library(&temp.db).unwrap().games[0].archive.clone();
+    let count = crate::gui_v2::browse_play::IMMEDIATE_FILTER_LIMIT + 50;
+    let archives = many_archives(&template, count);
+    let mut page_library = Library::new(archives[..300].to_vec());
+    page_library.mark_checks_pending();
+    page_library.mark_storage_pending();
+    let page = start_page::StartPage {
+        indices: Arc::new((0..300).collect()),
+        library: Arc::new(page_library),
+        total: Some(count),
+        view: start_page::view_of(&Filter::default(), false, false).unwrap(),
+        systems,
+    };
+    let (sender, id) = show_start_page(&context, &mut app, page);
+    let mut first = Library::new(archives);
+    first.mark_checks_pending();
+    first.mark_storage_pending();
+    sender
+        .send(crate::gui_v2::backend::Event::FirstRows {
+            id,
+            library: Arc::new(first),
+        })
+        .unwrap();
+    app.poll(&context);
+    frame(&context, &mut app, size);
+    let before = frame(&context, &mut app, size);
+    assert!(app.browse_play.start_shown.is_some(), "the early cards");
+    let card = drawn_at(&before, "Game 00000")
+        .expect("the first card")
+        .top();
+    assert!(drawn_at(&before, "#").is_none(), "no letters yet");
+    app.filter_dirty = Some(std::time::Instant::now());
+    answer_the_list_request(&context, &mut app, &sender, size);
+    assert!(app.browse_play.start_shown.is_none(), "the answer arrived");
+    frame(&context, &mut app, size);
+    let after = frame(&context, &mut app, size);
+    assert!(drawn_at(&after, "#").is_some(), "the letters are there");
+    let moved = drawn_at(&after, "Game 00000")
+        .expect("the first card")
+        .top();
+    (moved - card, app.browse_play.systems_measured)
 }
