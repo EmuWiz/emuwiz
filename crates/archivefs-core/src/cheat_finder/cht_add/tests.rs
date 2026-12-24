@@ -329,26 +329,29 @@ fn a_cheat_is_switched_in_the_players_own_file_and_undone_after_play() {
     assert_eq!(named(&back[0].1), "Mine (on)");
 }
 
-/// A file the player wrote: several switches, undone in either order, leave it
-/// as it was to the last byte, line ends, notes and spacing included.
+/// A file the player wrote: several switches, undone newest first, leave it as
+/// it was to the last byte, line ends, notes and spacing included. The older
+/// one waits for the newer one and says so.
 #[test]
-fn several_switches_undone_in_any_order_give_back_the_exact_file() {
+fn several_switches_undone_newest_first_give_back_the_exact_file() {
     let own = "# my notes\r\ncheats = 2\r\n\r\ncheat0_desc = \"Mine\"\r\n\
                cheat0_code = \"AAAA-AAAA\"\r\ncheat0_enable=true\r\n\r\n\
                cheat1_desc = \"Other\"\r\ncheat1_code = \"BBBB-BBBB\"\r\n\
                cheat1_enable   =   \"false\"\r\n";
-    for first in [0, 1] {
-        let bench = bench(Some(own));
-        let switch = |index, on| {
-            let shown = cheats_of(&bench.place).unwrap();
-            switch(&bench.place, &shown, index, on, &bench.data, &|_| Ok(())).unwrap()
-        };
-        let runs = [switch(0, false), switch(1, true)];
-        assert_ne!(bench.now(), own);
-        bench.undo(&runs[first]);
-        bench.undo(&runs[1 - first]);
-        assert_eq!(bench.now(), own, "undone first: {first}");
-    }
+    let bench = bench(Some(own));
+    let switch = |index, on| {
+        let shown = cheats_of(&bench.place).unwrap();
+        switch(&bench.place, &shown, index, on, &bench.data, &|_| Ok(())).unwrap()
+    };
+    let (older, newer) = (switch(0, false), switch(1, true));
+    let both = bench.now();
+    assert_ne!(both, own);
+    let why = native_undo::undo(&bench.data, &older, &|_| Ok(())).unwrap_err();
+    assert!(why.contains("Undo that one first"), "{why}");
+    assert_eq!(bench.now(), both);
+    bench.undo(&newer);
+    bench.undo(&older);
+    assert_eq!(bench.now(), own);
 }
 
 #[test]
