@@ -8223,11 +8223,7 @@ fn show_candidate(
                 // RetroArch keeps a saved disk for these systems too (C64/128,
                 // Amstrad CPC, X68000, PC-88): its Reset and "Use this one
                 // again" belong beside its Play, as for a standalone emulator.
-                let kept_row = archivefs_core::launch::game_working_copy::applies(
-                    &request.expected_platform_id,
-                    &request.selected_content_path,
-                )
-                .then(|| request.selected_content_path.clone());
+                let kept_row = retroarch_kept_disk_row(&request);
                 show_launch_action(ui, retroarch_launch_state, request, playlist);
                 if let Some(row) = kept_row {
                     kept_disk::show(ui, standalone_launch_state, &row, None);
@@ -9162,6 +9158,17 @@ pub(crate) fn waiting_for_close_sentence(game: &str) -> String {
     )
 }
 
+/// The game the saved-disk panel is shown for beside RetroArch's Play: the
+/// selected content where RetroArch plays from a saved disk EmuWiz keeps
+/// (`game_working_copy::applies`), nothing where it does not.
+fn retroarch_kept_disk_row(request: &RetroArchLaunchRequest) -> Option<std::path::PathBuf> {
+    archivefs_core::launch::game_working_copy::applies(
+        &request.expected_platform_id,
+        &request.selected_content_path,
+    )
+    .then(|| request.selected_content_path.clone())
+}
+
 /// Renders the user-facing "Play" action for one eligible candidate while
 /// retaining the adapter name for technical clarity,
 /// entirely from an owned snapshot of `launch_state` so the click handler
@@ -9691,6 +9698,8 @@ mod melonds_tests;
 mod retroarch_cheat_sets_tests;
 #[cfg(test)]
 mod retroarch_cheats_tests;
+#[cfg(test)]
+mod retroarch_kept_disk_tests;
 #[cfg(test)]
 pub(crate) use retroarch_cheats_tests::TestProbe;
 #[cfg(test)]
