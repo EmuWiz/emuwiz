@@ -1,0 +1,359 @@
+//! APOLLO looks for PlayStation games in Browse & Play: choose a look,
+//! Preview exactly which DuckStation settings change, Apply, press Play, Undo.
+//!
+//! The settings are written into DuckStation's own per-game settings file for
+//! this disc (core [`archivefs_core::apollo::duckstation::graphics`] does the
+//! work): only the resolution, texture smoothing and geometry correction, and
+//! only while DuckStation is closed. The person's global settings, other
+//! discs and any value they set for this disc themselves are left alone, and
+//! Undo keeps any change they made since. The file is named by the serial the
+//! disc itself states, in the folder of the DuckStation Play starts.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+use archivefs_core::apollo::VisualPreset;
+use archivefs_core::apollo::duckstation::graphics::{
+    self, DuckStationStores, PreviewRow, disc_serial, game_ini_path, kept_note,
+};
+use archivefs_core::apollo::duckstation::{duckstation_run_state, installation};
+use eframe::egui;
+
+use crate::ui::components::{StatusTone, banner};
+
+const LOOKS: [VisualPreset; 3] = [
+    VisualPreset::Original,
+    VisualPreset::Balanced,
+    VisualPreset::SmoothHd,
+];
+
+/// Everything the panel needs about one disc, found off the interface thread.
+#[derive(Debug, Clone)]
+pub(super) struct DuckSetup {
+    game_ini: PathBuf,
+    serial: String,
+    /// The program of the DuckStation copy, for the running check; `None` for
+    /// a Flatpak.
+    program: Option<PathBuf>,
+    label: String,
+}
+
+enum Setup {
+    Running(Receiver<Result<DuckSetup, String>>),
+    Ready(Result<DuckSetup, String>),
+}
+
+#[derive(Default)]
+pub(super) struct DuckStationStyleState {
+    /// Set by the "Open Emulator Setup" button; the page drains it next frame.
+    pub(super) open_setup: bool,
+    game: Option<i64>,
+    setup: Option<Setup>,
+    /// `None` = leave DuckStation's settings for this disc alone.
+    look: Option<VisualPreset>,
+    replace_mine: bool,
+    preview: Option<Result<Vec<PreviewRow>, String>>,
+    message: Option<(StatusTone, String)>,
+    job: Option<Receiver<(StatusTone, String)>>,
+}
+
+/// PlayStation (the first one) only.
+pub(super) fn applies_to_platform(platform: &str) -> bool {
+    let name: String = platform
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "playstation" | "sonyplaystation" | "playstation1" | "sonyplaystation1" | "ps1" | "psx"
+    )
+}
+
+fn stores() -> Result<DuckStationStores, String> {
+    Ok(DuckStationStores {
+        journal: archivefs_core::app_dirs::data_path("duckstation-style-journal.json")
+            .map_err(|e| e.to_string())?,
+        backups: archivefs_core::app_dirs::data_path("duckstation-settings-backups")
+            .map_err(|e| e.to_string())?,
+    })
+}
+
+/// The DuckStation Play starts and the disc's own serial. Reads the disc.
+fn discover(path: &Path) -> Result<DuckSetup, String> {
+    let found = installation::play_installation()?;
+    let serial = disc_serial(path)?;
+    let game_ini = game_ini_path(&found.game_settings_dir(), &serial)?;
+    Ok(DuckSetup {
+        game_ini,
+        serial,
+        program: found.program.clone(),
+        label: found.label.clone(),
+    })
+}
+
+pub(super) fn show(
+    ui: &mut egui::Ui,
+    state: &mut DuckStationStyleState,
+    game_id: i64,
+    path: &Path,
+) {
+    if state.game != Some(game_id) {
+        *state = DuckStationStyleState {
+            game: Some(game_id),
+            replace_mine: false,
+            ..DuckStationStyleState::default()
+        };
+    }
+    if state.setup.is_none() {
+        let (tx, rx) = mpsc::channel();
+        let (path, ctx) = (path.to_path_buf(), ui.ctx().clone());
+        std::thread::Builder::new()
+            .name("apollo-duckstation-discovery".into())
+            .spawn(move || {
+                let _ = tx.send(discover(&path));
+                ctx.request_repaint();
+            })
+            .ok();
+        state.setup = Some(Setup::Running(rx));
+    }
+    if let Some(Setup::Running(rx)) = &state.setup {
+        match rx.try_recv() {
+            Ok(found) => state.setup = Some(Setup::Ready(found)),
+            Err(TryRecvError::Disconnected) => {
+                state.setup = Some(Setup::Ready(Err("The check did not finish.".into())));
+            }
+            Err(TryRecvError::Empty) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking this disc and your DuckStation…");
+                });
+                return;
+            }
+        }
+    }
+    let setup = match &state.setup {
+        Some(Setup::Ready(Ok(setup))) => setup.clone(),
+        Some(Setup::Ready(Err(reason))) => {
+            banner(
+                ui,
+                "PlayStation looks are not available for this game",
+                reason,
+                StatusTone::Info,
+            );
+            if ui.button("Open Emulator Setup").clicked() {
+                state.open_setup = true;
+            }
+            return;
+        }
+        _ => return,
+    };
+    let stores = match stores() {
+        Ok(s) => s,
+        Err(e) => {
+            ui.label(format!("EmuWiz's settings folder is unavailable: {e}"));
+            return;
+        }
+    };
+    if let Some(rx) = &state.job {
+        match rx.try_recv() {
+            Ok(done) => {
+                state.message = Some(done);
+                state.job = None;
+                state.preview = None;
+            }
+            Err(TryRecvError::Disconnected) => {
+                state.job = None;
+                state.preview = None;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
+    ui.label(format!(
+        "Saved in {}'s own settings for this disc ({}). Other discs of a set have their own settings.",
+        setup.label, setup.serial
+    ));
+    let mut changed = state.preview.is_none();
+    if ui
+        .radio(
+            state.look.is_none(),
+            "Leave this disc's DuckStation settings alone",
+        )
+        .clicked()
+    {
+        state.look = None;
+        changed = true;
+    }
+    for look in LOOKS {
+        ui.horizontal_wrapped(|ui| {
+            if ui.radio(state.look == Some(look), look.label()).clicked() {
+                state.look = Some(look);
+                changed = true;
+            }
+            ui.label(egui::RichText::new(look.summary()).weak());
+        });
+    }
+    changed |= ui
+        .checkbox(
+            &mut state.replace_mine,
+            "Replace values I have already set for this disc",
+        )
+        .on_hover_text(
+            "Off: any setting this disc's DuckStation file already has is kept as you set it.",
+        )
+        .changed();
+    let plan = state.look.and_then(graphics::plan).unwrap_or_default();
+    if changed {
+        state.preview = Some(graphics::preview(&setup.game_ini, &plan));
+    }
+
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new("Preview").strong());
+    match &state.preview {
+        Some(Ok(rows)) if rows.is_empty() => {
+            ui.label("Nothing would change.");
+        }
+        Some(Ok(rows)) => {
+            ui.push_id(("apollo_duckstation_preview", game_id), |ui| {
+                for row in rows {
+                    let now = row.current.as_deref().unwrap_or("DuckStation's own");
+                    let new = if row.unchanged {
+                        format!("{} (same)", row.new)
+                    } else if row.overrides_yours && state.replace_mine {
+                        format!("{} (replaces your value)", row.new)
+                    } else if row.overrides_yours {
+                        format!("{} (skipped: yours kept)", row.new)
+                    } else {
+                        row.new.to_string()
+                    };
+                    ui.label(egui::RichText::new(row.label).strong());
+                    ui.add(egui::Label::new(format!("Now: {now}    New: {new}")).wrap());
+                    ui.add_space(2.0);
+                }
+                if !state.replace_mine
+                    && let Some(note) = kept_note(rows)
+                {
+                    ui.label(note);
+                }
+            });
+        }
+        Some(Err(error)) => {
+            ui.label(
+                egui::RichText::new(format!(
+                    "This disc's settings file can't be changed safely: {error}"
+                ))
+                .color(ui.visuals().warn_fg_color),
+            );
+        }
+        None => {}
+    }
+
+    let blocked = matches!(state.preview, Some(Err(_))) || state.job.is_some();
+    ui.small("Only resolution, texture smoothing and geometry correction for this disc are written. Close DuckStation before applying, then press Play.");
+    let can_undo = graphics::can_undo(&stores, &setup.game_ini);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(!blocked && !plan.is_empty(), egui::Button::new("Apply"))
+            .on_hover_text("Backs up this disc's DuckStation settings file, then saves the changes above.")
+            .clicked()
+            && let Some(look) = state.look
+        {
+            let (tx, rx) = mpsc::channel();
+            let (stores, setup, replace, ctx) =
+                (stores.clone(), setup.clone(), state.replace_mine, ui.ctx().clone());
+            std::thread::Builder::new()
+                .name("apollo-duckstation-apply".into())
+                .spawn(move || {
+                    let plan = graphics::plan(look).unwrap_or_default();
+                    let run = || duckstation_run_state(setup.program.as_deref());
+                    let outcome = match graphics::apply(&stores, &setup.game_ini, look, &plan, replace, &run) {
+                        Ok(r) if r.written == 0 && r.kept_yours > 0 => (
+                            StatusTone::Info,
+                            "Nothing was changed: this disc's own settings already cover these, and they are kept.".to_string(),
+                        ),
+                        Ok(r) if r.written == 0 => (
+                            StatusTone::Info,
+                            "Nothing needed changing: DuckStation already has these settings.".to_string(),
+                        ),
+                        Ok(r) => (
+                            StatusTone::Success,
+                            format!("{} setting(s) saved for this disc. Press Play to see them.", r.written),
+                        ),
+                        Err(e) => (StatusTone::Blocked, format!("Nothing was changed: {e}")),
+                    };
+                    let _ = tx.send(outcome);
+                    ctx.request_repaint();
+                })
+                .ok();
+            state.job = Some(rx);
+        }
+        if ui
+            .add_enabled(can_undo && state.job.is_none(), egui::Button::new("Undo last change"))
+            .on_hover_text("Puts back what these settings were before Apply. Anything you changed yourself since stays as you set it.")
+            .clicked()
+        {
+            let (tx, rx) = mpsc::channel();
+            let (stores, setup, ctx) = (stores.clone(), setup.clone(), ui.ctx().clone());
+            std::thread::Builder::new()
+                .name("apollo-duckstation-undo".into())
+                .spawn(move || {
+                    let run = || duckstation_run_state(setup.program.as_deref());
+                    let outcome = match graphics::undo(&stores, &setup.game_ini, &run) {
+                        Ok(Some(r)) if r.kept_as_you_set.is_empty() => (
+                            StatusTone::Success,
+                            format!("Undone: {} setting(s) put back.", r.restored),
+                        ),
+                        Ok(Some(r)) => (
+                            StatusTone::Success,
+                            format!(
+                                "Undone: {} put back. Kept as you set them: {}.",
+                                r.restored,
+                                r.kept_as_you_set.join(", ")
+                            ),
+                        ),
+                        Ok(None) => (StatusTone::Info, "Nothing to undo.".to_string()),
+                        Err(e) => (StatusTone::Blocked, format!("Undo failed: {e}")),
+                    };
+                    let _ = tx.send(outcome);
+                    ctx.request_repaint();
+                })
+                .ok();
+            state.job = Some(rx);
+        }
+    });
+    if state.job.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Working…");
+        });
+    }
+    if let Some((tone, text)) = &state.message {
+        let colour = match tone {
+            StatusTone::Blocked | StatusTone::Warning => ui.visuals().warn_fg_color,
+            _ => ui.visuals().text_color(),
+        };
+        ui.label(egui::RichText::new(text).color(colour));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_panel_belongs_to_the_first_playstation_only() {
+        for yes in ["PlayStation", "Sony - PlayStation", "PS1", "PSX"] {
+            assert!(applies_to_platform(yes), "{yes}");
+        }
+        for no in [
+            "Sony - PlayStation 2",
+            "PlayStation Portable",
+            "PS2",
+            "PlayStation 3",
+            "Commodore Amiga",
+        ] {
+            assert!(!applies_to_platform(no), "{no}");
+        }
+    }
+}

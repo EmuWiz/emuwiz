@@ -78,6 +78,29 @@ pub fn plan(preset: VisualPreset) -> Option<Vec<KeyChange>> {
     ])
 }
 
+/// The game's PlayStation serial, only when the disc itself says it for
+/// certain (SYSTEM.CNF through the shared identity inspector, the same fact
+/// DuckStation derives its file name from). Never from the file name. A
+/// playlist (`.m3u`, a disc set) and a disc DuckStation would name by hash
+/// get none. Reads the disc: call off the window thread.
+pub fn disc_serial(path: &Path) -> Result<String, String> {
+    let is_playlist = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"));
+    if is_playlist {
+        return Err("This is a set of discs. Each disc has its own settings file in DuckStation, so styles are not offered for sets yet.".into());
+    }
+    let key = crate::cheat_finder::disc_key::identify(path, "ps1").map_err(|_| {
+        "EmuWiz could not read this disc's own PlayStation serial, so it cannot pick DuckStation's settings file for it.".to_string()
+    })?;
+    key.canonical
+        .strip_prefix("disc:ps1|")
+        .filter(|serial| game_ini_path(Path::new("/"), serial).is_ok())
+        .map(str::to_string)
+        .ok_or_else(|| "This disc has no normal PlayStation serial (DuckStation names its settings by a checksum instead), so styles are not offered for it.".to_string())
+}
+
 /// A game's settings file is named by its serial (`SLUS-00123`). Anything
 /// that is not a plain serial is refused, so a name can never leave the folder.
 pub fn game_ini_path(game_settings_dir: &Path, serial: &str) -> Result<PathBuf, String> {
@@ -378,6 +401,10 @@ pub fn undo(
         }
         restored += 1;
     }
+    if entry.created_file {
+        // The [GPU] header was ours; leave no empty one behind.
+        ini.drop_section_if_empty(GPU)?;
+    }
     let remove_file = entry.created_file && ini.is_effectively_empty();
     require_closed(run_state())?;
     if remove_file {
@@ -510,6 +537,43 @@ mod tests {
         let after = fs::read_to_string(&ini).unwrap();
         assert!(after.contains("ResolutionScale = 6"), "{after}");
         assert!(after.contains("Token = made-up-value-1"), "{after}");
+    }
+
+    #[test]
+    fn undo_removes_only_our_keys_when_something_else_was_added_to_a_file_we_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = stores(dir.path());
+        let ini = dir.path().join("SLUS-00123.ini");
+        let p = plan(VisualPreset::Balanced).unwrap();
+        apply(&s, &ini, VisualPreset::Balanced, &p, false, &closed).unwrap();
+        // DuckStation (or the player) adds settings of its own afterwards.
+        let mut text = fs::read_to_string(&ini).unwrap();
+        text.push_str("\n[Display]\nAspectRatio = 4:3\n");
+        fs::write(&ini, &text).unwrap();
+        let undone = undo(&s, &ini, &closed).unwrap().unwrap();
+        assert!(!undone.removed_file);
+        assert_eq!(undone.restored, 3);
+        let after = fs::read_to_string(&ini).unwrap();
+        assert!(after.contains("AspectRatio = 4:3"), "{after}");
+        for key in ["ResolutionScale", "TextureFilter", "PGXPEnable", "[GPU]"] {
+            assert!(!after.contains(key), "{key} left in {after}");
+        }
+    }
+
+    #[test]
+    fn a_set_of_discs_and_an_unreadable_disc_get_no_serial() {
+        let dir = tempfile::tempdir().unwrap();
+        let playlist = dir.path().join("game.m3u");
+        fs::write(&playlist, "disc1.cue\ndisc2.cue\n").unwrap();
+        assert!(disc_serial(&playlist).unwrap_err().contains("set of discs"));
+        let not_a_disc = dir.path().join("SLUS-00123.cue");
+        fs::write(&not_a_disc, "FILE \"x.bin\" BINARY\n").unwrap();
+        // The file name is never the serial.
+        assert!(
+            disc_serial(&not_a_disc)
+                .unwrap_err()
+                .contains("could not read")
+        );
     }
 
     #[test]
