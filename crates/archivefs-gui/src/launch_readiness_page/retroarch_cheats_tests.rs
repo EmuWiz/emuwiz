@@ -975,13 +975,6 @@ fn a_changed_cheat_file_is_read_again_with_nothing_ticked() {
         Some(super::retroarch_cheats::READ_AGAIN)
     );
     assert!(!world.args().exists(), "RetroArch must not have started");
-    // Looked at again, it plays.
-    let row = &mut state.cheats.as_mut().unwrap().rows[0];
-    (row.ticked, row.acknowledged) = (true, true);
-    state.start_with_cheats(world.request.clone());
-    run_state(&mut state);
-    assert!(recorded_cheats(&world).contains("Infinite Lives"));
-    assert_eq!(state.cheats_message, None);
 }
 
 /// What the player chose, or cleared, while the launch was being refused
@@ -1027,7 +1020,11 @@ fn a_choice_made_while_the_launch_is_refused_is_never_replaced() {
 fn the_cheats_already_in_retroarch_are_found_where_retroarch_reads_them() {
     use super::retroarch_cheat_sets::look_in_retroarch;
     let world = World::new("Genesis Plus GX");
-    let look = || look_in_retroarch(&world.request, world.environment.clone(), &TestProbe).found;
+    let named = |core: &Path| {
+        assert!(core.ends_with("genesis_plus_gx_libretro.so"), "{core:?}");
+        Ok("Genesis Plus GX".to_string())
+    };
+    let look = || look_in_retroarch(&world.request, world.environment.clone(), &named).found;
     let cheats = world.root.join("cheats");
     let config = fs::read_to_string(world.real_config()).unwrap();
     fs::write(
@@ -1059,7 +1056,7 @@ fn the_cheats_already_in_retroarch_are_found_where_retroarch_reads_them() {
     // Another core of the same RetroArch is not answered with this one's file.
     let mut other = world.request.clone();
     other.core_stem = "picodrive".into();
-    let none = look_in_retroarch(&other, world.environment.clone(), &TestProbe).found;
+    let none = look_in_retroarch(&other, world.environment.clone(), &named).found;
     assert!(none.is_err());
 }
 

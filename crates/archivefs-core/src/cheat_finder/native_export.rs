@@ -478,17 +478,18 @@ pub struct PlayedWith {
 /// Looks at the cheat file RetroArch itself opens for a game: in the cheat
 /// folder of exactly the RetroArch it is played with, below the name its core
 /// gives itself. `None` when there is no such file. Changes nothing, and never
-/// picks between two answers. Call it from a worker: it can take seconds.
+/// picks between two answers. `own_name` asks the core ([`core_own_name`]).
+/// Call it from a worker: it can take seconds.
 pub fn look_at_file_in_use<T: Send + 'static>(
     with: PlayedWith,
     environment: crate::emulator_environment::retroarch::DiscoveryEnvironment,
-    probe: &dyn crate::launch::libretro_probe::ProbeLauncher,
+    own_name: &dyn Fn(&Path) -> Result<String, String>,
     look: impl FnOnce(&Path) -> T + Send + 'static,
 ) -> Result<Option<T>, String> {
     let file_name = cht_file_name(&with.content)?;
     let (root, core) = in_time(FIND_TIME, move || cheat_root_and_core(&with, &environment))
         .unwrap_or_else(|why| Err(why.said("RetroArch's folders")))?;
-    let own = core_own_name(&core, probe)?;
+    let own = own_name(&core)?;
     if own.is_empty() || own == "." || own == ".." || own.contains('/') {
         return Err("The core's name cannot be used as a folder name.".into());
     }

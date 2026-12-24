@@ -15,7 +15,7 @@
 //! a hand-picked file uses: nothing is ticked, every cheat needs the player's
 //! review, and the launch re-checks the cheat file, core and settings.
 use super::retroarch_cheats::Choice;
-use archivefs_core::cheat_finder::native_export::{PlayedWith, look_at_file_in_use};
+use archivefs_core::cheat_finder::native_export::{PlayedWith, core_own_name, look_at_file_in_use};
 use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
 use archivefs_core::emulator_environment::retroarch::{DiscoveryEnvironment, ProfileRef};
 use archivefs_core::launch::RetroArchLaunchRequest;
@@ -107,7 +107,7 @@ pub(super) struct Looked {
 pub(super) fn look_in_retroarch(
     request: &RetroArchLaunchRequest,
     environment: DiscoveryEnvironment,
-    probe: &dyn ProbeLauncher,
+    own_name: &dyn Fn(&Path) -> Result<String, String>,
 ) -> InRetroArch {
     let with = PlayedWith {
         profile: request.profile,
@@ -116,7 +116,7 @@ pub(super) fn look_in_retroarch(
         content: request.selected_content_path.clone(),
     };
     let asked = request.clone();
-    let found = look_at_file_in_use(with, environment, probe, move |file| {
+    let found = look_at_file_in_use(with, environment, own_name, move |file| {
         Choice::load(&asked, file)
     })
     .and_then(Option::transpose);
@@ -324,7 +324,9 @@ impl Lookup {
         std::thread::spawn(move || {
             let environment =
                 environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
-            let in_retroarch = look_in_retroarch(&worker_request, environment, probe.as_ref());
+            let in_retroarch = look_in_retroarch(&worker_request, environment, &|core| {
+                core_own_name(core, probe.as_ref())
+            });
             let catalogue = match cache_root.map_or_else(
                 || default_cheat_source_cache_root().map_err(|_| NO_CATALOGUE.to_string()),
                 Ok,
