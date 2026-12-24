@@ -210,11 +210,8 @@ fn the_organise_hub_keeps_its_organisation_back_label() {
 
 // ------------------------------------------------------- D5 PageDown
 
-/// The heading of the catalogues on their page, and a card that starts below
-/// the fold of a 600-pixel window. Text outside the viewport is not painted,
-/// so the card is only found once the page has scrolled.
+/// The heading of the catalogues on their page.
 const DAT_PAGE_INTRO: &str = "Your catalogues";
-const DAT_PAGE_BELOW_FOLD: &str = "Catalogues on this computer";
 
 /// A long page outside Check (DATs & Verification, the smoke's D5 page) pages
 /// with PageDown and PageUp, even while a button has keyboard focus.
@@ -227,30 +224,21 @@ fn page_down_and_page_up_scroll_ordinary_pages() {
     frame(&context, &mut app, size);
     let start = frame(&context, &mut app, size);
     let before = top_of(&start, DAT_PAGE_INTRO).expect("DAT page content");
-    assert_eq!(
-        top_of(&start, DAT_PAGE_BELOW_FOLD),
-        None,
-        "starts below the fold"
-    );
-    // The inventory card now sits below the whole catalogue page, so it takes
-    // several PageDowns to reach it.
-    let mut presses = 0;
-    let mut paged = frame(&context, &mut app, size);
-    while top_of(&paged, DAT_PAGE_BELOW_FOLD).is_none() && presses < 40 {
-        input(&context, &mut app, size, vec![key(egui::Key::PageDown)]);
-        paged = frame(&context, &mut app, size);
-        presses += 1;
-    }
+    // Text outside the window is not painted, so what is only there after the
+    // key was below the fold.
+    let at_first = text(&start);
+    input(&context, &mut app, size, vec![key(egui::Key::PageDown)]);
+    let paged = frame(&context, &mut app, size);
     assert_ne!(
         top_of(&paged, DAT_PAGE_INTRO),
         Some(before),
         "PageDown scrolled"
     );
-    assert!(
-        top_of(&paged, DAT_PAGE_BELOW_FOLD).is_some(),
-        "PageDown revealed content below the fold"
-    );
-    for _ in 0..presses + 2 {
+    let revealed = text(&paged)
+        .into_iter()
+        .find(|one| !at_first.contains(one))
+        .expect("PageDown revealed content below the fold");
+    for _ in 0..3 {
         input(&context, &mut app, size, vec![key(egui::Key::PageUp)]);
     }
     let back = frame(&context, &mut app, size);
@@ -259,16 +247,14 @@ fn page_down_and_page_up_scroll_ordinary_pages() {
         Some(before),
         "PageUp returned"
     );
-    assert_eq!(top_of(&back, DAT_PAGE_BELOW_FOLD), None);
+    assert_eq!(top_of(&back, &revealed), None);
     // Button focus (keyboard users) must not disable paging.
     input(&context, &mut app, size, vec![key(egui::Key::Tab)]);
     assert!(!context.text_edit_focused());
-    for _ in 0..presses {
-        input(&context, &mut app, size, vec![key(egui::Key::PageDown)]);
-    }
+    input(&context, &mut app, size, vec![key(egui::Key::PageDown)]);
     let focused_paged = frame(&context, &mut app, size);
     assert_ne!(top_of(&focused_paged, DAT_PAGE_INTRO), Some(before));
-    assert!(top_of(&focused_paged, DAT_PAGE_BELOW_FOLD).is_some());
+    assert!(top_of(&focused_paged, &revealed).is_some());
 }
 
 /// The technical parts of the catalogue page are behind the entry at its end,
@@ -319,10 +305,9 @@ fn page_keys_are_left_to_a_focused_text_field() {
     assert!(context.text_edit_focused(), "the header search is focused");
     input(&context, &mut app, size, vec![key(egui::Key::PageDown)]);
     let after = frame(&context, &mut app, size);
-    assert_eq!(top_of(&after, DAT_PAGE_INTRO), Some(before));
     assert_eq!(
-        top_of(&after, DAT_PAGE_BELOW_FOLD),
-        None,
+        top_of(&after, DAT_PAGE_INTRO),
+        Some(before),
         "the page did not scroll"
     );
 }
@@ -614,7 +599,7 @@ fn a_press_with_an_older_count_sets_exactly_the_lists_it_names() {
         all.map(|one| one.id).collect::<Vec<_>>()
     };
     assert_eq!(with_system(), ["3"]);
-    app.auto_identify.count_is_old_for_test(false);
+    count_gets_old(&context, &mut app);
     press(&context, &mut app, "Use all 3");
     let output = settled(&context, &mut app);
     let used = "3 catalogues are now used for the system named in them.";
@@ -635,19 +620,30 @@ fn an_older_count_is_marked_and_its_button_stays() {
     let context = egui::Context::default();
     let lists = [("Nintendo - Game Boy (Private)", ""); 3];
     let (_folder, mut app) = dat_page(&context, &lists, &["Game Boy"]);
-    draw_until(&context, &mut app, "the count", |app| {
+    let output = count_gets_old(&context, &mut app);
+    assert!(seen(&output, "Use all 3").is_some(), "{:#?}", text(&output));
+}
+
+/// The library is loaded again after the count of three catalogues: from then
+/// on the page says that the number is an older one, and not before.
+fn count_gets_old(context: &egui::Context, app: &mut App) -> egui::FullOutput {
+    draw_until(context, app, "the count", |app| {
         let shown = app.native_workflows.as_ref().unwrap();
         shown.lists_without_system().is_some()
     });
-    app.auto_identify.count_is_old_for_test(false);
-    let output = settled(&context, &mut app);
-    let page = text(&output);
-    let marked = |one: &String| {
-        one.contains("3 catalogues for games")
-            && (one.contains("(updating\u{2026})") || one.contains("(last known)"))
+    let marked = |output: &egui::FullOutput| {
+        let page = text(output);
+        let mut count = page
+            .iter()
+            .filter(|one| one.contains("3 catalogues for games"));
+        let count = count.next().unwrap_or_else(|| panic!("{page:#?}"));
+        count.contains("(updating\u{2026})") || count.contains("(last known)")
     };
-    assert!(page.iter().any(marked), "{page:#?}");
-    assert!(seen(&output, "Use all 3").is_some(), "{page:#?}");
+    assert!(!marked(&settled(context, app)));
+    app.auto_identify.count_is_old_for_test(false);
+    let output = settled(context, app);
+    assert!(marked(&output), "{:#?}", text(&output));
+    output
 }
 
 /// Far down in a long list: what became of a choice, and Undo, are where the

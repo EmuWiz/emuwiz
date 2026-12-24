@@ -48,10 +48,10 @@ pub fn answered_before(
 
     // Only this system's lists are read, never all of them.
     let here = |system: &crate::dat::catalogue_selection::EvidenceValue<String>| {
+        // The rule the check itself finds a system's lists by.
         system
             .confirmed()
-            .and_then(|name| crate::canonical_platform_for_alias(name))
-            == Some(platform)
+            .is_some_and(|name| crate::dat::catalogue_selection::platform_matches(name, platform))
     };
     let wanted: std::collections::HashSet<String> = list_installed_catalogues(inputs)
         .iter()

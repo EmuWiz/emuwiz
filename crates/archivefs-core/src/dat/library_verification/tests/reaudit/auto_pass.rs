@@ -1280,16 +1280,20 @@ fn a_game_in_no_list_is_answered_until_its_file_or_a_list_changes() {
     let f = world();
     f.add(14, "other.gb", Some(b"in neither list"), Some("Game Boy"));
     f.sized();
-    let registry = f.registry();
-    let answered = |id: i64| {
+    let answered_with = |registry: &DatSourceRegistry, id: i64| {
         let database = Database::open_read_only(&f.db).unwrap();
         let games = database.load_archives().unwrap();
         let game = games.iter().find(|game| game.id == id).unwrap();
-        crate::dat::reaudit::answered_before(&database, inputs_for(&registry, &f), game).unwrap()
+        crate::dat::reaudit::answered_before(&database, inputs_for(registry, &f), game).unwrap()
     };
-    assert_eq!((answered(11), answered(14)), (None, None), "never checked");
+    let before = f.registry();
+    let unasked = (answered_with(&before, 11), answered_with(&before, 14));
+    assert_eq!(unasked, (None, None), "never checked");
 
     let report = pass(&f, limits(100, 2));
+    // The pass wrote the Game Boy lists anew: this is how they are now.
+    let mut registry = f.registry();
+    let answered = |id: i64| answered_with(&registry, id);
     let one = answered(11).expect("the only list does not have it");
     assert_eq!((one.lists, one.undecided), (1, None));
     assert_eq!(one.only_list.as_deref(), Some("Synthetic TOSEC"));
@@ -1308,6 +1312,13 @@ fn a_game_in_no_list_is_answered_until_its_file_or_a_list_changes() {
     std::fs::write(&list, text.replace("gb-two", "gb-two, newer")).unwrap();
     assert_eq!(answered(14), None, "a list changed");
     assert!(answered(11).is_some());
+    // Nor is the old answer one of the new list once that has been read.
+    let mut newer = registry.remove("gb-two").unwrap();
+    super::first_matching::validated(&mut newer);
+    registry.add(newer).unwrap();
+    assert_eq!(answered_with(&registry, 14), None, "a newer list");
+    assert!(answered_with(&registry, 11).is_some());
+    let answered = |id: i64| answered_with(&registry, id);
 
     std::thread::sleep(std::time::Duration::from_millis(1_100));
     std::fs::write(f.root.join("unknown.tap"), b"another content").unwrap();

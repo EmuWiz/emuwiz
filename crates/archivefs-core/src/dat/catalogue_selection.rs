@@ -1586,7 +1586,7 @@ pub fn catalogues_needing_validation(
 /// an alias or a registry display name: a summary carries the display name,
 /// which is not always an alias (`PC Engine / TurboGrafx-16`). Equivalent ids
 /// agree, by the same rule the verification itself uses.
-fn platform_matches(a: &str, b: &str) -> bool {
+pub(crate) fn platform_matches(a: &str, b: &str) -> bool {
     if a.eq_ignore_ascii_case(b) {
         return true;
     }

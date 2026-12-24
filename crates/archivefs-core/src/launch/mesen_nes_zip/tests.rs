@@ -523,19 +523,22 @@ fn a_saved_software_list_match_is_read_from_the_library_as_verified() {
         crate::Database::open_or_create(&game.database_path)
             .unwrap()
             .persist_library_dat_identity(id, identity)
-            .unwrap();
+            .unwrap()
     };
+    let updated = crate::database::LibraryDatIdentityPersistOutcome::Updated;
     assert!(evidence().library_verified, "by an ordinary catalogue");
     let mut saved = game.persisted_identity().unwrap().unwrap();
     saved.source.ecosystem = Some(DatEcosystem::MAMESoftwareList);
-    save(&saved);
+    // Such a list says nothing of its system: the person chose it.
+    saved.source.configured_platform = Some(crate::verified_game_fixture::PLATFORM.into());
+    assert_eq!(save(&saved), updated);
     let found = evidence();
     assert!(found.library_verified, "by a software list only");
     assert!(found.headered_catalogue.is_none());
     // A check without its proof verifies nothing.
     saved.audit_file = None;
     saved.source.catalogue_sha256 = None;
-    save(&saved);
+    assert_eq!(save(&saved), updated);
     assert!(!evidence().library_verified);
 }
 

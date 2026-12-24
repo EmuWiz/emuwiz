@@ -1536,7 +1536,7 @@ mod first_matching {
     const GB_DAT: &str = "<datafile><header><name>Nintendo - Game Boy</name><description>Nintendo - Game Boy</description><version>1</version><author>No-Intro</author><homepage>No-Intro</homepage><url>https://www.no-intro.org</url></header><game name=\"X\"><rom name=\"x.gb\" size=\"1\" sha1=\"0000000000000000000000000000000000000001\"/></game></datafile>";
 
     /// Checked as the DAT page does: single-catalogue use needs it.
-    fn validated(entry: &mut DatSourceEntry) {
+    pub(super) fn validated(entry: &mut DatSourceEntry) {
         let (report, _) =
             crate::dat::sources::validation::validate_dat_source(entry, DatLimits::default());
         entry.health = report.to_health(&entry.path, entry.kind);
@@ -1801,9 +1801,26 @@ mod first_matching {
         let mut other =
             DatSourceEntry::new("other".into(), "Other".into(), path, DatSourceKind::File);
         validated(&mut other);
+        // Without a system it is no list for these games either.
+        let mut without = undone.clone();
+        without.add(other.clone()).unwrap();
+        assert_eq!(recheck(&without).games(), 0);
+        assert_eq!(plan_with(&f.db, inputs_for(&without, &f)).plan.games(), 0);
+
+        // EmuWiz sets it by itself from the list's own header, once the list
+        // is added and checked; the list nobody can tell stays without one.
         undone.add(other).unwrap();
+        let config = f.dir.path().join("dat_sources.toml");
+        crate::dat::sources::save_dat_sources_config_to(&config, &undone.to_config()).unwrap();
+        let set =
+            crate::dat::sources::recognition::apply_automatic_matches(&config, &|| true).unwrap();
+        let undone = set.expect("the header names the system").registry;
+        let system = |id: &str| undone.get(id).unwrap().platform.clone();
+        assert_eq!(system("friend"), None);
+        assert_eq!(system("other").as_deref(), Some("ZX Spectrum"));
         assert_eq!(recheck(&undone).games(), 0);
-        assert_eq!(plan_with(&f.db, inputs_for(&undone, &f)).plan.games(), 2);
+        let planned = plan_with(&f.db, inputs_for(&undone, &f));
+        assert_eq!(planned.plan.games(), 2, "{planned:#?}");
         let report = read_all(&f, inputs_for(&undone, &f));
         assert_eq!(report.verified, 2, "{report:#?}");
     }
@@ -2479,7 +2496,8 @@ mod first_matching {
                     );
                     for (game, content) in games {
                         // A packed one is listed as it is.
-                        let kind = if game.ends_with(".rar") { "" } else { ".tap" };
+                        let packed = [".rar", ".7z", ".zip"].iter().any(|k| game.ends_with(k));
+                        let kind = if packed { "" } else { ".tap" };
                         xml.push_str(&format!(
                             "<game name=\"{game}\"><rom name=\"{game}{kind}\" size=\"{}\" sha1=\"{}\"/></game>",
                             content.len(),
@@ -2964,6 +2982,69 @@ mod first_matching {
             assert!(rows_of(&c, 51).is_empty());
         }
 
+        /// A .rar whose files were all read has its answer from them: the
+        /// file itself is not read once more to find out what went wrong.
+        #[test]
+        fn a_rar_that_was_read_is_not_asked_why_it_was_not() {
+            use crate::dat::archive::{
+                ArchiveMemberEvidence, ArchiveMemberHashes, ArchiveMemberStatus,
+                ArchivePassCompletion, ArchivePassOutcome,
+            };
+            use crate::dat::sources::archive_reads::{PRETEND, READ_THROUGH};
+            let c = c64_with_rar();
+            c.f.add(61, "read.rar", Some(b"a stand-in"), Some(C64));
+            c.f.add(62, "damaged.rar", Some(b"a stand-in too"), Some(C64));
+            PRETEND.with_borrow_mut(|pretend| {
+                *pretend = Some(Box::new(|path| {
+                    let whole = match path.file_name()?.to_str()? {
+                        "read.rar" => true,
+                        "damaged.rar" => false,
+                        _ => return None,
+                    };
+                    let content = tape("Arcade Only");
+                    let member = ArchiveMemberEvidence {
+                        archive_path: path.to_path_buf(),
+                        member_name_raw: b"game.tap".to_vec(),
+                        member_name_display: "game.tap".into(),
+                        index: 0,
+                        logical_size: content.len() as u64,
+                        is_nested_archive: false,
+                        status: if whole {
+                            ArchiveMemberStatus::HashComplete
+                        } else {
+                            ArchiveMemberStatus::Corrupt {
+                                detail: "checksum".into(),
+                            }
+                        },
+                        hashes: whole.then(|| ArchiveMemberHashes {
+                            crc32: String::new(),
+                            md5: String::new(),
+                            sha1: sha1(&content),
+                            sha256: String::new(),
+                        }),
+                    };
+                    Some(Ok(ArchivePassOutcome {
+                        members: vec![member],
+                        total_members: 1,
+                        completion: ArchivePassCompletion::Complete,
+                    }))
+                }));
+            });
+            let read_through = |id: i64| {
+                let mut plan = c.plan();
+                only(&mut plan, &[id]);
+                assert_eq!(plan.plan.games(), 1);
+                let before = READ_THROUGH.with(std::cell::Cell::get);
+                let report = c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+                let asked = READ_THROUGH.with(std::cell::Cell::get) - before;
+                (report.verified, asked)
+            };
+            let (read, damaged) = (read_through(61), read_through(62));
+            PRETEND.with_borrow_mut(|pretend| *pretend = None);
+            assert_eq!(read, (1, 0), "answered by what is in it");
+            assert_eq!(damaged, (0, 1), "asked once for four lists");
+        }
+
         #[test]
         fn the_third_timeout_of_the_same_file_waits_a_week() {
             use crate::dat::reaudit::{PriorAttempt, prior_attempt};
@@ -3004,6 +3085,46 @@ mod first_matching {
             only(&mut plan, &[51]);
             c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
             assert!(note_of(&c, 51).unwrap().reason.ends_with("took too long"));
+        }
+
+        /// Lists with packed entries compare a ZIP or 7z as it is too, and do
+        /// not have it. That says nothing about what is in it: when that took
+        /// too long, it is noted and waits like any other.
+        #[test]
+        fn a_zip_or_7z_compared_as_a_whole_is_still_one_that_took_too_long() {
+            use crate::dat::reaudit::{PriorAttempt, prior_attempt};
+            let mut c = c64();
+            for (_, _, games) in &mut c.dats[..4] {
+                for name in ["Packed.zip", "Packed.7z"] {
+                    games.push((name.into(), b"a listed archive".to_vec()));
+                }
+            }
+            c.write();
+            let packed =
+                |file: &str| crate::synthetic_media::stored_zip(&[(file, tape(file).as_slice())]);
+            c.f.add(51, "slow.zip", Some(&packed("one.tap")), Some(C64));
+            c.f.add(52, "slow.7z", Some(&packed("two.tap")), Some(C64));
+            let _slow = SlowArchives::begin();
+            for time in 1..=3 {
+                let mut plan = c.plan();
+                only(&mut plan, &[51, 52]);
+                assert_eq!(plan.plan.games(), 2, "time {time}");
+                let report = c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+                assert_eq!((report.verified, report.no_match), (0, 0), "time {time}");
+            }
+            let now = crate::retroachievements::now_unix_seconds();
+            for id in [51, 52] {
+                let note = note_of(&c, id).unwrap();
+                assert!(note.reason.ends_with("(tried 3 times)"), "{note:?}");
+                let digest = note.catalogue_sha256.as_deref();
+                let after =
+                    |hours: i64| prior_attempt(&note, digest, &note.path, now + hours * 3600);
+                assert_eq!(after(6 * 24), Some(PriorAttempt::RetryLater));
+                assert_eq!(after(7 * 24 + 1), Some(PriorAttempt::RetryDue));
+                assert!(rows_of(&c, id).is_empty());
+            }
+            let not_listed = c.not_listed_rows();
+            assert!(not_listed.iter().all(|row| ![51, 52].contains(&row.0)));
         }
 
         /// Reads slow.rar, which is noted while it is read; what is noted then

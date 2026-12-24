@@ -1226,22 +1226,35 @@ impl VerificationPreview {
             .collect();
         let unhashed: BTreeSet<_> = outcome.unhashed.iter().map(|f| f.path.as_str()).collect();
         // Only a game that would get "no usable evidence" is asked for: any
-        // other verdict came from what was read.
-        let without_verdict: BTreeSet<&Path> = outcome
+        // other verdict came from what was read. A .rar has no verdict of its
+        // own here, only what is in it has: every file, or something was not
+        // read.
+        let with_verdict: BTreeSet<&Path> = outcome
             .report
             .entries
             .iter()
-            .filter(|e| {
-                matches!(e.verdict, super::audit::AuditVerdict::NoUsableEvidence)
-                    && !unhashed.contains(e.local_path.as_str())
-                    && self.scope.eligible.contains_key(Path::new(&e.local_path))
-            })
+            .filter(|e| !matches!(e.verdict, super::audit::AuditVerdict::NoUsableEvidence))
             .map(|e| Path::new(&e.local_path))
+            .chain(
+                outcome
+                    .archives
+                    .iter()
+                    .filter(|a| a.completion == super::archive::ArchivePassCompletion::Complete)
+                    .filter(|a| {
+                        !a.members.is_empty() && a.members.iter().all(|m| m.verdict.is_some())
+                    })
+                    .map(|a| a.archive_path.as_path()),
+            )
             .collect();
         let read_failed: BTreeMap<PathBuf, &'static str> = outcome
             .archives
             .iter()
-            .filter(|archive| without_verdict.contains(archive.archive_path.as_path()))
+            .filter(|archive| {
+                let path = archive.archive_path.as_path();
+                self.scope.eligible.contains_key(path)
+                    && !with_verdict.contains(path)
+                    && !path.to_str().is_some_and(|path| unhashed.contains(path))
+            })
             .filter_map(|archive| {
                 Some((archive.archive_path.clone(), read_failed(archive, cancel)?))
             })

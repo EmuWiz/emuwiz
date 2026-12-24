@@ -170,8 +170,13 @@ fn a_software_list_beside_a_naming_catalogue_changes_no_evidence() {
     saved.source.source_id = "zx-list".into();
     saved.source.ecosystem = Some(crate::dat::model::DatEcosystem::MAMESoftwareList);
     saved.source.catalogue_sha256 = Some(hex_sha256(dat.as_bytes()));
+    // Such a list says nothing of its system: the person chose it.
+    saved.source.configured_platform = Some("ZX Spectrum".into());
     saved.canonical.canonical_dat_name = Some("fixt".into());
-    db.persist_library_dat_identity(id, &saved).unwrap();
+    assert_eq!(
+        db.persist_library_dat_identity(id, &saved).unwrap(),
+        crate::database::LibraryDatIdentityPersistOutcome::Inserted
+    );
     db.close().unwrap();
     assert_eq!(w.load().unwrap().claims, alone.claims);
 

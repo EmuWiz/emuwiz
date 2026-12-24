@@ -839,6 +839,8 @@ impl State {
     #[cfg(test)]
     pub(super) fn count_is_old_for_test(&mut self, other_catalogues: bool) {
         self.counted_for_test = false;
+        // The page may have opened its list after the count was set.
+        self.lists_counted = Some((self.lists_changed, self.library_loaded));
         self.lists_changed += u64::from(other_catalogues);
         self.library_loaded += 1;
     }

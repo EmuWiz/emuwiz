@@ -2460,6 +2460,68 @@ mod tests {
         assert!(needs_review(&state.rows[0]) && !needs_review(&state.rows[1]));
     }
 
+    /// A verified 7z whose title alone can change, beside a ZIP that is ready:
+    /// it is offered its title and is nothing to look at, before the title is
+    /// chosen and after.
+    #[test]
+    fn a_verified_7z_beside_a_ready_zip_asks_for_no_attention() {
+        // A ZIP without files.
+        let zip = format!("PK\x05\x06{}", "\0".repeat(18));
+        let (f, games) = fixture_with(
+            &[("", "kept.7z"), ("", "ready.zip")],
+            &[("ready.zip", zip.as_str())],
+        );
+        let named = |stem: &str| CandidateName {
+            stem: stem.into(),
+            label: "catalogue No-Intro".into(),
+            status: CandidateStatus::Applicable,
+            audited: None,
+            disc_tracks: Vec::new(),
+        };
+        for chosen in [false, true] {
+            let mut state = state_for(&f);
+            state.kind = RuleKind::Catalogue;
+            let zip = NameSource::Candidate(named("Ready Game"));
+            state.overrides.insert(games[1].path.clone(), zip);
+            if chosen {
+                let title = NameSource::Candidate(named("Kept Game"));
+                state.overrides.insert(games[0].path.clone(), title);
+            }
+            state.start_preview(games.clone());
+            wait(&mut state);
+            let row = state
+                .rows
+                .iter_mut()
+                .find(|row| row.source == games[0].path);
+            let row = row.unwrap();
+            // As the catalogue check leaves it: one name proved for the file.
+            row.candidates = vec![named("Kept Game")];
+            row.agreed = Some(named("Kept Game"));
+            if !chosen {
+                row.preview = Err(archivefs_core::SOFTWARE_LIST_NAMES_NO_FILE.into());
+                titles::hold_back_file_rename(row);
+            }
+            assert_eq!(state.ready_count(), 1, "{:?}", state.rows);
+            let ctx = egui::Context::default();
+            card_frame(&ctx, &mut state, Vec::new());
+            let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+            let shown = |what: &str| text_rect(&output, what).is_some();
+            assert!(shown("Use \"Kept Game\""), "{chosen}");
+            assert!(shown("Title only, the file keeps its name"), "{chosen}");
+            assert!(shown("Needs review (0)"), "{chosen}");
+            assert!(shown("Keeps its name (1)"), "{chosen}");
+            // The filter and the row's own chip.
+            assert_eq!(all_text_rects(&output, "Keeps its name").len(), 2);
+            // The filter and the suggestions beside the list, and no chip.
+            assert_eq!(all_text_rects(&output, "Needs review").len(), 2);
+            assert!(!state.rows.iter().any(needs_review));
+            assert!(shown(
+                "I have new names for 1 game. Check them, then rename."
+            ));
+            assert!(!shown("your attention"), "{chosen}");
+        }
+    }
+
     /// A system is written as people know it, never as it is stored.
     #[test]
     fn the_system_is_named_as_people_know_it() {

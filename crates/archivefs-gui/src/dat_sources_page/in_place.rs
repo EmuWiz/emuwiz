@@ -65,10 +65,11 @@ pub(crate) fn keep_page_long(ui: &mut egui::Ui) {
     let Some((_, room)) = noted.filter(|(noted, _)| *noted == pass) else {
         return;
     };
-    let window = ui.clip_rect();
-    let missing = window.bottom() + room - ui.min_rect().bottom();
-    if ui.max_rect().top() < window.top() && missing > 0.0 {
-        ui.add_space(missing);
+    // What is drawn may go a little beyond the window. Counted with that, the
+    // page would grow in every picture and scroll on without end.
+    let window = ui.clip_rect().shrink(ui.visuals().clip_rect_margin);
+    if ui.max_rect().top() < window.top() {
+        ui.expand_to_include_y(window.bottom() + room);
     }
 }
 
@@ -131,6 +132,16 @@ impl InPlace {
             );
             ui.ctx().request_repaint();
             self.moved_down = (place - before).max(0.0);
+            // In this picture it is still where it went, perhaps with nothing
+            // under the pointer; it is held all the same.
+            self.now = Some((name.to_string(), place));
+            self.aim = if still_held {
+                Aim::Pressed
+            } else if self.by_keys {
+                Aim::Marked
+            } else {
+                Aim::Pointer
+            };
         }
         let answer = draw(ui);
         let end = egui::pos2(ui.max_rect().right(), ui.cursor().min.y);
@@ -200,7 +211,9 @@ mod tests {
             let _ = self.context.run(input, |context| {
                 egui::CentralPanel::default().show(context, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+                    // As the page's own, see `show_page_scroll`.
+                    let area = egui::ScrollArea::vertical().animated(false);
+                    area.show(ui, |ui| {
                         rows.clear();
                         note_page_top(ui);
                         ui.set_min_width(300.0);
@@ -288,6 +301,45 @@ mod tests {
         assert!((page.rows[aimed].bottom() - 300.0).abs() < 12.0);
     }
 
+    /// Pressed, the row goes further down than the page is long and leaves the
+    /// pointer: the page follows it all the same.
+    #[test]
+    fn a_pressed_row_that_comes_back_further_down_is_followed() {
+        let pointer = Pos2::new(100.0, 150.0);
+        let mut page = Page::new();
+        page.settle(0.0);
+        page.scroll_down(100_000.0, pointer);
+        let aimed = page.row_at(pointer.y);
+        let at = page.rows[aimed].top();
+        page.count = aimed + 1;
+        page.settle(0.0);
+        let button = |pressed| Event::PointerButton {
+            pos: pointer,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        page.draw(0.0, vec![button(true)]);
+        page.draw(0.0, vec![button(false)]);
+        page.settle(240.0);
+        assert!((page.rows[aimed].top() - at).abs() < 1.0);
+    }
+
+    /// The wheel goes to the end of the page and no further, also with a row
+    /// under the pointer.
+    #[test]
+    fn the_wheel_ends_where_the_page_does() {
+        let pointer = Pos2::new(100.0, 150.0);
+        let mut page = Page::new();
+        page.settle(0.0);
+        let mut ends = Vec::new();
+        for _ in 0..3 {
+            page.scroll_down(100_000.0, pointer);
+            ends.push(page.rows.last().unwrap().bottom());
+        }
+        assert!(ends.iter().all(|end| (end - 292.0).abs() < 1.0), "{ends:?}");
+    }
+
     #[test]
     fn with_keys_or_a_controller_the_marked_row_stays_not_the_one_under_the_pointer() {
         let pointer = Pos2::new(100.0, 40.0);
@@ -322,7 +374,8 @@ mod tests {
             assert!((page.rows[marked].top() - at).abs() < 1.0, "{above}");
         }
         // The pointer is used again: from now on it decides.
-        page.draw(0.0, vec![Event::PointerMoved(pointer)]);
+        let moved = pointer + vec2(5.0, 0.0);
+        page.draw(0.0, vec![Event::PointerMoved(moved)]);
         assert!(!page.held.by_keys);
     }
 }
