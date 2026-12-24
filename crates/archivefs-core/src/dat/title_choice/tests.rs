@@ -296,3 +296,21 @@ fn a_known_bad_dump_has_one_word_and_one_sentence_and_only_for_that_state() {
     ));
     assert!(!is_known_bad_dump("sizes differ"));
 }
+
+#[test]
+fn a_disc_where_only_part_matched_has_its_own_phrase_and_is_not_a_bad_dump() {
+    for detail in [
+        crate::dat::chd_track_audit::FIRST_TRACK_ONLY,
+        crate::dat::chd_track_audit::TRACK_BAD_DUMP,
+    ] {
+        assert!(is_part_of_disc(detail), "{detail}");
+        assert!(!is_known_bad_dump(detail), "{detail}");
+        let identity = conflicting(detail);
+        assert_eq!(
+            no_choice_sentence(&identity).as_deref(),
+            Some(PART_OF_DISC_SENTENCE)
+        );
+    }
+    assert_eq!(PART_OF_DISC, "Only part of the disc matched");
+    assert!(!is_part_of_disc("sizes differ"));
+}

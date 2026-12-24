@@ -498,6 +498,15 @@ pub(super) fn identity_wording(
                     archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE,
                 )
             }
+            ReviewState::Conflict { detail }
+                if archivefs_core::dat::title_choice::is_part_of_disc(detail) =>
+            {
+                wording(
+                    Confidence::Ambiguous,
+                    archivefs_core::dat::title_choice::PART_OF_DISC,
+                    archivefs_core::dat::title_choice::PART_OF_DISC_SENTENCE,
+                )
+            }
             ReviewState::Conflict { .. } => wording(
                 Confidence::Ambiguous,
                 "Evidence disagrees",

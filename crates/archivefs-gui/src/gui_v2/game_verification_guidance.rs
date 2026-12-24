@@ -659,6 +659,11 @@ pub(super) fn explain(
             archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE,
             Action::Review,
         ),
+        Some(LibraryDatState::PartOfDisc) => guidance(
+            archivefs_core::dat::title_choice::PART_OF_DISC,
+            archivefs_core::dat::title_choice::PART_OF_DISC_SENTENCE,
+            Action::Review,
+        ),
         Some(
             LibraryDatState::Verified | LibraryDatState::Probable | LibraryDatState::Ambiguous,
         ) => guidance(

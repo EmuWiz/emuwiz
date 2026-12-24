@@ -5051,6 +5051,17 @@ fn enrichment_source(
     }
 }
 
+/// How a saved disagreement is named in the library: by what it really is.
+pub(crate) fn disagreement_state(detail: &str) -> LibraryDatState {
+    if crate::dat::title_choice::is_known_bad_dump(detail) {
+        LibraryDatState::KnownBadDump
+    } else if crate::dat::title_choice::is_part_of_disc(detail) {
+        LibraryDatState::PartOfDisc
+    } else {
+        LibraryDatState::Ambiguous
+    }
+}
+
 /// What a title choice was read from (see `Database::read_for_title_choice`).
 #[derive(Debug, Clone)]
 pub(crate) struct TitleChoiceRead {
@@ -5390,6 +5401,9 @@ pub enum LibraryDatState {
     /// [`crate::dat::title_choice::KNOWN_BAD_DUMP`]). Never verified; counted
     /// like an unsettled result wherever that matters.
     KnownBadDump,
+    /// A disc where only part of what the catalogue lists matched (see
+    /// [`crate::dat::title_choice::PART_OF_DISC`]). Never verified.
+    PartOfDisc,
     NoMatch,
 }
 
@@ -5400,6 +5414,7 @@ impl LibraryDatState {
     pub fn short_label(self) -> Option<&'static str> {
         match self {
             Self::KnownBadDump => Some(crate::dat::title_choice::KNOWN_BAD_DUMP),
+            Self::PartOfDisc => Some(crate::dat::title_choice::PART_OF_DISC),
             _ => None,
         }
     }
@@ -9829,18 +9844,15 @@ impl Database {
                 "probable" => LibraryDatState::Probable,
                 "ambiguous_multiple_candidates" => LibraryDatState::Ambiguous,
                 "conflicting" => {
-                    let bad_dump = library_dat_identity_for_item_conn(&self.connection, archive_id, &source)?
-                        .is_some_and(|saved| {
-                            matches!(
-                                &saved.verification_state,
-                                crate::dat::library_identity_summary::DatVerificationState::Conflicting { detail }
-                                    if crate::dat::title_choice::is_known_bad_dump(detail)
-                            )
-                        });
-                    if bad_dump {
-                        LibraryDatState::KnownBadDump
-                    } else {
-                        LibraryDatState::Ambiguous
+                    match library_dat_identity_for_item_conn(&self.connection, archive_id, &source)?
+                        .map(|saved| saved.verification_state)
+                    {
+                        Some(
+                            crate::dat::library_identity_summary::DatVerificationState::Conflicting {
+                                detail,
+                            },
+                        ) => disagreement_state(&detail),
+                        _ => LibraryDatState::Ambiguous,
                     }
                 }
                 // `no_usable_evidence` had no hash to compare: not a "no match".
@@ -26375,6 +26387,7 @@ echo "$out"
             let (_root, mut database) = open("known-bad-dump-state");
             let bad = seed_archive(&database, "Bad.gba");
             let other = seed_archive(&database, "Other.gba");
+            let disc = seed_archive(&database, "Disc.chd");
             for (id, detail) in [
                 (
                     bad,
@@ -26384,6 +26397,10 @@ echo "$out"
                     ),
                 ),
                 (other, "sizes differ".to_string()),
+                (
+                    disc,
+                    crate::dat::chd_track_audit::FIRST_TRACK_ONLY.to_string(),
+                ),
             ] {
                 let mut row = verified(
                     "no-intro-gba",
@@ -26399,6 +26416,11 @@ echo "$out"
             let states = database.library_dat_states().unwrap();
             assert_eq!(states.get(&bad), Some(&LibraryDatState::KnownBadDump));
             assert_eq!(states.get(&other), Some(&LibraryDatState::Ambiguous));
+            assert_eq!(states.get(&disc), Some(&LibraryDatState::PartOfDisc));
+            assert_eq!(
+                LibraryDatState::PartOfDisc.short_label(),
+                Some("Only part of the disc matched")
+            );
             assert_eq!(
                 LibraryDatState::KnownBadDump.short_label(),
                 Some("Known bad dump")

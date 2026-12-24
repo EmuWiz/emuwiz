@@ -100,6 +100,9 @@ pub(super) fn identity_diagnosis(
                 Some(ReviewState::Conflict { detail }) if archivefs_core::dat::title_choice::is_known_bad_dump(detail) => {
                     archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE.into()
                 }
+                Some(ReviewState::Conflict { detail }) if archivefs_core::dat::title_choice::is_part_of_disc(detail) => {
+                    archivefs_core::dat::title_choice::PART_OF_DISC_SENTENCE.into()
+                }
                 Some(ReviewState::Conflict { .. }) => {
                     "The identity evidence disagrees with itself.".into()
                 }
@@ -123,6 +126,8 @@ pub(super) fn identity_diagnosis(
                     "Only part of this game was matched.".into()
                 } else if archivefs_core::dat::title_choice::is_known_bad_dump(detail) {
                     archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE.into()
+                } else if archivefs_core::dat::title_choice::is_part_of_disc(detail) {
+                    archivefs_core::dat::title_choice::PART_OF_DISC_SENTENCE.into()
                 } else {
                     "The identity evidence disagrees with itself.".into()
                 }
