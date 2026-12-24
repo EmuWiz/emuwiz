@@ -381,15 +381,23 @@ pub(super) fn poll_completed_sessions(app: &mut App) {
     }
 }
 
-pub(super) fn configured_roots() -> Vec<PersistentStateRoot> {
+/// Worker only. Every look at storage goes through `gate` (the check's one
+/// gate, shared with [`roots_that_answer`]): a save folder that does not
+/// answer holds up nothing, and is then named by it.
+pub(super) fn configured_roots(
+    gate: &archivefs_core::bounded_paths::PathGate,
+) -> Vec<PersistentStateRoot> {
     // GUI rendering tests must never inherit the developer's remembered
     // emulator roots. Production still uses the exact remembered/configured
     // roots below; tests supply inventory fixtures directly at the core seam.
     #[cfg(test)]
-    return Vec::new();
+    {
+        let _ = gate;
+        Vec::new()
+    }
 
     #[cfg(not(test))]
-    configured_roots_from_environment()
+    configured_roots_from_environment(gate)
 }
 
 /// The memory cards the Memory cards page finds, as roots for this page's
@@ -412,6 +420,23 @@ pub(super) fn memory_card_roots(
         );
         (roots, found.unavailable)
     }
+}
+
+/// The real path of a save folder, asked through `gate`. A folder whose
+/// storage does not answer (or that cannot be resolved) is compared as
+/// written: its mount is then set aside, so [`roots_that_answer`] names it
+/// at once as not answering (never as missing) and nothing of it is read.
+/// The next check, once it answers, resolves it again, so it is never
+/// listed as a second folder.
+pub(super) fn real_path_through(
+    gate: &archivefs_core::bounded_paths::PathGate,
+    path: &std::path::Path,
+    resolve: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf> + Send + 'static,
+) -> std::path::PathBuf {
+    let asked = path.to_path_buf();
+    gate.ask(path, move || resolve(&asked))
+        .flatten()
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// The end of a warning for a save folder whose storage did not answer.
@@ -733,7 +758,10 @@ pub(super) fn name_matches(
 }
 
 #[cfg(not(test))]
-fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
+#[cfg(not(test))]
+fn configured_roots_from_environment(
+    gate: &archivefs_core::bounded_paths::PathGate,
+) -> Vec<PersistentStateRoot> {
     // The same roots Cheat Finder's pre-cheat protection looks in.
     let mut roots = archivefs_core::save_library::pre_cheat::remembered_state_roots();
     // RetroArch's own save-state folder, as its settings say: numbered slots,
@@ -743,7 +771,9 @@ fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
         scope: archivefs_core::emulator_environment::retroarch::ProfileScope::User,
     };
     if let Ok(folder) = archivefs_core::save_library::state_origin::retroarch_state_folder(native) {
-        add_state_folder(&mut roots, folder);
+        add_state_folder_with(&mut roots, folder, &|path| {
+            real_path_through(gate, path, |path| std::fs::canonicalize(path).ok())
+        });
     }
     if let Some(card) = crate::pcsx2_page::load_saved_ps2_card_path() {
         roots.push(PersistentStateRoot::configured(
@@ -761,8 +791,20 @@ fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
 /// folder inside the discovered one), it replaces them, so states directly in
 /// it and in sibling core folders are still inventoried. A contained root of
 /// any other emulator is left alone and the new folder is not added.
+#[cfg(test)]
 pub(super) fn add_state_folder(roots: &mut Vec<PersistentStateRoot>, folder: std::path::PathBuf) {
-    let real = |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or(path.to_path_buf());
+    add_state_folder_with(roots, folder, &|path| {
+        std::fs::canonicalize(path).unwrap_or(path.to_path_buf())
+    });
+}
+
+/// [`add_state_folder`] with the real-path step given: in the check it goes
+/// through the gate ([`real_path_through`]).
+fn add_state_folder_with(
+    roots: &mut Vec<PersistentStateRoot>,
+    folder: std::path::PathBuf,
+    real: &dyn Fn(&std::path::Path) -> std::path::PathBuf,
+) {
     let new = real(&folder);
     let mut inside_new = Vec::new();
     for (index, root) in roots.iter().enumerate() {
@@ -4350,6 +4392,66 @@ mod tests {
         assert_eq!(silent.warnings.len(), 1);
         assert!(silent.warnings[0].contains(&hanging.display().to_string()));
         assert!(silent.warnings[0].ends_with(DID_NOT_ANSWER));
+    }
+
+    /// Real window 2026-12-24: a RetroArch save-state folder on storage that
+    /// stopped answering held the whole check (its real path was asked before
+    /// the gated look, 103 s until the drive came back). Asked through the
+    /// gate, the folder is compared as written, kept, and then named as not
+    /// answering at once; nothing waits.
+    #[test]
+    fn a_state_folder_that_hangs_is_kept_and_named_without_waiting() {
+        use archivefs_core::bounded_paths::PathGate;
+        use archivefs_core::repair::StorageMap;
+        let table =
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /net-hang-saves rw - nfs4 server:/x rw\n";
+        let gate = PathGate::with(
+            StorageMap::from_mountinfo(table),
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        );
+        let hanging = std::path::PathBuf::from("/net-hang-saves/states");
+        let started = std::time::Instant::now();
+        let mut roots = Vec::new();
+        add_state_folder_with(&mut roots, hanging.clone(), &|path| {
+            real_path_through(&gate, path, |_| {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                None
+            })
+        });
+        assert_eq!(
+            roots
+                .iter()
+                .map(|root| root.path.clone())
+                .collect::<Vec<_>>(),
+            [hanging.clone()],
+            "kept as written, once"
+        );
+        let (answering, silent) = roots_that_answer(roots, &gate, |_| {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        });
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the second look at that storage is not waited for"
+        );
+        assert!(answering.is_empty());
+        assert_eq!(silent.folders, [hanging]);
+        assert!(
+            silent.warnings[0].ends_with(DID_NOT_ANSWER),
+            "not answering, never missing"
+        );
+        // Storage that answers: resolved as before.
+        let local = PathGate::with(
+            StorageMap::from_mountinfo("1 1 8:1 / / rw - ext4 /dev/a rw\n"),
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(
+            real_path_through(&local, std::path::Path::new("/a/link"), |_| Some(
+                "/a/real".into()
+            )),
+            std::path::PathBuf::from("/a/real")
+        );
     }
 
     /// ORACLE: a folder that did not answer never makes its saves look gone.

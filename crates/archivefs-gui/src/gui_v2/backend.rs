@@ -2153,14 +2153,17 @@ pub(super) fn execute(
                 );
                 stage_at = now;
             };
-            roots.extend(super::saves_states::configured_roots());
+            // One gate for the whole check: a folder whose storage does not
+            // answer holds up nothing, from the first look on (real window
+            // 2026-12-24: its real path held the check 103 s).
+            let gate = archivefs_core::bounded_paths::PathGate::new();
+            roots.extend(super::saves_states::configured_roots(&gate));
             stage("emulator save folders", roots.len());
             let keys = snes9x_keys.len();
             roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
             stage("EmuWiz Snes9x folders", keys);
             // A folder on storage that hangs is named and left out; the rest
             // are read (shared stuck-reader management, one gate per check).
-            let gate = archivefs_core::bounded_paths::PathGate::new();
             let (answering, silent) = super::saves_states::roots_that_answer(
                 roots,
                 &gate,
