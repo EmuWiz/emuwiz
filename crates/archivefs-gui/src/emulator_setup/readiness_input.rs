@@ -107,6 +107,7 @@ fn ps1_zip_setup(
         roots: selection.roots,
         profile,
         firmware_evidence,
+        known_serial: None,
     })
 }
 
@@ -135,6 +136,7 @@ fn ps2_zip_setup(
         profile,
         firmware_evidence,
         expected_firmware: archivefs_core::launch::Pcsx2ExpectedFirmware::Verified,
+        known_serial: None,
     })
 }
 

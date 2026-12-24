@@ -46,6 +46,9 @@ pub(crate) struct Ps2ZipSetup {
     /// What the card said about the BIOS when Play was pressed: the same
     /// answer an ordinary PS2 Play carries.
     pub(crate) expected_firmware: archivefs_core::launch::Pcsx2ExpectedFirmware,
+    /// The serial the library knows for this game, if any: the unpacked disc
+    /// must be that game.
+    pub(crate) known_serial: Option<String>,
 }
 
 impl DiscZipRoots {
@@ -56,6 +59,16 @@ impl DiscZipRoots {
     ) -> Self {
         if let Self::Ps2(setup) = &mut self {
             setup.expected_firmware = firmware;
+        }
+        self
+    }
+
+    /// Sets the serial the library knows for the game (PlayStation only).
+    pub(crate) fn with_known_serial(mut self, serial: Option<String>) -> Self {
+        match &mut self {
+            Self::Ps1(setup) => setup.known_serial = serial,
+            Self::Ps2(setup) => setup.known_serial = serial,
+            _ => {}
         }
         self
     }
@@ -101,6 +114,8 @@ pub(crate) struct Ps1ZipSetup {
     pub(crate) profile: archivefs_core::patch_manager::DuckStationProfile,
     pub(crate) firmware_evidence:
         Vec<archivefs_core::dat::firmware_evidence::FirmwareIdentityRecord>,
+    /// The serial the library knows for this game, if any.
+    pub(crate) known_serial: Option<String>,
 }
 
 /// The saved xemu choices as they were when Play was pressed. A ZIP's game is
@@ -303,6 +318,7 @@ impl DiscZipRequest {
                 &setup.roots,
                 &setup.firmware_evidence,
                 setup.expected_firmware,
+                setup.known_serial.as_deref(),
                 &|request| {
                     super::library_cheats::has_ps2_cheats_on(request)
                         .then(|| PS2_CHEATS_FROM_ZIP.to_string())
@@ -324,7 +340,9 @@ impl DiscZipRequest {
             &folder,
             set.copy_bytes(),
             archivefs_core::zip_disc_set::FLOOR_AFTER_UNPACKING_BYTES,
-            settings.keep_folder.as_deref(),
+            // A PlayStation disc set is never kept: its refusal must not
+            // point at the Keep setting.
+            None,
         )?;
         let progress = &self.progress;
         progress.total.store(set.copy_bytes(), Ordering::Relaxed);
@@ -347,6 +365,7 @@ impl DiscZipRequest {
             &setup.profile,
             &setup.roots,
             &setup.firmware_evidence,
+            setup.known_serial.as_deref(),
         )
         .map(StandaloneProcess::DuckStation)
     }

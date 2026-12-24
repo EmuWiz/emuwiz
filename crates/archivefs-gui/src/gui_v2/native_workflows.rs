@@ -2452,6 +2452,7 @@ impl NativeWorkflows {
                 }
             }
         }
+        let roots = roots.with_known_serial(launch_readiness_page::known_zip_serial(input, ps2));
         self.app.launch_standalone.start_disc_zip(
             launch_readiness_page::disc_zip::DiscZipRequest::new(zip, roots),
         );

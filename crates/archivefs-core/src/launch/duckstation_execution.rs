@@ -759,6 +759,19 @@ pub struct LaunchedDuckStationProcess {
     staged: Option<crate::zip_cartridge_stage::StagedCartridge>,
 }
 
+impl Drop for LaunchedDuckStationProcess {
+    /// Closing EmuWiz while DuckStation still plays from an unpacked copy must
+    /// not take the disc away: the copy stays, and a later sweep removes it once
+    /// no process has it open.
+    fn drop(&mut self) {
+        if self.watched.is_running()
+            && let Some(copy) = self.staged.take()
+        {
+            std::mem::forget(copy);
+        }
+    }
+}
+
 impl LaunchedDuckStationProcess {
     /// Non-blocking: returns the exit report once the background watcher
     /// thread has observed the process exit, `None` while it is still
@@ -818,12 +831,25 @@ pub fn launch_duckstation_from_zip(
     profile: &crate::patch_manager::DuckStationProfile,
     roots: &DuckStationProfileDiscoveryRoots,
     firmware_evidence: &[FirmwareIdentityRecord],
+    known_serial: Option<&str>,
 ) -> Result<LaunchedDuckStationProcess, String> {
     let request = duckstation_zip_request(staged.path(), profile, roots)?;
+    check_known_serial(known_serial, &request.expected_ps1_serial)?;
     let mut process = preflight_and_launch_duckstation(&request, roots, firmware_evidence)
         .map_err(|error| format!("{error:?}"))?;
     process.staged = Some(staged);
     Ok(process)
+}
+
+/// A disc unpacked from a ZIP must be the game the library knows: a different
+/// serial means the ZIP has changed since it was scanned. Nothing is started.
+pub(crate) fn check_known_serial(known: Option<&str>, found: &str) -> Result<(), String> {
+    match known {
+        Some(known) if !known.eq_ignore_ascii_case(found) => Err(format!(
+            "The disc in this ZIP is not the game EmuWiz has on record for it (found {found}, expected {known}): the ZIP has changed since it was scanned. Scan the library again, then press Play. Nothing was started."
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The launch request for the disc unpacked from a ZIP. Starts nothing.

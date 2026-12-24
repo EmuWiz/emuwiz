@@ -696,6 +696,19 @@ pub struct LaunchedPcsx2Process {
     staged: Option<crate::zip_cartridge_stage::StagedCartridge>,
 }
 
+impl Drop for LaunchedPcsx2Process {
+    /// Closing EmuWiz while PCSX2 still plays from an unpacked copy must not
+    /// take the disc away: the copy stays, and a later sweep removes it once no
+    /// process has it open.
+    fn drop(&mut self) {
+        if self.watched.is_running()
+            && let Some(copy) = self.staged.take()
+        {
+            std::mem::forget(copy);
+        }
+    }
+}
+
 impl LaunchedPcsx2Process {
     /// Non-blocking: returns the exit report once the background watcher
     /// thread has observed the process exit, `None` while it is still
@@ -726,9 +739,14 @@ pub fn launch_pcsx2_from_zip(
     roots: &Pcsx2ProfileDiscoveryRoots,
     firmware_evidence: &[FirmwareIdentityRecord],
     expected_firmware: Pcsx2ExpectedFirmware,
+    known_serial: Option<&str>,
     refuse: &dyn Fn(&Pcsx2LaunchRequest) -> Option<String>,
 ) -> Result<LaunchedPcsx2Process, String> {
     let request = pcsx2_zip_request(staged.path(), profile, roots, expected_firmware)?;
+    crate::launch::duckstation_execution::check_known_serial(
+        known_serial,
+        &request.expected_ps2_serial,
+    )?;
     if let Some(reason) = refuse(&request) {
         return Err(reason);
     }

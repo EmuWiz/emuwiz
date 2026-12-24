@@ -304,3 +304,14 @@ fn a_disc_that_would_leave_too_little_free_is_not_unpacked_and_the_drive_is_name
     // The real floor is thirty gigabytes.
     assert_eq!(FLOOR_AFTER_UNPACKING_BYTES, 30_000_000_000);
 }
+
+#[test]
+fn a_disc_that_is_not_the_game_the_library_knows_is_not_started() {
+    use crate::launch::duckstation_execution::check_known_serial;
+    assert!(check_known_serial(None, "SLES-00001").is_ok());
+    assert!(check_known_serial(Some("SLES-00001"), "sles-00001").is_ok());
+    let refused = check_known_serial(Some("SLES-00001"), "SLES-00002").unwrap_err();
+    assert!(refused.contains("the ZIP has changed"), "{refused}");
+    assert!(refused.contains("Scan the library again"), "{refused}");
+    assert!(refused.contains("Nothing was started"), "{refused}");
+}

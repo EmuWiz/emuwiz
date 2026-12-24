@@ -1215,6 +1215,22 @@ pub(crate) fn zip_pcsx2_firmware(
     }
 }
 
+/// The serial the library knows for the game on screen, from the same card
+/// the ordinary Play reads (PlayStation 2 when `ps2`, else PlayStation).
+pub(crate) fn known_zip_serial(input: &LaunchReadinessInput, ps2: bool) -> Option<String> {
+    let LaunchReadinessInput::Plan {
+        pcsx2, duckstation, ..
+    } = input
+    else {
+        return None;
+    };
+    if ps2 {
+        pcsx2.as_ref()?.verified_ps2_serial.clone()
+    } else {
+        duckstation.as_ref()?.verified_ps1_serial.clone()
+    }
+}
+
 /// What the PS2 card showed about the BIOS when Play was pressed: `Some` only
 /// when it offered a PCSX2 start. A start built after the press must not turn
 /// a verified BIOS into "PCSX2 chooses" without the person being asked.
