@@ -328,6 +328,13 @@ pub(crate) fn lock_settings_file(data_dir: &Path, real: &Path) -> Result<Setting
     Err("another save of these settings is in progress".into())
 }
 
+/// Whether the launch's copy is, byte for byte, what it was at the start.
+/// `false` when it cannot be read safely (a link, too large, gone): then
+/// nothing is known. Asked only once this launch's RetroArch is proven closed.
+pub(super) fn unchanged_since_launch(w: &SettingsWriteback) -> bool {
+    read_regular(&w.copy).is_ok_and(|now| now == w.launched.as_bytes())
+}
+
 /// Runs the write-back once (after this launch's RetroArch is proven
 /// closed, and no RetroArch is open on the person's own settings). Running
 /// it again after it finished changes nothing.

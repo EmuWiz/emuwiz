@@ -1208,6 +1208,14 @@ pub fn launch_prepared_command(
         session.after_exit_in_background(move || {
             use settings_writeback::{Writeback, pending::finish_in_session};
             let mut hand_over = hand_over_guard;
+            // Nothing to save, whoever else has RetroArch open: finished
+            // without opening the player's settings.
+            if settings_writeback::unchanged_since_launch(&w) {
+                let outcome = Writeback::NothingChanged;
+                finish_in_session(&w.launch_root, Some(&outcome), None);
+                hand_over.finished = true;
+                return outcome.words();
+            }
             let own_free = || {
                 crate::cheat_finder::running_guard::retroarch_on_own_settings(
                     &w.real,

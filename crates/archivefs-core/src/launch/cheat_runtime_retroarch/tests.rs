@@ -1585,10 +1585,59 @@ fn a_launch_does_not_end_while_another_check_reads_the_process_list() {
     );
 }
 
-/// The player's own RetroArch is open when the game ends: nothing is
-/// written, the launch folder and the copy stay, the settings part waits.
+/// The player's own RetroArch is open when the game ends and a setting was
+/// changed: nothing is written, the launch folder and the copy stay, the
+/// settings part waits.
 #[test]
 fn the_players_own_retroarch_open_at_the_end_keeps_the_folder_and_the_settings() {
+    own_retroarch_open_at_the_end_waits(|copy| {
+        let text = fs::read_to_string(copy).unwrap();
+        fs::write(copy, text.replace("\"vulkan\"", "\"gl\"")).unwrap();
+    });
+}
+
+/// The same when it cannot be read whether a setting was changed: a link is
+/// not followed, even to the very same settings.
+#[test]
+fn settings_that_cannot_be_read_at_the_end_still_wait_while_retroarch_is_open() {
+    own_retroarch_open_at_the_end_waits(|copy| {
+        let same = copy.with_extension("elsewhere");
+        fs::rename(copy, &same).unwrap();
+        std::os::unix::fs::symlink(&same, copy).unwrap();
+    });
+}
+
+/// Without a changed setting there is nothing to save: the player's own open
+/// RetroArch does not hold up the end, and is not said to.
+#[test]
+fn no_changed_setting_ends_the_launch_although_the_players_own_retroarch_is_open() {
+    let world = World::new("own-open-same", true);
+    let id = unique("own-open-same");
+    let roots = own_roots(&world);
+    let root = roots.approved_root.join(workspace_name(&id));
+    let _gone = RemoveLaunch(root.clone());
+    let real = world.real_config();
+    let _open = PretendOpen::new(real.clone());
+    let before = fs::read(&real).unwrap();
+    let written = fs::metadata(&real).unwrap().modified().unwrap();
+    let mut launched = quick_launch(&world, &id, &roots);
+    wait_finished(&mut launched);
+    let receipt = receipt_of(&launched).unwrap();
+    let notes = receipt.notes.join("\n");
+    assert_eq!(receipt.cleanup, CleanupOutcome::Completed, "{notes}");
+    assert!(
+        notes.contains("No RetroArch settings were changed"),
+        "{notes}"
+    );
+    assert!(!notes.contains("not saved"), "{notes}");
+    assert!(!root.exists(), "the launch folder is gone");
+    assert_eq!(fs::read(&real).unwrap(), before);
+    assert_eq!(fs::metadata(&real).unwrap().modified().unwrap(), written);
+}
+
+/// Plays with the player's own RetroArch open, `play` done to the launch's
+/// copy of the settings, and expects everything to wait.
+fn own_retroarch_open_at_the_end_waits(play: impl FnOnce(&Path)) {
     let world = World::new("own-open", true);
     let id = unique("own-open");
     let roots = own_roots(&world);
@@ -1597,6 +1646,7 @@ fn the_players_own_retroarch_open_at_the_end_keeps_the_folder_and_the_settings()
     let _open = PretendOpen::new(real.clone());
     let before = fs::read_to_string(&real).unwrap();
     let mut launched = quick_launch(&world, &id, &roots);
+    play(&launch_copy(&roots, &id));
     let RetroArchCheatLaunch::WithCheats { session, .. } = &mut launched else {
         panic!("no session")
     };
@@ -1613,7 +1663,7 @@ fn the_players_own_retroarch_open_at_the_end_keeps_the_folder_and_the_settings()
     }
     let root = roots.approved_root.join(workspace_name(&id));
     assert!(root.exists(), "the launch folder stays");
-    assert!(root.join("retroarch/profile/retroarch.cfg").exists());
+    assert!(launch_copy(&roots, &id).exists());
     assert_eq!(fs::read_to_string(&real).unwrap(), before);
     let marker = crate::launch::cheat_runtime::read_journal(&roots.approved_root, &root).unwrap();
     assert!(marker.settings_waiting.is_some_and(|part| part.waiting()));
