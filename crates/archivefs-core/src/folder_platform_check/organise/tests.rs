@@ -3234,7 +3234,11 @@ mod saves {
     }
 
     fn scene() -> Scene {
-        let lib = library(&["snes/Dat Game.zip", "snes/Homebrew.zip"]);
+        scene_of(&["snes/Dat Game.zip", "snes/Homebrew.zip"])
+    }
+
+    fn scene_of(files: &[&str]) -> Scene {
+        let lib = library(files);
         let saves = lib.root.parent().unwrap().join("retroarch-saves");
         std::fs::create_dir_all(&saves).unwrap();
         Scene { lib, saves }
@@ -3261,7 +3265,7 @@ mod saves {
         /// The preview as the window makes it; `Dat Game`'s reason, if held.
         fn preview(&self) -> (Vec<RootPlan>, Option<String>) {
             let mut plans = self.plans();
-            hold_for_saves(&mut plans);
+            hold_for_saves(&mut plans, &self.lib.db);
             let mut why = None;
             for entry in &plans[0].plan.entries {
                 if entry.source_path == self.s("snes/Dat Game.zip") {
@@ -3275,6 +3279,23 @@ mod saves {
                 }
             }
             (plans, why)
+        }
+        /// Previews (as the window does), then applies everything approved.
+        fn apply_previewed(&self) -> ApplyOutcome {
+            let (mut plans, _) = self.preview();
+            prepare(&mut plans[0], &self.lib.db).unwrap();
+            let approved = approve_all(&plans[0]);
+            apply(
+                &plans[0],
+                &approved,
+                &self.lib.db,
+                &self.lib.journal,
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+        }
+        fn read(&self, path: &Path) -> Option<Vec<u8>> {
+            std::fs::read(path).ok()
         }
         /// Applies a preview made before anything was known (everything
         /// approved); `Dat Game`'s entry.
@@ -3328,25 +3349,255 @@ mod saves {
         assert!(!scene.place("Dat Game.zip").exists(), "{why}");
     }
 
+    /// L1: saves beside a game go along with it, keeping their names, in
+    /// the same transaction; one Undo puts game and saves back.
     #[test]
-    fn a_game_with_saves_beside_it_stays_and_says_where_to_move_it_with_them() {
+    fn a_game_takes_the_saves_beside_it_along_and_undo_brings_them_back() {
         let scene = scene();
         std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
         std::fs::write(scene.s("snes/Dat Game.state1"), b"made-up state").unwrap();
         with(RetroArchSaveLocations::default(), || {
-            held(
-                &scene,
-                "beside",
-                "This game has 2 saves beside it. Organise would leave them behind, so the game stays where it is.",
+            let (plans, why) = scene.preview();
+            assert_eq!(why, None, "it moves");
+            assert_eq!(plans[0].saves[&scene.s("snes/Dat Game.zip")].len(), 2);
+            let mut outcome = scene.apply_previewed();
+            for (name, bytes) in [
+                ("Dat Game.zip", None),
+                ("Dat Game.srm", Some(&b"made-up save"[..])),
+                ("Dat Game.state1", Some(&b"made-up state"[..])),
+            ] {
+                assert!(scene.place(name).exists(), "{name} moved");
+                assert!(!scene.s(&format!("snes/{name}")).exists(), "{name} left");
+                if let Some(bytes) = bytes {
+                    assert_eq!(scene.read(&scene.place(name)).as_deref(), Some(bytes));
+                }
+            }
+            let undo = rollback_organisation_transaction(
+                &mut outcome.transaction,
+                &scene.lib.journal,
+                &AtomicBool::new(false),
+                &scene.lib.root,
+            )
+            .unwrap();
+            assert_eq!(
+                undo.rollback.result,
+                crate::dat::rename_apply::RollbackResult::FullyRolledBack
             );
+            assert_eq!(
+                scene.read(&scene.s("snes/Dat Game.srm")).as_deref(),
+                Some(&b"made-up save"[..])
+            );
+            assert!(scene.s("snes/Dat Game.state1").exists());
+            assert!(scene.s("snes/Dat Game.zip").exists());
+            assert!(!scene.place("Dat Game.srm").exists());
+        });
+    }
+
+    #[test]
+    fn a_save_name_already_taken_in_the_new_folder_holds_the_game() {
+        let scene = scene();
+        std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
+        std::fs::create_dir_all(scene.place("")).unwrap();
+        std::fs::write(scene.place("Dat Game.srm"), b"someone else's").unwrap();
+        with(RetroArchSaveLocations::default(), || {
             let (_, why) = scene.preview();
-            #[cfg(target_os = "linux")]
-            assert!(why.unwrap().contains("Move a game between library folders"));
+            assert!(why.unwrap().contains("already exists"));
         });
         assert_eq!(
-            std::fs::read(scene.s("snes/Dat Game.srm")).unwrap(),
-            b"made-up save"
+            scene.read(&scene.place("Dat Game.srm")).as_deref(),
+            Some(&b"someone else's"[..])
         );
+    }
+
+    #[test]
+    fn a_save_another_game_in_the_folder_could_own_holds_the_game() {
+        let scene = scene_of(&[
+            "snes/Dat Game.zip",
+            "snes/Homebrew.zip",
+            "snes/Dat Game.sfc",
+        ]);
+        std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
+        with(RetroArchSaveLocations::default(), || {
+            let (_, why) = scene.preview();
+            let why = why.unwrap();
+            assert!(why.contains("could be the save of"), "{why}");
+            assert!(why.contains("Dat Game.sfc"), "{why}");
+        });
+    }
+
+    /// The rename's distinction: RetroArch with THIS game open holds it;
+    /// RetroArch with another game open does not.
+    #[test]
+    fn retroarch_holds_only_the_game_it_has_open() {
+        let scene = scene();
+        std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
+        with(
+            RetroArchSaveLocations {
+                retroarch_running: true,
+                retroarch_open: vec![scene.s("snes/Dat Game.zip")],
+                ..Default::default()
+            },
+            || {
+                let (_, why) = scene.preview();
+                assert_eq!(why.as_deref(), Some(save_guard::OPEN_WITH_SAVES));
+            },
+        );
+        with(
+            RetroArchSaveLocations {
+                retroarch_running: true,
+                retroarch_open: vec![scene.s("snes/Homebrew.zip")],
+                ..Default::default()
+            },
+            || {
+                let (_, why) = scene.preview();
+                assert_eq!(why, None, "another game is open");
+            },
+        );
+    }
+
+    #[test]
+    fn a_save_played_since_the_preview_holds_the_game_at_apply() {
+        let scene = scene();
+        std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
+        with(RetroArchSaveLocations::default(), || {
+            let (mut plans, why) = scene.preview();
+            assert_eq!(why, None);
+            prepare(&mut plans[0], &scene.lib.db).unwrap();
+            let approved = approve_all(&plans[0]);
+            std::fs::write(scene.s("snes/Dat Game.srm"), b"played since, longer").unwrap();
+            let outcome = apply(
+                &plans[0],
+                &approved,
+                &scene.lib.db,
+                &scene.lib.journal,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            for entry in outcome.transaction.entries.iter().filter(|e| {
+                e.source_path == scene.s("snes/Dat Game.zip")
+                    || e.source_path == scene.s("snes/Dat Game.srm")
+            }) {
+                assert_eq!(entry.state, EntryState::Skipped, "{entry:?}");
+            }
+            assert!(scene.s("snes/Dat Game.zip").exists());
+            assert_eq!(
+                scene.read(&scene.s("snes/Dat Game.srm")).as_deref(),
+                Some(&b"played since, longer"[..])
+            );
+            assert!(scene.place("Homebrew.zip").exists(), "the other game moves");
+        });
+    }
+
+    /// ORACLE: Undo with a save changed at the new place since never loses
+    /// the newer one (it goes back with the game), or Undo holds.
+    #[test]
+    fn undo_after_playing_at_the_new_place_keeps_the_newer_save() {
+        let scene = scene();
+        std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
+        with(RetroArchSaveLocations::default(), || {
+            let mut outcome = scene.apply_previewed();
+            std::fs::write(scene.place("Dat Game.srm"), b"newer progress, longer").unwrap();
+            std::fs::write(scene.place("Dat Game.state2"), b"a new state").unwrap();
+            let undo = rollback_organisation_transaction(
+                &mut outcome.transaction,
+                &scene.lib.journal,
+                &AtomicBool::new(false),
+                &scene.lib.root,
+            );
+            let newer = Some(&b"newer progress, longer"[..]);
+            let state = Some(&b"a new state"[..]);
+            let back = scene.read(&scene.s("snes/Dat Game.srm"));
+            let there = scene.read(&scene.place("Dat Game.srm"));
+            assert!(
+                back.as_deref() == newer && there.is_none()
+                    || there.as_deref() == newer && back.is_none(),
+                "the newer save is kept, in one place: {undo:?}"
+            );
+            if back.as_deref() == newer {
+                assert!(scene.s("snes/Dat Game.zip").exists(), "back together");
+                assert_eq!(
+                    scene.read(&scene.s("snes/Dat Game.state2")).as_deref(),
+                    state
+                );
+            } else {
+                assert!(scene.place("Dat Game.zip").exists(), "held together");
+                assert_eq!(
+                    scene.read(&scene.place("Dat Game.state2")).as_deref(),
+                    state
+                );
+            }
+        });
+    }
+
+    fn crash_at_the_save(source: &Path) {
+        if source.extension().is_some_and(|e| e == "srm") {
+            panic!("simulated crash between the game and its save");
+        }
+        crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(crash_at_the_save));
+    }
+
+    /// ORACLE: a crash between the game and its save; Recover (History's
+    /// Undo of the interrupted run) brings both to the same side.
+    #[test]
+    fn a_crash_between_the_game_and_its_save_is_recovered_with_both_together() {
+        let scene = scene();
+        std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
+        with(RetroArchSaveLocations::default(), || {
+            let (mut plans, _) = scene.preview();
+            prepare(&mut plans[0], &scene.lib.db).unwrap();
+            let approved = approve_all(&plans[0]);
+            crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(
+                crash_at_the_save,
+            ));
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                apply(
+                    &plans[0],
+                    &approved,
+                    &scene.lib.db,
+                    &scene.lib.journal,
+                    &AtomicBool::new(false),
+                )
+            }));
+            crate::dat::rename_apply::executor::set_test_before_rename_hook(None);
+            assert!(crashed.is_err(), "the simulated crash happened");
+            assert!(scene.place("Dat Game.zip").exists(), "the game moved");
+            assert!(scene.s("snes/Dat Game.srm").exists(), "its save did not");
+
+            let (mut interrupted, problems) =
+                crate::dat::rename_apply::journal::find_recovery_transactions(&scene.lib.journal);
+            assert!(problems.is_empty(), "{problems:?}");
+            assert_eq!(interrupted.len(), 1);
+            let mut found = interrupted.remove(0);
+            crate::dat::rename_apply::reconcile::reconcile_recovery(&mut found, &scene.lib.journal)
+                .unwrap();
+            assert!(crate::dat::rom_organisation::is_organisation_transaction(
+                &found
+            ));
+            let mut reopened = crate::dat::rom_organisation::open_history_transaction_for_undo(
+                &scene.lib.journal,
+                &found,
+            )
+            .unwrap();
+            let undo = rollback_organisation_transaction(
+                &mut reopened,
+                &scene.lib.journal,
+                &AtomicBool::new(false),
+                &scene.lib.root,
+            )
+            .unwrap();
+            assert_eq!(
+                undo.rollback.result,
+                crate::dat::rename_apply::RollbackResult::FullyRolledBack
+            );
+            assert!(scene.s("snes/Dat Game.zip").exists(), "game back");
+            assert_eq!(
+                scene.read(&scene.s("snes/Dat Game.srm")).as_deref(),
+                Some(&b"made-up save"[..]),
+                "beside its save"
+            );
+            assert!(!scene.place("Dat Game.zip").exists());
+            assert!(!scene.place("Dat Game.srm").exists());
+        });
     }
 
     #[test]

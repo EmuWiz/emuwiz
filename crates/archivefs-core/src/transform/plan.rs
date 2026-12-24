@@ -373,7 +373,7 @@ fn save_conflicts(
 /// A game of the library in `folder`, other than those moving, that RetroArch
 /// could also load one of `saves` for: the same name, or a longer one
 /// (`Gradius Vol.2` beside `Gradius Vol`).
-fn other_owner(
+pub(crate) fn other_owner(
     db: &Database,
     path: &Path,
     folder: &Path,

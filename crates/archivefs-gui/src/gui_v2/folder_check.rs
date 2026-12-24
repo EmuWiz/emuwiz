@@ -1089,6 +1089,12 @@ impl App {
                     summary.collisions,
                     summary.left_alone + summary.blocked
                 ));
+                if summary.saves_along > 0 {
+                    ui.label(format!(
+                        "{} save(s) beside these games move with them, keeping their names, so RetroArch still finds them. Undo puts them back too.",
+                        summary.saves_along
+                    ));
+                }
                 for line in super::organise::excluded_lines(excluded) {
                     ui.label(line);
                 }

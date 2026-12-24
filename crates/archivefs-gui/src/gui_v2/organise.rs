@@ -571,7 +571,7 @@ impl State {
                 org::hold_reserved_names(&mut plans, &mut folder_previews, &journal)?;
                 // A game whose saves the move would leave behind stays put,
                 // with the reason (PANTHEON-SAVES); Apply asks again.
-                org::hold_for_saves(&mut plans);
+                org::hold_for_saves(&mut plans, &database);
                 // Ask the disk once, here: drawing the preview never does.
                 let mut watch = DriveWatch::new();
                 let mut looks = FolderLooks::default();

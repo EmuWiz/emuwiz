@@ -69,6 +69,19 @@ pub struct RootPlan {
     pub sets: BTreeMap<PathBuf, Vec<SetMember>>,
     /// Picked games the library has no row for.
     pub uncatalogued: BTreeSet<PathBuf>,
+    /// Game (set lead) -> the saves beside it that move with it, sealed by
+    /// [`hold_for_saves`]. Apply journals them with the game and holds the
+    /// game when they changed since.
+    pub saves: BTreeMap<PathBuf, Vec<SaveAlong>>,
+}
+
+/// A save beside a game that moves with it, keeping its name.
+#[derive(Debug, Clone)]
+pub struct SaveAlong {
+    pub path: PathBuf,
+    pub destination: PathBuf,
+    /// Captured at preview; Apply holds the game if the save changed since.
+    pub identity: crate::dat::rename_apply::model::ObjectIdentity,
 }
 
 fn correction_for(finding: &Finding) -> Option<PlatformCorrection> {
@@ -352,6 +365,7 @@ pub fn plan_organisation_with_exclusions(
                 left_alone,
                 sets,
                 uncatalogued,
+                saves: BTreeMap::new(),
             }
         })
         .collect();
@@ -601,9 +615,33 @@ pub fn apply(
                 .push(member_entry(lead, member, identity));
         }
     }
-    let has_sets = !root_plan.sets.is_empty();
+    // Saves beside a game move with it, in this same transaction: Undo and
+    // Recover treat them as the rename's saves (organisation_paths SAVE_KEY).
+    for (game, saves) in &root_plan.saves {
+        if !approved.contains(&*game.to_string_lossy()) {
+            continue;
+        }
+        for save in saves {
+            transaction
+                .entries
+                .push(crate::dat::rom_organisation::game_rename::save_entry(
+                    game,
+                    &crate::dat::rom_organisation::game_rename::SaveRename {
+                        source: save.path.clone(),
+                        destination: save.destination.clone(),
+                        identity: save.identity.clone(),
+                    },
+                ));
+        }
+    }
+    let has_sets = !root_plan.sets.is_empty() || !root_plan.saves.is_empty();
     // Approving a set approves exactly the files it names.
     let mut approved = approved.clone();
+    for (game, saves) in &root_plan.saves {
+        if approved.contains(&*game.to_string_lossy()) {
+            approved.extend(saves.iter().map(|s| s.path.to_string_lossy().into_owned()));
+        }
+    }
     for (lead, members) in &root_plan.sets {
         if approved.contains(&*lead.to_string_lossy()) {
             approved.extend(
@@ -744,17 +782,21 @@ pub fn hold_reserved_names(
 /// again directly before each game moves. Reads RetroArch's settings once;
 /// run it off the window thread. Game folders keep every name, so none is
 /// held for its saves.
-pub fn hold_for_saves(plans: &mut [RootPlan]) {
+pub fn hold_for_saves(plans: &mut [RootPlan], database: &crate::Database) {
     let locations = crate::transform::plan::save_locations();
-    hold_for_saves_with(plans, &locations);
+    hold_for_saves_with(plans, &locations, Some(database));
 }
 
 fn hold_for_saves_with(
     plans: &mut [RootPlan],
     locations: &crate::dat::rom_organisation::game_rename::RetroArchSaveLocations,
+    database: Option<&crate::Database>,
 ) {
     use crate::dat::rom_organisation::OrganisationStatus;
+    // Two games of this run never put a save on the same name.
+    let mut taken: BTreeSet<PathBuf> = BTreeSet::new();
     for root_plan in plans {
+        root_plan.saves.clear();
         let sets = &root_plan.sets;
         for entry in &mut root_plan.plan.entries {
             if entry.status != OrganisationStatus::Suggested {
@@ -764,18 +806,63 @@ fn hold_for_saves_with(
                 .get(&entry.source_path)
                 .map(|m| m.iter().map(|m| m.path.as_path()).collect())
                 .unwrap_or_default();
-            if let Some(why) = save_guard::why_held(
+            let along = match save_guard::judge(
                 &entry.source_path,
                 &entry.destination_path,
                 &members,
                 locations,
+                database,
             ) {
-                entry.status = OrganisationStatus::Blocked;
-                entry.reason = Some(why);
+                save_guard::Verdict::Held(why) => Err(why),
+                save_guard::Verdict::Moves(along) => seal_saves(along, &mut taken),
+            };
+            match along {
+                Err(why) => {
+                    entry.status = OrganisationStatus::Blocked;
+                    entry.reason = Some(why);
+                }
+                Ok(along) if along.is_empty() => {}
+                Ok(along) => {
+                    root_plan.saves.insert(entry.source_path.clone(), along);
+                }
             }
         }
     }
 }
+
+/// The saves that go along, with their identities read now; `Err` holds the
+/// game (a save that cannot be read, or a name another game of this run
+/// already puts a save on).
+fn seal_saves(
+    along: Vec<(PathBuf, PathBuf)>,
+    taken: &mut BTreeSet<PathBuf>,
+) -> Result<Vec<SaveAlong>, String> {
+    let mut sealed = Vec::new();
+    for (path, destination) in &along {
+        if taken.contains(destination) {
+            return Err(format!(
+                "Another game in this run puts a save on {} as well, so this game stays where it is.",
+                destination.display()
+            ));
+        }
+        let identity = crate::dat::rename_apply::identity::capture_identity(path).map_err(|e| {
+            format!(
+                "{} could not be read ({e}), so this game stays where it is.",
+                path.display()
+            )
+        })?;
+        sealed.push(SaveAlong {
+            path: path.clone(),
+            destination: destination.clone(),
+            identity,
+        });
+    }
+    taken.extend(along.into_iter().map(|(_, destination)| destination));
+    Ok(sealed)
+}
+
+/// Apply's recheck: the game played since the preview.
+pub(crate) const SAVES_CHANGED: &str = "This game's saves beside it changed since the preview (it was played, or a save was added or removed), so it stays where it is. Preview again.";
 
 /// How long [`apply`] trusts what it read of RetroArch (running, the game it
 /// has open, a save drive away) before reading it again. Each game's own
@@ -808,11 +895,21 @@ fn saves_gate(
             lead_of.insert(member.clone(), entry.source_path.clone());
         }
         lead_of.insert(entry.source_path.clone(), entry.source_path.clone());
+        for save in root_plan
+            .saves
+            .get(&entry.source_path)
+            .into_iter()
+            .flatten()
+        {
+            lead_of.insert(save.path.clone(), entry.source_path.clone());
+        }
         games.insert(
             entry.source_path.clone(),
             (entry.destination_path.clone(), members),
         );
     }
+    let sealed = root_plan.saves.clone();
+    let mut claimed: BTreeSet<PathBuf> = BTreeSet::new();
     let mut decided: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
     let mut locations = read();
     let mut read_at = std::time::Instant::now();
@@ -827,7 +924,35 @@ fn saves_gate(
         }
         let why = games.get(&lead).and_then(|(destination, members)| {
             let members: Vec<&Path> = members.iter().map(PathBuf::as_path).collect();
-            save_guard::why_held(&lead, destination, &members, &locations)
+            let along = match save_guard::judge(&lead, destination, &members, &locations, None) {
+                save_guard::Verdict::Held(why) => return Some(why),
+                save_guard::Verdict::Moves(along) => along,
+            };
+            let previewed: &[SaveAlong] = sealed.get(&lead).map(Vec::as_slice).unwrap_or(&[]);
+            let unchanged = along.len() == previewed.len()
+                && along.iter().zip(previewed).all(|((path, there), save)| {
+                    *path == save.path
+                        && *there == save.destination
+                        && crate::dat::rename_apply::identity::capture_identity(path).is_ok_and(
+                            |now| {
+                                crate::dat::rename_apply::identity::identity_matches(
+                                    &save.identity,
+                                    &now,
+                                )
+                            },
+                        )
+                });
+            if !unchanged {
+                return Some(SAVES_CHANGED.into());
+            }
+            if let Some(there) = along.iter().map(|(_, there)| there).find(|t| claimed.contains(*t)) {
+                return Some(format!(
+                    "Another game of this run moved a save onto {} first, so this game stays where it is.",
+                    there.display()
+                ));
+            }
+            claimed.extend(along.into_iter().map(|(_, there)| there));
+            None
         });
         decided.insert(lead, why.clone());
         why
@@ -865,6 +990,8 @@ pub struct Summary {
     pub collisions: usize,
     pub blocked: usize,
     pub left_alone: usize,
+    /// Saves beside games that move with them.
+    pub saves_along: usize,
 }
 
 pub fn summarise(plans: &[RootPlan]) -> Summary {
@@ -872,6 +999,7 @@ pub fn summarise(plans: &[RootPlan]) -> Summary {
     let mut s = Summary::default();
     for p in plans {
         s.left_alone += p.left_alone.len();
+        s.saves_along += p.saves.values().map(Vec::len).sum::<usize>();
         for e in &p.plan.entries {
             match e.status {
                 S::Suggested if e.platform.is_none() => s.to_unknown += 1,
