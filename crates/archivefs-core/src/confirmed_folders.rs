@@ -255,9 +255,10 @@ pub fn confirm_by_name_stoppable(
     store: &Path,
     folders: &[(PathBuf, String)],
     stop: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(ConfirmProgress),
 ) -> crate::Result<Applied> {
     let rules = save_rules_for(store, folders, true)?;
-    apply_rules_with(database, &rules.rules, Some((stop, &mut |_| {})))
+    apply_rules_with(database, &rules.rules, Some((stop, progress)))
 }
 
 /// [`apply`] that stops between two write steps when `stop` is set.

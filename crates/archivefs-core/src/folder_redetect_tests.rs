@@ -946,13 +946,26 @@ fn measure_the_automatic_passes_on_a_library_copy() {
         .unwrap();
         let look_time = started.elapsed();
         let started = Instant::now();
-        let confirmed = confirm_named_stoppable(
+        let tick = std::cell::Cell::new(Instant::now());
+        let slowest = std::cell::Cell::new(std::time::Duration::ZERO);
+        let batches = std::cell::Cell::new(0usize);
+        let confirmed = confirm_named_watched(
             &mut db,
             &db_path,
             &store,
             &std::sync::atomic::AtomicBool::new(false),
+            &mut |_| {
+                slowest.set(slowest.get().max(tick.get().elapsed()));
+                tick.set(Instant::now());
+                batches.set(batches.get() + 1);
+            },
         )
         .unwrap();
+        println!(
+            "MEASURE run {run}: confirm steps {} slowest step (incl. 3 ms pause and planning) {:?}",
+            batches.get(),
+            slowest.get()
+        );
         println!(
             "MEASURE run {run}: look {:?} ({} steps, longest step incl. pause {:?}, set {:?}); confirm {:?} ({:?})",
             look_time,

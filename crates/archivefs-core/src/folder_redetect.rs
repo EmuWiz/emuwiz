@@ -484,6 +484,17 @@ pub fn confirm_named_stoppable(
     store: &Path,
     stop: &std::sync::atomic::AtomicBool,
 ) -> crate::Result<Option<AutoConfirmed>> {
+    confirm_named_watched(database, database_path, store, stop, &mut |_| {})
+}
+
+/// [`confirm_named_stoppable`] that reports after every write step.
+pub fn confirm_named_watched(
+    database: &mut Database,
+    database_path: &Path,
+    store: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(folders::ConfirmProgress),
+) -> crate::Result<Option<AutoConfirmed>> {
     let path = record_path(database_path);
     let mut record = load(&path)?;
     let version = fingerprint(database)?;
@@ -573,7 +584,7 @@ pub fn confirm_named_stoppable(
         return Ok(only_left_out());
     }
     // One write for all of them, in batches.
-    let applied = folders::confirm_by_name_stoppable(database, store, &wanted, stop)?;
+    let applied = folders::confirm_by_name_stoppable(database, store, &wanted, stop, progress)?;
     if applied.cancelled {
         // Stopped between two steps: the folders are kept as begun (Undo
         // covers them) and the next start finishes them.
