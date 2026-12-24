@@ -74,6 +74,10 @@ fn check_room_for_iso(
 ) -> Result<(), String> {
     use archivefs_core::disc_keep::DiscPlayMode;
     let disc = disc_zip_stage::disc_in_zip(zip, "PS2")?;
+    // Before a single byte is unpacked: a game with saved cheats of its size.
+    if super::library_cheats::ps2_cheats_may_be_on_for_size(disc.size) {
+        return Err(PS2_CHEATS_FROM_ZIP.into());
+    }
     let copies = match settings.mode {
         DiscPlayMode::Temporary => true,
         DiscPlayMode::Automatic => disc.needs_copy(),

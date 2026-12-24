@@ -5052,6 +5052,61 @@ fn a_zip_start_asks_the_same_bios_question_as_a_normal_play() {
     assert!(refused.contains("Nothing was unpacked"), "{refused}");
 }
 
+/// The plan the real planner builds for a PS2 game kept in a ZIP carries its
+/// PCSX2 candidate with the BIOS state, so a ZIP start can read it; the ordinary
+/// Play is not offered from the same plan.
+#[test]
+fn the_plan_for_a_ps2_zip_carries_the_pcsx2_candidate_with_its_bios_state() {
+    use archivefs_core::launch::{
+        CanonicalIdentityStatus, ResolvedIdentity, StandaloneProfileInput, build_launch_plan,
+    };
+    let ready = build_ready_pcsx2_fixture("zip-plan");
+    let content = LaunchContentRef {
+        kind: None,
+        container: Some(LaunchContainerKind::Archive),
+        resolved_path: Some(PathBuf::from("/made-up/Made Up.zip")),
+        requires_mount: true,
+        provenance: "a ZIP".into(),
+    };
+    let identity = CanonicalIdentityStatus::Resolved(ResolvedIdentity {
+        platform_id: PCSX2_SUPPORTED_PLATFORM_ID.to_string(),
+        game_key: PS2_SERIAL.to_string(),
+    });
+    let environment = RetroArchEnvironmentReport {
+        format_version: 1,
+        profiles: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    for (bios, expected) in [
+        (FirmwareReadiness::Verified, Pcsx2ExpectedFirmware::Verified),
+        (
+            FirmwareReadiness::EmulatorChooses,
+            Pcsx2ExpectedFirmware::EmulatorChooses,
+        ),
+    ] {
+        let plan = build_launch_plan(
+            &identity,
+            &content,
+            &[StandaloneProfileInput {
+                adapter_id: "pcsx2",
+                profile_id: ready.profile_id.clone(),
+                profile_path: None,
+                eligible: true,
+                firmware: bios,
+            }],
+            &environment,
+            &[],
+        );
+        let input = pcsx2_plan_input(plan, ready.context.clone());
+        assert_eq!(zip_pcsx2_firmware(&input), Ok(expected));
+        assert_eq!(
+            pcsx2_firmware_shown(&input),
+            None,
+            "an ordinary Play is not offered for a ZIP"
+        );
+    }
+}
+
 /// RetroArch's Play waits while a kept disk is being moved, for a game that is
 /// played from one, and the refusal from any other page is said in words.
 #[test]
