@@ -1564,13 +1564,16 @@ impl App {
     /// (every record is journalled; one not reached is undone by pressing
     /// Undo again). Logging out or shutting down is never blocked by this.
     fn hold_exit_during_undo(&mut self, context: &egui::Context) {
+        use std::time::Instant;
         let organise = &mut self.folder_check.organise;
         let held = egui::Id::new("undo_exit_held_notice");
         let seen = egui::Id::new("undo_progress_seen");
+        let wished = egui::Id::new("undo_wish_seen");
         if !organise.changing() {
             context.data_mut(|d| {
                 d.remove::<bool>(held);
-                d.remove::<(usize, std::time::Instant)>(seen);
+                d.remove::<(usize, Instant)>(seen);
+                d.remove::<Instant>(wished);
             });
             organise.close_anyway = false;
             if std::mem::take(&mut organise.close_when_done) {
@@ -1582,31 +1585,45 @@ impl App {
         if organise.close_anyway {
             return;
         }
-        // How long nothing has moved forward (the step may be stuck on a
-        // drive that no longer answers).
+        let now = Instant::now();
+        // How long ago progress last moved (it moves per library folder or
+        // record, so a long healthy step looks quiet too).
         let done = organise.progress.counts().0;
         let quiet = context.data_mut(|d| {
-            let now = std::time::Instant::now();
             let entry = d.get_temp_mut_or_insert_with(seen, || (done, now));
             if entry.0 != done {
                 *entry = (done, now);
             }
             now.duration_since(entry.1)
         });
-        let stop_asked = organise
+        // How long ago the person asked to stop or to close.
+        let wish = organise
             .progress
             .cancel
-            .load(std::sync::atomic::Ordering::Relaxed);
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || organise.close_when_done;
+        let since_wish = if wish {
+            Some(now.duration_since(
+                context.data_mut(|d| *d.get_temp_mut_or_insert_with(wished, || now)),
+            ))
+        } else {
+            None
+        };
         if context.input(|i| i.viewport().close_requested()) {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             context.data_mut(|d| d.insert_temp(held, true));
         }
-        if context.data(|d| d.get_temp::<bool>(held)).unwrap_or(false) {
+        // Stays on screen while the close waits for the step to end.
+        let shown =
+            context.data(|d| d.get_temp::<bool>(held)).unwrap_or(false) || organise.close_when_done;
+        if shown {
             egui::Window::new("EmuWiz is changing your library")
                 .collapsible(false)
                 .resizable(false)
                 .show(context, |ui| {
-                    ui.label(if organise.settling {
+                    ui.label(if organise.close_when_done {
+                        "EmuWiz will close as soon as the step in progress is finished."
+                    } else if organise.settling {
                         "EmuWiz is finishing interrupted folder moves. Closing now is safe only after the one in progress, so the window closes when it is done."
                     } else if organise.undoing {
                         "An Undo is still running. Everything it has put back is journalled, and what is not reached yet stays undoable: press Undo again later to finish it."
@@ -1615,32 +1632,37 @@ impl App {
                     });
                     ui.horizontal(|ui| {
                         if ui.button("Keep waiting").clicked() {
+                            // Also withdraws a close that was only waiting.
+                            organise.close_when_done = false;
                             context.data_mut(|d| d.remove::<bool>(held));
                         }
-                        let stop_label = if organise.settling {
-                            "Close when it is done"
-                        } else {
-                            "Stop after this move, then close"
-                        };
-                        if ui.button(stop_label).clicked() {
-                            // Settling a folder move is never cut short: only
-                            // the close waits for it.
-                            if !organise.settling {
-                                organise
-                                    .progress
-                                    .cancel
-                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                        if !organise.close_when_done {
+                            let stop_label = if organise.settling {
+                                "Close when it is done"
+                            } else {
+                                "Stop after this move, then close"
+                            };
+                            if ui.button(stop_label).clicked() {
+                                // Settling a folder move is never cut short:
+                                // only the close waits for it.
+                                if !organise.settling {
+                                    organise
+                                        .progress
+                                        .cancel
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                organise.close_when_done = true;
+                                context.data_mut(|d| d.remove::<bool>(held));
                             }
-                            organise.close_when_done = true;
-                            context.data_mut(|d| d.remove::<bool>(held));
                         }
                     });
-                    // A drive that no longer answers can hold the step for ever:
-                    // after a stop with no progress for a while, closing is offered.
-                    if organise::close_anyway_offered(stop_asked, quiet) {
+                    // A drive that no longer answers can hold the step for
+                    // ever. Closing is offered after a long wait; the words are
+                    // honest: EmuWiz cannot tell whether the step still works.
+                    if organise::close_anyway_offered(since_wish, quiet) {
                         ui.separator();
                         ui.label(
-                            "The step in progress is not answering (its drive may be gone). It is recorded in the journal and can be finished the next time EmuWiz starts.",
+                            "EmuWiz cannot tell whether this step is still working (its drive may no longer answer). It is recorded in the journal and can be finished the next time EmuWiz starts.",
                         );
                         if ui.button("Close anyway").clicked() {
                             organise.close_anyway = true;
@@ -2559,10 +2581,7 @@ impl App {
         // Never beside the Organise Library page moving or undoing games: both
         // change the same files. Said on the page, not dropped quietly.
         if self.folder_check.organise.changing() {
-            self.organisation.busy_notice = Some(
-                "Organise Library is moving or undoing games. Wait for it to finish, then try again. Nothing was started."
-                    .into(),
-            );
+            self.organisation.busy_notice = Some(rename_scope::ORGANISE_RUNNING_NOTICE.into());
             return;
         }
         self.organisation.busy_notice = None;
@@ -4372,6 +4391,7 @@ impl eframe::App for App {
         self.saved_recheck.poll();
         self.poll_auto_identify(ui.ctx());
         self.note_quiet(ui.ctx());
+        self.sync_organise_lockout();
         self.folder_check.poll();
         self.folder_check.organise.poll();
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {

@@ -1230,8 +1230,14 @@ impl App {
             self.rename_rule.start_preview(games);
         }
         if actions.apply && self.load_job.is_none() {
-            self.rename_rule.start_apply();
-            self.track_rename_activity();
+            if self.folder_check.organise.changing() {
+                // Said on screen, never dropped quietly.
+                self.rename_rule.message =
+                    Some(super::rename_scope::ORGANISE_RUNNING_NOTICE.into());
+            } else {
+                self.rename_rule.start_apply();
+                self.track_rename_activity();
+            }
         }
         if actions.undo {
             self.rename_rule.start_undo();

@@ -373,6 +373,9 @@ pub(super) struct State {
     pub close_when_done: bool,
     /// "Close anyway" was chosen after a stuck step: the close goes through.
     pub close_anyway: bool,
+    /// What else is changing the library now (a scan, a rename, a History
+    /// Undo), set by the app every frame. Moving and Undo never start beside it.
+    pub other_change: Option<&'static str>,
     /// The completed (Committed) folder moves in the journal, newest first:
     /// only a view, read again after every run or Undo. None = not read yet.
     pub committed: Option<Vec<ListedFolderMove>>,
@@ -384,13 +387,20 @@ pub(super) struct State {
     pub show_all_folder_moves: bool,
 }
 
-/// How long a stopped change may make no progress before closing anyway is offered.
-pub(super) const CLOSE_ANYWAY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long after the wish to stop or close (and after the last sign of
+/// progress, whichever is later) "Close anyway" is offered. Progress moves per
+/// library folder or record, not per game, so a long healthy step looks quiet:
+/// the wait is long and the words say EmuWiz cannot tell.
+pub(super) const CLOSE_ANYWAY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Whether "Close anyway" is offered: only after a stop was asked, and only
-/// once nothing has moved forward for a while. The ordinary close keeps waiting.
-pub(super) fn close_anyway_offered(stop_asked: bool, quiet: std::time::Duration) -> bool {
-    stop_asked && quiet >= CLOSE_ANYWAY_AFTER
+/// Whether "Close anyway" is offered. `since_wish` = how long ago the person
+/// asked to stop or to close (None = never asked: the ordinary close just
+/// keeps waiting); `quiet` = how long ago progress last moved.
+pub(super) fn close_anyway_offered(
+    since_wish: Option<std::time::Duration>,
+    quiet: std::time::Duration,
+) -> bool {
+    since_wish.is_some_and(|wish| wish >= CLOSE_ANYWAY_AFTER && quiet >= CLOSE_ANYWAY_AFTER)
 }
 
 /// An organisation the journal shows as stopped part-way, with games still moved.
@@ -584,13 +594,34 @@ impl State {
 
     /// The person's one approval for every Suggested entry in the preview.
     pub(super) fn approve(&mut self) {
+        // The preview stays on screen when this refuses, with the reason.
+        if self.refuse_beside_other_change() {
+            return;
+        }
         let Phase::Preview(plans, folders, _, _) = std::mem::take(&mut self.phase) else {
             return;
         };
         self.start_apply(plans, folders);
     }
 
+    /// The one check for every start (Move, automatic organising after
+    /// identifying, Undo, finishing interrupted moves): refuses with a visible
+    /// reason while a scan, a rename or a History Undo runs.
+    fn refuse_beside_other_change(&mut self) -> bool {
+        let Some(why) = self.other_change else {
+            return false;
+        };
+        self.undo_message = Some(format!(
+            "Nothing was changed: {why} is running. Try again when it has finished."
+        ));
+        true
+    }
+
     fn start_apply(&mut self, plans: Vec<RootPlan>, folders: FolderPreviews) {
+        if self.refuse_beside_other_change() {
+            self.phase = Phase::Failed(self.undo_message.clone().unwrap_or_default());
+            return;
+        }
         self.phase = Phase::Working("Moving the approved games. Each move is journalled.");
         self.moving = true;
         let progress = Arc::new(Progress::default());
@@ -617,7 +648,7 @@ impl State {
     /// Settles interrupted folder moves and Undos without moving anything
     /// new, for when no preview has anything to organise.
     pub(super) fn finish_interrupted(&mut self) {
-        if self.busy() {
+        if self.busy() || self.refuse_beside_other_change() {
             return;
         }
         self.phase = Phase::Working("Finishing interrupted folder moves. Nothing new is moved.");
@@ -807,7 +838,7 @@ impl State {
         transactions: Vec<archivefs_core::dat::rename_apply::RenameTransaction>,
         scope: Option<String>,
     ) {
-        if self.busy() {
+        if self.busy() || self.refuse_beside_other_change() {
             return;
         }
         let Ok(journal) =
@@ -867,6 +898,13 @@ fn journal_folders(journal: &Path, ids: &[String]) -> (Vec<FolderMoveRecord>, Ve
         .collect();
     folders.reverse();
     (folders, notes)
+}
+
+/// A real game of an organisation entry: one with a catalogue binding. A
+/// track of a disc set or another companion file moves with its game and is
+/// not counted (a .cue with 20 tracks is one game, not 21).
+fn is_game_entry(entry: &archivefs_core::dat::rename_apply::TransactionEntry) -> bool {
+    entry.unknown.contains_key("organisation_catalogue_v1")
 }
 
 /// Whether any game of `transaction` is still moved (or half-moved) and so has
@@ -936,7 +974,7 @@ fn undo_total(
             .map(|t| {
                 t.entries
                     .iter()
-                    .filter(|e| e.state == EntryState::Applied)
+                    .filter(|e| e.state == EntryState::Applied && is_game_entry(e))
                     .count()
                     .max(1)
             })
@@ -1031,9 +1069,23 @@ fn list_stopped_in(journal: &Path, skip: &[String]) -> Vec<StoppedRun> {
     let mut found: Vec<StoppedRun> = transactions
         .into_iter()
         .filter(|t| {
-            matches!(t.state, T::ApplyFailed | T::RollingBack | T::RollbackFailed)
+            // Applying = EmuWiz was closed during a move; offered unless a run
+            // in this process is working on it right now.
+            let state_ok = matches!(t.state, T::ApplyFailed | T::RollingBack | T::RollbackFailed)
+                || (t.state == T::Applying
+                    && !archivefs_core::dat::rename_apply::journal::is_transaction_live(
+                        journal,
+                        &t.transaction_id,
+                    ));
+            state_ok
                 && still_to_undo(t)
+                // Only a real organisation (games change folder): never a
+                // rename in place or a step of a bulk rename.
                 && archivefs_core::dat::rom_organisation::is_organisation_transaction(t)
+                && archivefs_core::dat::rom_organisation::game_rename::rename_group_of(t).is_none()
+                && t.entries.iter().any(|e| e.source_path.parent() != e.destination_path.parent())
+                // The person has already decided about it.
+                && t.recovery_resolution.is_none()
                 && !skip.contains(&t.transaction_id)
         })
         .map(|transaction| {
@@ -1041,13 +1093,14 @@ fn list_stopped_in(journal: &Path, skip: &[String]) -> Vec<StoppedRun> {
                 .entries
                 .iter()
                 .filter(|e| {
-                    matches!(
-                        e.state,
-                        EntryState::Applied
-                            | EntryState::Applying
-                            | EntryState::RollingBack
-                            | EntryState::RollbackFailed
-                    )
+                    is_game_entry(e)
+                        && matches!(
+                            e.state,
+                            EntryState::Applied
+                                | EntryState::Applying
+                                | EntryState::RollingBack
+                                | EntryState::RollbackFailed
+                        )
                 })
                 .count();
             StoppedRun { transaction, moved }
@@ -1193,7 +1246,7 @@ fn run_undo(
         let moved = transaction
             .entries
             .iter()
-            .filter(|e| e.state == EntryState::Applied)
+            .filter(|e| e.state == EntryState::Applied && is_game_entry(e))
             .count();
         let before = transaction.clone();
         let mut keep = false;
@@ -1793,6 +1846,136 @@ mod tests {
         }
     }
 
+    /// An organisation as the engine writes it: every game entry carries its
+    /// catalogue binding, and the games change folder.
+    fn organisation_in(
+        id: &str,
+        state: archivefs_core::dat::rename_apply::model::TransactionState,
+        entry_state: EntryState,
+    ) -> archivefs_core::dat::rename_apply::RenameTransaction {
+        let mut t = transaction_in(state, entry_state);
+        t.transaction_id = id.into();
+        for e in &mut t.entries {
+            e.unknown
+                .insert("organisation_catalogue_v1".into(), serde_json::json!({}));
+        }
+        t
+    }
+
+    fn listed_ids(journal: &Path) -> Vec<String> {
+        list_stopped_in(journal, &[])
+            .into_iter()
+            .map(|run| run.transaction.transaction_id)
+            .collect()
+    }
+
+    fn write(journal: &Path, t: &archivefs_core::dat::rename_apply::RenameTransaction) {
+        archivefs_core::dat::rename_apply::journal::write_journal(journal, t).unwrap();
+    }
+
+    /// B2: EmuWiz closed during a move leaves `Applying`; it is offered, but
+    /// not while a run in this process is working on that very transaction.
+    #[test]
+    fn an_organisation_closed_during_a_move_is_listed_unless_it_is_live() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        let journal = tempfile::tempdir().unwrap();
+        let t = organisation_in("1766000000010-closed", T::Applying, EntryState::Applied);
+        write(journal.path(), &t);
+        assert_eq!(listed_ids(journal.path()), vec!["1766000000010-closed"]);
+        let guard = archivefs_core::dat::rename_apply::journal::mark_transaction_live(
+            journal.path(),
+            "1766000000010-closed",
+        );
+        assert!(listed_ids(journal.path()).is_empty(), "live: not offered");
+        drop(guard);
+        assert_eq!(listed_ids(journal.path()).len(), 1);
+    }
+
+    /// Requirements 2 and 4: only a real organisation (games change folder, not
+    /// one step of a bulk rename), and not one the person already decided on.
+    #[test]
+    fn only_real_undecided_organisations_are_listed() {
+        use archivefs_core::dat::rename_apply::model::{RecoveryResolution, TransactionState as T};
+        let journal = tempfile::tempdir().unwrap();
+        // A rename in the same folder.
+        let mut same = organisation_in("1766000000011-same", T::ApplyFailed, EntryState::Applied);
+        same.entries[0].destination_path = PathBuf::from("/nonexistent/roms/b.nes");
+        write(journal.path(), &same);
+        // One step of a bulk rename.
+        let mut grouped =
+            organisation_in("1766000000012-group", T::ApplyFailed, EntryState::Applied);
+        grouped.entries[0].unknown.insert(
+            archivefs_core::dat::rom_organisation::game_rename::RENAME_GROUP_KEY.into(),
+            serde_json::json!({"id": "g", "step": 1, "of": 2, "games": 2}),
+        );
+        write(journal.path(), &grouped);
+        // Already decided: left untouched on purpose.
+        let mut decided =
+            organisation_in("1766000000013-decided", T::ApplyFailed, EntryState::Applied);
+        decided.recovery_resolution = Some(RecoveryResolution::LeaveUntouched);
+        write(journal.path(), &decided);
+        // The one that is offered.
+        write(
+            journal.path(),
+            &organisation_in("1766000000014-real", T::ApplyFailed, EntryState::Applied),
+        );
+        assert_eq!(listed_ids(journal.path()), vec!["1766000000014-real"]);
+    }
+
+    /// Requirement 3: a disc set's tracks are not games ("1 game", not 21).
+    #[test]
+    fn a_disc_set_counts_as_one_game() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        let journal = tempfile::tempdir().unwrap();
+        let mut t = organisation_in("1766000000015-set", T::ApplyFailed, EntryState::Applied);
+        for n in 0..20 {
+            let mut track = t.entries[0].clone();
+            track.unknown.clear();
+            track.unknown.insert(
+                "organisation_companion_v1".into(),
+                serde_json::json!({"lead": "/nonexistent/roms/a.nes"}),
+            );
+            track.source_path = PathBuf::from(format!("/nonexistent/roms/a{n}.bin"));
+            track.destination_path = PathBuf::from(format!("/nonexistent/roms/NES/a{n}.bin"));
+            t.entries.push(track);
+        }
+        write(journal.path(), &t);
+        let listed = list_stopped_in(journal.path(), &[]);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].moved, 1,
+            "one game, its 20 tracks are not counted"
+        );
+        assert_eq!(undo_total(&[], &[t]), 1);
+    }
+
+    /// Requirement 1: nothing starts beside a scan, a rename or a History
+    /// Undo, and the reason is on screen (never a silent return).
+    #[test]
+    fn moving_and_undo_refuse_beside_another_change_with_a_reason() {
+        let mut state = State::default();
+        state.other_change = Some("a library scan");
+        state.undo_folder_move("1766000000016-x");
+        assert!(!state.busy(), "no worker was started");
+        assert!(
+            state
+                .undo_message
+                .as_deref()
+                .is_some_and(|m| m.contains("Nothing was changed: a library scan is running")),
+            "{:?}",
+            state.undo_message
+        );
+        state.undo_message = None;
+        state.finish_interrupted();
+        assert!(!state.busy());
+        assert!(state.undo_message.is_some());
+        // The automatic path (identify, then organise) ends in start_apply.
+        state.undo_message = None;
+        state.start_apply(Vec::new(), Vec::new());
+        assert!(matches!(state.phase, Phase::Failed(_)));
+        assert!(!state.busy());
+    }
+
     /// A stopped run (ApplyFailed with a moved game) is listed from the
     /// journal alone, also after a restart; a rolled-back one and the last
     /// run (offered by its own button) are not.
@@ -1861,15 +2044,16 @@ mod tests {
     fn close_anyway_is_offered_only_after_a_stop_and_a_long_quiet() {
         let long = CLOSE_ANYWAY_AFTER;
         let short = std::time::Duration::from_secs(5);
+        assert!(!close_anyway_offered(None, long), "no wish: keep waiting");
         assert!(
-            !close_anyway_offered(false, long),
-            "no stop asked: keep waiting"
+            !close_anyway_offered(Some(short), long),
+            "asked a moment ago: keep waiting (a long healthy step is not stuck)"
         );
         assert!(
-            !close_anyway_offered(true, short),
-            "still moving: keep waiting"
+            !close_anyway_offered(Some(long), short),
+            "progress moved a moment ago: keep waiting"
         );
-        assert!(close_anyway_offered(true, long));
+        assert!(close_anyway_offered(Some(long), long));
     }
 
     /// One drive that does not answer does not silence a healthy one: the

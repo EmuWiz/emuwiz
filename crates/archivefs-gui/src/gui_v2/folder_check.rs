@@ -1018,6 +1018,13 @@ impl App {
         let organise = &mut self.folder_check.organise;
         ui.add_space(6.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
+            // One visible reason above every button that is waiting.
+            if let Some(why) = organise.other_change {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    format!("Waiting: {why} is running. Moving games and Undo wait until it has finished."),
+                );
+            }
 
             match &organise.phase {
                 Phase::Idle | Phase::Failed(_) | Phase::Done(_) => {
@@ -1149,7 +1156,8 @@ impl App {
                     let total = summary.to_move + summary.to_unknown + folder_moves;
                     let label = format!("Move {total} game(s)");
                     if ui
-                        .add_enabled(total > 0 && !loading, egui::Button::new(label))
+                        .add_enabled(total > 0 && !loading && organise.other_change.is_none(), egui::Button::new(label))
+                        .on_disabled_hover_text("Moving waits until what is running (a scan, a rename or an Undo) has finished.")
                         .clicked()
                     {
                         approve = true;
@@ -1214,16 +1222,16 @@ impl App {
                         "Undo this organisation ({} games and folders)",
                         organise.last_run_count()
                     )))
-                    .on_hover_text(if checking {
-                        "Wait for what is running (a scan, a rename or an Undo in History) to finish, then Undo."
-                    } else {
-                        "Puts back only the last organisation: every game and game folder it moved. Earlier folder moves are listed below, each on its own."
-                    })
+                    .on_hover_text("Puts back only the last organisation: every game and game folder it moved. Earlier folder moves are listed below, each on its own.")
+                    .on_disabled_hover_text("Wait for what is running (a scan, a rename or an Undo in History) to finish, then Undo.")
                     .clicked()
             {
                 organise.undo();
             }
             let listed = organise.committed.clone().unwrap_or_default();
+            if listed.is_empty() && !organise.stopped_runs.is_empty() && ui.small_button("Look again").clicked() {
+                organise.look_again();
+            }
             if !listed.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!("Folder moves you can put back ({}), newest first:", listed.len()));
@@ -1304,6 +1312,7 @@ impl App {
             let pick_clicked = ui
                 .add_enabled(!checking && !state.organise.busy(), egui::Button::new("Add a game folder..."))
                 .on_hover_text("For a game stored as a folder (for example a PS3 disc folder): choose its system and EmuWiz moves the whole folder into that system's folder after the preview.")
+                .on_disabled_hover_text("Wait for what is running to finish, then add a game folder.")
                 .clicked();
 if let Some(path) = crate::ui::picker::Dialog::new().set_title("Choose one game's folder").pick_folder_if(ui.ctx(), pick_clicked)
             {
@@ -1312,6 +1321,7 @@ if let Some(path) = crate::ui::picker::Dialog::new().set_title("Choose one game'
             let pick_clicked = ui
                 .add_enabled(!checking && !state.organise.busy(), egui::Button::new("Add a disc set or file..."))
                 .on_hover_text("For a .cue, .gdi or .m3u (its tracks and discs move with it) or any single game file the library has not identified: choose its system and it joins the preview.")
+                .on_disabled_hover_text("Wait for what is running to finish, then add a disc set or file.")
                 .clicked();
 if let Some(path) = crate::ui::picker::Dialog::new().set_title("Choose a disc set (.cue, .gdi, .m3u) or a game file").pick_file_if(ui.ctx(), pick_clicked)
             {
