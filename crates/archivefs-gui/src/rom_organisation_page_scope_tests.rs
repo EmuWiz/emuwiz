@@ -503,7 +503,7 @@ fn the_scope_banner_names_the_platform_folder_or_games() {
     };
     assert_eq!(
         OrganisationScope::banner(Some(&platforms)),
-        "Renaming platform Game Boy Color (2 games). Files stay in their folders; only their names change."
+        "Renaming platform Nintendo Game Boy Color (2 games). Files stay in their folders; only their names change."
     );
     let by_id = OrganisationScope::Platforms {
         names: BTreeSet::from(["AmstradGX4000".to_string()]),
