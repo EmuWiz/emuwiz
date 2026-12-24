@@ -44,7 +44,7 @@ pub(super) struct View {
     one_per_game: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Remembered {
     pub stamp: Stamp,
     pub view: View,
