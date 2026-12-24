@@ -3771,8 +3771,22 @@ mod favourite_star_placement_tests {
 
 /// The letter buttons; the position of the one clicked.
 fn alpha_buttons(ui: &mut egui::Ui, first: &[Option<usize>; ALPHA_BUCKETS]) -> Option<usize> {
+    alpha_row(ui, first, true).0
+}
+
+/// The letters row, laid out the same whether `visible` or not, and the
+/// rect of its buttons: the place the early page keeps for it is exactly
+/// the room the letters take.
+fn alpha_row(
+    ui: &mut egui::Ui,
+    first: &[Option<usize>; ALPHA_BUCKETS],
+    visible: bool,
+) -> (Option<usize>, egui::Rect) {
     let mut jump = None;
-    ui.horizontal_wrapped(|ui| {
+    let row = ui.horizontal_wrapped(|ui| {
+        if !visible {
+            ui.set_invisible();
+        }
         ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
         // 28 letters fit one row in a 1280 window only with slim buttons.
         ui.spacing_mut().button_padding.x = 3.0;
@@ -3789,16 +3803,15 @@ fn alpha_buttons(ui: &mut egui::Ui, first: &[Option<usize>; ALPHA_BUCKETS]) -> O
         }
     });
     ui.add_space(theme::SPACE_XS);
-    jump
+    (jump, row.response.rect)
 }
 
 /// While the first cards show: the letters' place, holding the note, so the
 /// cards do not move down when the letters arrive.
 fn start_page_letters_place(ui: &mut egui::Ui) {
-    let place = ui
-        .add_visible_ui(false, |ui| alpha_buttons(ui, &[None; ALPHA_BUCKETS]))
-        .response
-        .rect;
+    // The letters themselves, invisible, in the same layout as the real
+    // row: an extra container around them took one more line of spacing.
+    let (_, place) = alpha_row(ui, &[None; ALPHA_BUCKETS], false);
     // One line, never taller than the letters it holds the place of: a
     // wrapped note moved the cards when the letters arrived. The whole
     // note is on hover when the line is cut short.
