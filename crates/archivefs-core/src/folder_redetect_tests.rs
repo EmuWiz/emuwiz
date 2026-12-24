@@ -929,8 +929,8 @@ fn measure_the_automatic_passes_on_a_library_copy() {
         return;
     };
     let db_path = dir.join("data/library.sqlite3");
-    let store = dir.join("cfg");
-    std::fs::create_dir_all(&store).unwrap();
+    std::fs::create_dir_all(dir.join("cfg")).unwrap();
+    let store = dir.join("cfg/confirmed-platform-folders.json");
     let mut db = Database::open_or_create(&db_path).unwrap();
     for run in 1..=2 {
         let started = Instant::now();
