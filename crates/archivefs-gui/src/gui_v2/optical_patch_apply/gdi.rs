@@ -13,7 +13,7 @@ use archivefs_core::dreamcast_extent_patch::{
 use eframe::egui;
 
 use super::place::Place;
-use super::{Reviewed, free_destination, shared_for, show_workflow, start_review};
+use super::{Reviewed, file_name, free_destination, shared_for, show_workflow, start_review};
 
 pub(super) fn inspect(
     descriptor: &Path,
@@ -67,20 +67,27 @@ pub(super) fn review(
             }
         ),
         format!(
-            "Replaces: {} on the disc ({} bytes, track {})",
-            extent.path, extent.byte_length, extent.source_track
+            "Replaces: {} on the disc (track {})",
+            extent.path, extent.source_track
         ),
-        format!("With: {}", replacement.display()),
-        format!("File on the disc now, SHA-256: {}", extent.source_sha256),
-        format!("Disc set fingerprint: {}", source.sha256()),
+        format!("With: {}", file_name(replacement)),
         format!(
             "{} disc sector(s) change. Every other sector, the audio tracks and the track layout are copied unchanged and verified.",
             plan.changed_sector_count()
         ),
         "The result is a byte-and-layout verified copy, not a verified game identity.".to_string(),
     ];
+    let details = vec![
+        format!("Replacement file: {}", replacement.display()),
+        format!(
+            "File on the disc now, SHA-256: {} ({} bytes)",
+            extent.source_sha256, extent.byte_length
+        ),
+        format!("Disc set fingerprint: {}", source.sha256()),
+    ];
     Ok(Reviewed {
         lines,
+        details,
         destination,
         work: None,
         prepare: Arc::new(move || plan.prepare()),
