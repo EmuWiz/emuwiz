@@ -129,6 +129,17 @@ pub(super) fn remembered_play_step(
 /// (it was listed under an older location or name).
 pub(super) const FOCUSED_NOT_LISTED: &str = "The game you were on is not in the finished list: it moved or was renamed. Search for it by name.";
 /// In place of a count that waits for storage to be looked at.
+/// What stands beside the toolbar's game count while it is not final.
+pub(super) fn count_marker(library: &super::library::Library) -> Option<&'static str> {
+    if library.still_loading() {
+        Some("so far…")
+    } else if library.checks_pending() {
+        Some(CHECKING_STORAGE_SHORT)
+    } else {
+        None
+    }
+}
+
 pub(super) const CHECKING_STORAGE_SHORT: &str = "Checking…";
 /// In place of the number of games while a live first page is shown.
 pub(super) const COUNTING_GAMES: &str = "Counting your games…";
@@ -988,10 +999,9 @@ impl App {
         let label = match (open, marks.is_empty()) {
             (false, true) => "▶ More".to_string(),
             (false, false) => format!("▶ More · {}", marks.join(" · ")),
-            (true, true) => "Fewer".to_string(),
             // The opened row shows the choices themselves; repeating them in
             // the label made it wrap onto a row of its own at 1920.
-            (true, false) => "Fewer".to_string(),
+            (true, _) => "Fewer".to_string(),
         };
         let button = ui.button(label).on_hover_text(
             "Collections, Favourites, One per Game, missing games and Library Views.",
@@ -2444,10 +2454,8 @@ impl App {
             ui.label(RichText::new(text).strong());
             // Games still arriving or storage not yet looked at: any count is
             // "so far", said once beside it and never as a final figure.
-            if self.library.still_loading() {
-                ui.small("so far…");
-            } else if self.library.checks_pending() {
-                ui.small(CHECKING_STORAGE_SHORT);
+            if let Some(marker) = count_marker(&self.library) {
+                ui.small(marker);
             }
             let search = self.filter.search.trim().to_owned();
             if !search.is_empty()

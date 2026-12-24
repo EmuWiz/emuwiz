@@ -605,3 +605,21 @@ fn a_shelf_that_was_never_scrolled_stays_at_the_top_when_games_arrive_before_the
     assert_eq!(app.browse_play.scroll_to, None);
     assert_eq!(app.browse_play.focus_game, None);
 }
+
+#[test]
+fn the_toolbar_count_says_so_far_while_games_arrive_and_nothing_once_whole() {
+    let _scope = archivefs_core::test_environment::isolate_test_data();
+    let temp = dat_fixture(&names(4));
+    audit_and_save(&temp);
+    let live = start_page::live(&temp.db).expect("a live first page");
+    assert_eq!(
+        crate::gui_v2::browse_play::count_marker(&live.library),
+        Some("so far…")
+    );
+    let whole = load_library(&temp.db).unwrap();
+    assert_eq!(
+        crate::gui_v2::browse_play::count_marker(&whole),
+        whole.checks_pending().then_some("Checking…"),
+        "a whole library is final unless its storage checks are still out"
+    );
+}
