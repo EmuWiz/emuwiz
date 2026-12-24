@@ -1062,16 +1062,36 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     // The icon buttons, then the small refresh button after them;
                     // the row wraps when the window is narrow, so the refresh
                     // button never lies on another button (it did at 1280 px).
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-                        centre_buttons(ui, app, true);
-                        if icon_only_button(ui, NavIcon::Refresh, "Refresh save locations")
-                            .clicked()
-                            && !loading
-                        {
-                            refresh = true;
-                        }
-                    });
+                    if ui.available_width() < NARROW_TOOL_ROW {
+                        // A narrow window: the tools in one menu beside the
+                        // refresh button, so the row stays one line and the
+                        // saves below it stay in view (620 px: wrapped rows
+                        // pushed the first save off the page).
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                            ui.menu_button("Save tools", |ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                                centre_buttons(ui, app, true);
+                            });
+                            if icon_only_button(ui, NavIcon::Refresh, "Refresh save locations")
+                                .clicked()
+                                && !loading
+                            {
+                                refresh = true;
+                            }
+                        });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                            centre_buttons(ui, app, true);
+                            if icon_only_button(ui, NavIcon::Refresh, "Refresh save locations")
+                                .clicked()
+                                && !loading
+                            {
+                                refresh = true;
+                            }
+                        });
+                    }
                 }
             } else {
                 ui.horizontal_wrapped(|ui| {
@@ -2146,6 +2166,10 @@ fn icon_button(ui: &mut egui::Ui, icon: NavIcon, label: &str, primary: bool) -> 
     );
     response
 }
+
+/// Below this page width the Save Centre's tool buttons go into one menu:
+/// laid out in full they would wrap onto several rows (about 900 px wide).
+const NARROW_TOOL_ROW: f32 = 700.0;
 
 /// Side padding of an icon button: the text starts this far in.
 const ICON_BUTTON_PADDING: f32 = 34.0;
