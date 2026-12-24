@@ -2661,8 +2661,30 @@ pub fn is_unfinished_rename(transaction: &RenameTransaction) -> bool {
 /// undone, and an export's links (whose source is the real game), reserve
 /// nothing. One bounded look per name; no answer keeps it reserved.
 pub fn names_an_undo_needs(transaction: &RenameTransaction) -> Vec<(PathBuf, PathBuf)> {
+    names_an_undo_may_need(transaction)
+        .into_iter()
+        .filter(|(old, _)| old_name_still_free(old))
+        .collect()
+}
+
+/// Whether a reserved old name is still free: one bounded look; no answer
+/// keeps it reserved. Asked only for a name a move would really take.
+pub fn old_name_still_free(old: &Path) -> bool {
+    #[cfg(test)]
+    FREE_LOOKS.with(|looks| looks.set(looks.get() + 1));
+    !matches!(
+        crate::source_availability::SourceProber::live().stat_bounded(old, false),
+        crate::source_availability::Bounded::Answered(_)
+    )
+}
+
+#[cfg(test)]
+thread_local!(pub(crate) static FREE_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// [`names_an_undo_needs`] without looking at the disk: the candidates, to
+/// compare in memory first.
+pub fn names_an_undo_may_need(transaction: &RenameTransaction) -> Vec<(PathBuf, PathBuf)> {
     use crate::dat::rename_apply::model::{EntryState, TransactionOperation, TransactionState};
-    use crate::source_availability::Bounded;
     let undo_started = match transaction.state {
         TransactionState::RollbackFailed => true,
         // A held game: the Undo put the others back and kept the
@@ -2676,7 +2698,6 @@ pub fn names_an_undo_needs(transaction: &RenameTransaction) -> Vec<(PathBuf, Pat
     if !undo_started {
         return Vec::new();
     }
-    let prober = crate::source_availability::SourceProber::live();
     transaction
         .entries
         .iter()
@@ -2686,12 +2707,6 @@ pub fn names_an_undo_needs(transaction: &RenameTransaction) -> Vec<(PathBuf, Pat
                     entry.state,
                     EntryState::Applied | EntryState::RollbackFailed
                 )
-        })
-        .filter(|entry| {
-            !matches!(
-                prober.stat_bounded(&entry.source_path, false),
-                Bounded::Answered(_)
-            )
         })
         .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
         .collect()
@@ -2806,10 +2821,12 @@ pub fn refuse_if_unfinished_rename(
         moves.push((save.source.as_path(), save.destination.as_path()));
     }
     for transaction in journals.iter() {
-        for (old, now) in names_an_undo_needs(transaction) {
+        // In memory first; one look only for a name a move really takes.
+        for (old, now) in names_an_undo_may_need(transaction) {
             if moves.iter().any(|(from, to)| {
                 fold_case(to) == fold_case(&old) && fold_case(from) != fold_case(&now)
-            }) {
+            }) && old_name_still_free(&old)
+            {
                 return Err(format!(
                     "{} is the old name of a file that an earlier Undo could not put back yet (History: {}). Choose another name, or finish that Undo first in History. Nothing was changed.",
                     file_name_of(&old),
