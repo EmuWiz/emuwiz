@@ -6305,3 +6305,142 @@ fn a_save_made_since_under_the_second_discs_name_is_counted_and_goes_back() {
         "it went back with the set"
     );
 }
+
+/// A scratch home whose ES-DE reads its ROM folder from `rom_folder`, with
+/// one RetroArch playlist listing `games`.
+fn home_with_silent_es_de(lib: &Lib, rom_folder: &Path, games: &[&Path]) -> (PathBuf, PathBuf) {
+    let home = lib.temp.path().join("home");
+    let settings = home.join("ES-DE/settings");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("es_settings.xml"),
+        format!(
+            "<?xml version=\"1.0\"?>\n<string name=\"ROMDirectory\" value=\"{}\" />\n",
+            rom_folder.display()
+        ),
+    )
+    .unwrap();
+    let list = playlist(
+        &home.join(".config/retroarch/playlists"),
+        "Nintendo - NES.lpl",
+        games,
+    );
+    (home, list)
+}
+
+fn gate_with_silent(mounted: &str) -> std::sync::Arc<crate::bounded_paths::PathGate> {
+    use crate::repair::duplicate_storage::StorageMap;
+    std::sync::Arc::new(crate::bounded_paths::PathGate::with(
+        StorageMap::from_mountinfo(&format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+        )),
+        std::time::Duration::from_millis(150),
+        std::time::Duration::from_secs(30),
+    ))
+}
+
+#[test]
+fn with_es_de_silent_the_lists_wait_untouched_and_follow_once_the_drive_answers() {
+    use super::playlist_follow::{
+        FollowKind, HOME_LISTS_WAIT, applied_moves, finish_follows, follow_in_home,
+        mark_follow_pending, pending_follow_count,
+    };
+    crate::test_environment::isolate_test_data();
+    let mounted = "/es-de-roms-silent-follow-test";
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let (home, list) = home_with_silent_es_de(&lib, &Path::new(mounted).join("ROMs"), &[&lib.game]);
+    let gate = gate_with_silent(mounted);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let rom_folder = Path::new(mounted).join("ROMs");
+    assert_eq!(gate.ask(&rom_folder, move || held.recv().is_ok()), None);
+
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let id = outcome.transaction.transaction_id.clone();
+    mark_follow_pending(&lib.journal(), &id);
+    let started = std::time::Instant::now();
+    let said = crate::bounded_paths::with_gate(&gate, || {
+        follow_in_home(
+            Some(&home),
+            &lib.journal(),
+            &[id.as_str()],
+            FollowKind::Follow,
+            &applied_moves(&outcome.transaction),
+        )
+    });
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(said.as_deref(), Some(HOME_LISTS_WAIT));
+    assert!(preview.destination.exists(), "the game was renamed");
+    assert_eq!(
+        listed(&list),
+        [lib.game.to_string_lossy()],
+        "list untouched"
+    );
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "left for later");
+
+    // The drive answers: the catch-up follows from where the files are.
+    release.send(()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
+    assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}
+
+#[test]
+fn an_undo_while_es_de_is_silent_never_leaves_a_list_naming_the_new_file() {
+    use super::playlist_follow::{
+        FollowKind, applied_moves, finish_follows, follow_in_home, mark_follow_pending,
+        pending_follow_count,
+    };
+    crate::test_environment::isolate_test_data();
+    let mounted = "/es-de-roms-silent-undo-test";
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let (home, list) = home_with_silent_es_de(&lib, &Path::new(mounted).join("ROMs"), &[&lib.game]);
+    let gate = gate_with_silent(mounted);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    assert_eq!(
+        gate.ask(&Path::new(mounted).join("ROMs"), move || held
+            .recv()
+            .is_ok()),
+        None
+    );
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let id = outcome.transaction.transaction_id.clone();
+    mark_follow_pending(&lib.journal(), &id);
+    crate::bounded_paths::with_gate(&gate, || {
+        follow_in_home(
+            Some(&home),
+            &lib.journal(),
+            &[id.as_str()],
+            FollowKind::Follow,
+            &applied_moves(&outcome.transaction),
+        )
+    });
+    // Undo before the lists followed, while the drive is still silent.
+    let mut transaction = outcome.transaction;
+    rollback_organisation_transaction(
+        &mut transaction,
+        &lib.journal(),
+        &no_cancel(),
+        &preview.source_root,
+    )
+    .unwrap();
+    assert!(lib.game.exists());
+    crate::bounded_paths::with_gate(&gate, || {
+        finish_follows(Some(&home), &lib.journal(), Some(std::slice::from_ref(&id)))
+    });
+    assert_eq!(listed(&list), [lib.game.to_string_lossy()]);
+    // The drive answers: the catch-up leaves the list at the old name.
+    release.send(()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
+    assert_eq!(
+        listed(&list),
+        [lib.game.to_string_lossy()],
+        "never the new name"
+    );
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}

@@ -1176,6 +1176,9 @@ pub fn finish_follows(
             &moves,
         ));
     }
+    // A line said by every batch (lists left for later) is said once.
+    let mut said = std::collections::BTreeSet::new();
+    lines.retain(|line| said.insert(line.clone()));
     // Many batches: one account of the whole, not each batch's lines.
     if ids.len() > 1 {
         let new: Vec<PlaylistEvent> = ids
@@ -1440,6 +1443,24 @@ fn follow_in_home_locked(
     if moves.is_empty() {
         return None;
     }
+    // The person's own lists (RetroArch playlists, ES-DE's gamelists, ROM
+    // folder and artwork) are read and written directly, so the folders they
+    // live in are asked first through the storage gate (only asked: the
+    // reading and writing never run where they could be given up and then
+    // write later, in the middle of an Undo). One that does not answer: none
+    // of them is read or written now, the pending mark stays, and
+    // `finish_follows` does it later from where the files are then.
+    if let Some(home) = home
+        && home_lists_not_answering(home)
+    {
+        return Some(
+            match kind {
+                FollowKind::Undo => HOME_LISTS_WAIT_UNDO,
+                FollowKind::Follow => HOME_LISTS_WAIT,
+            }
+            .to_string(),
+        );
+    }
     let es_de_open = home.is_some() && crate::es_de_gamelist_relink::es_de_may_be_running();
     // Without a home folder (tests) no ES-DE of the person's is in play, so
     // whatever else runs on this computer is not looked at.
@@ -1513,6 +1534,50 @@ fn follow_in_home_locked(
         }
     }
     (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// Said when the person's own lists were left for later: what is promised is
+/// exactly when [`finish_follows`] runs (the next start, or "Finish pending
+/// artwork and game list updates"; an Undo of this rename runs it too).
+pub const HOME_LISTS_WAIT: &str = "The games were renamed. RetroArch, ES-DE or RomM lists on a drive that did not answer were not updated yet; EmuWiz updates them the next time it starts once that drive answers, or when you choose Finish pending artwork and game list updates.";
+/// The same after an Undo.
+pub const HOME_LISTS_WAIT_UNDO: &str = "The games were put back. RetroArch, ES-DE or RomM lists on a drive that did not answer were not updated yet; EmuWiz updates them the next time it starts once that drive answers, or when you choose Finish pending artwork and game list updates.";
+
+/// Whether a folder the person's own lists live in does not answer (or its
+/// drive is disconnected): `home`'s RetroArch playlist folders, ES-DE's
+/// folder, its ROM folder (as set) and its artwork folder. Asked through the
+/// caller's storage gate, or one of its own.
+fn home_lists_not_answering(home: &Path) -> bool {
+    use crate::bounded_paths::{PathGate, Storage, current_gate, storage_of, with_gate};
+    use crate::es_de_gamelist_relink as es_de;
+    let gate = current_gate().unwrap_or_else(|| std::sync::Arc::new(PathGate::new()));
+    with_gate(&gate, || {
+        let asked = home.to_path_buf();
+        // Reading ES-DE's settings is itself a look at the home drive.
+        let Some(folders) = crate::look_through_a_gate(home, move || {
+            let es_de_root = es_de::es_de_root(&asked);
+            let rom_root =
+                crate::emulator_environment::es_de_metadata::configured_rom_directory(&es_de_root)
+                    .unwrap_or_else(|| asked.join("ROMs"));
+            let mut folders = vec![
+                asked.join(".config/retroarch"),
+                asked.join(".var/app/org.libretro.RetroArch/config/retroarch"),
+                crate::es_de_media_follow::media_root(&asked),
+                rom_root,
+                es_de_root,
+            ];
+            folders.dedup();
+            folders
+        }) else {
+            return true;
+        };
+        folders.iter().any(|folder| {
+            matches!(
+                storage_of(folder),
+                Storage::NotAnswering | Storage::Disconnected
+            )
+        })
+    })
 }
 
 /// The person's own RetroArch playlists and ES-DE gamelists.
