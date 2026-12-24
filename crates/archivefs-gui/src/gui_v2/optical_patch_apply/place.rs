@@ -223,6 +223,8 @@ pub(super) enum LibraryUpdate {
     Read,
     /// The next "Search for Games" shows the change.
     Later,
+    /// The copy is gone and no entry for it was found.
+    NoneFound,
     /// This folder holds one of the game folders, so it was not added.
     NotAdded(PathBuf),
     /// The copy is in this game folder, which is switched off.
@@ -334,13 +336,14 @@ pub(super) fn update_library_at(
         // Only the copy's own folder and its entries are looked at: the game
         // folder around it may be large.
         Relation::Inside => {
-            let there = std::fs::symlink_metadata(destination).is_ok();
-            let done = if there {
-                archivefs_core::list_new_folder_at(config, database, destination)
-            } else {
-                archivefs_core::unlist_removed_folder_at(config, database, destination)
-            };
-            match done {
+            if std::fs::symlink_metadata(destination).is_ok() {
+                return match archivefs_core::list_new_folder_at(config, database, destination) {
+                    Ok(_) => LibraryUpdate::Read,
+                    Err(_) => LibraryUpdate::Later,
+                };
+            }
+            match archivefs_core::unlist_removed_folder_at(config, database, destination) {
+                Ok(0) => LibraryUpdate::NoneFound,
                 Ok(_) => LibraryUpdate::Read,
                 Err(_) => LibraryUpdate::Later,
             }

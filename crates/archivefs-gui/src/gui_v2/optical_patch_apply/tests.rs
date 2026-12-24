@@ -930,6 +930,14 @@ fn a_copy_inside_a_game_folder_is_listed_without_adding_the_folder_again() {
         LibraryUpdate::Read
     );
     assert_eq!(present(), before);
+    // Asked again, there is no entry left to take off, and the page says so.
+    let again = place::update_library_at(&config, &database, &copy);
+    assert_eq!(again, LibraryUpdate::NoneFound);
+    let said = library_note(Action::Undo, Some(&again)).unwrap();
+    assert!(
+        said.starts_with("If it is still in your Game Library"),
+        "{said}"
+    );
     // Put back, it is listed again, once.
     fs::rename(&kept, &copy).unwrap();
     assert_eq!(

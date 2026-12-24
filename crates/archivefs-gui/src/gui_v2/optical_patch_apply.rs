@@ -396,7 +396,10 @@ fn library_note(action: Action, update: Option<&LibraryUpdate>) -> Option<String
         (LibraryUpdate::Later, Action::Undo) => {
             Some("The library still lists it until your next Search for Games.".into())
         }
-        (LibraryUpdate::Later, Action::Publish) => {
+        (LibraryUpdate::NoneFound, Action::Undo) => Some(
+            "If it is still in your Game Library, the next Search for Games takes it off.".into(),
+        ),
+        (LibraryUpdate::Later | LibraryUpdate::NoneFound, Action::Publish) => {
             Some("The library lists it after your next Search for Games.".into())
         }
         // Never listed, so nothing is left behind.

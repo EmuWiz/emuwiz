@@ -226,3 +226,28 @@ fn without_a_complete_search_or_on_another_drive_nothing_is_marked_missing() {
     assert!(unlist(&f, &copy).is_err());
     assert_eq!(counts(&f), (2, 0));
 }
+
+/// A search that could not read everything is no proof, however recent.
+#[test]
+fn after_a_search_that_could_not_read_a_folder_nothing_is_marked_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(&[("games", true)]);
+    let copy = f.copy("games/Copy");
+    let locked = f.copy("games/Locked");
+    f.scan("games");
+    assert_eq!(counts(&f), (2, 0));
+    let games = f.root.join("games");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&locked).is_ok() {
+        eprintln!("NOT TESTED: these rights ignore folder permissions");
+        return;
+    }
+    let _ = crate::scan_source_folder_at(&f.config, &f.database, &games, "test");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&copy, f.root.join("kept")).unwrap();
+    assert!(unlist(&f, &copy).is_err());
+    assert_eq!(counts(&f), (2, 0));
+    // The next complete search takes it off, as the page says.
+    f.scan("games");
+    assert_eq!(counts(&f), (1, 1));
+}
