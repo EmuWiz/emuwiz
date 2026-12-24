@@ -1419,10 +1419,16 @@ impl RomOrganisationPageState {
                     self.applied = Some(outcome.transaction.clone());
                 }
                 let (message, complete) = apply_result_report(self.mode, &outcome.summary);
-                self.result_message = Some(match &playlists {
-                    Some(line) => format!("{message} {line}"),
-                    None => message,
-                });
+                let held = archivefs_core::dat::rom_organisation::rename_guard::held_back_line(
+                    &outcome.transaction,
+                );
+                self.result_message = Some(
+                    std::iter::once(message)
+                        .chain(held)
+                        .chain(playlists.clone())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
                 self.result_complete = complete;
                 // Files or links changed on disk: list them again, so the
                 // next preview starts from where they are now.

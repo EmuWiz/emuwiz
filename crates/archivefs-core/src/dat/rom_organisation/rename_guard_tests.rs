@@ -1796,6 +1796,12 @@ fn bulk_rename_holds_the_game_that_would_take_a_name_an_unfinished_undo_needs() 
             .unwrap()
             .contains("is the old name")
     );
+    let line = super::rename_guard::held_back_line(&outcome.transaction).unwrap();
+    assert!(
+        line.starts_with("Left as it was: loose one.nes. Quest.nes is the old name")
+            && !line.contains("more."),
+        "{line}"
+    );
     assert!(taker.exists() && !held.exists());
     assert!(!free.exists() && lib.root.join("nes/Free (USA).nes").exists());
 

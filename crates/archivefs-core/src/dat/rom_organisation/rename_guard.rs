@@ -724,6 +724,46 @@ pub fn block_reserved_proposals(
     reserved.ok()?.damaged_notice()
 }
 
+/// The game each of `entries` belongs to; a file of a disc set, and a save of
+/// one, belongs to the whole set (its lead).
+fn game_or_set_of(
+    entries: &[crate::dat::rename_apply::model::TransactionEntry],
+) -> impl Fn(&crate::dat::rename_apply::model::TransactionEntry) -> PathBuf + use<> {
+    use crate::database::organisation_paths::disc_set_of;
+    let sets: HashMap<PathBuf, PathBuf> = entries
+        .iter()
+        .filter_map(|entry| Some((entry.source_path.clone(), disc_set_of(entry)?.into())))
+        .collect();
+    move |entry| {
+        let key = super::game_rename::game_key_of(entry);
+        sets.get(&key).cloned().unwrap_or(key)
+    }
+}
+
+/// For the result: the first game (or disc set) this run held back, with
+/// why, and how many more there are.
+pub fn held_back_line(transaction: &crate::dat::rename_apply::RenameTransaction) -> Option<String> {
+    let key_of = game_or_set_of(&transaction.entries);
+    let mut first = None;
+    let mut games = BTreeSet::new();
+    for entry in &transaction.entries {
+        if entry.state == crate::dat::rename_apply::model::EntryState::Skipped
+            && let Some(why) = &entry.failure_reason
+        {
+            let key = key_of(entry);
+            first.get_or_insert_with(|| (key.clone(), why));
+            games.insert(key);
+        }
+    }
+    let (game, why) = first?;
+    let more = match games.len() - 1 {
+        0 => String::new(),
+        n => format!(" And {n} more."),
+    };
+    let name = game.file_name().unwrap_or_default().to_string_lossy();
+    Some(format!("Left as it was: {name}. {why}{more}"))
+}
+
 /// The [`HoldBack`](crate::dat::rename_apply::executor::HoldBack) gate of
 /// every rename and move of `entries`: a game (with its saves; a disc set
 /// whole) that would take a name an unfinished Undo needs is held back with
@@ -736,17 +776,8 @@ pub fn reserved_names_gate(
     entries: &[crate::dat::rename_apply::model::TransactionEntry],
     mut then: Option<crate::dat::rename_apply::executor::HoldBackGate>,
 ) -> crate::dat::rename_apply::executor::HoldBackGate {
-    use super::game_rename::game_key_of;
     use crate::database::organisation_paths::disc_set_of;
-    let sets: HashMap<PathBuf, PathBuf> = entries
-        .iter()
-        .filter_map(|entry| Some((entry.source_path.clone(), disc_set_of(entry)?.into())))
-        .collect();
-    // A save of one file of a set waits with the whole set.
-    let key_of = move |entry: &crate::dat::rename_apply::model::TransactionEntry| {
-        let key = game_key_of(entry);
-        sets.get(&key).cloned().unwrap_or(key)
-    };
+    let key_of = game_or_set_of(entries);
     let mut moves: HashMap<PathBuf, Vec<(PathBuf, PathBuf)>> = HashMap::new();
     let mut leads = BTreeSet::new();
     for entry in entries {
