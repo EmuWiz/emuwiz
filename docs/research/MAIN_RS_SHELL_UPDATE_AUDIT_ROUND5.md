@@ -1,7 +1,7 @@
 # EmuWiz Main Shell / Update Ownership Audit — Round 5
 
 Audit date: 2026-09-16  
-Worktree: `/home/davedap/emuwiz-main-release-fix`  
+Worktree: `/home/user/emuwiz-main-release-fix`  
 Starting revision: `bdbb86b020561ba93cf72053ff9000e0c2305723`  
 Scope: read-only architecture audit. No production Rust was changed.
 
