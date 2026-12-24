@@ -752,6 +752,7 @@ impl App {
         // view switch never sit flush against the window edge.
         let page_width = ui.available_width() - theme::SPACE_MD;
 
+        self.folder_names_notice_row(ui);
         let sort_in_toolbar = self.browse_play_toolbar(ui);
         let short = ui.ctx().screen_rect().height() < VIEW_MENU_BELOW;
         if preview.is_some() {

@@ -30,6 +30,8 @@ pub(super) enum Action {
     BackToGame(i64),
     CheckAgain,
     Dismiss,
+    /// Start EmuWiz's own download of this emulator (managed id).
+    Download(&'static str),
 }
 
 /// How the player gets one option.
@@ -63,6 +65,10 @@ pub(super) enum How {
 pub(super) struct Row {
     pub name: String,
     pub how: How,
+    /// The managed-download id when EmuWiz can download this emulator itself:
+    /// the panel then has a button that starts it (the install still asks the
+    /// person its usual questions).
+    pub download: Option<&'static str>,
 }
 
 /// Emulators the Download emulator section offers today (the bootstrap
@@ -168,7 +174,18 @@ fn row(choice: &Choice, retroarch_installed: bool, elsewhere: Option<&'static st
             None => How::Manual,
         }
     };
-    Row { name, how }
+    let download = match (
+        &how,
+        emulator_download_spec(&choice.emulator.to_ascii_lowercase()),
+    ) {
+        (How::DownloadBelow, Some(spec)) => Some(spec.id),
+        _ => None,
+    };
+    Row {
+        name,
+        how,
+        download,
+    }
 }
 
 fn how_text(how: &How) -> String {
@@ -178,7 +195,7 @@ fn how_text(how: &How) -> String {
             "Found on this computer, but EmuWiz can't start it for this game yet. Choose the installation to use on the emulator cards below."
         }
         How::DownloadBelow => {
-            "EmuWiz can download it: use Download emulator further down this page."
+            "EmuWiz can download it for you. Nothing is installed until you approve it."
         }
         How::Official { .. } => "Install it from its official page, then press Check again.",
         How::Manual => "Install it the usual way for your computer, then press Check again.",
@@ -205,6 +222,7 @@ pub(super) fn emulator_panel(ui: &mut egui::Ui, game: &SetupGame, rows: &[Row]) 
     let rows: Vec<Row> = rows
         .iter()
         .map(|row| Row {
+            download: row.download,
             name: row.name.clone(),
             how: if row.how == How::Ready && answer == Some(false) {
                 How::FoundNotStartable
@@ -244,6 +262,11 @@ pub(super) fn emulator_panel(ui: &mut egui::Ui, game: &SetupGame, rows: &[Row]) 
                         ui.hyperlink_to("Official page", url);
                     }
                     _ => {}
+                }
+                if let Some(id) = row.download
+                    && ui.button(format!("Download {}", row.name)).clicked()
+                {
+                    action = Some(Action::Download(id));
                 }
             });
         }

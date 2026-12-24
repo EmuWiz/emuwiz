@@ -32,6 +32,16 @@ fn an_emulator_emuwiz_downloads_itself_points_to_the_download_section() {
     let found = rows("PS2", &[], &RetroArchCores::default());
     assert_eq!(found[0].name, "PCSX2");
     assert_eq!(found[0].how, How::DownloadBelow);
+    // The panel has a button that starts that download; it carries the
+    // managed id, so the emulator is already picked.
+    assert_eq!(found[0].download, Some("pcsx2"));
+}
+
+#[test]
+fn an_emulator_only_installed_by_hand_gets_no_download_button() {
+    let found = rows("Game Boy", &[], &RetroArchCores::default());
+    assert_eq!(found[0].name, "mGBA");
+    assert!(found.iter().all(|row| row.download.is_none()));
 }
 
 #[test]

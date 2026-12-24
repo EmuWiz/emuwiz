@@ -4327,6 +4327,18 @@ impl App {
             }
             Action::CheckAgain => self.refresh_environment(context),
             Action::Dismiss => self.clear_setup_for_game(),
+            // The same start the Download emulator button below makes: the
+            // plan is shown there and nothing is installed without approval.
+            Action::Download(id) => {
+                if let Some(workflows) = self.native_workflows.as_mut() {
+                    workflows.app.emulator_download_page.handle(
+                        crate::emulator_download_page::EmulatorDownloadPageAction::Resolve(
+                            id.to_string(),
+                        ),
+                        context.clone(),
+                    );
+                }
+            }
         }
     }
 

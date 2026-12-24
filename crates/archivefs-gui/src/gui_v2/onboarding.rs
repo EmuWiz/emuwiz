@@ -919,7 +919,15 @@ pub(super) fn setup_steps(snapshot: &EnvironmentSnapshot, library: &Library) -> 
                 "Checked when you prepare to play"
             },
             detail: "Some systems need original system software before games can start.".into(),
-            action: None,
+            // The emulator comes first; then the page that lists the system
+            // software each system asks for.
+            action: if library.games.is_empty() {
+                None
+            } else if emulators == 0 {
+                Some(("Open Emulator Setup", Section::Emulators))
+            } else {
+                Some(("Open BIOS / Firmware", Section::Firmware))
+            },
         },
         SetupStep {
             title: "5. Ready to play",
@@ -934,7 +942,14 @@ pub(super) fn setup_steps(snapshot: &EnvironmentSnapshot, library: &Library) -> 
                 "Choose a Games folder first"
             },
             detail: "Setup is resumable; it does not need to be completed all at once.".into(),
-            action: None,
+            // Whatever is still missing, with the button for it.
+            action: if library.games.is_empty() {
+                Some(("Add a Games folder", Section::Sources))
+            } else if emulators == 0 {
+                Some(("Open Emulator Setup", Section::Emulators))
+            } else {
+                None
+            },
         },
     ]
 }
