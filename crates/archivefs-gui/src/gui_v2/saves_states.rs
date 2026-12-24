@@ -594,7 +594,7 @@ pub(super) mod folder_mounts {
         };
         let mut known = read(file);
         let before = known.len();
-        known.retain(|_, mount| mount != drive);
+        known.retain(|_, mount| mount.as_path() != drive);
         let removed = before - known.len();
         if removed > 0 {
             write(file, &known)?;

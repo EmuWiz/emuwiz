@@ -6,6 +6,7 @@
 //! drive's saves are found by the next check as usual.
 
 use super::saves_states::{DISCONNECTED, not_checked_now};
+use eframe::egui;
 use std::path::{Path, PathBuf};
 
 /// The button under the disconnected note, one per drive.

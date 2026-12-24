@@ -8,6 +8,7 @@ use archivefs_core::persistent_state_inventory::{
     PortabilityClass, StateEmulator, StatePathOrigin,
 };
 use archivefs_core::repair::duplicate_storage::StorageMap;
+use eframe::egui;
 
 fn record(path: &str, kept: bool) -> PersistentStateRecord {
     PersistentStateRecord {
@@ -232,8 +233,9 @@ fn a_drive_that_does_not_answer_is_not_offered() {
         folder,
         None,
     )];
+    let held = std::sync::Arc::new(std::sync::Mutex::new(held));
     let (_, silent) = roots_that_answer(roots, &silent_gate, move |_| {
-        let _ = held.recv();
+        let _ = held.lock().map(|held| held.recv());
         Storage::Present
     });
     let _ = release.send(());

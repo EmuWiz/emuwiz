@@ -2604,7 +2604,7 @@ mod tests {
                 path: drive.clone(),
                 emulator: Some("xemu".into()),
                 profile: None,
-                artifact_type: SaveArtifactType::PsMemoryCard,
+                artifact_type: SaveArtifactType::Other,
                 provenance: SaveProvenance::ConfiguredPath,
             },
             game_identity: None,
