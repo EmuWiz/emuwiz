@@ -380,11 +380,17 @@ fn a_folder_that_disagrees_with_one_above_or_inside_still_asks() {
 }
 
 #[test]
-fn the_iigs_and_pc_folders_stay_out_of_the_automatic_pass() {
+fn the_pc_folder_stays_out_of_the_automatic_pass() {
     let mut lib = Lib::new();
-    lib.game("apple-iigs/Game.iso", Some(("Apple II", "folder_alias")));
     lib.game("pc/Game.iso", Some(("PC", "folder_alias")));
     assert_eq!(auto(&mut lib), None);
+}
+
+#[test]
+fn an_apple_iigs_folder_is_settled_by_its_name_once_the_iigs_is_a_system() {
+    let mut lib = Lib::new();
+    lib.game("apple-iigs/Game.iso", Some(("Apple IIGS", "folder_alias")));
+    assert_eq!(auto(&mut lib).unwrap().folders, 1);
 }
 
 #[test]
@@ -535,4 +541,51 @@ fn a_folder_left_to_the_person_is_never_confirmed_by_its_name() {
     keep_asking_about(&lib.db_path, &lib.root.join("amiga")).unwrap();
     assert_eq!(auto(&mut lib), None);
     assert_eq!(lib.system_of("amiga/Ants.adf"), folder_alias("Amiga"));
+}
+
+#[test]
+fn a_moved_system_is_corrected_with_undo_but_stronger_sources_stay() {
+    let mut lib = Lib::new();
+    // Earlier lists folded the IIGS into Apple II.
+    lib.game("apple-iigs/Old.iso", Some(("Apple II", "folder_alias")));
+    lib.game("apple-iigs/Chosen.iso", Some(("Apple II", "manual")));
+    lib.game("apple-iigs/Verified.iso", Some(("Apple II", "verified_dat")));
+    lib.game("apple-iigs/Header.iso", Some(("Apple II", "header_identity")));
+    let looked = look_again_if_due(&mut lib.db, &lib.db_path, &lib.store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(looked.set, 1);
+    assert_eq!(
+        lib.system_of("apple-iigs/Old.iso"),
+        folder_alias("Apple IIGS")
+    );
+    for stays in ["Chosen", "Verified", "Header"] {
+        let (platform, _) = lib.system_of(&format!("apple-iigs/{stays}.iso")).unwrap();
+        assert_eq!(platform, "Apple II", "{stays} must stay put");
+    }
+    // The one Undo takes it back to Apple II.
+    assert_eq!(undo(&mut lib.db, &lib.db_path, &lib.store).unwrap(), 1);
+    assert_eq!(
+        lib.system_of("apple-iigs/Old.iso"),
+        folder_alias("Apple II")
+    );
+}
+
+#[test]
+fn a_file_ending_alone_never_sets_the_iigs_and_a_folder_name_does() {
+    let root = std::path::Path::new("/lib");
+    assert_eq!(
+        system_from_folder_name(&root.join("misc/Game.2mg"), root),
+        FolderNameSays::Ask {
+            reason: "No system in the list goes by this folder's name.".into()
+        }
+    );
+    assert_eq!(
+        system_from_folder_name(&root.join("apple-iigs/Game.2mg"), root),
+        FolderNameSays::System("Apple IIGS".into())
+    );
+    assert!(matches!(
+        system_from_folder_name(&root.join("roms/Game.2mg"), root),
+        FolderNameSays::Ask { reason } if reason == "This name does not say a system."
+    ));
 }

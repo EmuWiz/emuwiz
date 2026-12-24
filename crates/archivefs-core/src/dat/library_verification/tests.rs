@@ -2901,3 +2901,63 @@ fn several_disks_are_saved_under_the_games_name() {
         assert!(entry.contains("(Disk 1"), "{entry}");
     }
 }
+
+/// An IIGS list belongs to Apple IIGS: the same made-up disk image, matched
+/// by a small list, is verified under the right system before the move to
+/// Apple IIGS (an Apple II game is not in its population), after it, and
+/// the stored result is untouched by the move and by its Undo.
+#[test]
+fn an_iigs_list_verifies_only_apple_iigs_and_survives_the_move_and_its_undo() {
+    let mut f = Fixture::new();
+    f.write_dat("Apple IIGS - Games - [2MG] (TOSEC-v2024-07-03_CM)");
+    std::fs::create_dir(f.root.join("apple-iigs")).unwrap();
+    f.add(
+        1,
+        "apple-iigs/a.2mg",
+        Some(b"matching synthetic tape"),
+        Some("Apple II"),
+    );
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "UPDATE platform_assignments SET source = 'folder_alias' WHERE archive_id = 1",
+            [],
+        )
+        .unwrap();
+    let totals = |platform: &str| {
+        preview_library_verification(f.resolved(), f.db.clone(), platform.into(), None).map(
+            |preview| {
+                preview
+                    .execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
+                    .unwrap()
+            },
+        )
+    };
+    // An IIGS list is never used for an Apple II game.
+    assert!(totals("Apple II").is_err());
+    // The folder name moves the game to Apple IIGS; the check verifies it there.
+    let store = f.dir.path().join("store");
+    let mut db = Database::open_or_create(&f.db).unwrap();
+    let looked = crate::folder_redetect::look_again_if_due(&mut db, &f.db, &store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(looked.set, 1);
+    assert_eq!(totals("Apple IIGS").unwrap().verified, 1);
+    // Undo puts it back as Apple II; the saved result is still there and an
+    // Apple II check still refuses the IIGS list instead of changing it.
+    assert_eq!(
+        crate::folder_redetect::undo(&mut db, &f.db, &store).unwrap(),
+        1
+    );
+    assert!(totals("Apple II").is_err());
+    let kept: i64 = rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM library_dat_identities WHERE archive_id = 1 \
+             AND verification_state = 'verified_single_match'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 1);
+}

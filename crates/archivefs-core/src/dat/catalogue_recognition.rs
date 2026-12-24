@@ -173,7 +173,7 @@ const REVIEWED_SYSTEM_NAMES: &[(&str, &[&str])] = &[
     ("Apple - II", &["Apple II"]),
     ("Apple - IIe", &["Apple II"]),
     ("Apple - II Plus", &["Apple II"]),
-    ("Apple - IIGS", &["Apple II"]),
+    ("Apple - IIGS", &["Apple IIGS"]),
     ("Atari - 8-bit Family", &["Atari 8-bit"]),
     ("Nintendo - New Nintendo 3DS", &["Nintendo 3DS"]),
     ("Sinclair - ZX Spectrum +3", &["ZX Spectrum"]),
@@ -671,7 +671,7 @@ const REVIEWED_TOSEC_SYSTEMS: &[(&str, &str)] = &[
         "Dragon / Tandy CoCo",
     ),
     ("Apple II - Hard Disks", "Apple II"),
-    ("Apple IIGS - Hard Disks", "Apple II"),
+    ("Apple IIGS - Hard Disks", "Apple IIGS"),
 ];
 
 /// Reviewed makers that lead a No-Intro / Redump style name. Any other

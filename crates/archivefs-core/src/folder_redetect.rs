@@ -110,22 +110,6 @@ fn fingerprint(database: &Database) -> crate::Result<String> {
     ))
 }
 
-/// Whether a folder name is one of the Apple IIGS's: until it is a system of
-/// its own, those stay out of the automatic passes.
-fn names_the_iigs(name: &str) -> bool {
-    let text: String = name
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    text.contains("iigs") || text.contains("apple2gs")
-}
-
-fn path_names_the_iigs(path: &Path) -> bool {
-    path.components()
-        .any(|part| names_the_iigs(&part.as_os_str().to_string_lossy()))
-}
-
 /// Whether a folder above `folder` is named for another system than
 /// `platform`: the two disagree, so a person is asked.
 fn above_names_another(folder: &Path, platform: &str) -> bool {
@@ -153,6 +137,65 @@ pub struct Looked {
     pub replaced_guess: usize,
 }
 
+/// What a game's folder names say about its system: the one answer Detect
+/// Systems and Identify Games both use. It reads no file. A name is a hint,
+/// never a verified identity.
+///
+/// [`system_from_folder_name`] knows nothing of a folder the person confirmed
+/// or of a stronger source (their choice, a header, a catalogue match): every
+/// caller must check those first, and never let a folder name win over them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderNameSays {
+    /// The nearest folder named for a system gives it (exact alias only).
+    System(String),
+    /// The names do not settle it; `reason` is one plain sentence.
+    Ask { reason: String },
+}
+
+/// Names that are a place, a format or a collection, not a system.
+const NOT_A_SYSTEM: &[&str] = &[
+    "roms",
+    "rom",
+    "games",
+    "game",
+    "hacks",
+    "hack",
+    "ipf",
+    "downloads",
+    "misc",
+    "other",
+    "new",
+    "backup",
+    "tosec",
+    "no-intro",
+    "nointro",
+];
+
+/// Folder name -> system, or ask with the reason. The single rule for the
+/// folder-name tier: exact alias in the platform list, nearest folder wins,
+/// never a file ending alone.
+#[must_use]
+pub fn system_from_folder_name(path: &Path, source_root: &Path) -> FolderNameSays {
+    if let Some((platform, _)) =
+        crate::detect_platform_from_folder_alias_with_match(path, source_root)
+    {
+        return FolderNameSays::System(platform.to_string());
+    }
+    let nearest = path
+        .parent()
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let reason = if NOT_A_SYSTEM.contains(&nearest.as_str()) || nearest.is_empty() {
+        "This name does not say a system."
+    } else {
+        "No system in the list goes by this folder's name."
+    };
+    FolderNameSays::Ask {
+        reason: reason.into(),
+    }
+}
+
 /// The games with no system, or a guess from the path, and the system their
 /// folder name gives. Read-only; reads no game file.
 pub fn from_folder_names(
@@ -161,17 +204,23 @@ pub fn from_folder_names(
 ) -> crate::Result<Vec<(i64, String)>> {
     let mut found = Vec::new();
     for game in database.all_folder_games()? {
-        let open = match &game.current {
-            None => true,
-            Some((_, source)) => source == crate::unsystemed_folders::GUESS_SOURCE,
-        };
         // A folder the person confirmed is theirs, whatever its name says.
-        if !open || folders::nearest(rules, &game.path).is_some() {
+        if folders::nearest(rules, &game.path).is_some() {
             continue;
         }
-        if let Some((platform, _)) =
-            crate::detect_platform_from_folder_alias_with_match(&game.path, &game.source_root)
-        {
+        let FolderNameSays::System(platform) =
+            system_from_folder_name(&game.path, &game.source_root)
+        else {
+            continue;
+        };
+        let open = match &game.current {
+            None => true,
+            Some((current, source)) => {
+                source == crate::unsystemed_folders::GUESS_SOURCE
+                    || (source == "folder_alias" && *current != platform)
+            }
+        };
+        if open {
             found.push((game.archive_id, platform.to_string()));
         }
     }
@@ -268,9 +317,7 @@ pub fn confirm_named_folders(
             .map(|name| name.to_string_lossy().into_owned())
             .and_then(|name| crate::platform::detect::platform_for_folder_name(&name))
             .is_some_and(|platform| platform.id == candidate.platform);
-        let iigs = candidate.platform == "Apple II" && path_names_the_iigs(&candidate.folder);
         if !named_by_itself
-            || iigs
             || candidate.games == 0
             || candidate.mixed > 0
             || candidate.own_folder > 0
