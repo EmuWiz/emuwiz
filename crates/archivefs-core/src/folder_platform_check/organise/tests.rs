@@ -3636,6 +3636,86 @@ mod saves {
         });
     }
 
+    static STOP: AtomicBool = AtomicBool::new(false);
+
+    fn stop_at_dat_game(source: &Path) {
+        if source.file_name().is_some_and(|n| n == "Dat Game.zip") {
+            // Pressed while the game moves: seen before its save.
+            STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(stop_at_dat_game));
+    }
+
+    /// ORACLE: Stop between a game and its save. The save is finished with
+    /// its game (both at the new place), earlier games stay moved, later
+    /// ones never start, and Undo brings everything back.
+    #[test]
+    fn stop_between_a_game_and_its_save_finishes_the_save_and_starts_nothing_new() {
+        let scene = scene_of(&["snes/Aaa.zip", "snes/Dat Game.zip", "snes/Zzz.zip"]);
+        std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
+        with(RetroArchSaveLocations::default(), || {
+            let findings = [
+                finding(&scene.s("snes/Aaa.zip"), Tier::Confirmed, "NES"),
+                finding(&scene.s("snes/Dat Game.zip"), Tier::Confirmed, "NES"),
+                finding(&scene.s("snes/Zzz.zip"), Tier::Confirmed, "NES"),
+            ];
+            let refs: Vec<&Finding> = findings.iter().collect();
+            let mut plans = plan_organisation(&refs, &[], std::slice::from_ref(&scene.lib.root), 1);
+            hold_for_saves(&mut plans, &scene.lib.db);
+            prepare(&mut plans[0], &scene.lib.db).unwrap();
+            let approved = approve_all(&plans[0]);
+            assert_eq!(approved.len(), 3);
+            STOP.store(false, std::sync::atomic::Ordering::SeqCst);
+            crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(stop_at_dat_game));
+            let applied = apply(
+                &plans[0],
+                &approved,
+                &scene.lib.db,
+                &scene.lib.journal,
+                &STOP,
+            );
+            crate::dat::rename_apply::executor::set_test_before_rename_hook(None);
+            let mut outcome = applied.expect("a Stop is not an error");
+            let entries = &outcome.transaction.entries;
+            let at = |path: PathBuf| entries.iter().position(|e| e.source_path == path).unwrap();
+            let (game, save) = (
+                at(scene.s("snes/Dat Game.zip")),
+                at(scene.s("snes/Dat Game.srm")),
+            );
+            assert_eq!(save, game + 1, "the save comes right after its game");
+            for (index, entry) in entries.iter().enumerate() {
+                let moved = entry.state == EntryState::Applied;
+                assert_eq!(moved, index <= save, "{index}: {entry:?}");
+            }
+            assert!(
+                game > 0 && save + 1 < entries.len(),
+                "games before and after"
+            );
+            assert_eq!(
+                scene.read(&scene.place("Dat Game.srm")).as_deref(),
+                Some(&b"made-up save"[..]),
+                "the save went with its game"
+            );
+            assert!(scene.place("Dat Game.zip").exists());
+            let undo = rollback_organisation_transaction(
+                &mut outcome.transaction,
+                &scene.lib.journal,
+                &AtomicBool::new(false),
+                &scene.lib.root,
+            )
+            .unwrap();
+            assert_eq!(
+                undo.rollback.result,
+                crate::dat::rename_apply::RollbackResult::FullyRolledBack
+            );
+            for name in ["Aaa.zip", "Dat Game.zip", "Dat Game.srm", "Zzz.zip"] {
+                assert!(scene.s(&format!("snes/{name}")).exists(), "{name} back");
+                assert!(!scene.place(name).exists(), "{name}");
+            }
+        });
+    }
+
     fn crash_at_the_save(source: &Path) {
         if source.extension().is_some_and(|e| e == "srm") {
             panic!("simulated crash between the game and its save");
