@@ -155,6 +155,8 @@ pub(super) struct NativeWorkflows {
     /// The game whose "Set up emulator" or "Check BIOS / Firmware" opened
     /// Emulators or Firmware, so those pages can name it and lead back.
     pub(super) setup_for_game: Option<i64>,
+    /// The game whose "Prepare a copy" opens Game recovery; taken by that page.
+    pub(super) recover_game: Option<i64>,
     /// The pending Play waits on the card it was pressed on, not on the
     /// Launch page: only its BIOS check is unfinished.
     pending_on_card: bool,
@@ -915,6 +917,7 @@ impl NativeWorkflows {
             shown_readiness: None,
             pending_play: None,
             setup_for_game: None,
+            recover_game: None,
             pending_on_card: false,
             play_asked: None,
             play_shown_firmware: None,
@@ -2091,7 +2094,12 @@ impl NativeWorkflows {
             path,
             self.filed_system(path),
         );
-        launch_readiness_summary::file_was_found::note(&mut summary, path, &input);
+        launch_readiness_summary::file_was_found::note(
+            &mut summary,
+            path,
+            self.filed_system(path),
+            &input,
+        );
         launch_readiness_summary::text_damage::note(
             &mut summary,
             path,
@@ -2136,6 +2144,9 @@ impl NativeWorkflows {
                 | ReadinessAction::AddArcadeFolder
         ) {
             self.setup_for_game = Some(game_id);
+        }
+        if action == ReadinessAction::PrepareCopy {
+            self.recover_game = Some(game_id);
         }
         if action == ReadinessAction::PlayWithoutCheats {
             return self.play_without_cheats(context, game_id);
@@ -2749,7 +2760,12 @@ impl NativeWorkflows {
             path,
             self.filed_system(path),
         );
-        launch_readiness_summary::file_was_found::note(&mut summary, path, &input);
+        launch_readiness_summary::file_was_found::note(
+            &mut summary,
+            path,
+            self.filed_system(path),
+            &input,
+        );
         launch_readiness_summary::text_damage::note(
             &mut summary,
             path,
@@ -8685,6 +8701,7 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         | ReadinessAction::LookUpOnline
         | ReadinessAction::PlayFromZip
         | ReadinessAction::UseOtherCopy(_) => None,
+        ReadinessAction::PrepareCopy => Some(Route::Tool(super::routes::ToolPage::GameRecovery)),
         ReadinessAction::ReviewDiscSet => Some(Route::Section(Section::MultiDisc)),
         ReadinessAction::OpenActivity => Some(Route::Section(Section::Activity)),
         ReadinessAction::Play

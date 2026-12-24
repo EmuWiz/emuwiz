@@ -8,14 +8,27 @@ use super::diagnosis::{Cause, Finding};
 use super::{GameReadinessSummary, ReadinessAction, SourceSummary};
 use super::{ReadinessPresentationState as State, diagnosis};
 use crate::emulator_setup::media_checks::{self, Checked};
-use crate::launch_readiness_page::LaunchReadinessInput;
+use crate::launch_readiness_page::{IdentityUnknownReason, LaunchReadinessInput};
 use archivefs_core::archive_mount_stage::MountRefusal;
 use archivefs_core::launch::LaunchBlockerKind;
+use archivefs_core::launch::evidence_bridge::CUE_BIN_REFUSED_PREFIX;
 use std::path::Path;
 
 /// Puts the real reason in place of "can't be found" for `path`, a file its
-/// storage is delivering. Every other finding is left as it is.
-pub(crate) fn note(summary: &mut GameReadinessSummary, path: &Path, input: &LaunchReadinessInput) {
+/// storage is delivering. Every other finding is left as it is. `filed` is the
+/// system the library lists the game under.
+pub(crate) fn note(
+    summary: &mut GameReadinessSummary,
+    path: &Path,
+    filed: Option<&str>,
+    input: &LaunchReadinessInput,
+) {
+    if matches!(
+        input,
+        LaunchReadinessInput::IdentityUnknown(IdentityUnknownReason::NotConfirmed)
+    ) {
+        return note_unread_disc(summary, path, filed);
+    }
     let missing = diagnosis::single(Cause::GameFileUnavailable)[0].title;
     // An arcade folder MAME cannot take shares the cause but has its own words.
     let Some(at) = summary
@@ -28,6 +41,9 @@ pub(crate) fn note(summary: &mut GameReadinessSummary, path: &Path, input: &Laun
     let LaunchReadinessInput::Plan { plan, .. } = input else {
         return;
     };
+    if media_checks::facts(path) == Checked::Known(None) {
+        return;
+    }
     // The disc inspector's own reason: which track is missing, shared or
     // unsafe. No emulator can put that right.
     let disc = plan
@@ -42,10 +58,37 @@ pub(crate) fn note(summary: &mut GameReadinessSummary, path: &Path, input: &Laun
         Some(blocker) => disc_problem(&blocker.detail),
         None => {
             let platform = plan.platform_id.as_deref().unwrap_or_default();
-            not_opened(path, media_checks::mount_refusal(path, platform))
+            not_opened(path, platform, media_checks::mount_refusal(path, platform))
         }
     };
     put(summary, at, told);
+}
+
+/// A zipped disc nothing can open yet has no confirmed identity either, and
+/// "Verify identity" cannot help: what stops the opening is said instead.
+fn note_unread_disc(summary: &mut GameReadinessSummary, path: &Path, filed: Option<&str>) {
+    let Some(system) = filed.and_then(archivefs_core::canonical_platform_for_alias) else {
+        return;
+    };
+    if summary.status != State::NeedsIdentityReview {
+        return;
+    }
+    let refusal = media_checks::mount_refusal(path, system);
+    if matches!(
+        refusal,
+        Checked::Known(Some(MountRefusal::ToolMissing | MountRefusal::TooLarge))
+    ) {
+        stopped_by(summary, not_opened(path, system, refusal));
+    }
+}
+
+fn stopped_by(summary: &mut GameReadinessSummary, told: Finding) {
+    summary.status = State::Blocked;
+    summary.headline = told.title.into();
+    summary.explanation = told.why.into();
+    summary.source = SourceSummary::Available;
+    summary.primary_action = told.fix;
+    summary.findings = vec![told];
 }
 
 fn put(summary: &mut GameReadinessSummary, at: usize, mut told: Finding) {
@@ -71,18 +114,29 @@ fn put(summary: &mut GameReadinessSummary, at: usize, mut told: Finding) {
     }
 }
 
+const UNPACK: &str =
+    "Your game file was found. Unpack a copy into your games folder, then search for games again.";
 const STILL_LOOKING: &str = "Still checking what is inside this archive";
 
-fn disc_problem(reason: &str) -> Finding {
+pub(super) fn disc_problem(reason: &str) -> Finding {
     let mut told = diagnosis::single(Cause::DiscSetProblem).remove(0);
     told.title = "There is a problem with this disc's files";
     told.why = "The disc's sheet was found, but EmuWiz can't use the track files it names. Put the right files beside the sheet, then press Check again.";
     told.fix = Some(ReadinessAction::RecheckReadiness);
-    told.missing = Some(reason.trim_end_matches('.').to_string());
+    let named = reason
+        .strip_prefix(CUE_BIN_REFUSED_PREFIX)
+        .unwrap_or(reason)
+        .trim_end_matches("Recheck its sheet and companion tracks")
+        .trim_end()
+        .trim_end_matches('.');
+    let mut letters = named.chars();
+    told.missing = letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect());
     told
 }
 
-fn not_opened(path: &Path, refusal: Checked<Option<MountRefusal>>) -> Finding {
+fn not_opened(path: &Path, system: &str, refusal: Checked<Option<MountRefusal>>) -> Finding {
     let archive = path
         .extension()
         .and_then(|value| value.to_str())
@@ -104,6 +158,21 @@ fn not_opened(path: &Path, refusal: Checked<Option<MountRefusal>>) -> Finding {
             told.title = "EmuWiz needs Ratarmount to play this disc from its ZIP";
             told.why = "Your game file was found. Ratarmount is a free program that opens a ZIP without unpacking it, and EmuWiz can't find it on this computer. Install it, then press Check again.";
             told.fix = Some(ReadinessAction::RecheckReadiness);
+        }
+        Checked::Known(Some(MountRefusal::TooLarge)) => {
+            told.title = "This disc is too big to play smoothly from inside its ZIP";
+            if archivefs_core::recovery::preparation_may_apply(path, Some(system)) {
+                told.why = "Your game file was found. EmuWiz can make a checked copy that it can play, as new files. Your ZIP stays as it is.";
+                told.fix = Some(ReadinessAction::PrepareCopy);
+            } else {
+                told.why = UNPACK;
+                told.fix = Some(ReadinessAction::CheckGamesFolder);
+            }
+        }
+        Checked::Known(Some(MountRefusal::NotFromZip)) => {
+            told.title = "EmuWiz can't play this disc from inside a ZIP yet";
+            told.why = UNPACK;
+            told.fix = Some(ReadinessAction::CheckGamesFolder);
         }
         Checked::Known(Some(MountRefusal::Contents(why))) => {
             told.title = "EmuWiz can't play this game from its archive";

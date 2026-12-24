@@ -246,7 +246,9 @@ pub(crate) fn mounted(path: &Path, platform: &str) -> Checked<Option<bool>> {
 
 /// Why Play could not mount this archive for `platform`.
 pub(crate) fn mount_refusal(path: &Path, platform: &str) -> Checked<Option<stage::MountRefusal>> {
-    if !stage::is_archive_mount_request(path, platform) {
+    if !stage::is_archive_mount_request(path, platform)
+        && !stage::is_unserved_disc_zip(path, platform)
+    {
         return Checked::Known(None);
     }
     about(
@@ -373,6 +375,7 @@ fn fits(path: &Path, platform: &str, question: Question) -> Checked<Option<bool>
 
 /// The person asked for `path` to be checked again.
 pub(crate) fn retry(path: &Path) {
+    stage::look_for_ratarmount_again();
     ANSWERS.with_borrow_mut(|answers| answers.retry(path));
 }
 
@@ -548,6 +551,14 @@ impl Answers {
         self.known
             .retain(|key, (answer, _)| key.0.0 != path || *answer != Answer::Unread);
         let now = Instant::now();
+        // What can change by itself is read again now, not in a few seconds.
+        if let Some(due) = now.checked_sub(REFRESH) {
+            for (key, (_, read_at)) in &mut self.known {
+                if key.0.0 == path && key.2.refreshes() {
+                    *read_at = (*read_at).min(due);
+                }
+            }
+        }
         for (stamp, waiting) in &mut self.waiting {
             if stamp.0 == path {
                 (waiting.since, waiting.last_asked) = (now, now);

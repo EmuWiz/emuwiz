@@ -76,6 +76,9 @@ pub(crate) enum ReadinessAction {
     PlayWithoutCheats,
     /// A disc inside a ZIP: mount or unpack it for this play, then start it.
     PlayFromZip,
+    /// A zipped disc too big to play in place: open Game recovery at this
+    /// game, which prepares a checked copy after its own confirmation.
+    PrepareCopy,
     /// Game Details only: bring "Look up online" into view. Never reads a
     /// file or contacts Hasheous by itself.
     LookUpOnline,
@@ -993,6 +996,7 @@ fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessIn
     // unrelated firmware or emulator findings remain visible.
     if named_disc_refusal {
         findings.retain(|finding| finding.cause != Cause::GameFileUnavailable);
+        findings.insert(0, file_was_found::disc_problem(&summary.explanation));
     }
     if findings.is_empty()
         || matches!(
@@ -2157,6 +2161,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::OpenActivity => "Open Activity",
         ReadinessAction::PlayWithoutCheats => "Play without cheats",
         ReadinessAction::PlayFromZip => "Play from ZIP",
+        ReadinessAction::PrepareCopy => "Prepare a copy",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
         ReadinessAction::UseOtherCopy(_) => "Use the other copy instead",
         ReadinessAction::PlayOnceInstead => "Play once",
@@ -2627,20 +2632,29 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
             more_findings,
             held_actions: Vec::new(),
         },
-        State::NeedsIdentityReview if checksum_pending => CompactReadiness {
-            badge: "Not fully checked",
-            tone: State::Checking,
-            spinner: false,
-            headline: summary.headline.clone(),
-            reason: "The full identity check reads the whole file, so it runs when you press \
+        // A disc whose tracks are not all there is not a check still to come.
+        State::NeedsIdentityReview
+            if checksum_pending
+                && summary
+                    .findings
+                    .first()
+                    .is_none_or(|finding| finding.cause != diagnosis::Cause::DiscSetProblem) =>
+        {
+            CompactReadiness {
+                badge: "Not fully checked",
+                tone: State::Checking,
+                spinner: false,
+                headline: summary.headline.clone(),
+                reason: "The full identity check reads the whole file, so it runs when you press \
                      Play. Nothing starts unless the check passes."
-                .into(),
-            play_enabled: true,
-            fix,
-            pending: true,
-            more_findings: 0,
-            held_actions: Vec::new(),
-        },
+                    .into(),
+                play_enabled: true,
+                fix,
+                pending: true,
+                more_findings: 0,
+                held_actions: Vec::new(),
+            }
+        }
         // MAME gave no answer: Play stays on. Pressing it asks MAME again,
         // with progress and Cancel, and starts only on a real acceptance.
         State::Blocked
