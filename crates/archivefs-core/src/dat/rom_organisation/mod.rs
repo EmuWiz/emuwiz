@@ -33,6 +33,7 @@
 
 pub mod disc_set_rename;
 pub mod disc_sets;
+mod game_groups;
 pub mod game_rename;
 pub mod link_target;
 pub mod model;

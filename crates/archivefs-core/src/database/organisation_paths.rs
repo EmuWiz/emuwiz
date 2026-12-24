@@ -92,8 +92,11 @@ impl Association {
     /// Whether the source folder is still the recorded one. A restart may
     /// give its drive another number.
     fn root_unchanged(&self) -> bool {
-        SourceRootBinding::inspect(&self.root)
-            .is_some_and(|now| now.same_storage(&self.root_identity))
+        self.root_now().is_some()
+    }
+    /// The source folder as it is now, if it is still the recorded one.
+    fn root_now(&self) -> Option<SourceRootBinding> {
+        SourceRootBinding::inspect(&self.root).filter(|now| now.same_storage(&self.root_identity))
     }
 }
 
@@ -658,10 +661,43 @@ impl Binding {
         }
         for a in [&self.old, &self.new] {
             if !a.root_unchanged() {
-                return Err("catalogue source root identity changed; recovery required".into());
+                return Err(format!(
+                    "the drive or folder at {} is not the one this change was recorded on, or \
+                     nothing proves that it is (catalogue source root identity changed). If \
+                     another drive is connected there, connect the right one and try again. \
+                     Otherwise rename the file again to go back to its old name",
+                    a.root.display()
+                ));
             }
         }
         Ok(())
+    }
+}
+
+/// The number now of the drive that `entry`'s file was recorded on: one of its
+/// source folders had that number then, and is still on the same filesystem.
+pub(crate) fn drive_number_now(entry: &TransactionEntry) -> Option<u64> {
+    let binding: Binding = serde_json::from_value(entry.unknown.get(KEY)?.clone()).ok()?;
+    [&binding.old, &binding.new]
+        .into_iter()
+        .filter(|a| a.root_identity.device == entry.identity.dev)
+        .find_map(|a| a.root_now())
+        .map(|now| now.device)
+}
+
+/// Puts the numbers the drives have now into the source folders recorded in
+/// `entry`. Everything else in the record stays as it is.
+pub(crate) fn take_drive_numbers_now(entry: &mut TransactionEntry) {
+    let Some(value) = entry.unknown.get_mut(KEY) else {
+        return;
+    };
+    let Ok(binding) = serde_json::from_value::<Binding>(value.clone()) else {
+        return;
+    };
+    for (side, association) in [("old", &binding.old), ("new", &binding.new)] {
+        if let Some(now) = association.root_now() {
+            value[side]["root_identity"]["device"] = now.device.into();
+        }
     }
 }
 
@@ -1427,6 +1463,11 @@ pub(crate) fn begin(
         return Err("catalogue absolute path collision".into());
     }
     Ok(Some(opened))
+}
+
+/// The library an entry's catalogue binding names, if it has one.
+pub(crate) fn entry_database(entry: &TransactionEntry) -> Option<PathBuf> {
+    bound_database(entry.unknown.get(KEY)?).ok()
 }
 
 /// [`begin`] for an Undo whose caller seals [`CatalogueMove::exchange`] into

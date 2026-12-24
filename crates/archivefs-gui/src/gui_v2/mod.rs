@@ -244,6 +244,7 @@ mod source_impact;
 mod sources_providers;
 #[cfg(test)]
 mod stale_inspection_tests;
+mod start_page;
 mod status_words;
 mod storage_recompress;
 mod storage_review;
@@ -707,6 +708,8 @@ pub(super) struct App {
     canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState,
     canonical_organisation_job: Option<CanonicalOrganisationJob>,
     history_view: history_view::HistoryViewState,
+    /// Background Undo checks by job, for clearing "Checking…" on failure.
+    undo_checks: std::collections::BTreeMap<u64, String>,
     discovery_import_history: history_discovery_import::State,
     database_recovery: database_recovery::State,
     /// Cheat-launch files left in the temporary folder, looked for at start.
@@ -920,6 +923,7 @@ impl App {
                 crate::rom_organisation_page::RomOrganisationPageState::load_deferred(),
             canonical_organisation_job: None,
             history_view: Default::default(),
+            undo_checks: Default::default(),
             discovery_import_history: Default::default(),
             database_recovery: Default::default(),
             kept_cheat_files: Default::default(),
@@ -1202,6 +1206,37 @@ impl App {
         self.loaded = true;
         self.indices.clear();
         self.refilter();
+        // The remembered cards hand over to the same games here: the shelf
+        // keeps drawing them, in their order, until the filter answers.
+        // Only while the shelf still shows the view the cards were made for.
+        let view = self.browse_play_start_view();
+        if let Some(page) = self
+            .browse_play
+            .start_page
+            .take()
+            .filter(|page| view.as_ref() == Some(&page.view))
+        {
+            // A card the whole library lists under another id (an older
+            // location) is shown as that game; one it does not list is left
+            // out, never the whole shelf.
+            let mut seen = std::collections::HashSet::new();
+            let seeded: Vec<usize> = (page.indices.iter())
+                .filter_map(|&index| {
+                    let id = self.library.resolve(page.library.games[index].archive.id);
+                    self.library.by_id.get(&id).copied()
+                })
+                .filter(|index| seen.insert(*index))
+                .collect();
+            if !seeded.is_empty() {
+                self.browse_play.indices = Arc::new(seeded);
+                self.browse_play.keep_list_until_answer = true;
+                self.browse_play.start_shown = Some(browse_play::StartShown {
+                    total: page.total,
+                    ids: page.ids(),
+                    view: page.view.clone(),
+                });
+            }
+        }
         self.review.verification_guidance.invalidate();
         self.detail_failed = None;
         if let Some(index) = self.artwork.index.take() {
@@ -1884,6 +1919,39 @@ impl App {
         self.saves_states.snapshots.untied.job = Some(id);
         if !self.send(id, Command::UntiedSaveCheck { saves, key }) {
             self.saves_states.snapshots.untied.job = None;
+        }
+    }
+    /// Starts, off the window thread, each requested Undo check: the safety
+    /// check and what happens to saves made since (History shows both).
+    fn start_undo_checks(&mut self) {
+        for (txn, number) in std::mem::take(&mut self.history_view.check_requests) {
+            let Some(entry) = self
+                .history_view
+                .entries
+                .iter()
+                .find(|entry| entry.transaction_id == txn)
+            else {
+                self.history_view.check_failed(&txn);
+                continue;
+            };
+            let entry = Box::new(entry.clone());
+            let id = self.activity.queue(
+                "Checking what Undo would do",
+                Route::Section(Section::History),
+                false,
+            );
+            self.undo_checks.insert(id, txn.clone());
+            if !self.send(
+                id,
+                Command::UndoCheck {
+                    id: txn.clone(),
+                    number,
+                    entry,
+                },
+            ) {
+                self.undo_checks.remove(&id);
+                self.history_view.check_failed(&txn);
+            }
         }
     }
     fn settle_save_step(&mut self, id: u64, message: String, ok: bool) {
@@ -2632,6 +2700,7 @@ impl App {
         let stopped = state.was_stopped();
         let complete = state.result_complete();
         let result_message = state.result_message().map(str::to_owned);
+        let held = state.last_held().cloned();
         let transaction = state.applied().cloned();
         let rolled_back = state.last_rollback().cloned();
         self.canonical_organisation = *state;
@@ -2675,6 +2744,15 @@ impl App {
                 None => {}
             }
         }
+        // Games an Undo held back are listed on their History row, whichever
+        // route the Undo took (one operation, or a bulk rename's steps).
+        if kind == CanonicalOrganisationJobKind::Rollback
+            && let Some((txn, back, total, games)) = held.clone()
+        {
+            self.history_view
+                .held
+                .insert(txn, history_view::HeldAfterUndo { back, total, games });
+        }
         if error.is_some() && stopped {
             // The executor honoured Cancel at one of its own safe checkpoints.
             self.activity.settle(
@@ -2698,6 +2776,9 @@ impl App {
                     CanonicalOrganisationJobKind::Apply => {
                         "The organisation stopped safely. Review the details before trying again."
                     }
+                    CanonicalOrganisationJobKind::Rollback if held.is_some() => {
+                        "Undo put back what it could; the games it left as they are are listed in History with why."
+                    }
                     CanonicalOrganisationJobKind::Rollback
                         if archivefs_core::dat::rename_apply::is_journal_integrity_loss(&error) =>
                     {
@@ -2710,6 +2791,13 @@ impl App {
                         if crate::library_busy::is_busy(&error) =>
                     {
                         "Undo paused because your library was busy loading and could not note every change yet. Your game files are safe and nothing is lost. Open History, choose Open Undo in Rename Games on this entry, then press Undo this rename to finish it."
+                    }
+                    CanonicalOrganisationJobKind::Rollback
+                        if archivefs_core::dat::rom_organisation::game_rename::is_save_in_the_way(
+                            &error,
+                        ) =>
+                    {
+                        "Not undone yet: a save is in the way. History says which and what to do."
                     }
                     CanonicalOrganisationJobKind::Rollback => {
                         "Undo could not finish safely. The operation needs review."
@@ -2740,6 +2828,9 @@ impl App {
                 );
             }
         } else if complete {
+            if let Some(id) = previous_transaction_id.as_deref() {
+                self.history_view.held.remove(id);
+            }
             // Undoing one game's rename puts its old name back: its catalogue
             // result is tied to the name, so that game is checked again.
             if kind == CanonicalOrganisationJobKind::Rollback
@@ -2773,6 +2864,27 @@ impl App {
                 .into(),
                 None,
             );
+        } else if kind == CanonicalOrganisationJobKind::Rollback
+            && let Some((_, back, total, games)) = held
+        {
+            // Games held back on purpose (a save in the way, RetroArch): a
+            // calm result naming how many are back; History lists each.
+            let summary = if back == 0 {
+                if games.len() == 1 {
+                    "Not undone yet: the game stays as it is. History says why.".to_string()
+                } else {
+                    format!(
+                        "Not undone yet: {} games stay as they are. History says why.",
+                        games.len()
+                    )
+                }
+            } else {
+                format!(
+                    "Partly undone: {back} of {total} games {} back. History says why the rest stay.",
+                    if back == 1 { "is" } else { "are" }
+                )
+            };
+            self.activity.finish(job.id, summary, result_message);
         } else {
             self.activity.finish(
                 job.id,
@@ -3239,6 +3351,8 @@ impl App {
     }
 
     fn poll(&mut self, context: &egui::Context) {
+        // History's Undo checks, sent off the window thread as soon as asked.
+        self.start_undo_checks();
         kept_copies::poll(self);
         launch_readiness_summary::text_damage::poll(self, context);
         self.installed_twins_poll(context);
@@ -3287,6 +3401,22 @@ impl App {
                 // dropped), and only while no library is shown: a reload keeps
                 // the rows and verdicts on screen until the whole one is read,
                 // never turning verified games back into "Checking…".
+                Event::StartPage { id, page } => {
+                    // Only for the start the window waits for, and only if
+                    // the shelf opens with the view the cards were for.
+                    let view = start_page::view_of(
+                        &self.filter,
+                        self.one_per_game.view.enabled,
+                        self.collections.scoped().is_some(),
+                    );
+                    if self.load_job == Some(id)
+                        && !self.loaded
+                        && self.first_rows_of.is_none()
+                        && view.as_ref() == Some(&page.view)
+                    {
+                        self.browse_play.start_page = Some(Arc::from(page));
+                    }
+                }
                 Event::FirstRows { id, library } => {
                     if self.load_job == Some(id) && !self.loaded {
                         self.first_rows_arrived(id, library);
@@ -3301,6 +3431,8 @@ impl App {
                     self.saves_states.change_finished(id);
                     let was_load_job = self.load_job == Some(id);
                     if was_load_job {
+                        // Remembered cards never outlive their start.
+                        self.browse_play.start_page = None;
                         self.load_job = None;
                         self.scan_job = None;
                     }
@@ -3384,6 +3516,7 @@ impl App {
                                     suggestions,
                                     content_hints,
                                     modified,
+                                    card_looks,
                                     change_epoch,
                                     generation,
                                 } => {
@@ -3409,6 +3542,7 @@ impl App {
                                         self.saves_states.suggestions = suggestions;
                                         self.saves_states.content_hints = content_hints;
                                         self.saves_states.modified = modified;
+                                        self.saves_states.card_looks = card_looks;
                                         self.saves_states.row_games = self
                                             .saves_states
                                             .inventory
@@ -3468,6 +3602,17 @@ impl App {
                                     let (message, ok) =
                                         single_file_restore::receive(self, id, *outcome);
                                     self.settle_save_step(id, message, ok);
+                                }
+                                Payload::UndoCheck {
+                                    id: txn,
+                                    number,
+                                    preview,
+                                    outlook,
+                                } => {
+                                    self.undo_checks.remove(&id);
+                                    self.history_view
+                                        .check_received(txn, number, *preview, outlook);
+                                    self.activity.finish(id, "Checked".into(), None);
                                 }
                                 Payload::UntiedSaveCheck { checked, key } => {
                                     save_snapshots::untied_received(self, id, key, checked);
@@ -3814,6 +3959,10 @@ impl App {
                             );
                         }
                         Err(error) => {
+                            // A check that failed must not leave "Checking…".
+                            if let Some(txn) = self.undo_checks.remove(&id) {
+                                self.history_view.check_failed(&txn);
+                            }
                             if self.duplicate_job == Some(id) {
                                 self.duplicate_job = None;
                             }

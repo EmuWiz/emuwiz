@@ -529,6 +529,7 @@ impl RuleState {
                             .as_ref()
                             .map_or(0, |set| set.rewrites.len()),
                         folders: usize::from(preview.folder.is_some()),
+                        carried_on_undo: 0,
                     },
                 )
             })

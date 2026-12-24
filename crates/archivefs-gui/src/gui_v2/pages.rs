@@ -89,6 +89,10 @@ pub(super) fn short_window(context: &egui::Context) -> bool {
     context.content_rect().height() < SHORT_GAME_WINDOW
 }
 
+/// Game details opened before the game list is read.
+const DETAILS_AFTER_LOADING: &str =
+    "Loading your game list. This game's details open as soon as it is ready.";
+
 impl App {
     fn romm_library_page(&mut self, ui: &mut egui::Ui) {
         ui.label("Read-only provider browsing. Local EmuWiz evidence is never replaced by RomM metadata.");
@@ -399,9 +403,10 @@ impl App {
                     if running > 0 {
                         super::busy_symbol::show(ui);
                     }
+                    let active = running + queued;
                     ui.label(format!(
-                        "{} active jobs · {running} running · {queued} waiting",
-                        running + queued
+                        "{active} active {} · {running} running · {queued} waiting",
+                        if active == 1 { "job" } else { "jobs" }
                     ));
                 }
                 // The running job's own title, progress and Cancel only fit
@@ -3041,6 +3046,16 @@ impl App {
 
     fn game_detail(&mut self, ui: &mut egui::Ui, id: i64) {
         let library = self.library.clone();
+        if !self.loaded && library.game(id).is_none() {
+            // Opened from a remembered card: its details open with the list.
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(DETAILS_AFTER_LOADING);
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        }
         let Some(game) = library.game(id) else {
             ui.label("This game is not in the current game list. It may have moved or its folder may be disconnected.");
             if primary(ui, "Return to games") {
@@ -3628,7 +3643,16 @@ impl App {
         // Identification confidence only; requirements and Play stay on the card.
         if let Some(identity) = self.detail_identity_wording(game) {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(format!("Identity: {}", identity.label));
+                // One status line. The catalogue (DAT) half is added only where
+                // it says something else; both facts are in the hover text.
+                let dat = game.dat_identity_summary();
+                ui.strong(format!("Identity: {}", identity.label))
+                    .on_hover_text(super::status_words::hover(game));
+                if dat != identity.label
+                    && super::status_words::dat_adds_something(identity.label, dat)
+                {
+                    ui.small(format!("· Catalogue (DAT): {dat}"));
+                }
                 let label = if identity.is_verified() {
                     "View evidence"
                 } else {
