@@ -11,7 +11,9 @@
 //!    "game not identified" warning.
 //! 2. The person chose the system ([`SystemBasis::Chosen`]), or confirmed it
 //!    for the folder the game is in ([`SystemBasis::ConfirmedFolder`]): the
-//!    same. A confirmed folder is the person's choice, never identity.
+//!    same. A confirmed folder is the person's choice, never identity; a
+//!    folder EmuWiz settled from its name ([`SystemBasis::FolderName`]) says
+//!    that instead and never claims the person confirmed it.
 //! 3. Only the folder (or another automatic hint) says so and the format is
 //!    shared: [`Outcome::NeedsConfirmation`]. The person may either press
 //!    "Try anyway" - a one-launch, in-memory trial ([`SystemBasis::Trial`])
@@ -49,6 +51,9 @@ pub(crate) enum SystemBasis {
     /// The person confirmed this system for every game in the folder this
     /// game is in (`crate::confirmed_folders`). Their choice, never identity.
     ConfirmedFolder,
+    /// EmuWiz itself settled the folder's system from the folder's own name
+    /// (Detect Systems). Never the person's confirmation, never identity.
+    FolderName,
     /// A one-launch "Try anyway" for a system the person picked on the
     /// Launch page. Held in memory only; nothing is saved.
     Trial,
@@ -145,6 +150,9 @@ pub(crate) fn warning_text_with_header(
         ),
         SystemBasis::ConfirmedFolder => format!(
             "Game not identified: you confirmed {name} for the folder this game is in, and EmuWiz could not confirm which game it is. It will still play; your confirmation is not catalogue (DAT) verification."
+        ),
+        SystemBasis::FolderName => format!(
+            "Game not identified: EmuWiz set {name} for the folder this game is in because of the folder's name (you did not confirm it), and EmuWiz could not confirm which game it is. It will still play; a folder's name is not catalogue (DAT) verification."
         ),
         SystemBasis::Remembered => format!(
             "System not confirmed: you chose to remember {name} as the launch choice for this unchanged file. Neither the system nor the game was confirmed from the file; your choice is not identification, and it stops applying if the file changes."
@@ -326,10 +334,17 @@ fn resolve_for(
     // The library row says what the last scan saw. The folder must still be
     // the one confirmed, on the same storage; otherwise the other checks
     // decide, as for any game.
-    if platform_source == Some(archivefs_core::CONFIRMED_FOLDER_SOURCE) {
+    // A folder confirmed by the person, or by EmuWiz from the folder's own
+    // name, lets shared-format files start (neither proves a disc's identity).
+    if platform_source.is_some_and(archivefs_core::is_folder_confirmation) {
         match media_checks::confirmed(path, platform) {
             Checked::Known(true) => {
-                return Outcome::Allowed(identity, SystemBasis::ConfirmedFolder);
+                let basis = if platform_source == Some(archivefs_core::FOLDER_NAME_AUTO_SOURCE) {
+                    SystemBasis::FolderName
+                } else {
+                    SystemBasis::ConfirmedFolder
+                };
+                return Outcome::Allowed(identity, basis);
             }
             Checked::Known(false) => {}
             Checked::Checking => return Outcome::Checking,
@@ -885,6 +900,29 @@ mod tests {
         ));
         let text = warning_text("SNES", SystemBasis::ConfirmedFolder);
         assert!(text.contains("you confirmed"), "{text}");
+        assert!(!text.to_lowercase().contains("verified by"), "{text}");
+    }
+
+    #[test]
+    fn a_game_in_a_folder_settled_by_its_name_plays_on_that_basis_not_as_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = Some(archivefs_core::FOLDER_NAME_AUTO_SOURCE);
+        let zip = write(&dir, "Game (USA).zip", b"PK\x03\x04rest-of-archive");
+        let (_library, folder) = confirmed_folder(&dir, &[("SNES", "snes")]);
+        let moved = folder.join("snes/Game (USA).zip");
+        std::fs::rename(&zip, &moved).unwrap();
+        assert_eq!(
+            allowed(&resolve5(&moved, "SNES", named, None, None)),
+            Some(SystemBasis::FolderName)
+        );
+    }
+
+    #[test]
+    fn a_folder_settled_by_its_name_never_says_you_confirmed_it() {
+        let text = warning_text("SNES", SystemBasis::FolderName);
+        assert!(!text.contains("you confirmed"), "{text}");
+        assert!(text.contains("because of the folder's name"), "{text}");
+        assert!(text.contains("you did not confirm it"), "{text}");
         assert!(!text.to_lowercase().contains("verified by"), "{text}");
     }
 

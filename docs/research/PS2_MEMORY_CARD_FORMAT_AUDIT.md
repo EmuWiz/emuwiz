@@ -4,7 +4,7 @@
 
 **Scope:** PS2 memory-card raw-image structure (superblock, FAT/indirect FAT, directory entries, `icon.sys`, ECC/spare data), evaluated against what `crates/archivefs-core/src/memory_card_inventory.rs` currently does (one magic-string check) and what a future, still read-only "Phase 2" inspector would need.
 **Branch:** `feature/archivefs-unified-platform`
-**Worktree:** `/home/davedap/emuwiz-main-release-fix`
+**Worktree:** `/home/user/emuwiz-main-release-fix`
 **Method:** WebSearch + WebFetch against public documentation sites and public GitHub source (tree/raw fetches), plus local, non-copyrighted arithmetic on two real PCSX2-generated card files already present on this host. No PS2 game-save payload bytes were read. No GPL/AGPL source was copied into this document or anywhere in the repo — only format facts (byte offsets, field names, constant values) are recorded, which are not copyrightable expression.
 
 ---
@@ -37,7 +37,7 @@ There is an existing regression test, `ps2_header_is_not_falsely_enumerated`, th
 | WebSearch: "PS2 save folder naming convention" (ConsoleMods wiki, psdevwiki, forum threads) | Search-snippet summaries only | Various community wikis/forums, not independently license-checked (facts-only citation) | Search-snippet only |
 | [psdevwiki.com/ps2/Memory_Card](https://www.psdevwiki.com/ps2/Memory_Card) | Attempted fetch | N/A | **Fetch failed — HTTP 403 Forbidden.** Not used as a source; listed here only to record that it was attempted and could not be read in this pass |
 | `docs/research/APOLLO_SAVE_TOOL_AUDIT.md` (this repository, same worktree) | Full read (pre-existing document) | N/A — internal document | Full read; used for cross-reference on `icon.sys` (§9), PSV/PSU single-save container (§11), and house style |
-| Local: `/home/davedap/.config/PCSX2/memcards/Mcd00{1,2}.ps2`, `/home/davedap/.var/app/net.pcsx2.PCSX2/config/PCSX2/memcards/Mcd00{1,2}.ps2` | First 32 bytes only (magic-string header), already gathered by the calling session before this audit began | N/A — locally generated files, not redistributed, not read further than the header in this pass either | Header-only (32 bytes); size arithmetic independently derived, not sourced from any document |
+| Local: `/home/user/.config/PCSX2/memcards/Mcd00{1,2}.ps2`, `/home/user/.var/app/net.pcsx2.PCSX2/config/PCSX2/memcards/Mcd00{1,2}.ps2` | First 32 bytes only (magic-string header), already gathered by the calling session before this audit began | N/A — locally generated files, not redistributed, not read further than the header in this pass either | Header-only (32 bytes); size arithmetic independently derived, not sourced from any document |
 
 No PCSX2 C++ source (`MemoryCardFile.cpp`/`.h`) was directly fetched in this pass — WebSearch surfaced its existence and a general claim about 528-byte pages (512 data + 16 spare, 12 of which are ECC and 4 unused) but the raw file itself was not opened. That specific ECC-byte-count claim (12 of 16 spare bytes used, 4 unused) is corroborated independently by the ps2savetools.com/gist ECC description (four 128-byte chunks × 3 ECC bytes each = 12 bytes), so it is treated as **cross-confirmed by two independent-in-origin sources**, not solely a search-snippet claim — but the PCSX2 source file itself remains unread in this pass.
 
@@ -197,10 +197,10 @@ Pre-gathered by the calling session before this audit began (header-only inspect
 
 | Path | Size | Header (first 32 bytes) | Interpretation |
 |---|---|---|---|
-| `/home/davedap/.config/PCSX2/memcards/Mcd001.ps2` | 8,650,752 bytes | `"Sony PS2 Memory Card Format 1.2."` | Raw card, 528-byte stride (512 data + 16 spare), per §3 arithmetic |
-| `/home/davedap/.config/PCSX2/memcards/Mcd002.ps2` | 8,650,752 bytes | (identical) | Same |
-| `/home/davedap/.var/app/net.pcsx2.PCSX2/config/PCSX2/memcards/Mcd001.ps2` | 8,650,752 bytes | (identical) | Flatpak-sandboxed copy of the same config path, same layout |
-| `/home/davedap/.var/app/net.pcsx2.PCSX2/config/PCSX2/memcards/Mcd002.ps2` | 8,650,752 bytes | (identical) | Same |
+| `/home/user/.config/PCSX2/memcards/Mcd001.ps2` | 8,650,752 bytes | `"Sony PS2 Memory Card Format 1.2."` | Raw card, 528-byte stride (512 data + 16 spare), per §3 arithmetic |
+| `/home/user/.config/PCSX2/memcards/Mcd002.ps2` | 8,650,752 bytes | (identical) | Same |
+| `/home/user/.var/app/net.pcsx2.PCSX2/config/PCSX2/memcards/Mcd001.ps2` | 8,650,752 bytes | (identical) | Flatpak-sandboxed copy of the same config path, same layout |
+| `/home/user/.var/app/net.pcsx2.PCSX2/config/PCSX2/memcards/Mcd002.ps2` | 8,650,752 bytes | (identical) | Same |
 
 All four confirm the magic-string header only (`"Sony PS2 Memory Card Format 1.2."` — note this is a **more specific string** than what `looks_like_ps2()` currently checks, which only checks the first ~28-30 characters through `"...Format"` and does not check the version suffix `"1.2."` that follows; worth noting as a possible future refinement, not implemented here). No directory/save-data payload was read from any of these files in this pass, consistent with the "no payload exposure" constraint. No `mymc`/`mymc+` tool is installed on this host (already confirmed by the calling session); no other `.mcd`/`.mc2`/`.vmc`/`.vm2` files were found in the bounded search already performed.
 

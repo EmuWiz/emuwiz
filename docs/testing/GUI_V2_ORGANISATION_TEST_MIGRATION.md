@@ -12,7 +12,7 @@ are preserved; no dirty rebase, reset or stash was used.
 
 ## Preserved work and ownership
 
-Organisation worktree: `/home/davedap/emuwiz-gui-organisation-playing-library`.
+Organisation worktree: `/home/user/emuwiz-gui-organisation-playing-library`.
 Branch: `fix/gui-v2-organisation-playing-library`.
 Starting HEAD: `ac37f78e2b59e53fdcdae5f44da8c1571accd04b`.
 The four modified Rust files, new presentation helper and Sunshine checklist were
@@ -141,7 +141,7 @@ paging refinement and must not be substituted for the current run.
 
 ### Executed independent results
 
-Target: `/home/davedap/.cache/emuwiz-organisation-playing-library-target`.
+Target: `/home/user/.cache/emuwiz-organisation-playing-library-target`.
 All Cargo commands use `--offline --locked`, `CARGO_PROFILE_DEV_DEBUG=0`,
 `CARGO_PROFILE_TEST_DEBUG=0`, `CARGO_INCREMENTAL=0` and `CARGO_BUILD_JOBS=2`.
 Debug-symbol/incremental settings limit disk usage in this dedicated target; they
@@ -160,7 +160,7 @@ do not replace the tests or disable assertions.
 - `cargo test -p archivefs-gui --lib gui_v2::equivalent_duplicates:: --no-fail-fast`:
   **12 passed, 0 failed**.
 - Total current feature-local suites: **87 passed, 0 failed**. The first failed
-  run is retained in `/home/davedap/.cache/organisation-independent-focused.log`;
+  run is retained in `/home/user/.cache/organisation-independent-focused.log`;
   it is not described as a pass.
 - Diagnostic `cargo test -p archivefs-gui --lib gui_v2_organisation --no-fail-fast`
   against the unmodified shared file: **2 passed, 7 failed**. Passing tests are
@@ -178,7 +178,7 @@ Observed shared failures:
 7. `gui_v2_organisation_landing_is_reachable_at_narrow_1280x720`: expects visible Rename.
 
 Diagnostic log:
-`/home/davedap/.cache/organisation-independent-shared-organisation-diagnostics.log`.
+`/home/user/.cache/organisation-independent-shared-organisation-diagnostics.log`.
 These are intentionally unmigrated assertions, not passing tests. The new landing
 has not been weakened to satisfy them. App-level action access/viewport regression
 coverage must still be added and validated after History promotion.
@@ -205,7 +205,7 @@ both lanes' regression and broader GUI validation before claiming readiness.
 Fresh fetch and independent live-remote checks agree on
 `fdc8acbdb7c84d12f6a2ccbbd74c536f2bbfc20d`. Origin is the GitHub repository
 `kiehntre/emuwiz`. Integration worktree:
-`/home/davedap/emuwiz-gui-organisation-history-integration`; branch:
+`/home/user/emuwiz-gui-organisation-history-integration`; branch:
 `integration/gui-v2-organisation-history-20261007`.
 
 The four tracked changes and all three untracked files were copied from the
@@ -242,7 +242,7 @@ Current focused runs, all `--offline --locked` with `--test-threads=1`:
 - `history_page::`: 63 passed.
 
 Dedicated Cargo target:
-`/home/davedap/.cache/emuwiz-organisation-history-integration-target`.
+`/home/user/.cache/emuwiz-organisation-history-integration-target`.
 Existing compiled artifacts were copied as a build-cache seed; Cargo validation
 and release compilation run against the integration source tree. Debug and test
 profiles use no debug symbols or incremental compilation, with two build jobs.

@@ -15,7 +15,7 @@
 > RomM/ES-DE projection tables below are historical snapshots and require
 > re-verification before reuse.
 
-**Repo:** `/home/davedap/archivefs` · **Branch:** `feature/archivefs-unified-platform`
+**Repo:** `/home/user/archivefs` · **Branch:** `feature/archivefs-unified-platform`
 **Live HEAD at report time:** `cc39b3b feat(launch): add DOSBox execution` (tree clean except research docs)
 **Scope:** (1) RetroArch launch-compatibility rows, (2) NeoGeo↔MAME acceptance, (3) RomM/ES-DE projection parity. No parsers re-audited beyond what launch/export safety requires. **No modifications made.**
 
