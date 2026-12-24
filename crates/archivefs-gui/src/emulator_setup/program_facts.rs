@@ -211,15 +211,58 @@ pub(crate) fn facts(
     subject: &Subject,
     look: impl FnOnce() -> ProgramFacts + Send + 'static,
 ) -> Facts {
-    match stores
-        .of(&subject.emulator)
-        .held(subject.key(), move || Arc::new(look()))
-    {
+    let key = subject.key();
+    match stores.of(&subject.emulator).held(key, move || {
+        let found = Arc::new(look());
+        let _ = note_if_changed(key, &found);
+        found
+    }) {
         Held::Known(facts) => Facts::Known(facts),
         Held::Looking => Facts::Checking,
         Held::NotAnswering => Facts::NotAnswering,
         Held::BrokeOff => Facts::BrokeOff,
     }
+}
+
+/// How many times a look found something different from what the same
+/// question found before (a repaired or broken program, a new copy). The
+/// background readiness checks compare it, so a card that was settled as
+/// "isn't ready" is worked out again when the machine changed, without a
+/// visit to the Emulators page.
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The most questions whose last answer is remembered for the comparison.
+const MOST_REMEMBERED: usize = 64;
+
+type LastAnswers = Mutex<std::collections::HashMap<u64, Arc<ProgramFacts>>>;
+
+fn last_answers() -> &'static LastAnswers {
+    static LAST: std::sync::OnceLock<LastAnswers> = std::sync::OnceLock::new();
+    LAST.get_or_init(Default::default)
+}
+
+/// Remembers `found` as the answer to question `key` and counts a change
+/// when an earlier answer to the same question differed.
+fn note_if_changed(key: u64, found: &Arc<ProgramFacts>) -> bool {
+    let mut last = last_answers()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if last.len() >= MOST_REMEMBERED && !last.contains_key(&key) {
+        last.clear();
+    }
+    let changed = last
+        .insert(key, Arc::clone(found))
+        .is_some_and(|before| *before != **found);
+    if changed {
+        CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    changed
+}
+
+/// The number of changed answers so far (see [`CHANGES`]).
+#[must_use]
+pub(crate) fn changes() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// "Check again": every answer stands only until its next look has ended.
@@ -235,6 +278,21 @@ mod tests {
 
     fn stores() -> &'static Stores {
         Box::leak(Box::new(Stores::new()))
+    }
+
+    /// A card settled as "isn't ready" is worked out again when a later look
+    /// finds the program changed (repaired), and not when it finds the same.
+    #[test]
+    fn a_later_look_that_finds_a_change_is_counted_and_the_same_is_not() {
+        let key = 0x5eed_c0de_u64;
+        let broken = Arc::new(copies(&[]));
+        let repaired = Arc::new(copies(&["/home/user/xemu"]));
+        assert!(!note_if_changed(key, &broken), "the first answer");
+        assert!(!note_if_changed(key, &broken), "the same answer again");
+        let before = changes();
+        assert!(note_if_changed(key, &repaired), "a repaired program");
+        assert!(changes() > before);
+        assert!(!note_if_changed(key, &repaired), "and the same again");
     }
 
     fn copies(others: &[&str]) -> ProgramFacts {
