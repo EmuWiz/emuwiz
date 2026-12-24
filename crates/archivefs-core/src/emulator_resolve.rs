@@ -388,7 +388,7 @@ pub fn enrich_with(
         if inventory
             .installations
             .iter()
-            .any(|i| same_real_file(&i.executable_path, path))
+            .any(|i| i.emulator == emulator && same_real_file(&i.executable_path, path))
         {
             continue;
         }
@@ -601,7 +601,8 @@ pub fn enrich_inventory(inventory: &mut EmulatorInventory) {
     );
 }
 
-/// Whether two paths are one file: a link and the file it leads to are one
+/// Whether two paths are one file (callers compare only within one emulator:
+/// several programs may be links to one launcher): a link and the file it leads to are one
 /// program. A path that cannot be resolved compares as text.
 fn same_real_file(a: &Path, b: &Path) -> bool {
     if a == b {
@@ -628,7 +629,7 @@ fn add_chosen_programs(
         if path.is_file()
             && !programs
                 .iter()
-                .any(|(_, known, _)| same_real_file(known, path))
+                .any(|(known_id, known, _)| known_id == id && same_real_file(known, path))
         {
             programs.push((id.clone(), path.to_path_buf(), false));
         }
@@ -1341,5 +1342,24 @@ mod tests {
         add_chosen_programs(&mut programs, &choose(&real));
         assert_eq!(programs.len(), 1);
         assert_eq!(programs[0].1, link, "the entry already there is kept");
+    }
+
+    #[test]
+    fn two_emulators_that_are_links_to_one_program_stay_two_entries() {
+        use crate::emulator_install_choice::Choice;
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join("launcher");
+        fs::write(&launcher, b"x").unwrap();
+        let link = dir.path().join("cemu-link");
+        std::os::unix::fs::symlink(&launcher, &link).unwrap();
+        let mut choices = std::collections::BTreeMap::new();
+        choices.insert("cemu".to_string(), Choice::Path { path: link });
+        let mut programs = vec![("dolphin".to_string(), launcher, false)];
+        add_chosen_programs(&mut programs, &choices);
+        assert_eq!(
+            programs.len(),
+            2,
+            "another emulator's launcher is not this one"
+        );
     }
 }
