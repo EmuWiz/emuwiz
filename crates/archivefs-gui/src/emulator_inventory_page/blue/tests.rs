@@ -612,3 +612,38 @@ fn nw2_b01_interrupted_update_shows_recovery_on_first_open_without_check() {
     assert!(!fresh.blue_busy());
     assert!(fresh.error.is_none(), "{:?}", fresh.error);
 }
+
+fn result_with(status: UpdateStatus) -> UpdateResult {
+    let dir = tempfile::tempdir().unwrap();
+    let mut result = update_for(&install(dir.path()));
+    result.status = status;
+    result
+}
+
+#[test]
+fn a_check_that_could_not_reach_the_internet_never_says_up_to_date() {
+    let results = vec![
+        result_with(UpdateStatus::UpToDate),
+        result_with(UpdateStatus::Offline),
+    ];
+    let said = check_summary(&results);
+    assert!(!said.contains("up to date"), "{said}");
+    assert!(
+        said.contains("1 could not be checked") && said.contains("no internet connection"),
+        "{said}"
+    );
+}
+
+#[test]
+fn up_to_date_is_said_only_when_everything_was_checked() {
+    assert_eq!(
+        check_summary(&[result_with(UpdateStatus::UpToDate)]),
+        "Everything checked is up to date."
+    );
+    let said = check_summary(&[
+        result_with(UpdateStatus::UpdateAvailable),
+        result_with(UpdateStatus::LatestUnknown),
+    ]);
+    assert!(said.starts_with("1 emulator has an update."), "{said}");
+    assert!(said.contains("1 could not be checked"), "{said}");
+}

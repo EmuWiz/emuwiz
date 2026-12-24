@@ -470,6 +470,20 @@ pub fn plan_staged_update(
     artifact: UpdateArtifact,
     quiescence: QuiescenceEvidence,
 ) -> UpdateExecutionPlan {
+    plan_staged_update_in(installation, update, artifact, quiescence, None)
+}
+
+/// [`plan_staged_update`] with the applications folder handed in (`None`:
+/// the person's own), so a test can show a launcher entry without writing one
+/// into any real folder.
+#[must_use]
+pub fn plan_staged_update_in(
+    installation: &EmulatorInstallation,
+    update: &UpdateResult,
+    artifact: UpdateArtifact,
+    quiescence: QuiescenceEvidence,
+    applications: Option<&Path>,
+) -> UpdateExecutionPlan {
     // A link is followed: the real file is replaced and the link stays, so
     // shortcuts and the chosen emulator keep working.
     let real = crate::emulator_update_centre::real_executable(&installation.executable_path);
@@ -512,7 +526,8 @@ pub fn plan_staged_update(
     } else if !matches!(
         installation.installation_type,
         InstallationType::AppImage | InstallationType::Portable | InstallationType::Managed
-    ) || crate::emulator_update_centre::update_blocker(installation).is_some()
+    ) || crate::emulator_update_centre::update_blocker_in(installation, applications)
+        .is_some()
     {
         // The same decision the Update Centre row shows: one function, so the
         // page never offers what the plan refuses.
@@ -3243,15 +3258,32 @@ mod tests {
     #[test]
     fn an_appimage_another_program_looks_after_is_not_taken_over_and_says_who() {
         let dir = tempfile::tempdir().unwrap();
-        let managed = dir.path().join("AppImageLauncher");
-        fs::create_dir(&managed).unwrap();
-        let item = existing_appimage(&managed, "Cemu.AppImage");
-        let plan = plan_for(&item);
+        let item = existing_appimage(dir.path(), "Cemu-looked-after.AppImage");
+        // A launcher entry as an AppImage manager writes one, in a folder of
+        // this test's own: no real applications folder is read or written.
+        let applications = tempfile::tempdir().unwrap();
+        fs::write(
+            applications.path().join("appimagekit_cemu.desktop"),
+            format!(
+                "[Desktop Entry]\nExec={} %U\nX-AppImageLauncher-Version=2\n",
+                item.executable_path.display()
+            ),
+        )
+        .unwrap();
+        let plan = plan_staged_update_in(
+            &item,
+            &update_result(&item),
+            artifact(NEW),
+            QuiescenceEvidence::Stopped,
+            Some(applications.path()),
+        );
         assert_eq!(
             plan.eligibility,
             UpdateExecutionEligibility::UnsupportedInstallType
         );
-        let why = crate::emulator_update_centre::update_blocker(&item).unwrap();
+        let why =
+            crate::emulator_update_centre::update_blocker_in(&item, Some(applications.path()))
+                .unwrap();
         assert!(why.contains("AppImageLauncher"), "{why}");
     }
 
@@ -3398,6 +3430,46 @@ mod tests {
         );
         assert!(!plan.rollback_path.exists());
         installation.version = Some("2.0".into());
+    }
+
+    /// Undo goes by the record of what EmuWiz did, never by today's update
+    /// rule: a finished update stays undoable after the rule would refuse the
+    /// installation (a manager entry added later, the install no longer
+    /// counted as an official-release install).
+    #[test]
+    fn a_finished_update_stays_undoable_when_the_update_rule_would_refuse_it_today() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut item = existing_appimage(dir.path(), "Cemu-1.0-undo-after-rule-change.AppImage");
+        let plan = plan_for(&item);
+        assert_eq!(plan.eligibility, UpdateExecutionEligibility::Ready);
+        let update = update_result(&item);
+        let mut downloader = FixtureDownloader {
+            bytes: NEW.to_vec(),
+        };
+        let journal =
+            execute_staged_update(&plan, &item, &update, stopped, &mut downloader).unwrap();
+        assert_eq!(journal.state, UpdateTransactionState::Published);
+        // Later: a manager adds a launcher entry for the file (a folder of
+        // this test's own), and the installation is no longer classed as one
+        // of the update rule's.
+        let applications = tempfile::tempdir().unwrap();
+        fs::write(
+            applications.path().join("appimagekit_cemu.desktop"),
+            format!(
+                "[Desktop Entry]\nExec={} %U\nX-AppImageLauncher-Version=2\n",
+                item.executable_path.display()
+            ),
+        )
+        .unwrap();
+        item.installation_type = InstallationType::Manual;
+        assert!(
+            crate::emulator_update_centre::update_blocker_in(&item, Some(applications.path()))
+                .is_some(),
+            "the rule must refuse this installation today for the test to mean anything"
+        );
+        let undone = rollback_staged_update(&journal, stopped).unwrap();
+        assert_eq!(undone.state, UpdateTransactionState::RolledBack);
+        assert_eq!(fs::read(&item.executable_path).unwrap(), b"old emulator");
     }
 
     #[test]

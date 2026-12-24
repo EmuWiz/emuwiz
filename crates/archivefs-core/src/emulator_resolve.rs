@@ -577,7 +577,7 @@ pub fn enrich_with(
 pub fn enrich_inventory(inventory: &mut EmulatorInventory) {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let flatpaks = discover_flatpak().unwrap_or_default();
-    let appimages: Vec<(String, PathBuf, bool)> =
+    let mut appimages: Vec<(String, PathBuf, bool)> =
         crate::launch::installation_known::KnownInstallRoots::from_environment()
             .map(|known| crate::launch::installation_support::discover_known_programs(&known))
             .unwrap_or_default()
@@ -590,6 +590,7 @@ pub fn enrich_inventory(inventory: &mut EmulatorInventory) {
                 )
             })
             .collect();
+    add_chosen_programs(&mut appimages, &crate::emulator_install_choice::all());
     enrich_with(
         inventory,
         home.as_deref(),
@@ -598,6 +599,24 @@ pub fn enrich_inventory(inventory: &mut EmulatorInventory) {
         &appimages,
         &cached_appimage_version,
     );
+}
+
+/// The program the player chose in Emulator Setup is an installation too,
+/// wherever it lies: Setup lists it, so the update check lists it as well
+/// (a place outside the usual folders is no reason to leave it out). Only a
+/// file that exists; a Flatpak choice is found through Flatpak.
+fn add_chosen_programs(
+    programs: &mut Vec<(String, PathBuf, bool)>,
+    choices: &std::collections::BTreeMap<String, crate::emulator_install_choice::Choice>,
+) {
+    for (id, choice) in choices {
+        let Some(path) = choice.path() else {
+            continue;
+        };
+        if path.is_file() && !programs.iter().any(|(_, known, _)| known == path) {
+            programs.push((id.clone(), path.to_path_buf(), false));
+        }
+    }
 }
 
 const VERSION_CACHE_FILE: &str = "emulator_version_cache.json";
@@ -1243,5 +1262,38 @@ mod tests {
         assert_eq!(sibling_name_version(&real), None);
         std::os::unix::fs::symlink(&real, real.with_file_name("Cemu-2.6-x86_64.AppImage")).unwrap();
         assert_eq!(sibling_name_version(&real).as_deref(), Some("2.6"));
+    }
+
+    #[test]
+    fn a_program_chosen_outside_the_usual_folders_is_an_installation_too() {
+        use crate::emulator_install_choice::Choice;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("Cemu-2.5-x86_64.AppImage");
+        fs::write(&program, b"x").unwrap();
+        let mut choices = std::collections::BTreeMap::new();
+        choices.insert(
+            "cemu".to_string(),
+            Choice::Path {
+                path: program.clone(),
+            },
+        );
+        choices.insert(
+            "dolphin".to_string(),
+            Choice::Path {
+                path: dir.path().join("gone"),
+            },
+        );
+        choices.insert(
+            "rpcs3".to_string(),
+            Choice::Flatpak {
+                app_id: "net.rpcs3.RPCS3".into(),
+            },
+        );
+        let mut programs = Vec::new();
+        add_chosen_programs(&mut programs, &choices);
+        assert_eq!(programs, vec![("cemu".to_string(), program.clone(), false)]);
+        // Already known: not added twice.
+        add_chosen_programs(&mut programs, &choices);
+        assert_eq!(programs.len(), 1);
     }
 }

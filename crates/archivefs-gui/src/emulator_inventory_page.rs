@@ -255,11 +255,12 @@ impl EmulatorInventoryPageState {
                 self.confirmation.clear();
                 // A phrase typed for an earlier Undo must not arm the new one.
                 self.rollback_confirmation.clear();
+                // Asked for before the read starts, so the answer that
+                // includes this update is the one it is taken from.
+                self.blue.undo_review_wanted = Some(journal.target_path.clone());
                 self.refresh();
                 self.update_report = None;
-                // Taken from the read that now includes this update.
                 self.review_journal = None;
-                self.blue.undo_review_wanted = Some(journal.target_path.clone());
             }
             Err(error) => {
                 // A failure may have followed a real change on disk: reload the

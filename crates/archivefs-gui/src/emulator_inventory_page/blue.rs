@@ -677,16 +677,7 @@ impl EmulatorInventoryPageState {
         if report.results.is_empty() {
             ui.label("No installed emulator was found to check.");
         }
-        let waiting = report
-            .results
-            .iter()
-            .filter(|r| r.status == UpdateStatus::UpdateAvailable)
-            .count();
-        ui.strong(match waiting {
-            0 => "Everything checked is up to date.".to_string(),
-            1 => "1 emulator has an update.".to_string(),
-            n => format!("{n} emulators have updates."),
-        });
+        ui.strong(check_summary(&report.results));
         for result in &report.results {
             let installation = inventory
                 .installations
@@ -1028,6 +1019,50 @@ impl EmulatorInventoryPageState {
 
 #[cfg(test)]
 mod tests;
+
+/// The one sentence above the results. "Up to date" is said only when every
+/// emulator was really checked: one that could not be checked is counted and
+/// its reason named, never folded into "up to date".
+fn check_summary(results: &[UpdateResult]) -> String {
+    let updates = results
+        .iter()
+        .filter(|r| r.status == UpdateStatus::UpdateAvailable)
+        .count();
+    let mut reasons: Vec<&'static str> = Vec::new();
+    let mut unchecked = 0;
+    for result in results {
+        let reason = match result.status {
+            UpdateStatus::Offline => "no internet connection",
+            UpdateStatus::LatestUnknown => "no release information could be read",
+            UpdateStatus::VersionUnknown => "the installed version could not be read",
+            UpdateStatus::ComparisonUnsupported | UpdateStatus::ChannelMismatch => {
+                "its version cannot be compared with the release"
+            }
+            _ => continue,
+        };
+        unchecked += 1;
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    let mut parts = Vec::new();
+    match updates {
+        0 => {}
+        1 => parts.push("1 emulator has an update.".to_string()),
+        n => parts.push(format!("{n} emulators have updates.")),
+    }
+    if unchecked > 0 {
+        parts.push(format!(
+            "{unchecked} could not be checked: {}.",
+            reasons.join("; ")
+        ));
+    }
+    if parts.is_empty() {
+        "Everything checked is up to date.".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
 
 fn status_colour(status: UpdateStatus) -> egui::Color32 {
     match status {

@@ -156,7 +156,14 @@ const MANAGER_TRACES: [(&str, &str); 4] = [
 /// nothing: `~/Applications` is where many people keep plain files.
 fn managed_by(real: &std::path::Path) -> Option<&'static str> {
     let home = std::env::var_os("HOME")?;
-    let dir = std::path::Path::new(&home).join(".local/share/applications");
+    managed_by_in(
+        real,
+        &std::path::Path::new(&home).join(".local/share/applications"),
+    )
+}
+
+/// [`managed_by`] against one applications folder (the tests give their own).
+fn managed_by_in(real: &std::path::Path, dir: &std::path::Path) -> Option<&'static str> {
     let name = real.file_name()?.to_string_lossy().into_owned();
     let full = real.to_string_lossy().into_owned();
     for entry in std::fs::read_dir(dir).ok()?.flatten().take(2000) {
@@ -194,6 +201,17 @@ pub fn real_executable(path: &std::path::Path) -> std::path::PathBuf {
 /// A file that does not exist is left to the other checks.
 #[must_use]
 pub fn file_blocker(path: &std::path::Path) -> Option<String> {
+    file_blocker_in(path, None)
+}
+
+/// [`file_blocker`] with the applications folder whose launcher entries show
+/// which program looks after a file (`None`: the person's own). Tests hand in
+/// a folder of their own and never touch the real one.
+#[must_use]
+pub fn file_blocker_in(
+    path: &std::path::Path,
+    applications: Option<&std::path::Path>,
+) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     let real = real_executable(path);
@@ -206,7 +224,10 @@ pub fn file_blocker(path: &std::path::Path) -> Option<String> {
             real.display()
         ));
     }
-    if let Some(who) = managed_by(&real) {
+    if let Some(who) = match applications {
+        Some(folder) => managed_by_in(&real, folder),
+        None => managed_by(&real),
+    } {
         return Some(format!(
             "{who} looks after this file, so EmuWiz does not replace it behind its back. Update it there, or tell EmuWiz to use a copy of its own."
         ));
@@ -255,9 +276,19 @@ pub fn file_blocker(path: &std::path::Path) -> Option<String> {
 /// `None` when it can. The Update Centre row and the update plan both use this.
 #[must_use]
 pub fn update_blocker(installation: &EmulatorInstallation) -> Option<String> {
+    update_blocker_in(installation, None)
+}
+
+/// [`update_blocker`] with an applications folder handed in (see
+/// [`file_blocker_in`]).
+#[must_use]
+pub fn update_blocker_in(
+    installation: &EmulatorInstallation,
+    applications: Option<&std::path::Path>,
+) -> Option<String> {
     auto_unavailable_reason(installation)
         .or_else(|| own_build_blocker(installation))
-        .or_else(|| file_blocker(&installation.executable_path))
+        .or_else(|| file_blocker_in(&installation.executable_path, applications))
 }
 
 /// A program EmuWiz did not get from an official release file (a build of the
@@ -647,12 +678,23 @@ mod tests {
 
     #[test]
     fn an_appimage_of_a_known_feed_is_one_click_and_others_explain_why() {
+        let cemu = install(
+            InventoryEmulator::Cemu,
+            "/home/u/Applications/Cemu/Cemu.AppImage",
+            InstallationType::AppImage,
+        );
+        assert!(auto_unavailable_reason(&cemu).is_none());
+        // Dolphin has no official download EmuWiz can fetch from.
         let dolphin = install(
             InventoryEmulator::Dolphin,
             "/home/u/Applications/Dolphin/d.AppImage",
             InstallationType::AppImage,
         );
-        assert!(auto_unavailable_reason(&dolphin).is_none());
+        assert!(
+            auto_unavailable_reason(&dolphin)
+                .unwrap()
+                .contains("does not download Dolphin itself")
+        );
         let stella = install(
             InventoryEmulator::Stella,
             "/home/u/Applications/stella",
@@ -676,8 +718,8 @@ mod tests {
     fn a_row_without_a_feed_offers_the_exact_download_when_known() {
         let shad = install(
             InventoryEmulator::ShadPs4,
-            "/home/u/Applications/shadPS4/shadps4",
-            InstallationType::Manual,
+            "/home/u/Applications/shadPS4/shadps4.AppImage",
+            InstallationType::AppImage,
         );
         let row = row_for(
             &shad,
@@ -691,5 +733,30 @@ mod tests {
         // shadPS4 now has a feed, so it is one-click and needs no manual page.
         assert!(row.auto_unavailable_reason.is_none());
         assert!(row.manual.is_none());
+    }
+
+    #[test]
+    fn a_launcher_entry_of_an_appimage_manager_names_who_looks_after_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let applications = dir.path().join("applications");
+        std::fs::create_dir(&applications).unwrap();
+        let file = dir.path().join("Cemu.AppImage");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(managed_by_in(&file, &applications), None);
+        std::fs::write(
+            applications.join("appimagekit_cemu.desktop"),
+            format!(
+                "[Desktop Entry]\nExec={} %U\nX-AppImageLauncher-Version=2\n",
+                file.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            managed_by_in(&file, &applications),
+            Some("AppImageLauncher")
+        );
+        let other = dir.path().join("Other.AppImage");
+        std::fs::write(&other, b"x").unwrap();
+        assert_eq!(managed_by_in(&other, &applications), None);
     }
 }
