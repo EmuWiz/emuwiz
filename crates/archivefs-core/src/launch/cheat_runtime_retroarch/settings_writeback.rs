@@ -94,6 +94,11 @@ pub struct SettingsWriteback {
     /// a wrong value but also keeps a setting out of the main file that only
     /// another game overrides.
     pub override_paths: Option<Vec<PathBuf>>,
+    /// The person had no settings file when the launch started (RetroArch
+    /// writes one as it closes): the file is then created with what changed,
+    /// never over one that appeared meanwhile, and there is no earlier file
+    /// to restore (the backup is empty).
+    pub absent_at_launch: bool,
 }
 
 /// The override files RetroArch applies to a start with this core (its
@@ -837,7 +842,7 @@ fn write_back_core(w: &SettingsWriteback, left: &mut LeftOut) -> Writeback {
         return Writeback::NothingChanged;
     }
     for _ in 0..ATTEMPTS {
-        let real_bytes = match read_regular(&w.real) {
+        let real_bytes = match read_real(w) {
             Ok(b) => b,
             Err(why) => {
                 return Writeback::NotSaved(format!(
@@ -888,7 +893,7 @@ fn write_back_core(w: &SettingsWriteback, left: &mut LeftOut) -> Writeback {
         };
         let text = with_values(&real, &write);
         // The last check: still exactly what was read, or read it again.
-        match read_regular(&w.real) {
+        match read_real(w) {
             Ok(b) if b == real_bytes => {}
             Ok(_) => continue,
             Err(why) => {
@@ -909,7 +914,12 @@ fn write_back_core(w: &SettingsWriteback, left: &mut LeftOut) -> Writeback {
                 }
             }
         };
-        if let Err(why) = replace(&w.real, text.as_bytes()) {
+        let written = if is_absent(&w.real) {
+            create_new(&w.real, text.as_bytes())
+        } else {
+            replace(&w.real, text.as_bytes())
+        };
+        if let Err(why) = written {
             return Writeback::NotSaved(format!("your settings file could not be written ({why})"));
         }
         let saved = write.into_iter().map(|(k, _)| k).collect();
@@ -997,6 +1007,44 @@ fn keep_backup(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
 }
 
 /// Temp file beside `path` (same permissions), then rename over it.
+/// The person's settings file as it is now. A file that is not there counts
+/// as empty only when it was not there at launch either.
+fn read_real(w: &SettingsWriteback) -> Result<Vec<u8>, String> {
+    if w.absent_at_launch && is_absent(&w.real) {
+        return Ok(Vec::new());
+    }
+    read_regular(&w.real)
+}
+
+fn is_absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Creates `path` with `bytes`, and never replaces a file that is there (or
+/// appeared a moment ago): the new content is written beside it and linked
+/// into place, which fails when the name is taken.
+fn create_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path.parent().ok_or("no folder")?;
+    let name = path.file_name().ok_or("no name")?.to_string_lossy();
+    let temp = dir.join(format!(".{name}.emuwiz-new"));
+    if fs::symlink_metadata(&temp).is_ok_and(|m| m.file_type().is_file()) {
+        let _ = fs::remove_file(&temp);
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temp)
+        .map_err(|e| e.to_string())?;
+    let done = f
+        .write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| fs::hard_link(&temp, path));
+    let _ = fs::remove_file(&temp);
+    done.map_err(|e| e.to_string())
+}
+
 fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = path.parent().ok_or("no folder")?;
     let name = path.file_name().ok_or("no name")?.to_string_lossy();

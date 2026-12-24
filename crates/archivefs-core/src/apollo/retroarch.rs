@@ -425,6 +425,7 @@ fn prepare_copy(
     output_dir: &Path,
     backup_dir: &Path,
     arguments: &mut Vec<OsString>,
+    absent: bool,
 ) -> Result<PendingStyleWriteback, String> {
     use std::os::unix::fs::DirBuilderExt;
     let nanos = std::time::SystemTime::now()
@@ -480,6 +481,7 @@ fn prepare_copy(
             // careful reader goes, so it would keep nothing the player
             // changes. An override's value may then end up in the main file.
             override_paths: Some(Vec::new()),
+            absent_at_launch: absent,
         },
         scratch_dir,
         recorded: false,
@@ -727,7 +729,18 @@ pub fn apply_remembered_retroarch_style(
         real_config,
         configured_shader_dir,
     )?;
-    let (seed, _) = crate::launch::cheat_runtime_retroarch::read_seed_config(real_config);
+    let (seed, outcome) = crate::launch::cheat_runtime_retroarch::read_seed_config(real_config);
+    // No settings file yet (RetroArch writes one as it closes): the game runs
+    // on a copy that starts empty, and what RetroArch writes into it is
+    // kept as the person's file afterwards. Only when the folder is there:
+    // EmuWiz never makes the folder.
+    let absent = seed.is_none()
+        && matches!(
+            outcome,
+            crate::launch::cheat_runtime_retroarch::SeedOutcome::NoRealConfig
+        )
+        && real_config.parent().is_some_and(Path::is_dir);
+    let seed = if absent { Some(String::new()) } else { seed };
     // Their settings are saved on exit: run on a copy and keep what they
     // change. A settings file with `#include`/`#reference` lines cannot be
     // copied faithfully, so it takes the guarded route below.
@@ -743,6 +756,7 @@ pub fn apply_remembered_retroarch_style(
             output_dir,
             backup_dir,
             &mut with_copy,
+            absent,
         ) {
             Ok(writeback) => {
                 *arguments = with_copy;

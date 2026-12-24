@@ -95,6 +95,11 @@ pub struct SettingsWaiting {
     /// settings journal at all and ignores this part of a marker.
     #[serde(default)]
     pub override_paths: Option<Vec<PathBuf>>,
+    /// There was no settings file at launch (see
+    /// [`SettingsWriteback::absent_at_launch`]); a journal from an earlier
+    /// build has none and reads as `false`.
+    #[serde(default)]
+    pub absent_at_launch: bool,
 }
 
 impl SettingsWaiting {
@@ -155,6 +160,7 @@ fn part_for(
         reason: None,
         kept_file: None,
         override_paths: w.override_paths.clone(),
+        absent_at_launch: w.absent_at_launch,
     }
 }
 
@@ -762,6 +768,7 @@ pub(crate) fn resume_with(
             kept_dir: part.kept_dir.clone(),
             game: part.game.clone(),
             override_paths: part.override_paths.clone(),
+            absent_at_launch: part.absent_at_launch,
         };
         // Checked again with the lock held (it may have waited): RetroArch
         // from this launch, or the player's own, may be open by now.
