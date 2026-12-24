@@ -25,7 +25,7 @@ use crate::dat::rom_organisation::game_rename::{
 
 /// Where the player can move a game together with its saves today.
 #[cfg(target_os = "linux")]
-const MOVE_WITH_SAVES: &str = " To move it together with its saves, use \u{201c}Move a game between library folders\u{201d} under Games & collection in Tools.";
+const MOVE_WITH_SAVES: &str = " To move it together with its saves, use \u{201c}Move a game between library folders\u{201d} under Games & collection in Tools (it moves into a folder that already exists).";
 #[cfg(not(target_os = "linux"))]
 const MOVE_WITH_SAVES: &str = "";
 
