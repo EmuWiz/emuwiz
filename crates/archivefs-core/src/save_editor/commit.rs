@@ -99,7 +99,7 @@ impl CommitError {
 /// receipt from the shared journal.
 const SNAPSHOT_PREFIX: &str = "save-editor-";
 
-fn is_editor_receipt(receipt: &SaveRestoreReceipt) -> bool {
+pub fn is_editor_receipt(receipt: &SaveRestoreReceipt) -> bool {
     receipt.snapshot_id.starts_with(SNAPSHOT_PREFIX)
         && receipt.target_binding.game_identity.is_none()
         && !receipt.target_was_missing
@@ -651,15 +651,17 @@ pub fn apply(
 /// works after EmuWiz was closed.
 pub fn undoable(path: &Path, dirs: &Dirs) -> Option<SaveRestoreReceipt> {
     let current = sha256_hex(&read_bytes(path).ok()?);
-    list_single_file_restore_receipts(&dirs.receipts, &dirs.backups)
-        .into_iter()
-        .find(|receipt| {
-            is_editor_receipt(receipt)
-                && receipt.target_binding.target_path == path
-                && receipt.rollback_eligible
-                && receipt.post_restore_actual_sha256 == current
-                && receipt.pre_restore_target_sha256.as_deref() != Some(current.as_str())
-        })
+    crate::save_snapshots::newest_not_undone(
+        list_single_file_restore_receipts(&dirs.receipts, &dirs.backups)
+            .into_iter()
+            .filter(|receipt| {
+                is_editor_receipt(receipt)
+                    && receipt.target_binding.target_path == path
+                    && receipt.rollback_eligible
+                    && receipt.post_restore_actual_sha256 == current
+                    && receipt.pre_restore_target_sha256.as_deref() != Some(current.as_str())
+            }),
+    )
 }
 
 /// Puts the previous save back. Returns whether a program opened it meanwhile.

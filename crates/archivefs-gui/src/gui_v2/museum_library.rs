@@ -290,7 +290,13 @@ impl InLibrary {
         let wanted = self.words.to_lowercase();
         let mut open = None;
         let mut matching = answer.games.iter().filter(|game| {
-            let text = format!("{} {}", game.title, game.platform).to_lowercase();
+            let text = format!(
+                "{} {} {}",
+                game.title,
+                game.platform,
+                archivefs_core::platform::display_name_for(&game.platform)
+            )
+            .to_lowercase();
             wanted.split_whitespace().all(|word| text.contains(word))
         });
         for game in matching.by_ref().take(MAX_GAMES) {
@@ -299,7 +305,10 @@ impl InLibrary {
                     open = Some(game.id);
                 }
                 ui.label(egui::RichText::new(&game.title).size(kit::BODY).strong());
-                ui.label(egui::RichText::new(&game.platform).size(kit::SMALL));
+                ui.label(
+                    egui::RichText::new(archivefs_core::platform::display_name_for(&game.platform))
+                        .size(kit::SMALL),
+                );
                 if game.verified > 0 {
                     kit::status_chip(ui, &format!("{} verified", game.verified), Chip::Good);
                 }

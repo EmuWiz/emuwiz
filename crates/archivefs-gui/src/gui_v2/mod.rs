@@ -95,6 +95,8 @@ mod installed_retry;
 mod job_card;
 mod kept_cheat_files;
 mod known_discoveries_view;
+#[cfg(test)]
+mod one_number_tests;
 mod research_coverage;
 mod setup_target;
 mod untested_leads_view;
@@ -209,6 +211,7 @@ mod mods_patches;
 mod nav_groups;
 mod page_memory;
 mod play_history_settings;
+mod preferences_saves;
 mod quick_actions;
 mod recently_played;
 mod recording_integrity;
@@ -631,6 +634,7 @@ pub(super) struct App {
     batch_selecting: bool,
     batch_message: Option<String>,
     preferences_dirty: Option<Instant>,
+    preferences_saves: Arc<preferences_saves::PreferencesSaves>,
     /// When the session verifications were last looked at again, and the
     /// answer still on its way: the games whose verification ended.
     session_checks: (Option<Instant>, Option<std::sync::mpsc::Receiver<Vec<i64>>>),
@@ -861,6 +865,7 @@ impl App {
             batch_selecting: false,
             batch_message: None,
             preferences_dirty: None,
+            preferences_saves: Default::default(),
             session_checks: (None, None),
             preferences_restored: false,
             interacted: false,
@@ -1865,8 +1870,13 @@ impl App {
         root: std::path::PathBuf,
         targets: Vec<save_snapshots::SnapshotTarget>,
         game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
+        for_key: (i64, u64),
     ) {
         let generation = self.saves_states.generation;
+        // Every read says whose it is: its answer is listed only while that
+        // game is still the one shown.
+        self.saves_states.snapshots.history_for = Some(for_key);
+        self.saves_states.snapshots.history_started = Some(std::time::Instant::now());
         let id = self.activity.queue(
             "Checking save snapshots",
             Route::Section(Section::Saves),
@@ -2022,6 +2032,7 @@ impl App {
             .activity
             .queue(label, Route::Section(Section::Saves), false);
         self.saves_states.single_file.job = Some(id);
+        self.saves_states.single_file.started_for = self.saves_states.snapshots.wanted;
         if !self.send(id, Command::SingleFileRestore(Box::new(job))) {
             self.saves_states.single_file.job = None;
         }
@@ -2419,6 +2430,21 @@ impl App {
         }
     }
 
+    /// Writes what was changed and is not on disk yet. Before the settings
+    /// were read there is nothing of the person's to write.
+    fn save_preferences_before_closing(&mut self) {
+        if !self.preferences_restored
+            || self.preferences_dirty.is_none() && !self.preferences_saves.waiting()
+        {
+            return;
+        }
+        let save = self.preferences_saves.ask(self.saved_preferences());
+        match save.write() {
+            Ok(()) => self.preferences_dirty = None,
+            Err(error) => eprintln!("The settings could not be saved while closing: {error}"),
+        }
+    }
+
     /// What Blue writes to `gui-v2.json`: the live state, not a default.
     fn saved_preferences(&self) -> Preferences {
         Preferences {
@@ -2527,7 +2553,10 @@ impl App {
             .cloned()
             .collect::<Vec<_>>();
         let id = self.activity.queue(
-            &format!("Checking {platform}"),
+            &format!(
+                "Checking {}",
+                archivefs_core::platform::display_name_for(&platform)
+            ),
             Route::Section(Section::Check),
             true,
         );
@@ -3711,15 +3740,11 @@ impl App {
                                     );
                                 }
                                 Payload::SaveSnapshotHistory { report, generation } => {
-                                    let panel = &mut self.saves_states.snapshots;
-                                    if panel.history_job == Some(id) {
-                                        panel.history_job = None;
-                                    }
-                                    if generation == self.saves_states.generation {
-                                        panel.report = Some(report);
-                                    } else {
-                                        panel.loaded_for = None;
-                                    }
+                                    save_snapshots::history_received(
+                                        self,
+                                        id,
+                                        Ok((report, generation)),
+                                    );
                                     self.activity.finish(
                                         id,
                                         "Save snapshots checked. No files were changed.".into(),
@@ -4176,7 +4201,7 @@ impl App {
                                 self.saves_states.error = Some(error.clone());
                             }
                             if self.saves_states.snapshots.history_job == Some(id) {
-                                self.saves_states.snapshots.history_job = None;
+                                save_snapshots::history_received(self, id, Err(error.clone()));
                             }
                             if self.saves_states.card_restore.job == Some(id) {
                                 card_restore::job_failed(self, &error);
@@ -4391,7 +4416,8 @@ impl App {
                 .is_some_and(|time| time.elapsed() > Duration::from_millis(500))
         {
             self.preferences_dirty = None;
-            self.send(0, Command::Save(self.saved_preferences()));
+            let save = self.preferences_saves.ask(self.saved_preferences());
+            self.send(0, Command::Save(save));
         }
         if self.artwork.active() > 0
             || self.filter_dirty.is_some()
@@ -4504,6 +4530,7 @@ impl eframe::App for App {
         // A running MAME check ends with the window, never left behind.
         crate::arcade_mame_probe::cancel_all();
         self.mods.shutdown_finder();
+        self.save_preferences_before_closing();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

@@ -528,6 +528,96 @@ fn the_collection_line_counts_current_games_and_leaves_old_locations_out() {
     assert!(line.contains("2 old locations"), "{line}");
 }
 
+/// Special lists (updates, discs outside Redump) settle little: every text says
+/// so, and what a list EmuWiz keeps did is not told as the work of a new one.
+#[test]
+fn special_and_managed_lists_are_told_apart_in_the_counts() {
+    use archivefs_core::dat::catalogue_selection::ListsInUse;
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+    let part = Buckets {
+        current_games: 3,
+        checked_no_match: 1,
+        checked_unsettled: 2,
+        ..Default::default()
+    };
+    let all = Buckets {
+        current_games: 6,
+        checked_no_match: 2,
+        checked_unsettled: 4,
+        ..Default::default()
+    };
+    let special = ListsInUse::default();
+    let managed = ListsInUse {
+        normal: true,
+        managed: true,
+    };
+    let counts = CollectionCounts {
+        archive_records: 6,
+        all,
+        by_system: [
+            ("GameCube".to_string(), part.clone()),
+            ("Game Boy Advance".into(), part),
+        ]
+        .into(),
+        lists: [
+            ("GameCube".to_string(), special),
+            ("Game Boy Advance".into(), managed),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let line = counts_text(&counts);
+    for words in [
+        "1 checked, no catalogue entry",
+        "2 checked but not settled",
+        "3 checked with special lists only, no normal game list yet",
+    ] {
+        assert!(line.contains(words), "{line}");
+    }
+    let lines = system_lines(&counts);
+    let of = |system: &str| lines.iter().find(|line| line.starts_with(system)).unwrap();
+    assert!(of("GameCube:").contains("no normal game list is in use yet"));
+    assert!(!of("Game Boy Advance:").contains("no normal game list"));
+
+    let mut state = State::default();
+    state.start_counts(|_| Ok(counts));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.counts.is_none() {
+        assert!(Instant::now() < deadline, "the count never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    let shared = state.status_part().by_system.unwrap();
+    assert_eq!(shared.keys().collect::<Vec<_>>(), ["GameCube"]);
+}
+
+#[test]
+fn games_that_could_not_be_read_have_a_line_of_their_own() {
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+    let all = Buckets {
+        current_games: 10,
+        verified: 9,
+        tried_again_later: 1,
+        ..Default::default()
+    };
+    let counts = CollectionCounts {
+        all: all.clone(),
+        by_system: [("Amiga".to_string(), all)].into(),
+        ..Default::default()
+    };
+    let line = counts_text(&counts);
+    assert!(
+        line.contains("1 not checked yet, tried again by itself"),
+        "{line}"
+    );
+    assert!(!line.contains("ready"), "{line}");
+    let lines = system_lines(&counts);
+    assert!(
+        lines[0].contains("1 not checked yet, tried again by itself"),
+        "{lines:?}"
+    );
+}
+
 #[test]
 fn the_collection_line_names_old_locations_whose_file_moved_and_points_to_clean_up() {
     use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
@@ -583,6 +673,7 @@ fn primary_category(b: &archivefs_core::dat::collection_counts::Buckets) -> &'st
         (waiting(WaitingFor::Catalogue), "no_catalogue"),
         (b.checked_unsettled > 0, "unsettled"),
         (b.ready_to_check > 0, "ready"),
+        (b.tried_again_later > 0, "tried_again_later"),
         (waiting(WaitingFor::SystemKnown), "waiting_system_unknown"),
         (
             waiting(WaitingFor::NetworkStorage),
@@ -816,6 +907,69 @@ fn an_update_of_the_catalogues_is_followed_up_without_being_asked() {
     assert!(pass.counts_stale && pass.problem.is_none());
 }
 
+/// Undo in the catalogue page, seen from here: the catalogues change at once,
+/// the count that fits them arrives late.
+#[test]
+fn a_count_begun_before_the_catalogues_changed_does_not_settle_them() {
+    let arrives = |state: &mut State| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.counts_receiver.is_some() {
+            assert!(Instant::now() < deadline, "the count never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+            state.poll_counts();
+        }
+    };
+    let mut state = State::default();
+    let part = state.status_part();
+    assert!(part.lists_last_known, "nothing is counted yet");
+    assert!(!part.lists_outdated, "the catalogues are the same");
+    state.note_lists(Some(1));
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    arrives(&mut state);
+    assert!(!state.status_part().lists_outdated);
+    assert!(!state.status_part().lists_last_known);
+    // The same catalogues, or a page that has not counted them: no change.
+    state.note_lists(None);
+    state.note_lists(Some(1));
+    assert!(!state.status_part().lists_outdated && !state.counts_stale);
+
+    let (answer, late) = std::sync::mpsc::channel::<()>();
+    state.start_counts(move |_| {
+        let _ = late.recv();
+        Ok(CollectionCounts::default())
+    });
+    state.note_lists(Some(2));
+    assert!(state.status_part().lists_outdated);
+    assert!(state.status_part().updating);
+    answer.send(()).unwrap();
+    arrives(&mut state);
+    assert!(
+        state.status_part().lists_outdated,
+        "that count began before the change"
+    );
+    assert!(state.counts_stale, "counted again by itself");
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    arrives(&mut state);
+    assert!(!state.status_part().lists_outdated);
+
+    // The library is loaded again, with the same catalogues.
+    let frame = |loading| Frame {
+        ready: true,
+        loading,
+        others_busy: false,
+        gaming: false,
+    };
+    let now = Instant::now();
+    for loading in [false, true, false] {
+        state.note_library(now, frame(loading));
+    }
+    let part = state.status_part();
+    assert!(part.lists_last_known && !part.lists_outdated);
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    arrives(&mut state);
+    assert!(!state.status_part().lists_last_known);
+}
+
 /// Counting and planning both look at every game: at a start only the count
 /// does, and the first pass follows by itself, whether the count worked or not.
 #[test]
@@ -880,8 +1034,10 @@ fn a_first_count_that_is_stuck_does_not_hold_the_first_pass_back() {
         let almost = now + COUNT_STANDS_STILL - Duration::from_millis(1);
         assert!(!state.tick(almost, ready()));
         assert!(state.wake_after(almost).is_some(), "looked at by itself");
+        assert_eq!(state.status_part().count_at, Some(CountAt::LookedAt(5)));
         assert!(state.tick(now + COUNT_STANDS_STILL, ready()));
         assert!(state.counts_receiver.is_some(), "still stuck");
+        assert_eq!(state.status_part().count_at, Some(CountAt::StandsStill));
     }
 }
 

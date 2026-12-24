@@ -160,7 +160,7 @@ impl ReviewStore {
     // The directory inode is stable across JSON replacement. Kernel locking
     // releases on process death, so there is no PID lock to delete/reclaim.
     // Unsupported locking fails visibly; it never falls back to unlocked writes.
-    fn lock(&self) -> Result<File, String> {
+    fn lock(&self) -> Result<ReviewLock, String> {
         if !self.check_root()? {
             let parent = self
                 .root
@@ -187,7 +187,7 @@ impl ReviewStore {
         let lock = File::open(&self.root).map_err(|e| e.to_string())?;
         lock.try_lock()
             .map_err(|e| format!("Review storage is busy or cannot be locked. Try again: {e}"))?;
-        Ok(lock)
+        Ok(ReviewLock(lock))
     }
 
     pub(super) fn save(
@@ -246,6 +246,17 @@ impl ReviewStore {
             let _ = fs::remove_file(&temp);
         }
         result.map_err(|e| format!("Could not save choices; retry before closing: {e}"))
+    }
+}
+
+/// Let go explicitly when dropped: a program another thread is starting holds
+/// a copy of every open file until it runs, and closing alone would leave the
+/// lock held as long, so the next save would be told "busy".
+struct ReviewLock(File);
+
+impl Drop for ReviewLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 

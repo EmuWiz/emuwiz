@@ -206,7 +206,7 @@ impl DatSourceConfigEntry {
     /// correction is visible because the file is rewritten with the clamped
     /// value on the next save.
     pub(super) fn into_entry(self, id: String) -> DatSourceEntry {
-        DatSourceEntry {
+        let mut entry = DatSourceEntry {
             id,
             display_name: self.display_name,
             path: PathBuf::from(self.path),
@@ -261,7 +261,9 @@ impl DatSourceConfigEntry {
                 comparable_checksums: self.health_comparable_checksums,
             },
             unknown_fields: self.unknown_fields,
-        }
+        };
+        entry.name_if_nameless();
+        entry
     }
 
     pub(crate) fn from_entry(entry: &DatSourceEntry) -> Self {

@@ -738,3 +738,49 @@ fn turning_automatic_catalogues_on_starts_their_run_once() {
     ask(&mut app);
     assert_eq!(runs.load(Ordering::Relaxed), 1);
 }
+
+/// The DAT page says which list was added and why, then what became of it.
+#[test]
+fn a_list_added_for_the_library_says_what_became_of_it() {
+    let said = "Added the Amstrad GX4000 catalogue, because you have 12 Amstrad GX4000 games.";
+    let added = [Added {
+        list: "gx4000".into(),
+        said: said.into(),
+    }];
+    let line = |outcomes: Option<&Outcomes>| added_lines(&added, outcomes).remove(0);
+    let fetched = |result| Ok(vec![(id(), updated_text()), (gx4000(), result)]);
+    assert_eq!(line(None), format!("{said} It is being downloaded now."));
+    assert_eq!(
+        line(Some(&fetched(updated_text()))),
+        format!("{said} It is ready.")
+    );
+    let not_yet = format!("{said} It could not be downloaded yet. EmuWiz tries again by itself.");
+    assert_eq!(
+        line(Some(&fetched(Ok(ManagedDatUpdateOutcome::Offline)))),
+        not_yet
+    );
+    // Another catalogue's success is not this one's.
+    assert_eq!(line(Some(&Ok(vec![(id(), updated_text())]))), not_yet);
+    assert_eq!(line(Some(&Err("stopped".into()))), not_yet);
+}
+
+fn gx4000() -> ManagedDatSourceId {
+    ManagedDatSourceId::mame_software_list("gx4000".to_string()).unwrap()
+}
+
+fn updated_text() -> Result<ManagedDatUpdateOutcome, String> {
+    updated().map_err(|error| error.to_string())
+}
+
+/// A page opened after the run shows the line too.
+#[test]
+fn the_line_about_an_added_list_reaches_a_page_opened_later() {
+    let context = eframe::egui::Context::default();
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, ..) = with_open_page(&context, directory.path());
+    let line = "Added a catalogue. It is ready.".to_string();
+    app.dat_auto_update.added_lines = vec![line.clone()];
+    app.show_added_lists();
+    assert_eq!(page(&mut app).added_lists(), [line.clone()]);
+    assert_eq!(app.dat_auto_update.added_lines, [line], "kept for the next");
+}

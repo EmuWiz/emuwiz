@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 const ROOT: &str = "EMUWIZ_JOURNEY_ROOT";
 const SCENARIO: &str = "EMUWIZ_JOURNEY_SCENARIO";
+/// Where a launch with cheats keeps its private settings, from the root.
+const LAUNCHES: &str = "data/retroarch-launches";
 /// Headless viewport for the journey: tall enough that the whole Launch
 /// page is painted (egui paints only what is inside the viewport).
 const SIZE: [f32; 2] = [1280.0, 2400.0];
@@ -170,11 +172,14 @@ fn retroarch_cheat_journey_in_blue_on_the_verified_fixture() {
             before,
             "{scenario}: the ROM, the user's RetroArch settings and the cheat files are byte-identical"
         );
-        let launches = profile.fixture.root().join("tmp/emuwiz/retroarch-launches");
-        assert!(
-            !launches.exists() || fs::read_dir(&launches).unwrap().next().is_none(),
-            "{scenario}: no temporary cheat profile is left behind"
-        );
+        for launches in [LAUNCHES, "tmp/emuwiz/retroarch-launches"] {
+            let launches = profile.fixture.root().join(launches);
+            assert!(
+                !launches.exists() || fs::read_dir(&launches).unwrap().next().is_none(),
+                "{scenario}: no private cheat profile is left behind in {}",
+                launches.display()
+            );
+        }
     }
 }
 
@@ -332,7 +337,13 @@ fn child_entry() {
                 .position(|a| a == "--config")
                 .map(|i| PathBuf::from(&args[i + 1]))
                 .expect("RetroArch is pointed at a private settings file");
-            assert!(config.starts_with(root.join("tmp")), "{}", config.display());
+            // In EmuWiz's data folder, here this profile's own: settings that
+            // still wait to be kept must survive a computer restart.
+            assert!(
+                config.starts_with(root.join(LAUNCHES)),
+                "{}",
+                config.display()
+            );
             // RetroArch looks up cheats by the content basename, not the
             // name of the source .cht file the user selected.
             let cheat_name = fixture.rom_path.with_extension("cht");

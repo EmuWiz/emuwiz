@@ -54,7 +54,7 @@ impl TosecPacks {
             && *without == left_out.len()
             && at == revision
         {
-            return Some(*change);
+            return Some(change.clone());
         }
         let pack = self.packs.iter().find(|pack| pack.pack_id == pack_id)?;
         let left: BTreeSet<_> = left_out.iter().map(|dat| &dat.relative_path).collect();
@@ -66,7 +66,7 @@ impl TosecPacks {
             pack_id.to_string(),
             left_out.len(),
             revision.clone(),
-            change,
+            change.clone(),
         ));
         Some(change)
     }

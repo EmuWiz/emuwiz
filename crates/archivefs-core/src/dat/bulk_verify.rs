@@ -311,7 +311,7 @@ fn waiting_verdict(wait: &FirstMatchWait) -> GameVerdict {
 fn blocked_verdict(block: ReauditBlock) -> GameVerdict {
     match block {
         ReauditBlock::CatalogueUnavailable => GameVerdict::NeedsCatalogue {
-            reason: "the catalogue that checked this game is not installed now".into(),
+            reason: "the catalogue that checked this game is not in use now, or has no system".into(),
         },
         ReauditBlock::SystemUnknown => GameVerdict::NotChecked {
             reason: "its system is not known yet, so no catalogue can be chosen".into(),

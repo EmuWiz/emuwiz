@@ -250,6 +250,12 @@ fn saved_progress(
     locations: &RetroArchSaveLocations,
     preview: &mut Preview,
 ) -> Vec<PathBuf> {
+    if let Err(why) =
+        crate::dat::rom_organisation::game_rename::refuse_move_while_save_drive_away(locations)
+    {
+        preview.blockers.push(why);
+        return Vec::new();
+    }
     let mut beside: Vec<PathBuf> = Vec::new();
     let mut elsewhere: Vec<PathBuf> = Vec::new();
     for p in picked {
@@ -443,6 +449,9 @@ pub(crate) const FIRST_SAVE_MAYBE_UNDO: &str = "RetroArch was open. If you were 
 /// that cannot be done safely, with the reason.
 pub(crate) fn newer_saves_to_carry(plan: &Plan) -> Result<Vec<Companion>, String> {
     let locations = save_locations();
+    crate::dat::rom_organisation::game_rename::refuse_undo_while_save_drive_away(
+        &locations, false,
+    )?;
     let known: Vec<&Path> = plan
         .members()
         .flat_map(|m| [m.source_path.as_path(), m.destination_path.as_path()])
@@ -544,6 +553,9 @@ pub(crate) fn newer_saves_to_carry(plan: &Plan) -> Result<Vec<Companion>, String
 /// `Ok(Some(notice))` when RetroArch is open and cannot be read.
 pub(crate) fn no_progress_made_since_move(plan: &Plan) -> Result<Option<&'static str>, String> {
     let locations = save_locations();
+    crate::dat::rom_organisation::game_rename::refuse_undo_while_save_drive_away(
+        &locations, false,
+    )?;
     let known: Vec<&Path> = plan
         .members()
         .flat_map(|m| [m.source_path.as_path(), m.destination_path.as_path()])
@@ -624,6 +636,7 @@ fn new_saved_progress(
     plan: &Plan,
     locations: &RetroArchSaveLocations,
 ) -> Result<Vec<Vec<PathBuf>>, String> {
+    crate::dat::rom_organisation::game_rename::refuse_move_while_save_drive_away(locations)?;
     let known: Vec<&Path> = plan
         .members()
         .flat_map(|m| [m.source_path.as_path(), m.destination_path.as_path()])
