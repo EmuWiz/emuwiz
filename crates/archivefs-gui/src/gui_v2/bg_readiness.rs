@@ -135,6 +135,7 @@ pub(super) struct EnvSnapshot {
     remembered: Vec<RememberedEmulatorProfile>,
     /// Explicit launch choices decide ties the same way in the background.
     launch_choices: crate::launch_readiness_page::launch_choice::LaunchChoiceState,
+    xemu_once: Option<archivefs_core::patch_manager::XemuOnce>,
 }
 
 impl EnvSnapshot {
@@ -241,6 +242,7 @@ impl EnvSnapshot {
         // Only what changes a plan; the launch-observation flag does not.
         hash_debug(&mut hasher, &state.launch_choices.preferences);
         hash_debug(&mut hasher, &state.launch_choices.once);
+        hash_debug(&mut hasher, &state.xemu_once);
         hash_debug(&mut hasher, &crate::mame_folders::revision());
         // The native Atari800 setup: a verdict made before its first check
         // answered, or before the setup changed, is recomputed.
@@ -290,6 +292,7 @@ impl EnvSnapshot {
             overrides: state.emulator_setup_overrides.clone(),
             remembered: state.remembered_emulator_profiles.clone(),
             launch_choices: state.launch_choices.clone(),
+            xemu_once: state.xemu_once.clone(),
         })
     }
 
@@ -321,6 +324,7 @@ impl EnvSnapshot {
         state.emulator_setup_overrides = self.overrides.clone();
         state.remembered_emulator_profiles = self.remembered.clone();
         state.launch_choices = self.launch_choices.clone();
+        state.xemu_once = self.xemu_once.clone();
         state
     }
 }
@@ -864,6 +868,7 @@ mod tests {
             overrides: Default::default(),
             remembered: Vec::new(),
             launch_choices: Default::default(),
+            xemu_once: None,
         }
     }
 

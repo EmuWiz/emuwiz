@@ -48,7 +48,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub(super) const START_NOTE: &str = "RetroArch does not say whether a cheat loaded, and EmuWiz has not seen one work in a game. For this launch RetroArch gets a temporary profile holding only the cheats you ticked (and cheats switched on); your ROM, cheat file, saves and RetroArch settings are not changed, and the temporary profile is removed after RetroArch exits.";
+pub(super) const START_NOTE: &str = "RetroArch does not say whether a cheat loaded, and EmuWiz has not seen one work in a game. For this launch RetroArch gets a temporary profile holding only the cheats you ticked (and cheats switched on); your ROM, cheat file and saves are not changed. If you already have a RetroArch settings file and RetroArch is set to save its settings when it closes, settings you change while you play are kept in it afterwards, and the temporary profile is removed after RetroArch exits.";
 
 /// A reviewed cheat is the player's approval, not proof it fits the game.
 pub(super) const APPROVED_LABEL: &str = "  User-approved (not checksum-verified). Your ROM's identity is verified; this cheat's link to it is your review, and whether the core applies it is unconfirmed.";

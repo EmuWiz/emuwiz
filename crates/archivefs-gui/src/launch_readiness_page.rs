@@ -1807,6 +1807,12 @@ pub(crate) struct XemuLaunchContext {
     pub(crate) discovery: archivefs_core::patch_manager::XemuProfileDiscovery,
     pub(crate) roots: archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
     pub(crate) verified_xbox_title_id: Option<String>,
+    /// Other xemus that could be chosen for this game, each with the
+    /// settings and roots that start exactly it.
+    pub(crate) alternatives: Vec<crate::emulator_setup::program_facts::XemuAlternative>,
+    /// The player pressed "Play once" with this xemu: the start is not
+    /// checked against the stored choice again.
+    pub(crate) once_by_player: bool,
 }
 #[derive(Clone)]
 pub(crate) struct XeniaLaunchContext {
@@ -2070,6 +2076,31 @@ enum StandaloneLaunchStage {
     Failed(String),
 }
 
+/// What a refused start says about the one-time choice in force.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnceNote {
+    /// Nothing: no one-time choice was involved.
+    None,
+    /// The start used it up (other standalone emulators).
+    Over,
+    /// An xemu choice is only used up by a start that succeeds: it stands.
+    Stands,
+}
+
+/// A refused start's reason, with what happened to the one-time choice.
+pub(crate) fn said_once_is_over(reason: String, note: OnceNote) -> String {
+    let said = reason.trim_end().trim_end_matches('.').to_owned();
+    match note {
+        OnceNote::None => reason,
+        OnceNote::Over => {
+            format!("{said}. The one-time choice you made is over; press Play again.")
+        }
+        OnceNote::Stands => format!(
+            "{said}. Nothing was started, and your one-time xemu choice still stands; press Play to try again."
+        ),
+    }
+}
+
 /// The longest a start waits for the held-answer check (it reads the set, its
 /// parent and BIOS sets and the program, which may be on a drive that hangs).
 const HELD_ANSWER_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -2107,6 +2138,15 @@ pub(crate) struct StandaloneLaunchState {
         Vec<archivefs_core::identity_source::hashing::FileFingerprint>,
     )>,
     tracked: Option<(PathBuf, String, StandaloneLaunchStage)>,
+    /// How many starts have been pressed (a refused or failed one counts).
+    starts: u64,
+    /// The game the last start was for, when its request says (xemu).
+    last_start_game: Option<String>,
+    /// The game the one-time choice in force belongs to, and whether it is an
+    /// xemu choice (set each frame).
+    once_for: Option<(String, bool)>,
+    /// An xemu start that succeeded (game, program id), until it is taken.
+    xemu_succeeded: Option<(String, String)>,
     disc_progress: Option<std::sync::Arc<disc_zip::DiscProgress>>,
     /// The user's optional melonDS cheat choice for the game on screen.
     melonds_cheats: Option<melonds_cheats::Choice>,
@@ -2236,6 +2276,8 @@ impl StandaloneLaunchState {
         if self.is_active() {
             return;
         }
+        self.starts += 1;
+        self.last_start_game = None;
         let (sender, receiver) = mpsc::channel();
         let storage = content.clone();
         thread::spawn(move || {
@@ -2270,6 +2312,8 @@ impl StandaloneLaunchState {
         if self.is_active() {
             return;
         }
+        self.starts += 1;
+        self.last_start_game = None;
         let (sender, receiver) = mpsc::channel();
         let storage = content.clone();
         thread::spawn(move || {
@@ -2338,13 +2382,27 @@ impl StandaloneLaunchState {
         };
         let (next, changed) = match stage {
             StandaloneLaunchStage::Starting(receiver) => match receiver.try_recv() {
-                Ok(Ok(process)) => (StandaloneLaunchStage::Running(process), true),
-                Ok(Err(error)) => (StandaloneLaunchStage::Failed(error), true),
+                Ok(Ok(process)) => {
+                    self.note_start_result(match &process {
+                        StandaloneProcess::Xemu(xemu) => {
+                            Some((xemu.game_key.clone(), xemu.command_facts.profile_id.clone()))
+                        }
+                        _ => None,
+                    });
+                    (StandaloneLaunchStage::Running(process), true)
+                }
+                Ok(Err(error)) => {
+                    self.note_start_result(None);
+                    (StandaloneLaunchStage::Failed(error), true)
+                }
                 Err(TryRecvError::Empty) => (StandaloneLaunchStage::Starting(receiver), false),
-                Err(TryRecvError::Disconnected) => (
-                    StandaloneLaunchStage::Failed("launch worker stopped unexpectedly".into()),
-                    true,
-                ),
+                Err(TryRecvError::Disconnected) => {
+                    self.note_start_result(None);
+                    (
+                        StandaloneLaunchStage::Failed("launch worker stopped unexpectedly".into()),
+                        true,
+                    )
+                }
             },
             StandaloneLaunchStage::Running(mut process) => {
                 let exited = match &mut process {
@@ -2553,7 +2611,53 @@ impl StandaloneLaunchState {
             })
     }
 
-    fn start(&mut self, request: StandaloneLaunchRequest) {
+    /// How many standalone starts have been pressed so far.
+    pub(crate) fn starts_pressed(&self) -> u64 {
+        self.starts
+    }
+
+    /// The game the one-time choice in force belongs to; set each frame so a
+    /// refused start can say the choice is over.
+    pub(crate) fn set_once_for(&mut self, once: Option<(String, bool)>) {
+        self.once_for = once;
+    }
+
+    /// Records how the start in flight ended: only a start that succeeded
+    /// counts for the one-time xemu choice.
+    pub(crate) fn note_start_result(&mut self, started: Option<(String, String)>) {
+        self.xemu_succeeded = started;
+    }
+
+    /// The game of an xemu start that succeeded since the last call.
+    pub(crate) fn take_xemu_success(&mut self) -> Option<(String, String)> {
+        self.xemu_succeeded.take()
+    }
+
+    /// The game the last start was for, when its request names it.
+    pub(crate) fn last_start_game(&self) -> Option<&str> {
+        self.last_start_game.as_deref()
+    }
+
+    pub(crate) fn start(&mut self, request: StandaloneLaunchRequest) {
+        self.starts += 1;
+        self.last_start_game = match &request {
+            StandaloneLaunchRequest::Xemu(xemu, ..) => Some(xemu.expected_game_key.clone()),
+            _ => None,
+        };
+        // What a refusal says about a one-time choice: an xemu one stands
+        // (only a success uses it up); another emulator's is over.
+        let xbox_zip = matches!(
+            &request,
+            StandaloneLaunchRequest::DiscZip(zip) if zip.is_xemu()
+        );
+        let once_over = match (&self.once_for, &self.last_start_game) {
+            (Some((game, true)), Some(start)) if game == start => OnceNote::Stands,
+            // A ZIP's game is known only after unpacking: its refusal
+            // names an xemu one-time choice as standing too.
+            (Some((_, true)), None) if xbox_zip => OnceNote::Stands,
+            (Some((_, false)), None) => OnceNote::Over,
+            _ => OnceNote::None,
+        };
         self.vice_trainers.cancel_approval();
         let (path, adapter) = request.key();
         // Whichever page's button this was: a disk that is being moved or
@@ -2588,7 +2692,7 @@ impl StandaloneLaunchState {
                     .and_then(|()| {
                         melonds_cheats::launch(&melonds, &roots, &choice, &runtime_roots)
                     });
-                let _ = sender.send(result);
+                let _ = sender.send(result.map_err(|reason| said_once_is_over(reason, once_over)));
             });
             self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
             return;
@@ -2618,7 +2722,7 @@ impl StandaloneLaunchState {
                     _ => Ok(()),
                 })
                 .and_then(|()| request.execute());
-            let _ = sender.send(result);
+            let _ = sender.send(result.map_err(|reason| said_once_is_over(reason, once_over)));
         });
         self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
     }
@@ -2788,9 +2892,13 @@ pub(crate) enum StandaloneLaunchRequest {
         Rpcs3LaunchRequest,
         archivefs_core::patch_manager::Rpcs3ProfileDiscoveryRoots,
     ),
+    /// The request, its roots, and whether the player pressed "Play once"
+    /// with this very xemu (otherwise the stored choice is checked again
+    /// directly before the start).
     Xemu(
         XemuLaunchRequest,
         archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+        bool,
     ),
     Xenia(
         XeniaLaunchRequest,
@@ -2855,7 +2963,7 @@ impl StandaloneLaunchRequest {
             Self::Ppsspp(_, _) => "PPSSPP",
             Self::MelonDs(_, _) => "melonDS",
             Self::Rpcs3(_, _) => "RPCS3",
-            Self::Xemu(_, _) => "xemu",
+            Self::Xemu(..) => "xemu",
             Self::Xenia(_, _) => "Xenia",
             Self::DiscZip(request) => match request.adapter() {
                 "xemu" => "xemu",
@@ -2907,7 +3015,7 @@ impl StandaloneLaunchRequest {
             Self::Ppsspp(r, _) => (r.selected_content_path.clone(), "ppsspp".into()),
             Self::MelonDs(r, _) => (r.selected_content_path.clone(), "melonds".into()),
             Self::Rpcs3(r, _) => (r.selected_content_path.clone(), "rpcs3".into()),
-            Self::Xemu(r, _) => (r.selected_content_path.clone(), "xemu".into()),
+            Self::Xemu(r, ..) => (r.selected_content_path.clone(), "xemu".into()),
             Self::Xenia(r, _) => (r.selected_content_path.clone(), "xenia".into()),
             Self::DiscZip(r) => (r.zip.clone(), r.adapter().into()),
             Self::FsUaeAdf(r) => (r.fsuae.selected_content_path.clone(), "fsuae".into()),
@@ -2987,9 +3095,15 @@ impl StandaloneLaunchRequest {
             Self::Rpcs3(r, roots) => preflight_and_launch_rpcs3(&r, &roots)
                 .map(StandaloneProcess::Rpcs3)
                 .map_err(|e: Rpcs3LaunchExecutionError| format!("{e:?}")),
-            Self::Xemu(r, roots) => preflight_and_launch_xemu(&r, &roots)
-                .map(StandaloneProcess::Xemu)
-                .map_err(|e: XemuLaunchExecutionError| format!("{e:?}")),
+            Self::Xemu(r, roots, by_player) => {
+                // Directly before the start, once more: the choice stored now
+                // must still decide the xemu this card was drawn for. A
+                // one-time xemu the player pressed is its own decision.
+                crate::emulator_setup::readiness_input::xemu_still_decided(&r, by_player)?;
+                preflight_and_launch_xemu(&r, &roots)
+                    .map(StandaloneProcess::Xemu)
+                    .map_err(|e: XemuLaunchExecutionError| format!("{e:?}"))
+            }
             Self::ScummVm(r) => archivefs_core::launch::preflight_and_launch_scummvm(&r)
                 .map(StandaloneProcess::ScummVm)
                 .map_err(|error| scummvm_launch_error_message(&error)),
@@ -7013,8 +7127,15 @@ fn standalone_launch_request(
         "xemu" => {
             let context = xemu?;
             let title_id = context.verified_xbox_title_id.clone()?;
-            let profile = context
-                .discovery
+            // Another xemu than the decided one: its own settings and roots.
+            let (discovery, roots) = context
+                .alternatives
+                .iter()
+                .find(|other| &other.profile_id == profile_id)
+                .map_or((&context.discovery, &context.roots), |other| {
+                    (&other.discovery, &other.roots)
+                });
+            let profile = discovery
                 .profiles
                 .iter()
                 .find(|p| &p.profile_id == profile_id)?;
@@ -7029,7 +7150,8 @@ fn standalone_launch_request(
                     profile_id: profile.profile_id.clone(),
                     expected_executable: binding.executable,
                 },
-                context.roots.clone(),
+                roots.clone(),
+                context.once_by_player,
             ))
         }
         "xenia" => {
@@ -9720,7 +9842,7 @@ mod amiga_retry_tests;
 
 pub(crate) mod amiga_boot;
 mod component_repair;
-mod held_look;
+pub(crate) mod held_look;
 
 #[cfg(test)]
 mod panel_intro_tests {

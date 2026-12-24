@@ -1267,3 +1267,179 @@ fn mr_wizzy_does_not_claim_an_empty_library_while_it_is_still_loading() {
     );
     assert!(line.action.is_none());
 }
+
+/// The app's own path: storage findings arrive after the start through
+/// `set_storage`. A drive that is really away gets the note on Home. A folder
+/// that is merely gone (the drive is there, the folder is not) is a different
+/// fault ("Game folder not found") and gets no "waiting for a drive" note,
+/// though the toolbar still counts it among the games it cannot reach.
+#[test]
+fn storage_findings_after_the_start_give_the_drive_note_only_for_a_drive_that_is_away() {
+    use archivefs_core::catalogue_health::{FolderFinding, FolderState};
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, games());
+    app.environment = None;
+    app.problem_summary = None;
+    let folder = std::path::Path::new(&app.library.games[0].archive.absolute_path)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let total_note = |app: &App| {
+        app.home_figures()
+            .into_iter()
+            .find(|figure| figure.label == "Total Games")
+            .unwrap()
+            .note
+    };
+    assert_eq!(total_note(&app), None);
+    Arc::make_mut(&mut app.library).set_storage(&[FolderFinding {
+        folder: folder.clone(),
+        state: FolderState::FolderGone,
+    }]);
+    assert!(
+        app.library.unavailable.values().sum::<usize>() > 0,
+        "the toolbar counts a gone folder as unreachable"
+    );
+    assert_eq!(total_note(&app), None, "a gone folder is not a drive away");
+    Arc::make_mut(&mut app.library).set_storage(&[FolderFinding {
+        folder,
+        state: FolderState::Away,
+    }]);
+    assert!(
+        total_note(&app).is_some_and(|text| text.contains("waiting for a drive")),
+        "a drive that is away is said on Home, as the toolbar says it"
+    );
+}
+
+/// A drive that is there but does not answer, or cannot be checked: Home says
+/// so in its own words (never "waiting for a drive", which would claim it is
+/// unplugged) and keeps every number as it is.
+fn drive_note_after_storage_finding(
+    state: archivefs_core::catalogue_health::FolderState,
+) -> (Option<String>, Option<String>, String) {
+    use archivefs_core::catalogue_health::FolderFinding;
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, games());
+    app.environment = None;
+    app.problem_summary = None;
+    let folder = std::path::Path::new(&app.library.games[0].archive.absolute_path)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    Arc::make_mut(&mut app.library).set_storage(&[FolderFinding { folder, state }]);
+    let figure = |label: &str| {
+        app.home_figures()
+            .into_iter()
+            .find(|figure| figure.label == label)
+            .unwrap()
+    };
+    (
+        figure("Total Games").note,
+        figure("Verified").note,
+        figure("Total Games").value,
+    )
+}
+
+#[test]
+fn a_drive_that_is_not_answering_is_said_on_home_without_claiming_it_is_unplugged() {
+    let (total_note, verified_note, total) = drive_note_after_storage_finding(
+        archivefs_core::catalogue_health::FolderState::NotResponding,
+    );
+    let said = total_note.expect("the Total tile explains it");
+    assert!(said.contains("on a drive that isn't answering"), "{said}");
+    assert!(!said.contains("waiting for a drive"), "{said}");
+    assert!(verified_note.is_some_and(|text| text.contains("isn't answering")));
+    assert_ne!(total, "0", "the number is not changed");
+}
+
+#[test]
+fn a_drive_that_cannot_be_checked_is_said_on_home_in_the_careful_words() {
+    let (total_note, _, total) =
+        drive_note_after_storage_finding(archivefs_core::catalogue_health::FolderState::Uncertain);
+    let said = total_note.expect("the Total tile explains it");
+    assert!(said.contains("on a drive that isn't answering"), "{said}");
+    assert!(!said.contains("waiting for a drive"), "{said}");
+    assert_ne!(total, "0");
+}
+
+/// Games on a drive that is not connected: the tiles say so instead of a bare
+/// 0 or an unexplained total; nothing away is as before; while storage is
+/// still being looked at nothing is claimed.
+#[test]
+fn home_tiles_explain_games_on_a_drive_that_is_not_connected() {
+    use archivefs_core::catalogue_health::FolderState;
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, games());
+    app.environment = None;
+    app.problem_summary = None;
+    let tile = |app: &App, label: &str| {
+        let figure = app
+            .home_figures()
+            .into_iter()
+            .find(|figure| figure.label == label)
+            .unwrap();
+        (figure.value, figure.note)
+    };
+    // Nothing away: as today.
+    assert_eq!(tile(&app, "Verified"), ("0".to_string(), None));
+    assert_eq!(tile(&app, "Total Games").1, None);
+    // Every drive away but nothing ever matched: the 0 is true, so it stays,
+    // with the note (no claim that something is waiting to be proven).
+    {
+        let library = Arc::make_mut(&mut app.library);
+        for game in &mut library.games {
+            game.storage = Some(FolderState::Away);
+        }
+        library.recount_away();
+    }
+    let (value, note) = tile(&app, "Verified");
+    assert_eq!(value, "0");
+    assert!(note.is_some_and(|text| text.contains("waiting for a drive")));
+    // Checked and found no match: never verified, so still the true 0.
+    {
+        let library = Arc::make_mut(&mut app.library);
+        for game in &mut library.games {
+            game.dat_state = Some(archivefs_core::LibraryDatState::NoMatch);
+        }
+        library.recount_away();
+    }
+    let (value, note) = tile(&app, "Verified");
+    assert_eq!(value, "0");
+    assert!(note.is_some_and(|text| text.contains("waiting for a drive")));
+    // Every drive away and the games had saved matches: "Waiting", not 0.
+    {
+        let library = Arc::make_mut(&mut app.library);
+        for game in &mut library.games {
+            game.dat_state = Some(archivefs_core::LibraryDatState::Verified);
+        }
+        library.recount_away();
+    }
+    let (value, note) = tile(&app, "Verified");
+    assert_eq!(value, "Waiting");
+    assert!(note.is_some_and(|text| text.contains("for your drive")));
+    assert!(
+        tile(&app, "Total Games")
+            .1
+            .is_some_and(|text| text.contains("waiting for a drive"))
+    );
+    // One of two away, with a real verified figure: the figure stays, the
+    // sub-line explains a drop.
+    {
+        let library = Arc::make_mut(&mut app.library);
+        let away = library.games.len() - 1;
+        for game in library.games.iter_mut().take(away) {
+            game.storage = None;
+        }
+        library.verification.verified = 5;
+        library.recount_away();
+    }
+    let (value, note) = tile(&app, "Verified");
+    assert_eq!(value, "5");
+    assert_eq!(note.as_deref(), Some("1 waiting for a drive"));
+    // Still looking after the start: neither "0" nor "Waiting".
+    Arc::make_mut(&mut app.library).mark_checks_pending();
+    let (value, note) = tile(&app, "Verified");
+    assert_eq!(value, "Checking…");
+    assert_eq!(note, None);
+    assert_eq!(tile(&app, "Total Games").1, None);
+}

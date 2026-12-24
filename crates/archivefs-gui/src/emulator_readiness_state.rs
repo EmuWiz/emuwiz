@@ -73,6 +73,9 @@ pub(crate) struct EmulatorReadinessState {
     pub(crate) remembered_emulator_profiles: Vec<RememberedEmulatorProfile>,
     /// The user's explicit emulator choices for launch (shared facility).
     pub(crate) launch_choices: crate::launch_readiness_page::launch_choice::LaunchChoiceState,
+    /// "Play once" with another xemu: used for one start of one game, never
+    /// saved (owner 2026-12-22). Dropped when that start has begun or ended.
+    pub(crate) xemu_once: Option<archivefs_core::patch_manager::XemuOnce>,
     pub(crate) rpcs3_status: rpcs3_page::Rpcs3State,
     pub(crate) rpcs3_status_generation: u64,
     pub(crate) pcsx2_status: pcsx2_page::Pcsx2StatusState,
@@ -141,6 +144,7 @@ impl Default for EmulatorReadinessState {
             xenia_profiles: XeniaProfilesState::NotScanned,
             remembered_emulator_profiles: Vec::new(),
             launch_choices: Default::default(),
+            xemu_once: None,
             rpcs3_status: rpcs3_page::Rpcs3State::Idle,
             rpcs3_status_generation: 0,
             pcsx2_status: pcsx2_page::Pcsx2StatusState::Idle,

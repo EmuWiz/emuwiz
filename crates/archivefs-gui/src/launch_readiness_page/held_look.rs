@@ -15,7 +15,7 @@ const NOT_ANSWERING: Duration = Duration::from_secs(10);
 const HELD: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Held<T> {
+pub(crate) enum Held<T> {
     Known(T),
     Looking,
     NotAnswering,
@@ -35,7 +35,7 @@ struct State<T> {
     running: Option<Instant>,
 }
 
-pub(super) struct Looker<T> {
+pub(crate) struct Looker<T> {
     state: Mutex<State<T>>,
     ended: Condvar,
     not_answering: Duration,
@@ -48,7 +48,7 @@ impl<T> State<T> {
 }
 
 impl<T: Clone + Send + 'static> Looker<T> {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::giving_up_after(NOT_ANSWERING)
     }
 
@@ -68,14 +68,14 @@ impl<T: Clone + Send + 'static> Looker<T> {
     }
 
     /// "Check again": every answer stands only until its next look has ended.
-    pub(super) fn look_again(&self) {
+    pub(crate) fn look_again(&self) {
         for answer in self.lock().answers.values_mut() {
             answer.at = None;
         }
     }
 
     /// For the window: what is held, and a new look when that is old.
-    pub(super) fn held(
+    pub(crate) fn held(
         &'static self,
         key: u64,
         look: impl FnOnce() -> T + Send + 'static,
@@ -97,7 +97,7 @@ impl<T: Clone + Send + 'static> Looker<T> {
 
     /// For a thread that may wait: a look of its own, begun after it asked.
     /// While another look is stuck, that is the answer at once.
-    pub(super) fn anew(
+    pub(crate) fn anew(
         &'static self,
         key: u64,
         look: impl FnOnce() -> T + Send + 'static,
