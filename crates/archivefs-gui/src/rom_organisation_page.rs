@@ -838,6 +838,11 @@ impl RomOrganisationPageState {
             self.plan = None;
             return true;
         };
+        if let Some(refusal) = library_folder_not_answering(&master_root) {
+            self.error = Some(refusal);
+            self.plan = None;
+            return true;
+        }
         progress.phase("Reading your game list", "steps", None);
         let names = NameResolver::load();
         let Some((mut candidates, name_choices)) =
@@ -926,6 +931,11 @@ impl RomOrganisationPageState {
             self.plan = None;
             return true;
         };
+        if let Some(refusal) = library_folder_not_answering(&master_root) {
+            self.error = Some(refusal);
+            self.plan = None;
+            return true;
+        }
         // Always listed again: a preview describes the files as they are now.
         // Every look of the walk goes through the storage gate: a drive that
         // stops answering is named and left out, never waited on for ever.
@@ -2285,6 +2295,10 @@ pub(crate) enum Listed {
     /// Each entry with its own (link-level) metadata; `None`: an entry that
     /// could not be read.
     Entries(ListedEntries),
+    /// Stopped at the caller's entry limit: more entries were not read.
+    Cut(ListedEntries),
+    /// Cancelled between two portions.
+    Cancelled,
     Failed(std::io::Error),
     /// The folder's drive did not answer (through the current storage gate).
     NotAnswering,
@@ -2293,40 +2307,85 @@ pub(crate) enum Listed {
 /// One folder's entries, each with its own (link-level) metadata.
 pub(crate) type ListedEntries = Vec<Option<(PathBuf, std::io::Result<std::fs::Metadata>)>>;
 
+/// How many entries one look of a listing reads before Cancel and the
+/// caller's limit are checked again.
+const LISTING_PORTION: usize = 256;
+
 /// Lists `dir` and looks at each entry (links not followed) through this
-/// thread's storage gate as ONE long look that says it is getting on after
-/// every entry: a very large folder on a slow but healthy drive is read to
-/// the end, while a drive that stops answering, even in the middle of the
-/// folder, gives up that folder instead of holding the walk.
-pub(crate) fn gated_listing(dir: &Path) -> Listed {
-    listing_through_gate(dir, |asked| {
+/// thread's storage gate, in portions: each portion is one long look that
+/// says it is getting on after every entry, so a very large folder on a slow
+/// but healthy drive is read to the end, while a drive that stops answering,
+/// even in the middle of the folder, gives up that folder instead of holding
+/// the walk. Between portions Cancel and `limit` (entries at most) are
+/// checked: neither waits for the whole folder.
+pub(crate) fn gated_listing(
+    dir: &Path,
+    limit: Option<usize>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Listed {
+    listing_through_gate(dir, limit, cancel, |asked| {
         std::fs::read_dir(asked).map(|entries| {
-            entries
-                .map(|entry| {
-                    let listed = entry.ok().map(|entry| {
-                        let path = entry.path();
-                        let metadata = std::fs::symlink_metadata(&path);
-                        (path, metadata)
-                    });
-                    archivefs_core::bounded_paths::still_going();
-                    listed
+            Box::new(entries.map(|entry| {
+                entry.ok().map(|entry| {
+                    let path = entry.path();
+                    let metadata = std::fs::symlink_metadata(&path);
+                    (path, metadata)
                 })
-                .collect::<Vec<_>>()
+            })) as ListingEntries
         })
     })
 }
 
+/// A listing being read, one entry at a time.
+pub(crate) type ListingEntries =
+    Box<dyn Iterator<Item = Option<(PathBuf, std::io::Result<std::fs::Metadata>)>> + Send>;
+
 /// [`gated_listing`] with the listing itself given (tests give a slow one).
 fn listing_through_gate(
     dir: &Path,
-    list: impl FnOnce(&Path) -> std::io::Result<ListedEntries> + Send + 'static,
+    limit: Option<usize>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    open: impl FnOnce(&Path) -> std::io::Result<ListingEntries> + Send + 'static,
 ) -> Listed {
-    use archivefs_core::bounded_paths::{Looked, look_while_progressing};
+    use archivefs_core::bounded_paths::{Looked, look, look_while_progressing, still_going};
     let asked = dir.to_path_buf();
-    match look_while_progressing(dir, move || list(&asked)) {
-        Looked::Answered(Ok(entries)) => Listed::Entries(entries),
-        Looked::Answered(Err(error)) => Listed::Failed(error),
-        Looked::NotAnswering => Listed::NotAnswering,
+    let mut listing = match look(dir, move || open(&asked)) {
+        Looked::Answered(Ok(listing)) => listing,
+        Looked::Answered(Err(error)) => return Listed::Failed(error),
+        Looked::NotAnswering => return Listed::NotAnswering,
+    };
+    let mut entries = ListedEntries::new();
+    loop {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Listed::Cancelled;
+        }
+        let room = limit.map_or(LISTING_PORTION, |limit| {
+            limit.saturating_sub(entries.len()).min(LISTING_PORTION)
+        });
+        if room == 0 {
+            return Listed::Cut(entries);
+        }
+        let portion = match look_while_progressing(dir, move || {
+            let mut portion = ListedEntries::new();
+            for entry in listing.by_ref() {
+                portion.push(entry);
+                still_going();
+                if portion.len() >= room {
+                    break;
+                }
+            }
+            (portion, listing)
+        }) {
+            Looked::Answered(answer) => answer,
+            Looked::NotAnswering => return Listed::NotAnswering,
+        };
+        let (portion, rest) = portion;
+        let finished = portion.len() < room;
+        entries.extend(portion);
+        listing = rest;
+        if finished {
+            return Listed::Entries(entries);
+        }
     }
 }
 
@@ -2346,6 +2405,25 @@ pub(crate) fn did_not_answer(path: &Path) -> String {
         "the drive with {} did not answer, so it was not read",
         path.display()
     )
+}
+
+/// Planning reads the library folder (or the linked-library folder) directly:
+/// asked through the storage gate first, so a library folder on a drive that
+/// does not answer, or one that was pulled out, stops the preview with a
+/// sentence instead of holding the worker. `None`: go on.
+fn library_folder_not_answering(folder: &Path) -> Option<String> {
+    use archivefs_core::bounded_paths::{Storage, storage_of, with_gate};
+    match with_gate(&walk_gate(), || storage_of(folder)) {
+        Storage::NotAnswering => Some(format!(
+            "The drive with your library folder {} did not answer, so nothing was planned or changed. Try again once it answers.",
+            folder.display()
+        )),
+        Storage::Disconnected => Some(format!(
+            "The drive with your library folder {} is disconnected, so nothing was planned or changed. Connect it and try again.",
+            folder.display()
+        )),
+        Storage::Present | Storage::Missing | Storage::NoPermission | Storage::Unreadable => None,
+    }
 }
 
 /// The gate a walk runs under: the caller's, or one of its own.
@@ -2424,8 +2502,13 @@ pub(crate) fn collect_source_files_reported(
                 incomplete.push(format!("scan reached the {max_files}-file limit"));
                 break;
             }
-            let entries = match gated_listing(&dir) {
+            let entries = match gated_listing(&dir, Some(max_files - out.len()), None) {
                 Listed::Entries(entries) => entries,
+                Listed::Cut(entries) => {
+                    incomplete.push(format!("scan reached the {max_files}-file limit"));
+                    entries
+                }
+                Listed::Cancelled => break,
                 Listed::Failed(error) => {
                     incomplete.push(format!("could not read {}: {error}", dir.display()));
                     continue;
@@ -5326,21 +5409,21 @@ mod tests {
         ))
     }
 
-    fn slow_entries(dir: &Path, count: usize, stop_after: Option<usize>) -> ListedEntries {
-        let (_never, wait_forever) = std::sync::mpsc::channel::<()>();
-        (0..count)
-            .map(|n| {
-                if Some(n) == stop_after {
-                    let _ = wait_forever.recv();
-                }
-                std::thread::sleep(std::time::Duration::from_millis(40));
-                archivefs_core::bounded_paths::still_going();
-                Some((
-                    dir.join(format!("{n}.zip")),
-                    Err(std::io::Error::other("not looked at in this test")),
-                ))
-            })
-            .collect()
+    fn slow_entries(dir: &Path, count: usize, stop_after: Option<usize>) -> ListingEntries {
+        let dir = dir.to_path_buf();
+        Box::new((0..count).map(move |n| {
+            if Some(n) == stop_after {
+                // Never answers again (the sender is held by this iterator).
+                let (keep, wait_forever) = std::sync::mpsc::channel::<()>();
+                let _keep = keep;
+                let _ = wait_forever.recv();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            Some((
+                dir.join(format!("{n}.zip")),
+                Err(std::io::Error::other("not looked at in this test")),
+            ))
+        }))
     }
 
     #[test]
@@ -5351,12 +5434,45 @@ mod tests {
         let gate = slow_drive_gate(mounted);
         let dir = PathBuf::from(format!("{mounted}/big"));
         let listed = archivefs_core::bounded_paths::with_gate(&gate, || {
-            listing_through_gate(&dir, |dir| Ok(slow_entries(dir, 20, None)))
+            listing_through_gate(&dir, None, None, |dir| Ok(slow_entries(dir, 20, None)))
         });
         let Listed::Entries(entries) = listed else {
             panic!("a folder that keeps delivering must be read to the end");
         };
         assert_eq!(entries.len(), 20);
+    }
+
+    #[test]
+    fn a_listing_stops_at_the_limit_and_on_cancel_without_reading_the_whole_folder() {
+        let dir = PathBuf::from("/a-large-local-folder-test");
+        let read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&read);
+        let listed = listing_through_gate(&dir, Some(300), None, move |dir| {
+            let dir = dir.to_path_buf();
+            Ok(Box::new((0..100_000).map(move |n| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some((
+                    dir.join(format!("{n}.zip")),
+                    Err(std::io::Error::other("test")),
+                ))
+            })) as ListingEntries)
+        });
+        let Listed::Cut(entries) = listed else {
+            panic!("a listing past the limit is cut and says so");
+        };
+        assert_eq!(entries.len(), 300);
+        assert!(read.load(std::sync::atomic::Ordering::Relaxed) <= 300);
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let listed = listing_through_gate(&dir, None, Some(&cancel), |dir| {
+            let dir = dir.to_path_buf();
+            Ok(Box::new((0..100_000).map(move |n| {
+                Some((
+                    dir.join(format!("{n}.zip")),
+                    Err(std::io::Error::other("test")),
+                ))
+            })) as ListingEntries)
+        });
+        assert!(matches!(listed, Listed::Cancelled));
     }
 
     #[test]
@@ -5366,11 +5482,43 @@ mod tests {
         let dir = PathBuf::from(format!("{mounted}/big"));
         let started = std::time::Instant::now();
         let listed = archivefs_core::bounded_paths::with_gate(&gate, || {
-            listing_through_gate(&dir, |dir| Ok(slow_entries(dir, 20, Some(5))))
+            listing_through_gate(&dir, None, None, |dir| Ok(slow_entries(dir, 20, Some(5))))
         });
         assert!(matches!(listed, Listed::NotAnswering));
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
         assert!(did_not_answer(&dir).contains("did not answer"));
+    }
+
+    #[test]
+    fn a_library_folder_on_a_drive_that_does_not_answer_stops_the_preview_with_a_sentence() {
+        // A healthy source, but the library folder's drive is silent:
+        // planning would read it directly, so the preview stops first.
+        let mounted = "/organise-silent-library-folder-test";
+        let gate = slow_drive_gate(mounted);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let library = PathBuf::from(format!("{mounted}/library"));
+        assert_eq!(gate.ask(&library, move || held.recv().is_ok()), None);
+        let here = tempfile::tempdir().unwrap();
+        std::fs::write(here.path().join("game.zip"), b"x").unwrap();
+        let mut state = RomOrganisationPageState {
+            mode: OrganisationMode::MoveRealFile,
+            saved_master_root: Some(library.clone()),
+            ..RomOrganisationPageState::default()
+        }
+        .with_deferred_source_roots(vec![here.path().to_path_buf()]);
+        let mut ignore = |_: archivefs_core::job_progress::JobProgress| {};
+        let mut progress = archivefs_core::job_progress::ProgressReporter::new(&mut ignore);
+        let started = std::time::Instant::now();
+        let finished = archivefs_core::bounded_paths::with_gate(&gate, || {
+            state.generate_plan_reporting(None, &mut progress)
+        });
+        assert!(finished);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(state.plan.is_none());
+        let error = state.error.clone().unwrap_or_default();
+        assert!(error.contains("did not answer"), "{error}");
+        assert!(error.contains("nothing was planned or changed"), "{error}");
+        release.send(()).unwrap();
     }
 
     #[test]

@@ -162,8 +162,32 @@ pub(crate) struct ScopeEnumeration {
 }
 
 /// The device a path's own object is on (`lstat`, never following a link).
-/// A test may pretend another device for a path.
+/// The device of `path` from metadata already in hand (a test may pretend
+/// another device for a path): no second look that could fail.
+fn device_from(path: &Path, metadata: &std::fs::Metadata) -> u64 {
+    #[cfg(test)]
+    if let Some(device) = DEVICE_OVERRIDE.with(|hook| hook.borrow().as_ref().and_then(|f| f(path)))
+    {
+        return device;
+    }
+    use std::os::unix::fs::MetadataExt;
+    metadata.dev()
+}
+
+/// A test may pretend another device for a path, or a look that fails.
 fn device_of(path: &Path) -> std::io::Result<u64> {
+    #[cfg(test)]
+    if DEVICE_LOOK_FAILS.with(|fails| {
+        fails
+            .borrow()
+            .as_ref()
+            .is_some_and(|under| path.starts_with(under))
+    }) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "its drive did not answer",
+        ));
+    }
     #[cfg(test)]
     if let Some(device) = DEVICE_OVERRIDE.with(|hook| hook.borrow().as_ref().and_then(|f| f(path)))
     {
@@ -185,6 +209,10 @@ type DeviceOverride = Option<Box<dyn Fn(&Path) -> Option<u64>>>;
 #[cfg(test)]
 thread_local! {
     pub(crate) static DEVICE_OVERRIDE: std::cell::RefCell<DeviceOverride> =
+        const { std::cell::RefCell::new(None) };
+    /// Separate device looks under this path fail (a drive that stopped
+    /// answering after the entry itself was looked at).
+    pub(crate) static DEVICE_LOOK_FAILS: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -288,7 +316,16 @@ fn check_listed(
         }
         // The parent is canonicalised, never the file: a file that is itself
         // a link is refused above.
-        let parent = game.path.parent().and_then(|p| gated_canonicalize(p)?.ok());
+        let parent = match game.path.parent().map(gated_canonicalize) {
+            Some(None) => {
+                // Its folder's drive did not answer: that says nothing about
+                // where the game is, so it is named as such.
+                found.incomplete.push(super::did_not_answer(&game.path));
+                continue;
+            }
+            Some(Some(resolved)) => resolved.ok(),
+            None => None,
+        };
         let Some(source) = parent
             .as_deref()
             .and_then(|parent| containing_source(parent, sources))
@@ -299,10 +336,20 @@ fn check_listed(
             ));
             continue;
         };
-        let source_device = *source_devices
+        let Some(source_device) = *source_devices
             .entry(source.to_path_buf())
-            .or_insert_with(|| device_of(source).ok());
-        if device_of(&game.path).ok() != source_device || source_device.is_none() {
+            .or_insert_with(|| device_of(source).ok())
+        else {
+            // The source folder itself could not be looked at: incomplete,
+            // never "another filesystem" (which would not block Apply).
+            found.incomplete.push(format!(
+                "{} could not be checked: its source folder {} did not answer or could not be read",
+                game.path.display(),
+                source.display()
+            ));
+            continue;
+        };
+        if device_from(&game.path, &metadata) != source_device {
             found.other_filesystems.push(game.path.clone());
             continue;
         }
@@ -375,8 +422,9 @@ fn walk_folders(
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 return None;
             }
-            let entries = match super::gated_listing(&dir) {
-                super::Listed::Entries(entries) => entries,
+            let entries = match super::gated_listing(&dir, None, cancel) {
+                super::Listed::Entries(entries) | super::Listed::Cut(entries) => entries,
+                super::Listed::Cancelled => return None,
                 super::Listed::Failed(error) => {
                     found
                         .incomplete
@@ -416,7 +464,7 @@ fn walk_folders(
                         archive_id: None,
                     });
                 } else if metadata.is_dir() {
-                    if device_of(&path).ok() != Some(root_device) {
+                    if device_from(&path, &metadata) != root_device {
                         found.other_filesystems.push(path);
                     } else if depth < MAX_FOLDER_DEPTH {
                         queue.push((path, depth + 1));

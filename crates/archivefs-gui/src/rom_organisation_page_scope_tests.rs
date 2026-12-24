@@ -629,3 +629,59 @@ fn a_platform_preview_with_a_silent_source_names_it_and_reads_the_others() {
     );
     release.send(()).unwrap();
 }
+
+#[test]
+fn a_failed_device_look_is_incomplete_never_another_filesystem() {
+    // The entries answered, then a separate look at a device failed: that
+    // must block Apply (incomplete) or use what is in hand, never be filed
+    // as "another filesystem" (which does not block Apply).
+    let here = tempfile::tempdir().unwrap();
+    let source = here.path().join("snes");
+    let listed = write(&source.join("game.sfc"));
+    let nested = write(&source.join("more/inner.sfc"));
+    let fail_under =
+        |path: Option<PathBuf>| DEVICE_LOOK_FAILS.with(|fails| *fails.borrow_mut() = path);
+
+    // Chosen games: the source folder's device look fails.
+    fail_under(Some(source.clone()));
+    let games = OrganisationScope::Games {
+        games: vec![game(1, &listed)],
+        hidden_by_filter: 0,
+    };
+    let by_game = enumerate(&games, std::slice::from_ref(&source)).expect("not cancelled");
+    // A folder walk: only the subfolder's device look fails.
+    fail_under(Some(source.join("more")));
+    let by_folder = enumerate(
+        &OrganisationScope::Folders(vec![source.clone()]),
+        std::slice::from_ref(&source),
+    )
+    .expect("not cancelled");
+    fail_under(None);
+
+    assert!(
+        by_game.other_filesystems.is_empty(),
+        "{:?}",
+        by_game.other_filesystems
+    );
+    assert!(by_game.files.is_empty());
+    assert!(
+        by_game
+            .incomplete
+            .iter()
+            .any(|reason| reason.contains("source folder")),
+        "{:?}",
+        by_game.incomplete
+    );
+    // The subfolder's device comes from the metadata in hand: walked.
+    assert!(
+        by_folder.other_filesystems.is_empty(),
+        "{:?}",
+        by_folder.other_filesystems
+    );
+    let walked: Vec<_> = by_folder
+        .files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    assert!(walked.contains(&nested), "{walked:?}");
+}
