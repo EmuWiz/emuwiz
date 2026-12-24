@@ -4283,6 +4283,12 @@ pub struct ScanPersistSummary {
     /// this is in-memory detail for the caller of *this* scan only, exactly
     /// like `folder_errors`/`platform_assignment_warnings` above.
     pub skipped_files: Vec<crate::SkippedFile>,
+    /// One plain sentence when an arcade folder was scanned but its games
+    /// could not be checked against the MAME catalogue this time (catalogue
+    /// file missing or unusable, DAT settings unreadable). The scan itself
+    /// still succeeded and earlier arcade results are untouched. `None` for
+    /// every scan without arcade games.
+    pub arcade_check_note: Option<String>,
     /// The mixed-collection breakdown from
     /// [`crate::ingestion::discover_source`], run alongside (not instead
     /// of) the archive scanner above for every folder that scanned
@@ -13401,6 +13407,7 @@ fn scan_and_persist_folders_transaction(
         platform_assignment_warnings,
         preservation_fingerprint_warnings,
         skipped_files,
+        arcade_check_note: None,
         ingestion_stats,
         ingestion_skip_reasons,
         ingestion_platform_counts,
