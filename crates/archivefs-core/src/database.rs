@@ -9208,6 +9208,22 @@ impl Database {
             .map_err(|error| db_error("failed to read archives", error))
     }
 
+    /// [`Self::load_archives`] without the saved identity reports, which are
+    /// most of what a large library holds: for a question about places.
+    pub(crate) fn load_archives_without_reports(&self) -> Result<Vec<PersistedArchive>> {
+        let select = ARCHIVE_SELECT.replace("a.identity_report_json", "NULL");
+        let mut stmt = self
+            .connection
+            .prepare(&format!(
+                "{select} WHERE a.archive_kind <> '{}' ORDER BY a.id",
+                installed_games::INSTALLED_GAME_ARCHIVE_KIND
+            ))
+            .map_err(|error| db_error("failed to prepare the list of places", error))?;
+        stmt.query_map([], persisted_archive_from_row)
+            .and_then(Iterator::collect)
+            .map_err(|error| db_error("failed to read the list of places", error))
+    }
+
     /// One archive, exactly as [`Self::load_archives`] would return it, or
     /// `None` when no row has this id.
     pub fn load_archive(&self, archive_id: i64) -> Result<Option<PersistedArchive>> {
