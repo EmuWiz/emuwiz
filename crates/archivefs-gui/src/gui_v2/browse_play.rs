@@ -3802,16 +3802,23 @@ fn start_page_letters_place(ui: &mut egui::Ui) {
     // One line, never taller than the letters it holds the place of: a
     // wrapped note moved the cards when the letters arrived. The whole
     // note is on hover when the line is cut short.
-    ui.put(
-        place,
-        egui::Label::new(
-            RichText::new(START_PAGE_NOTE)
-                .size(theme::METADATA_SIZE)
-                .color(theme::SECONDARY_TEXT),
-        )
-        .truncate(),
+    // Painted, not added: a second widget in the same place took more room
+    // than the letters and moved the cards when they arrived.
+    let note = egui::WidgetText::from(
+        RichText::new(START_PAGE_NOTE)
+            .size(theme::METADATA_SIZE)
+            .color(theme::SECONDARY_TEXT),
     )
-    .on_hover_text(START_PAGE_NOTE);
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        place.width(),
+        egui::TextStyle::Body,
+    );
+    let at = egui::pos2(place.left(), place.center().y - note.size().y / 2.0);
+    ui.painter().galley(at, note, theme::SECONDARY_TEXT);
+    ui.interact(place, ui.id().with("start_page_note"), egui::Sense::hover())
+        .on_hover_text(START_PAGE_NOTE);
 }
 
 /// The place kept for the wide layout's systems rows: the remembered

@@ -920,3 +920,74 @@ fn a_damaged_remembered_systems_height_never_pushes_the_cards_off_the_page() {
         assert_eq!(kept(damaged, one_row), one_row, "{damaged}");
     }
 }
+
+#[test]
+fn the_first_card_stays_in_place_when_the_letters_take_the_place_of_the_note() {
+    // Compact (below 920 high).
+    let (moved, _) = first_card_move([1400.0, 900.0], None);
+    assert!(
+        moved.abs() < 0.5,
+        "compact: the first card moved {moved} px"
+    );
+    // Wide, with the systems height remembered from a complete list.
+    let (_, measured) = first_card_move([1400.0, 1000.0], None);
+    assert!(measured.is_some(), "measured when complete");
+    let (moved, _) = first_card_move([1400.0, 1000.0], measured);
+    assert!(moved.abs() < 0.5, "wide: the first card moved {moved} px");
+}
+
+/// How far the first card moves when the whole list's answer replaces the
+/// early cards, and the systems height measured after it.
+fn first_card_move(size: [f32; 2], systems: Option<(f32, f32)>) -> (f32, Option<(f32, f32)>) {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let temp = dat_fixture(&names(1));
+    let template = load_library(&temp.db).unwrap().games[0].archive.clone();
+    let count = crate::gui_v2::browse_play::IMMEDIATE_FILTER_LIMIT + 50;
+    let archives = many_archives(&template, count);
+    let mut page_library = Library::new(archives[..300].to_vec());
+    page_library.mark_checks_pending();
+    page_library.mark_storage_pending();
+    let page = start_page::StartPage {
+        indices: Arc::new((0..300).collect()),
+        library: Arc::new(page_library),
+        total: Some(count),
+        view: start_page::view_of(&Filter::default(), false, false).unwrap(),
+        systems,
+    };
+    let (sender, id) = show_start_page(&context, &mut app, page);
+    let mut first = Library::new(archives);
+    first.mark_checks_pending();
+    first.mark_storage_pending();
+    sender
+        .send(crate::gui_v2::backend::Event::FirstRows {
+            id,
+            library: Arc::new(first),
+        })
+        .unwrap();
+    app.poll(&context);
+    frame(&context, &mut app, size);
+    let before = frame(&context, &mut app, size);
+    assert!(app.browse_play.start_shown.is_some(), "the early cards");
+    let card = drawn_at(&before, "Game 00000")
+        .expect("the first card")
+        .top();
+    assert!(drawn_at(&before, "#").is_none(), "no letters yet");
+    app.filter_dirty = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    for _ in 0..500 {
+        app.poll(&context);
+        frame(&context, &mut app, size);
+        if app.browse_play.start_shown.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(app.browse_play.start_shown.is_none(), "the answer arrived");
+    frame(&context, &mut app, size);
+    let after = frame(&context, &mut app, size);
+    assert!(drawn_at(&after, "#").is_some(), "the letters are there");
+    let moved = drawn_at(&after, "Game 00000")
+        .expect("the first card")
+        .top();
+    (moved - card, app.browse_play.systems_measured)
+}
