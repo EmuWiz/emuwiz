@@ -3595,6 +3595,12 @@ impl NativeWorkflows {
             // The full health section sits in the page flow, above the folder
             // list, not inside the list's own (short) scroll area where it would
             // collapse to a sliver once provider setup takes the page.
+            // The answer to "Check this folder" shows here too, by its button.
+            if let Some(feedback) = &self.app.feedback
+                && feedback.message.starts_with("Folder confirmed: ")
+            {
+                ui.label(&feedback.message);
+            }
             {
                 let row_view = self
                     .app

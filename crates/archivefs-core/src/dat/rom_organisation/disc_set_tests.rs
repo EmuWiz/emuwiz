@@ -573,6 +573,35 @@ mod carried_disc_checks {
         );
     }
 
+    /// Another game held back does not cost the set that moved its check.
+    #[test]
+    fn a_disc_check_moves_with_its_set_when_another_game_is_held_back() {
+        let mut lib = Lib::new();
+        let (cue, one, two) = cue_set(&mut lib);
+        let other = lib.game("Other.nes", "other", "nes");
+        let row = disc_check(&lib, &[&cue, &one, &two]);
+        let plan = lib.preview(OrganisationMode::MoveRealFile, &[&cue, &one, &two, &other]);
+        let approved = all_of(&plan);
+        assert_eq!(approved.len(), 4, "{:?}", plan.entries);
+        let held = other.clone();
+        let tx = {
+            let _hold = crate::dat::rename_apply::executor::HoldBack::enter(Box::new(
+                move |entry: &crate::dat::rename_apply::TransactionEntry| {
+                    (entry.source_path == held).then(|| "held".to_string())
+                },
+            ));
+            lib.apply(&plan, &approved).unwrap()
+        };
+        assert!(other.exists() && tx.applied_count() == 3);
+        let (moved, audit) = members(&lib, row);
+        assert_eq!(audit.path, moved_to(&plan, &cue));
+        assert!(
+            moved
+                .iter()
+                .all(|m| DiscFileState::of(m) == DiscFileState::Unchanged)
+        );
+    }
+
     #[test]
     fn a_member_changed_after_the_preview_carries_nothing() {
         let mut lib = Lib::new();

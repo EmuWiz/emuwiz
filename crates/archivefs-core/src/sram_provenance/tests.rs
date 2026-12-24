@@ -2894,3 +2894,43 @@ fn a_record_is_current_only_under_the_scope_of_its_own_retroarch() {
     // No scope found now (the RetroArch is gone): nothing is current.
     assert!(inventory::context_current(&flatpak, &[][..] as &[Scope]).is_err());
 }
+
+#[test]
+fn a_stale_observer_folder_is_swept_and_nothing_else_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stale = tmp.path().join("emuwiz-sram-observer-abc123");
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join("observer.so"), b"x").unwrap();
+    let other = tmp.path().join("something-else");
+    fs::create_dir(&other).unwrap();
+    let target = tmp.path().join("real-target");
+    fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, tmp.path().join("emuwiz-sram-observer-link")).unwrap();
+    // Too young: kept.
+    assert_eq!(
+        sweep_stale_observer_folders(tmp.path(), std::time::Duration::from_secs(3600)),
+        0
+    );
+    assert!(stale.exists());
+    // Old enough and mapped by nobody: gone; a link and other names stay.
+    assert_eq!(
+        sweep_stale_observer_folders(tmp.path(), std::time::Duration::ZERO),
+        1
+    );
+    assert!(!stale.exists());
+    assert!(other.exists() && target.exists());
+}
+
+#[test]
+fn an_observer_folder_with_anything_else_in_it_is_never_swept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("emuwiz-sram-observer-xyz");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("observer.so"), b"x").unwrap();
+    fs::write(folder.join("capture.srm"), b"players bytes").unwrap();
+    assert_eq!(
+        sweep_stale_observer_folders(tmp.path(), std::time::Duration::ZERO),
+        0
+    );
+    assert!(folder.join("capture.srm").exists());
+}
