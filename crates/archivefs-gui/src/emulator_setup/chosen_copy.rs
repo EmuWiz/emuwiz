@@ -706,30 +706,39 @@ pub(crate) fn copies_known(choice_id: &str, platform: &str) -> super::program_fa
             others: other_copies_for(&id, choice),
         })
     };
-    let answer = ask();
-    // A test waits (at most 5 s) for the worker's answer; the window never
-    // does. A test of the first moment (nothing known yet) asks it not to.
-    #[cfg(test)]
-    {
-        if FIRST_MOMENT.get() {
-            return answer;
-        }
-        let started = std::time::Instant::now();
-        let mut answer = answer;
-        while answer == super::program_facts::Facts::Checking
-            && started.elapsed() < std::time::Duration::from_secs(5)
-        {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            answer = ask();
-        }
+    settle(ask(), ask)
+}
+
+/// A test waits (at most 5 s) for the worker's answer; the window never
+/// does. A test of the first moment (nothing known yet) asks it not to.
+#[cfg(test)]
+fn settle(
+    mut answer: super::program_facts::Facts,
+    ask: impl Fn() -> super::program_facts::Facts,
+) -> super::program_facts::Facts {
+    if FIRST_MOMENT.get() {
         return answer;
     }
-    #[cfg(not(test))]
+    let started = std::time::Instant::now();
+    while answer == super::program_facts::Facts::Checking
+        && started.elapsed() < std::time::Duration::from_secs(5)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        answer = ask();
+    }
     answer
 }
 
-/// Test switch, on this thread only: do not wait for the worker, so the first
-/// moment (nothing known yet) can be looked at.
+#[cfg(not(test))]
+fn settle(
+    answer: super::program_facts::Facts,
+    _ask: impl Fn() -> super::program_facts::Facts,
+) -> super::program_facts::Facts {
+    answer
+}
+
+// Test switch, on this thread only: do not wait for the worker, so the first
+// moment (nothing known yet) can be looked at.
 #[cfg(test)]
 thread_local! {
     pub(crate) static FIRST_MOMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
