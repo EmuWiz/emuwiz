@@ -839,6 +839,13 @@ impl PathGate {
     }
 
     fn follow(&self, path: &Path, hops: usize) -> PathBuf {
+        // A path that, as spelt, ends on a drive asked directly (EmuWiz's
+        // own) is followed all the way, even through folders of a bounded
+        // drive that drive is mounted inside: the path cannot be reached
+        // without those anyway (window 2026-12-24: a link in a profile on a
+        // drive mounted inside another was not followed, and its look onto
+        // a silent drive ran directly).
+        let ends_direct = !self.bounds(path);
         let mut at = PathBuf::from("/");
         let mut names = path.components().skip(1);
         while let Some(name) = names.next() {
@@ -850,7 +857,7 @@ impl PathGate {
                 std::path::Component::CurDir => continue,
                 name => at.join(name),
             };
-            if self.bounds(&next) || hops >= 40 {
+            if (self.bounds(&next) && !ends_direct) || hops >= 40 {
                 let mut rest = next;
                 rest.extend(names);
                 return rest;
@@ -1421,5 +1428,36 @@ mod tests {
             );
         });
         let _ = (release_a.send(()), release_b.send(()));
+    }
+
+    /// Window 2026-12-24: a link in a folder on EmuWiz's own drive, which is
+    /// mounted inside a bounded one, onto a silent drive: the link is
+    /// followed, and the look is given up instead of run directly.
+    #[test]
+    fn a_link_on_a_drive_mounted_inside_another_is_followed() {
+        let own = tempfile::tempdir().unwrap();
+        let link = own.path().join("saves");
+        std::os::unix::fs::symlink("/net-nested-link-test/retroarch/saves", &link).unwrap();
+        let table = format!(
+            "1 1 0:40 / / rw - nfs4 a:/root rw\n2 1 8:1 / {} rw - ext4 /dev/a rw\n3 1 0:58 / /net-nested-link-test rw - nfs4 a:/x rw\n",
+            own.path().display()
+        );
+        let gate = Arc::new(
+            PathGate::with(
+                StorageMap::from_mountinfo(&table),
+                Duration::from_millis(200),
+                NO_TOTAL,
+            )
+            .bounding_local_except(Some(own.path())),
+        );
+        let (release, held) = channel::<()>();
+        let _ = gate.ask(Path::new("/net-nested-link-test/x"), move || {
+            held.recv().is_ok()
+        });
+        let started = Instant::now();
+        let listed = with_gate(&gate, || list_folder(&link));
+        assert!(started.elapsed() < Duration::from_secs(2), "held up");
+        assert!(matches!(listed, Looked::NotAnswering), "{listed:?}");
+        let _ = release.send(());
     }
 }
