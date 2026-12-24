@@ -189,6 +189,8 @@ pub(super) struct State {
     pub counts: Option<CollectionCounts>,
     /// Its parts by system, shared with the page that shows them.
     by_system: Option<Arc<BTreeMap<String, Buckets>>>,
+    /// Goes up with each new count, for what is worked out from one.
+    pub counts_made: u64,
     /// The same count as the shared status shows it.
     status_counts: Option<LastCount>,
     /// The last count of an earlier run, read from its small file.
@@ -248,6 +250,7 @@ impl Default for State {
             gaming_look: None,
             counts: None,
             by_system: None,
+            counts_made: 0,
             status_counts: None,
             last_count: None,
             counts_error: None,
@@ -648,11 +651,15 @@ impl State {
                 // A library that can be counted has been scanned.
                 self.nothing_scanned = false;
                 self.counts = Some(counts);
+                self.counts_made += 1;
                 self.counts_error = None;
                 self.counts_receiver = None;
             }
             Ok(Err(error)) => {
                 self.nothing_scanned = is_never_scanned(&error);
+                if !self.nothing_scanned {
+                    log::warn!("the collection could not be counted: {error}");
+                }
                 self.counts_error = (!self.nothing_scanned).then_some(error);
                 self.counts_receiver = None;
             }
@@ -675,9 +682,14 @@ impl State {
         if self.counts_receiver.is_some() && !self.stopped_for_session {
             return Some("Counting your collection…".into());
         }
-        self.counts_error
-            .as_ref()
-            .map(|error| format!("The collection could not be counted: {error}"))
+        self.counts_error.as_ref().map(|_| LIBRARY_AWAY.to_string())
+    }
+
+    /// The numbers shown are being counted again.
+    pub(super) fn counting_again(&self) -> bool {
+        self.counts.is_some()
+            && !self.stopped_for_session
+            && (self.counts_stale || self.counts_receiver.is_some())
     }
 
     /// Counts again, when the last count could not be made.
@@ -1334,6 +1346,10 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
     lines.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     lines.into_iter().map(|(_, line)| line).take(12).collect()
 }
+
+/// Said when the library cannot be read. It is counted again as soon as the
+/// library loads; the technical reason is in the log.
+const LIBRARY_AWAY: &str = "EmuWiz cannot count your games right now, because your library cannot be read. It may still be checking or repairing it. The games are counted by themselves when it is back.";
 
 /// What is said while the profile has not scanned a game folder.
 pub(super) const NOTHING_SCANNED_SUMMARY: &str =

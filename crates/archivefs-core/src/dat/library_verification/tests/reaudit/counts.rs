@@ -301,3 +301,172 @@ fn a_checked_game_loses_its_waiting_reason_and_a_verified_one_has_none() {
     assert_eq!(c.by_game[&3].why, CheckWhy::NoMatch);
     assert_eq!(c.by_game.len(), 3);
 }
+
+/// The catalogue lists game 1's exact contents under two titles.
+fn one_file_two_titles() -> Fixture {
+    let f = library();
+    let list = std::fs::read_to_string(&f.dat).unwrap();
+    let entry = list
+        .split_inclusive("</game>")
+        .next()
+        .and_then(|first| first.find("<game ").map(|at| first[at..].to_string()))
+        .unwrap();
+    std::fs::write(
+        &f.dat,
+        list.replace(
+            "</datafile>",
+            &format!(
+                "{}</datafile>",
+                entry.replace("<game name=\"Game 0000\">", "<game name=\"Other Title\">")
+            ),
+        ),
+    )
+    .unwrap();
+    f.sized();
+    let registry = f.registry();
+    verify_games(
+        &f.db,
+        &BTreeSet::from([1, 2, 3, 4, 5]),
+        inputs_for(&registry, &f),
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+    .unwrap();
+    f
+}
+
+#[test]
+fn only_exact_contents_under_several_titles_and_folders_without_a_system_need_a_person() {
+    use crate::dat::game_check::CheckWhy;
+    let f = one_file_two_titles();
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!(c.needs_choice, 1, "{c:?}");
+    let ids: Vec<i64> = c.decisions.titles.iter().map(|t| t.archive_id).collect();
+    assert_eq!(ids, vec![1]);
+    // Game 5 has no system: one folder to say something about.
+    assert_eq!(c.decisions.folders_to_ask().count(), 1);
+    assert_eq!(c.decisions.games_to_ask(), 1);
+    // Game 3 is in no catalogue: a result, never a decision.
+    assert_eq!(c.by_game[&3].why, CheckWhy::NoMatch);
+    assert_eq!(c.decisions.answers(), 2);
+}
+
+/// A game that lost its system keeps an old "in no catalogue": the folder
+/// still needs a system, and its number is every such game in it.
+#[test]
+fn a_game_without_a_system_is_asked_about_whatever_was_saved_for_it() {
+    let f = one_file_two_titles();
+    let before = counts(&f);
+    assert_eq!(before.decisions.games_to_ask(), 1);
+    let changed = rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "UPDATE platform_assignments SET is_current = 0 WHERE archive_id = 3",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!(c.waiting.get(&WaitingFor::SystemKnown), Some(&2), "{c:?}");
+    assert_eq!(c.decisions.games_to_ask(), 2);
+    assert_eq!(c.checked_no_match + 1, before.checked_no_match);
+}
+
+#[test]
+fn a_missing_file_is_never_a_decision() {
+    use crate::dat::game_check::CheckWhy;
+    let f = one_file_two_titles();
+    f.mark_missing(1);
+    f.mark_missing(5);
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!((c.needs_choice, c.decisions.answers()), (0, 0), "{c:?}");
+    assert_eq!(c.by_game[&1].why, CheckWhy::FileMoved);
+}
+
+/// Marked as gone, but its drive is away: it may be there again tomorrow, and
+/// nobody is asked for the system of a game that is not here. Detect Systems
+/// leaves such a game out too.
+#[test]
+fn a_game_marked_gone_on_a_drive_that_is_away_is_no_decision() {
+    use crate::dat::game_check::CheckWhy;
+    let f = one_file_two_titles();
+    f.mark_missing_on_unknown_storage(1);
+    f.mark_missing_on_unknown_storage(5);
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!((c.file_moved, c.needs_choice), (0, 0), "{c:?}");
+    assert_eq!(c.waiting.get(&WaitingFor::SystemKnown), None);
+    assert_eq!((c.decisions.answers(), c.decisions.games_to_ask()), (0, 0));
+    for id in [1, 5] {
+        let why = &c.by_game[&id].why;
+        assert_eq!(*why, CheckWhy::Waiting(WaitingFor::FileAccess));
+    }
+    let games = Database::open_read_only(&f.db).unwrap().all_folder_games();
+    assert!(games.unwrap().iter().all(|game| ![1, 5].contains(&game.archive_id)));
+}
+
+/// The catalogue lists the same title twice: there is one title, so nothing to
+/// choose. The count says so like the game's own page does.
+#[test]
+fn a_title_listed_twice_is_not_a_choice() {
+    use crate::dat::game_check::CheckWhy;
+    let f = one_file_two_titles();
+    let changed = rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "UPDATE library_dat_identities SET facts_json = \
+             CAST(json_set(CAST(facts_json AS TEXT), '$.ambiguous_candidates', \
+             json('[\"Game 0000\",\"Game 0000\"]')) AS BLOB) \
+             WHERE archive_id = 1",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!((c.needs_choice, c.decisions.titles.len()), (0, 0));
+    assert_eq!(c.checked_unsettled, 1);
+    assert!(matches!(c.by_game[&1].why, CheckWhy::Unsettled(_)));
+}
+
+/// A drive that is only disconnected: its files cannot be reached, but no scan
+/// found them gone, so no game becomes an old record.
+#[test]
+fn games_on_a_disconnected_drive_are_not_gone() {
+    let f = one_file_two_titles();
+    std::fs::rename(&f.root, f.root.with_file_name("unplugged")).unwrap();
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!((c.current_games, c.file_moved), (5, 0), "{c:?}");
+    // The folder still needs its system when the drive is back.
+    assert_eq!(c.decisions.games_to_ask(), 1);
+}
+
+#[test]
+fn entries_that_do_not_confirm_a_game_are_a_result_and_not_a_decision() {
+    use crate::dat::game_check::{CheckFix, CheckWhy};
+    let f = one_file_two_titles();
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "UPDATE library_dat_identities SET verification_state = 'conflicting', \
+             facts_json = CAST(json_set(CAST(facts_json AS TEXT), '$.verification_state', \
+             json('{\"state\":\"conflicting\",\"detail\":\"the parts differ\"}')) AS BLOB) \
+             WHERE archive_id = 1",
+            [],
+        )
+        .unwrap();
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!((c.needs_choice, c.decisions.titles.len()), (0, 0));
+    assert_eq!(c.checked_unsettled, 1);
+    assert_eq!(c.decisions.nothing_to_choose.len(), 1);
+    assert!(c.decisions.nothing_to_choose[0].sentence.is_some());
+    assert!(!c.families_used["ZX Spectrum"].is_empty());
+    assert!(matches!(c.by_game[&1].why, CheckWhy::Unsettled(_)));
+    assert_eq!(c.by_game[&1].fix(), Some(CheckFix::SeeEvidence));
+}

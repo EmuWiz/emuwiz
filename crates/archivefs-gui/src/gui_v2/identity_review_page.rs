@@ -110,8 +110,6 @@ pub(super) fn summarize_platform(
 pub(super) struct ReviewUi {
     /// Read-only Game Details guidance; separate from identity decisions.
     pub verification_guidance: super::game_verification_guidance::State,
-    /// The platform tally last computed, keyed by library snapshot and platform.
-    pub check_cache: Option<(usize, String, CheckSummary)>,
     /// Recorded DAT answer for `knowledge_for`, once loaded.
     pub knowledge: Option<DatKnowledge>,
     pub knowledge_for: Option<i64>,
@@ -741,21 +739,6 @@ impl App {
         self.review.invalidate();
         let _ = id;
         self.load(false);
-    }
-
-    /// The tally Check Games shows, recomputed only when the library or the
-    /// chosen platform changes.
-    pub(super) fn check_summary(&mut self, platform: &str) -> CheckSummary {
-        let key = std::sync::Arc::as_ptr(&self.library) as usize;
-        if let Some((cached, name, summary)) = &self.review.check_cache
-            && *cached == key
-            && name == platform
-        {
-            return summary.clone();
-        }
-        let summary = summarize_platform(&self.library, platform);
-        self.review.check_cache = Some((key, platform.to_string(), summary.clone()));
-        summary
     }
 
     /// The one-line identity status every page shows for a game.

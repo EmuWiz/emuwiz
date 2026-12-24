@@ -662,7 +662,7 @@ fn identity_group_problem(key: &IdentityGroupKey, group: &IdentityGroup) -> Prob
         0 => (
             format!("{n} {games} {have} no system assigned"),
             "EmuWiz cannot launch or identify a game until it knows which system it belongs to.".to_string(),
-            "Show these games. Choosing a system for them is not available in this window yet.".to_string(),
+            "Show these games. Detect Systems asks which system a folder is for, usually once for the whole folder.".to_string(),
             ProblemKind::NoSystem,
             Severity::Warning,
             ProblemState::NeedsEvidence,

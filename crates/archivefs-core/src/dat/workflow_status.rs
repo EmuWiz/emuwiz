@@ -615,7 +615,7 @@ impl Step {
             }
             Self::SetSystems { ids } if ids.len() == 1 => "Set its system".into(),
             Self::SetSystems { .. } => "Set their systems".into(),
-            Self::ChooseMatches => "Choose the right match".into(),
+            Self::ChooseMatches => "Choose the titles".into(),
             Self::SwitchOn { ids } if ids.len() == 1 => "Switch it on".into(),
             Self::SwitchOn { .. } => "Switch them on".into(),
             Self::GetCatalogues => "Find catalogues for them".into(),
@@ -1376,8 +1376,8 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         add(
             true,
             format!(
-                "{} more than one catalogue entry.",
-                counted(games.need_choice, "game fits", "games fit")
+                "{} you to say which title is yours.",
+                counted(games.need_choice, "game needs", "games need")
             ),
             Step::ChooseMatches,
         );
