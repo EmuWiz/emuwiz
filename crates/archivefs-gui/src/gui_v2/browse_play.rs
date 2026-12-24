@@ -2442,6 +2442,13 @@ impl App {
                 None => format!("{} {noun}", thousands(count)),
             };
             ui.label(RichText::new(text).strong());
+            // Games still arriving or storage not yet looked at: any count is
+            // "so far", said once beside it and never as a final figure.
+            if self.library.still_loading() {
+                ui.small("so far…");
+            } else if self.library.checks_pending() {
+                ui.small(CHECKING_STORAGE_SHORT);
+            }
             let search = self.filter.search.trim().to_owned();
             if !search.is_empty()
                 && ui
