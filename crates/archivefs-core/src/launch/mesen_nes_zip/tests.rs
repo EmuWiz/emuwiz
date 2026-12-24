@@ -495,7 +495,8 @@ fn a_game_only_a_software_list_verified_starts_whatever_another_list_says() {
     let headered = write_dat(&f, "headered.dat", &text);
     let catalogues = std::collections::HashMap::from([(headered.source_id.clone(), headered)]);
     let route = |proved: bool| {
-        let evidence = MesenNesCatalogueEvidence::without_a_name(proved, &catalogues);
+        let proving: Option<&[String]> = proved.then_some(&[]);
+        let evidence = MesenNesCatalogueEvidence::proved_by(proving, &catalogues);
         let dat = evidence.headered_catalogue.as_ref();
         let dat = dat.map(|one| load_headered_nes_dat(one).unwrap());
         decide_mesen_nes_route(&data, Some(&db), dat.as_ref(), evidence.library_verified)
@@ -503,6 +504,39 @@ fn a_game_only_a_software_list_verified_starts_whatever_another_list_says() {
     assert_eq!(route(true), Ok(MesenNesRoute::Native));
     // Not verified at all: the catalogue's other mapper still counts.
     assert_eq!(route(false), Err(MESEN_NES_NO_VERIFIED_DATA.into()));
+}
+
+/// The same from the library's own saved check, through every step between.
+#[test]
+fn a_saved_software_list_match_is_read_from_the_library_as_verified() {
+    use crate::dat::model::DatEcosystem;
+    let game = crate::verified_game_fixture::VerifiedGameFixture::build().unwrap();
+    let id = game.archive_id().unwrap();
+    let evidence = || {
+        mesen_nes_catalogue_evidence_at(
+            &game.rom_path,
+            &game.database_path,
+            &game.config_dir.join("dat_sources.toml"),
+        )
+    };
+    let save = |identity: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity| {
+        crate::Database::open_or_create(&game.database_path)
+            .unwrap()
+            .persist_library_dat_identity(id, identity)
+            .unwrap();
+    };
+    assert!(evidence().library_verified, "by an ordinary catalogue");
+    let mut saved = game.persisted_identity().unwrap().unwrap();
+    saved.source.ecosystem = Some(DatEcosystem::MAMESoftwareList);
+    save(&saved);
+    let found = evidence();
+    assert!(found.library_verified, "by a software list only");
+    assert!(found.headered_catalogue.is_none());
+    // A check without its proof verifies nothing.
+    saved.audit_file = None;
+    saved.source.catalogue_sha256 = None;
+    save(&saved);
+    assert!(!evidence().library_verified);
 }
 
 #[test]

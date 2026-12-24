@@ -663,6 +663,11 @@ fn of_file(
             identity.verification_state,
             DatVerificationState::VerifiedSingleMatch { .. }
         );
+        // A MAME software list names games by short codes, which say nothing
+        // about the release: neither for nor against the header.
+        if crate::database::names_games_by_short_code(identity.source.ecosystem) {
+            continue;
+        }
         let Some(name) = identity
             .canonical
             .canonical_dat_name

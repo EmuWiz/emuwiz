@@ -961,8 +961,11 @@ impl Database {
                         }
                     })
                     .or_insert(label);
-                // Only a match that names one entry says which release it is.
-                if let [entry] = saved.matched_entries.as_slice() {
+                // Only a match that names one entry says which release it is; a
+                // short code names none.
+                if let [entry] = saved.matched_entries.as_slice()
+                    && !names_games_by_short_code(saved.source.ecosystem)
+                {
                     let entry = crate::editions::VerifiedEntry {
                         source_id: source_id.clone(),
                         game_name: entry.game_name.clone(),
@@ -1454,34 +1457,52 @@ pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
     }
 }
 
-/// Whether the file is verified now, and only lists that name games by short
-/// codes did it: there is no name to have, but the check itself is proved. A
-/// title a person chose, or storage that cannot confirm the file, is no proof.
-pub(crate) fn proved_without_a_name(rows: &[SavedDatNameRow]) -> bool {
-    let current = || {
-        let rows = rows.iter();
-        rows.filter(|row| row.status == SavedDatEvidenceStatus::Current)
-    };
-    let verified = || current().filter(|row| row.saved_verdict == "verified_single_match");
-    verified().next().is_some()
-        && verified().all(|row| names_games_by_short_code(row.ecosystem) && !row.person_choice)
-        && !current().any(|row| {
+/// Whether a current, proved check that no person decided verifies the file,
+/// asked apart from its name: the catalogues with such a check, the one whose
+/// names go first leading. Empty when only lists that name games by short codes
+/// did it; `None` when it is not verified, or a current check contradicts it.
+pub(crate) fn proving_catalogues(rows: &[SavedDatNameRow]) -> Option<Vec<String>> {
+    let current = rows
+        .iter()
+        .filter(|row| row.status == SavedDatEvidenceStatus::Current);
+    let (short, naming): (Vec<_>, Vec<_>) =
+        current.partition(|row| names_games_by_short_code(row.ecosystem));
+    let contradicted = |rows: &[&SavedDatNameRow]| {
+        rows.iter().any(|row| {
             matches!(
                 row.saved_verdict.as_str(),
                 "conflicting" | "ambiguous_multiple_candidates"
             )
         })
+    };
+    let proves = |row: &&&SavedDatNameRow| {
+        row.saved_verdict == "verified_single_match" && !row.person_choice
+    };
+    if contradicted(&naming) {
+        return None;
+    }
+    let mut proving: Vec<_> = naming.iter().filter(proves).collect();
+    if proving.is_empty() && (contradicted(&short) || !short.iter().any(|row| proves(&row))) {
+        return None;
+    }
+    proving.sort_by(|a, b| (a.rank, &a.dat_source_id).cmp(&(b.rank, &b.dat_source_id)));
+    Some(
+        proving
+            .iter()
+            .map(|row| row.dat_source_id.clone())
+            .collect(),
+    )
 }
 
 impl Database {
-    /// [`proved_without_a_name`] for one library item. Read-only.
-    pub(crate) fn is_proved_without_a_name(
+    /// [`proving_catalogues`] for one library item. Read-only.
+    pub(crate) fn proving_catalogues_for(
         &self,
         archive_id: i64,
         catalogues: &HashMap<String, ConfiguredCatalogue>,
-    ) -> Result<bool> {
+    ) -> Result<Option<Vec<String>>> {
         let rows = self.judged_name_rows(archive_id, catalogues)?;
-        Ok(rows.is_some_and(|rows| proved_without_a_name(&rows)))
+        Ok(rows.and_then(|rows| proving_catalogues(&rows)))
     }
 
     /// The verified catalogue name for one library item, judged by the same

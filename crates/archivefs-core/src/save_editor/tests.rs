@@ -1457,11 +1457,15 @@ fn add_file(library: &rusqlite::Connection, file: &std::path::Path) -> i64 {
 
 /// What Check Games records for a file that matched one catalogue entry.
 fn verify(library: &rusqlite::Connection, archive: i64, name: &str) {
+    verify_by(library, archive, name, "no_intro");
+}
+
+fn verify_by(library: &rusqlite::Connection, archive: i64, name: &str, ecosystem: &str) {
     let facts = serde_json::json!({
         "verification_state": {"state": "verified_single_match", "algorithm": "SHA-1"},
         "source": {
             "source_id": "185", "source_name": "No-Intro: Nintendo - Nintendo 64",
-            "ecosystem": "no_intro", "variant": "unknown", "source_revision": "1",
+            "ecosystem": ecosystem, "variant": "unknown", "source_revision": "1",
             "catalogue_sha256": "00", "author": null,
             "catalogue_names": ["Nintendo - Nintendo 64 (BigEndian)"], "dat_path": "/x.dat"
         },
@@ -1527,6 +1531,11 @@ fn a_library_file_is_used_verified_or_not_and_doubt_is_left_to_the_person() {
     let doubt = find();
     assert!(doubt.identified.is_none());
     assert!(doubt.note.unwrap().contains("does not match its header"));
+    // The short code of a MAME software list says nothing about the release.
+    verify_by(&library, id, "smario64", "m_a_m_e_software_list");
+    let found = find().identified.unwrap();
+    assert_eq!(found.release.id, "usa");
+    assert!(!found.how().contains("verified in your library"));
     verify(&library, id, "Super Mario 64 (USA)");
     // A revision EmuWiz does not know, under the same name: in doubt.
     let unknown = roms.join("Mario.n64");

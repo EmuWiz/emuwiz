@@ -143,6 +143,50 @@ fn verified_snapshot_has_typed_identity_and_revalidates_without_a_trainer() {
     proof.revalidate().unwrap();
     assert_eq!(std::fs::read(&w.path).unwrap(), w.bytes);
 }
+/// A MAME software list that verified the same file changes nothing beside a
+/// catalogue that names it; alone it is proof as before.
+#[test]
+fn a_software_list_beside_a_naming_catalogue_changes_no_evidence() {
+    let w = World::new();
+    let alone = w.load().unwrap();
+    let list = w.root.join("list.dat");
+    let mut dat = std::fs::read_to_string(w.root.join("fixture.dat")).unwrap();
+    dat.push('\n');
+    std::fs::write(&list, &dat).unwrap();
+    let sources = w.root.join("dat-sources.toml");
+    let mut text = std::fs::read_to_string(&sources).unwrap();
+    text.push_str(&format!(
+        "\n[[sources]]\nid = \"zx-list\"\ndisplay_name = \"ZX list\"\npath = \"{}\"\nkind = \"file\"\nenabled = true\n",
+        list.display()
+    ));
+    std::fs::write(&sources, text).unwrap();
+    let database = w.root.join("library.db");
+    let mut db = Database::open_or_create(&database).unwrap();
+    let id = db
+        .find_archive_id_by_absolute_path(&w.path)
+        .unwrap()
+        .unwrap();
+    let mut saved = db.library_dat_identities_for_item(id).unwrap().remove(0);
+    saved.source.source_id = "zx-list".into();
+    saved.source.ecosystem = Some(crate::dat::model::DatEcosystem::MAMESoftwareList);
+    saved.source.catalogue_sha256 = Some(hex_sha256(dat.as_bytes()));
+    saved.canonical.canonical_dat_name = Some("fixt".into());
+    db.persist_library_dat_identity(id, &saved).unwrap();
+    db.close().unwrap();
+    assert_eq!(w.load().unwrap().claims, alone.claims);
+
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "DELETE FROM library_dat_identities WHERE dat_source_id = 'zx-fixture'",
+            [],
+        )
+        .unwrap();
+    let by_list = w.load().unwrap();
+    assert_eq!(by_list.identity(), alone.identity());
+    assert_eq!(by_list.claims.len(), 1);
+}
+
 #[test]
 fn stale_withdrawn_changed_and_unsupported_sources_refuse() {
     for mutation in 0..8 {

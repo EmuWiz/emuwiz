@@ -168,43 +168,62 @@ fn a_short_code_never_names_a_file() {
     assert_eq!(proved(&[arcade]), "barb2.gba");
 }
 
-/// Without a name, but verified: a game that needs the proof only (to start)
-/// has it. Unconfirmed storage or a person's own choice proves nothing.
+/// Whether a file is verified is asked apart from its name. Unconfirmed storage
+/// or a person's own choice proves nothing, and takes no other proof away.
 #[test]
-fn a_file_only_a_software_list_verified_is_proved_without_a_name() {
+fn a_proved_check_counts_whatever_is_said_about_the_name() {
     use crate::dat::model::DatEcosystem as E;
-    use crate::database::proved_without_a_name;
+    use crate::database::proving_catalogues;
     let of = |ecosystem, row: SavedDatNameRow| SavedDatNameRow {
         ecosystem: Some(ecosystem),
         ..row
     };
-    let code = of(E::MAMESoftwareList, ranked("list", 1, "barb2.gba"));
-    let no_match = |status| {
-        let row = row("other", status, "no_match", None);
-        of(E::NoIntro, row)
-    };
-    assert!(proved_without_a_name(std::slice::from_ref(&code)));
-    assert!(proved_without_a_name(&[
-        code.clone(),
-        no_match(Status::Current)
-    ]));
-    assert!(!proved_without_a_name(&[]));
-    assert!(!proved_without_a_name(&[unproved(code.clone())]));
-    let chosen = SavedDatNameRow {
+    let choice = |row: &SavedDatNameRow| SavedDatNameRow {
         person_choice: true,
-        ..code.clone()
+        ..row.clone()
     };
-    assert!(!proved_without_a_name(&[chosen]));
+    let by = |sources: &[&str]| {
+        Some(
+            sources
+                .iter()
+                .map(|one| one.to_string())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let code = of(E::MAMESoftwareList, ranked("list", 1, "barb2.gba"));
+    let named = of(E::NoIntro, ranked("named", 0, "Barbarian II (Europe).gba"));
+    let other = of(E::Tosec, ranked("other", 1, "Another Game (1990)(Pub).gba"));
     let unclear = row(
-        "other",
+        "unclear",
         Status::Current,
         "ambiguous_multiple_candidates",
         None,
     );
-    assert!(!proved_without_a_name(&[code.clone(), unclear]));
-    // A catalogue with names verified it: that one's name decides.
-    let named = of(E::NoIntro, ranked("other", 0, "Barbarian II (Europe).gba"));
-    assert!(!proved_without_a_name(&[code, named]));
+    let no_match = row("nothing", Status::Current, "no_match", None);
+
+    assert_eq!(proving_catalogues(&[]), None);
+    assert_eq!(proving_catalogues(std::slice::from_ref(&code)), by(&[]));
+    assert_eq!(proving_catalogues(&[code.clone(), no_match]), by(&[]));
+    assert_eq!(
+        proving_catalogues(&[other.clone(), code.clone(), named.clone()]),
+        by(&["named", "other"])
+    );
+    for nothing in [
+        unproved(code.clone()),
+        unproved(named.clone()),
+        choice(&code),
+        choice(&named),
+    ] {
+        assert_eq!(proving_catalogues(&[nothing]), None);
+    }
+    // The name is open or the person's own, the file is verified all the same.
+    for beside in [unproved(other.clone()), choice(&other)] {
+        assert_eq!(proving_catalogues(&[beside, named.clone()]), by(&["named"]));
+    }
+    assert_eq!(proving_catalogues(&[choice(&other), code.clone()]), by(&[]));
+    // A current check that contradicts it.
+    assert_eq!(proving_catalogues(&[code, unclear.clone()]), None);
+    assert_eq!(proving_catalogues(&[named, unclear]), None);
 }
 
 #[test]
@@ -606,6 +625,27 @@ fn an_archive_member_match_carries_the_outer_files_sha1_never_the_members() {
         evidence.raw_sha1.as_deref(),
         Some(sha1_hex(MATCHING).as_str())
     );
+}
+
+/// The names the Museum and One per game take from a match: a title, never
+/// the short code of a MAME software list. The file stays verified.
+#[test]
+fn a_short_code_is_no_entry_name_of_a_verified_file() {
+    let f = verified_fixture();
+    let names = || {
+        let evidence = f.evidence();
+        assert!(evidence.exact.contains_key(&1), "verified");
+        let entries = evidence.exact_entries.get(&1).cloned().unwrap_or_default();
+        let names = entries.into_iter().map(|entry| entry.game_name);
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(names(), ["Synthetic"]);
+    let mut db = Database::open_or_create(&f.db).unwrap();
+    let mut saved = db.library_dat_identities_for_item(1).unwrap().remove(0);
+    saved.source.ecosystem = Some(crate::dat::model::DatEcosystem::MAMESoftwareList);
+    db.persist_library_dat_identity(1, &saved).unwrap();
+    db.close().unwrap();
+    assert!(names().is_empty());
 }
 
 /// The system a verified match gives a game for launch: only the recorded

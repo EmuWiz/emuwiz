@@ -503,50 +503,31 @@ pub fn mesen_nes_catalogue_evidence_at(
         dat_sources_config,
         Some(&wanted),
     );
-    let verified = database
+    let proving = database
         .as_ref()
         .zip(archive_id)
-        .and_then(|(db, id)| db.verified_dat_name_for_archive(id, &catalogues).ok());
-    match verified {
-        Some(crate::database::VerifiedDatName::Usable { dat_source_id, .. })
-            if !database
-                .as_ref()
-                .zip(archive_id)
-                .and_then(|(db, id)| db.library_dat_identity_for_item(id, &dat_source_id).ok())
-                .flatten()
-                .is_some_and(|saved| saved.person_choice.is_some()) =>
-        {
-            MesenNesCatalogueEvidence {
-                library_verified: true,
-                headered_catalogue: catalogues
-                    .get(&dat_source_id)
-                    .and_then(|verified| headered_nes_catalogue_for(verified, &catalogues)),
-            }
-        }
-        _ => {
-            // A MAME software list gives no file name, but it verified the game
-            // all the same; it belongs to no pack with a headered catalogue.
-            let proved = database
-                .as_ref()
-                .zip(archive_id)
-                .and_then(|(db, id)| db.is_proved_without_a_name(id, &catalogues).ok())
-                .unwrap_or(false);
-            MesenNesCatalogueEvidence::without_a_name(proved, &catalogues)
-        }
-    }
+        .and_then(|(db, id)| db.proving_catalogues_for(id, &catalogues).ok())
+        .flatten();
+    MesenNesCatalogueEvidence::proved_by(proving.as_deref(), &catalogues)
 }
 
 impl MesenNesCatalogueEvidence {
-    /// No saved name to go by; `proved`: the library verified the game anyway.
-    fn without_a_name(
-        proved: bool,
+    /// `proving`: the catalogues that verified the game, `None` when none did.
+    /// A MAME software list verifies a game too, but belongs to no pack with a
+    /// headered catalogue.
+    fn proved_by(
+        proving: Option<&[String]>,
         catalogues: &std::collections::HashMap<String, ConfiguredCatalogue>,
     ) -> Self {
         Self {
-            library_verified: proved,
-            headered_catalogue: (!proved)
-                .then(|| sole_headered_nes_catalogue(catalogues))
-                .flatten(),
+            library_verified: proving.is_some(),
+            headered_catalogue: match proving {
+                Some(sources) => sources
+                    .iter()
+                    .filter_map(|source| catalogues.get(source))
+                    .find_map(|verified| headered_nes_catalogue_for(verified, catalogues)),
+                None => sole_headered_nes_catalogue(catalogues),
+            },
         }
     }
 }

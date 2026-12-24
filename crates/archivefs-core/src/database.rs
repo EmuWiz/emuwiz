@@ -156,7 +156,7 @@ pub use dat_current::{
 };
 #[cfg(test)]
 pub(crate) use dat_current::{
-    SavedDatNameRow, decide_dat_name, decide_verified_dat_name, proved_without_a_name,
+    SavedDatNameRow, decide_dat_name, decide_verified_dat_name, proving_catalogues,
 };
 pub use disc_order::DatDiscOrderOutcome;
 #[cfg(test)]
