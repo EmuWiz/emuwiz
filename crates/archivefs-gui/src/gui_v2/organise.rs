@@ -1797,9 +1797,11 @@ mod tests {
     /// a long Undo that was stopped earlier is still waiting.
     #[test]
     fn putting_one_folder_back_forgets_only_that_one() {
-        let mut state = State::default();
-        state.applied_folders = vec![folder_record("a"), folder_record("b")];
-        state.undo_scope = Some("a".into());
+        let mut state = State {
+            applied_folders: vec![folder_record("a"), folder_record("b")],
+            undo_scope: Some("a".into()),
+            ..State::default()
+        };
         let (sender, receiver) = mpsc::channel();
         state.receiver = Some(receiver);
         sender
@@ -2042,8 +2044,10 @@ mod tests {
     /// Undo, and the reason is on screen (never a silent return).
     #[test]
     fn moving_and_undo_refuse_beside_another_change_with_a_reason() {
-        let mut state = State::default();
-        state.other_change = Some("a library scan");
+        let mut state = State {
+            other_change: Some("a library scan"),
+            ..State::default()
+        };
         state.undo_folder_move("1766000000016-x");
         assert!(!state.busy(), "no worker was started");
         assert!(
