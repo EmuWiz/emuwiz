@@ -35,13 +35,24 @@ pub(crate) fn poll_and_reconcile(app: &mut ArchiveFsApp, context: &egui::Context
         app.launch_standalone.starts_pressed(),
         app.launch_standalone.last_start_game(),
     );
-    app.launch_standalone.set_once_game(
-        app.emulator_readiness
-            .launch_choices
-            .once
-            .as_ref()
-            .map(|once| once.game_key.clone()),
-    );
+    // A one-time xemu choice is used up only by an xemu start of its game
+    // that succeeded.
+    if let Some(game) = app.launch_standalone.take_xemu_success() {
+        app.emulator_readiness.launch_choices.xemu_started(&game);
+    }
+    app.launch_standalone
+        .set_once_for(
+            app.emulator_readiness
+                .launch_choices
+                .once
+                .as_ref()
+                .map(|once| {
+                    (
+                        once.game_key.clone(),
+                        app.emulator_readiness.launch_choices.once_is_xemu(),
+                    )
+                }),
+        );
     crate::emulator_setup::zx_snapshot::poll(context);
     crate::emulator_setup::archive_member::poll(context);
     crate::emulator_setup::dosbox_folder::poll(context);

@@ -2073,16 +2073,28 @@ enum StandaloneLaunchStage {
     Failed(String),
 }
 
-/// A refused start's reason, with the one-time choice said to be over when
-/// the start used one up.
-pub(crate) fn said_once_is_over(reason: String, once_over: bool) -> String {
-    if once_over {
-        format!(
-            "{}. The one-time choice you made is over; press Play again.",
-            reason.trim_end().trim_end_matches('.')
-        )
-    } else {
-        reason
+/// What a refused start says about the one-time choice in force.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnceNote {
+    /// Nothing: no one-time choice was involved.
+    None,
+    /// The start used it up (other standalone emulators).
+    Over,
+    /// An xemu choice is only used up by a start that succeeds: it stands.
+    Stands,
+}
+
+/// A refused start's reason, with what happened to the one-time choice.
+pub(crate) fn said_once_is_over(reason: String, note: OnceNote) -> String {
+    let said = reason.trim_end().trim_end_matches('.').to_owned();
+    match note {
+        OnceNote::None => reason,
+        OnceNote::Over => {
+            format!("{said}. The one-time choice you made is over; press Play again.")
+        }
+        OnceNote::Stands => format!(
+            "{said}. Nothing was started, and your one-time xemu choice still stands; press Play to try again."
+        ),
     }
 }
 
@@ -2127,8 +2139,13 @@ pub(crate) struct StandaloneLaunchState {
     starts: u64,
     /// The game the last start was for, when its request says (xemu).
     last_start_game: Option<String>,
-    /// The game the one-time choice in force belongs to (set each frame).
-    once_game: Option<String>,
+    /// The game the one-time choice in force belongs to, and whether it is an
+    /// xemu choice (set each frame).
+    once_for: Option<(String, bool)>,
+    /// The game of the xemu start in flight; it is the one a success is for.
+    starting_xemu_game: Option<String>,
+    /// The game of an xemu start that succeeded, until it is taken.
+    xemu_succeeded: Option<String>,
     disc_progress: Option<std::sync::Arc<disc_zip::DiscProgress>>,
     /// The user's optional melonDS cheat choice for the game on screen.
     melonds_cheats: Option<melonds_cheats::Choice>,
@@ -2361,13 +2378,22 @@ impl StandaloneLaunchState {
         };
         let (next, changed) = match stage {
             StandaloneLaunchStage::Starting(receiver) => match receiver.try_recv() {
-                Ok(Ok(process)) => (StandaloneLaunchStage::Running(process), true),
-                Ok(Err(error)) => (StandaloneLaunchStage::Failed(error), true),
+                Ok(Ok(process)) => {
+                    self.note_start_result(true);
+                    (StandaloneLaunchStage::Running(process), true)
+                }
+                Ok(Err(error)) => {
+                    self.note_start_result(false);
+                    (StandaloneLaunchStage::Failed(error), true)
+                }
                 Err(TryRecvError::Empty) => (StandaloneLaunchStage::Starting(receiver), false),
-                Err(TryRecvError::Disconnected) => (
-                    StandaloneLaunchStage::Failed("launch worker stopped unexpectedly".into()),
-                    true,
-                ),
+                Err(TryRecvError::Disconnected) => {
+                    self.note_start_result(false);
+                    (
+                        StandaloneLaunchStage::Failed("launch worker stopped unexpectedly".into()),
+                        true,
+                    )
+                }
             },
             StandaloneLaunchStage::Running(mut process) => {
                 let exited = match &mut process {
@@ -2583,8 +2609,22 @@ impl StandaloneLaunchState {
 
     /// The game the one-time choice in force belongs to; set each frame so a
     /// refused start can say the choice is over.
-    pub(crate) fn set_once_game(&mut self, game: Option<String>) {
-        self.once_game = game;
+    pub(crate) fn set_once_for(&mut self, once: Option<(String, bool)>) {
+        self.once_for = once;
+    }
+
+    /// Records how the start in flight ended: only a start that succeeded
+    /// counts for the one-time xemu choice.
+    pub(crate) fn note_start_result(&mut self, succeeded: bool) {
+        let game = self.starting_xemu_game.take();
+        if succeeded {
+            self.xemu_succeeded = game;
+        }
+    }
+
+    /// The game of an xemu start that succeeded since the last call.
+    pub(crate) fn take_xemu_success(&mut self) -> Option<String> {
+        self.xemu_succeeded.take()
     }
 
     /// The game the last start was for, when its request names it.
@@ -2598,13 +2638,14 @@ impl StandaloneLaunchState {
             StandaloneLaunchRequest::Xemu(xemu, ..) => Some(xemu.expected_game_key.clone()),
             _ => None,
         };
-        // A one-time choice for this game is used up by this start, however
-        // it ends: a refusal says so.
-        let once_over = self.once_game.as_ref().is_some_and(|game| {
-            self.last_start_game
-                .as_ref()
-                .is_none_or(|start| start == game)
-        });
+        self.starting_xemu_game = self.last_start_game.clone();
+        // What a refusal says about a one-time choice: an xemu one stands
+        // (only a success uses it up); another emulator's is over.
+        let once_over = match (&self.once_for, &self.last_start_game) {
+            (Some((game, true)), Some(start)) if game == start => OnceNote::Stands,
+            (Some((_, false)), None) => OnceNote::Over,
+            _ => OnceNote::None,
+        };
         self.vice_trainers.cancel_approval();
         let (path, adapter) = request.key();
         let promise = media_checks::promise(&path);

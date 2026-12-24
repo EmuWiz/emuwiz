@@ -1233,10 +1233,11 @@ fn a_zip_reads_the_saved_choices_again_after_unpacking() {
     assert!(once.after_unpacking(Err("bad".into())).is_ok());
 }
 
-/// X1: a one-time choice is used up by every standalone start, a refused one
-/// included (xemu here, MAME's path beside it), through the real polling.
+/// X1 (owner rule): a one-time xemu choice is used up only when the selected
+/// game starts successfully with the chosen xemu; refused starts, other games
+/// and other emulators' launches leave it in place. Through the real polling.
 #[test]
-fn use_once_is_used_up_by_a_standalone_start_even_when_refused() {
+fn use_once_is_used_up_only_by_a_successful_start_of_its_game() {
     use archivefs_core::launch::launch_choice::LaunchOnceChoice;
     let mut fixture = Fixture::new();
     let kvm = fixture.home.join("Applications/xemu-kvm");
@@ -1250,7 +1251,7 @@ fn use_once_is_used_up_by_a_standalone_start_even_when_refused() {
     let once = LaunchOnceChoice {
         platform_id: before.request.expected_platform_id.clone(),
         game_key: before.request.expected_game_key.clone(),
-        option_id: "standalone/xemu/other".into(),
+        option_id: format!("standalone/xemu/{}", fixture.native_profile()),
     };
     let context = eframe::egui::Context::default();
     let mut app = crate::tests::app_for_operation_tests();
@@ -1260,26 +1261,47 @@ fn use_once_is_used_up_by_a_standalone_start_even_when_refused() {
         app.emulator_readiness.launch_choices.once.is_some(),
         "no start yet"
     );
-    // A refused xemu start (its program is gone).
+    // A refused xemu start (its program is gone): the choice stands.
     std::fs::remove_file(&kvm).unwrap();
     app.launch_standalone.start(StandaloneLaunchRequest::Xemu(
         before.request.clone(),
         before.base.clone(),
         false,
     ));
+    app.launch_standalone.note_start_result(false);
+    crate::app_polling::poll_and_reconcile(&mut app, &context);
+    assert!(
+        app.emulator_readiness.launch_choices.once.is_some(),
+        "a refused start leaves the choice in place"
+    );
+    // Another emulator's launch does not touch it either (a refused MAME
+    // start beside it, in a second app).
+    let mut other = crate::tests::app_for_operation_tests();
+    other.emulator_readiness.launch_choices.once = Some(once.clone());
+    other
+        .launch_standalone
+        .start_mame_revalidated(fixture.home.join("none.zip"), || Err("refused".into()));
+    crate::app_polling::poll_and_reconcile(&mut other, &context);
+    assert!(other.emulator_readiness.launch_choices.once.is_some());
+    // A successful xemu start of ANOTHER game leaves it too.
+    other.launch_standalone.note_start_result(false);
+    other
+        .emulator_readiness
+        .launch_choices
+        .xemu_started("another");
+    assert!(other.emulator_readiness.launch_choices.once.is_some());
+    // A successful xemu start of this game uses it up.
+    app.launch_standalone.start(StandaloneLaunchRequest::Xemu(
+        before.request.clone(),
+        before.base.clone(),
+        true,
+    ));
+    app.launch_standalone.note_start_result(true);
     crate::app_polling::poll_and_reconcile(&mut app, &context);
     assert!(
         app.emulator_readiness.launch_choices.once.is_none(),
-        "used up by the start"
+        "used up by the success"
     );
-    // The next start of another standalone emulator uses one up as well.
-    let mut app = crate::tests::app_for_operation_tests();
-    app.emulator_readiness.launch_choices.once = Some(once);
-    let content = fixture.home.join("none.zip");
-    app.launch_standalone
-        .start_mame_revalidated(content, || Err("refused".into()));
-    crate::app_polling::poll_and_reconcile(&mut app, &context);
-    assert!(app.emulator_readiness.launch_choices.once.is_none());
 }
 
 /// R4: the start itself makes the check: a saved choice that changed since
@@ -1348,10 +1370,12 @@ fn a_one_time_choice_of_another_game_does_not_stand_in_for_unreadable_choices() 
     assert!(why.ends_with("Nothing was started."), "{why}");
 }
 
-/// G3 and G4: a start of another game does not use up this game's one-time
-/// choice; a refusal says the choice is over.
+/// G3 and G4: another game's start keeps this game's one-time choice; a
+/// refused xemu start says the choice still stands, another emulator's
+/// says it is over.
 #[test]
-fn another_games_start_keeps_the_choice_and_a_refusal_says_it_is_over() {
+fn another_games_start_keeps_the_choice_and_a_refusal_says_where_it_stands() {
+    use crate::launch_readiness_page::OnceNote;
     let mut state = crate::launch_readiness_page::launch_choice::LaunchChoiceState::default();
     let once = archivefs_core::launch::launch_choice::LaunchOnceChoice {
         platform_id: "Xbox".into(),
@@ -1361,12 +1385,25 @@ fn another_games_start_keeps_the_choice_and_a_refusal_says_it_is_over() {
     state.once = Some(once);
     state.observe_starts(1, Some("another"));
     assert!(state.once.is_some(), "another game's start");
-    state.observe_starts(2, Some("this"));
-    assert!(state.once.is_none(), "this game's start");
-    let said = crate::launch_readiness_page::said_once_is_over("It did not start".into(), true);
-    assert!(said.contains("one-time choice you made is over"), "{said}");
+    state.observe_starts(2, None);
+    assert!(state.once.is_some(), "another emulator's start");
+    state.observe_launch_states([true, false, false, false]);
+    assert!(state.once.is_some(), "another emulator's launch");
+    state.xemu_started("this");
+    assert!(state.once.is_none(), "this game's successful xemu start");
+    let said = crate::launch_readiness_page::said_once_is_over(
+        "It did not start".into(),
+        OnceNote::Stands,
+    );
+    assert!(
+        said.contains("still stands") && said.contains("Nothing was started"),
+        "{said}"
+    );
+    let said =
+        crate::launch_readiness_page::said_once_is_over("It did not start".into(), OnceNote::Over);
+    assert!(said.contains("is over"), "{said}");
     assert_eq!(
-        crate::launch_readiness_page::said_once_is_over("Plain.".into(), false),
+        crate::launch_readiness_page::said_once_is_over("Plain.".into(), OnceNote::None),
         "Plain."
     );
 }
@@ -1394,5 +1431,31 @@ fn a_config_folder_is_shared_too_and_the_chosen_program_is_not_replaced() {
         fixture.started(),
         None,
         "plain xemu must not take its place"
+    );
+}
+
+/// Y2: one launch state still active does not hide another that starts: the
+/// second one's start uses a one-time choice of that kind up; an xemu
+/// choice is never used up by it.
+#[test]
+fn a_second_launch_state_starting_uses_the_choice_up_beside_a_running_one() {
+    let mut state = crate::launch_readiness_page::launch_choice::LaunchChoiceState::default();
+    let once = |option: &str| archivefs_core::launch::launch_choice::LaunchOnceChoice {
+        platform_id: "PS2".into(),
+        game_key: "g".into(),
+        option_id: option.into(),
+    };
+    state.observe_launch_states([true, false, false, false]);
+    state.once = Some(once("standalone/pcsx2/x"));
+    state.observe_launch_states([true, false, false, false]);
+    assert!(state.once.is_some(), "nothing new started");
+    state.observe_launch_states([true, false, true, false]);
+    assert!(state.once.is_none(), "PCSX2 started beside RetroArch");
+    state.once = Some(once("standalone/xemu/xemu:/c"));
+    state.observe_launch_states([false, false, false, false]);
+    state.observe_launch_states([true, false, false, false]);
+    assert!(
+        state.once.is_some(),
+        "an xemu choice survives another emulator"
     );
 }

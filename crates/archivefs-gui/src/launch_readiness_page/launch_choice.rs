@@ -98,10 +98,13 @@ impl LaunchChoiceState {
     /// own (RetroArch, Dolphin, PCSX2, WHDLoad), each with its own edge: one
     /// still running does not hide another that starts.
     pub(crate) fn observe_launch_states(&mut self, states: [bool; 4]) {
+        // An xemu one-time choice is used up only by a successful xemu start
+        // of its game, never by another emulator's launch.
         if states
             .iter()
             .zip(self.states_before)
             .any(|(now, before)| *now && !before)
+            && !self.once_is_xemu()
         {
             self.once = None;
         }
@@ -119,10 +122,26 @@ impl LaunchChoiceState {
             let other_game = started_game
                 .zip(self.once.as_ref())
                 .is_some_and(|(game, once)| once.game_key != game);
-            if !other_game {
+            if !other_game && !self.once_is_xemu() {
                 self.once = None;
             }
             self.starts_seen = starts;
+        }
+    }
+
+    /// Whether the one-time choice in force is an xemu setup.
+    pub(crate) fn once_is_xemu(&self) -> bool {
+        self.once
+            .as_ref()
+            .is_some_and(|once| once.option_id.starts_with("standalone/xemu/"))
+    }
+
+    /// An xemu start of `game` succeeded: it used up that game's one-time xemu
+    /// choice (and nothing else does: refused starts and other launches leave
+    /// it in place).
+    pub(crate) fn xemu_started(&mut self, game: &str) {
+        if self.once_is_xemu() && self.once.as_ref().is_some_and(|once| once.game_key == game) {
+            self.once = None;
         }
     }
 
