@@ -839,3 +839,37 @@ fn a_file_with_an_include_is_said_so_after_a_restart() {
     assert!(!fs::read_to_string(&l.real).unwrap().contains("fps_show"));
     assert_eq!(state(&l).state, WaitingState::NotAdded);
 }
+
+/// After a restart, a sign-in whose value in the file is another one than at
+/// launch stays as it is, and it is SAID (name only), not "nothing more
+/// needed saving"; its value is nowhere in the words.
+#[test]
+fn a_dropped_account_setting_is_said_after_a_restart_by_name() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("retroarch.cfg"),
+        format!("{REAL}cheevos_token = \"tok-at-launch\"\n"),
+    )
+    .unwrap();
+    let l = launch(d.path(), "t", 10, (gone_pid(), None));
+    let copy = l.root.join("profile/retroarch.cfg");
+    let text = fs::read_to_string(&copy)
+        .unwrap()
+        .replace("tok-at-launch", "tok-from-play");
+    fs::write(&copy, text).unwrap();
+    // Another session typed a different one meanwhile.
+    fs::write(&l.real, format!("{REAL}cheevos_token = \"tok-other\"\n")).unwrap();
+    let done = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
+    let said = done[0].words();
+    assert!(
+        said.contains("cheevos_token") && said.contains("different value"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("tok-") && !said.contains("Nothing more needed"),
+        "{said}"
+    );
+    assert!(fs::read_to_string(&l.real).unwrap().contains("tok-other"));
+    // It is in the journal, so the next look says the same.
+    assert!(state(&l).reason.unwrap().contains("cheevos_token"));
+}

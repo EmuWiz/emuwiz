@@ -590,3 +590,22 @@ fn an_account_setting_is_saved_without_its_value_and_never_kept_aside() {
         "no value is kept aside"
     );
 }
+
+/// Addresses that can carry a key or an account count as account settings.
+#[test]
+fn addresses_and_access_keys_are_account_settings() {
+    for key in [
+        "cheevos_password",
+        "netplay_password",
+        "video_stream_url",
+        "ai_service_url",
+        "cloud_sync_access_key_id",
+        "cloud_sync_secret_access_key",
+        "youtube_stream_key",
+    ] {
+        assert!(account_like(key), "{key}");
+    }
+    for key in ["video_fullscreen", "input_player1_a", "menu_driver"] {
+        assert!(!account_like(key), "{key}");
+    }
+}

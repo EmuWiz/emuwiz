@@ -127,6 +127,25 @@ pub enum Writeback {
     },
 }
 
+/// What was left out, in words: names only, never a value.
+pub(super) fn left_out_words(include_held_back: bool, newer_account: &[String]) -> String {
+    let mut said = Vec::new();
+    if include_held_back {
+        said.push(
+            "Your RetroArch settings file reads another file (#include), so settings it does \
+             not list itself were not added to it."
+                .to_string(),
+        );
+    }
+    if !newer_account.is_empty() {
+        said.push(format!(
+            "Your RetroArch settings had a different value for {}, so that value stayed.",
+            newer_account.join(", ")
+        ));
+    }
+    said.join(" ")
+}
+
 /// What a pass leaves out, besides what it saved or kept.
 #[derive(Default)]
 struct LeftOut {
@@ -180,23 +199,18 @@ impl Writeback {
                 include_held_back,
                 newer_account,
             } => {
-                let mut said = match **done {
-                    Self::NothingChanged if *include_held_back => String::new(),
+                // "Nothing changed" is not said next to a setting that was
+                // left out.
+                let said = match **done {
+                    Self::NothingChanged => String::new(),
                     _ => format!("{} ", done.words()),
                 };
-                if *include_held_back {
-                    said.push_str(
-                        "Your RetroArch settings file reads another file (#include), so settings \
-                         it does not list itself were not added to it. ",
-                    );
-                }
-                if !newer_account.is_empty() {
-                    said.push_str(&format!(
-                        "Your RetroArch settings had a newer value for {}, so that value stayed.",
-                        newer_account.join(", ")
-                    ));
-                }
-                said.trim_end().to_string()
+                format!(
+                    "{said}{}",
+                    left_out_words(*include_held_back, newer_account)
+                )
+                .trim()
+                .to_string()
             }
         }
     }
@@ -333,7 +347,8 @@ fn uses_include(text: &str) -> bool {
     })
 }
 
-/// Settings that hold an account, a password or a key. Saved like any other
+/// Settings that hold, or may hold, an account, a password, a key or an
+/// address with one in it. Saved like any other
 /// (a sign-in typed during play must not be lost), but a newer value in the
 /// person's file is never put in a kept-aside file: only the name is said.
 /// Their value is never shown or logged.
@@ -346,6 +361,13 @@ fn account_like(key: &str) -> bool {
         "stream_key",
         "api_key",
         "apikey",
+        "access_key",
+        "login",
+        "credential",
+        // Addresses that can carry a key or an account (a streaming or
+        // service address, the cloud sync settings).
+        "_url",
+        "cloud_sync",
     ]
     .iter()
     .any(|word| key.contains(word))

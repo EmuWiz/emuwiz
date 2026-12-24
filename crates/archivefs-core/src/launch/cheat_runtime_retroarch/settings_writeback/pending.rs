@@ -373,14 +373,23 @@ fn state_of(outcome: &Writeback) -> (WaitingState, Option<String>, Option<PathBu
         Writeback::Saved { .. } => (WaitingState::Saved, None, None),
         Writeback::KeptAside { file, .. } => (WaitingState::KeptAside, None, Some(file.clone())),
         Writeback::NotSaved(why) => (WaitingState::Waiting, Some(why.clone()), None),
+        // What was left out is carried in `reason`, which a finished state
+        // does not otherwise use (an older EmuWiz ignores it there), so it
+        // is still said after a restart.
         Writeback::Partly {
             done,
             include_held_back,
-            ..
-        } => match **done {
-            Writeback::NothingChanged if *include_held_back => (WaitingState::NotAdded, None, None),
-            _ => state_of(done),
-        },
+            newer_account,
+        } => {
+            let (state, _, kept) = match **done {
+                Writeback::NothingChanged if *include_held_back => {
+                    (WaitingState::NotAdded, None, None)
+                }
+                _ => state_of(done),
+            };
+            let said = super::left_out_words(*include_held_back, newer_account);
+            (state, Some(said).filter(|s| !s.is_empty()), kept)
+        }
     }
 }
 
@@ -460,9 +469,29 @@ impl WaitingItem {
         }
     }
 
-    /// What the player is told.
+    /// What the player is told. A finished launch that left a setting out
+    /// says so too (names only, never a value; carried in `reason`).
     #[must_use]
     pub fn words(&self) -> String {
+        let extra = self.reason.as_deref().filter(|_| {
+            matches!(
+                self.state,
+                WaitingState::Saved
+                    | WaitingState::NothingChanged
+                    | WaitingState::KeptAside
+                    | WaitingState::NotAdded
+            )
+        });
+        match (extra, self.state) {
+            (Some(extra), WaitingState::NothingChanged | WaitingState::NotAdded) => {
+                extra.to_string()
+            }
+            (Some(extra), _) => format!("{} {extra}", self.base_words()),
+            (None, _) => self.base_words(),
+        }
+    }
+
+    fn base_words(&self) -> String {
         match self.state {
             WaitingState::Waiting => format!(
                 "Settings from {} are waiting to be saved: {}.",
