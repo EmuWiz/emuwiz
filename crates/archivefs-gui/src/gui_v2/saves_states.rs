@@ -533,6 +533,16 @@ impl archivefs_core::emulator_environment::ReadOnlyHostFilesystem for GatedFiles
             BoundedReadResult::IoError,
         )
     }
+    fn probe_regular_file_executable_bit(&self, path: &std::path::Path) -> Option<bool> {
+        use archivefs_core::emulator_environment::{
+            HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
+        };
+        self.ask(
+            path,
+            |path| HostReadOnlyFilesystem.probe_regular_file_executable_bit(path),
+            None,
+        )
+    }
     fn list_dir_bounded(
         &self,
         path: &std::path::Path,
