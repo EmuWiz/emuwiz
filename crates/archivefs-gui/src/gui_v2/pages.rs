@@ -1538,12 +1538,12 @@ impl App {
                     page_hero(ui, PageHero::Catalogues, "DAT Catalogues", "");
                     return;
                 }
-                Route::Section(Section::Emulators) => {
+                Route::Section(Section::EmulatorsFamily) => {
                     page_hero(
                         ui,
                         PageHero::Emulators,
-                        "Emulators",
-                        Section::Emulators.purpose(),
+                        FeatureFamily::Emulators.label(),
+                        FeatureFamily::Emulators.purpose(),
                     );
                     return;
                 }
