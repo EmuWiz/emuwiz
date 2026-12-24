@@ -308,17 +308,21 @@ fn output_cue_name(stem: &str, destination: &Path) -> String {
     const SAYS_NOTHING: [&str; 9] = [
         "game", "disc", "disk", "image", "cd", "cdimage", "track", "data", "saturn",
     ];
-    let folder = destination.file_name().and_then(|name| name.to_str());
-    match folder {
-        Some(folder) if SAYS_NOTHING.contains(&&*stem.to_ascii_lowercase()) => {
+    // The longest file name Linux file systems take, in bytes.
+    const LONGEST: usize = 255;
+    destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|_| SAYS_NOTHING.contains(&&*stem.to_ascii_lowercase()))
+        .map(|folder| {
             if folder.contains(" - patched") {
                 format!("{folder}.cue")
             } else {
                 format!("{folder} - patched.cue")
             }
-        }
-        _ => format!("{stem} - patched.cue"),
-    }
+        })
+        .filter(|name| name.len() <= LONGEST)
+        .unwrap_or_else(|| format!("{stem} - patched.cue"))
 }
 impl SaturnPatchPlan {
     pub fn max_total_bytes(&self) -> u64 {

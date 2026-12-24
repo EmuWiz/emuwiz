@@ -758,4 +758,23 @@ fn a_copy_takes_its_folders_name_only_when_the_sheet_says_nothing() {
         output_cue_name("Example Racer (Japan) (Disc 1)", copy),
         "Example Racer (Japan) (Disc 1) - patched.cue"
     );
+    // A folder name with no room left for ".cue" keeps the sheet's own.
+    let long = PathBuf::from(format!("/library/{} - patched", "x".repeat(245)));
+    assert_eq!(output_cue_name("game", &long), "game - patched.cue");
+}
+
+#[test]
+fn a_copy_made_under_the_older_sheet_name_is_still_undone_and_put_back() {
+    let (_temp, mut plan, destination) = fixture();
+    plan.output_cue = "game - patched.cue".into();
+    let journal = plan.prepare().unwrap().journal_path;
+    publish(&journal).unwrap();
+    let old = destination.join("game - patched.cue");
+    let sheet = fs::read(&old).unwrap();
+    undo(&journal).unwrap();
+    assert!(!destination.exists());
+    assert_eq!(inspect(&journal).unwrap(), TreePatchState::Staged);
+    publish(&journal).unwrap();
+    assert_eq!(inspect(&journal).unwrap(), TreePatchState::Published);
+    assert_eq!(fs::read(&old).unwrap(), sheet);
 }
