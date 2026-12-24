@@ -47,6 +47,45 @@ pub(crate) struct EmulatorInventoryPageState {
     blue: blue::BlueUpdateState,
 }
 
+/// The source a new read really uses, and whether a search is still owed
+/// afterwards. A read that would not search does so when an earlier search
+/// has not delivered its list. A handed-in list is only the list already
+/// known: it never pays the debt, and the search is started again after that
+/// read has answered.
+///
+/// `may_probe` is false right after a recovery: the search then never runs a
+/// program to read a version on the bytes just recovered. (A full search that
+/// is already running when it is dropped keeps running in the background and
+/// may still probe; that cannot be undone.)
+fn source_for(
+    source: InventorySource,
+    search_out: bool,
+    may_probe: bool,
+) -> (InventorySource, bool) {
+    match source {
+        InventorySource::ReadOnly if search_out && !may_probe => {
+            (InventorySource::SearchReadOnly, true)
+        }
+        InventorySource::ReadOnly if search_out => (InventorySource::Discover, true),
+        InventorySource::Discover if !may_probe => (InventorySource::SearchReadOnly, true),
+        InventorySource::Discover => (InventorySource::Discover, true),
+        InventorySource::SearchReadOnly => (InventorySource::SearchReadOnly, true),
+        other => (other, search_out),
+    }
+}
+
+/// Where a records read gets the emulators it looks beside: handed in, or
+/// searched for on the worker (the whole search, or the one that runs and
+/// probes nothing).
+enum InventorySource {
+    Given(EmulatorInventory),
+    Discover,
+    /// The same search without running any program to read a version.
+    SearchReadOnly,
+    /// Looks beside the emulators for records only; the list is not kept.
+    ReadOnly,
+}
+
 #[derive(Clone)]
 struct UpdateReview {
     installation: EmulatorInstallation,
@@ -59,7 +98,6 @@ const ROLLBACK_CONFIRMATION_PREFIX: &str = "ROLL BACK ";
 
 impl EmulatorInventoryPageState {
     pub(crate) fn refresh(&mut self) {
-        let inventory = emulator_inventory::discover_installed_emulators();
         let remembered = match discovery_roots() {
             Ok(roots) => roots,
             Err(e) => {
@@ -67,19 +105,47 @@ impl EmulatorInventoryPageState {
                 return;
             }
         };
-        self.refresh_with_inventory(inventory, remembered);
+        // The search of the usual places runs on the worker with the read of
+        // the records; until it answers the last known list stays.
+        self.blue.search_may_probe = true;
+        self.review_journal = None;
+        self.error = None;
+        self.start_records_read(InventorySource::Discover, remembered);
+        #[cfg(test)]
+        self.wait_for_records();
     }
 
     /// Reads the records and works out what the page draws from them, on a
     /// worker (it hashes whole programs). Each read has a number; an older
     /// answer never replaces a newer one. Until the answer is in the page says
     /// "Checking earlier updates…" and offers neither Undo nor Recover.
-    fn start_records_read(&mut self, inventory: EmulatorInventory, roots: Vec<std::path::PathBuf>) {
+    fn start_records_read(&mut self, source: InventorySource, roots: Vec<std::path::PathBuf>) {
+        // Starting a read drops the one still running, and with it a search
+        // whose list has not arrived: this one searches as well.
+        self.blue.last_roots.clone_from(&roots);
+        let (source, search_out) =
+            source_for(source, self.blue.search_out, self.blue.search_may_probe);
+        self.blue.search_out = search_out;
         self.blue.records_seq += 1;
         self.blue.records_failed = false;
         let number = self.blue.records_seq;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let (inventory, discovered) = match source {
+                InventorySource::Given(inventory) => (inventory, None),
+                InventorySource::Discover => {
+                    let found = emulator_inventory::discover_installed_emulators();
+                    (found.clone(), Some(found))
+                }
+                InventorySource::SearchReadOnly => {
+                    let found = emulator_inventory::discover_installed_emulators_read_only();
+                    (found.clone(), Some(found))
+                }
+                InventorySource::ReadOnly => (
+                    emulator_inventory::discover_installed_emulators_read_only(),
+                    None,
+                ),
+            };
             let folders = record_folders(&inventory, &roots);
             let (records, assessment, silent) = read_folders(
                 folders,
@@ -91,6 +157,7 @@ impl EmulatorInventoryPageState {
                 records,
                 assessment,
                 silent,
+                inventory: discovered,
             });
         });
         self.blue.records_job = Some(rx);
@@ -109,6 +176,22 @@ impl EmulatorInventoryPageState {
                     self.attention = read.assessment.attention;
                     self.records = read.records;
                     self.blue.silent_folders = read.silent;
+                    // A search that found the installed emulators replaces
+                    // the last known list, only when it is the newest.
+                    if let Some(found) = read.inventory {
+                        self.inventory = Some(found);
+                        self.blue.search_out = false;
+                    } else if self.blue.search_out {
+                        // A read that carried only the known list answered
+                        // while a search was owed: the search starts now.
+                        let source = if self.blue.search_may_probe {
+                            InventorySource::Discover
+                        } else {
+                            InventorySource::SearchReadOnly
+                        };
+                        let roots = self.blue.last_roots.clone();
+                        self.start_records_read(source, roots);
+                    }
                     // The Undo review of an update just finished is taken
                     // from the answer that now includes it.
                     if let Some(target) = self.blue.undo_review_wanted.take() {
@@ -146,21 +229,23 @@ impl EmulatorInventoryPageState {
         }
     }
 
-    fn refresh_with_inventory(
-        &mut self,
-        inventory: EmulatorInventory,
-        roots: Vec<std::path::PathBuf>,
-    ) {
-        // Undo is selected explicitly for an installation, never globally by
-        // whichever random transaction filename happens to sort last. Cleared
-        // BEFORE the read: its answer may bring the review of an update just
-        // finished (`undo_review_wanted`), which must not be wiped after it.
+    /// Reads the records again beside the list already known. The list is
+    /// never replaced and never invented: without one the page keeps saying
+    /// it is looking. `probe`: whether a search still owed may run programs
+    /// to read versions (not on bytes just recovered).
+    fn reread_records(&mut self, roots: Vec<std::path::PathBuf>, probe: bool) {
+        if !probe {
+            self.blue.search_may_probe = false;
+        }
+        let source = match self.inventory.clone() {
+            Some(list) => InventorySource::Given(list),
+            None => InventorySource::ReadOnly,
+        };
         self.review_journal = None;
         self.error = None;
-        self.start_records_read(inventory.clone(), roots);
+        self.start_records_read(source, roots);
         #[cfg(test)]
         self.wait_for_records();
-        self.inventory = Some(inventory);
     }
 
     /// Fresh evidence: EmuWiz's own launch tracking AND a process scan for the
@@ -291,8 +376,7 @@ impl EmulatorInventoryPageState {
         roots.push(root.to_path_buf());
         roots.sort();
         roots.dedup();
-        let inventory = self.inventory.clone().unwrap_or_default();
-        self.refresh_with_inventory(inventory, roots);
+        self.reread_records(roots, true);
         self.review = None;
         self.review_journal = None;
         self.confirmation.clear();
@@ -605,19 +689,17 @@ impl EmulatorInventoryPageState {
                 ));
                 // Refresh only saved evidence here; discovery must not execute
                 // version probes on bytes that were just recovered.
-                if let Some(inventory) = self.inventory.clone() {
-                    let roots = self
-                        .records
-                        .iter()
-                        .filter_map(|e| {
-                            e.path
-                                .parent()
-                                .and_then(std::path::Path::parent)
-                                .map(std::path::Path::to_path_buf)
-                        })
-                        .collect();
-                    self.refresh_with_inventory(inventory, roots);
-                }
+                let roots = self
+                    .records
+                    .iter()
+                    .filter_map(|e| {
+                        e.path
+                            .parent()
+                            .and_then(std::path::Path::parent)
+                            .map(std::path::Path::to_path_buf)
+                    })
+                    .collect();
+                self.reread_records(roots, false);
             }
             Err(e) => self.error = Some(update_error_message(&e)),
         }

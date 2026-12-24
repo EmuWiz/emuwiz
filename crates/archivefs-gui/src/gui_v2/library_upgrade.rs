@@ -230,7 +230,7 @@ mod tests {
             .unwrap()
             .execute_batch(
                 "DROP INDEX archives_absolute_path; \
-                 DELETE FROM schema_migrations WHERE version=32; PRAGMA user_version=31;",
+                 DROP INDEX archives_title_order; DELETE FROM schema_migrations WHERE version=33; DELETE FROM schema_migrations WHERE version=32; PRAGMA user_version=31;",
             )
             .unwrap();
         path
@@ -333,7 +333,7 @@ mod tests {
 
         click(&context, &mut app, "Upgrade now");
         finish(&context, &mut app);
-        assert_eq!(version(&path), Some(32));
+        assert_eq!(version(&path), Some(33));
         assert!(app.library_reload_wanted);
     }
 
@@ -403,7 +403,7 @@ mod tests {
             .unwrap()
             .execute_batch(
                 "DROP INDEX archives_absolute_path; \
-                 DELETE FROM schema_migrations WHERE version=32; PRAGMA user_version=31;",
+                 DROP INDEX archives_title_order; DELETE FROM schema_migrations WHERE version=33; DELETE FROM schema_migrations WHERE version=32; PRAGMA user_version=31;",
             )
             .unwrap();
 

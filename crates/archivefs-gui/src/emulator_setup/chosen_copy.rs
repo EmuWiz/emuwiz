@@ -126,8 +126,21 @@ pub(crate) fn chosen_copy_named(choice_id: &str) -> Option<String> {
 /// Reads the real installations, so it is never called from a test.
 #[must_use]
 pub(crate) fn other_copies(choice_id: &str) -> Vec<PathBuf> {
+    other_copies_for(
+        choice_id,
+        archivefs_core::emulator_install_choice::get(choice_id),
+    )
+}
+
+/// [`other_copies`] for a choice already taken from memory (a worker is
+/// handed it).
+#[must_use]
+pub(crate) fn other_copies_for(
+    choice_id: &str,
+    choice: Option<archivefs_core::emulator_install_choice::Choice>,
+) -> Vec<PathBuf> {
     use archivefs_core::emulator_install_choice::{self as choices, Choice};
-    let mut found = match choices::get(choice_id) {
+    let mut found = match choice {
         None => return Vec::new(),
         Some(Choice::Flatpak { .. }) => choices::other_programs(choice_id),
         Some(Choice::Path { path }) => {
@@ -243,10 +256,70 @@ pub(crate) fn gone_with_other_copy(
     )
 }
 
+/// The question text when more than one xemu is there and none is chosen.
+pub(crate) const XEMU_ASK_START: &str = "there is more than one xemu here";
+const ONCE_PROGRAM_AT: &str = " You can play once with the xemu at ";
+const ONCE_FLATPAK: &str = " You can play once with the xemu Flatpak.";
+const ONCE_SEVERAL: &str =
+    " More than one other xemu was found; open Emulator Setup to choose which one.";
+
+/// What the card says about playing once with another xemu: the one other
+/// that can start, with its drive named when it differs, or where to go when
+/// there are several. Empty when there is none.
+#[must_use]
+pub(crate) fn xemu_once_sentence(
+    others: &[archivefs_core::patch_manager::XemuOnce],
+    chosen_flatpak: bool,
+) -> String {
+    use archivefs_core::patch_manager::XemuOnce;
+    match others {
+        [] => String::new(),
+        [XemuOnce::Program(path)] => format!(
+            "{ONCE_PROGRAM_AT}{}.{}",
+            path.display(),
+            if chosen_flatpak {
+                " It uses xemu's own drive and saves, not the Flatpak's."
+            } else {
+                ""
+            }
+        ),
+        [XemuOnce::Flatpak] => format!("{ONCE_FLATPAK} It uses the Flatpak's own drive and saves."),
+        _ => ONCE_SEVERAL.to_owned(),
+    }
+}
+
+/// The one-time xemu a refusal's text offers, and the button's label.
+#[must_use]
+pub(crate) fn xemu_once_from(
+    detail: &str,
+) -> Option<(archivefs_core::patch_manager::XemuOnce, String)> {
+    use archivefs_core::patch_manager::XemuOnce;
+    if let Some((_, rest)) = detail.split_once(ONCE_PROGRAM_AT) {
+        let path = rest.split(". It uses ").next().unwrap_or(rest);
+        let path = path.strip_suffix('.').unwrap_or(path);
+        let note = if rest.contains("not the Flatpak's") {
+            " (its own drive and saves, not the Flatpak's)"
+        } else {
+            ""
+        };
+        return Some((
+            XemuOnce::Program(PathBuf::from(path)),
+            format!("Play once using xemu at {path}{note}"),
+        ));
+    }
+    detail.contains(ONCE_FLATPAK).then(|| {
+        (
+            XemuOnce::Flatpak,
+            "Play once using the xemu Flatpak (its own drive and saves)".to_owned(),
+        )
+    })
+}
+
 /// Whether a blocker's text is one of these refusals.
 #[must_use]
 pub(crate) fn is_refusal(detail: &str) -> bool {
-    (detail.starts_with(GONE_START) && detail.contains(" you chose "))
+    detail.starts_with(XEMU_ASK_START)
+        || (detail.starts_with(GONE_START) && detail.contains(" you chose "))
         || flatpak_not_startable(detail).is_some()
 }
 
@@ -273,7 +346,16 @@ fn refusal_entry(detail: &str) -> Option<&'static Choosable> {
 pub(crate) fn offered_copy(detail: &str) -> Option<(&'static str, PathBuf)> {
     let entry = refusal_entry(detail)?;
     let (_, other) = detail.rsplit_once(OTHER_COPY_AT)?;
-    let other = other.strip_suffix('.').unwrap_or(other);
+    // The path ends where the "Play once" words begin (they follow it).
+    let other = [ONCE_PROGRAM_AT, ONCE_FLATPAK, ONCE_SEVERAL]
+        .iter()
+        .filter_map(|marker| other.find(marker))
+        .min()
+        .map_or(other, |end| &other[..end]);
+    let other = other
+        .trim_end()
+        .strip_suffix('.')
+        .unwrap_or(other.trim_end());
     (!other.is_empty()).then(|| (entry.choice_id, PathBuf::from(other)))
 }
 
@@ -585,6 +667,134 @@ pub(crate) fn unusable<Others: IntoIterator<Item = PathBuf>>(
                 display_name: entry.display_name,
                 problem: Some(problem),
                 chosen,
+            })
+        })
+        .collect()
+}
+
+/// What the window is told about the copy chosen for `choice_id` without
+/// reading the disk: the facts a worker found ([`super::program_facts`]), or
+/// `Checking` while it looks. The disk is read on the worker only.
+pub(crate) fn copies_known(choice_id: &str, platform: &str) -> super::program_facts::Facts {
+    use super::program_facts::{FactKind, ProgramFacts, Subject, facts, shared};
+    use archivefs_core::emulator_install_choice as choices;
+    let id = choice_id.to_owned();
+    // Tests keep their choices per thread while the store is shared by the
+    // whole process, so a test's facts are its own thread's.
+    #[cfg(test)]
+    let extra = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::thread::current().id().hash(&mut hasher);
+        hasher.finish() | 1
+    };
+    #[cfg(not(test))]
+    let extra = 0_u64;
+    let ask = || {
+        // The subject (which carries the choices' generation) is built BEFORE
+        // the choices are read, on the asking thread, and the worker only
+        // looks at the disk. A choice saved in between then lands under the
+        // old key (harmless); read first, the old choice would be kept under
+        // the new generation and the wrong copy judged until the next change.
+        let subject = Subject::now(FactKind::Copies, choice_id, platform, 0, extra);
+        let choice = choices::get(choice_id);
+        let unreadable = choices::choices_unreadable();
+        let id = id.clone();
+        facts(shared(), &subject, move || ProgramFacts::Copies {
+            chosen: choice.as_ref().and_then(|c| c.path().map(PathBuf::from)),
+            problem: choices::chosen_copy_problem_for(&id, unreadable, choice.clone()),
+            others: other_copies_for(&id, choice),
+        })
+    };
+    settle(ask(), ask)
+}
+
+/// A test waits (at most 5 s) for the worker's answer; the window never
+/// does. A test of the first moment (nothing known yet) asks it not to.
+#[cfg(test)]
+fn settle(
+    mut answer: super::program_facts::Facts,
+    ask: impl Fn() -> super::program_facts::Facts,
+) -> super::program_facts::Facts {
+    if FIRST_MOMENT.get() {
+        return answer;
+    }
+    let started = std::time::Instant::now();
+    while answer == super::program_facts::Facts::Checking
+        && started.elapsed() < std::time::Duration::from_secs(5)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        answer = ask();
+    }
+    answer
+}
+
+#[cfg(not(test))]
+fn settle(
+    answer: super::program_facts::Facts,
+    _ask: impl Fn() -> super::program_facts::Facts,
+) -> super::program_facts::Facts {
+    answer
+}
+
+// Test switch, on this thread only: do not wait for the worker, so the first
+// moment (nothing known yet) can be looked at.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FIRST_MOMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Why a copy's facts are not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wait {
+    Checking,
+    NotAnswering,
+    BrokeOff,
+}
+
+/// The entries for emulators whose chosen copy has not been looked at yet:
+/// "still checking", which holds Play exactly where an unusable copy would,
+/// so nothing starts on a guess. `ids` are the choice ids still being looked
+/// at; one that already has a usable settings folder is left out.
+#[must_use]
+pub(crate) fn still_checking(
+    profiles: &[StandaloneProfileInput],
+    ids: &[(String, Wait)],
+    chosen: impl Fn(&str) -> Option<String>,
+) -> Vec<Unusable> {
+    CHOOSABLE
+        .iter()
+        .filter(|entry| ids.iter().any(|(id, _)| id == entry.choice_id))
+        .filter(|entry| {
+            !profiles
+                .iter()
+                .any(|profile| profile.adapter_id == entry.adapter_id && profile.eligible)
+        })
+        .filter_map(|entry| {
+            let chosen = chosen(entry.choice_id)?;
+            let wait = ids
+                .iter()
+                .find(|(id, _)| id == entry.choice_id)
+                .map_or(Wait::Checking, |(_, wait)| *wait);
+            let name = entry.display_name;
+            let sentence = match wait {
+                Wait::Checking => format!(
+                    "EmuWiz is still checking the {name} you chose ({chosen}). Play waits until it has."
+                ),
+                Wait::NotAnswering => format!(
+                    "The drive with the {name} you chose ({chosen}) is not answering. Nothing starts by itself; you can fix it, play once with another emulator, or choose another."
+                ),
+                Wait::BrokeOff => format!(
+                    "EmuWiz could not look at the {name} you chose ({chosen}) just now. Nothing starts by itself; you can look again, play once with another emulator, or choose another."
+                ),
+            };
+            Some(Unusable {
+                adapter_id: entry.adapter_id,
+                sentence,
+                choice_id: entry.choice_id,
+                display_name: entry.display_name,
+                problem: None,
+                chosen: Some(chosen),
             })
         })
         .collect()
@@ -950,6 +1160,27 @@ mod tests {
         assert_eq!(chosen_not_used_in_setup("mGBA", &native, on_path), None);
         assert_eq!(chosen_not_used_in_setup("PCSX2", &appimage, on_path), None);
         assert_eq!(chosen_not_used_in_setup("Mesen", &appimage, on_path), None);
+    }
+
+    #[test]
+    fn a_copy_not_yet_looked_at_holds_play_and_says_it_is_still_checking() {
+        let ids = vec![("Cemu".to_owned(), Wait::Checking)];
+        let chosen = |_: &str| Some("/apps/Cemu.AppImage".to_owned());
+        let held = still_checking(&[input("cemu", false)], &ids, chosen);
+        assert_eq!(held.len(), 1);
+        assert!(held[0].sentence.contains("still checking the Cemu"));
+        assert_eq!(held[0].problem, None);
+        // A usable settings folder of it needs no wait; nothing chosen, none.
+        assert!(still_checking(&[input("cemu", true)], &ids, chosen).is_empty());
+        assert!(still_checking(&[input("cemu", false)], &ids, |_| None).is_empty());
+        let stuck = vec![("Cemu".to_owned(), Wait::NotAnswering)];
+        let said = still_checking(&[input("cemu", false)], &stuck, chosen);
+        assert!(said[0].sentence.contains("is not answering"));
+        assert!(!said[0].sentence.contains("still checking"));
+        let broke = vec![("Cemu".to_owned(), Wait::BrokeOff)];
+        let said = still_checking(&[input("cemu", false)], &broke, chosen);
+        assert!(said[0].sentence.contains("could not look"));
+        assert!(still_checking(&[input("cemu", false)], &[], chosen).is_empty());
     }
 
     fn input(adapter_id: &'static str, eligible: bool) -> StandaloneProfileInput {
@@ -2923,5 +3154,35 @@ mod tests {
         // No choice: nothing is explained.
         let unchosen = unusable(&[folder(false)], |_| None, |_| None, |_| None);
         assert!(unchosen.is_empty(), "{unchosen:?}");
+    }
+
+    /// Reviewer A point 4: the card's words name the one other xemu that can
+    /// play once, and its drive when it differs; several send to Emulator
+    /// Setup; the button parses back exactly what the words said.
+    #[test]
+    fn the_play_once_words_round_trip_and_name_the_other_drive() {
+        use archivefs_core::patch_manager::XemuOnce;
+        let program = XemuOnce::Program("/home/p/Applications/xemu-kvm".into());
+        let said = xemu_once_sentence(std::slice::from_ref(&program), true);
+        let (once, label) =
+            xemu_once_from(&format!("The copy of xemu you chose can't be found.{said}"))
+                .expect("offered");
+        assert_eq!(once, program);
+        assert!(label.contains("/home/p/Applications/xemu-kvm"), "{label}");
+        assert!(label.contains("not the Flatpak's"), "{label}");
+        // Both native: the same settings folder, nothing to say about a drive.
+        let same = xemu_once_sentence(std::slice::from_ref(&program), false);
+        let (_, label) = xemu_once_from(&same).unwrap();
+        assert!(!label.contains("drive"), "{label}");
+        // The Flatpak: its own drive and saves, named.
+        let flatpak = xemu_once_sentence(&[XemuOnce::Flatpak], false);
+        let (once, label) = xemu_once_from(&flatpak).unwrap();
+        assert_eq!(once, XemuOnce::Flatpak);
+        assert!(label.contains("own drive and saves"), "{label}");
+        // Several, or none: no button, and the words say where to go.
+        assert!(
+            xemu_once_from(&xemu_once_sentence(&[XemuOnce::Flatpak, program], false)).is_none()
+        );
+        assert!(xemu_once_sentence(&[], false).is_empty());
     }
 }

@@ -84,8 +84,11 @@ fn restart_discovery_retains_records_when_inventory_has_no_executable() {
     gui_interrupted_missing_target(&mut j);
     let roots = remembered_installation_roots().unwrap();
     assert!(roots.contains(&root.path().to_path_buf()));
-    let mut page = EmulatorInventoryPageState::default();
-    page.refresh_with_inventory(EmulatorInventory::default(), vec![root.path().into()]);
+    let mut page = EmulatorInventoryPageState {
+        inventory: Some(EmulatorInventory::default()),
+        ..Default::default()
+    };
+    page.reread_records(vec![root.path().into()], true);
     assert_eq!(page.records.len(), 1);
     assert!(page.records[0].needs_attention());
     assert!(page.review_journal.is_none());
@@ -128,14 +131,14 @@ fn restart_undo_is_explicit_and_associated_with_the_correct_installation() {
     let second = tempfile::tempdir().unwrap();
     let (i1, _, j1) = gui_fixture_update(first.path());
     let (i2, _, j2) = gui_fixture_update(second.path());
-    let mut page = EmulatorInventoryPageState::default();
-    page.refresh_with_inventory(
-        EmulatorInventory {
+    let mut page = EmulatorInventoryPageState {
+        inventory: Some(EmulatorInventory {
             installations: vec![i1.clone(), i2.clone()],
             ..Default::default()
-        },
-        vec![],
-    );
+        }),
+        ..Default::default()
+    };
+    page.reread_records(vec![], true);
     assert!(page.review_journal.is_none());
     page.records.reverse();
     page.rollback_confirmation = "ROLL BACK CEMU".into();
@@ -152,8 +155,11 @@ fn restart_recovery_restores_verified_original_and_refreshes_saved_state() {
     let root = tempfile::tempdir().unwrap();
     let (_, _, mut j) = gui_fixture_update(root.path());
     gui_interrupted_missing_target(&mut j);
-    let mut page = EmulatorInventoryPageState::default();
-    page.refresh_with_inventory(EmulatorInventory::default(), vec![root.path().into()]);
+    let mut page = EmulatorInventoryPageState {
+        inventory: Some(EmulatorInventory::default()),
+        ..Default::default()
+    };
+    page.reread_records(vec![root.path().into()], true);
     page.recover_record_with(&j.record_path().unwrap(), || QuiescenceEvidence::Stopped);
     assert!(page.error.is_none());
     assert!(
@@ -171,8 +177,11 @@ fn restart_recovery_refusal_clears_old_success_and_preserves_external_executable
     let (_, _, mut j) = gui_fixture_update(root.path());
     gui_interrupted_missing_target(&mut j);
     std::fs::write(&j.target_path, b"external executable").unwrap();
-    let mut page = EmulatorInventoryPageState::default();
-    page.refresh_with_inventory(EmulatorInventory::default(), vec![root.path().into()]);
+    let mut page = EmulatorInventoryPageState {
+        inventory: Some(EmulatorInventory::default()),
+        ..Default::default()
+    };
+    page.reread_records(vec![root.path().into()], true);
     page.feedback = Some("old successful restoration".into());
     page.recover_record_with(&j.record_path().unwrap(), || QuiescenceEvidence::Stopped);
     assert!(page.feedback.is_none());
@@ -197,8 +206,11 @@ fn terminal_disk_conflict_is_visible_after_restart_and_not_offered_as_undo() {
     let root = tempfile::tempdir().unwrap();
     let (_, _, j) = gui_fixture_update(root.path());
     std::fs::write(&j.target_path, b"user custom build").unwrap();
-    let mut page = EmulatorInventoryPageState::default();
-    page.refresh_with_inventory(EmulatorInventory::default(), vec![root.path().into()]);
+    let mut page = EmulatorInventoryPageState {
+        inventory: Some(EmulatorInventory::default()),
+        ..Default::default()
+    };
+    page.reread_records(vec![root.path().into()], true);
     assert!(page.records[0].needs_attention());
     assert!(actionable_undo(&page.records, &j.target_path).is_none());
 }
@@ -229,12 +241,15 @@ fn rendered(page: &mut EmulatorInventoryPageState) -> String {
 fn undo_that_stops_after_the_executable_moved_requires_recovery_and_drops_the_stale_offer() {
     let root = tempfile::tempdir().unwrap();
     let (install, _, journal) = gui_fixture_update(root.path());
-    let mut page = EmulatorInventoryPageState::default();
     let inventory = EmulatorInventory {
         installations: vec![install.clone()],
         ..Default::default()
     };
-    page.refresh_with_inventory(inventory.clone(), vec![]);
+    let mut page = EmulatorInventoryPageState {
+        inventory: Some(inventory.clone()),
+        ..Default::default()
+    };
+    page.reread_records(vec![], true);
     page.review_undo_for(&install.executable_path);
     assert_eq!(page.review_journal.as_ref(), Some(&journal));
     page.rollback_confirmation = "ROLL BACK CEMU".into();
@@ -269,8 +284,11 @@ fn undo_that_stops_after_the_executable_moved_requires_recovery_and_drops_the_st
     // Restart (a fresh page) shows the same obligation; recovery completes once
     // and a repeat is a harmless no-op.
     let record = journal.record_path().unwrap();
-    let mut restarted = EmulatorInventoryPageState::default();
-    restarted.refresh_with_inventory(inventory, vec![root.path().into()]);
+    let mut restarted = EmulatorInventoryPageState {
+        inventory: Some(inventory),
+        ..Default::default()
+    };
+    restarted.reread_records(vec![root.path().into()], true);
     assert!(restarted.records[0].needs_attention());
     restarted.recover_record_with(&record, || QuiescenceEvidence::Stopped);
     assert!(restarted.error.is_none(), "{:?}", restarted.error);
@@ -305,14 +323,14 @@ fn legacy_records_show_no_undo_control_and_say_why() {
         serde_json::to_vec(&old).unwrap(),
     )
     .unwrap();
-    let mut page = EmulatorInventoryPageState::default();
-    page.refresh_with_inventory(
-        EmulatorInventory {
+    let mut page = EmulatorInventoryPageState {
+        inventory: Some(EmulatorInventory {
             installations: vec![install.clone()],
             ..Default::default()
-        },
-        vec![],
-    );
+        }),
+        ..Default::default()
+    };
+    page.reread_records(vec![], true);
     assert!(actionable_undo(&page.records, &install.executable_path).is_none());
     page.review_undo_for(&install.executable_path);
     assert!(page.review_journal.is_none());
@@ -368,7 +386,10 @@ fn the_records_are_read_on_a_worker_not_by_the_drawing_thread() {
     let root = tempfile::tempdir().unwrap();
     let mut page = EmulatorInventoryPageState::default();
     // Production path: the read is started, and nothing is read yet.
-    page.start_records_read(EmulatorInventory::default(), vec![root.path().into()]);
+    page.start_records_read(
+        InventorySource::Given(EmulatorInventory::default()),
+        vec![root.path().into()],
+    );
     assert!(page.records_checking());
     assert!(page.records.is_empty() && page.undo_targets.is_empty());
     // Undo and Recover are not offered while it runs, and the answer is
@@ -386,6 +407,7 @@ fn the_records_are_read_on_a_worker_not_by_the_drawing_thread() {
             ..Default::default()
         },
         silent: Vec::new(),
+        inventory: None,
     })
     .unwrap();
     page.blue.records_job = Some(rx);

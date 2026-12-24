@@ -60,6 +60,23 @@ impl Choice {
 
 static CACHE: Mutex<Option<BTreeMap<String, Choice>>> = Mutex::new(None);
 
+/// Raised on every change to what the saved choices say (a choice saved,
+/// forgotten, started afresh, or first read). A page that remembers an
+/// answer worked out from a choice keys it on this number, so it never
+/// reads the choices file or the chosen program to learn that the choice
+/// changed.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The number of the saved choices as they stand now; see [`GENERATION`].
+#[must_use]
+pub fn generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn choices_changed() {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[must_use]
 /// The saved choices, or an empty map when there are none or the file cannot
 /// be read. Prefer [`load_checked`], which tells the two apart.
@@ -156,6 +173,7 @@ pub fn start_fresh_choices() -> Result<(), String> {
     *UNREADABLE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    choices_changed();
     Ok(())
 }
 
@@ -217,6 +235,7 @@ fn key(emulator_id: &str) -> String {
 }
 
 fn load_saved() -> BTreeMap<String, Choice> {
+    choices_changed();
     // A settings folder that cannot be found is not "nothing chosen": the
     // player may have chosen a copy, so it is treated as unreadable (with
     // no copy kept) and Play guesses nothing.
@@ -622,6 +641,27 @@ fn ignoring_choices() -> bool {
     IGNORE_CHOICES.with(std::cell::Cell::get)
 }
 
+/// [`get`], but nothing inside [`without_choice`]: the choice in force for
+/// the decision being made now.
+#[must_use]
+pub fn get_in_force(emulator_id: &str) -> Option<Choice> {
+    if ignoring_choices() {
+        None
+    } else {
+        get(emulator_id)
+    }
+}
+
+/// [`choices_unreadable`], but nothing inside [`without_choice`].
+#[must_use]
+pub fn choices_unreadable_in_force() -> Option<PathBuf> {
+    if ignoring_choices() {
+        None
+    } else {
+        choices_unreadable()
+    }
+}
+
 /// Runs `work` with every finder on this thread reporting all the
 /// installations it finds, whatever the player chose. Emulator Setup checks
 /// each copy this way, so a copy that is not the chosen one can still be
@@ -687,26 +727,44 @@ pub enum ChosenCopyProblem {
     FlatpakNotStartable,
 }
 
+/// Why a program the player set (a saved choice, or an older program setting)
+/// leaves Play nothing to start: gone, on an unplugged drive, or there but
+/// not startable yet.
+#[must_use]
+pub fn program_problem(path: &Path) -> ChosenCopyProblem {
+    if path.is_file() {
+        return ChosenCopyProblem::NotReady;
+    }
+    match path.parent() {
+        Some(folder) if !folder.is_dir() => ChosenCopyProblem::PlaceUnavailable {
+            folder: folder.to_path_buf(),
+        },
+        _ => ChosenCopyProblem::Gone,
+    }
+}
+
 /// Why `emulator_id`'s saved choice leaves Play nothing to start. Call it
 /// only when no settings folder of that emulator can be started. `None`
 /// when nothing is chosen.
 #[must_use]
 pub fn chosen_copy_problem(emulator_id: &str) -> Option<ChosenCopyProblem> {
-    if let Some(kept_copy) = choices_unreadable() {
+    chosen_copy_problem_for(emulator_id, choices_unreadable(), get(emulator_id))
+}
+
+/// [`chosen_copy_problem`] for a choice and an "unreadable" answer the caller
+/// already took from memory: a worker that looks at the disk is handed them
+/// rather than asking again (a test's choices belong to its own thread).
+#[must_use]
+pub fn chosen_copy_problem_for(
+    emulator_id: &str,
+    unreadable: Option<PathBuf>,
+    choice: Option<Choice>,
+) -> Option<ChosenCopyProblem> {
+    if let Some(kept_copy) = unreadable {
         return Some(ChosenCopyProblem::ChoicesUnreadable { kept_copy });
     }
-    match get(emulator_id)? {
-        Choice::Path { path } => {
-            if path.is_file() {
-                return Some(ChosenCopyProblem::NotReady);
-            }
-            match path.parent() {
-                Some(folder) if !folder.is_dir() => Some(ChosenCopyProblem::PlaceUnavailable {
-                    folder: folder.to_path_buf(),
-                }),
-                _ => Some(ChosenCopyProblem::Gone),
-            }
-        }
+    match choice? {
+        Choice::Path { path } => Some(program_problem(&path)),
         Choice::Flatpak { app_id } => {
             let roots = crate::launch::installation_known::KnownInstallRoots::from_environment()?;
             Some(flatpak_problem(emulator_id, &app_id, &roots))
@@ -768,6 +826,7 @@ pub fn set(emulator_id: &str, choice: Option<Choice>) {
         let _ = save_at(&file, &choices);
     }
     *cache = Some(choices);
+    choices_changed();
 }
 
 /// Forgets which copy of `emulator_id` the player chose: removes that one
@@ -795,6 +854,7 @@ pub fn forget(emulator_id: &str) -> Result<(), String> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let choices = forget_at(&file, emulator_id, emulator_id)?;
     *cache = Some(choices);
+    choices_changed();
     Ok(())
 }
 
@@ -882,6 +942,7 @@ thread_local! {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn set_unreadable_for_test(kept_copy: Option<PathBuf>) {
+    choices_changed();
     TEST_UNREADABLE.with(|kept| *kept.borrow_mut() = kept_copy);
 }
 
@@ -889,6 +950,7 @@ pub fn set_unreadable_for_test(kept_copy: Option<PathBuf>) {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn set_in_memory_for_test(emulator_id: &str, choice: Option<Choice>) {
+    choices_changed();
     TEST_CHOICES.with(|choices| {
         let mut choices = choices.borrow_mut();
         let choices = choices.get_or_insert_with(BTreeMap::new);
