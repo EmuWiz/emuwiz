@@ -1649,6 +1649,7 @@ impl App {
         );
         let cancel = self.job_cancel_flag(id);
         self.load_job = Some(id);
+        self.saves_states.library_load_started = Some(std::time::Instant::now());
         self.scan_job = scan.then_some(id);
         if scan && let Some(workflows) = &mut self.native_workflows {
             // Close the one-frame window before the next per-frame sync.
@@ -2024,11 +2025,32 @@ impl App {
         (self.loaded && !self.library.still_loading()) || self.library_failure.is_some()
     }
     fn start_saves_inventory(&mut self) {
-        if self.saves_states.loading
-            || !self.library_ready_for_saves()
-            || !self.saves_states.changing.is_empty()
-        {
+        if !self.library_ready_for_saves() {
             return;
+        }
+        if self.start_saves_check() {
+            self.saves_states.before_library = false;
+        }
+    }
+    /// "Look for saves now" while the library is still loading (a drive
+    /// that hangs, a very large library): the saves are listed at once and
+    /// matched to games again as soon as the library is there.
+    fn look_for_saves_before_library(&mut self) {
+        if self.library_ready_for_saves() {
+            self.start_saves_inventory();
+            return;
+        }
+        if self.start_saves_check() {
+            self.saves_states.before_library = true;
+        }
+    }
+    /// Starts a check with the library as it is now; false when none started.
+    fn start_saves_check(&mut self) -> bool {
+        // A PS2 Save Vault or Save Editor write since the last look (R6).
+        self.saves_states
+            .follow_outside_writes(crate::save_writes::status());
+        if self.saves_states.loading || !self.saves_states.changing.is_empty() {
+            return false;
         }
         self.saves_states.generation = self.saves_states.generation.wrapping_add(1);
         let generation = self.saves_states.generation;
@@ -2038,6 +2060,7 @@ impl App {
             false,
         );
         self.saves_states.loading = true;
+        self.saves_states.check_started = Some(std::time::Instant::now());
         self.saves_states.job = Some(id);
         self.saves_states.matched_library = Some(self.library_number);
         // Xbox drives are read again with the saves.
@@ -2072,7 +2095,9 @@ impl App {
             },
         ) {
             self.saves_states.loading = false;
+            return false;
         }
+        true
     }
     /// Any surface that shows artwork calls this. The first request after a
     /// catalogue load builds the index in the background (never on the UI
@@ -3592,16 +3617,17 @@ impl App {
                                     );
                                 }
                                 Payload::PersistentStateInventory {
-                                    inventory,
+                                    mut inventory,
+                                    silent,
                                     cheat_failures,
                                     adoption_offers,
                                     adopted,
                                     state_names,
-                                    name_matches,
+                                    mut name_matches,
                                     suggestions,
                                     content_hints,
-                                    modified,
-                                    card_looks,
+                                    mut modified,
+                                    mut card_looks,
                                     change_epoch,
                                     generation,
                                 } => {
@@ -3611,6 +3637,32 @@ impl App {
                                         self.saves_states.cancel = None;
                                     }
                                     if self.saves_states.accepts_check(generation, change_epoch) {
+                                        // Folders that did not answer keep the
+                                        // saves the list had there (marked).
+                                        saves_states::keep_unanswered_saves(
+                                            &mut inventory,
+                                            &mut modified,
+                                            &mut name_matches,
+                                            self.saves_states.inventory.as_ref().map(|before| {
+                                                (
+                                                    before,
+                                                    &self.saves_states.modified,
+                                                    &self.saves_states.name_matches,
+                                                )
+                                            }),
+                                            &silent,
+                                        );
+                                        // Their cards keep the picture they had: the
+                                        // worker never opened a card on a drive that
+                                        // did not answer.
+                                        for record in &inventory.records {
+                                            if saves_states::not_checked_now(record)
+                                                && let Some(look) =
+                                                    self.saves_states.card_looks.get(&record.path)
+                                            {
+                                                card_looks.insert(record.path.clone(), *look);
+                                            }
+                                        }
                                         // A fresh check replaces the kept one whole.
                                         self.saves_states.fresh_list_shown();
                                         // Kept for the next opening: only a check

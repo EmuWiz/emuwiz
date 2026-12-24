@@ -828,6 +828,9 @@ pub(super) enum Payload {
         /// by the worker: the Save Centre shows dates, and the page thread
         /// never touches a file.
         modified: super::save_centre_rows::Modified,
+        /// Save folders left out because their storage did not answer: the
+        /// saves listed there before are kept, marked as not checked.
+        silent: Vec<std::path::PathBuf>,
         /// The console of each RetroArch memory card, read from its header by
         /// the worker, so its row can show the right card.
         card_looks: super::save_centre_rows::CardLooks,
@@ -2157,11 +2160,25 @@ pub(super) fn execute(
                 );
                 stage_at = now;
             };
-            roots.extend(super::saves_states::configured_roots());
+            // One gate for the whole check: a folder whose storage does not
+            // answer holds up nothing, from the first look on (real window
+            // 2026-12-24: its real path held the check 103 s).
+            let gate = archivefs_core::bounded_paths::PathGate::new();
+            roots.extend(super::saves_states::configured_roots(&gate));
             stage("emulator save folders", roots.len());
             let keys = snes9x_keys.len();
             roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
             stage("EmuWiz Snes9x folders", keys);
+            // A folder on storage that hangs is named and left out; the rest
+            // are read (shared stuck-reader management, one gate per check).
+            let (answering, silent) = super::saves_states::roots_that_answer(
+                roots,
+                &gate,
+                super::saves_states::first_look,
+            );
+            roots = answering;
+            stage("save folders answering", silent.folders.len());
+            stop_if_superseded!();
             let (card_roots, cards_unread) = super::saves_states::memory_card_roots(&roots);
             roots.extend(card_roots);
             stage("memory cards found", roots.len());
@@ -2174,6 +2191,7 @@ pub(super) fn execute(
                 archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
             inventory.keep_cards_as_cards();
             inventory.warnings.extend(cards_unread);
+            inventory.warnings.extend(silent.warnings.iter().cloned());
             stage("saves read", inventory.records.len());
             stop_if_superseded!();
             // States EmuWiz saw written while it ran a game are tied to it.
@@ -2243,6 +2261,7 @@ pub(super) fn execute(
                 card_looks,
                 change_epoch,
                 inventory,
+                silent: silent.folders,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
                 adoption_offers: archivefs_core::sram_provenance::adoption_offers(),
                 adopted: archivefs_core::sram_provenance::adopted_saves(),
