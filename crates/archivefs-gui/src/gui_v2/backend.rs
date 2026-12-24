@@ -817,6 +817,9 @@ pub(super) enum Payload {
         /// by the worker: the Save Centre shows dates, and the page thread
         /// never touches a file.
         modified: super::save_centre_rows::Modified,
+        /// The console of each RetroArch memory card, read from its header by
+        /// the worker, so its row can show the right card.
+        card_looks: super::save_centre_rows::CardLooks,
         change_epoch: u64,
         generation: u64,
     },
@@ -2161,6 +2164,15 @@ pub(super) fn execute(
             stage("modified times", inventory.records.len());
             // Newest first: the save the person played last is at the top.
             super::save_centre_rows::newest_first(&mut inventory.records, &modified);
+            // The console of each RetroArch card, from its header (kept by
+            // file, length and time, so unchanged cards are not opened again).
+            // Stops between cards when a newer check or a save change has
+            // made this one pointless.
+            let card_looks = super::save_centre_rows::card_looks(&inventory.records, &|| {
+                cancel.load(Ordering::Relaxed)
+            });
+            stage("card kinds", card_looks.len());
+            stop_if_superseded!();
             log::info!(
                 "save centre: whole check took {} ms",
                 started.elapsed().as_millis()
@@ -2171,6 +2183,7 @@ pub(super) fn execute(
                 suggestions,
                 content_hints,
                 modified,
+                card_looks,
                 change_epoch,
                 inventory,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
