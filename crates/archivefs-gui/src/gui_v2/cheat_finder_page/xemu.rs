@@ -151,18 +151,58 @@ pub(super) fn installs_from(found: &XemuProfileDiscovery) -> Vec<XemuInstall> {
 }
 
 /// The real look: reads the player's xemu settings (never changes them),
-/// where Play looks for xemu, and marks the copy Play starts.
-fn look_at_disk() -> Looked {
-    let roots = crate::emulator_setup::play_copy::XemuPlayInputs::load()
-        .roots()
-        .ok_or_else(|| {
-            "EmuWiz could not work out where xemu keeps its settings on this computer".to_string()
-        })?;
-    let mut installs = installs_from(&discover_xemu_profiles(&roots));
-    follow_play(
-        &mut installs,
-        archivefs_core::launch::play_installation::xemu_chosen_copy(&roots),
-    )?;
+/// where Play looks for xemu, and marks the copy the start itself would use
+/// for this disc: the same decision (a game's own choice, then the system's,
+/// then the installation choice and the rest), not a second lookup.
+fn look_at_disk(content: &std::path::Path) -> Looked {
+    use archivefs_core::cheat_finder::xemu_session::player::disc_title_id;
+    let inputs = crate::emulator_setup::play_copy::XemuPlayInputs::load();
+    let roots = inputs.roots().ok_or_else(|| {
+        "EmuWiz could not work out where xemu keeps its settings on this computer".to_string()
+    })?;
+    let saved = Some(
+        crate::launch_readiness_page::launch_choice::LaunchChoiceState::load_default().preferences,
+    );
+    let title_id = disc_title_id(content).ok_or_else(|| {
+        "EmuWiz could not confirm which Xbox game this file is, so it cannot tell which xemu \
+         you chose for it"
+            .to_string()
+    })?;
+    look_with(&roots, inputs.remembered.as_deref(), &saved, &title_id)
+}
+
+/// [`look_at_disk`] on given facts: the installations found, with the one the
+/// start itself would use for this game marked. The start and this page ask
+/// the same question (`decide_xemu`, with the game's own choice).
+pub(super) fn look_with(
+    roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+    remembered: Option<&str>,
+    saved: &Option<Result<Vec<archivefs_core::launch::launch_choice::LaunchPreference>, String>>,
+    title_id: &str,
+) -> Looked {
+    use archivefs_core::cheat_finder::xemu_session::player::xemu_choice_from_saved;
+    let own = xemu_choice_from_saved(saved, title_id)?;
+    let decision = archivefs_core::launch::decide_xemu(
+        roots,
+        archivefs_core::launch::XemuDecisionInputs {
+            choice_profile: own.as_deref(),
+            remembered,
+        },
+    );
+    let decided = archivefs_core::launch::roots_for_decided(roots, &decision);
+    let play = match decision {
+        archivefs_core::launch::XemuDecision::Start { profile_id, .. } => Some(
+            discover_xemu_profiles(&decided)
+                .profiles
+                .into_iter()
+                .find(|profile| profile.profile_id == profile_id)
+                .ok_or_else(|| "the xemu Play would start can't be found now".to_string()),
+        ),
+        archivefs_core::launch::XemuDecision::Ask(words) => Some(Err(words)),
+        archivefs_core::launch::XemuDecision::CannotStart { reason, .. } => Some(Err(reason)),
+    };
+    let mut installs = installs_from(&discover_xemu_profiles(&decided));
+    follow_play(&mut installs, play)?;
     Ok((
         installs,
         archivefs_core::xemu_blank_hdd::stored_default().is_some(),
@@ -198,7 +238,8 @@ impl XemuStandalone {
 
     /// The look at the real xemu ([`Self::look`]).
     pub(super) fn look_at_players(content: PathBuf, chosen: Option<PathBuf>) -> Self {
-        Self::look(content, chosen, look_at_disk, || {})
+        let looked_at = content.clone();
+        Self::look(content, chosen, move || look_at_disk(&looked_at), || {})
     }
 
     /// The same page after a new look with `look`: the player's choices
@@ -217,7 +258,8 @@ impl XemuStandalone {
 
     /// [`Self::looked_again`] with the real look at the player's xemu.
     pub(super) fn look_again(self) -> Self {
-        self.looked_again(look_at_disk, || {})
+        let content = self.content.clone();
+        self.looked_again(move || look_at_disk(&content), || {})
     }
 
     pub(super) fn new(content: PathBuf, installs: Vec<XemuInstall>) -> Self {
@@ -324,6 +366,10 @@ impl XemuStandalone {
             blind: false,
             test_display,
             config: self.chosen_config(),
+            program_setting: None,
+            managed: Vec::new(),
+            remembered: None,
+            saved_choices: None,
         }
     }
 }
@@ -375,6 +421,7 @@ mod tests {
             eligible: true,
             blockers: Vec::new(),
             executable_candidates: Vec::new(),
+            once: None,
         };
         let mut flatpak = install("flat", true);
         flatpak.flatpak = true;
@@ -601,6 +648,7 @@ mod tests {
             eligible: true,
             blockers: Vec::new(),
             executable_candidates: Vec::new(),
+            once: None,
         };
         let mut broken = usable.clone();
         broken.profile_id = "p2".into();
@@ -618,5 +666,99 @@ mod tests {
         assert_eq!(installs[1].label, "xemu on this computer");
         assert!(!installs[1].usable);
         assert_eq!(installs[1].why_not, "its settings cannot be used");
+    }
+}
+
+#[cfg(test)]
+mod page_follows_the_decision_tests {
+    use super::*;
+    use archivefs_core::launch::launch_choice::LaunchPreference;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn stand_in(path: &std::path::Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Installation xemu-kvm, "Default for Xbox" the Flatpak: the page marks
+    /// the Flatpak (what the start decides), a game's own choice native
+    /// marks xemu-kvm, and choices that cannot be read or are not loaded are
+    /// errors, never "nothing chosen".
+    #[test]
+    fn the_page_marks_what_the_start_decides() {
+        use archivefs_core::emulator_install_choice::{Choice, set_in_memory_for_test};
+        let _lock = crate::emulator_setup::xemu_test_lock();
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let native = home.join(".local/share/xemu/xemu");
+        let flatpak = home.join(".var/app/app.xemu.xemu/data/xemu/xemu");
+        for folder in [&native, &flatpak] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("xemu.toml"), b"[sys]\n").unwrap();
+        }
+        std::fs::create_dir_all(home.join(".local/share/flatpak/app/app.xemu.xemu")).unwrap();
+        let kvm = home.join("Applications/xemu-kvm");
+        stand_in(&kvm);
+        let launcher = home.join("bin/flatpak");
+        stand_in(&launcher);
+        archivefs_core::patch_manager::set_xemu_flatpak_launcher_for_test(Some(launcher));
+        set_in_memory_for_test("xemu", Some(Choice::Path { path: kvm.clone() }));
+        let roots = archivefs_core::patch_manager::XemuProfileDiscoveryRoots {
+            xdg_config_home: home.join(".config"),
+            xdg_data_home: home.join(".local/share"),
+            home: home.clone(),
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: vec![kvm.clone()],
+            candidate_executables: Vec::new(),
+            once: None,
+            known_version_outputs: Default::default(),
+            appimage_directory: None,
+            path_override: Some(Vec::new()),
+        };
+        let flatpak_id = format!("xemu:{}", flatpak.display());
+        let native_id = format!("xemu:{}", native.display());
+        let played = |saved: &Option<Result<Vec<LaunchPreference>, String>>| {
+            look_with(&roots, None, saved, "4D530002").map(|(installs, _)| {
+                installs
+                    .iter()
+                    .find(|install| install.play)
+                    .map(|install| install.flatpak)
+            })
+        };
+        let system_flatpak =
+            LaunchPreference::system("Xbox", &format!("standalone/xemu/{flatpak_id}"));
+        let own_native =
+            LaunchPreference::game("Xbox", "4D530002", &format!("standalone/xemu/{native_id}"));
+        assert_eq!(
+            played(&Some(Ok(vec![system_flatpak.clone()]))),
+            Ok(Some(true)),
+            "the system's Flatpak, though Emulator Setup says xemu-kvm"
+        );
+        assert_eq!(
+            played(&Some(Ok(vec![system_flatpak, own_native]))),
+            Ok(Some(false)),
+            "the game's own choice above the system's"
+        );
+        assert!(played(&Some(Err("bad".into()))).is_err(), "unreadable");
+        assert!(played(&None).is_err(), "not loaded");
+        // X2: the program chosen in Emulator Setup is gone: no other program
+        // takes its place on the native settings.
+        let gone = home.join("Applications/xemu-gone");
+        set_in_memory_for_test("xemu", Some(Choice::Path { path: gone.clone() }));
+        let mut chosen_gone = roots.clone();
+        chosen_gone.explicit_executables = vec![gone];
+        stand_in(&home.join(".local/bin/xemu"));
+        let natives = Some(Ok(vec![LaunchPreference::system(
+            "Xbox",
+            &format!("standalone/xemu/{native_id}"),
+        )]));
+        assert!(
+            look_with(&chosen_gone, None, &natives, "4D530002").is_err(),
+            "the page asks the question the start asks"
+        );
+        set_in_memory_for_test("xemu", None);
+        archivefs_core::patch_manager::set_xemu_flatpak_launcher_for_test(None);
     }
 }

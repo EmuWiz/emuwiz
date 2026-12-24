@@ -205,9 +205,41 @@ impl App {
         {
             // A session on a test display (acceptance runs): keyboard
             // controls, software rendering, no devices.
-            let options = xemu.start(
+            let mut options = xemu.start(
                 std::env::var_os("EMUWIZ_CHEAT_FINDER_TEST_DISPLAY").is_some_and(|v| v == "1"),
             );
+            // The same xemu decision as Play: older program setting, and
+            // EmuWiz-managed copies as candidates.
+            options.program_setting = self.native_workflows.as_ref().and_then(|workflows| {
+                workflows
+                    .app
+                    .emulator_readiness
+                    .emulator_setup_overrides
+                    .executable(crate::emulator_setup_overrides::OverridableEmulator::Xemu)
+                    .map(std::path::Path::to_path_buf)
+            });
+            options.managed = crate::emulator_setup::managed_appimage_explicit_executables(
+                &archivefs_core::diagnostics::profiles::discover_managed_appimage_installations(),
+                "xemu",
+            );
+            // Not loaded is not "nothing chosen": the start refuses.
+            options.saved_choices = self.native_workflows.as_ref().map(|workflows| {
+                workflows
+                    .app
+                    .emulator_readiness
+                    .launch_choices
+                    .preferences
+                    .clone()
+            });
+            options.remembered = self.native_workflows.as_ref().and_then(|workflows| {
+                workflows
+                    .app
+                    .emulator_readiness
+                    .remembered_emulator_profiles
+                    .iter()
+                    .find(|profile| profile.adapter == "xemu")
+                    .map(|profile| profile.profile_id.clone())
+            });
             let repaint = ctx.clone();
             self.mods.finder_act_standalone(action, move |session| {
                 FinderLane::start_with(

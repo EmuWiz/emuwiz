@@ -24,8 +24,11 @@ pub(crate) struct LaunchChoiceState {
     /// The last save failure, shown until the next successful change.
     pub(crate) save_error: Option<String>,
     path: Option<PathBuf>,
-    /// Whether a RetroArch or Dolphin launch was active when last observed.
-    launch_was_active: bool,
+    /// Whether each launch state (RetroArch, Dolphin, PCSX2, WHDLoad) was
+    /// active when last observed: each has its own edge.
+    states_before: [bool; 4],
+    /// How many standalone starts had been pressed when last observed.
+    starts_seen: u64,
 }
 
 impl Default for LaunchChoiceState {
@@ -35,7 +38,8 @@ impl Default for LaunchChoiceState {
             once: None,
             save_error: None,
             path: None,
-            launch_was_active: false,
+            states_before: [false; 4],
+            starts_seen: 0,
         }
     }
 }
@@ -69,7 +73,8 @@ impl LaunchChoiceState {
             once: None,
             save_error: None,
             path: Some(path),
-            launch_was_active: false,
+            states_before: [false; 4],
+            starts_seen: 0,
         }
     }
 
@@ -84,11 +89,65 @@ impl LaunchChoiceState {
     /// any launch that a choice can apply to (RetroArch or Dolphin) is
     /// starting or running. A one-time choice is used up by the launch that
     /// starts after it was made, from any Play or Launch button.
+    #[cfg(test)]
     pub(crate) fn observe_launches(&mut self, launch_active: bool) {
-        if launch_active && !self.launch_was_active {
+        self.observe_launch_states([launch_active, false, false, false]);
+    }
+
+    /// [`Self::observe_launches`] for the four launch states that have their
+    /// own (RetroArch, Dolphin, PCSX2, WHDLoad), each with its own edge: one
+    /// still running does not hide another that starts.
+    pub(crate) fn observe_launch_states(&mut self, states: [bool; 4]) {
+        // An xemu one-time choice is used up only by a successful xemu start
+        // of its game, never by another emulator's launch.
+        if states
+            .iter()
+            .zip(self.states_before)
+            .any(|(now, before)| *now && !before)
+            && !self.once_is_xemu()
+        {
             self.once = None;
         }
-        self.launch_was_active = launch_active;
+        self.states_before = states;
+    }
+
+    /// Call once per frame with how many standalone starts have been pressed
+    /// so far. A start used the one-time choice made before it: it is used
+    /// up by the press itself, even when the start is then refused or fails
+    /// (never left behind unseen for the next Play).
+    pub(crate) fn observe_starts(&mut self, starts: u64, started_game: Option<&str>) {
+        if starts != self.starts_seen {
+            // A start of ANOTHER game (when its request names the game) does
+            // not use up this game's one-time choice.
+            let other_game = started_game
+                .zip(self.once.as_ref())
+                .is_some_and(|(game, once)| once.game_key != game);
+            if !other_game && !self.once_is_xemu() {
+                self.once = None;
+            }
+            self.starts_seen = starts;
+        }
+    }
+
+    /// Whether the one-time choice in force is an xemu setup.
+    pub(crate) fn once_is_xemu(&self) -> bool {
+        self.once
+            .as_ref()
+            .is_some_and(|once| once.option_id.starts_with("standalone/xemu/"))
+    }
+
+    /// An xemu start of `game` succeeded: it used up that game's one-time xemu
+    /// choice (and nothing else does: refused starts and other launches leave
+    /// it in place).
+    pub(crate) fn xemu_started(&mut self, game: &str, program_id: &str) {
+        let option = format!("standalone/xemu/{program_id}");
+        if self
+            .once
+            .as_ref()
+            .is_some_and(|once| once.game_key == game && once.option_id == option)
+        {
+            self.once = None;
+        }
     }
 
     /// Applies one explicit user action. Saved changes are written atomically
