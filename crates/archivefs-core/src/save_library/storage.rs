@@ -352,8 +352,8 @@ impl Mounts {
     }
 }
 
-/// How long a guard made for one search keeps the mount table it read
-/// ([`Guard::for_one_search`]).
+/// How long the mount table read during [one search](for_one_search) is
+/// used again.
 pub const SEARCH_TABLE_FOR: std::time::Duration = std::time::Duration::from_millis(250);
 
 #[cfg(test)]
@@ -362,67 +362,74 @@ thread_local! {
     pub(crate) static LIVE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// Inside [`for_one_search`] on this thread: the table last read and
+    /// when (`Some(None)` before the first read).
+    static SEARCH_TABLE: std::cell::RefCell<Option<Option<(std::time::Instant, Arc<Mounts>)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs one read-only search of many files (the memory-card search of the
+/// Save Centre read the table ~6,000 times, 10 s on a large library) with
+/// the live guards on this thread reading the mount table again only once
+/// it is older than [`SEARCH_TABLE_FOR`]: a drive mounted or gone during the
+/// search is still noticed within that time, as it is between any look and
+/// the read after it. Never around a save the person acts on: everywhere
+/// else a guard reads the table as it is at that moment.
+pub fn for_one_search<T>(search: impl FnOnce() -> T) -> T {
+    struct Leave(Option<Option<(std::time::Instant, Arc<Mounts>)>>);
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            SEARCH_TABLE.with(|table| *table.borrow_mut() = before);
+        }
+    }
+    let _leave = Leave(SEARCH_TABLE.with(|table| table.borrow_mut().replace(None)));
+    search()
+}
+
+/// The kernel's mount table: as it is now, or within one search as read at
+/// most [`SEARCH_TABLE_FOR`] ago.
+fn live_table() -> Arc<Mounts> {
+    SEARCH_TABLE.with(|table| {
+        let mut table = table.borrow_mut();
+        let Some(recent) = table.as_mut() else {
+            return Arc::new(Mounts::live());
+        };
+        match recent {
+            Some((read, mounts)) if read.elapsed() < SEARCH_TABLE_FOR => mounts.clone(),
+            _ => {
+                let mounts = Arc::new(Mounts::live());
+                *recent = Some((std::time::Instant::now(), mounts.clone()));
+                mounts
+            }
+        }
+    })
+}
+
 /// Decides what may be read without being asked: local storage only. The
-/// mount table is read again for every question, except by a guard made
-/// [for one search](Self::for_one_search).
+/// mount table is read again for every question (within
+/// [`for_one_search`], at most every [`SEARCH_TABLE_FOR`]).
 #[derive(Debug, Clone, Default)]
 pub struct Guard {
     /// A fixed table (tests); otherwise the kernel's, as it is now.
     pub fixed: Option<Mounts>,
-    /// For one search: the table last read and when, used again for
-    /// [`SEARCH_TABLE_FOR`].
-    recent: Option<Arc<std::sync::Mutex<Option<(std::time::Instant, Arc<Mounts>)>>>>,
 }
 
 impl Guard {
-    /// For one read-only search of many files (the memory-card search of
-    /// the Save Centre read the table ~6,000 times, 10 s on a large
-    /// library): the table is read again once it is older than
-    /// [`SEARCH_TABLE_FOR`], so a drive mounted or gone during the search is
-    /// still noticed within that time, as it is between any look and the
-    /// read after it. Never for a save the person acts on: those use a
-    /// [`Guard::default`] and its table as it is at that moment.
-    pub fn for_one_search() -> Self {
-        Self {
-            fixed: None,
-            recent: Some(Arc::default()),
-        }
-    }
-
-    fn table(&self) -> Arc<Mounts> {
-        if let Some(fixed) = &self.fixed {
-            return Arc::new(fixed.clone());
-        }
-        let Some(recent) = &self.recent else {
-            return Arc::new(Mounts::live());
-        };
-        let mut recent = recent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &*recent {
-            Some((read, table)) if read.elapsed() < SEARCH_TABLE_FOR => table.clone(),
-            _ => {
-                let table = Arc::new(Mounts::live());
-                *recent = Some((std::time::Instant::now(), table.clone()));
-                table
-            }
-        }
-    }
-
     pub fn mounts(&self) -> Mounts {
         match &self.fixed {
             Some(mounts) => mounts.clone(),
-            None => (*self.table()).clone(),
+            None => (*live_table()).clone(),
         }
     }
 
     pub fn place(&self, path: &Path) -> Place {
         match &self.fixed {
             Some(mounts) => mounts.place(path),
-            None => self.table().place(path),
+            None => live_table().place(path),
         }
     }
-
     pub fn is_local(&self, path: &Path) -> bool {
         self.place(path).storage == Storage::Local
     }
@@ -529,17 +536,18 @@ mod tests {
             fs::write(&file, b"x").unwrap();
             paths.push(file);
         }
-        let fresh = Guard::default();
-        let search = Guard::for_one_search();
-        for path in &paths {
-            assert_eq!(search.place(path), fresh.place(path), "{}", path.display());
-        }
-        let before = LIVE_READS.with(std::cell::Cell::get);
-        for path in &paths {
-            let _ = search.place(path);
-            let _ = search.mounts();
-        }
-        let reads = LIVE_READS.with(std::cell::Cell::get) - before;
+        let guard = Guard::default();
+        let fresh: Vec<Place> = paths.iter().map(|path| guard.place(path)).collect();
+        let (alike, reads) = for_one_search(|| {
+            let alike: Vec<Place> = paths.iter().map(|path| guard.place(path)).collect();
+            let before = LIVE_READS.with(std::cell::Cell::get);
+            for path in &paths {
+                let _ = guard.place(path);
+                let _ = guard.mounts();
+            }
+            (alike, LIVE_READS.with(std::cell::Cell::get) - before)
+        });
+        assert_eq!(alike, fresh);
         let questions = paths.len() * 2;
         // However slow the machine: far fewer reads than questions.
         assert!(
@@ -548,14 +556,18 @@ mod tests {
         );
         // Older than a quarter second: read again, so a drive that came or
         // went is noticed.
-        std::thread::sleep(SEARCH_TABLE_FOR + std::time::Duration::from_millis(20));
-        let before = LIVE_READS.with(std::cell::Cell::get);
-        let _ = search.place(folder.path());
-        assert_eq!(LIVE_READS.with(std::cell::Cell::get) - before, 1);
-        // A guard for a save the person acts on still reads it every time.
+        let again = for_one_search(|| {
+            let _ = guard.place(folder.path());
+            std::thread::sleep(SEARCH_TABLE_FOR + std::time::Duration::from_millis(20));
+            let before = LIVE_READS.with(std::cell::Cell::get);
+            let _ = guard.place(folder.path());
+            LIVE_READS.with(std::cell::Cell::get) - before
+        });
+        assert_eq!(again, 1);
+        // Outside a search (a save the person acts on): read every time.
         let before = LIVE_READS.with(std::cell::Cell::get);
         for _ in 0..5 {
-            let _ = fresh.place(folder.path());
+            let _ = guard.place(folder.path());
         }
         assert_eq!(LIVE_READS.with(std::cell::Cell::get) - before, 5);
     }

@@ -476,10 +476,11 @@ pub fn find_configured_cards() -> CardSearch {
     part("standard folders", cards.len());
     // One read-only search over many files: the mount table is read again
     // every quarter second, not for every file (10 s -> see the log).
-    let (found, skipped) =
+    let (found, skipped) = crate::save_library::storage::for_one_search(|| {
         crate::save_library::search_cards(&crate::save_library::SearchRoots::live(
-            crate::save_library::storage::Guard::for_one_search(),
-        ));
+            crate::save_library::storage::Guard::default(),
+        ))
+    });
     part("emulator installs searched", found.len());
     cards.extend(found);
     let cards = without_duplicates(cards);
