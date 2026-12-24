@@ -197,6 +197,8 @@ mod tests {
     }
 
     #[test]
+    // `Library` has fields only its own module sets: built, then given findings.
+    #[allow(clippy::field_reassign_with_default)]
     fn a_return_waits_while_a_review_is_open_and_then_reads_the_library() {
         let context = egui::Context::default();
         let mut library = Library::default();
@@ -225,6 +227,8 @@ mod tests {
     }
 
     #[test]
+    // `Library` has fields only its own module sets: built, then given findings.
+    #[allow(clippy::field_reassign_with_default)]
     fn a_reload_that_ends_with_storage_away_again_waits_longer_up_to_five_minutes() {
         let context = egui::Context::default();
         let mut library = Library::default();
