@@ -464,6 +464,41 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
     }
 }
 
+/// What stands under the emulator's name, built here and nowhere else: which
+/// copy it is and who picked it, then the settings folder where the check
+/// names one ("Amiberry:/folder"). Any other profile id is internal and stays
+/// in the technical details.
+fn copy_and_settings(
+    name: &str,
+    profile: &str,
+    saved: Option<&archivefs_core::emulator_install_choice::Choice>,
+    shown: Option<ShownCopy>,
+) -> Option<String> {
+    let Some(settings) = settings_note(profile) else {
+        return copy_in_words(name, profile, saved, shown);
+    };
+    // A folder's name does not say which kind of copy uses it, so without a
+    // comparison nothing is said against a saved choice.
+    let copy = (saved.is_none() || shown.is_some())
+        .then(|| copy_in_words(name, "", saved, shown))
+        .flatten();
+    Some(match copy {
+        Some(copy) => format!("{copy} · {settings}"),
+        None => settings,
+    })
+}
+
+/// The settings folder the emulator would use, where the check names it:
+/// with the emulator in front ("Amiberry:/folder") or by itself.
+fn settings_note(profile: &str) -> Option<String> {
+    let profile = profile.trim();
+    let folder = profile
+        .find(":/")
+        .map(|colon| &profile[colon + 1..])
+        .or_else(|| profile.starts_with('/').then_some(profile))?;
+    Some(format!("Settings folder: {folder}"))
+}
+
 /// Whether the copy the launch check really names (worked out on a worker
 /// from the shared answer, `installation_for_play`) is the player's saved
 /// choice. Absent where it could not be compared.
@@ -587,7 +622,7 @@ fn emulator(sources: Sources<'_>) -> Fact {
         return plain(
             "Emulator",
             emulator.name.clone(),
-            copy_in_words(
+            copy_and_settings(
                 &emulator.name,
                 &emulator.profile,
                 saved_choice_for(&emulator.name, &emulator.profile).as_ref(),

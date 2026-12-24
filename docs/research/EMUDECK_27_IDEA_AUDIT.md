@@ -1,13 +1,13 @@
 # EmuDeck 2.7 ideas: EmuWiz audit and setup portability preview
 
 Audit baseline: `54d0503b8fa2eaa48f3cf5a0ca71fe935a126384`, 29 September 2026.
-Authoritative checkout: `/home/davedap/emuwiz-main-release-fix`. `git fetch origin`
+Authoritative checkout: `/home/user/emuwiz-main-release-fix`. `git fetch origin`
 completed; local `main` equalled `origin/main` and had no tracked changes.
 Existing untracked research files were left alone. Recent main commits concern
 Browse & Play usability and artwork connectivity/layouts.
 
 Implementation branch: `feature/setup-portability-preview`, isolated worktree
-`/home/davedap/emuwiz-setup-portability-preview`, created **after** the audit
+`/home/user/emuwiz-setup-portability-preview`, created **after** the audit
 selected setup portability. No main modification, promotion or push.
 
 ## External inspiration, bounded claims

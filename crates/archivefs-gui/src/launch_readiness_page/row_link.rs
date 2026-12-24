@@ -123,6 +123,18 @@ pub(super) fn draw_again(wait: std::time::Duration) {
     }
 }
 
+/// A look at files has ended: what was built without its answer is built again.
+pub(super) fn answer_arrived() {
+    let window = WINDOW
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(window) = window {
+        crate::emulator_setup::answers::arrived(&window);
+        window.request_repaint();
+    }
+}
+
 /// For drawing: the held answer for `path`, asked for when there is none
 /// or it is old. Never reads the row on this thread.
 pub(crate) fn row_link(path: &Path) -> Option<Arc<RowLink>> {

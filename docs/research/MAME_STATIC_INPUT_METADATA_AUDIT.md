@@ -7,7 +7,7 @@
 > non-normative pseudocode, never a real type in this repository.
 
 **Scope:** EmuWiz, `feature/archivefs-unified-platform`, worktree
-`/home/davedap/emuwiz-main-release-fix`. **Method:** direct reading of this repository's own
+`/home/user/emuwiz-main-release-fix`. **Method:** direct reading of this repository's own
 source (`file:line` citations, tagged **CONCLUSION FROM SOURCE**); direct interrogation of a
 locally installed MAME 0.264 binary (`mame -listxml <shortname>`, read-only, no ROM files
 required or read — `-listxml` emits driver-declared metadata regardless of whether ROMs are
