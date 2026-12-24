@@ -1815,26 +1815,28 @@ fn bulk_rename_holds_the_game_that_would_take_a_name_an_unfinished_undo_needs() 
 #[test]
 fn a_disc_set_with_one_file_on_a_reserved_name_is_held_whole() {
     let mut lib = Lib::new();
-    let cue = lib.game("loose", "Disc.cue", "psx");
-    let bin = lib.game("loose", "Disc.bin", "psx");
+    // Two discs of one list; the list itself is no game of the library.
+    let list = lib.root.join("loose/Quest.m3u");
+    let one = lib.game("loose", "Quest (Disc 1).iso", "psx");
+    let two = lib.game("loose", "Quest (Disc 2).iso", "psx");
     let mut plan = lib.plan(
         OrganisationMode::MoveRealFile,
-        &[(&cue, "Disc.cue"), (&bin, "Disc.bin")],
+        &[(&one, "Quest (Disc 1).iso"), (&two, "Quest (Disc 2).iso")],
     );
     for entry in &mut plan.entries {
-        entry.disc_set = Some(cue.clone());
+        entry.disc_set = Some(list.clone());
         entry.status = OrganisationStatus::Suggested;
         entry.reason = None;
     }
     let wanted = plan
         .entries
         .iter()
-        .find(|entry| entry.source_path == bin)
+        .find(|entry| entry.source_path == two)
         .unwrap()
         .destination_path
         .clone();
-    assert_ne!(wanted, bin);
-    let now = lib.root.join("elsewhere.bin");
+    assert_ne!(wanted, two);
+    let now = lib.root.join("elsewhere.iso");
     unfinished_undo(&lib.journal(), &wanted, &now);
     super::rename_guard::block_reserved_names(&mut plan, &lib.journal()).unwrap();
     assert!(

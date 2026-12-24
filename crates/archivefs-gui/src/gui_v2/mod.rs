@@ -244,6 +244,7 @@ mod source_impact;
 mod sources_providers;
 #[cfg(test)]
 mod stale_inspection_tests;
+mod start_page;
 mod status_words;
 mod storage_recompress;
 mod storage_review;
@@ -1205,6 +1206,37 @@ impl App {
         self.loaded = true;
         self.indices.clear();
         self.refilter();
+        // The remembered cards hand over to the same games here: the shelf
+        // keeps drawing them, in their order, until the filter answers.
+        // Only while the shelf still shows the view the cards were made for.
+        let view = self.browse_play_start_view();
+        if let Some(page) = self
+            .browse_play
+            .start_page
+            .take()
+            .filter(|page| view.as_ref() == Some(&page.view))
+        {
+            // A card the whole library lists under another id (an older
+            // location) is shown as that game; one it does not list is left
+            // out, never the whole shelf.
+            let mut seen = std::collections::HashSet::new();
+            let seeded: Vec<usize> = (page.indices.iter())
+                .filter_map(|&index| {
+                    let id = self.library.resolve(page.library.games[index].archive.id);
+                    self.library.by_id.get(&id).copied()
+                })
+                .filter(|index| seen.insert(*index))
+                .collect();
+            if !seeded.is_empty() {
+                self.browse_play.indices = Arc::new(seeded);
+                self.browse_play.keep_list_until_answer = true;
+                self.browse_play.start_shown = Some(browse_play::StartShown {
+                    total: page.total,
+                    ids: page.ids(),
+                    view: page.view.clone(),
+                });
+            }
+        }
         self.review.verification_guidance.invalidate();
         self.detail_failed = None;
         if let Some(index) = self.artwork.index.take() {
@@ -3495,6 +3527,22 @@ impl App {
                 // dropped), and only while no library is shown: a reload keeps
                 // the rows and verdicts on screen until the whole one is read,
                 // never turning verified games back into "Checking…".
+                Event::StartPage { id, page } => {
+                    // Only for the start the window waits for, and only if
+                    // the shelf opens with the view the cards were for.
+                    let view = start_page::view_of(
+                        &self.filter,
+                        self.one_per_game.view.enabled,
+                        self.collections.scoped().is_some(),
+                    );
+                    if self.load_job == Some(id)
+                        && !self.loaded
+                        && self.first_rows_of.is_none()
+                        && view.as_ref() == Some(&page.view)
+                    {
+                        self.browse_play.start_page = Some(Arc::from(page));
+                    }
+                }
                 Event::FirstRows { id, library } => {
                     if self.load_job == Some(id) && !self.loaded {
                         self.first_rows_arrived(id, library);
@@ -3509,6 +3557,8 @@ impl App {
                     self.saves_states.change_finished(id);
                     let was_load_job = self.load_job == Some(id);
                     if was_load_job {
+                        // Remembered cards never outlive their start.
+                        self.browse_play.start_page = None;
                         self.load_job = None;
                         self.scan_job = None;
                     }
@@ -3592,6 +3642,7 @@ impl App {
                                     suggestions,
                                     content_hints,
                                     modified,
+                                    card_looks,
                                     change_epoch,
                                     generation,
                                 } => {
@@ -3617,6 +3668,7 @@ impl App {
                                         self.saves_states.suggestions = suggestions;
                                         self.saves_states.content_hints = content_hints;
                                         self.saves_states.modified = modified;
+                                        self.saves_states.card_looks = card_looks;
                                         self.saves_states.row_games = self
                                             .saves_states
                                             .inventory
