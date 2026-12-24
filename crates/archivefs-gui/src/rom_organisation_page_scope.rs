@@ -170,7 +170,13 @@ fn device_of(path: &Path) -> std::io::Result<u64> {
         return Ok(device);
     }
     use std::os::unix::fs::MetadataExt;
-    Ok(std::fs::symlink_metadata(path)?.dev())
+    match super::gated_symlink_metadata(path) {
+        Some(found) => Ok(found?.dev()),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "its drive did not answer",
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -192,10 +198,21 @@ fn containing_source<'a>(path: &Path, sources: &'a [(PathBuf, PathBuf)]) -> Opti
         .map(|(_, canonical)| canonical.as_path())
 }
 
+/// `canonicalize` through this thread's storage gate (`None`: the drive did
+/// not answer).
+fn gated_canonicalize(path: &Path) -> Option<std::io::Result<PathBuf>> {
+    use archivefs_core::bounded_paths::{Looked, look};
+    let asked = path.to_path_buf();
+    match look(path, move || std::fs::canonicalize(&asked)) {
+        Looked::Answered(found) => Some(found),
+        Looked::NotAnswering => None,
+    }
+}
+
 fn canonical_sources(sources: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
     sources
         .iter()
-        .filter_map(|source| Some((source.clone(), std::fs::canonicalize(source).ok()?)))
+        .filter_map(|source| Some((source.clone(), gated_canonicalize(source)?.ok()?)))
         .collect()
 }
 
@@ -245,7 +262,11 @@ fn check_listed(
             }
             progress.tick(position as u64);
         }
-        let metadata = match std::fs::symlink_metadata(&game.path) {
+        let Some(looked) = super::gated_symlink_metadata(&game.path) else {
+            found.incomplete.push(super::did_not_answer(&game.path));
+            continue;
+        };
+        let metadata = match looked {
             Ok(metadata) => metadata,
             Err(_) if !strict && game.known_missing => {
                 found.not_on_disk.push(game.path.clone());
@@ -267,10 +288,7 @@ fn check_listed(
         }
         // The parent is canonicalised, never the file: a file that is itself
         // a link is refused above.
-        let parent = game
-            .path
-            .parent()
-            .and_then(|p| std::fs::canonicalize(p).ok());
+        let parent = game.path.parent().and_then(|p| gated_canonicalize(p)?.ok());
         let Some(source) = parent
             .as_deref()
             .and_then(|parent| containing_source(parent, sources))
@@ -314,7 +332,11 @@ fn walk_folders(
     let mut seen = 0_u64;
     let mut roots = Vec::new();
     for folder in folders {
-        let canonical = match std::fs::canonicalize(folder) {
+        let Some(resolved) = gated_canonicalize(folder) else {
+            found.incomplete.push(super::did_not_answer(folder));
+            continue;
+        };
+        let canonical = match resolved {
             Ok(canonical) => canonical,
             Err(error) => {
                 found.incomplete.push(format!(
@@ -353,24 +375,27 @@ fn walk_folders(
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 return None;
             }
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(error) => {
+            let entries = match super::gated_listing(&dir) {
+                super::Listed::Entries(entries) => entries,
+                super::Listed::Failed(error) => {
                     found
                         .incomplete
                         .push(format!("could not read {}: {error}", dir.display()));
                     continue;
                 }
+                super::Listed::NotAnswering => {
+                    found.incomplete.push(super::did_not_answer(&dir));
+                    continue;
+                }
             };
             for entry in entries {
-                let Ok(entry) = entry else {
+                let Some((path, metadata)) = entry else {
                     found
                         .incomplete
                         .push(format!("could not read an entry in {}", dir.display()));
                     continue;
                 };
-                let path = entry.path();
-                let metadata = match std::fs::symlink_metadata(&path) {
+                let metadata = match metadata {
                     Ok(metadata) => metadata,
                     Err(error) => {
                         found
@@ -709,15 +734,31 @@ pub(crate) struct ScopePicker {
 impl ScopePicker {
     /// Adds the typed folder when it is inside a configured source folder.
     pub(crate) fn add_folder(&mut self, configured_sources: &[PathBuf]) {
+        // Pressed on the GUI thread: every look goes through a storage gate,
+        // so a source on a drive that does not answer costs one short wait,
+        // never the whole window.
+        let gate = super::walk_gate();
+        archivefs_core::bounded_paths::with_gate(&gate, || {
+            self.add_folder_gated(configured_sources)
+        });
+    }
+
+    fn add_folder_gated(&mut self, configured_sources: &[PathBuf]) {
         let typed = PathBuf::from(self.folder_draft.trim());
         let sources = canonical_sources(configured_sources);
-        self.folder_error = match std::fs::canonicalize(&typed) {
-            Err(error) => Some(format!("{} could not be opened ({error})", typed.display())),
-            Ok(canonical) if containing_source(&canonical, &sources).is_none() => Some(format!(
-                "{} is not inside one of your configured source folders",
+        self.folder_error = match gated_canonicalize(&typed) {
+            None => Some(format!(
+                "The drive with {} did not answer, so it was not added. Try again once it answers.",
                 typed.display()
             )),
-            Ok(_) => {
+            Some(Err(error)) => Some(format!("{} could not be opened ({error})", typed.display())),
+            Some(Ok(canonical)) if containing_source(&canonical, &sources).is_none() => {
+                Some(format!(
+                    "{} is not inside one of your configured source folders",
+                    typed.display()
+                ))
+            }
+            Some(Ok(_)) => {
                 if !self.folders.contains(&typed) {
                     self.folders.push(typed);
                 }

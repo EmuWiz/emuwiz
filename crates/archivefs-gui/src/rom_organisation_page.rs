@@ -707,18 +707,16 @@ impl RomOrganisationPageState {
         // Each source is looked at through the storage gate first, so one on
         // a drive that does not answer is named and left out instead of
         // holding this walk (and the worker) until that drive answers.
-        let gate = archivefs_core::bounded_paths::current_gate()
-            .unwrap_or_else(|| std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new()));
-        let judged =
-            archivefs_core::bounded_paths::with_gate(&gate, || judge_roots(&self.source_roots));
-        let scan = collect_source_files_reported(&judged.answered, max_files, max_depth);
+        let gate = walk_gate();
+        let (judged, scan) = archivefs_core::bounded_paths::with_gate(&gate, || {
+            let judged = judge_roots(&self.source_roots);
+            let scan = collect_source_files_reported(&judged.answered, max_files, max_depth);
+            (judged, scan)
+        });
         self.sources = scan.files;
         self.source_scan_incomplete = scan.incomplete;
         for root in &judged.silent {
-            self.source_scan_incomplete.push(format!(
-                "the drive with {} did not answer, so it was not read",
-                root.display()
-            ));
+            self.source_scan_incomplete.push(did_not_answer(root));
         }
         self.unavailable_source_roots = judged.unavailable;
         self.silent_source_roots = judged.silent;
@@ -753,6 +751,13 @@ impl RomOrganisationPageState {
 
     pub(crate) fn source_scan_incomplete(&self) -> &[String] {
         &self.source_scan_incomplete
+    }
+
+    /// Marks the candidates as not read yet, so the next Preview walks the
+    /// sources again on its worker. For the GUI thread: it reads nothing (a
+    /// walk here held the window while a drive did not answer).
+    pub(crate) fn mark_sources_not_scanned(&mut self) {
+        self.sources_scanned = false;
     }
 
     /// Re-reads the configured source folders and re-scans them for
@@ -922,10 +927,21 @@ impl RomOrganisationPageState {
             return true;
         };
         // Always listed again: a preview describes the files as they are now.
-        let Some(found) = scope::enumerate_scope(&chosen, &self.source_roots, cancel, progress)
-        else {
+        // Every look of the walk goes through the storage gate: a drive that
+        // stops answering is named and left out, never waited on for ever.
+        let gate = walk_gate();
+        let Some(mut found) = archivefs_core::bounded_paths::with_gate(&gate, || {
+            let judged = judge_roots(&self.source_roots);
+            let mut found = scope::enumerate_scope(&chosen, &judged.answered, cancel, progress)?;
+            found
+                .incomplete
+                .extend(judged.silent.iter().map(|root| did_not_answer(root)));
+            Some(found)
+        }) else {
             return false;
         };
+        found.incomplete.sort();
+        found.incomplete.dedup();
         let database = match default_database_path().and_then(Database::open_read_only) {
             Ok(database) => database,
             Err(_) => {
@@ -2264,6 +2280,65 @@ struct JudgedRoots {
     silent: Vec<PathBuf>,
 }
 
+/// One folder listing, as [`gated_listing`] gives it.
+pub(crate) enum Listed {
+    /// Each entry with its own (link-level) metadata; `None`: an entry that
+    /// could not be read.
+    Entries(Vec<Option<(PathBuf, std::io::Result<std::fs::Metadata>)>>),
+    Failed(std::io::Error),
+    /// The folder's drive did not answer (through the current storage gate).
+    NotAnswering,
+}
+
+/// Lists `dir` and looks at each entry (links not followed) in ONE look
+/// through this thread's storage gate, so a drive that stops answering in
+/// the middle of a walk gives up that folder instead of holding the walk.
+pub(crate) fn gated_listing(dir: &Path) -> Listed {
+    use archivefs_core::bounded_paths::{Looked, look};
+    let asked = dir.to_path_buf();
+    match look(dir, move || {
+        std::fs::read_dir(&asked).map(|entries| {
+            entries
+                .map(|entry| {
+                    entry.ok().map(|entry| {
+                        let path = entry.path();
+                        let metadata = std::fs::symlink_metadata(&path);
+                        (path, metadata)
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+    }) {
+        Looked::Answered(Ok(entries)) => Listed::Entries(entries),
+        Looked::Answered(Err(error)) => Listed::Failed(error),
+        Looked::NotAnswering => Listed::NotAnswering,
+    }
+}
+
+/// One link-level look at `path` through this thread's storage gate
+/// (`None`: its drive did not answer).
+pub(crate) fn gated_symlink_metadata(path: &Path) -> Option<std::io::Result<std::fs::Metadata>> {
+    use archivefs_core::bounded_paths::{Looked, look};
+    let asked = path.to_path_buf();
+    match look(path, move || std::fs::symlink_metadata(&asked)) {
+        Looked::Answered(found) => Some(found),
+        Looked::NotAnswering => None,
+    }
+}
+
+pub(crate) fn did_not_answer(path: &Path) -> String {
+    format!(
+        "the drive with {} did not answer, so it was not read",
+        path.display()
+    )
+}
+
+/// The gate a walk runs under: the caller's, or one of its own.
+pub(crate) fn walk_gate() -> std::sync::Arc<archivefs_core::bounded_paths::PathGate> {
+    archivefs_core::bounded_paths::current_gate()
+        .unwrap_or_else(|| std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new()))
+}
+
 /// One look per source through the current storage gate.
 fn judge_roots(roots: &[PathBuf]) -> JudgedRoots {
     use archivefs_core::bounded_paths::{Looked, Storage, look, storage_of};
@@ -2334,10 +2409,14 @@ pub(crate) fn collect_source_files_reported(
                 incomplete.push(format!("scan reached the {max_files}-file limit"));
                 break;
             }
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(error) => {
+            let entries = match gated_listing(&dir) {
+                Listed::Entries(entries) => entries,
+                Listed::Failed(error) => {
                     incomplete.push(format!("could not read {}: {error}", dir.display()));
+                    continue;
+                }
+                Listed::NotAnswering => {
+                    incomplete.push(did_not_answer(&dir));
                     continue;
                 }
             };
@@ -2346,12 +2425,11 @@ pub(crate) fn collect_source_files_reported(
                     incomplete.push(format!("scan reached the {max_files}-file limit"));
                     break;
                 }
-                let Ok(entry) = entry else {
+                let Some((path, metadata)) = entry else {
                     incomplete.push(format!("could not read an entry in {}", dir.display()));
                     continue;
                 };
-                let path = entry.path();
-                let metadata = match std::fs::symlink_metadata(&path) {
+                let metadata = match metadata {
                     Ok(metadata) => metadata,
                     Err(error) => {
                         incomplete.push(format!("could not inspect {}: {error}", path.display()));
@@ -5219,6 +5297,21 @@ mod tests {
         assert!(!state.sources_scanned);
         state.scan_sources();
         assert_eq!(state.unavailable_source_roots, vec![missing]);
+    }
+
+    #[test]
+    fn an_advanced_protection_change_reads_nothing_on_the_gui_thread() {
+        // After an Advanced Protection change the page only forgets its
+        // candidates; the next Preview walks the sources on its worker.
+        let mut state = RomOrganisationPageState::default();
+        state.source_roots = vec![PathBuf::from("/a-drive-that-would-not-answer/games")];
+        state.sources = vec![PathBuf::from("/a-drive-that-would-not-answer/games/a.zip")];
+        state.sources_scanned = true;
+        let started = std::time::Instant::now();
+        state.mark_sources_not_scanned();
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        assert!(!state.sources_scanned);
+        assert!(!state.sources_complete());
     }
 
     #[test]

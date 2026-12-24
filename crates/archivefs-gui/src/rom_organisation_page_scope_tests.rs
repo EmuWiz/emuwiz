@@ -569,3 +569,63 @@ fn a_romm_hint_does_not_change_a_rows_group() {
         RenameGroup::NoCatalogueMatch
     );
 }
+
+/// A gate on which `mounted` has stopped answering (one look left hanging).
+fn gate_with_silent(
+    mounted: &str,
+) -> (
+    std::sync::Arc<archivefs_core::bounded_paths::PathGate>,
+    std::sync::mpsc::Sender<()>,
+) {
+    use archivefs_core::bounded_paths::PathGate;
+    use archivefs_core::repair::duplicate_storage::StorageMap;
+    let gate = std::sync::Arc::new(PathGate::with(
+        StorageMap::from_mountinfo(&format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+        )),
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_secs(5),
+    ));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let probe = PathBuf::from(format!("{mounted}/probe"));
+    assert_eq!(gate.ask(&probe, move || held.recv().is_ok()), None);
+    (gate, release)
+}
+
+#[test]
+fn a_platform_preview_with_a_silent_source_names_it_and_reads_the_others() {
+    // Bulk Rename's whole-platform preview: a game on a drive that does not
+    // answer is named, never waited on; the working drive's games are read.
+    let mounted = "/scoped-preview-silent-drive-test";
+    let (gate, release) = gate_with_silent(mounted);
+    let here = tempfile::tempdir().unwrap();
+    let working = write(&here.path().join("gbc/game.gbc"));
+    let silent_source = PathBuf::from(format!("{mounted}/snes"));
+    let silent_game = silent_source.join("game.sfc");
+    let scope = OrganisationScope::Platforms {
+        names: BTreeSet::from(["Game Boy Color".to_string()]),
+        games: vec![game(1, &silent_game), game(2, &working)],
+    };
+    let sources = vec![silent_source, here.path().join("gbc")];
+    let started = std::time::Instant::now();
+    let found = archivefs_core::bounded_paths::with_gate(&gate, || enumerate(&scope, &sources))
+        .expect("not cancelled");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(
+        found
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>(),
+        vec![working.canonicalize().unwrap()]
+    );
+    assert!(
+        found
+            .incomplete
+            .iter()
+            .any(|reason| reason.contains("did not answer")),
+        "{:?}",
+        found.incomplete
+    );
+    release.send(()).unwrap();
+}
