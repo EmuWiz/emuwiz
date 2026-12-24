@@ -15,33 +15,26 @@ use crate::{
 };
 
 pub(crate) fn poll_and_reconcile(app: &mut ArchiveFsApp, context: &egui::Context) {
-    // First in every frame of both GUIs and before any launch state is
-    // polled, so a launch started from any page (Details, Gamer View, Big
-    // Picture, cheats) is seen as starting and uses up a one-time choice.
-    app.emulator_readiness
-        .launch_choices
-        .observe_launch_states([
-            app.launch_retroarch.is_active(),
-            app.launch_dolphin.is_active(),
-            // PCSX2 (memory cards at stake) and WHDLoad have launch states of
-            // their own: they use a one-time choice up too, each by its own
-            // edge, so one still running hides no other.
-            app.launch_pcsx2.is_active(),
-            app.launch_amiga_whdload.is_active(),
-        ]);
-    // Every standalone start (xemu, MAME, the others) uses up a one-time
-    // choice too, refused or not.
-    app.emulator_readiness.launch_choices.observe_starts(
-        app.launch_standalone.starts_pressed(),
-        app.launch_standalone.last_start_game(),
-    );
-    // A one-time xemu choice is used up only by an xemu start of its game
-    // that succeeded.
-    if let Some((game, program)) = app.launch_standalone.take_xemu_success() {
-        app.emulator_readiness
-            .launch_choices
-            .xemu_started(&game, &program);
+    // First in every frame of both GUIs: a start that has started uses up
+    // the one-time choice it was made with, and only that one. Each launch
+    // state hands over the claim of its own start; failed or refused starts
+    // drop theirs and leave the choice.
+    {
+        use crate::launch_readiness_page::launch_choice::ClaimedStart;
+        let successes = [
+            app.launch_retroarch.take_success(),
+            app.launch_dolphin.take_success(),
+            app.launch_pcsx2.take_success(),
+            app.launch_amiga_whdload.take_success(),
+            app.launch_standalone.take_success(),
+        ];
+        for claim in successes.into_iter().flatten() {
+            app.emulator_readiness
+                .launch_choices
+                .used_by_success(&claim);
+        }
     }
+    // Only for what a refused standalone start says about the choice.
     app.launch_standalone
         .set_once_for(
             app.emulator_readiness
@@ -51,7 +44,7 @@ pub(crate) fn poll_and_reconcile(app: &mut ArchiveFsApp, context: &egui::Context
                 .map(|once| {
                     (
                         once.game_key.clone(),
-                        app.emulator_readiness.launch_choices.once_is_xemu(),
+                        once.option_id.starts_with("standalone/xemu/"),
                     )
                 }),
         );

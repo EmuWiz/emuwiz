@@ -351,25 +351,30 @@ fn a_one_time_choice_is_used_up_by_the_next_launch_that_starts() {
     let context = two_dolphins(home.path());
     let mut state = LaunchChoiceState::load_at(home.path().join(LAUNCH_PREFERENCES_FILE));
     let stable = appimage_option(&plan_for(&context, &state), "Dolphin");
+    let claim = UseClaim {
+        game_key: GAME.into(),
+        option_id: stable.clone(),
+    };
     let once = LaunchChoiceAction::UseOnce(LaunchOnceChoice {
         platform_id: "GameCube".into(),
         game_key: GAME.into(),
         option_id: stable,
     });
 
-    // Choosing while an earlier launch is still running keeps the choice
-    // until that launch ends and the next one starts.
-    state.observe_launches(true);
+    // An earlier launch (made without this choice) succeeding while the
+    // choice is made does not use it up.
     state.handle(once.clone());
-    state.observe_launches(true);
+    state.used_by_success(&UseClaim {
+        game_key: GAME.into(),
+        option_id: "standalone/dolphin/another".into(),
+    });
     assert!(state.once.is_some());
-    state.observe_launches(false);
     assert_eq!(
         dolphin_requests(&plan_for(&context, &state), &context).len(),
         1
     );
 
-    state.observe_launches(true);
+    state.used_by_success(&claim);
     assert!(state.once.is_none(), "the launch used the one-time choice");
     assert!(
         dolphin_requests(&plan_for(&context, &state), &context).is_empty(),
