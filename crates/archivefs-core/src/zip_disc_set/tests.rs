@@ -1,5 +1,6 @@
 use super::*;
 use std::io::Write;
+use std::path::PathBuf;
 
 fn zip_of(dir: &Path, members: &[(&str, &[u8])]) -> PathBuf {
     let path = dir.join("game.zip");
