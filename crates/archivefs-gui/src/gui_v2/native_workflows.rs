@@ -2081,6 +2081,11 @@ impl NativeWorkflows {
         let mut summary = launch_readiness_summary::project(&input, freshness);
         if let Some(error) = &error {
             launch_readiness_summary::describe_check_error(&mut summary, error);
+            launch_readiness_summary::name_the_drive(
+                &mut summary,
+                path,
+                crate::storage_gate::watch().unavailable(path).is_some(),
+            );
         }
         note_retroarch_refusal(&mut summary, &input);
         self.note_launch_route(&mut summary, game_id, path, &input, Some(context));
@@ -2759,6 +2764,11 @@ impl NativeWorkflows {
         let mut summary = launch_readiness_summary::project(&input, freshness);
         if let Some(error) = &error {
             launch_readiness_summary::describe_check_error(&mut summary, error);
+            launch_readiness_summary::name_the_drive(
+                &mut summary,
+                path,
+                crate::storage_gate::watch().unavailable(path).is_some(),
+            );
         }
         note_retroarch_refusal(&mut summary, &input);
         self.note_launch_route(&mut summary, game_id, path, &input, repaint);
@@ -8735,6 +8745,7 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         | ReadinessAction::ChooseSystem => Some(Route::ReviewIdentity(game_id)),
         ReadinessAction::SetUpArcadeVerification => Some(Route::PlatformCheck("Arcade".into())),
         ReadinessAction::CheckGamesFolder => Some(Route::Section(Section::Sources)),
+        ReadinessAction::OpenGameFolders => Some(Route::LibraryFolders),
         ReadinessAction::ReviewProblem => Some(Route::Section(Section::Problems)),
     }
 }

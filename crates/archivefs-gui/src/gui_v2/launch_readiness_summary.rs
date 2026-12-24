@@ -9,6 +9,7 @@ use archivefs_core::launch::{
     LaunchReadiness, LaunchTarget, LaunchWarningKind,
 };
 use eframe::egui;
+use std::path::Path;
 
 mod diagnosis;
 pub(crate) mod file_was_found;
@@ -61,6 +62,9 @@ pub(crate) enum ReadinessAction {
     /// permanent Change system.
     TryAnyway,
     CheckGamesFolder,
+    /// The game's drive is away: open the list of game folders and their
+    /// drive state.
+    OpenGameFolders,
     ReviewProblem,
     ChooseEmulator,
     RecheckReadiness,
@@ -856,6 +860,45 @@ fn plain_check_refusal(
         ),
         _ => return None,
     })
+}
+
+/// A game that is "not available right now": says which folder it lives in
+/// and whether its drive is not connected or connected but not answering
+/// (`not_answering` is what the shared storage watch already remembers for
+/// that file; nothing is read from the disk here), and adds a way to the page
+/// that lists the game folders next to Check again. Does nothing for any
+/// other state.
+pub(crate) fn name_the_drive(
+    summary: &mut GameReadinessSummary,
+    game_file: &Path,
+    not_answering: bool,
+) {
+    if summary.status != ReadinessPresentationState::NotAvailable {
+        return;
+    }
+    let folder = game_file
+        .parent()
+        .map(|folder| folder.display().to_string())
+        .filter(|folder| !folder.is_empty());
+    let place = folder.map_or_else(String::new, |folder| format!(" ({folder})"));
+    let words = if not_answering {
+        format!(
+            "Its drive{place} is connected but not answering right now. Give it a moment or check the drive, then choose Check again."
+        )
+    } else {
+        format!(
+            "Its drive or folder{place} is not connected. Plug it in or put the folder back, then choose Check again."
+        )
+    };
+    summary.explanation = format!("{} {words}", summary.explanation);
+    summary.findings.push(diagnosis::Finding {
+        cause: diagnosis::Cause::GameFileUnavailable,
+        title: "Where this game lives",
+        why: "Open Game Folders lists each folder and whether its drive can be reached.",
+        fix: Some(ReadinessAction::OpenGameFolders),
+        missing: Some(words),
+        technical: Vec::new(),
+    });
 }
 
 /// A readiness check that stopped with an error is shown as that error, not
@@ -2260,6 +2303,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::ChooseSystem => "Choose system",
         ReadinessAction::TryAnyway => "Try anyway",
         ReadinessAction::CheckGamesFolder => "Check games folder",
+        ReadinessAction::OpenGameFolders => "Open Game Folders",
         ReadinessAction::ReviewProblem => "Review problem",
         ReadinessAction::ChooseEmulator => "Choose emulator",
         ReadinessAction::RecheckReadiness => "Check again",
@@ -5870,5 +5914,54 @@ mod identity_reason_wording_tests {
                 "{r:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod drive_away_tests {
+    use super::*;
+
+    fn with_status(status: ReadinessPresentationState) -> GameReadinessSummary {
+        base(
+            status,
+            "headline",
+            "The game is not here.",
+            IdentitySummary::NeedsReview,
+            SourceSummary::RecheckNeeded,
+            FirmwareSummary::Unknown,
+            None,
+            Some(ReadinessAction::RecheckReadiness),
+        )
+    }
+
+    fn unavailable() -> GameReadinessSummary {
+        with_status(ReadinessPresentationState::NotAvailable)
+    }
+
+    #[test]
+    fn a_game_whose_drive_is_away_names_its_folder_and_offers_the_folder_list() {
+        let mut summary = unavailable();
+        name_the_drive(&mut summary, Path::new("/media/games/PS2/a.iso"), false);
+        assert!(summary.explanation.contains("/media/games/PS2"));
+        assert!(summary.explanation.contains("is not connected"));
+        let finding = summary.findings.last().unwrap();
+        assert_eq!(finding.fix, Some(ReadinessAction::OpenGameFolders));
+    }
+
+    #[test]
+    fn a_drive_that_is_connected_but_not_answering_is_worded_differently() {
+        let mut summary = unavailable();
+        name_the_drive(&mut summary, Path::new("/media/games/PS2/a.iso"), true);
+        assert!(summary.explanation.contains("not answering"));
+        assert!(!summary.explanation.contains("is not connected"));
+    }
+
+    #[test]
+    fn other_states_are_left_alone() {
+        let mut summary = with_status(ReadinessPresentationState::NeedsSystem);
+        let before = summary.explanation.clone();
+        name_the_drive(&mut summary, Path::new("/x/a.iso"), false);
+        assert_eq!(summary.explanation, before);
+        assert!(summary.findings.is_empty());
     }
 }
