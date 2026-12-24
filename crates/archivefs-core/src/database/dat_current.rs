@@ -900,13 +900,12 @@ impl Database {
             let state = match summary.verification_state {
                 DatVerificationState::VerifiedSingleMatch { .. } => LibraryDatState::Verified,
                 DatVerificationState::Probable => LibraryDatState::Probable,
-                DatVerificationState::Conflicting { detail }
-                    if crate::dat::title_choice::is_known_bad_dump(&detail) =>
-                {
-                    LibraryDatState::KnownBadDump
+                DatVerificationState::Conflicting { detail } => {
+                    crate::database::disagreement_state(&detail)
                 }
-                DatVerificationState::AmbiguousMultipleCandidates { .. }
-                | DatVerificationState::Conflicting { .. } => LibraryDatState::Ambiguous,
+                DatVerificationState::AmbiguousMultipleCandidates { .. } => {
+                    LibraryDatState::Ambiguous
+                }
                 DatVerificationState::NoMatch => LibraryDatState::NoMatch,
                 _ => continue,
             };
@@ -935,7 +934,9 @@ impl Database {
                 .and_then(crate::canonical_platform_for_alias);
             if matches!(
                 state,
-                LibraryDatState::Ambiguous | LibraryDatState::KnownBadDump
+                LibraryDatState::Ambiguous
+                    | LibraryDatState::KnownBadDump
+                    | LibraryDatState::PartOfDisc
             ) || (state != LibraryDatState::NoMatch
                 && !recorded.is_some_and(|platform| names_system(&saved, platform)))
             {
