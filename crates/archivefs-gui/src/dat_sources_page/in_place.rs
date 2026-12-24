@@ -29,6 +29,8 @@ pub(crate) struct InPlace {
     /// The marked button moved after the pointer did.
     by_keys: bool,
     marked: Option<egui::Id>,
+    /// How much further down than before the held part is in this picture.
+    moved_down: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -48,6 +50,26 @@ fn page_top_id() -> egui::Id {
 pub(crate) fn note_page_top(ui: &egui::Ui) {
     let top = (ui.ctx().cumulative_pass_nr(), ui.max_rect().top());
     ui.data_mut(|data| data.insert_temp(page_top_id(), top));
+}
+
+fn room_id() -> egui::Id {
+    egui::Id::new("page-content-room")
+}
+
+/// Ends the page. When it became shorter while a part of it is held, it could
+/// not be scrolled as far as before and the part would come down: then the page
+/// stays as long as the window needs.
+pub(crate) fn keep_page_long(ui: &mut egui::Ui) {
+    let pass = ui.ctx().cumulative_pass_nr();
+    let noted: Option<(u64, f32)> = ui.data(|data| data.get_temp(room_id()));
+    let Some((_, room)) = noted.filter(|(noted, _)| *noted == pass) else {
+        return;
+    };
+    let window = ui.clip_rect();
+    let missing = window.bottom() + room - ui.min_rect().bottom();
+    if ui.max_rect().top() < window.top() && missing > 0.0 {
+        ui.add_space(missing);
+    }
 }
 
 impl InPlace {
@@ -76,6 +98,15 @@ impl InPlace {
             self.by_keys = true;
         }
         self.marked = marked;
+        self.moved_down = 0.0;
+    }
+
+    /// Ends a picture, once all parts are drawn; see [`keep_page_long`].
+    pub(super) fn end(&self, ui: &egui::Ui) {
+        if self.now.is_some() {
+            let room = (ui.ctx().cumulative_pass_nr(), self.moved_down);
+            ui.data_mut(|data| data.insert_temp(room_id(), room));
+        }
     }
 
     /// Draws one part. `pressed` says of its answer that it was used, also by
@@ -99,6 +130,7 @@ impl InPlace {
                 egui::style::ScrollAnimation::none(),
             );
             ui.ctx().request_repaint();
+            self.moved_down = (place - before).max(0.0);
         }
         let answer = draw(ui);
         let end = egui::pos2(ui.max_rect().right(), ui.cursor().min.y);
@@ -141,6 +173,7 @@ mod tests {
         held: InPlace,
         time: f64,
         rows: Vec<Rect>,
+        count: usize,
     }
 
     impl Page {
@@ -150,6 +183,7 @@ mod tests {
                 held: InPlace::default(),
                 time: 0.0,
                 rows: Vec::new(),
+                count: 40,
             }
         }
 
@@ -161,7 +195,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let (held, rows) = (&mut self.held, &mut self.rows);
+            let (held, rows, count) = (&mut self.held, &mut self.rows, &self.count);
             rows.clear();
             let _ = self.context.run(input, |context| {
                 egui::CentralPanel::default().show(context, |ui| {
@@ -172,13 +206,15 @@ mod tests {
                         ui.set_min_width(300.0);
                         held.begin(ui, false);
                         ui.allocate_space(vec2(300.0, above));
-                        for row in 0..40 {
+                        for row in 0..*count {
                             let draw = |ui: &mut egui::Ui| {
                                 ui.add_sized([300.0, ROW], egui::Button::new(row.to_string()))
                             };
                             let button = held.part(ui, &row.to_string(), draw, |b| b.clicked());
                             rows.push(button.rect);
                         }
+                        held.end(ui);
+                        keep_page_long(ui);
                     });
                 });
             });
@@ -231,6 +267,27 @@ mod tests {
         }
     }
 
+    /// The rows below it are gone, so the page is too short to stay scrolled as
+    /// far as it was.
+    #[test]
+    fn a_row_stays_under_the_pointer_when_the_page_becomes_shorter() {
+        let pointer = Pos2::new(100.0, 50.0);
+        let mut page = Page::new();
+        page.settle(0.0);
+        page.scroll_down(800.0, pointer);
+        let aimed = page.row_at(pointer.y);
+        let at = page.rows[aimed].top();
+        page.count = aimed + 1;
+        for above in [0.0, 60.0, 0.0] {
+            page.settle(above);
+            assert!((page.rows[aimed].top() - at).abs() < 1.0, "{above}");
+        }
+        // Not held any more, the page ends where its content does.
+        page.draw(0.0, vec![Event::PointerMoved(Pos2::new(100.0, 250.0))]);
+        page.settle(0.0);
+        assert!((page.rows[aimed].bottom() - 300.0).abs() < 12.0);
+    }
+
     #[test]
     fn with_keys_or_a_controller_the_marked_row_stays_not_the_one_under_the_pointer() {
         let pointer = Pos2::new(100.0, 40.0);
@@ -248,7 +305,10 @@ mod tests {
         for _ in 0..=marked {
             page.draw(0.0, vec![tab(true), tab(false)]);
         }
-        page.settle(0.0);
+        // The page rolls to the marked button first.
+        for _ in 0..20 {
+            page.draw(0.0, Vec::new());
+        }
         let on = |page: &Page| {
             let id = page.context.memory(|memory| memory.focused()).unwrap();
             let y = page.context.read_response(id).unwrap().rect.center().y;

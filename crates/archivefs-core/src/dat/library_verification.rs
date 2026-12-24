@@ -43,6 +43,8 @@ pub const EXACT_NOT_WHOLE: &str = "Every game file in it matches the catalogue e
 /// A game on network or archive-mounted storage, skipped by a check of many
 /// games. It was not read: it neither failed nor is it unmatched.
 pub const REMOTE_NOT_READ: &str = "On network or archive-mounted storage: skipped by a check of many games (check it from its own page, or include such games)";
+/// EmuWiz may not read the file. It waits until that is allowed.
+const NOT_READABLE: &str = "Unreadable file permissions";
 pub const NO_DEFINITIVE_RESULT: &str =
     "No definitive content identity; catalogue hash coverage or available evidence is insufficient";
 
@@ -661,7 +663,7 @@ fn preview_verification(
             use std::os::unix::fs::PermissionsExt;
             metadata.as_ref().unwrap().permissions().mode() & 0o444 == 0
         } {
-            Some("Unreadable file permissions")
+            Some(NOT_READABLE)
         } else if crate::ingestion::discovery::is_known_non_game_extension(&ext(&path)) {
             Some("Unrelated support file")
         } else if !preview.formats.contains(&ext(&path))
@@ -917,9 +919,23 @@ impl VerificationPreview {
 
     /// Nothing is left to read, and only for reasons that are no failure:
     /// formats the catalogue does not list, or games on network or
-    /// archive-mounted storage that this check skips.
+    /// archive-mounted storage that this check skips. In a re-check of given
+    /// games also files that may not be read: they are noted one by one, and
+    /// the run goes on with the others instead of ending there.
     fn reads_nothing(&self) -> bool {
         self.lists_none_of_these_formats()
+            || (self.rows_population
+                && self.scope.eligible.is_empty()
+                && !self.exclusions.is_empty()
+                && self.exclusions.iter().all(|exclusion| {
+                    matches!(
+                        exclusion.reason.as_str(),
+                        NOT_IN_CATALOGUE_FORMATS
+                            | "Unrelated support file"
+                            | REMOTE_NOT_READ
+                            | NOT_READABLE
+                    )
+                }))
             || (self.scope.eligible.is_empty()
                 && self.remote_skipped.games > 0
                 && self.exclusions.iter().all(|exclusion| {

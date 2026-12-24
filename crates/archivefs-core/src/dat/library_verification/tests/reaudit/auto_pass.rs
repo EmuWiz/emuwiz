@@ -1289,11 +1289,12 @@ fn a_game_in_no_list_is_answered_until_its_file_or_a_list_changes() {
     };
     assert_eq!((answered(11), answered(14)), (None, None), "never checked");
 
-    pass(&f, limits(100, 2));
+    let report = pass(&f, limits(100, 2));
     let one = answered(11).expect("the only list does not have it");
     assert_eq!((one.lists, one.undecided), (1, None));
     assert_eq!(one.only_list.as_deref(), Some("Synthetic TOSEC"));
-    let both = answered(14).expect("neither of the two lists has it");
+    let both =
+        answered(14).unwrap_or_else(|| panic!("neither list has it: {report:#?} {:?}", f.notes()));
     assert_eq!(
         (both.lists, both.only_list, both.undecided),
         (2, None, None)

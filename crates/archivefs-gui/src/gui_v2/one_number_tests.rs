@@ -25,6 +25,7 @@ fn fill(folder: &Path, names: &[&str]) {
 
 fn draw(app: &mut App, page: fn(&mut App, &mut egui::Ui)) -> Vec<String> {
     let context = egui::Context::default();
+    super::readable_style(&context);
     let input = || egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,

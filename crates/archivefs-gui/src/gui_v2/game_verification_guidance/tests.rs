@@ -1129,9 +1129,12 @@ fn a_game_only_a_software_list_verified_is_not_sent_to_check_again() {
     assert!(!only_short_codes(&game, &database), "a list with names");
     let mut saved = verified.persisted_identity().unwrap().unwrap();
     saved.source.ecosystem = Some(DatEcosystem::MAMESoftwareList);
-    database
+    // Such a list counts only for the system a person set for it.
+    saved.source.configured_platform = Some(game.platform.clone());
+    let outcome = database
         .persist_library_dat_identity(game.archive.id, &saved)
         .unwrap();
+    assert_eq!(format!("{outcome:?}"), "Updated");
     assert!(only_short_codes(&game, &database));
 
     // No-Intro has a list for this system, and none is in use.

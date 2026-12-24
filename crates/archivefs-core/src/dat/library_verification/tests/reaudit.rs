@@ -1804,7 +1804,8 @@ mod first_matching {
         undone.add(other).unwrap();
         assert_eq!(recheck(&undone).games(), 0);
         assert_eq!(plan_with(&f.db, inputs_for(&undone, &f)).plan.games(), 2);
-        assert_eq!(read_all(&f, inputs_for(&undone, &f)).verified, 2);
+        let report = read_all(&f, inputs_for(&undone, &f));
+        assert_eq!(report.verified, 2, "{report:#?}");
     }
 
     // ---- X68000 answers from before raw disks were compared with DIM images.
@@ -2477,8 +2478,10 @@ mod first_matching {
                         "<datafile><header><name>{header}</name><description>{header}</description><version>2025-03-13</version><author>TOSEC</author></header>"
                     );
                     for (game, content) in games {
+                        // A packed one is listed as it is.
+                        let kind = if game.ends_with(".rar") { "" } else { ".tap" };
                         xml.push_str(&format!(
-                            "<game name=\"{game}\"><rom name=\"{game}.tap\" size=\"{}\" sha1=\"{}\"/></game>",
+                            "<game name=\"{game}\"><rom name=\"{game}{kind}\" size=\"{}\" sha1=\"{}\"/></game>",
                             content.len(),
                             sha1(content)
                         ));
@@ -2915,11 +2918,22 @@ mod first_matching {
             plan.plan.groups.retain(|group| !group.items.is_empty());
         }
 
+        /// [`c64`], whose lists have an entry packed as .rar: only then is such a
+        /// file unpacked for them.
+        fn c64_with_rar() -> C64Library {
+            let mut c = c64();
+            for (_, _, games) in &mut c.dats[..4] {
+                games.push(("Packed.rar".into(), b"a listed archive".to_vec()));
+            }
+            c.write();
+            c
+        }
+
         /// Four lists, one wait. The other game of its set gets its result.
         #[test]
         fn an_archive_that_takes_too_long_is_waited_for_once_for_all_lists() {
             use crate::dat::sources::archive_reads::{UNPACKED, let_files_settle};
-            let c = c64();
+            let c = c64_with_rar();
             let zip = |name: &str| {
                 crate::synthetic_media::stored_zip(&[("game.tap", tape(name).as_slice())])
             };
@@ -2953,7 +2967,7 @@ mod first_matching {
         #[test]
         fn the_third_timeout_of_the_same_file_waits_a_week() {
             use crate::dat::reaudit::{PriorAttempt, prior_attempt};
-            let c = c64();
+            let c = c64_with_rar();
             c.f.add(51, "slow.rar", Some(b"never read"), Some(C64));
             let _slow = SlowArchives::begin();
             let mut reasons = Vec::new();
@@ -3040,7 +3054,7 @@ mod first_matching {
         /// the same archive again.
         #[test]
         fn a_long_read_in_which_emuwiz_ended_counts_as_a_try() {
-            let c = c64();
+            let c = c64_with_rar();
             c.f.add(51, "slow.rar", Some(b"never read"), Some(C64));
             let left = stopped_in_the_middle(&c);
             assert!(left.reason.ends_with("took too long"));
@@ -3059,7 +3073,7 @@ mod first_matching {
         /// about the archive. What was noted before stays as it was.
         #[test]
         fn a_long_read_that_was_stopped_for_a_pause_is_no_try() {
-            let c = c64();
+            let c = c64_with_rar();
             c.f.add(51, "slow.rar", Some(b"never read"), Some(C64));
             stopped_in_the_middle(&c);
             assert!(note_of(&c, 51).is_none());
@@ -3613,7 +3627,7 @@ mod first_matching {
                 .verified_dat_names_for_archives(&[11], &configured)
                 .unwrap();
             assert!(
-                matches!(&names[&11].name, crate::database::VerifiedDatName::NotUsable(why) if why.contains("disagree on the name")),
+                matches!(&names[&11].name, crate::database::VerifiedDatName::NotUsable(why) if why.contains("neither goes first")),
                 "{:?}",
                 names[&11].name
             );

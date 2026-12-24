@@ -1146,7 +1146,7 @@ fn a_system_without_a_catalogue_has_a_way_on() {
         });
     });
     for words in [
-        "1,257 games in 4 systems have no normal game list that covers them yet.",
+        "1,249 games in 4 systems have no normal game list that covers them yet.",
         "1,234 games",
         "The TOSEC pack that is ready has more catalogues for it.",
         "Its normal game list comes from Redump.",

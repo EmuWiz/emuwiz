@@ -11483,6 +11483,7 @@ fn show_catalogue_list(
             in_place.part(ui, &row.id, draw, |pressed| *pressed);
         }
     }
+    in_place.end(ui);
     ui_state.in_place = in_place;
     });
     // While the list slides open the page is too short to go all the way.

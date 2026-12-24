@@ -1631,7 +1631,9 @@ fn lists_given_a_system_or_removed_meanwhile_are_left_and_named() {
         Some("N64")
     );
 
-    let mut page = page_without_systems(&Fixture::new(), &["one.dat", "two.dat"]);
+    // Kept: its folder goes with it.
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat"]);
     page.apply(use_suggested(&["one", "two"]));
     page.apply(DatSourcesPageAction::Remove { id: "two".into() });
     page.apply(DatSourcesPageAction::Save);
@@ -3132,6 +3134,8 @@ fn show_matches_opens_the_list_and_scrolls_to_an_unassigned_catalogue() {
             |context| {
                 egui::CentralPanel::default().show(context, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
+                        // The status of the page is above it.
+                        ui.add_space(500.0);
                         let _ = show_dat_sources_page(ui, &view, state);
                     });
                 });

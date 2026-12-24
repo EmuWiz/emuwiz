@@ -223,7 +223,7 @@ fn page_down_and_page_up_scroll_ordinary_pages() {
     let context = egui::Context::default();
     let mut app = blue_app(&context, Vec::new());
     app.router.current = Route::Section(Section::Dat);
-    let size = [1024.0, 420.0];
+    let size = [1024.0, 600.0];
     frame(&context, &mut app, size);
     let start = frame(&context, &mut app, size);
     let before = top_of(&start, DAT_PAGE_INTRO).expect("DAT page content");
@@ -310,7 +310,7 @@ fn page_keys_are_left_to_a_focused_text_field() {
     let context = egui::Context::default();
     let mut app = blue_app(&context, Vec::new());
     app.router.current = Route::Section(Section::Dat);
-    let size = [1024.0, 420.0];
+    let size = [1024.0, 600.0];
     frame(&context, &mut app, size);
     let start = frame(&context, &mut app, size);
     let before = top_of(&start, DAT_PAGE_INTRO).expect("DAT page content");
@@ -739,7 +739,7 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
     let line = "Showing the 3 catalogues that need a system.";
     assert!(seen(&output, line).is_some(), "{:#?}", text(&output));
     let three = ["Catalogue 0", "Catalogue 1", "Catalogue 2"];
-    assert_eq!(listed(&output), three);
+    assert_eq!(listed(&whole_page(&context, &mut app)), three);
 
     // A choice is saved at once. The status counts anew, and its list, which
     // the page takes over in each frame, has lost the catalogue too.
@@ -763,7 +763,10 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
             .any(|one| one == "Showing the 2 catalogues that need a system."),
         "{texts:#?}"
     );
-    assert_eq!(listed(&output), ["Catalogue 0", "Catalogue 2"]);
+    assert_eq!(
+        listed(&whole_page(&context, &mut app)),
+        ["Catalogue 0", "Catalogue 2"]
+    );
 
     // A wrong choice is taken back where it was made.
     assert!(
@@ -868,7 +871,10 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
     // Chosen beside the edit: not saved, and taken back the same way.
     press(&context, &mut app, "Use it for Sega Dreamcast");
     let output = whole_page(&context, &mut app);
-    assert_eq!(listed(&output), ["Catalogue 0", "Catalogue 2"]);
+    assert_eq!(
+        listed(&whole_page(&context, &mut app)),
+        ["Catalogue 0", "Catalogue 2"]
+    );
     undo(&mut app);
 
     // Or both are saved where the line says so.

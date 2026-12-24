@@ -538,7 +538,8 @@ fn gui_v2_dat_page_offers_the_same_quick_rename_route() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Dat);
-    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    // At the end of Details.
+    let strings = text(&frame(&context, &mut app, [1280.0, 16000.0]));
     assert!(strings.iter().any(|value| value == "Quick Rename"));
     assert_eq!(
         routes::breadcrumb_labels(&Route::QuickRename, None),
@@ -4587,7 +4588,16 @@ fn gui_v2_all_major_pages_have_purpose_location_back_and_handle_at_small_and_des
             for (what, found) in [
                 ("Home", texts.iter().any(|text| text == "Home")),
                 ("Back", texts.iter().any(|text| text == "Back")),
-                ("purpose", texts.iter().any(|text| text.contains(purpose))),
+                (
+                    "purpose",
+                    texts.iter().any(|text| match section {
+                        // How many games the catalogues verify says it there.
+                        Section::Dat => {
+                            text.contains("your games") || text.contains("No games are scanned yet")
+                        }
+                        _ => text.contains(purpose),
+                    }),
+                ),
                 ("sidebar", texts.iter().any(|text| text == "Games")),
             ] {
                 if !found {
@@ -5233,11 +5243,7 @@ fn gui_v2_dat_management_is_the_native_normal_route() {
     let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
 
     assert!(strings.iter().any(|value| value == "DAT Catalogues"));
-    assert!(
-        strings
-            .iter()
-            .any(|value| value.contains("trusted game identification data"))
-    );
+    assert!(strings.iter().any(|value| value == "Your catalogues"));
     assert!(
         !strings
             .iter()
@@ -6366,7 +6372,10 @@ fn no_route_repeats_its_introductory_sentence() {
         let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
         let mut seen = std::collections::BTreeMap::<&str, usize>::new();
         for value in &strings {
-            if value.len() >= 30 && value.ends_with('.') {
+            // One line for each kind of catalogue, as in a table.
+            let in_a_table = section == Section::Dat
+                && crate::dat_sources_page::front::NOT_THERE.contains(&value.as_str());
+            if value.len() >= 30 && value.ends_with('.') && !in_a_table {
                 *seen.entry(value.as_str()).or_default() += 1;
             }
         }

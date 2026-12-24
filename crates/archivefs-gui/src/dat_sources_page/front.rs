@@ -21,6 +21,14 @@ pub(crate) enum DatPagePart {
 
 pub(crate) const ADD: &str = "Add catalogues…";
 
+/// How to get a kind of catalogue that is not there, said in its own line; two
+/// kinds can say the same.
+pub(crate) const NOT_THERE: [&str; 3] = [
+    "EmuWiz can download it and keep it up to date.",
+    "Download the pack, then add it above.",
+    "Add its file above when you have one.",
+];
+
 pub(super) fn show(
     ui: &mut egui::Ui,
     view: &DatSourcesPageView,
@@ -283,11 +291,11 @@ fn show_family(
         _ if checking => no_intro_check::CHECKING,
         UpdateWay::Automatic if there => "Kept up to date by EmuWiz.",
         UpdateWay::Automatic => "Not downloaded yet: use Check for updates.",
-        UpdateWay::AutomaticNotSetUp => "EmuWiz can download it and keep it up to date.",
+        UpdateWay::AutomaticNotSetUp => NOT_THERE[0],
         UpdateWay::ImportPack if there => "For a newer pack: download it, then add it above.",
-        UpdateWay::ImportPack => "Download the pack, then add it above.",
+        UpdateWay::ImportPack => NOT_THERE[1],
         UpdateWay::SuppliedByYou if there => "For a newer list, add its file above.",
-        UpdateWay::SuppliedByYou => "Add its file above when you have one.",
+        UpdateWay::SuppliedByYou => NOT_THERE[2],
     };
     // In a narrow window what does not fit goes on the next line.
     ui.horizontal_wrapped(|ui| {
