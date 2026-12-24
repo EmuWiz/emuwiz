@@ -154,6 +154,8 @@ mod process_tests {
             profile_id: "private-test-profile".into(),
         };
         let mut state = super::super::DolphinLaunchState {
+            claim: None,
+            offer: None,
             tracked: Some((
                 key,
                 super::super::DolphinLaunchStage::Running {

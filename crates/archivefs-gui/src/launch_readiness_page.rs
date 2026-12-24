@@ -907,13 +907,36 @@ impl TypedLaunchRequest {
         pcsx2: &mut Pcsx2LaunchState,
         standalone: &mut StandaloneLaunchState,
         amiga_whdload: &mut AmigaWHDLoadLaunchState,
+        claim: Option<launch_choice::UseClaim>,
     ) {
+        use launch_choice::ClaimedStart;
+        // The claim is offered for this one start only and withdrawn after.
+        retroarch.offer_claim(None);
+        dolphin.offer_claim(None);
+        pcsx2.offer_claim(None);
+        amiga_whdload.offer_claim(None);
         match self {
-            Self::RetroArch(request, playlist) => retroarch.start(request, playlist),
-            Self::Dolphin(request) => dolphin.start(request),
-            Self::Pcsx2(request, evidence) => pcsx2.start(request, evidence),
-            Self::Standalone(request) => standalone.start(request),
-            Self::AmigaWHDLoad(request) => amiga_whdload.start(request),
+            Self::RetroArch(request, playlist) => {
+                retroarch.offer_claim(claim);
+                retroarch.start(request, playlist);
+                retroarch.offer_claim(None);
+            }
+            Self::Dolphin(request) => {
+                dolphin.offer_claim(claim);
+                dolphin.start(request);
+                dolphin.offer_claim(None);
+            }
+            Self::Pcsx2(request, evidence) => {
+                pcsx2.offer_claim(claim);
+                pcsx2.start(request, evidence);
+                pcsx2.offer_claim(None);
+            }
+            Self::Standalone(request) => standalone.start_with_claim(request, claim),
+            Self::AmigaWHDLoad(request) => {
+                amiga_whdload.offer_claim(claim);
+                amiga_whdload.start(request);
+                amiga_whdload.offer_claim(None);
+            }
         }
     }
 }
@@ -1323,21 +1346,7 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
         });
     };
 
-    let has_remembered = plan
-        .candidates
-        .iter()
-        .any(|candidate| candidate.preference == CandidatePreference::Remembered);
-    let has_sole_eligible = plan
-        .candidates
-        .iter()
-        .any(|candidate| candidate.preference == CandidatePreference::SoleEligible);
-    let preferred = |candidate: &&LaunchCandidate| {
-        (!has_remembered && !has_sole_eligible)
-            || (has_remembered && candidate.preference == CandidatePreference::Remembered)
-            || (!has_remembered
-                && has_sole_eligible
-                && candidate.preference == CandidatePreference::SoleEligible)
-    };
+    let preferred = preferred_filter(plan);
     // A multi-disc game whose playlist cannot be prepared safely is blocked
     // with its reason; Gamer never falls through to another emulator that
     // would silently start one disc.
@@ -1879,6 +1888,10 @@ enum AmigaWHDLoadProcess {
 #[derive(Default)]
 pub(crate) struct AmigaWHDLoadLaunchState {
     tracked: Option<(PathBuf, String, AmigaWHDLoadStage)>,
+    /// The one-time choice this start was made with, if any.
+    claim: Option<launch_choice::UseClaim>,
+    /// What a button offers its start (see [`launch_choice::ClaimedStart`]).
+    offer: Option<launch_choice::UseClaim>,
 }
 
 enum AmigaWHDLoadStage {
@@ -1979,6 +1992,7 @@ impl AmigaWHDLoadLaunchState {
                 .map_err(|error: AmigaWHDLoadLaunchError| error.detail);
             let _ = sender.send(result);
         });
+        launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((path, adapter, AmigaWHDLoadStage::Starting(receiver)));
     }
 }
@@ -2078,9 +2092,7 @@ enum StandaloneLaunchStage {
 pub(crate) enum OnceNote {
     /// Nothing: no one-time choice was involved.
     None,
-    /// The start used it up (other standalone emulators).
-    Over,
-    /// An xemu choice is only used up by a start that succeeds: it stands.
+    /// Only a successful start uses it up: it stands.
     Stands,
 }
 
@@ -2089,13 +2101,201 @@ pub(crate) fn said_once_is_over(reason: String, note: OnceNote) -> String {
     let said = reason.trim_end().trim_end_matches('.').to_owned();
     match note {
         OnceNote::None => reason,
-        OnceNote::Over => {
-            format!("{said}. The one-time choice you made is over; press Play again.")
-        }
         OnceNote::Stands => format!(
-            "{said}. Nothing was started, and your one-time xemu choice still stands; press Play to try again."
+            "{said}. Nothing was started, and your one-time choice still stands; press Play to try again."
         ),
     }
+}
+
+fn phase_of<S>(
+    stage: Option<&S>,
+    classify: impl Fn(&S) -> launch_choice::StartPhase,
+) -> launch_choice::StartPhase {
+    stage.map_or(launch_choice::StartPhase::Idle, classify)
+}
+
+impl launch_choice::ClaimedStart for RetroArchLaunchState {
+    fn claim_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.claim
+    }
+    fn offer_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.offer
+    }
+    fn start_phase(&self) -> launch_choice::StartPhase {
+        use launch_choice::StartPhase::{Failed, Started, Starting};
+        phase_of(
+            self.tracked.as_ref().map(|(_, stage)| stage),
+            |stage| match stage {
+                RetroArchLaunchStage::Starting { .. }
+                | RetroArchLaunchStage::StartingCheats { .. } => Starting,
+                RetroArchLaunchStage::Failed { .. } | RetroArchLaunchStage::FailedCheats { .. } => {
+                    Failed
+                }
+                _ => Started,
+            },
+        )
+    }
+}
+
+impl launch_choice::ClaimedStart for DolphinLaunchState {
+    fn claim_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.claim
+    }
+    fn offer_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.offer
+    }
+    fn start_phase(&self) -> launch_choice::StartPhase {
+        use launch_choice::StartPhase::{Failed, Started, Starting};
+        phase_of(
+            self.tracked.as_ref().map(|(_, stage)| stage),
+            |stage| match stage {
+                DolphinLaunchStage::Starting { .. } => Starting,
+                DolphinLaunchStage::Failed { .. } => Failed,
+                _ => Started,
+            },
+        )
+    }
+}
+
+impl launch_choice::ClaimedStart for Pcsx2LaunchState {
+    fn claim_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.claim
+    }
+    fn offer_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.offer
+    }
+    fn start_phase(&self) -> launch_choice::StartPhase {
+        use launch_choice::StartPhase::{Failed, Started, Starting};
+        phase_of(
+            self.tracked.as_ref().map(|(_, stage)| stage),
+            |stage| match stage {
+                Pcsx2LaunchStage::Starting { .. } => Starting,
+                Pcsx2LaunchStage::Failed { .. } => Failed,
+                _ => Started,
+            },
+        )
+    }
+}
+
+impl launch_choice::ClaimedStart for AmigaWHDLoadLaunchState {
+    fn claim_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.claim
+    }
+    fn offer_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.offer
+    }
+    fn start_phase(&self) -> launch_choice::StartPhase {
+        use launch_choice::StartPhase::{Failed, Started, Starting};
+        phase_of(
+            self.tracked.as_ref().map(|(_, _, stage)| stage),
+            |stage| match stage {
+                AmigaWHDLoadStage::Starting(_) => Starting,
+                AmigaWHDLoadStage::Failed(_) => Failed,
+                _ => Started,
+            },
+        )
+    }
+}
+
+impl launch_choice::ClaimedStart for StandaloneLaunchState {
+    fn claim_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.claim
+    }
+    fn offer_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.offer
+    }
+    fn start_phase(&self) -> launch_choice::StartPhase {
+        use launch_choice::StartPhase::{Failed, Started, Starting};
+        phase_of(
+            self.tracked.as_ref().map(|(_, _, stage)| stage),
+            |stage| match stage {
+                StandaloneLaunchStage::Starting(_) => Starting,
+                StandaloneLaunchStage::Failed(_) => Failed,
+                _ => Started,
+            },
+        )
+    }
+    /// A standalone start reports its own success (the poll takes the claim
+    /// from the start itself); a failed one drops it.
+    fn take_success(&mut self) -> Option<launch_choice::UseClaim> {
+        if self.start_phase() == launch_choice::StartPhase::Failed {
+            self.claim = None;
+        }
+        self.succeeded.take()
+    }
+}
+
+/// The claim for a start of `candidate` of `plan`: only when the plan is the
+/// game the one-time choice belongs to AND this candidate is the very program
+/// the choice names.
+pub(crate) fn card_claim(
+    plan: &LaunchPlan,
+    candidate: &LaunchCandidate,
+    once: Option<&archivefs_core::launch::launch_choice::LaunchOnceChoice>,
+) -> Option<launch_choice::UseClaim> {
+    let once = once?;
+    (plan.platform_id.as_deref() == Some(once.platform_id.as_str())
+        && plan.game_key.as_deref() == Some(once.game_key.as_str())
+        && archivefs_core::launch::launch_choice::launch_option_id(&candidate.target)
+            == once.option_id)
+        .then(|| launch_choice::UseClaim {
+            game_key: once.game_key.clone(),
+            option_id: once.option_id.clone(),
+        })
+}
+
+/// The one candidate a Play starts, as `gamer_play_action` picks it: the
+/// preferred candidates that give a request, when exactly one does.
+/// Which candidates of `plan` Play may start: the remembered ones, else the
+/// sole eligible one, else all. ONE definition, used by `gamer_play_action_now`
+/// and by the claim of a Play, so they cannot drift apart.
+fn preferred_filter(plan: &LaunchPlan) -> impl Fn(&&LaunchCandidate) -> bool + Copy + use<> {
+    let has_remembered = plan
+        .candidates
+        .iter()
+        .any(|candidate| candidate.preference == CandidatePreference::Remembered);
+    let has_sole_eligible = plan
+        .candidates
+        .iter()
+        .any(|candidate| candidate.preference == CandidatePreference::SoleEligible);
+    move |candidate: &&LaunchCandidate| {
+        (!has_remembered && !has_sole_eligible)
+            || (has_remembered && candidate.preference == CandidatePreference::Remembered)
+            || (!has_remembered
+                && has_sole_eligible
+                && candidate.preference == CandidatePreference::SoleEligible)
+    }
+}
+
+fn the_started_candidate<'a>(
+    plan: &'a LaunchPlan,
+    has_request: impl Fn(&LaunchCandidate) -> bool,
+) -> Option<&'a LaunchCandidate> {
+    let preferred = preferred_filter(plan);
+    let mut found = plan
+        .candidates
+        .iter()
+        .filter(preferred)
+        .filter(|candidate| has_request(candidate));
+    let only = found.next()?;
+    found.next().is_none().then_some(only)
+}
+
+/// The one-time choice a Play is made with, from the candidate that Play
+/// actually starts (never from some other candidate of the plan): a route
+/// without a plan, or whose start cannot be traced to one candidate, takes
+/// no claim and never uses the choice up.
+pub(crate) fn use_claim(
+    input: &LaunchReadinessInput,
+    once: Option<&archivefs_core::launch::launch_choice::LaunchOnceChoice>,
+) -> Option<launch_choice::UseClaim> {
+    let LaunchReadinessInput::Plan { plan, .. } = input else {
+        return None;
+    };
+    let candidate = the_started_candidate(plan, |candidate| {
+        candidate_launch_request(input, plan, candidate).is_some()
+    })?;
+    card_claim(plan, candidate, once)
 }
 
 /// The longest a start waits for the held-answer check (it reads the set, its
@@ -2135,15 +2335,15 @@ pub(crate) struct StandaloneLaunchState {
         Vec<archivefs_core::identity_source::hashing::FileFingerprint>,
     )>,
     tracked: Option<(PathBuf, String, StandaloneLaunchStage)>,
-    /// How many starts have been pressed (a refused or failed one counts).
-    starts: u64,
-    /// The game the last start was for, when its request says (xemu).
-    last_start_game: Option<String>,
+    /// The one-time choice the start in flight was made with, if any.
+    claim: Option<launch_choice::UseClaim>,
+    /// What a button offers its start (see [`launch_choice::ClaimedStart`]).
+    offer: Option<launch_choice::UseClaim>,
     /// The game the one-time choice in force belongs to, and whether it is an
-    /// xemu choice (set each frame).
+    /// xemu choice (set each frame): only for what a refusal says.
     once_for: Option<(String, bool)>,
-    /// An xemu start that succeeded (game, program id), until it is taken.
-    xemu_succeeded: Option<(String, String)>,
+    /// A start that succeeded and has not been taken yet (set by the poll).
+    succeeded: Option<launch_choice::UseClaim>,
     disc_progress: Option<std::sync::Arc<disc_zip::DiscProgress>>,
     /// The user's optional melonDS cheat choice for the game on screen.
     melonds_cheats: Option<melonds_cheats::Choice>,
@@ -2273,8 +2473,7 @@ impl StandaloneLaunchState {
         if self.is_active() {
             return;
         }
-        self.starts += 1;
-        self.last_start_game = None;
+        self.claim = None;
         let (sender, receiver) = mpsc::channel();
         let storage = content.clone();
         thread::spawn(move || {
@@ -2309,8 +2508,7 @@ impl StandaloneLaunchState {
         if self.is_active() {
             return;
         }
-        self.starts += 1;
-        self.last_start_game = None;
+        self.claim = None;
         let (sender, receiver) = mpsc::channel();
         let storage = content.clone();
         thread::spawn(move || {
@@ -2380,21 +2578,28 @@ impl StandaloneLaunchState {
         let (next, changed) = match stage {
             StandaloneLaunchStage::Starting(receiver) => match receiver.try_recv() {
                 Ok(Ok(process)) => {
-                    self.note_start_result(match &process {
-                        StandaloneProcess::Xemu(xemu) => {
-                            Some((xemu.game_key.clone(), xemu.command_facts.profile_id.clone()))
-                        }
-                        _ => None,
-                    });
+                    // The xemu process names its own game and program (also
+                    // for a ZIP, known only after unpacking); any other
+                    // start succeeds with the claim taken from its plan.
+                    let claim = self.claim.take();
+                    self.succeeded = match &process {
+                        StandaloneProcess::Xemu(xemu) => Some(launch_choice::UseClaim::xemu(
+                            &xemu.game_key,
+                            &xemu.command_facts.profile_id,
+                        )),
+                        _ => claim,
+                    };
                     (StandaloneLaunchStage::Running(process), true)
                 }
                 Ok(Err(error)) => {
-                    self.note_start_result(None);
+                    self.claim = None;
+                    self.succeeded = None;
                     (StandaloneLaunchStage::Failed(error), true)
                 }
                 Err(TryRecvError::Empty) => (StandaloneLaunchStage::Starting(receiver), false),
                 Err(TryRecvError::Disconnected) => {
-                    self.note_start_result(None);
+                    self.claim = None;
+                    self.succeeded = None;
                     (
                         StandaloneLaunchStage::Failed("launch worker stopped unexpectedly".into()),
                         true,
@@ -2608,53 +2813,53 @@ impl StandaloneLaunchState {
             })
     }
 
-    /// How many standalone starts have been pressed so far.
-    pub(crate) fn starts_pressed(&self) -> u64 {
-        self.starts
-    }
-
     /// The game the one-time choice in force belongs to; set each frame so a
-    /// refused start can say the choice is over.
+    /// refused start can say the choice still stands.
     pub(crate) fn set_once_for(&mut self, once: Option<(String, bool)>) {
         self.once_for = once;
     }
 
-    /// Records how the start in flight ended: only a start that succeeded
-    /// counts for the one-time xemu choice.
+    /// Records how the start in flight ended (tests that stand for a poll):
+    /// only a start that succeeded counts for the one-time choice.
+    #[cfg(test)]
     pub(crate) fn note_start_result(&mut self, started: Option<(String, String)>) {
-        self.xemu_succeeded = started;
-    }
-
-    /// The game of an xemu start that succeeded since the last call.
-    pub(crate) fn take_xemu_success(&mut self) -> Option<(String, String)> {
-        self.xemu_succeeded.take()
-    }
-
-    /// The game the last start was for, when its request names it.
-    pub(crate) fn last_start_game(&self) -> Option<&str> {
-        self.last_start_game.as_deref()
+        self.succeeded =
+            started.map(|(game, program)| launch_choice::UseClaim::xemu(&game, &program));
     }
 
     pub(crate) fn start(&mut self, request: StandaloneLaunchRequest) {
-        self.starts += 1;
-        self.last_start_game = match &request {
-            StandaloneLaunchRequest::Xemu(xemu, ..) => Some(xemu.expected_game_key.clone()),
+        let offered = self.offer.take();
+        self.start_with_claim(request, offered);
+    }
+
+    /// Starts `request`, which was made with the one-time choice `claim`
+    /// names (if any). A start always takes the claim of its own press: a
+    /// second press replaces the first start, and the first one's result is
+    /// never heard again.
+    pub(crate) fn start_with_claim(
+        &mut self,
+        request: StandaloneLaunchRequest,
+        claim: Option<launch_choice::UseClaim>,
+    ) {
+        self.succeeded = None;
+        let xemu_game = match &request {
+            StandaloneLaunchRequest::Xemu(xemu, ..) => Some(xemu.expected_game_key.as_str()),
             _ => None,
         };
-        // What a refusal says about a one-time choice: an xemu one stands
-        // (only a success uses it up); another emulator's is over.
         let xbox_zip = matches!(
             &request,
             StandaloneLaunchRequest::DiscZip(zip) if zip.is_xemu()
         );
-        let once_over = match (&self.once_for, &self.last_start_game) {
-            (Some((game, true)), Some(start)) if game == start => OnceNote::Stands,
-            // A ZIP's game is known only after unpacking: its refusal
-            // names an xemu one-time choice as standing too.
-            (Some((_, true)), None) if xbox_zip => OnceNote::Stands,
-            (Some((_, false)), None) => OnceNote::Over,
+        // A refusal says the one-time choice stands when one is involved:
+        // this start's own claim, an xemu choice of the same game, or a
+        // ZIP's (its game is known only after unpacking).
+        let once_over = match &self.once_for {
+            _ if claim.is_some() => OnceNote::Stands,
+            Some((game, true)) if Some(game.as_str()) == xemu_game => OnceNote::Stands,
+            Some((_, true)) if xbox_zip => OnceNote::Stands,
             _ => OnceNote::None,
         };
+        self.claim = claim;
         self.vice_trainers.cancel_approval();
         let (path, adapter) = request.key();
         // Whichever page's button this was: a disk that is being moved or
@@ -3478,6 +3683,10 @@ enum CheatsLeftOut {
 pub(crate) struct RetroArchLaunchState {
     classic_pokes: classic_pokes::Chooser,
     tracked: Option<(RetroArchLaunchKey, RetroArchLaunchStage)>,
+    /// The one-time choice this start was made with, if any.
+    claim: Option<launch_choice::UseClaim>,
+    /// What a button offers its start (see [`launch_choice::ClaimedStart`]).
+    offer: Option<launch_choice::UseClaim>,
     /// The user's optional cheat file and choices for the game on screen.
     cheats: Option<retroarch_cheats::Choice>,
     /// The egui pass in which the card `cheats` belongs to was last drawn.
@@ -3704,7 +3913,7 @@ impl RetroArchLaunchState {
                     true
                 }
                 Err(TryRecvError::Empty) => {
-                    self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
+        self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
                     false
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -3760,7 +3969,7 @@ impl RetroArchLaunchState {
                     true
                 }
                 Err(TryRecvError::Empty) => {
-                    self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
+        self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
                     false
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -3986,6 +4195,7 @@ impl RetroArchLaunchState {
                 });
             let _ = sender.send(result);
         });
+        launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
     }
 
@@ -4102,6 +4312,7 @@ impl RetroArchLaunchState {
             let _ = sender.send(result);
         });
         self.cheats_left_out = Some((key.clone(), CheatsLeftOut::Waiting(note_receiver)));
+        launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
     }
 
@@ -4140,6 +4351,7 @@ impl RetroArchLaunchState {
                 });
             let _ = sender.send(result);
         });
+        launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
     }
 
@@ -4171,6 +4383,7 @@ impl RetroArchLaunchState {
                 }),
             );
         });
+        launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
     }
 
@@ -4530,6 +4743,10 @@ enum DolphinLaunchStage {
 #[derive(Default)]
 pub(crate) struct DolphinLaunchState {
     tracked: Option<(DolphinLaunchKey, DolphinLaunchStage)>,
+    /// The one-time choice this start was made with, if any.
+    claim: Option<launch_choice::UseClaim>,
+    /// What a button offers its start (see [`launch_choice::ClaimedStart`]).
+    offer: Option<launch_choice::UseClaim>,
 }
 
 impl DolphinLaunchState {
@@ -4649,6 +4866,7 @@ impl DolphinLaunchState {
             };
             let _ = sender.send(result);
         });
+        launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((key, DolphinLaunchStage::Starting { receiver }));
     }
 }
@@ -4697,6 +4915,10 @@ enum Pcsx2LaunchStage {
 #[derive(Default)]
 pub(crate) struct Pcsx2LaunchState {
     tracked: Option<(Pcsx2LaunchKey, Pcsx2LaunchStage)>,
+    /// The one-time choice this start was made with, if any.
+    claim: Option<launch_choice::UseClaim>,
+    /// What a button offers its start (see [`launch_choice::ClaimedStart`]).
+    offer: Option<launch_choice::UseClaim>,
     #[cfg(target_os = "linux")]
     cheats: pcsx2_cheats::State,
 }
@@ -4847,6 +5069,7 @@ impl Pcsx2LaunchState {
             };
             let _ = sender.send(result);
         });
+        launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((key, Pcsx2LaunchStage::Starting { receiver }));
     }
 }
@@ -8194,6 +8417,17 @@ fn show_candidate(
     // Answers worked out off this thread ask this window to draw again.
     row_link::remember_window(ui.ctx());
     let mut open_doctor = false;
+    // The one-time choice a Launch button of THIS card is made with: only
+    // this candidate, only when it is the very program that choice names.
+    let card_claim = card_claim(plan, candidate, launch_choices.once.as_ref());
+    {
+        use launch_choice::ClaimedStart;
+        retroarch_launch_state.offer_claim(card_claim.clone());
+        dolphin_launch_state.offer_claim(card_claim.clone());
+        pcsx2_launch_state.offer_claim(card_claim.clone());
+        amiga_whdload_launch_state.offer_claim(card_claim.clone());
+        standalone_launch_state.offer_claim(card_claim);
+    }
     widgets::card(ui, |ui| {
         let (name, profile) = target_labels(&candidate.target);
         let strict_mame_blocked = candidate.readiness == LaunchReadiness::Blocked
@@ -8487,6 +8721,14 @@ fn show_candidate(
             show_standalone_launch_action(ui, standalone_launch_state, request);
         }
     });
+    {
+        use launch_choice::ClaimedStart;
+        retroarch_launch_state.offer_claim(None);
+        dolphin_launch_state.offer_claim(None);
+        pcsx2_launch_state.offer_claim(None);
+        amiga_whdload_launch_state.offer_claim(None);
+        standalone_launch_state.offer_claim(None);
+    }
     open_doctor
 }
 

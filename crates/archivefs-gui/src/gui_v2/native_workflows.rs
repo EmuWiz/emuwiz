@@ -2511,7 +2511,19 @@ impl NativeWorkflows {
                     && let launch_readiness_page::TypedLaunchRequest::RetroArch(r, None) = &*request
                     && launch_readiness_page::library_cheats::has_cheats(r)
                 {
+                    let claim = launch_readiness_page::use_claim(
+                        &input,
+                        self.app.emulator_readiness.launch_choices.once.as_ref(),
+                    );
+                    launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
+                        &mut self.app.launch_retroarch,
+                        claim,
+                    );
                     self.app.launch_retroarch.start_library_cheats(r.clone());
+                    launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
+                        &mut self.app.launch_retroarch,
+                        None,
+                    );
                     self.app.launch_system_trial = None;
                     return PlayOutcome::Started;
                 }
@@ -2521,16 +2533,35 @@ impl NativeWorkflows {
                     && let launch_readiness_page::TypedLaunchRequest::Pcsx2(r, evidence) = &*request
                     && launch_readiness_page::library_cheats::has_ps2_cheats_on(r)
                 {
+                    let claim = launch_readiness_page::use_claim(
+                        &input,
+                        self.app.emulator_readiness.launch_choices.once.as_ref(),
+                    );
+                    launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
+                        &mut self.app.launch_pcsx2,
+                        claim,
+                    );
                     self.app.launch_pcsx2.start_library_cheats(r, evidence);
+                    launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
+                        &mut self.app.launch_pcsx2,
+                        None,
+                    );
                     self.app.launch_system_trial = None;
                     return PlayOutcome::Started;
                 }
+                // The one-time choice this start is made with, from the same
+                // plan the request was built from; only a success uses it up.
+                let claim = launch_readiness_page::use_claim(
+                    &input,
+                    self.app.emulator_readiness.launch_choices.once.as_ref(),
+                );
                 request.start(
                     &mut self.app.launch_retroarch,
                     &mut self.app.launch_dolphin,
                     &mut self.app.launch_pcsx2,
                     &mut self.app.launch_standalone,
                     &mut self.app.launch_amiga_whdload,
+                    claim,
                 );
                 // A one-time "Try anyway" is consumed by this attempt.
                 self.app.launch_system_trial = None;
