@@ -1368,11 +1368,10 @@ pub(crate) fn first_save_on_undo(
         .entries
         .iter()
         .flat_map(|entry| {
-            let ran = match entry.state {
-                EntryState::Planned | EntryState::Skipped => false,
-                EntryState::ApplyFailed => false,
-                _ => true,
-            };
+            let ran = !matches!(
+                entry.state,
+                EntryState::Planned | EntryState::Skipped | EntryState::ApplyFailed
+            );
             [
                 Some(entry.source_path.as_path()),
                 ran.then_some(entry.destination_path.as_path()),
