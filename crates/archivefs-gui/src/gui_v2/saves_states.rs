@@ -134,6 +134,8 @@ pub(super) struct SavesStatesState {
     pub(super) modified: super::save_centre_rows::Modified,
     /// The console of each RetroArch memory card, read by the inventory worker.
     pub(super) card_looks: super::save_centre_rows::CardLooks,
+    /// "Forget this drive" for disconnected drives (records only).
+    pub(super) forget: super::forget_drive::State,
     /// The library game each listed save is verifiably tied to (the same
     /// identity rule as the per-game page), for its name and cover.
     pub(super) row_games: super::save_centre_rows::RowGames,
@@ -501,7 +503,12 @@ pub(super) fn roots_that_answer(
                 .map(|found| gate.judged(&root.path, found))
             {
                 None => DID_NOT_ANSWER,
-                Some(archivefs_core::bounded_paths::Storage::Disconnected) => DISCONNECTED,
+                Some(archivefs_core::bounded_paths::Storage::Disconnected) => {
+                    if let Some(drive) = gate.drive_of(&root.path) {
+                        silent.disconnected.push((root.path.clone(), drive));
+                    }
+                    DISCONNECTED
+                }
                 Some(_) => return true,
             };
             silent.warnings.push(format!(
@@ -563,6 +570,52 @@ pub(super) mod folder_mounts {
     ) -> Result<(), String> {
         archivefs_core::save_library::state_origin::save_json(path, known)
     }
+
+    /// Drives the person chose to forget while EmuWiz runs, until they are
+    /// mounted again: a check that was already running when they were
+    /// forgotten does not write them back.
+    static FORGOTTEN: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    /// One writer of the file at a time (a check, or Forget).
+    static FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Forgets `drive`: every folder remembered on it is taken out of `file`
+    /// (none: only this run remembers it). Only this record changes; no save
+    /// folder or file is opened. Returns how many folders were taken out.
+    /// Worker thread only.
+    pub(in super::super) fn forget(file: Option<&Path>, drive: &Path) -> Result<usize, String> {
+        let _one_writer = FILE.lock().unwrap_or_else(|held| held.into_inner());
+        FORGOTTEN
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .insert(drive.to_path_buf());
+        let Some(file) = file else {
+            return Ok(0);
+        };
+        let mut known = read(file);
+        let before = known.len();
+        known.retain(|_, mount| mount != drive);
+        let removed = before - known.len();
+        if removed > 0 {
+            write(file, &known)?;
+        }
+        Ok(removed)
+    }
+
+    /// Writes what a check remembered, without the drives forgotten since
+    /// that are still away (`mounted`: whether a drive is in the mount table
+    /// now; one that is back is remembered again as usual).
+    pub(in super::super) fn keep_checked(
+        file: &Path,
+        mut known: BTreeMap<PathBuf, PathBuf>,
+        mounted: impl Fn(&Path) -> bool,
+    ) -> Result<(), String> {
+        let _one_writer = FILE.lock().unwrap_or_else(|held| held.into_inner());
+        let mut forgotten = FORGOTTEN.lock().unwrap_or_else(|held| held.into_inner());
+        forgotten.retain(|drive| !mounted(drive));
+        known.retain(|_, mount| !forgotten.contains(mount));
+        write(file, &known)
+    }
 }
 
 /// The save folders a check left out because their storage did not answer.
@@ -574,6 +627,9 @@ pub(super) struct Silent {
     pub(super) emulators: Vec<String>,
     /// One warning per folder, ending in [`DID_NOT_ANSWER`].
     pub(super) warnings: Vec<String>,
+    /// Each disconnected folder with the drive it is on (offered to be
+    /// forgotten: [`super::forget_drive`]).
+    pub(super) disconnected: Vec<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 impl Silent {
@@ -592,11 +648,17 @@ impl Silent {
     pub(super) fn add_noted(
         &mut self,
         noted: Vec<(std::path::PathBuf, archivefs_core::bounded_paths::Storage)>,
+        gate: &archivefs_core::bounded_paths::PathGate,
     ) {
         for (folder, why) in noted {
             if !self.folders.contains(&folder) {
                 let said = match why {
-                    archivefs_core::bounded_paths::Storage::Disconnected => DISCONNECTED,
+                    archivefs_core::bounded_paths::Storage::Disconnected => {
+                        if let Some(drive) = gate.drive_of(&folder) {
+                            self.disconnected.push((folder.clone(), drive));
+                        }
+                        DISCONNECTED
+                    }
                     _ => DID_NOT_ANSWER,
                 };
                 self.warnings
@@ -1562,6 +1624,7 @@ fn show_records(
         Vec<archivefs_core::launch::LaunchBlocker>,
     )>,
 ) {
+    super::forget_drive::apply(ui.ctx(), &mut app.saves_states);
     let Some(inventory) = app.saves_states.inventory.as_ref() else {
         // The check starts by itself once the library is there: say so,
         // with no buttons that suggest the person has to do something.
@@ -1688,6 +1751,18 @@ fn show_records(
         .filter(|record| not_checked_now(record))
         .count();
     storage_note(ui, &inventory.warnings, kept);
+    let kept_paths: Vec<&std::path::Path> = inventory
+        .records
+        .iter()
+        .filter(|record| not_checked_now(record))
+        .map(|record| record.path.as_path())
+        .collect();
+    super::forget_drive::offer(
+        ui,
+        &app.saves_states.forget,
+        &kept_paths,
+        app.saves_states.loading,
+    );
     ui.horizontal_wrapped(|ui| {
         for (filter, label) in [
             (Filter::All, "All"),
@@ -4835,7 +4910,7 @@ mod tests {
             started.elapsed()
         );
         let mut silent_found = Silent::default();
-        silent_found.add_noted(check.not_answering());
+        silent_found.add_noted(check.not_answering(), &check);
         assert_eq!(silent_found.folders, silent_folders, "each named once");
         fresh.warnings.extend(silent_found.warnings.iter().cloned());
         // The list before: the same saves, all answering then.
