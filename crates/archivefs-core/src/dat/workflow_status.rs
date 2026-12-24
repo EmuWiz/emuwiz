@@ -210,8 +210,10 @@ pub struct GameCounts {
     /// Checked, and no catalogue settles them.
     pub checked_without_match: usize,
     pub need_choice: usize,
-    /// Can be checked now, or must be checked again.
+    /// Not checked yet, or to be checked again; EmuWiz does it by itself.
     pub to_check: usize,
+    /// Of `to_check`: the last try did not finish, and the next one waits.
+    pub tried_again: usize,
     /// Cannot be checked now: no catalogue, no system, or no file.
     pub waiting: usize,
     /// Why those wait.
@@ -240,7 +242,7 @@ const ARCADE_FILES: &str = "Arcade files";
 /// See [`WorkflowStatus::game_parts`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameParts {
-    /// "146,935 games".
+    /// "1,200 games".
     pub all: String,
     pub parts: Vec<GamePart>,
     /// Empty when there is nothing to add.
@@ -258,8 +260,6 @@ pub struct WhyWaiting {
     pub file_away: usize,
     /// Read only when the person allows it.
     pub on_network: usize,
-    /// The last try could not read them; tried again by itself.
-    pub tried: usize,
 }
 
 impl WhyWaiting {
@@ -270,7 +270,6 @@ impl WhyWaiting {
             (self.system_unknown, "for their system"),
             (self.file_away, "for their drive"),
             (self.on_network, "on network storage"),
-            (self.tried, "for the next try"),
         ];
         let most = all.iter().max_by_key(|(games, _)| *games)?;
         let others = all.iter().filter(|(games, _)| *games > 0).count() > 1;
@@ -290,7 +289,7 @@ impl GameCounts {
         let (no_match, unsettled) = counts.compared_with_special_lists();
         let compared = no_match + unsettled;
         let checked = all.checked_no_match + all.checked_unsettled;
-        let waiting = all.waiting_total() + all.tried_again_later + all.unplaced;
+        let waiting = all.waiting_total() + all.unplaced;
         Self {
             // An old place of a file is no game: it would be in the total and
             // in none of the parts shown beside it.
@@ -302,14 +301,14 @@ impl GameCounts {
             arcade_complete: all.arcade_sets_complete,
             checked_without_match: checked.saturating_sub(compared),
             need_choice: all.needs_choice,
-            to_check: all.ready_to_check + all.needs_checking_again,
+            to_check: all.ready_to_check + all.tried_again_later + all.needs_checking_again,
+            tried_again: all.tried_again_later + all.checked_again_later,
             waiting: waiting + compared,
             why_waiting: WhyWaiting {
                 no_catalogue: wait(WaitingFor::Catalogue) + compared,
                 system_unknown: wait(WaitingFor::SystemKnown),
                 file_away: wait(WaitingFor::FileAccess),
                 on_network: wait(WaitingFor::NetworkStorage),
-                tried: all.tried_again_later,
             },
             moved: all.file_moved,
             checked_now: 0,
@@ -318,7 +317,7 @@ impl GameCounts {
     }
 }
 
-/// "90,151 of 140,986 games verified.": the one sentence every page has.
+/// "1,200 of 2,000 games verified.": the one sentence every page has.
 pub fn verified_of(verified: usize, games: usize) -> String {
     format!(
         "{} of {} verified.",
@@ -908,7 +907,13 @@ impl WorkflowStatus {
             (
                 "Still to check",
                 g.to_check,
-                "EmuWiz checks these by itself.".into(),
+                match g.tried_again {
+                    0 => "EmuWiz checks these by itself.".to_string(),
+                    n => format!(
+                        "EmuWiz checks these by itself. For {} the last try did not finish; the next one follows later.",
+                        number(n)
+                    ),
+                },
             ),
             (
                 "Waiting",
@@ -1016,10 +1021,6 @@ impl WorkflowStatus {
                         "they are"
                     }
                 ),
-            ),
-            (
-                why.tried,
-                "the last try did not finish (tried, will be tried again)".to_string(),
             ),
         ];
         parts.sort_by_key(|(games, _)| std::cmp::Reverse(*games));
@@ -1591,7 +1592,7 @@ fn counted(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", number(n), if n == 1 { one } else { many })
 }
 
-/// `146935` as `146,935`.
+/// `1200` as `1,200`.
 pub fn number(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
@@ -1634,11 +1635,11 @@ mod tests {
     fn every_catalogue_of_the_list_is_accounted_for() {
         let mut facts = counted_facts();
         facts.catalogues = Some(CatalogueOverview {
-            in_list: 466,
-            switched_on: 458,
-            with_system: 179,
-            without_system: 279,
-            in_use: 179,
+            in_list: 500,
+            switched_on: 490,
+            with_system: 200,
+            without_system: 290,
+            in_use: 200,
             choices: vec![SystemChoice {
                 id: "gb".into(),
                 name: "gb".into(),
@@ -1652,16 +1653,16 @@ mod tests {
             ..Default::default()
         }];
         let [line, _] = WorkflowStatus::new(facts.clone()).count_lines();
-        // 179 + 1 + 278 + 8 = 466.
+        // 200 + 1 + 289 + 10 = 500.
         assert!(
             line.ends_with(
-                "Of the 287 others in your list, 1 waits for its system, 278 are not needed \
-                 for your games and 8 are switched off."
+                "Of the 300 others in your list, 1 waits for its system, 289 are not needed \
+                 for your games and 10 are switched off."
             ),
             "{line}"
         );
         if let Some(all) = &mut facts.catalogues {
-            (all.in_list, all.switched_on, all.without_system) = (179, 179, 0);
+            (all.in_list, all.switched_on, all.without_system) = (200, 200, 0);
             all.choices.clear();
         }
         let [line, _] = WorkflowStatus::new(facts).count_lines();
@@ -1688,7 +1689,7 @@ mod tests {
         facts.downloads.never_compared = 11;
         facts.downloads.next_check_in_days = Some(3);
         if let Some(catalogues) = &mut facts.catalogues {
-            catalogues.without_system = 278;
+            catalogues.without_system = 290;
         }
         let status = WorkflowStatus::new(facts.clone());
         assert_eq!(status.overall, Overall::Ready);
@@ -1699,7 +1700,7 @@ mod tests {
         assert!(
             status.needs[1]
                 .sentence
-                .contains("278 catalogues are not needed")
+                .contains("290 catalogues are not needed")
         );
 
         // Games without a catalogue are named, though nothing is wrong.
@@ -1715,7 +1716,7 @@ mod tests {
 
         facts.downloads.updates = 4;
         facts.games = Some(GameCounts {
-            games: 146_935,
+            games: 2_000,
             need_choice: 1,
             ..Default::default()
         });
@@ -1723,14 +1724,14 @@ mod tests {
         assert_eq!(status.headline, "2 things need you.");
         assert_eq!(status.next_step(), Some(&Step::ChooseMatches));
         assert_eq!(status.needs[1].step.label(), "Download 4 updates");
-        assert!(status.count_lines()[1].contains("146,935"));
+        assert!(status.count_lines()[1].contains("2,000"));
     }
 
     #[test]
     fn only_a_system_with_waiting_games_is_worth_a_question() {
         let mut facts = counted_facts();
         if let Some(catalogues) = &mut facts.catalogues {
-            catalogues.without_system = 280;
+            catalogues.without_system = 300;
             catalogues.choices = [("md", "Mega Drive"), ("gb", "GameBoy")]
                 .map(|(id, system)| SystemChoice {
                     id: id.into(),
@@ -1752,7 +1753,7 @@ mod tests {
         assert_eq!(status.needs[0].step, Step::ChooseSystems);
         assert!(!status.needs[0].in_details());
         assert!(status.needs.iter().any(|need| need.step == Step::ShowUnused
-            && need.sentence.starts_with("279 catalogues are not needed")));
+            && need.sentence.starts_with("299 catalogues are not needed")));
         assert_eq!(status.systems_to_choose().len(), 1);
 
         // Two that name one system each are used in one press; one that names
@@ -1791,7 +1792,7 @@ mod tests {
         assert_eq!(status.needs[0].step, Step::SetSystems { ids });
         assert_eq!(status.systems_to_choose().len(), 1);
         assert!(status.needs.iter().any(|need| need.step == Step::ShowUnused
-            && need.sentence.starts_with("278 catalogues are not needed")));
+            && need.sentence.starts_with("298 catalogues are not needed")));
     }
 
     #[test]
@@ -1870,15 +1871,15 @@ mod tests {
         assert_eq!(systems_without_catalogue(&counts), [waits]);
         let parts = |of: &GameCounts| (of.checked_without_match, of.to_check, of.waiting);
         let games = GameCounts::from_collection(&counts);
-        assert_eq!(parts(&games), (7, 2, 9));
-        let why = &games.why_waiting;
-        assert_eq!((why.no_catalogue, why.tried), (7, 2), "the same number");
-        assert_eq!(games.verified + 7 + 2 + 9, games.games);
+        assert_eq!(parts(&games), (7, 4, 7));
+        assert_eq!(games.why_waiting.no_catalogue, 7, "the same number");
+        assert_eq!(games.tried_again, 2, "not checked yet, like the others");
+        assert_eq!(games.verified + 7 + 4 + 7, games.games);
 
         // With a normal list they count as before.
         counts.lists.insert("GameCube".into(), normal);
         assert!(systems_without_catalogue(&counts).is_empty());
-        assert_eq!(parts(&GameCounts::from_collection(&counts)), (14, 2, 2));
+        assert_eq!(parts(&GameCounts::from_collection(&counts)), (14, 4, 0));
 
         let from = |system| normal_list_from(system).map(|(who, _)| who);
         assert_eq!(from("GameCube"), Some("Redump"));
@@ -1887,7 +1888,7 @@ mod tests {
         assert_eq!(from("PlayStation Vita"), Some("No-Intro"));
     }
 
-    /// 55 catalogues in use and not one more verified game: it has to say why.
+    /// Many catalogues in use and not one more verified game: it has to say why.
     #[test]
     fn new_catalogues_that_verify_nothing_say_why() {
         let one = |ready, again, reasons: &[(&str, usize)]| Buckets {
@@ -1912,13 +1913,13 @@ mod tests {
         const NOTHING: &str = "No catalogue of the system could give a definitive result for it";
         let (a, b) = (one(0, 0, &[(format, 3)]), one(0, 2, &[(format, 4)]));
         let none = Buckets {
-            checked_no_match: 1_200,
+            checked_no_match: 2_000,
             ..Default::default()
         };
         assert_eq!(
             line(&[&a, &b, &none]).unwrap(),
-            "Checked 1,207 games with the new catalogues: none could be verified. \
-             Why: not listed in them (1,200); file format not covered (7). \
+            "Checked 2,007 games with the new catalogues: none could be verified. \
+             Why: not listed in them (2,000); file format not covered (7). \
              2 could not be read and will be tried again."
         );
         let mut some = one(5, 0, &[(format, 1)]);
@@ -2000,11 +2001,11 @@ mod tests {
     #[test]
     fn the_page_says_why_games_wait() {
         let mut counts = CollectionCounts::default();
-        counts.all.waiting = [(WaitingFor::Catalogue, 5_073), (WaitingFor::FileAccess, 3)].into();
+        counts.all.waiting = [(WaitingFor::Catalogue, 5_000), (WaitingFor::FileAccess, 3)].into();
         let mut facts = counted_facts();
         assert_eq!(WorkflowStatus::new(facts.clone()).waiting_line(), None);
         facts.games = Some(GameCounts::from_collection(&counts));
-        facts.systems_without_catalogue = [("Sharp X68000", 2_945), ("Amiga", 2_128)]
+        facts.systems_without_catalogue = [("Sharp X68000", 3_000), ("Amiga", 2_000)]
             .map(|(system, games)| SystemWithoutCatalogue {
                 system: system.into(),
                 games,
@@ -2013,7 +2014,7 @@ mod tests {
             .into();
         assert_eq!(
             WorkflowStatus::new(facts).waiting_line().unwrap(),
-            "Waiting: 5,073 because no normal game list covers their system or kind of file, \
+            "Waiting: 5,000 because no normal game list covers their system or kind of file, \
              such as Sharp X68000 and Amiga; 3 because their file can\u{2019}t be reached now."
         );
         let one = GameCounts {
@@ -2062,14 +2063,14 @@ mod tests {
         let status = WorkflowStatus::new(facts.clone());
         assert_eq!(status.verified_line(None), "15 of 20 games verified.");
         // The library that is loaded is newer than the last count.
-        let loaded = Some((90_151, 140_986));
+        let loaded = Some((1_200, 2_000));
         assert_eq!(
             status.verified_line(loaded),
-            "90,151 of 140,986 games verified."
+            "1,200 of 2,000 games verified."
         );
         assert!(line.ends_with("counted again in a moment."), "{line}");
         for (at, says) in [
-            (CountAt::LookedAt(41_250), "41,250 entries looked at so far"),
+            (CountAt::LookedAt(1_000), "1,000 entries looked at so far"),
             (
                 CountAt::StandsStill,
                 "waits for a drive that does not answer",
@@ -2111,14 +2112,14 @@ mod tests {
                 step: "unpacking".into(),
             },
             done: 1200,
-            total: Some(4743),
+            total: Some(5_000),
             at: None,
             can_cancel: true,
             stopping: false,
         });
         assert_eq!(
             WorkflowStatus::new(facts).headline,
-            "Working: Importing a catalogue pack: unpacking, 1,200 of 4,743."
+            "Working: Importing a catalogue pack: unpacking, 1,200 of 5,000."
         );
     }
 
@@ -2134,10 +2135,10 @@ mod tests {
             line(&facts),
             "Since the catalogues changed: 120 games newly verified, none lost a verified result."
         );
-        facts.change.as_mut().unwrap().since_unknown = 286;
+        facts.change.as_mut().unwrap().since_unknown = 200;
         let said = line(&facts);
         assert!(said.contains("none lost a verified result."), "{said}");
-        assert!(said.contains("286 saved results do not hold"), "{said}");
+        assert!(said.contains("200 saved results do not hold"), "{said}");
         facts.catalogues.as_mut().unwrap().new = 5;
         assert!(line(&facts).starts_with("So far"), "5 are not read yet");
         let lines = WorkflowStatus::new(facts.clone()).count_lines();
@@ -2157,18 +2158,18 @@ mod tests {
     #[test]
     fn an_imported_pack_says_what_using_it_changes() {
         let mut facts = counted_facts();
-        let pack_of_2884 = || ReadyPack {
+        let a_pack = || ReadyPack {
             pack_id: "pack".into(),
-            catalogues: 2884,
+            catalogues: 3_000,
             change: PackChange {
-                added: 2750,
+                added: 2_900,
                 newer: 3,
                 same: 54,
                 systems: vec!["Sharp X68000"],
                 ..Default::default()
             },
         };
-        facts.ready_pack = Some(pack_of_2884());
+        facts.ready_pack = Some(a_pack());
         let status = WorkflowStatus::new(facts.clone());
         assert_eq!(status.headline, "Everything is ready.", "an offer");
         // What needs the person comes before it.
@@ -2184,7 +2185,7 @@ mod tests {
         assert_eq!(status.pack_for("ScummVM"), None);
         let said = &status.needs[1].sentence;
         for part in [
-            "Your TOSEC pack is not in use yet. If you use it, up to 2,750 catalogues are added, 3 newer versions replace older ones \
+            "Your TOSEC pack is not in use yet. If you use it, up to 2,900 catalogues are added, 3 newer versions replace older ones \
              and 54 take the place of the same ones in your list.",
             "some results can change",
             "You can undo this",
@@ -2192,11 +2193,11 @@ mod tests {
             assert!(said.contains(part), "{said}");
         }
         assert_eq!(status.needs[1].step.label(), "Use it");
-        let pack = pack_of_2884();
+        let pack = a_pack();
         assert_eq!(pack.line(15), "A newer TOSEC pack is ready.");
-        assert_eq!(pack.line(0), "Your TOSEC pack is ready: 2,884 catalogues.");
+        assert_eq!(pack.line(0), "Your TOSEC pack is ready: 3,000 catalogues.");
         let used = PackUsed {
-            added: 2789,
+            added: 2_900,
             off: 0,
             replaced: 54,
             had: 15,
@@ -2205,7 +2206,7 @@ mod tests {
         };
         assert_eq!(
             used.sentence(),
-            "2,789 catalogues of the pack were added and are being read now. 54 took the place of the same or older \
+            "2,900 catalogues of the pack were added and are being read now. 54 took the place of the same or older \
              ones in your list. 15 were in your list already. 80 were not added: EmuWiz does not \
              recognise them as TOSEC catalogues yet."
         );

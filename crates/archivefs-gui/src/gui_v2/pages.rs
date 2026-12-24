@@ -3729,8 +3729,18 @@ impl App {
                     ui.add_sized(size, egui::Button::new(label).wrap())
                 }
             };
+            use super::game_verification_guidance::Action as Check;
+            let says = match check {
+                Check::AddCatalogue => {
+                    "This game is verified. A catalogue with file names can also name it. Opens your catalogues."
+                }
+                Check::Review => "This game is verified. Opens its saved result.",
+                _ => {
+                    "Checks only this game's file against a trusted catalogue. You see a preview first; the file is not read until you confirm."
+                }
+            };
             if tile(ui, NavIcon::Magnifier, check.label())
-                .on_hover_text("Checks only this game's file against a trusted catalogue. You see a preview first; the file is not read until you confirm.")
+                .on_hover_text(says)
                 .clicked()
             {
                 // No known system: Check Games opens on its system list, not

@@ -1117,6 +1117,44 @@ fn the_card_offers_one_button_and_names_it_for_what_it_really_does() {
     );
 }
 
+/// Checking again would find the same short code. The way on is a catalogue
+/// with file names, where the system has one that is not in use.
+#[test]
+fn a_game_only_a_software_list_verified_is_not_sent_to_check_again() {
+    use archivefs_core::dat::model::DatEcosystem;
+    let (verified, game) = verified_game();
+    let mut database = Database::open_or_create(&verified.database_path).unwrap();
+    assert!(!only_short_codes(&game, &database), "a list with names");
+    let mut saved = verified.persisted_identity().unwrap().unwrap();
+    saved.source.ecosystem = Some(DatEcosystem::MAMESoftwareList);
+    database
+        .persist_library_dat_identity(game.archive.id, &saved)
+        .unwrap();
+    assert!(only_short_codes(&game, &database));
+
+    // No-Intro has a list for this system, and none is in use.
+    let add = without_a_name("Game Boy Advance", &[]);
+    assert_eq!((add.reason, add.action), ("Verified", Action::AddCatalogue));
+    assert_eq!(
+        Action::one_game_check(&game, Some(&add)),
+        Action::AddCatalogue
+    );
+    assert!(
+        add.explanation.to_lowercase().contains("file name"),
+        "{}",
+        add.explanation
+    );
+    // No provider of names for this one: the saved result, never a check.
+    let none = without_a_name("Amstrad GX4000", &[]);
+    assert_eq!(
+        Action::one_game_check(&game, Some(&none)),
+        Action::Review,
+        "{none:?}"
+    );
+    // An ordinary verified game keeps its button.
+    assert_eq!(Action::one_game_check(&game, None), Action::Recheck);
+}
+
 /// Everything the drawn card says, as plain text.
 fn drawn(
     headline: &str,

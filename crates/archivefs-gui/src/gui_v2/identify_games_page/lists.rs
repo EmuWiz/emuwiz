@@ -681,9 +681,9 @@ impl App {
             let missing = families_missing(counts, system);
             let subtitle = format!("{}. {}", games(unlisted), unlisted_help(&used, &missing));
             let actions: &[&str] = if missing.is_empty() {
-                &["Show these games"]
+                &["Show this system"]
             } else {
-                &["Show these games", "Get a catalogue"]
+                &["Show this system", "Get a catalogue"]
             };
             let row = ListRow {
                 name: archivefs_core::platform::display_name_for(system),
@@ -722,7 +722,7 @@ impl App {
                 name: archivefs_core::platform::display_name_for(system),
                 subtitle: &subtitle,
                 date: "",
-                actions: &["Show these games", "Get a catalogue"],
+                actions: &["Show this system", "Get a catalogue"],
                 icon: None,
             };
             match page_kit::list_row(ui, &row) {
@@ -826,10 +826,8 @@ pub(super) fn row_label(check: &GameCheck, special_lists_only: bool) -> Option<(
         CheckWhy::Waiting(WaitingFor::SystemKnown) => (1, "has no system yet"),
         CheckWhy::Unsettled(_) => (2, "checked, not confirmed"),
         CheckWhy::Ready => (3, "not checked yet"),
-        CheckWhy::NeedsCheckingAgain => (3, "to be checked again"),
-        CheckWhy::TriedAgainLater | CheckWhy::CheckedAgainLater => {
-            (3, "the last try did not finish; tried again by itself")
-        }
+        CheckWhy::TriedAgainLater => (3, "not checked yet; tried again by itself"),
+        CheckWhy::NeedsCheckingAgain | CheckWhy::CheckedAgainLater => (3, "to be checked again"),
         CheckWhy::Waiting(WaitingFor::Catalogue) => (4, "waits for a catalogue"),
         CheckWhy::Waiting(WaitingFor::FileAccess) => (4, "file not reachable now"),
         CheckWhy::Waiting(WaitingFor::NetworkStorage) => {

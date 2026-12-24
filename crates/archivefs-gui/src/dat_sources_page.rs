@@ -1044,6 +1044,7 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) save_state: DatSaveState,
     /// The catalogue imported by hand last in this session.
     pub(crate) last_import: Option<String>,
+    pub(crate) added_lists: Vec<String>,
     /// What the last saved change took out of use and can be put back.
     pub(crate) put_back: Vec<String>,
     /// Outcome of the last explicit platform assignment (`Ok` = saved).
@@ -3839,6 +3840,8 @@ pub(crate) struct DatSourcesPageState {
     /// The catalogue imported by hand last, so the page can say which system
     /// it was given, or ask for one.
     last_import: Option<String>,
+    /// Lists EmuWiz added by itself for the library, and what became of them.
+    added_lists: Vec<String>,
     put_back: Vec<put_back::PutBack>,
     /// The last background-check count this page has taken up.
     seen_check_generation: u64,
@@ -4276,6 +4279,7 @@ impl DatSourcesPageState {
             catalogue_check: None,
             import_autosave: None,
             last_import: None,
+            added_lists: Vec::new(),
             put_back: Vec::new(),
             seen_check_generation: 0,
             list_changes: Vec::new(),
@@ -6583,9 +6587,23 @@ impl DatSourcesPageState {
         }
     }
 
-    /// Persists a new managed source immediately. Unlike local DAT sources,
-    /// this configuration is not a draft: it grants only the fixed typed MAME
-    /// descriptor authority, and must survive a restart before any download.
+    #[cfg(test)]
+    pub(crate) fn added_lists(&self) -> &[String] {
+        &self.added_lists
+    }
+
+    /// Takes up what a background step says about the lists it added, and
+    /// reads the managed sources again: they are in the file, not yet here.
+    pub(crate) fn show_added_lists(&mut self, lines: &[String]) {
+        if self.added_lists == lines {
+            return;
+        }
+        self.added_lists = lines.to_vec();
+        self.managed_sources_from_disk();
+        self.managed_statuses.look_again();
+        self.start_catalogue_check();
+    }
+
     /// The managed sources as the file has them now: a background step (the
     /// per-system lists added for the library) may have written to it while
     /// this page was open, and saving the page's older copy would write
@@ -6598,6 +6616,9 @@ impl DatSourcesPageState {
         self.managed_sources.clone()
     }
 
+    /// Persists a new managed source immediately. Unlike local DAT sources,
+    /// this configuration is not a draft: it grants only the fixed typed MAME
+    /// descriptor authority, and must survive a restart before any download.
     fn add_managed_mame_software_list(&mut self, authoritative_name: String) {
         self.managed_action_error = None;
         if self.managed_load_error.is_some() {
@@ -8855,6 +8876,7 @@ impl DatSourcesPageState {
             removals_wait,
             recognition,
             last_import: self.last_import.clone(),
+            added_lists: self.added_lists.clone(),
             put_back: self.put_back_lines(),
             save_results: self.save_results.values().cloned().collect(),
             load_error: self.load_error.clone(),

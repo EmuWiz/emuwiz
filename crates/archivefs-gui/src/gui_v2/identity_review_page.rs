@@ -855,7 +855,14 @@ fn show_state(
                 let case = saved.and_then(|saved| {
                     archivefs_core::dat::title_choice::match_case(saved, &file_name(game))
                 });
+                // Several short codes of a MAME software list: nothing to choose.
+                let no_titles = saved
+                    .filter(|_| case.is_none())
+                    .and_then(archivefs_core::dat::title_choice::no_choice_sentence);
                 match (saved, case) {
+                    _ if no_titles.is_some() => {
+                        ui.add(egui::Label::new(no_titles.unwrap_or_default()).wrap());
+                    }
                     (
                         Some(saved),
                         Some(archivefs_core::dat::title_choice::MatchCase::SameBytes {

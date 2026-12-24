@@ -10251,7 +10251,7 @@ fn home_the_page_and_its_list_say_the_same_number_without_gone_games() {
     }
     database
         .execute(
-            "UPDATE archives SET last_verified_missing_at = '2026-09-22T16:18:04Z' WHERE id = ?1",
+            "UPDATE archives SET last_verified_missing_at = '2026-09-22T00:00:00Z' WHERE id = ?1",
             [ids[1]],
         )
         .unwrap();

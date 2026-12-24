@@ -606,11 +606,14 @@ fn games_that_could_not_be_read_have_a_line_of_their_own() {
         ..Default::default()
     };
     let line = counts_text(&counts);
-    assert!(line.contains("1 tried, will be tried again"), "{line}");
+    assert!(
+        line.contains("1 not checked yet, tried again by itself"),
+        "{line}"
+    );
     assert!(!line.contains("ready"), "{line}");
     let lines = system_lines(&counts);
     assert!(
-        lines[0].contains("1 tried, will be tried again"),
+        lines[0].contains("1 not checked yet, tried again by itself"),
         "{lines:?}"
     );
 }

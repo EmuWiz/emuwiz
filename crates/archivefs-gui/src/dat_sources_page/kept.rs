@@ -21,6 +21,11 @@ impl<T> Counted<T> {
     pub(super) fn changes(&self) -> u64 {
         self.changes
     }
+
+    /// What was made of it is made again: files it tells of have changed.
+    pub(super) fn look_again(&mut self) {
+        self.changes += 1;
+    }
 }
 
 impl<T> Deref for Counted<T> {

@@ -884,16 +884,16 @@ fn every_number_is_whole_and_inside_the_window() {
     let fixture = Fixture::new();
     let status = fixture.page().workflow_status(Identification {
         games: Some(GameCounts {
-            games: 140_986,
-            verified: 90_164,
-            checked_without_match: 9_269,
-            to_check: 1_670,
-            waiting: 10_921,
-            need_choice: 20,
-            arcade_sets: 28_899,
-            arcade_complete: 26_424,
-            matched_before: 26,
-            installed: 17,
+            games: 100_000,
+            verified: 60_000,
+            checked_without_match: 8_000,
+            to_check: 1_000,
+            waiting: 10_000,
+            need_choice: 50,
+            arcade_sets: 20_900,
+            arcade_complete: 19_000,
+            matched_before: 30,
+            installed: 20,
             ..Default::default()
         }),
         ..Default::default()

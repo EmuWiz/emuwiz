@@ -90,6 +90,10 @@ pub fn match_case(identity: &PersistedLibraryDatIdentity, file_name: &str) -> Op
     else {
         return None;
     };
+    // Short codes are no titles: choosing one would name nothing.
+    if crate::database::names_games_by_short_code(identity.source.ecosystem) {
+        return None;
+    }
     // The same title listed twice is one title to choose, not two buttons.
     let mut entries: Vec<String> = Vec::new();
     for entry in &identity.ambiguous_candidates {
@@ -259,10 +263,21 @@ pub fn no_choice_kind(identity: &PersistedLibraryDatIdentity) -> Option<NoChoice
     })
 }
 
+/// Said when a MAME software list has several entries for one file.
+const SEVERAL_SHORT_CODES: &str = "A MAME software list has this file under more than one short code. Those are no titles, so there is nothing to choose, and your file name is kept. You can still play it.";
+
 /// The one sentence for a result with nothing to choose, true for the case and
 /// never asking for a decision. `None` when the result is not a disagreement.
 /// It promises nothing the catalogue was not asked.
 pub fn no_choice_sentence(identity: &PersistedLibraryDatIdentity) -> Option<String> {
+    if crate::database::names_games_by_short_code(identity.source.ecosystem)
+        && matches!(
+            identity.verification_state,
+            DatVerificationState::AmbiguousMultipleCandidates { .. }
+        )
+    {
+        return Some(SEVERAL_SHORT_CODES.into());
+    }
     Some(match no_choice_kind(identity)? {
         NoChoiceKind::BadDump => "The catalogue knows this exact file, but lists it as a bad dump, so EmuWiz does not mark it as verified. You can still play it.".to_string(),
         NoChoiceKind::NoDump => "The catalogue lists this file only as a placeholder: it has no good dump to compare with, so EmuWiz does not mark it as verified. You can still play it.".to_string(),

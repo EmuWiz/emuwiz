@@ -50,6 +50,9 @@ pub(super) fn show(
         ] {
             action = action.take().or(asked);
         }
+        for line in &view.added_lists {
+            ui.add(egui::Label::new(egui::RichText::new(line).weak()).wrap());
+        }
         show_errors(ui, view);
         ui.separator();
         for (status, installed) in family_status_panel::statuses(view) {

@@ -507,25 +507,47 @@ pub fn mesen_nes_catalogue_evidence_at(
         .as_ref()
         .zip(archive_id)
         .and_then(|(db, id)| db.verified_dat_name_for_archive(id, &catalogues).ok());
+    let chosen_by_person = |source: &str| {
+        let saved = database
+            .as_ref()
+            .zip(archive_id)
+            .and_then(|(db, id)| db.library_dat_identity_for_item(id, source).ok());
+        saved
+            .flatten()
+            .is_some_and(|saved| saved.person_choice.is_some())
+    };
+    evidence_of(verified, chosen_by_person, &catalogues)
+}
+
+/// What the saved checks of a game say about starting it. A MAME software list
+/// gives no file name, but it verified the game all the same; it belongs to
+/// no pack with a headered catalogue.
+fn evidence_of(
+    verified: Option<crate::database::VerifiedDatName>,
+    chosen_by_person: impl Fn(&str) -> bool,
+    catalogues: &std::collections::HashMap<String, ConfiguredCatalogue>,
+) -> MesenNesCatalogueEvidence {
+    use crate::database::{SOFTWARE_LIST_NAMES_NO_FILE, VerifiedDatName};
     match verified {
-        Some(crate::database::VerifiedDatName::Usable { dat_source_id, .. })
-            if !database
-                .as_ref()
-                .zip(archive_id)
-                .and_then(|(db, id)| db.library_dat_identity_for_item(id, &dat_source_id).ok())
-                .flatten()
-                .is_some_and(|saved| saved.person_choice.is_some()) =>
+        Some(VerifiedDatName::Usable { dat_source_id, .. })
+            if !chosen_by_person(&dat_source_id) =>
         {
             MesenNesCatalogueEvidence {
                 library_verified: true,
                 headered_catalogue: catalogues
                     .get(&dat_source_id)
-                    .and_then(|verified| headered_nes_catalogue_for(verified, &catalogues)),
+                    .and_then(|verified| headered_nes_catalogue_for(verified, catalogues)),
+            }
+        }
+        Some(VerifiedDatName::NotUsable(why)) if why == SOFTWARE_LIST_NAMES_NO_FILE => {
+            MesenNesCatalogueEvidence {
+                library_verified: true,
+                headered_catalogue: None,
             }
         }
         _ => MesenNesCatalogueEvidence {
             library_verified: false,
-            headered_catalogue: sole_headered_nes_catalogue(&catalogues),
+            headered_catalogue: sole_headered_nes_catalogue(catalogues),
         },
     }
 }

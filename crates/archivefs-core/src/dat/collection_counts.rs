@@ -80,12 +80,12 @@ pub struct Buckets {
     /// for a person's choice. Only games where choosing settles it: entries
     /// that merely resemble the file, or disagree, are `checked_unsettled`.
     pub needs_choice: usize,
-    /// No current result, and a scan found the file gone from this place
-    /// (`last_verified_missing_at`): an old location the file left, often with
-    /// the same game now verified at its new place. Not a game that still needs
-    /// checking, so it is never queued or counted as unchecked. Nothing is
-    /// deleted or merged; Clean Up Library can tidy such records. A game that
-    /// already has a result keeps it and is counted by that result.
+    /// A scan found the file gone from this place (`last_verified_missing_at`)
+    /// while the folder's own storage is there: an old location the file left,
+    /// often with the same game now verified at its new place. Decided before
+    /// anything else, whatever result was once saved for it, so it is never
+    /// queued or counted as a game. Nothing is deleted or merged; Clean Up
+    /// Library can tidy such records.
     pub file_moved: usize,
     /// An earlier result is no longer current (file or catalogue changed).
     pub needs_checking_again: usize,

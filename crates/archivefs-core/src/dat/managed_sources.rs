@@ -763,7 +763,7 @@ fn canonical_system_id(value: &str) -> Option<&'static str> {
 }
 
 /// What the person is told for each list [`top_up_lists_for_owned_systems`]
-/// added: which catalogue and why ("because you have 25 Amstrad GX4000
+/// added: which catalogue and why ("because you have 12 Amstrad GX4000
 /// games"). `owned` is the library's games per system, as it names them.
 #[must_use]
 pub fn added_list_sentences(
@@ -1616,12 +1616,12 @@ mod tests {
     #[test]
     fn the_person_is_told_which_catalogue_was_added_and_why() {
         let owned = std::collections::BTreeMap::from([
-            ("Amstrad GX4000".to_string(), 25usize),
+            ("Amstrad GX4000".to_string(), 12usize),
             ("Sega Mega Drive".to_string(), 3),
         ]);
         assert_eq!(
             added_list_sentences(&["gx4000".to_string()], &owned),
-            vec!["Added the Amstrad GX4000 catalogue, because you have 25 Amstrad GX4000 games."]
+            vec!["Added the Amstrad GX4000 catalogue, because you have 12 Amstrad GX4000 games."]
         );
         // A list outside the table says nothing.
         assert!(added_list_sentences(&["nes".to_string()], &owned).is_empty());

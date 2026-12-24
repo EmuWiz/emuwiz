@@ -1240,7 +1240,7 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     }
     if a.tried_again_later > 0 {
         parts.push(format!(
-            "{} tried, will be tried again",
+            "{} not checked yet, tried again by itself",
             count(a.tried_again_later)
         ));
     }
@@ -1306,7 +1306,7 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
         }
         if b.tried_again_later > 0 {
             why.push(format!(
-                "{} tried, will be tried again by itself",
+                "{} not checked yet, tried again by itself",
                 count(b.tried_again_later)
             ));
         }

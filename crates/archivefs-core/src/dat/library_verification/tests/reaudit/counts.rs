@@ -101,7 +101,7 @@ fn a_special_list_is_no_normal_list_for_its_system() {
     assert_eq!(waits(&c), Some((1, false)));
 }
 
-/// 286 such games were "verified" on Home and "checked without a match" on the
+/// Such games were "verified" on Home and "checked without a match" on the
 /// catalogue page: an audit by sets of an ordinary list had them as well.
 #[test]
 fn a_verified_game_stays_verified_when_its_set_was_audited_too() {
@@ -145,7 +145,7 @@ fn a_verified_game_stays_verified_when_its_set_was_audited_too() {
     assert_eq!(shown.checked_without_match, 0, "a set in an arcade list");
 }
 
-/// 102 such games were "still to check" for ever: nothing can check a game
+/// Such games were "still to check" for ever: nothing can check a game
 /// again before its system is known.
 #[test]
 fn an_outdated_result_of_a_game_without_a_system_waits_for_the_system() {
@@ -190,7 +190,7 @@ fn a_game_that_could_not_be_read_today_has_a_place_of_its_own() {
     assert_eq!(c.unchecked(), before.unchecked(), "it still needs a check");
     assert_eq!(c.by_game[&3].why, CheckWhy::TriedAgainLater);
     let status = crate::dat::workflow_status::GameCounts::from_collection(&c);
-    assert_eq!((status.to_check, status.why_waiting.tried), (2, 1));
+    assert_eq!((status.to_check, status.tried_again), (3, 1));
 }
 
 #[test]
@@ -387,11 +387,11 @@ fn a_missing_file_is_never_a_decision() {
     assert_eq!(c.by_game[&1].why, CheckWhy::FileMoved);
 }
 
-/// Marked as gone, but its drive is away: it may be there again tomorrow, and
-/// nobody is asked for the system of a game that is not here. Detect Systems
-/// leaves such a game out too.
+/// Marked as gone, but the library never recorded which storage the folder is
+/// on, so nothing shows that the file is really gone. Nobody is asked for the
+/// system of a game that is not here, and Detect Systems leaves it out too.
 #[test]
-fn a_game_marked_gone_on_a_drive_that_is_away_is_no_decision() {
+fn a_game_marked_gone_on_storage_never_recorded_is_no_decision() {
     use crate::dat::game_check::CheckWhy;
     let f = one_file_two_titles();
     f.mark_missing_on_unknown_storage(1);
