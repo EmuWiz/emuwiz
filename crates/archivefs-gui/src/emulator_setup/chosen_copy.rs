@@ -540,6 +540,59 @@ pub(crate) fn unusable<Others: IntoIterator<Item = PathBuf>>(
         .collect()
 }
 
+/// What the window is told about the copy chosen for `choice_id` without
+/// reading the disk: the facts a worker found ([`super::program_facts`]), or
+/// `Checking` while it looks. The disk is read on the worker only.
+pub(crate) fn copies_known(choice_id: &str, platform: &str) -> super::program_facts::Facts {
+    use super::program_facts::{FactKind, ProgramFacts, Subject, facts, shared};
+    use archivefs_core::emulator_install_choice as choices;
+    let id = choice_id.to_owned();
+    facts(
+        shared(),
+        &Subject::now(FactKind::Copies, choice_id, platform, 0, 0),
+        move || ProgramFacts::Copies {
+            chosen: choices::chosen_program(&id),
+            problem: choices::chosen_copy_problem(&id),
+            others: other_copies(&id),
+        },
+    )
+}
+
+/// The entries for emulators whose chosen copy has not been looked at yet:
+/// "still checking", which holds Play exactly where an unusable copy would,
+/// so nothing starts on a guess. `ids` are the choice ids still being looked
+/// at; one that already has a usable settings folder is left out.
+#[must_use]
+pub(crate) fn still_checking(
+    profiles: &[StandaloneProfileInput],
+    ids: &[String],
+    chosen: impl Fn(&str) -> Option<String>,
+) -> Vec<Unusable> {
+    CHOOSABLE
+        .iter()
+        .filter(|entry| ids.iter().any(|id| id == entry.choice_id))
+        .filter(|entry| {
+            !profiles
+                .iter()
+                .any(|profile| profile.adapter_id == entry.adapter_id && profile.eligible)
+        })
+        .filter_map(|entry| {
+            let chosen = chosen(entry.choice_id)?;
+            Some(Unusable {
+                adapter_id: entry.adapter_id,
+                sentence: format!(
+                    "EmuWiz is still checking the {} you chose ({chosen}). Play waits until it has.",
+                    entry.display_name
+                ),
+                choice_id: entry.choice_id,
+                display_name: entry.display_name,
+                problem: None,
+                chosen: Some(chosen),
+            })
+        })
+        .collect()
+}
+
 /// Drops what is untrue for this game: a chosen Flatpak that Play starts for
 /// floppy games only is no refusal on a floppy (ADF) game; Amiberry's own
 /// check of the disk says why when it refuses one.
@@ -900,6 +953,20 @@ mod tests {
         assert_eq!(chosen_not_used_in_setup("mGBA", &native, on_path), None);
         assert_eq!(chosen_not_used_in_setup("PCSX2", &appimage, on_path), None);
         assert_eq!(chosen_not_used_in_setup("Mesen", &appimage, on_path), None);
+    }
+
+    #[test]
+    fn a_copy_not_yet_looked_at_holds_play_and_says_it_is_still_checking() {
+        let ids = vec!["cemu".to_owned()];
+        let chosen = |_: &str| Some("/apps/Cemu.AppImage".to_owned());
+        let held = still_checking(&[input("cemu", false)], &ids, chosen);
+        assert_eq!(held.len(), 1);
+        assert!(held[0].sentence.contains("still checking the Cemu"));
+        assert_eq!(held[0].problem, None);
+        // A usable settings folder of it needs no wait; nothing chosen, none.
+        assert!(still_checking(&[input("cemu", true)], &ids, chosen).is_empty());
+        assert!(still_checking(&[input("cemu", false)], &ids, |_| None).is_empty());
+        assert!(still_checking(&[input("cemu", false)], &[], chosen).is_empty());
     }
 
     fn input(adapter_id: &'static str, eligible: bool) -> StandaloneProfileInput {

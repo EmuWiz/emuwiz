@@ -2257,24 +2257,52 @@ impl ReadinessSources<'_> {
                 crate::emulator_setup::chosen_copy::offered_for(choice_id, platform)
             })
         };
+        // Whether the chosen copy is still there, and the other copies, are
+        // read from the disk by a worker; the window is handed what is known.
+        let platform_id = chosen_platform.clone().unwrap_or_default();
+        let still_looking = std::cell::RefCell::new(Vec::<String>::new());
+        let known = |choice_id: &str| {
+            use crate::emulator_setup::program_facts::Facts;
+            match crate::emulator_setup::chosen_copy::copies_known(choice_id, &platform_id) {
+                Facts::Known(found) => Some(found),
+                _ => {
+                    still_looking.borrow_mut().push(choice_id.to_owned());
+                    None
+                }
+            }
+        };
         let mut chosen_unusable = crate::emulator_setup::chosen_copy::unusable(
             &standalone_profiles,
             |choice_id| {
-                if offered_here(choice_id) {
-                    archivefs_core::emulator_install_choice::chosen_copy_problem(choice_id)
-                } else {
-                    None
+                if !offered_here(choice_id) {
+                    return None;
+                }
+                match known(choice_id)?.as_ref() {
+                    crate::emulator_setup::program_facts::ProgramFacts::Copies {
+                        problem, ..
+                    } => problem.clone(),
                 }
             },
             crate::emulator_setup::chosen_copy::chosen_copy_named,
             |choice_id| {
-                if offered_here(choice_id) {
-                    crate::emulator_setup::chosen_copy::other_copies(choice_id)
-                } else {
-                    Vec::new()
+                if !offered_here(choice_id) {
+                    return Vec::new();
+                }
+                match known(choice_id).as_deref() {
+                    Some(crate::emulator_setup::program_facts::ProgramFacts::Copies {
+                        others,
+                        ..
+                    }) => others.clone(),
+                    None => Vec::new(),
                 }
             },
         );
+        let waiting = still_looking.into_inner();
+        chosen_unusable.extend(crate::emulator_setup::chosen_copy::still_checking(
+            &standalone_profiles,
+            &waiting,
+            crate::emulator_setup::chosen_copy::chosen_copy_named,
+        ));
         crate::emulator_setup::chosen_copy::keep_true_for_content(&mut chosen_unusable, &content);
         crate::emulator_setup::chosen_copy::add_missing_entries(
             &mut standalone_profiles,
