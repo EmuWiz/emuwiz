@@ -57,7 +57,7 @@ use crate::launch::integration::{
     DiscoveredStandaloneProfile, LaunchPlanResults, build_launch_plan_from_results,
 };
 use crate::launch::pcsx2_command::{
-    PCSX2_SUPPORTED_PLATFORM_ID, Pcsx2Command, build_pcsx2_command_plan, direct_ps2_extension,
+    PCSX2_SUPPORTED_PLATFORM_ID, Pcsx2Command, direct_ps2_extension,
 };
 use crate::launch::planning::{
     CanonicalIdentityStatus, LaunchContainerKind, LaunchContentKind, LaunchContentRef, LaunchTarget,
@@ -107,6 +107,19 @@ pub struct Pcsx2LaunchRequest {
     pub expected_user_directory_mode: Pcsx2UserDirectoryMode,
     /// Native, AppImage or Flatpak, as shown at readiness time.
     pub expected_installation: crate::launch::installation::LaunchInstallation,
+    /// What the card said about the BIOS when Play was pressed. A BIOS that was
+    /// verified and now is one PCSX2 would choose itself is never started on
+    /// silently: the player is asked again.
+    pub expected_firmware: Pcsx2ExpectedFirmware,
+}
+
+/// The BIOS state a launch request was made from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pcsx2ExpectedFirmware {
+    /// The BIOS was verified against the catalogue.
+    Verified,
+    /// PCSX2 was going to choose a BIOS itself, as the card said.
+    EmulatorChooses,
 }
 
 // ---------------------------------------------------------------------------
@@ -168,6 +181,8 @@ pub enum Pcsx2LaunchPreflightErrorKind {
     /// [`LaunchReadiness::Ready`] - covers both `ReadyWithWarnings` and
     /// `Blocked`.
     CandidateNotReady,
+    /// The card showed a verified BIOS, but now PCSX2 would choose one itself.
+    FirmwareChanged,
     /// The matched candidate's content is not the narrow, direct,
     /// non-mounted plain-file shape this phase supports, even though its
     /// readiness reported `Ready` - defense in depth against a future
@@ -401,7 +416,22 @@ pub fn preflight_pcsx2_launch(
         })?;
 
     // --- strict readiness + content-shape gate ---
-    if candidate.readiness != LaunchReadiness::Ready {
+    // Ready, or (PCSX2 choosing a BIOS itself, never verified) Ready with that
+    // one note and nothing else.
+    let pcsx2_chooses_bios = candidate.readiness == LaunchReadiness::ReadyWithWarnings
+        && candidate.firmware == crate::launch::readiness::FirmwareReadiness::EmulatorChooses
+        && candidate.blockers.is_empty()
+        && !candidate.warnings.is_empty()
+        && candidate.warnings.iter().all(|warning| {
+            warning.kind == crate::launch::readiness::LaunchWarningKind::Pcsx2ChoosesBios
+        });
+    if pcsx2_chooses_bios && request.expected_firmware == Pcsx2ExpectedFirmware::Verified {
+        return Err(preflight_error(
+            Pcsx2LaunchPreflightErrorKind::FirmwareChanged,
+            "the BIOS was verified when Play was pressed, but PCSX2 would now choose one itself",
+        ));
+    }
+    if candidate.readiness != LaunchReadiness::Ready && !pcsx2_chooses_bios {
         return Err(preflight_error(
             Pcsx2LaunchPreflightErrorKind::CandidateNotReady,
             format!(
@@ -421,11 +451,23 @@ pub fn preflight_pcsx2_launch(
     }
 
     // --- 9: rebuild the command plan ---
-    let command_plan = build_pcsx2_command_plan(
+    let bios_grants = crate::launch::pcsx2_command::pcsx2_bios_grants_for(
+        &binding_result,
+        profile,
+        &inspection_with_firmware.bios_selection,
+    )
+    .map_err(|reason| {
+        preflight_error(
+            Pcsx2LaunchPreflightErrorKind::CommandBlocked,
+            format!("the selected BIOS cannot be given to the sandbox: {reason}"),
+        )
+    })?;
+    let command_plan = crate::launch::pcsx2_command::build_pcsx2_command_plan_with_grants(
         &identity_status,
         Some(&verified_serial),
         candidate,
         &binding_result,
+        &bios_grants,
     );
     if !command_plan.blockers.is_empty() {
         return Err(preflight_error(

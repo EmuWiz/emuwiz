@@ -49,7 +49,9 @@ use super::audit_cache::{AuditCacheConfig, AuditCacheMetrics, AuditHashCache};
 use super::audit_targets::{AuditPopulation, AuditPopulationBasis, AuditTargets, RemoteFiles};
 use super::{DatSourceKind, validation};
 use crate::dat::archive::lha::{LhaError, LhaProvider};
-use crate::dat::archive::limits::{ArchiveLimits, MAX_ARCHIVE_RUN_LOGICAL_BYTES};
+use crate::dat::archive::limits::{
+    ArchiveLimits, MAX_ARCHIVE_RUN_LOGICAL_BYTES, MEMBER_COUNT, too_many_files,
+};
 use crate::dat::archive::rar::{RarArchiveSource, RarError, RarProvider};
 use crate::dat::archive::sevenz::SevenZArchiveSource;
 use crate::dat::archive::zip::ZipArchiveSource;
@@ -320,6 +322,10 @@ pub struct DatAuditOutcome {
     /// text heuristic. `None` for a combined multi-source audit.
     #[serde(default)]
     pub catalogue_ecosystem: Option<DatEcosystem>,
+    /// Set for a TOSEC list of X68000 disks that EmuWiz itself downloaded,
+    /// going by its own record of that download.
+    #[serde(skip)]
+    pub downloaded_disks: Option<crate::dat::dim_contents::DownloadedDisks>,
     /// A No-Intro representation stated by the DAT header and classified by
     /// the existing importer. `None` means this is not a No-Intro catalogue;
     /// `Some(Unknown)` is an inspected No-Intro catalogue whose header did
@@ -1059,6 +1065,14 @@ pub fn run_dat_audit_with_targets(
         report.summary = combined_summary(&report.entries);
     }
 
+    let downloaded_disks = super::super::dim_contents::is_x68000(request.platform.as_deref())
+        .then(|| {
+            super::super::dim_contents::DownloadedDisks::recorded(
+                &request.dat_path,
+                catalogue_sha256.as_deref()?,
+            )
+        })
+        .flatten();
     let outcome = DatAuditOutcome {
         source_id: request.source_id.clone(),
         source_display_name: request.source_display_name.clone(),
@@ -1074,6 +1088,7 @@ pub fn run_dat_audit_with_targets(
         catalogue_author,
         catalogue_homepage,
         catalogue_ecosystem,
+        downloaded_disks,
         catalogue_variant,
         content: DatAuditContentOutcome {
             selection: content_selection,
@@ -1866,6 +1881,7 @@ pub fn run_combined_dat_audit_with_targets(
         catalogue_author: None,
         catalogue_homepage: None,
         catalogue_ecosystem: None,
+        downloaded_disks: None,
         catalogue_variant: None,
         content: DatAuditContentOutcome {
             selection: ContentSelectionPolicy::AllEntries,
@@ -2028,6 +2044,8 @@ struct LoadedCombinedCatalogue {
     /// evidence path.  This is only a performance gate; every positive match
     /// is still cryptographically checked by `merge_combined_evidence`.
     may_match_lha_slave: bool,
+    /// `(game, file)` where that one file is not, or may not be, the whole game.
+    not_whole: std::collections::HashSet<(String, String)>,
 }
 
 fn load_combined_catalogue(
@@ -2087,6 +2105,20 @@ fn load_combined_catalogue(
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("slave"))
     });
+    let not_whole = parsed
+        .games
+        .iter()
+        .filter(|game| {
+            game.unsupported_structure
+                || game.roms.len() > 1
+                || !game.disks.is_empty()
+                || !game.parts.is_empty()
+        })
+        .flat_map(|game| {
+            let files = game.roms.iter();
+            files.map(|rom| (game.name.clone(), rom.name.clone()))
+        })
+        .collect();
     Ok(LoadedCombinedCatalogue {
         source: source.clone(),
         entries: parsed.source.entry_count,
@@ -2097,6 +2129,7 @@ fn load_combined_catalogue(
         index: DatIndex::build(&parsed),
         names,
         may_match_lha_slave,
+        not_whole,
     })
 }
 
@@ -2199,7 +2232,10 @@ fn merge_combined_evidence_over(
             content: None,
         };
     }
-    let Some((first_source, first_game, first_rom, first_algorithm)) = exact.first() else {
+    let named = named_by(&exact);
+    let Some((first_source, first_game, first_rom, first_algorithm)) =
+        named.and_then(|index| exact.get(index)).or(exact.first())
+    else {
         // Keep useful non-exact diagnostics, but never allow a filename-only
         // result from one catalogue to eclipse hash evidence from another.
         // S03-06: catalogues that each reach a *different* Probable identity
@@ -2271,9 +2307,7 @@ fn merge_combined_evidence_over(
             content: None,
         };
     };
-    let same_identity = exact
-        .iter()
-        .all(|(_, game, rom, _)| game == first_game && rom == first_rom);
+    let same_identity = named.is_some();
     let known_platform = exact
         .iter()
         .filter_map(|(source, _, _, _)| source.source.platform.as_deref())
@@ -2316,6 +2350,28 @@ fn merge_combined_evidence_over(
         evidence,
         content,
     }
+}
+
+/// Which of the catalogues that matched the same bytes names them: the first
+/// when all agree. Names that differ only by a release number in front agree
+/// too, when each was matched by SHA-1 or SHA-256; then it is the plain one.
+/// `None` when they disagree.
+fn named_by<T>(exact: &[(T, String, String, &'static str)]) -> Option<usize> {
+    use crate::dat::release_names::plain_name;
+    let (_, first_game, first_rom, _) = exact.first()?;
+    if exact
+        .iter()
+        .all(|(_, game, rom, _)| game == first_game && rom == first_rom)
+    {
+        return Some(0);
+    }
+    if !exact.iter().all(|(.., by)| by.starts_with("SHA-")) {
+        return None;
+    }
+    let games: Vec<&str> = exact.iter().map(|(_, game, ..)| game.as_str()).collect();
+    let roms: Vec<&str> = exact.iter().map(|(_, _, rom, _)| rom.as_str()).collect();
+    let (game, rom) = (games[plain_name(&games)?], roms[plain_name(&roms)?]);
+    (0..exact.len()).find(|&index| games[index] == game && roms[index] == rom)
 }
 
 fn evidence_source(
@@ -2472,7 +2528,7 @@ fn audit_combined_archives(
                     total_members: 0,
                     completion: ArchivePassCompletion::Incomplete {
                         reason: ArchivePassStopReason::SourceError {
-                            detail: format!("{error:?}"),
+                            detail: open_failure(&error),
                         },
                     },
                     members: Vec::new(),
@@ -2543,7 +2599,18 @@ fn audit_combined_archives(
             members,
             combined_identity: None,
         };
-        archive.combined_identity = combined_archive_identity(&archive);
+        // One file is the whole game only where a catalogue that lists it says
+        // so. (A WHDLoad package is known by its slave, never by a disk.)
+        archive.combined_identity = combined_archive_identity(&archive).filter(|identity| {
+            archive.format == "lha"
+                || identity.evidence_sources.iter().any(|source| {
+                    let entry = (source.game_name.clone(), source.rom_name.clone());
+                    catalogues.iter().any(|catalogue| {
+                        catalogue.source.source_id == source.source_id
+                            && !catalogue.not_whole.contains(&entry)
+                    })
+                })
+        });
         archives.push(archive);
     }
     Ok((archives, bytes_hashed))
@@ -2797,10 +2864,23 @@ const LHA_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// the same supervised per-member envelope as the optional RAR backend.
 const LHA_MEMBER_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Why an archive could not be opened, as the report keeps it.
+fn open_failure(error: &ArchiveMemberSourceError) -> String {
+    match error {
+        ArchiveMemberSourceError::RefusedLimits { reason } if *reason == MEMBER_COUNT => {
+            too_many_files()
+        }
+        other => format!("{other:?}"),
+    }
+}
+
 fn lha_open_error(error: LhaError) -> ArchiveMemberSourceError {
     match error {
         LhaError::Cancelled => ArchiveMemberSourceError::Cancelled,
         LhaError::RefusedLimits { reason } => ArchiveMemberSourceError::RefusedLimits { reason },
+        LhaError::TooManyMembers { .. } => ArchiveMemberSourceError::RefusedLimits {
+            reason: MEMBER_COUNT,
+        },
         LhaError::BackendNotFound | LhaError::Unsupported { .. } => {
             ArchiveMemberSourceError::Unsupported {
                 detail: error.to_string(),
@@ -2934,16 +3014,30 @@ fn audit_archives(
         if is_lha_path(path) && lha_provider.is_none() {
             lha_provider = Some(LhaProvider::discover(LHA_DISCOVERY_TIMEOUT));
         }
-        let identity_before = crate::dat::rename_apply::capture_identity(path).ok();
-        let mut source = match open_archive_source(
-            path,
-            trusted,
-            ArchiveLimits::default(),
-            cancel,
-            rar_provider.as_ref(),
-            lha_provider.as_ref(),
-        ) {
-            Ok(source) => source,
+        let identity_before = super::archive_reads::identity(path);
+        // Another catalogue of this screening had the same content unpacked.
+        let recalled = identity_before
+            .as_ref()
+            .and_then(|identity| super::archive_reads::recall(path, identity));
+        let unpacked = match recalled {
+            Some(kept) => Ok((kept, true)),
+            None => open_archive_source(
+                path,
+                trusted,
+                ArchiveLimits::default(),
+                cancel,
+                rar_provider.as_ref(),
+                lha_provider.as_ref(),
+            )
+            .map(|mut source| {
+                #[cfg(test)]
+                super::archive_reads::UNPACKED.with(|count| count.set(count.get() + 1));
+                let pass = source.verify_all(cancel, &mut run_budget);
+                ((source.archive_format(), pass), false)
+            }),
+        };
+        let ((format, mut pass), was_recalled) = match unpacked {
+            Ok(unpacked) => unpacked,
             Err(ArchiveMemberSourceError::Cancelled) => return Err(DatAuditError::Cancelled),
             Err(error) => {
                 archives.push(DatArchiveAudit {
@@ -2953,7 +3047,7 @@ fn audit_archives(
                     total_members: 0,
                     completion: ArchivePassCompletion::Incomplete {
                         reason: ArchivePassStopReason::SourceError {
-                            detail: format!("{error:?}"),
+                            detail: open_failure(&error),
                         },
                     },
                     members: Vec::new(),
@@ -2963,17 +3057,27 @@ fn audit_archives(
             }
         };
 
-        let mut pass = source.verify_all(cancel, &mut run_budget);
-        let identity_after = crate::dat::rename_apply::capture_identity(path).ok();
+        // Nothing was read since the proof when the result was recalled.
+        let identity_after = if was_recalled {
+            identity_before.clone()
+        } else {
+            super::archive_reads::identity(path)
+        };
         let stable_outer_identity = identity_before.filter(|before| {
             identity_after
                 .as_ref()
                 .is_some_and(|after| crate::dat::rename_apply::identity_matches(before, after))
         });
-        if stable_outer_identity.is_none() {
-            pass.completion = ArchivePassCompletion::Incomplete {
-                reason: ArchivePassStopReason::OuterFileChanged,
-            };
+        match &stable_outer_identity {
+            Some(identity) if !was_recalled => {
+                super::archive_reads::keep(path, identity, format, &pass);
+            }
+            Some(_) => {}
+            None => {
+                pass.completion = ArchivePassCompletion::Incomplete {
+                    reason: ArchivePassStopReason::OuterFileChanged,
+                };
+            }
         }
         let outer_changed = matches!(
             pass.completion,
@@ -3020,7 +3124,7 @@ fn audit_archives(
         let archive_audit = DatArchiveAudit {
             archive_path: path.clone(),
             outer_identity: stable_outer_identity,
-            format: source.archive_format().to_string(),
+            format: format.to_string(),
             total_members: pass.total_members,
             completion: pass.completion,
             members,
@@ -4126,6 +4230,26 @@ game (
         assert_eq!(forward.report, reverse.report);
     }
 
+    /// The release number in front of a name is no disagreement; anything
+    /// else, or a match by MD5 alone, is.
+    #[test]
+    fn a_release_number_in_one_catalogue_leaves_the_plain_name() {
+        let row = |game: &str, by: &'static str| ((), game.to_string(), format!("{game}.nds"), by);
+        for number in ["2921", "x476", "z002", "xB14"] {
+            let (plain, numbered) = ("Game (USA)", format!("{number} - Game (USA)"));
+            let sha = |game: &str| row(game, "SHA-1");
+            assert_eq!(named_by(&[sha(plain), sha(&numbered)]), Some(0));
+            assert_eq!(named_by(&[sha(&numbered), sha(plain)]), Some(1));
+            assert_eq!(named_by(&[sha(&numbered), sha("Game (Europe)")]), None);
+            assert_eq!(named_by(&[row(&numbered, "MD5"), sha(plain)]), None);
+        }
+        assert_eq!(
+            named_by(&[row("Game", "MD5"), row("Game", "SHA-1")]),
+            Some(0)
+        );
+        assert_eq!(named_by::<()>(&[]), None);
+    }
+
     /// S03-03 across catalogues: a good record in one DAT and a `baddump`
     /// record with the same hash in another is a dump-status disagreement,
     /// never an Exact match, in either configuration order.
@@ -4625,7 +4749,7 @@ game (
     }
 
     #[test]
-    fn one_member_7z_exact_match_produces_a_safe_outer_rename() {
+    fn one_member_7z_exact_match_is_shown_but_the_file_keeps_its_name() {
         let dir = tempfile::tempdir().unwrap();
         let dat_path = dir.path().join("one.dat");
         let archive = dir.path().join("random.7z");
@@ -4641,10 +4765,9 @@ game (
             &AtomicBool::new(false),
         )
         .unwrap();
-        assert_eq!(
-            plan.proposals[0].proposed_basename.as_deref(),
-            Some("Canonical Game.7z")
-        );
+        // Owner decision (26 Nov 2026): a 7z keeps its file name.
+        assert_eq!(plan.proposals[0].proposed_basename, None);
+        assert!(!plan.proposals[0].actionable);
     }
 
     #[test]

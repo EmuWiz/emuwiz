@@ -643,6 +643,7 @@ impl Database {
                 |r| r.get(0),
             )
             .map_err(|e| db_error("count archives for review", e))?;
+        let (games_looked_for, games_found) = self.games_found_in(source, &root)?;
         Ok(SourceRebindReview {
             source_id: source,
             path: root,
@@ -651,9 +652,40 @@ impl Database {
             current,
             reason,
             archive_count,
+            games_looked_for,
+            games_found,
             last_successful_scan_at: last_success,
             epoch,
         })
+    }
+
+    /// Looks for the games `source` lists as present in `root`, or for a
+    /// sample spread over all of them: how many were looked for and found.
+    fn games_found_in(&self, source: i64, root: &Path) -> Result<(usize, usize)> {
+        const SAMPLE: usize = 200;
+        let known: Vec<Vec<u8>> = self
+            .connection
+            .prepare(
+                "SELECT CAST(relative_path AS BLOB) FROM archives WHERE source_folder_id=?1 \
+                 AND last_verified_missing_at IS NULL AND archive_kind <> 'installed_game' \
+                 ORDER BY id",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([source], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(|e| db_error("list games for review", e))?;
+        let step = known.len().div_ceil(SAMPLE).max(1);
+        let sample: Vec<_> = known.into_iter().step_by(step).collect();
+        let looked = sample.len();
+        let found = sample
+            .into_iter()
+            .filter(|game| {
+                fs::symlink_metadata(root.join(OsString::from_vec(game.clone()))).is_ok()
+            })
+            .count();
+        Ok((looked, found))
     }
 
     /// Commits a reviewed rebind. Every part of the review is checked again

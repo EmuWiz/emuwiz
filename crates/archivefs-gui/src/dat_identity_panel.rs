@@ -218,7 +218,14 @@ pub(crate) fn present_summary(summary: &LibraryDatIdentitySummary) -> DatIdentit
         ),
         DatVerificationState::VerifiedSingleMatch { .. } => (
             DatIdentityStatus::Verified,
-            explain_verification(&summary.verification_state),
+            match &summary.person_choice {
+                Some(choice) => format!(
+                    "The contents match exactly; you chose the title. The same contents are \
+                     listed under {} entries, so EmuWiz did not pick between them.",
+                    choice.offered.len()
+                ),
+                None => explain_verification(&summary.verification_state),
+            },
         ),
         DatVerificationState::Probable => (
             DatIdentityStatus::LikelyMatch,
@@ -741,7 +748,18 @@ pub(crate) fn show_dat_identity_section(
             .iter()
             .filter_map(|summary| summary.canonical.canonical_dat_name.as_deref())
             .collect::<std::collections::BTreeSet<_>>();
-        if names.len() > 1 {
+        // Verified by each of them, and named alike but for a release number.
+        let one_name = summaries.iter().all(|summary| {
+            summary.canonical.canonical_dat_name.is_none()
+                || matches!(
+                    summary.verification_state,
+                    DatVerificationState::VerifiedSingleMatch { .. }
+                )
+        }) && archivefs_core::dat::release_names::plain_name(
+            &names.iter().copied().collect::<Vec<_>>(),
+        )
+        .is_some();
+        if names.len() > 1 && !one_name {
             widgets::status_badge(
                 ui,
                 "Needs review · conflicting DAT sources",
@@ -816,6 +834,7 @@ mod tests {
 
     fn summary(state: DatVerificationState) -> LibraryDatIdentitySummary {
         LibraryDatIdentitySummary {
+            person_choice: None,
             verification_state: state,
             source: archivefs_core::dat::library_identity_summary::DatSourceProvenance {
                 source_id: "source".into(),
@@ -1194,6 +1213,23 @@ mod tests {
         let (text, _) = render(Some("Some Game.zip"), &[first, second]);
         assert!(text.contains("conflicting DAT sources"));
         assert!(text.contains("DAT sources"));
+    }
+
+    #[test]
+    fn a_release_number_in_front_of_the_name_is_no_conflict() {
+        let mut first = summary(DatVerificationState::VerifiedSingleMatch {
+            algorithm: "SHA-1".into(),
+        });
+        first.canonical.canonical_dat_name = Some("MySims (World)".into());
+        let mut second = first.clone();
+        second.canonical.canonical_dat_name = Some("z017 - MySims (World)".into());
+        let (text, _) = render(Some("Some Game.zip"), &[first.clone(), second.clone()]);
+        assert!(!text.contains("conflicting DAT sources"));
+
+        // One of them did not verify it.
+        second.verification_state = DatVerificationState::Probable;
+        let (text, _) = render(Some("Some Game.zip"), &[first, second]);
+        assert!(text.contains("conflicting DAT sources"));
     }
 
     #[test]

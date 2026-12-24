@@ -1,7 +1,7 @@
 # GUI v2 Advanced Workflows Audit and Migration Plan
 
 Audit snapshot: 2026-09-20<br>
-Worktree: `/home/davedap/emuwiz-gui-v2`<br>
+Worktree: `/home/user/emuwiz-gui-v2`<br>
 Branch: `feature/gui-v2-shell`<br>
 Starting HEAD: `52af8de26da572f36fc57fcd3447d91fc33553dc`
 

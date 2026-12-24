@@ -16,6 +16,7 @@ use eframe::egui;
 use std::path::Path;
 
 mod contextual_actions;
+pub(super) mod get_catalogue;
 pub(super) mod selected_evidence;
 
 /// Heights for the Choose system window's two scrolling parts: the system
@@ -111,11 +112,17 @@ pub(super) struct ReviewUi {
     pub knowledge: Option<DatKnowledge>,
     pub knowledge_for: Option<i64>,
     pub knowledge_job: Option<u64>,
+    /// The game the running read is for (a read can start from Game Details).
+    pub knowledge_requested: Option<i64>,
+    /// Reading it failed for this game: said, and read again when asked.
+    pub knowledge_failed: Option<i64>,
     pub choosing: Option<SystemChoice>,
     pub assign_job: Option<(u64, i64)>,
     /// The system choices History lists (its page state is taken while it draws).
     pub history_choices: super::history_system_choices::State,
     pub removed_catalogues: super::history_removed_catalogues::State,
+    /// "Get the catalogue and check this game", and what it last said.
+    pub get_catalogue: get_catalogue::State,
     /// Set when a setup page was opened from a review, so it can offer a way back.
     pub dat_context: Option<(i64, String)>,
 }
@@ -126,6 +133,9 @@ impl ReviewUi {
     pub(super) fn invalidate(&mut self) {
         self.knowledge = None;
         self.knowledge_for = None;
+        self.knowledge_job = None;
+        self.knowledge_requested = None;
+        self.knowledge_failed = None;
     }
 }
 
@@ -193,7 +203,9 @@ pub(super) fn knowledge_with_catalogues(
             if summary.provenance_freshness
                 == archivefs_core::dat::library_identity_summary::DatProvenanceFreshness::Current
             {
-                all.push(DatKnowledge::from_summary(&summary));
+                let mut known = DatKnowledge::from_summary(&summary);
+                known.saved = Some(Box::new(persisted.clone()));
+                all.push(known);
             }
         }
     }
@@ -260,6 +272,17 @@ fn review_with_current_knowledge(
     review_for(&current, context, knowledge)
 }
 
+/// What the page says about the game's system: the catalogue that confirms it
+/// while the match is current, otherwise where it was recorded from.
+pub(super) fn current_system_note(game: &Game, state: &ReviewState) -> String {
+    game.system_confirmed_note()
+        .filter(|_| matches!(state, ReviewState::Verified(facts) if !facts.by_file_evidence))
+        .map_or_else(
+            || system_source_note(game.archive.platform_source.as_deref()).to_string(),
+            |note| format!("{note}."),
+        )
+}
+
 /// Where the recorded system came from, in words.
 pub(super) fn system_source_note(source: Option<&str>) -> &'static str {
     match source {
@@ -324,6 +347,33 @@ impl App {
         self.go(Route::Section(Section::Dat));
     }
 
+    /// Starts the read-only read of what EmuWiz has saved about this game,
+    /// unless it is loaded or loading.
+    pub(super) fn ensure_identity_knowledge(&mut self, id: i64) {
+        if self.review.knowledge_for != Some(id)
+            && self.review.knowledge_job.is_none()
+            && self.review.knowledge_failed != Some(id)
+        {
+            self.review.knowledge_requested = Some(id);
+            let job = self.activity.queue_with(
+                "Reading what EmuWiz knows about this game",
+                Route::ReviewIdentity(id),
+                CancelPolicy::NotCancellable,
+            );
+            self.review.knowledge_job = Some(job);
+            self.send(job, Command::LoadIdentityKnowledge { archive_id: id });
+        }
+    }
+
+    /// "Read again" after a failed read, wherever the read was started: forgets
+    /// the failure for this game and starts exactly one new read.
+    pub(super) fn read_identity_again(&mut self, id: i64) {
+        if self.review.knowledge_failed == Some(id) {
+            self.review.knowledge_failed = None;
+        }
+        self.ensure_identity_knowledge(id);
+    }
+
     pub(super) fn review_identity(&mut self, ui: &mut egui::Ui, id: i64) {
         let library = self.library.clone();
         let Some(game) = library.game(id) else {
@@ -334,15 +384,8 @@ impl App {
             }
             return;
         };
-        if self.review.knowledge_for != Some(id) && self.review.knowledge_job.is_none() {
-            let job = self.activity.queue_with(
-                "Reading what EmuWiz knows about this game",
-                Route::ReviewIdentity(id),
-                CancelPolicy::NotCancellable,
-            );
-            self.review.knowledge_job = Some(job);
-            self.send(job, Command::LoadIdentityKnowledge { archive_id: id });
-        }
+        self.ensure_identity_knowledge(id);
+        let failed = self.review.knowledge_failed == Some(id);
         let loaded = self.review.knowledge_for == Some(id);
         let knowledge = loaded.then(|| self.review.knowledge.clone()).flatten();
         let review =
@@ -351,6 +394,7 @@ impl App {
         let mut route = None;
         let mut choose_system = false;
         let mut clear_system = false;
+        let mut title_action = None;
         let mut contextual_action = None;
         egui::ScrollArea::vertical()
             .id_salt(("v2_review_identity", id))
@@ -368,7 +412,7 @@ impl App {
                 if game.platform != super::library::UNKNOWN_PLATFORM {
                     let manual = game.archive.platform_source.as_deref()
                         == Some(archivefs_core::MANUAL_PLATFORM_SOURCE);
-                    ui.small(system_source_note(game.archive.platform_source.as_deref()));
+                    ui.small(current_system_note(game, &review.state));
                     ui.horizontal(|ui| {
                         if ui
                             .button(super::native_workflows::CHANGE_SYSTEM_PERMANENTLY)
@@ -391,7 +435,12 @@ impl App {
                     route = Some(Route::Game(id));
                 }
                 ui.add_space(8.0);
-                if !loaded {
+                if failed && !loaded {
+                    ui.label("What EmuWiz has recorded for this game could not be read. Your game has not been changed.");
+                    if ui.button("Try again").clicked() {
+                        self.review.knowledge_failed = None;
+                    }
+                } else if !loaded {
                     ui.label("Checking what EmuWiz has recorded for this game…");
                 }
                 if loaded {
@@ -404,7 +453,9 @@ impl App {
                             knowledge.as_ref(),
                             &mut route,
                             &mut choose_system,
+                            &mut title_action,
                         );
+                        self.show_catalogue_step(ui, game, &review);
                     });
                 }
                 ui.add_space(8.0);
@@ -451,6 +502,9 @@ impl App {
         }
         if clear_system {
             self.start_system_clear(id);
+        }
+        if let Some(action) = title_action {
+            self.start_title_action(id, action);
         }
         if let Some(action) = contextual_action {
             self.run_identity_context_action(id, action);
@@ -621,6 +675,38 @@ impl App {
         );
     }
 
+    /// The person's choice of title (or its Undo) for a file whose exact
+    /// bytes match several entries. One job at a time, like the system choice.
+    pub(super) fn start_title_action(&mut self, id: i64, action: TitleAction) {
+        if self.review.assign_job.is_some() {
+            return;
+        }
+        let (label, command) = match action {
+            TitleAction::Choose { source_id, title } => (
+                "Saving your choice of title",
+                Command::ChooseTitle {
+                    archive_id: id,
+                    source_id,
+                    title,
+                },
+            ),
+            TitleAction::Undo { source_id } => (
+                "Undoing your choice of title",
+                Command::UndoTitleChoice {
+                    archive_id: id,
+                    source_id,
+                },
+            ),
+        };
+        let job = self.activity.queue_with(
+            label,
+            Route::ReviewIdentity(id),
+            CancelPolicy::NotCancellable,
+        );
+        self.review.assign_job = Some((job, id));
+        self.send(job, command);
+    }
+
     pub(super) fn start_system_clear(&mut self, id: i64) {
         if self.review.assign_job.is_some() {
             return;
@@ -683,6 +769,39 @@ impl App {
     }
 }
 
+/// What the person pressed on the several-matches page.
+pub(super) enum TitleAction {
+    Choose { source_id: String, title: String },
+    Undo { source_id: String },
+}
+
+/// Saves the person's choice of title: only the saved result changes.
+pub(super) fn choose_title_at(
+    database_path: &Path,
+    archive_id: i64,
+    source_id: &str,
+    title: &str,
+) -> Result<(), String> {
+    let mut database = archivefs_core::Database::open_or_create(database_path)
+        .map_err(|error| error.to_string())?;
+    database
+        .choose_library_dat_title(archive_id, source_id, title)
+        .map_err(|error| error.to_string())
+}
+
+/// Puts back the several possible matches a choice of title replaced.
+pub(super) fn undo_title_at(
+    database_path: &Path,
+    archive_id: i64,
+    source_id: &str,
+) -> Result<(), String> {
+    let mut database = archivefs_core::Database::open_or_create(database_path)
+        .map_err(|error| error.to_string())?;
+    database
+        .undo_library_dat_title_choice(archive_id, source_id)
+        .map_err(|error| error.to_string())
+}
+
 fn show_state(
     ui: &mut egui::Ui,
     game: &Game,
@@ -690,6 +809,7 @@ fn show_state(
     knowledge: Option<&DatKnowledge>,
     route: &mut Option<Route>,
     choose_system: &mut bool,
+    title_action: &mut Option<TitleAction>,
 ) {
     ui.heading(review.headline());
     match &review.state {
@@ -719,19 +839,87 @@ fn show_state(
                 (None, true) => "Evidence: the file's own contents".to_string(),
                 (None, false) => "Evidence: trusted identification data".to_string(),
             });
+            if let Some((source_id, choice)) = knowledge
+                .and_then(|known| known.saved.as_deref())
+                .and_then(|saved| Some((&saved.source.source_id, saved.person_choice.as_ref()?)))
+            {
+                ui.label(format!(
+                    "The contents match exactly; you chose the title. The same contents are listed under {} entries, so EmuWiz did not pick between them.",
+                    choice.offered.len()
+                ));
+                if ui
+                    .button("Undo my choice")
+                    .on_hover_text(
+                        "Puts back the several possible matches. No game file is changed.",
+                    )
+                    .clicked()
+                {
+                    *title_action = Some(TitleAction::Undo {
+                        source_id: source_id.clone(),
+                    });
+                }
+            }
             // Automatic: there is deliberately nothing to confirm.
         }
         _ => {
             ui.label(verification_guidance(review));
             if let ReviewState::Ambiguous { candidates } = &review.state {
-                ui.strong("Possible matches");
-                if candidates.is_empty() {
-                    ui.label("The candidate names were not kept with this check.");
+                let saved = knowledge.and_then(|known| known.saved.as_deref());
+                let case = saved.and_then(|saved| {
+                    archivefs_core::dat::title_choice::match_case(saved, &file_name(game))
+                });
+                match (saved, case) {
+                    (
+                        Some(saved),
+                        Some(archivefs_core::dat::title_choice::MatchCase::SameBytes {
+                            entries,
+                            name_agrees,
+                        }),
+                    ) => {
+                        ui.strong("Which title is yours?");
+                        ui.label("This file's contents match each of these entries exactly, so the game itself is certain. Only the title is open.");
+                        if let Some(first) = &name_agrees {
+                            ui.label(format!(
+                                "Listed first because the file's own name agrees with it: {first}. Nothing is chosen until you press This is mine."
+                            ));
+                        }
+                        for entry in entries.iter().take(SHOWN_TITLES) {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("This is mine").clicked() {
+                                    *title_action = Some(TitleAction::Choose {
+                                        source_id: saved.source.source_id.clone(),
+                                        title: entry.clone(),
+                                    });
+                                }
+                                ui.label(entry);
+                            });
+                        }
+                        more_titles(ui, entries.len());
+                        ui.small("Your choice is saved as yours, never as EmuWiz's own. You can undo it here. No game file is changed.");
+                    }
+                    (
+                        _,
+                        Some(archivefs_core::dat::title_choice::MatchCase::Resemble { entries }),
+                    ) => {
+                        ui.strong("Possible matches");
+                        for entry in entries.iter().take(SHOWN_TITLES) {
+                            ui.label(format!("• {entry}"));
+                        }
+                        more_titles(ui, entries.len());
+                        ui.label("These entries only resemble the file (a name, a size or a checksum that proves little). Choosing between them would prove nothing, so there is nothing to choose. A different dump or catalogue is needed.");
+                    }
+                    _ => {
+                        ui.strong("Possible matches");
+                        if candidates.is_empty() {
+                            ui.label("The candidate names were not kept with this check.");
+                        }
+                        for candidate in candidates.iter().take(SHOWN_TITLES) {
+                            ui.label(format!("• {candidate}"));
+                        }
+                        more_titles(ui, candidates.len());
+                        ui.label("EmuWiz cannot choose between these for you yet. More evidence (a different dump or data source) is needed.");
+                    }
                 }
-                for candidate in candidates.iter().take(12) {
-                    ui.label(format!("• {candidate}"));
-                }
-                ui.label("EmuWiz cannot choose between these for you yet. More evidence (a different dump or data source) is needed.");
             }
             if let (ReviewState::Conflict { .. }, Some(known)) = (&review.state, knowledge) {
                 ui.label(format!("Reference source: {}", known.source_name));
@@ -788,8 +976,8 @@ pub(super) fn setup_verification_route(platform: Option<&str>) -> Route {
 
 fn verification_guidance(review: &Review) -> String {
     let mut guidance: String = match &review.state {
-        ReviewState::NoData { reference_source_exists:true } => "Install compatible identification data, then select it in Check Games. Preview the library population and confirm verification; installation alone does not check or verify any game.".into(),
-        ReviewState::NotCompared => "No completed content check is recorded for this game. If a trusted catalogue is already set up for this system, use Check this game on Game Details: you see a preview first and nothing is checked until you confirm. If not, set one up first. The game remains Not checked until that check completes.".into(),
+        ReviewState::NoData { reference_source_exists:true } => "EmuWiz recognises games by comparing them with a catalogue: a list of known good copies. There is none for this system yet.".into(),
+        ReviewState::NotCompared => "No completed content check is recorded for this game yet. Checking reads only this game's file and never changes it.".into(),
         ReviewState::NoMatch(super::identity_review::NoMatchReason::NoUsableEvidence) => "No usable content-verification result is recorded. This does not prove that the file is bad. A check may still be required, or its format/evidence may be unsupported or unavailable; Preview explains what can be checked. Catalogue installation is not a Verified match.".into(),
         _ => return review.explanation(),
     };
@@ -804,3 +992,13 @@ fn verification_guidance(review: &Review) -> String {
 
 #[cfg(test)]
 mod catalogue_journey_tests;
+
+/// How many titles a review page lists; the rest are counted, never dropped
+/// silently.
+const SHOWN_TITLES: usize = 50;
+
+fn more_titles(ui: &mut egui::Ui, total: usize) {
+    if total > SHOWN_TITLES {
+        ui.label(format!("…and {} more entries.", total - SHOWN_TITLES));
+    }
+}

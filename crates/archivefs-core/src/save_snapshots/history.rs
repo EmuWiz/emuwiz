@@ -13,7 +13,8 @@ use super::{
     verify_snapshot,
 };
 use crate::memory_card_inventory::restore_guard::{
-    CardLeaseAttempt, CardWriteLease, ProcScanQuiescence, observe_card_now, ps2_card_binding,
+    CardLeaseAttempt, CardWriteLease, LeasePatience, ProcScanQuiescence, observe_card_now,
+    observe_card_now_within, ps2_card_binding,
 };
 use crate::persistent_state_inventory::StateEmulator;
 use crate::save_snapshots::tree_restore::safety::{
@@ -346,10 +347,22 @@ pub fn snapshot_emulator_use(
     save_path: &Path,
     observer: &dyn QuiescenceProvider,
 ) -> EmulatorUseStatus {
+    snapshot_emulator_use_within(emulator, save_path, observer, &LeasePatience::one_file())
+}
+
+/// [`snapshot_emulator_use`] for one of many saves: `patience` is shared by
+/// the whole list.
+pub fn snapshot_emulator_use_within(
+    emulator: StateEmulator,
+    save_path: &Path,
+    observer: &dyn QuiescenceProvider,
+    patience: &LeasePatience,
+) -> EmulatorUseStatus {
     if !snapshot_closure_supported(emulator) {
         return EmulatorUseStatus::Unknown;
     }
-    match observe_card_now(observer, &closure_binding(emulator, save_path), save_path) {
+    let binding = closure_binding(emulator, save_path);
+    match observe_card_now_within(observer, &binding, save_path, patience) {
         EmulatorQuiescence::Closed => EmulatorUseStatus::NotDetected,
         EmulatorQuiescence::Running => EmulatorUseStatus::Running,
         EmulatorQuiescence::CardInUse => EmulatorUseStatus::CardInUse,
@@ -378,7 +391,18 @@ pub fn create_snapshot_observed(
     request: SaveSnapshotRequest,
     observer: &dyn QuiescenceProvider,
 ) -> Result<SaveSnapshot, SaveSnapshotError> {
-    create_observed(emulator, request, observer, false)
+    create_snapshot_observed_within(emulator, request, observer, &LeasePatience::one_file())
+}
+
+/// [`create_snapshot_observed`], asking whether the save is open elsewhere
+/// only as long as `patience` allows.
+pub(crate) fn create_snapshot_observed_within(
+    emulator: StateEmulator,
+    request: SaveSnapshotRequest,
+    observer: &dyn QuiescenceProvider,
+    patience: &LeasePatience,
+) -> Result<SaveSnapshot, SaveSnapshotError> {
+    create_observed(emulator, request, observer, false, patience)
 }
 
 /// As [`create_snapshot_observed`], for the person's own Create snapshot
@@ -393,7 +417,13 @@ pub fn create_snapshot_observed_or_checked_copy(
     request: SaveSnapshotRequest,
     observer: &dyn QuiescenceProvider,
 ) -> Result<SaveSnapshot, SaveSnapshotError> {
-    create_observed(emulator, request, observer, true)
+    create_observed(
+        emulator,
+        request,
+        observer,
+        true,
+        &LeasePatience::one_file(),
+    )
 }
 
 fn create_observed(
@@ -401,6 +431,7 @@ fn create_observed(
     mut request: SaveSnapshotRequest,
     observer: &dyn QuiescenceProvider,
     checked_copy_allowed: bool,
+    patience: &LeasePatience,
 ) -> Result<SaveSnapshot, SaveSnapshotError> {
     if !snapshot_closure_supported(emulator) {
         request.emulator_use = EmulatorUseStatus::Unknown;
@@ -408,7 +439,7 @@ fn create_observed(
     }
     let path = request.location.path.clone();
     let binding = closure_binding(emulator, &path);
-    match CardWriteLease::acquire(&path, None) {
+    match CardWriteLease::acquire_within(&path, None, patience) {
         CardLeaseAttempt::Held(lease) => {
             request.emulator_use =
                 emulator_use(observer.observe_under_card_lease(&binding, &lease));

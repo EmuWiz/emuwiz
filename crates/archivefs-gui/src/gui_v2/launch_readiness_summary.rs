@@ -126,6 +126,8 @@ pub(crate) enum FirmwareSummary {
     Ready,
     Missing,
     Unknown,
+    /// PCSX2 chooses a BIOS file itself (never verified).
+    ChosenByEmulator,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -152,6 +154,9 @@ pub(crate) struct GameReadinessSummary {
     pub(crate) warnings: Vec<String>,
     pub(crate) primary_action: Option<ReadinessAction>,
     pub(crate) details: Vec<String>,
+    /// A few short sentences Game Details shows under the warning (the card
+    /// does not): which BIOS file PCSX2 is set to and what to do.
+    pub(crate) note: Option<String>,
     pub(crate) freshness: ReadinessFreshness,
     /// Everything currently blocking launch, most actionable first.
     pub(crate) findings: Vec<Finding>,
@@ -603,7 +608,9 @@ pub(crate) fn project_gated(
     };
     summary.freshness = freshness;
     attach_duckstation_resolver_notices(&mut summary, input);
+    attach_lost_saves_notice(&mut summary, input);
     attach_findings(&mut summary, input);
+    attach_pcsx2_choice_note(&mut summary, input);
     if let LaunchReadinessInput::Plan { plan, .. } = input
         && matches!(
             summary.status,
@@ -626,7 +633,7 @@ pub(crate) fn project_gated(
         if !held.saved_default && (!held.fixes.is_empty() || held.unfixable.is_some()) {
             summary.status = ReadinessPresentationState::NeedsEmulator;
             summary.headline = HELD_HEADLINE.into();
-            summary.explanation = HELD_EXPLANATION.into();
+            summary.explanation = held_explanation(&held).into();
             // The held card below says why, with the fixes; nothing else
             // offers a way that leads nowhere.
             summary.findings.clear();
@@ -741,8 +748,94 @@ fn attach_duckstation_resolver_notices(
     }
 }
 
+/// For a Sharp X68000 game, exactly what is missing: the one emulator core
+/// that starts it, or the computer's own system files that core did not find.
+fn name_what_x68000_misses(findings: &mut [diagnosis::Finding], plan: &LaunchPlan) {
+    use diagnosis::Cause;
+    if plan.platform_id.as_deref() != Some(archivefs_core::dat::dim_contents::PLATFORM) {
+        return;
+    }
+    let files = plan
+        .candidates
+        .iter()
+        .flat_map(|candidate| &candidate.blockers)
+        .filter(|blocker| blocker.kind == LaunchBlockerKind::RequiredFirmwareMissing)
+        .find_map(|blocker| blocker.detail.split_once("missing: "))
+        .map(|(_, files)| files);
+    for finding in findings {
+        match (finding.cause, files) {
+            (Cause::EmulatorMissing, _) => {
+                finding.missing = Some(
+                    "Nothing installed here starts Sharp X68000 games; RetroArch with its PX68k core can"
+                        .into(),
+                );
+            }
+            (Cause::FirmwareMissing, Some(files)) => {
+                finding.missing = Some(format!(
+                    "Missing from RetroArch's system folder: {files}. EmuWiz does not supply these files"
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Play is ready but the game's own saves would be lost: said on the card,
+/// and on the small one, which shows only the first warning.
+fn attach_lost_saves_notice(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {
+    if summary.primary_action == Some(ReadinessAction::Play)
+        && let LaunchReadinessInput::Plan {
+            plan,
+            amiga_whdload: Some(context),
+            ..
+        } = input
+        && selected_candidate(plan).is_some_and(|candidate| context.loses_saves(&candidate.target))
+    {
+        summary.status = ReadinessPresentationState::ReadyWithWarnings;
+        summary.warnings.insert(
+            0,
+            crate::launch_readiness_page::WHDLOAD_SAVES_NOT_KEPT.into(),
+        );
+    }
+}
+
 /// Adds the full list of blockers to a not-ready summary and points the
 /// primary action at the most actionable one.
+/// "PCSX2 will choose a BIOS itself": the short note for Game Details and the
+/// details behind "Readiness details", worked out with the BIOS answer.
+fn attach_pcsx2_choice_note(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {
+    let LaunchReadinessInput::Plan {
+        plan,
+        pcsx2: Some(context),
+        ..
+    } = input
+    else {
+        return;
+    };
+    let Some(candidate) = selected_candidate(plan) else {
+        return;
+    };
+    let LaunchTarget::Standalone {
+        adapter_id: "pcsx2",
+        profile_id,
+        ..
+    } = &candidate.target
+    else {
+        return;
+    };
+    if !candidate
+        .warnings
+        .iter()
+        .any(|warning| warning.kind == archivefs_core::launch::LaunchWarningKind::Pcsx2ChoosesBios)
+    {
+        return;
+    }
+    if let Some((note, details)) = context.choice_notes.get(profile_id) {
+        summary.note = Some(note.clone());
+        summary.details.push(details.clone());
+    }
+}
+
 fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {
     use diagnosis::{Cause, findings_for};
     let named_disc_refusal = summary
@@ -799,6 +892,9 @@ fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessIn
         }
         _ => Vec::new(),
     };
+    if let LaunchReadinessInput::Plan { plan, .. } = input {
+        name_what_x68000_misses(&mut findings, plan);
+    }
     // The named disc refusal already explains the missing/unsafe companion.
     // Do not replace its recheck with a misleading missing-drive finding;
     // unrelated firmware or emulator findings remain visible.
@@ -915,6 +1011,31 @@ fn identity_unknown_summary(reason: IdentityUnknownReason) -> GameReadinessSumma
             FirmwareSummary::Unknown,
             None,
             Some(ReadinessAction::ReviewIdentity),
+        ),
+        IdentityUnknownReason::NotLookedAt { tryable, .. } => base(
+            if tryable {
+                ReadinessPresentationState::NeedsSystem
+            } else {
+                ReadinessPresentationState::Blocked
+            },
+            reason.banner_title(),
+            &if tryable {
+                format!(
+                    "{} Or Try anyway starts it once, with a warning, and saves nothing.",
+                    reason.blocker_text()
+                )
+            } else {
+                reason.banner_body()
+            },
+            IdentitySummary::NeedsReview,
+            SourceSummary::RecheckNeeded,
+            FirmwareSummary::Unknown,
+            None,
+            Some(if tryable {
+                ReadinessAction::TryAnyway
+            } else {
+                ReadinessAction::RecheckReadiness
+            }),
         ),
         IdentityUnknownReason::ChangedSinceVerified(_) => base(
             ReadinessPresentationState::Blocked,
@@ -1580,6 +1701,15 @@ fn project_plan(
         Some(ReadinessAction::Play),
     );
     summary.warnings = warnings;
+    if let Some(open) = candidate.warnings.iter().find(|warning| {
+        warning.kind == archivefs_core::launch::LaunchWarningKind::WhdloadHelperNotChecked
+    }) {
+        summary.headline = NOT_CHECKED_HEADLINE.into();
+        summary.explanation = open.detail.clone();
+        // The card shows the first warning.
+        summary.warnings.retain(|warning| warning != &open.detail);
+        summary.warnings.insert(0, open.detail.clone());
+    }
     summary.details = details;
     summary.other_emulator_choosable = plan.candidates.iter().any(|other| {
         !std::ptr::eq(other, candidate)
@@ -1639,6 +1769,7 @@ fn base(
         details: Vec::new(),
         freshness: ReadinessFreshness::Current,
         findings: Vec::new(),
+        note: None,
         attempt: None,
         cheat_notes: Vec::new(),
         other_emulator_choosable: false,
@@ -1650,7 +1781,19 @@ fn base(
 /// The headline of a game held for the player's chosen emulator.
 pub(crate) const HELD_HEADLINE: &str = "Your chosen emulator can't start this game";
 /// What a held game's card says before its reason and its three ways on.
-pub(crate) const HELD_EXPLANATION: &str = "EmuWiz never switches to another emulator by itself. Fix it, play once with another emulator (nothing is saved), or choose another emulator.";
+pub(crate) const HELD_EXPLANATION: &str = "EmuWiz never switches to another emulator by itself. Fix it, play once with another emulator (your choice stays the same), or choose another emulator.";
+/// The same, for a card with no "Play once" button: it never mentions one.
+pub(crate) const HELD_EXPLANATION_NO_ONCE: &str =
+    "EmuWiz never switches to another emulator by itself. Fix it, or choose another emulator.";
+
+/// The held card's explanation: Play once is named only when its button is there.
+pub(crate) fn held_explanation(held: &HeldChoice) -> &'static str {
+    if held.play_once.is_some() {
+        HELD_EXPLANATION
+    } else {
+        HELD_EXPLANATION_NO_ONCE
+    }
+}
 
 fn with_details(mut summary: GameReadinessSummary, details: Vec<String>) -> GameReadinessSummary {
     summary.details = details;
@@ -1726,6 +1869,7 @@ fn firmware_for(candidate: &LaunchCandidate) -> FirmwareSummary {
         FirmwareReadiness::PresentUnverified => FirmwareSummary::Unknown,
         FirmwareReadiness::Missing => FirmwareSummary::Missing,
         FirmwareReadiness::Unknown => FirmwareSummary::Unknown,
+        FirmwareReadiness::EmulatorChooses => FirmwareSummary::ChosenByEmulator,
     }
 }
 
@@ -1794,6 +1938,20 @@ pub(crate) fn blue_status_tone(
         | ReadinessPresentationState::NeedsIdentityReview
         | ReadinessPresentationState::NeedsSystem => crate::ui::components::StatusTone::Warning,
         other => status_tone(other),
+    }
+}
+
+/// A start whose needs EmuWiz could not look at: Play stays, but it is never
+/// called ready.
+const NOT_CHECKED_HEADLINE: &str = "Not checked";
+
+fn summary_label(summary: &GameReadinessSummary) -> &'static str {
+    if summary.status == ReadinessPresentationState::ReadyWithWarnings
+        && summary.headline == NOT_CHECKED_HEADLINE
+    {
+        NOT_CHECKED_HEADLINE
+    } else {
+        status_label(summary.status)
     }
 }
 
@@ -1924,7 +2082,8 @@ fn primary_label(summary: &GameReadinessSummary, primary: ReadinessAction) -> &'
 /// The held card's button to the Launch page's per-emulator choice
 /// controls (which may save the player's explicit choice).
 pub(crate) const CHOOSE_ANOTHER_EMULATOR: &str = "Choose another emulator";
-const PLAY_ONCE_HINT: &str = "Starts this game once with that emulator. Your chosen emulator stays your choice; nothing is saved.";
+const PLAY_ONCE_HINT: &str =
+    "Starts this game once with that emulator. Your chosen emulator stays your choice.";
 
 const NOT_CHANGED: &str =
     "Your game was not changed. Checking launch readiness does not change your game files.";
@@ -1950,9 +2109,9 @@ pub(crate) fn show(
             } else {
                 status_tone(summary.status)
             };
-            crate::ui::components::status_badge(ui, status_label(summary.status), tone);
+            crate::ui::components::status_badge(ui, summary_label(summary), tone);
             // "Ready to play" is said once, by the badge.
-            if !(brief && summary.headline == status_label(summary.status)) {
+            if !(brief && summary.headline == summary_label(summary)) {
                 ui.strong(&summary.headline);
             }
         });
@@ -2082,7 +2241,7 @@ pub(crate) fn show(
             }
             if !tucked
                 && ui
-                    .small_button(action_label(ReadinessAction::LookUpOnline))
+                    .button(action_label(ReadinessAction::LookUpOnline))
                     .on_hover_text(super::hasheous_check::SHORTCUT_HINT)
                     .clicked()
             {
@@ -2107,8 +2266,21 @@ pub(crate) fn show(
                 }
             }
         });
-        for warning in summary.warnings.iter().take(2) {
+        // The short note replaces the one-line warning it expands (said once).
+        let said_in_note = summary.note.is_some();
+        for warning in summary
+            .warnings
+            .iter()
+            .filter(|warning| {
+                !(said_in_note
+                    && warning.as_str() == archivefs_core::patch_manager::PCSX2_CHOOSES_WORDS)
+            })
+            .take(2)
+        {
             ui.colored_label(crate::ui::theme::warning(ui), warning);
+        }
+        if let Some(note) = &summary.note {
+            ui.colored_label(crate::ui::theme::warning(ui), note);
         }
         // Before Play: another route plays this game while the chosen copy
         // stops its own emulator; that refusal's fixes are offered here.
@@ -2154,7 +2326,7 @@ pub(crate) fn show(
         ui.collapsing("Readiness details", |ui| {
             if tucked
                 && ui
-                    .small_button(action_label(ReadinessAction::LookUpOnline))
+                    .button(action_label(ReadinessAction::LookUpOnline))
                     .on_hover_text(super::hasheous_check::SHORTCUT_HINT)
                     .clicked()
             {
@@ -2205,7 +2377,12 @@ fn short_words(summary: &GameReadinessSummary) -> Option<&'static str> {
         return None;
     }
     if summary.headline == HELD_HEADLINE {
-        return Some(HELD_EXPLANATION);
+        return Some(
+            summary
+                .held_choice
+                .as_ref()
+                .map_or(HELD_EXPLANATION_NO_ONCE, held_explanation),
+        );
     }
     match (summary.status, summary.primary_action) {
         (ReadinessPresentationState::Ready, Some(ReadinessAction::Play)) => Some(""),
@@ -2213,10 +2390,9 @@ fn short_words(summary: &GameReadinessSummary) -> Option<&'static str> {
             Some("Try anyway starts it once, with a warning. Nothing is saved as your choice.")
         }
         (ReadinessPresentationState::NeedsEmulator, Some(ReadinessAction::SetUpEmulator))
-            if summary
-                .findings
-                .iter()
-                .all(|finding| finding.title == diagnosis::NO_EMULATOR) =>
+            if summary.findings.iter().all(|finding| {
+                finding.title == diagnosis::NO_EMULATOR && finding.missing.is_none()
+            }) =>
         {
             Some(
                 "Set up emulator shows what plays this game and how to get it. Already have one? Choose it there.",
@@ -2406,7 +2582,11 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
                 status
             };
             CompactReadiness {
-                badge: status_label(status),
+                badge: if status == summary.status {
+                    summary_label(summary)
+                } else {
+                    status_label(status)
+                },
                 tone: status,
                 spinner: false,
                 reason,
@@ -2806,6 +2986,7 @@ fn firmware_label(firmware: FirmwareSummary) -> &'static str {
         FirmwareSummary::Ready => "Firmware ready",
         FirmwareSummary::Missing => "Firmware missing",
         FirmwareSummary::Unknown => "Firmware state unknown",
+        FirmwareSummary::ChosenByEmulator => "PCSX2 will choose a BIOS itself",
     }
 }
 
@@ -3239,6 +3420,57 @@ pub(crate) mod tests {
         );
         assert_eq!(summary.status, ReadinessPresentationState::NeedsFirmware);
         assert_eq!(summary.primary_action, Some(ReadinessAction::CheckFirmware));
+    }
+
+    #[test]
+    fn an_x68000_game_names_the_core_or_the_system_file_it_lacks() {
+        let said = |platform: &str, kind, detail: &str, firmware| {
+            let mut input = plan(vec![candidate(
+                LaunchReadiness::Blocked,
+                firmware,
+                vec![LaunchBlocker {
+                    kind,
+                    detail: detail.into(),
+                }],
+                vec![],
+                CandidatePreference::SoleEligible,
+                Some("/game.zip"),
+            )]);
+            if let LaunchReadinessInput::Plan { plan, .. } = &mut input {
+                plan.platform_id = Some(platform.into());
+            }
+            let summary = project(&input, ReadinessFreshness::Current);
+            assert_ne!(summary.primary_action, Some(ReadinessAction::Play));
+            (
+                summary.findings[0].missing.clone(),
+                short_words(&summary).is_some(),
+                compact(&summary, false).reason,
+            )
+        };
+        let none = LaunchBlockerKind::NoInstallationCandidate;
+        let (missing, short, reason) =
+            said("Sharp X68000", none, "nothing", FirmwareReadiness::Unknown);
+        assert!(
+            missing
+                .unwrap()
+                .contains("RetroArch with its PX68k core can")
+        );
+        assert!(!short, "the short line would hide it");
+        assert!(reason.contains("PX68k core"), "{reason}");
+
+        let file = LaunchBlockerKind::RequiredFirmwareMissing;
+        let detail = "required firmware/BIOS is missing: keropi/iplrom.dat";
+        let (missing, _, reason) = said("Sharp X68000", file, detail, FirmwareReadiness::Missing);
+        assert!(
+            missing
+                .unwrap()
+                .contains("system folder: keropi/iplrom.dat")
+        );
+        assert!(reason.contains("keropi/iplrom.dat"), "{reason}");
+
+        // Other systems keep their words.
+        let (missing, short, _) = said("PSX", none, "nothing", FirmwareReadiness::Unknown);
+        assert!(missing.is_none() && short);
     }
 
     #[test]

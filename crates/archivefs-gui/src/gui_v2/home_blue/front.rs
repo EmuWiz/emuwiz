@@ -9,7 +9,7 @@ use std::sync::{
     Arc, Mutex,
     mpsc::{self, Receiver, TryRecvError},
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use archivefs_core::catalogue_health::{FolderFinding, FolderState};
 use eframe::egui::{self, Color32, CornerRadius, Rect, RichText, Sense, Stroke, pos2, vec2};
@@ -18,7 +18,7 @@ use super::super::{
     App,
     backend::SpawnWorkerThread as _,
     guidance::GuidanceCategory,
-    library::UNKNOWN_PLATFORM,
+    library::{CHECKING, UNKNOWN_PLATFORM},
     media_sources::Kind,
     nav_groups::{self, NavIcon, paint_icon},
     played_page::{Filter, did_not_start},
@@ -50,8 +50,6 @@ const TILE_MIN_WIDTH: f32 = 168.0;
 pub(super) const ACTIONS_WIDTH: f32 = 290.0;
 /// Page width from which Quick Actions stands beside the games.
 pub(super) const TWO_COLUMNS: f32 = 860.0;
-/// How old the play history may get while Home stays open.
-const HISTORY_REFRESH: Duration = Duration::from_secs(30);
 
 /// The Quick Actions, by sidebar entry, so a shortcut opens the same page as
 /// its sidebar row. The words are the design's.
@@ -467,7 +465,7 @@ impl App {
         vec![
             Figure {
                 label: "Total Games",
-                value: library(self.library.games.len()),
+                value: library(self.library.total()),
                 route: Route::BrowsePlay,
             },
             Figure {
@@ -477,7 +475,12 @@ impl App {
             },
             Figure {
                 label: "Verified",
-                value: library(self.library.verification.verified),
+                // Catalogue results still being read: no figure yet.
+                value: if self.loaded && self.library.checks_pending() {
+                    CHECKING.to_owned()
+                } else {
+                    library(self.library.verification.verified)
+                },
                 route: Route::Section(Section::Check),
             },
             Figure {
@@ -491,11 +494,11 @@ impl App {
             },
             Figure {
                 label: "Problems",
-                value: known(
-                    self.problem_summary
-                        .as_ref()
-                        .map(|summary| summary.attention_count()),
-                ),
+                value: match &self.problem_summary {
+                    _ if self.loaded && self.library.checks_pending() => CHECKING.to_owned(),
+                    Some(summary) if summary.checks_pending => CHECKING.to_owned(),
+                    summary => known(summary.as_ref().map(|summary| summary.attention_count())),
+                },
                 route: Route::Section(Section::Problems),
             },
         ]
@@ -564,22 +567,36 @@ impl App {
         }
         found.sort_by_key(|(_, games)| std::cmp::Reverse(*games));
         let mut open = false;
+        let toggle = ui.id().with("home_storage_folders");
+        let mut listed = ui.data_mut(|data| data.get_persisted::<bool>(toggle).unwrap_or(false));
         neon::panel(ui, Some(neon::GOLD), |ui| {
-            ui.label(
-                RichText::new(storage_title(&found))
-                    .size(page_kit::H3)
-                    .strong()
-                    .color(blue::PRIMARY_TEXT),
-            );
+            // One line: what is away, the button, and where the folders are.
             ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(storage_title(&found))
+                        .size(page_kit::BODY)
+                        .strong()
+                        .color(blue::PRIMARY_TEXT),
+                );
                 open = neon::outline_button(ui, None, "Review game folders").clicked();
+                if ui
+                    .small_button(if listed {
+                        "Hide folders"
+                    } else {
+                        "Show folders"
+                    })
+                    .on_hover_text("Nothing has been removed from your library.")
+                    .clicked()
+                {
+                    listed = !listed;
+                }
+            });
+            if listed {
                 ui.label(
                     RichText::new("Nothing has been removed from your library.")
                         .size(page_kit::SMALL)
                         .color(blue::SECONDARY_TEXT),
                 );
-            });
-            ui.collapsing("Show folders", |ui| {
                 for (finding, games) in found.iter().take(MAX_STORAGE_LINES) {
                     ui.label(
                         RichText::new(storage_line(finding, *games))
@@ -594,8 +611,9 @@ impl App {
                         RichText::new(format!("And {more} more {folders}.")).size(page_kit::BODY),
                     );
                 }
-            });
+            }
         });
+        ui.data_mut(|data| data.insert_persisted(toggle, listed));
         ui.add_space(GAP);
         if open {
             self.go(Route::Section(Section::Sources));
@@ -607,14 +625,6 @@ impl App {
     fn home_card_row(&mut self, context: &egui::Context) -> Option<CardRow> {
         let library = self.library.clone();
         self.tools.save_continuity.poll(context);
-        let checked = egui::Id::new("v2_home_history_checked");
-        let last = context.data(|data| data.get_temp::<Instant>(checked));
-        if last.is_none_or(|at| at.elapsed() >= HISTORY_REFRESH) {
-            if last.is_some() && !self.tools.save_continuity.is_inert() {
-                self.tools.save_continuity.reload(context);
-            }
-            context.data_mut(|data| data.insert_temp(checked, Instant::now()));
-        }
         let retroarch = self
             .home_play_history(context)
             .map(|history| history.games())
@@ -880,7 +890,7 @@ impl App {
         else {
             // No tip applies: Mr Wizzy still says hello, so Home always has him.
             return self.loaded.then(|| WizzyLine {
-                words: friendly_greeting(self.library.games.len()),
+                words: friendly_greeting(self.library.total()),
                 action: (!self.library.games.is_empty())
                     .then_some(("Open my games", Route::BrowsePlay)),
                 pictured: true,

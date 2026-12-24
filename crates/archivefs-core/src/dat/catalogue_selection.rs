@@ -964,6 +964,10 @@ pub struct ResolvedCatalogue {
     /// applied from recognition, or one with no record of who set it, never
     /// does.
     pub platform_origin: crate::dat::sources::PlatformProvenance,
+    /// The digest EmuWiz recorded when it downloaded this very list from
+    /// libretro's TOSEC folder; `None` for every other list, whatever it
+    /// calls itself.
+    pub tosec_download: Option<String>,
 }
 
 impl ResolvedCatalogue {
@@ -1226,7 +1230,7 @@ pub(crate) fn bounded_sha256(path: &Path, max_bytes: u64) -> Result<String, Cata
     }
     if let Some(key) = key {
         let mut cache = HASH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.len() >= 4096 {
+        if cache.len() >= HASHES_KEPT {
             cache.clear();
         }
         cache.insert(path.to_path_buf(), (key, hex.clone()));
@@ -1235,6 +1239,11 @@ pub(crate) fn bounded_sha256(path: &Path, max_bytes: u64) -> Result<String, Cata
 }
 
 type HashKey = (u64, u64, u64, i64, i64, i64, i64, u64);
+
+/// Far more than any installed set (one published pack alone holds over 3,000):
+/// a set that did not fit would be hashed again for every list of it. A few
+/// hundred bytes each.
+const HASHES_KEPT: usize = 65_536;
 
 /// Digests of catalogue files already hashed, by path; see [`bounded_sha256`].
 static HASH_CACHE: std::sync::LazyLock<
@@ -1297,6 +1306,10 @@ pub fn resolve_catalogue(
                 provenance: local_provenance(entry),
                 assigned_platform: entry.platform.clone(),
                 platform_origin: entry.platform_provenance(),
+                tosec_download: crate::dat::libretro_source::tosec_download(
+                    &entry.path,
+                    &inputs.managed_root.join("custom"),
+                ),
             })
         }
         CatalogueRef::ManagedCurrent {
@@ -1348,6 +1361,7 @@ pub fn resolve_catalogue(
                 },
                 assigned_platform: None,
                 platform_origin: crate::dat::sources::PlatformProvenance::NotSet,
+                tosec_download: None,
             })
         }
     }

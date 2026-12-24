@@ -953,26 +953,25 @@ fn a_start_during_the_process_scan_is_turned_away_and_the_layout_survives() {
             retire_idle_linked_layouts(&managed)
         })
     };
-    // The scan has begun once it holds the layout's lock (it takes it before
-    // looking at any process): waited for, not slept for.
-    let lock_path = managed.join(format!("{}.lock", layout_key(&link)));
+    // The scan itself says when it has begun: it takes the layout's lock
+    // before it looks at any process, and this open is refused (ENXIO) until
+    // it is at the entry. Asking for the lock instead would not tell the scan
+    // from a program another test started, which can hold a copy of a lock for
+    // a moment. While this handle is open and silent, the entry does not
+    // answer: it is kept to the end.
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let probe = fs::OpenOptions::new()
-            .read(true)
+    let silent = loop {
+        let opened = fs::OpenOptions::new()
             .write(true)
-            .open(&lock_path);
-        let held = probe.as_ref().is_ok_and(|file| {
-            // SAFETY: a valid, owned descriptor; result checked.
-            let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            taken != 0
-        });
-        if held {
-            break;
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&cmdline);
+        match opened {
+            Ok(writer) => break writer,
+            Err(error) => assert_eq!(error.raw_os_error(), Some(libc::ENXIO), "{error}"),
         }
         assert!(std::time::Instant::now() < until, "the scan never began");
         std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    };
     let refused = stage_linked_media(&managed, &media).err();
     assert!(
         refused
@@ -984,8 +983,9 @@ fn a_start_during_the_process_scan_is_turned_away_and_the_layout_survives() {
     assert!(dir.exists(), "{report:?}");
     assert_eq!(report.busy, vec![dir.clone()], "{report:?}");
     assert!(report.removed.is_empty(), "{report:?}");
-    // Let the abandoned reader go; the layout is usable again afterwards.
-    drop(fs::OpenOptions::new().write(true).open(&cmdline));
+    // The layout is usable again afterwards.
     let again = stage_linked_media(&managed, &media).expect("the start goes on once the scan ends");
     assert!(again.launch_path.exists());
+    // Lets the abandoned reader go.
+    drop(silent);
 }

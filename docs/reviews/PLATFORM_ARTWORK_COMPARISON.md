@@ -7,7 +7,7 @@
 Audit of the platform artwork held in three places: this branch
 (`feature/platform-artwork-completion`), the committed state of `main`, and the
 **uncommitted working tree** of the protected main worktree at
-`/home/davedap/archivefs`.
+`/home/user/archivefs`.
 
 Nothing in the protected worktree was modified, staged, moved or copied to
 produce this report. Every figure below comes from reading those files and from
@@ -290,7 +290,7 @@ still exactly 64.
 
 ## Backup
 
-`/home/davedap/archivefs-cleanup-backups/2026-08-05-platform-artwork-main/`
+`/home/user/archivefs-cleanup-backups/2026-08-05-platform-artwork-main/`
 
 62 artwork files + `RETROARCH_ENV_DESIGN_DRAFT_v1.md` + `send-to-nobara.sh`,
 with `SHA256SUMS.txt` (64 lines) and `IMAGE_REPORT.md`. Every file was verified

@@ -9,11 +9,12 @@
 //! emulator section keeps its own confirmation.
 
 use archivefs_core::emulator_candidates::{
-    RetroArchCores, candidates_for, core_only_in_other_retroarch,
+    RetroArchCores, candidates_for, core_only_in_other_retroarch, cores_of_used_retroarch,
 };
 use archivefs_core::emulator_download::{EmulatorDistribution, emulator_download_spec};
 use archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection;
 use archivefs_core::emulator_recommendation::Choice;
+use archivefs_core::launch::LAUNCH_COMPATIBILITY;
 use eframe::egui;
 
 /// The game the player came from.
@@ -35,6 +36,9 @@ pub(super) enum Action {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum How {
     Ready,
+    /// Found on this computer, but the game's own launch check cannot start it
+    /// (Amiga: no program it accepts); never called "installed".
+    FoundNotStartable,
     /// EmuWiz can download it on this page (Download emulator, below).
     DownloadBelow,
     /// Install it from the official page, then check again.
@@ -71,7 +75,10 @@ pub(super) fn rows(
     lifecycle: &[EmulatorLifecycleProjection],
     retroarch_cores: &RetroArchCores,
 ) -> Vec<Row> {
-    let candidates = candidates_for(platform, lifecycle, retroarch_cores);
+    let mut candidates = candidates_for(platform, lifecycle, retroarch_cores);
+    if candidates.is_empty() {
+        candidates = launchable(platform, lifecycle, retroarch_cores);
+    }
     let retroarch_installed = lifecycle
         .iter()
         .any(|p| p.emulator_id.eq_ignore_ascii_case("RetroArch") && !p.installations.is_empty());
@@ -85,6 +92,47 @@ pub(super) fn rows(
             row(choice, retroarch_installed, elsewhere)
         })
         .collect()
+}
+
+/// What EmuWiz can start for a system that has no written order of preference
+/// (Wii U: Cemu), so the panel never says that none is known.
+fn launchable(
+    platform: &str,
+    lifecycle: &[EmulatorLifecycleProjection],
+    retroarch_cores: &RetroArchCores,
+) -> Vec<Choice> {
+    let Some(system) = LAUNCH_COMPATIBILITY
+        .iter()
+        .find(|system| system.platform_id.eq_ignore_ascii_case(platform))
+    else {
+        return Vec::new();
+    };
+    let cores = cores_of_used_retroarch(lifecycle, retroarch_cores);
+    let choice = |emulator: &str, core: Option<&str>, installed| Choice {
+        emulator: emulator.to_string(),
+        core: core.map(str::to_string),
+        install_id: None,
+        installed,
+        needs_update: false,
+    };
+    let standalone = system.standalone_adapters.iter().map(|adapter| {
+        let name = match *adapter {
+            "mame_software" => "MAME",
+            adapter => crate::emulator_setup_page::adapter_name(adapter),
+        };
+        let installed = lifecycle.iter().any(|projection| {
+            !projection.installations.is_empty()
+                && [name, *adapter]
+                    .iter()
+                    .any(|id| projection.emulator_id.eq_ignore_ascii_case(id))
+        });
+        choice(name, None, installed)
+    });
+    let in_retroarch = system
+        .retroarch_core_hints
+        .iter()
+        .map(|core| choice("RetroArch", Some(core), cores.contains(*core)));
+    standalone.chain(in_retroarch).collect()
 }
 
 fn row(choice: &Choice, retroarch_installed: bool, elsewhere: Option<&'static str>) -> Row {
@@ -126,6 +174,9 @@ fn row(choice: &Choice, retroarch_installed: bool, elsewhere: Option<&'static st
 fn how_text(how: &How) -> String {
     let text = match how {
         How::Ready => "Installed. Go back to the game to play.",
+        How::FoundNotStartable => {
+            "Found on this computer, but EmuWiz can't start it for this game yet. Choose the installation to use on the emulator cards below."
+        }
         How::DownloadBelow => {
             "EmuWiz can download it: use Download emulator further down this page."
         }
@@ -150,6 +201,19 @@ fn how_text(how: &How) -> String {
 /// for the system.
 pub(super) fn emulator_panel(ui: &mut egui::Ui, game: &SetupGame, rows: &[Row]) -> Option<Action> {
     let mut action = None;
+    let answer = launch_check_answer(ui.ctx(), &game.platform);
+    let rows: Vec<Row> = rows
+        .iter()
+        .map(|row| Row {
+            name: row.name.clone(),
+            how: if row.how == How::Ready && answer == Some(false) {
+                How::FoundNotStartable
+            } else {
+                row.how.clone()
+            },
+        })
+        .collect();
+    let rows = rows.as_slice();
     reveal_once(ui, game.id, "emulators");
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.heading(format!("Setting up for {}", game.title));
@@ -158,6 +222,8 @@ pub(super) fn emulator_panel(ui: &mut egui::Ui, game: &SetupGame, rows: &[Row]) 
                 "EmuWiz does not know an emulator for {} yet, so it cannot suggest one.",
                 game.platform
             ));
+        } else if answer.is_none() {
+            ui.label("Checking what EmuWiz can start for this game…");
         } else if let Some(ready) = rows.iter().find(|row| row.how == How::Ready) {
             ui.label(format!(
                 "{} games can play with {}, which is installed.",
@@ -183,9 +249,11 @@ pub(super) fn emulator_panel(ui: &mut egui::Ui, game: &SetupGame, rows: &[Row]) 
         }
         ui.horizontal(|ui| {
             if ui.button("Back to game").clicked() {
+                forget_launch_check(ui.ctx());
                 action = Some(Action::BackToGame(game.id));
             }
             if ui.button("Check again").clicked() {
+                forget_launch_check(ui.ctx());
                 action = Some(Action::CheckAgain);
             }
             if ui.small_button("Hide").clicked() {
@@ -227,6 +295,55 @@ pub(super) fn firmware_panel(ui: &mut egui::Ui, game: &SetupGame) -> Option<Acti
 /// Scrolls the page to this panel the first time it is shown for a game,
 /// so the player sees it even when the page was left scrolled down. A card
 /// focus later in the same frame (the native emulator cards) still wins.
+fn launch_check_key() -> egui::Id {
+    egui::Id::new("setup-for-game-launch-check")
+}
+
+fn forget_launch_check(context: &egui::Context) {
+    context.data_mut(|data| {
+        data.remove::<bool>(launch_check_key());
+        data.remove::<bool>(launch_check_key().with("busy"));
+    });
+}
+
+/// What the game's own launch check finds: `Some(true)` when a program it
+/// accepts exists (or the system has no such check here), `Some(false)` when
+/// it finds none, `None` while it is being looked at (on a worker). The panel
+/// never says "installed" from its own search when this says missing.
+fn launch_check_answer(context: &egui::Context, platform: &str) -> Option<bool> {
+    if archivefs_core::amiga_game_readiness::machine_for_platform(platform).is_none() {
+        return Some(true);
+    }
+    let key = launch_check_key();
+    if let Some(found) = context.data(|data| data.get_temp::<bool>(key)) {
+        return Some(found);
+    }
+    let started = context.data_mut(|data| {
+        let busy = data.get_temp::<bool>(key.with("busy")).unwrap_or(false);
+        data.insert_temp(key.with("busy"), true);
+        !busy
+    });
+    if started {
+        let context = context.clone();
+        crate::gui_v2::backend::spawn_worker(move || {
+            let found =
+                archivefs_core::patch_manager::AmigaProfileDiscoveryRoots::from_environment()
+                    .is_some_and(|roots| {
+                        archivefs_core::patch_manager::discover_amiga_profiles(&roots)
+                            .profiles
+                            .iter()
+                            .any(|profile| !profile.executable_candidates.is_empty())
+                    });
+            context.data_mut(|data| {
+                data.insert_temp(key, found);
+                data.remove::<bool>(key.with("busy"));
+            });
+            context.request_repaint();
+        });
+    }
+    None
+}
+
 fn reveal_once(ui: &mut egui::Ui, game: i64, page: &'static str) {
     let id = egui::Id::new(("setup-for-game-revealed", page));
     let shown: Option<i64> = ui.ctx().data(|data| data.get_temp(id));

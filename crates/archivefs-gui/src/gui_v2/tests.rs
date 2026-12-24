@@ -117,11 +117,19 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         one_per_game: Default::default(),
         filter_generation: 0,
         filter_inflight: false,
+        filter_sent: None,
+        catalogue_verdicts_seen: 0,
+        environment_shown: 0,
+        quiet_reload: false,
+        first_rows_of: None,
+        duplicates_after_checks: false,
         big_picture: None,
         pad_shell: None,
         filter_dirty: None,
         detail: None,
         detail_pending: None,
+        detail_job: None,
+        library_number: 0,
         detail_generation: 0,
         detail_failed: None,
         activity: Activity::default(),
@@ -158,6 +166,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         activity_attention_only: false,
         reconcile: Default::default(),
         folder_systems: Default::default(),
+        folder_names_running: false,
+        folder_names_reload: false,
         library_folders: Default::default(),
         identify_games: Default::default(),
         verification: None,
@@ -197,6 +207,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         discovery_import_history: Default::default(),
         database_recovery: Default::default(),
         kept_cheat_files: Default::default(),
+        waiting_settings: Default::default(),
         duckstation_history: Default::default(),
         retroarch_cheat_history: Default::default(),
         title_history: Default::default(),
@@ -1081,9 +1092,9 @@ fn gui_v2_saves_empty_state_explains_read_only_discovery() {
         // Redesign: the page is titled "Save Centre" (page kit header).
         "Save Centre",
         "No saves found yet",
-        "game saves, memory cards and savestates",
+        "game saves, memory cards and save states",
         "Inspection never changes them",
-        "Refresh save locations",
+        "Find my saves",
     ] {
         assert!(
             strings.iter().any(|value| value.contains(expected)),
@@ -1120,12 +1131,12 @@ fn gui_v2_saves_populated_state_keeps_save_types_and_game_identity_scanable() {
     let strings = text(&saves_frame(&context, &mut app, [1280.0, 2400.0]));
     for expected in [
         "Game save",
-        "Savestate",
+        "Save state",
         "Memory card",
         // Redesign: the verified serial and "Game identity" line live under
         // each save's Advanced section (collapsed); the cover/name is shown.
         "Read-only inspection",
-        "Open Emulator Setup",
+        "Emulator Setup",
         // Owner 2026-12-06: no Restore here, and the page says why and where.
         super::saves_states::RESTORE_FROM_GAME,
     ] {
@@ -1243,7 +1254,7 @@ fn gui_v2_saves_remains_readable_at_narrow_width() {
     let strings = text(&saves_frame(&context, &mut app, [620.0, 480.0]));
     assert!(strings.iter().any(|value| value == "Save Centre"));
     assert!(!strings.iter().any(|value| value == "Saves & States"));
-    assert!(strings.iter().any(|value| value.contains("Savestate")));
+    assert!(strings.iter().any(|value| value.contains("Save state")));
     assert!(
         strings
             .iter()
@@ -2502,6 +2513,26 @@ fn gui_v2_mods_page_is_native_and_keeps_cheats_separate() {
     assert!(!strings.iter().any(|value| value.contains("legacy handoff")));
 }
 
+/// A Saturn game kept as a ZIP can be patched from Mods & Patches itself.
+#[test]
+fn gui_v2_a_zipped_saturn_game_offers_patching_in_mods_and_patches() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut game = archive(9, "Panzer Dragoon", Some("Saturn"));
+    game.absolute_path = "/nowhere/saturn/Panzer Dragoon.zip".into();
+    app.library = Arc::new(Library::new(vec![game]));
+    app.router.current = Route::Task {
+        section: Section::Mods,
+        game: 9,
+    };
+    own_library_database();
+    let _ = click_label(&context, &mut app, [1280.0, 2600.0], "Available packages");
+    let strings = text(&frame(&context, &mut app, [1280.0, 2600.0]));
+    for expected in ["Patch this game", "Check this patch"] {
+        assert!(strings.iter().any(|value| value == expected), "{expected}");
+    }
+}
+
 #[test]
 fn gui_v2_cheats_tab_is_native_and_has_a_safe_empty_state() {
     let context = egui::Context::default();
@@ -3727,6 +3758,7 @@ fn gui_v2_database_load_is_real_and_read_only() {
                         ..Default::default()
                     },
                     &archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                        undo: None,
                         provider: "ScreenScraper".into(),
                         provider_record_id: "fixture-record".into(),
                         retrieved_at_unix_seconds: 1,
@@ -5512,6 +5544,7 @@ fn gui_v2_artwork_metadata_displays_local_romm_and_screenscraper_provenance() {
                 ..Default::default()
             },
             receipt: archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                undo: None,
                 provider: "ScreenScraper".into(),
                 provider_record_id: "ss-42".into(),
                 retrieved_at_unix_seconds: 1,
@@ -6116,7 +6149,7 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
     };
     // Tall enough that the whole page is painted.
     let render = |entries: Vec<SourceHealth>| text(&render_at([1280.0, 2600.0], entries));
-    // Status badges carry a tone glyph ("× Review needed"), so match the label.
+    // Status badges carry a tone glyph ("× Check needed"), so match the label.
     let has = |texts: &[String], needle: &str| {
         texts
             .iter()
@@ -6127,7 +6160,7 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
         SourceHealthState::RebindRequired,
         Some(RebindReason::NeverBound),
     )]);
-    assert!(has(&legacy, "Review and rebind source"), "{legacy:?}");
+    assert!(has(&legacy, "Check this folder"), "{legacy:?}");
     // The review is reachable at the ordinary viewport without scrolling, even
     // with the full provider setup block on the same page.
     let ordinary = render_at(
@@ -6137,22 +6170,22 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
             Some(RebindReason::NeverBound),
         )],
     );
-    assert!(clip_visible(&ordinary, "Review and rebind source"));
+    assert!(clip_visible(&ordinary, "Check this folder"));
     assert!(clip_visible(&ordinary, "Artwork and metadata providers"));
-    assert!(has(&legacy, "Review needed"));
+    assert!(has(&legacy, "Check needed"));
     assert!(!has(&legacy, "Up to date"));
 
     let swapped = render(vec![health(
         SourceHealthState::RebindRequired,
         Some(RebindReason::BackingChanged),
     )]);
-    assert!(has(&swapped, "Review and rebind source"));
-    assert!(has(&swapped, "Review needed: different storage"));
+    assert!(has(&swapped, "Check this folder"));
+    assert!(has(&swapped, "Check needed: different drive"));
 
     // No backend answer for the source: unknown, no review button, never healthy.
     let unknown = render(Vec::new());
     assert!(has(&unknown, "Not checked yet"), "{unknown:?}");
-    assert!(!has(&unknown, "Review and rebind source"));
+    assert!(!has(&unknown, "Check this folder"));
     assert!(!has(&unknown, "Up to date"));
 
     // A stale-looking or incomplete state never offers review and never reads healthy.
@@ -6163,13 +6196,13 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
         SourceHealthState::SourceUnavailable,
     ] {
         let rendered = render(vec![health(state, None)]);
-        assert!(!has(&rendered, "Review and rebind source"), "{state:?}");
+        assert!(!has(&rendered, "Check this folder"), "{state:?}");
         assert!(!has(&rendered, "Up to date"), "{state:?}");
     }
 
     let healthy = render(vec![health(SourceHealthState::Healthy, None)]);
     assert!(has(&healthy, "Up to date"));
-    assert!(!has(&healthy, "Review and rebind source"));
+    assert!(!has(&healthy, "Check this folder"));
 }
 
 /// The Sources & Providers overview must not call the game folders "Ready" while
@@ -6943,6 +6976,7 @@ fn batch_enrichment_refreshes_built_and_inflight_metadata_indexes() {
                 ..Default::default()
             },
             receipt: ScreenScraperEnrichmentReceipt {
+                undo: None,
                 provider: "ScreenScraper".into(),
                 provider_record_id: "fixture".into(),
                 retrieved_at_unix_seconds: 1,
@@ -7269,6 +7303,101 @@ fn gui_v2_library_play_cancel_and_the_reason_are_in_view_at_common_sizes() {
                 "{needle} is not in view without scrolling at {size:?}"
             );
         }
+    }
+}
+
+/// The Library's rarely used controls sit behind one More button, marked
+/// with what is chosen inside, and the first games start high in the window.
+/// (Three tests, so a failure names the step that broke.)
+mod library_more_row {
+    use super::*;
+
+    const HAND_PICKED: &str = "Collections are hand-picked sets of games.";
+    const SIZE: [f32; 2] = [1920.0, 1080.0];
+
+    fn drawn(shape: &egui::Shape, needle: &str, found: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                found.push(egui::Rect::from_min_size(text.pos, text.galley.size()));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| drawn(shape, needle, found)),
+            _ => {}
+        }
+    }
+
+    fn find(output: &egui::FullOutput, needle: &str) -> Vec<egui::Rect> {
+        let mut found = Vec::new();
+        for shape in &output.shapes {
+            drawn(&shape.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn library_app(context: &egui::Context) -> App {
+        let mut app = fixture(context);
+        app.simple.enabled = true;
+        app.loaded = true;
+        app.library = Arc::new(Library::new(
+            (1..=40)
+                .map(|id| archive(id, &format!("Game {id}"), Some("SNES")))
+                .collect(),
+        ));
+        app.indices = (0..app.library.games.len()).collect();
+        app.artwork.index = Some(Arc::new(MediaIndex::default()));
+        app.router.current = Route::BrowsePlay;
+        app
+    }
+
+    #[test]
+    fn closed_row_draws_more_and_hides_the_collections_text() {
+        let context = egui::Context::default();
+        let mut app = library_app(&context);
+        frame(&context, &mut app, SIZE);
+        let closed = frame(&context, &mut app, SIZE);
+        assert!(
+            !find(&closed, "More").is_empty(),
+            "the More button is drawn"
+        );
+        assert!(
+            find(&closed, HAND_PICKED).is_empty(),
+            "the explanation is behind More"
+        );
+    }
+
+    #[test]
+    fn the_first_games_start_high_in_the_window() {
+        let context = egui::Context::default();
+        let mut app = library_app(&context);
+        frame(&context, &mut app, SIZE);
+        let closed = frame(&context, &mut app, SIZE);
+        let game = find(&closed, "Game 1");
+        assert!(!game.is_empty(), "the first games are drawn");
+        assert!(
+            game.iter().any(|rect| rect.min.y < SIZE[1] * 0.62),
+            "the first game's caption starts in the top 62% of the window: {game:?}"
+        );
+    }
+
+    #[test]
+    fn a_chosen_view_is_marked_on_the_closed_row_and_open_shows_the_text() {
+        let context = egui::Context::default();
+        let mut app = library_app(&context);
+        app.one_per_game.view.enabled = true;
+        frame(&context, &mut app, SIZE);
+        let marked = frame(&context, &mut app, SIZE);
+        assert!(
+            !find(&marked, "More · One per Game").is_empty(),
+            "an active view is marked on the closed More row"
+        );
+        app.browse_play.filters_open = true;
+        frame(&context, &mut app, SIZE);
+        let open = frame(&context, &mut app, SIZE);
+        // The saved collections are not loaded in this fixture, so the open
+        // row shows the View choice (the collections text needs them).
+        assert!(
+            !find(&open, "View:").is_empty(),
+            "opened More shows the View choices"
+        );
     }
 }
 
@@ -8591,6 +8720,11 @@ fn absent_rows_of_a_removed_source_are_retired_not_listed_and_not_organised() {
     assert_eq!(library.retired.len(), 2, "kept, not deleted");
     let (note, detail) = super::browse_play::retired_note(&library).expect("a note");
     assert!(note.starts_with("2 older records not listed"), "{note}");
+    assert_eq!(note, "2 older records not listed", "short on the page");
+    assert!(
+        detail.contains("library location was removed"),
+        "the reason is in the tip: {detail}"
+    );
     assert!(
         detail.contains("not deleted")
             && detail.contains("1 have a file with the same name")
@@ -8895,7 +9029,9 @@ pub(super) fn drain(
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap()
         {
-            super::backend::Event::Started(_) => {}
+            super::backend::Event::Started(_)
+            | super::backend::Event::FirstRows { .. }
+            | super::backend::Event::RestFailed { .. } => {}
             super::backend::Event::Progress {
                 id: seen,
                 progress: p,
@@ -9480,6 +9616,7 @@ fn panel_answered(app: &mut App, game: i64, reason: &'static str) {
             reason,
             explanation: String::new(),
             action: super::game_verification_guidance::Action::Review,
+            checked: None,
         }),
     );
 }
@@ -9506,6 +9643,7 @@ fn knowledge(
         candidates: vec!["Amidar (USA)".into(), "Amidar (Europe)".into()],
         technical: "SHA-1 abc".into(),
         header: Default::default(),
+        saved: None,
     }
 }
 
@@ -10279,6 +10417,7 @@ fn a_panel_answer_never_crosses_games_or_outlives_its_check() {
         reason: "Verified",
         explanation: String::new(),
         action: super::game_verification_guidance::Action::Review,
+        checked: None,
     };
     assert!(
         late.send(answer.clone()).is_err(),
@@ -10503,8 +10642,13 @@ fn a_fresh_exact_dat_match_is_verified_on_every_page_and_launch_says_what_it_sti
     // Review Identity: verified, nothing to confirm
     app.router.current = Route::ReviewIdentity(vid);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    let source = "Confirmed by an exact match in No-Intro.";
     assert!(
-        shows(&strings, "Verified") && !shows(&strings, "Confirm"),
+        shows(&strings, "Verified")
+            && shows(&strings, source)
+            && !strings
+                .iter()
+                .any(|line| line.contains("Confirm") && line != source),
         "{strings:?}"
     );
     // Problems: the selected game says verified; no identity finding for it
@@ -12394,6 +12538,7 @@ mod hasheous_check;
 mod history_records;
 mod installed_games_retry;
 mod organisation_outcomes;
+mod progressive_load;
 mod ready_filter_consistency;
 mod simple_shell_ui;
 mod slice2b_layout;
@@ -12411,6 +12556,7 @@ mod duckstation_profile_resolution {
         DuckStationResolutionView {
             mode: EmulatorSelectionMode::Auto,
             selection_note: None,
+            choice_unreadable: false,
             outcome,
         }
     }
@@ -12559,6 +12705,7 @@ mod ppsspp_profile_resolution {
         ResolutionView {
             mode: EmulatorSelectionMode::Auto,
             selection_note: None,
+            choice_unreadable: false,
             outcome: ResolutionOutcome::NoInstallation {
                 assessments: Vec::new(),
             },
@@ -13441,6 +13588,100 @@ fn emulator_setup_opens_at_the_requested_native_card_in_blue() {
     }
 }
 
+/// An emulator that isn't installed opens at the card where its program is
+/// chosen, opened, not at a card that only says "Not installed".
+#[test]
+fn set_up_for_a_missing_emulator_opens_where_its_program_is_chosen() {
+    use archivefs_core::emulator_lifecycle::LifecycleState::Missing;
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.environment = Some(super::environment::EnvironmentSnapshot {
+        lifecycle: vec![lifecycle_fixture("Cemu", Missing, 0)],
+        ..Default::default()
+    });
+    app.router.current = Route::Section(Section::Museum);
+    let window = [1280.0, 720.0];
+    frame(&context, &mut app, window);
+    super::setup_target::request(&context, "cemu");
+    app.go(Route::Section(Section::Emulators));
+    let mut output = frame(&context, &mut app, window);
+    for _ in 0..60 {
+        output = frame(&context, &mut app, window);
+    }
+    let seen = |text: &str| {
+        text_bounds(&output, text)
+            .iter()
+            .any(|rect| rect.min.y > 60.0 && rect.max.y < 700.0)
+    };
+    assert!(seen("Cemu"), "its card is not in view");
+    assert!(seen("WiiU"), "the card in view is not the one to set up");
+    // And what to do next is on the card itself.
+    assert!(seen("Look for it now"), "no way to look for the emulator");
+    assert!(seen("Official page"), "no way to get the emulator");
+}
+
+/// "Set up" on an emulator's tile opens Emulator Setup at that emulator's
+/// card, not at the top of the long page, and later draws leave the page alone.
+#[test]
+fn set_up_on_a_tile_opens_emulator_setup_at_that_emulator() {
+    use archivefs_core::emulator_lifecycle::LifecycleState::MultipleInstallations;
+    for wanted in ["Testemu02", "Testemu09", "Testemu14"] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.simple.enabled = true;
+        app.environment = Some(super::environment::EnvironmentSnapshot {
+            lifecycle: (1..=16)
+                .map(|n| lifecycle_fixture(&format!("Testemu{n:02}"), MultipleInstallations, 2))
+                .collect(),
+            ..Default::default()
+        });
+        app.router.current = Route::Section(Section::EmulatorsFamily);
+        let tall = [1280.0, 6000.0];
+        frame(&context, &mut app, tall);
+        let output = frame(&context, &mut app, tall);
+        let name = text_bounds(&output, wanted)[0];
+        let button = text_bounds(&output, "Set up")
+            .into_iter()
+            .filter(|rect| rect.min.y > name.max.y && rect.min.x > name.min.x - 10.0)
+            .min_by(|a, b| {
+                let far = |rect: &egui::Rect| rect.center().distance(name.center());
+                far(a).total_cmp(&far(b))
+            })
+            .expect("the tile's own button")
+            .center();
+        for pressed in [true, false] {
+            frame_with_events(
+                &context,
+                &mut app,
+                tall,
+                vec![
+                    egui::Event::PointerMoved(button),
+                    egui::Event::PointerButton {
+                        pos: button,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.router.current, Route::Section(Section::Emulators));
+        let window = [1280.0, 720.0];
+        let mut output = frame(&context, &mut app, window);
+        for _ in 0..60 {
+            output = frame(&context, &mut app, window);
+        }
+        let names = text_bounds(&output, wanted);
+        assert!(
+            names
+                .iter()
+                .any(|rect| rect.min.y > 60.0 && rect.max.y < 400.0),
+            "{wanted}'s card is not at the top of the view: {names:?}"
+        );
+    }
+}
+
 /// At 1280x720 a Museum title's Details and Play buttons are on screen
 /// without scrolling (CI run 47481600700: "Details" was not drawn at all).
 #[test]
@@ -13490,4 +13731,90 @@ fn the_cheats_centre_renders_at_every_size_and_scale_without_clipping_panics() {
             frame(&context, &mut app, size);
         }
     }
+}
+
+/// The Save Centre follows the window's library number: a replacement
+/// (a scan, a rename: the same games) is checked again and its member names
+/// read again; the same load completing its first rows is not, so the save
+/// folders are read once per load (PANTHEON A, 2026-12-23).
+#[test]
+fn the_save_centre_checks_a_new_library_again_but_not_the_completed_first_rows() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.replace_library(Arc::new(Library::default()));
+    let first = app.library_number;
+    app.saves_states.matched_library = Some(first);
+    // First rows completed in place: same number.
+    app.first_rows_completed(Arc::new(Library::default()));
+    assert_eq!(app.library_number, first);
+    assert_eq!(app.saves_states.matched_library, Some(app.library_number));
+    // A partial first page (games still arriving) does not start a check.
+    app.loaded = true;
+    assert!(app.library_ready_for_saves());
+    app.first_rows_completed(Arc::new(Library {
+        arriving: true,
+        ..Library::default()
+    }));
+    assert!(
+        !app.library_ready_for_saves(),
+        "not before every row is known"
+    );
+    // A rescan or rename brings another library: another number.
+    app.replace_library(Arc::new(Library::default()));
+    assert_ne!(app.saves_states.matched_library, Some(app.library_number));
+}
+
+/// At 1280x720 the readiness choices and Big Picture are two separate
+/// buttons with a real gap between the FRAMES (not just between the texts).
+#[test]
+fn gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.loaded = true;
+    app.library = Arc::new(Library::new(
+        (1..=10)
+            .map(|id| archive(id, &format!("Game {id}"), Some("SNES")))
+            .collect(),
+    ));
+    app.indices = (0..app.library.games.len()).collect();
+    app.artwork.index = Some(Arc::new(MediaIndex::default()));
+    app.router.current = Route::BrowsePlay;
+    let size = [1280.0, 720.0];
+    frame(&context, &mut app, size);
+    let output = frame(&context, &mut app, size);
+    // The smallest drawn rectangle around a text: its button frame.
+    let frame_of = |label: &str| {
+        let text = text_bounds(&output, label)
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("{label} is drawn"));
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if shape.rect.contains(text.center())
+                        && shape.rect.height() >= 20.0
+                        && shape.rect.height() <= 60.0
+                        && shape.rect.width() < 400.0 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .unwrap_or_else(|| text.expand2(egui::vec2(6.0, 4.0)))
+    };
+    let left = frame_of("Not checked");
+    let right = frame_of("Big Picture");
+    assert!(
+        right.min.x - left.max.x >= 10.0,
+        "Not checked {left:?} is too close to Big Picture {right:?}"
+    );
+    // The search keeps a usable width: its hint is whole.
+    assert!(
+        !text_bounds(&output, "Search games").is_empty(),
+        "the search hint is shown whole"
+    );
 }

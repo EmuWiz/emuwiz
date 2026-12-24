@@ -415,7 +415,7 @@ impl From<crate::launch::FirmwareReadiness> for FirmwareStatus {
         use crate::launch::FirmwareReadiness as R;
         match readiness {
             R::Verified => Self::Verified,
-            R::PresentUnverified => Self::PresentUnverified,
+            R::PresentUnverified | R::EmulatorChooses => Self::PresentUnverified,
             R::Missing => Self::Missing,
             R::Unknown => Self::Unknown,
             R::NotRequired => Self::NotRequired,

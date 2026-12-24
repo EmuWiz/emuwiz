@@ -61,6 +61,8 @@ pub(super) struct State {
     /// chosen. Read from the library, so Undo is there on every visit and
     /// after a restart.
     pub choices: Vec<ChoiceBatch>,
+    /// Games the last look at folder names gave a system, still to take back.
+    pub names_undoable: usize,
     /// What confirming a folder as a system would change, once counted.
     pub effects: std::collections::HashMap<(PathBuf, String), ConfirmEffect>,
     /// Counts already asked for (so a count is never asked twice).
@@ -87,6 +89,8 @@ pub(super) enum FolderAction {
     UndoChoice(Vec<i64>, String),
     /// Count what confirming this folder as this system would change.
     Effect(PathBuf, String),
+    /// Take back the systems given from folder names at the last look.
+    UndoFolderNames,
 }
 
 /// What it found or did.
@@ -102,6 +106,7 @@ pub(super) struct FolderSystems {
     pub stopped_part_way: Option<String>,
     pub unsystemed: Unsystemed,
     pub choices: Vec<ChoiceBatch>,
+    pub names_undoable: usize,
     pub effect: Option<(PathBuf, String, ConfirmEffect)>,
 }
 
@@ -136,6 +141,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             stopped_part_way: None,
             unsystemed: Unsystemed::default(),
             choices: Vec::new(),
+            names_undoable: 0,
             effect: None,
         });
     }
@@ -154,11 +160,36 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             stopped_part_way: None,
             unsystemed: Unsystemed::default(),
             choices: Vec::new(),
+            names_undoable: 0,
             effect: Some((folder.clone(), platform.clone(), effect)),
         });
     }
     let note = match action {
+        // Opening the page only reads: the look at folder names is its own
+        // queued job (`look_at_folder_names`).
         FolderAction::Load => None,
+        FolderAction::UndoFolderNames => {
+            let mut database = archivefs_core::Database::open_or_create(database_path)
+                .map_err(|error| error.to_string())?;
+            let done =
+                archivefs_core::folder_redetect::undo_counted(&mut database, database_path, &store)
+                    .map_err(|error| error.to_string())?;
+            Some(if done.left == 0 {
+                format!(
+                    "Taken back for {} game{}. Each has the system it had before (none, if it had none). Your game files were not changed.",
+                    done.back,
+                    plural(done.back)
+                )
+            } else {
+                format!(
+                    "{} of {} taken back; {} could not be, and still {} the system from the folder name. Your game files were not changed.",
+                    done.back,
+                    done.back + done.left,
+                    done.left,
+                    if done.left == 1 { "has" } else { "have" }
+                )
+            })
+        }
         FolderAction::Confirm(chosen) => {
             // A folder that is away cannot be confirmed; one of them must not
             // stop the folders that can. Say how many were left for later.
@@ -282,11 +313,11 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         })
         .collect();
     let review = match action {
-        FolderAction::Review(folder, platform) => {
+        FolderAction::Review(folder, platform) => Some((
+            folder.clone(),
             folders::review_samples(&database, folder, platform)
-                .ok()
-                .map(|samples| (folder.clone(), samples))
-        }
+                .map_err(|error| error.to_string())?,
+        )),
         _ => None,
     };
     let unsystemed = unsystemed_folders::unsystemed_folders(
@@ -304,8 +335,87 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         stopped_part_way,
         unsystemed,
         choices: unsystemed_folders::choice_batches(&database).map_err(|e| e.to_string())?,
+        names_undoable: archivefs_core::folder_redetect::undoable(&database, database_path),
         effect: None,
     })
+}
+
+/// The quiet look after the complete library is shown: games with no system (or
+/// only a guess from their path) take the system their folder name gives, and
+/// folders named for their system are confirmed, without reading any file.
+/// Nothing happens when there is no library yet; a library that cannot be
+/// written to now is looked at again next time.
+pub(super) fn look_at_folder_names(database_path: &Path) -> Option<String> {
+    if archivefs_core::library_absence(database_path)
+        == archivefs_core::LibraryAbsence::NeverCreated
+    {
+        return None;
+    }
+    look_again_note(database_path, &folders::store_path(database_path))
+}
+
+fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
+    use archivefs_core::folder_redetect as redetect;
+    // Never creates a library: a missing one keeps the error the page shows.
+    if !database_path.exists() {
+        return None;
+    }
+    let mut database = archivefs_core::Database::open_or_create(database_path).ok()?;
+    let mut parts = Vec::new();
+    match redetect::look_again_if_due(&mut database, database_path, store) {
+        Ok(Some(looked)) if looked.set > 0 => parts.push(format!(
+            "{} game{} now have the system their folder name gives.",
+            looked.set,
+            plural(looked.set)
+        )),
+        Ok(_) => {}
+        Err(error) => log::warn!("looking at folder names again failed: {error}"),
+    }
+    let mut changed = parts.len();
+    let mut left_out_note = None;
+    match redetect::confirm_named_folders(&mut database, database_path, store) {
+        Ok(Some(done)) => {
+            if done.folders > 0 {
+                parts.push(format!(
+                    "{} folder{} named for their system ({} game{}) were set from their names.",
+                    done.folders,
+                    plural(done.folders),
+                    done.games,
+                    plural(done.games),
+                ));
+                changed += 1;
+            }
+            if !done.left_out.is_empty() {
+                left_out_note = Some(format!(
+                    "{} folder{} left out because EmuWiz cannot keep a rule for the name: {}.",
+                    done.left_out.len(),
+                    plural(done.left_out.len()),
+                    done.left_out
+                        .iter()
+                        .map(|folder| folder_name(folder))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+        Ok(None) => {}
+        Err(error) => log::warn!("confirming folders named for their system failed: {error}"),
+    }
+    let mut note = if changed > 0 {
+        Some(format!(
+            "{} This is a hint from the names, not identification; one Undo takes it all back (Detect Systems). Your game files were not changed.",
+            parts.join(" ")
+        ))
+    } else {
+        None
+    };
+    if let Some(left_out) = left_out_note {
+        note = Some(match note {
+            Some(text) => format!("{text} {left_out}"),
+            None => left_out,
+        });
+    }
+    note
 }
 
 /// What a per-kind choice did, in plain words.
@@ -436,6 +546,7 @@ impl App {
             FolderAction::ChooseKind(..) => "Setting a system for some games",
             FolderAction::UndoChoice(..) => "Taking back a system choice",
             FolderAction::Effect(..) => "Counting what this would change",
+            FolderAction::UndoFolderNames => "Taking back systems set from folder names",
         };
         let job =
             self.activity
@@ -487,6 +598,7 @@ impl App {
                 state.reasons = found.reasons.into_iter().collect();
                 state.unsystemed = found.unsystemed;
                 state.choices = found.choices;
+                state.names_undoable = found.names_undoable;
                 state.effects.clear();
                 state.effects_asked.clear();
                 state.effect_failed = false;
@@ -859,7 +971,7 @@ impl App {
                 if let Some(next) = unsystemed_section(ui, state, busy) {
                     action = Some(next);
                 }
-                page_kit::section_title(ui, "Folders you confirmed");
+                page_kit::section_title(ui, "Folders you confirmed and folders recognised by their name");
                 if state.rules.is_empty() {
                     ui.label("None yet.");
                 }
@@ -873,6 +985,9 @@ impl App {
                     )
                     .on_hover_text(rule.folder.display().to_string());
                     ui.label(archivefs_core::platform::display_name_for(&rule.platform));
+                    if rule.by_name {
+                        ui.label("From the folder's name. You did not confirm this.");
+                    }
                     let tone = if *rule_state == RuleState::Active {
                         Chip::Good
                     } else {
@@ -881,7 +996,10 @@ impl App {
                     page_kit::status_chip(ui, state_text(*rule_state), tone);
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add_enabled(!busy, egui::Button::new("Undo"))
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(if rule.by_name { "Remove" } else { "Undo" }),
+                            )
                             .on_hover_text("Removes this confirmation. Each game gets back the system EmuWiz had before; a system you chose for one game stays.")
                             .clicked()
                         {
@@ -1143,6 +1261,22 @@ fn friendly_chosen_time(saved: &str) -> String {
 /// only hides the folder until the page is opened again.
 fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<FolderAction> {
     let mut action = choices_section(ui, state, busy);
+    if state.names_undoable > 0 {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "{} game{} took the system their folder name gives since the last Undo.",
+                state.names_undoable,
+                plural(state.names_undoable)
+            ));
+            if ui
+                .add_enabled(!busy, egui::Button::new("Undo"))
+                .on_hover_text("Puts all of those games back as they were, and takes back the folders EmuWiz confirmed from their names. A folder or game you set yourself stays. Nothing is renamed or moved.")
+                .clicked()
+            {
+                action = Some(FolderAction::UndoFolderNames);
+            }
+        });
+    }
     let State {
         unsystemed,
         picked,
@@ -1473,6 +1607,7 @@ mod tests {
             left_out,
             conflicts,
             mixed,
+            own_folder: 0,
             replaced: 0,
             already_confirmed: false,
             reach: folders::Reach::Reachable,

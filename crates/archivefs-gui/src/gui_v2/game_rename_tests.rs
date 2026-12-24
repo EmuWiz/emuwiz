@@ -172,11 +172,11 @@ fn games(database: &Path) -> Vec<super::super::library::Game> {
         .collect()
 }
 
-fn found(stem: &str) -> Option<super::Suggestion> {
-    Some(super::Suggestion {
+fn found(stem: &str) -> Option<super::Suggested> {
+    Some(super::Suggested::Name(super::Suggestion {
         stem: stem.into(),
         catalogue: "no-intro-nes".into(),
-    })
+    }))
 }
 
 /// The card opened for `game` with its lookup still running; the returned
@@ -184,11 +184,27 @@ fn found(stem: &str) -> Option<super::Suggestion> {
 fn opened_waiting(
     card: &mut State,
     game: &super::super::library::Game,
-) -> std::sync::mpsc::Sender<Option<super::Suggestion>> {
+) -> std::sync::mpsc::Sender<Option<super::Suggested>> {
     card.open(game);
     let (sender, receiver) = std::sync::mpsc::channel();
     card.suggestion = Some(receiver);
     sender
+}
+
+#[test]
+fn a_chosen_title_without_a_file_name_says_so_instead_of_staying_silent() {
+    let temp = tempfile::tempdir().unwrap();
+    let (database, _game, _id) = library(temp.path());
+    let mut card = state(temp.path(), database.clone());
+    let game = &games(&database)[0];
+    let answer = opened_waiting(&mut card, game);
+    let why = "you chose this title yourself, and the catalogue's file name for it was not saved. If the catalogue changed, undo your choice and choose again to read it; if the catalogue lists the file more than once, choosing again will not help";
+    answer
+        .send(Some(super::Suggested::Because(why.into())))
+        .unwrap();
+    card.poll_suggestion();
+    assert_eq!(card.not_suggested_because.as_deref(), Some(why));
+    assert!(card.suggested_from.is_none());
 }
 
 #[test]

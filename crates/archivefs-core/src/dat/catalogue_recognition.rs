@@ -639,6 +639,13 @@ pub(crate) fn reviewed_tosec_system(system: &str) -> Option<&'static str> {
         .map(|(_, platform)| *platform)
 }
 
+/// TOSEC systems that extend the MSX2. Dropping their last word would read
+/// them as the plain MSX, and a person's choice of MSX2 would be refused as a
+/// contradiction. The person says which system such a catalogue is for.
+pub(crate) fn is_extended_msx(system: &str) -> bool {
+    matches!(system, "MSX MSX2+" | "MSX TurboR")
+}
+
 /// TOSEC system names the alias registry does not spell, reviewed by hand:
 /// each names one machine, or one family EmuWiz keeps as one system. Left out
 /// on purpose, because they name a different or an extended machine: MSX2+ and

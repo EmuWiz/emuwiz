@@ -291,16 +291,16 @@ fn a_list_taken_out_during_the_run_does_not_come_back() {
     let setup = Setup::new();
     let list = setup.dir.path().join("dat_sources.toml");
     let added = setup.run(&["dim"], &Fake::default()).added.remove(0);
-    let enter = |asked| enter_in_list(&setup.state(), &list, &added, asked);
+    let enter = |wish| enter_in_list(&setup.state(), &list, &added, wish);
     let in_list = || {
         let config = crate::dat::sources::load_dat_sources_config_from(&list).unwrap();
         config.sources.iter().flatten().count()
     };
     // Another window was first, and the person removed the list there.
-    assert!(matches!(enter(false), Entered::Added(_)));
+    assert!(matches!(enter(Wish::Nobody), Entered::Added(_)));
     assert_eq!(in_list(), 1);
     std::fs::write(&list, "").unwrap();
-    assert!(matches!(enter(false), Entered::Settled(_)));
+    assert!(matches!(enter(Wish::Nobody), Entered::Settled(_)));
     assert_eq!(in_list(), 0);
     // Taken out with a record in the list's own file.
     AutoState::update(&setup.state(), |state| state.added[0].listed = Some(false)).unwrap();
@@ -309,7 +309,7 @@ fn a_list_taken_out_during_the_run_does_not_come_back() {
         added.dat_path.display()
     );
     std::fs::write(&list, removed).unwrap();
-    assert!(matches!(enter(false), Entered::Settled(_)));
+    assert!(matches!(enter(Wish::Nobody), Entered::Settled(_)));
     assert_eq!(in_list(), 0);
     // Undone.
     std::fs::write(&list, "").unwrap();
@@ -318,7 +318,7 @@ fn a_list_taken_out_during_the_run_does_not_come_back() {
         state.mark_undone(&added.list_key)
     })
     .unwrap();
-    assert!(matches!(enter(true), Entered::Settled(_)));
+    assert!(matches!(enter(Wish::Answered), Entered::Settled(_)));
     assert_eq!(in_list(), 0);
 }
 
@@ -327,33 +327,33 @@ fn nothing_is_entered_when_a_file_cannot_be_read_or_the_setting_went_off() {
     let setup = Setup::new();
     let list = setup.dir.path().join("dat_sources.toml");
     let added = setup.run(&["dim"], &Fake::default()).added.remove(0);
-    let enter = |asked| enter_in_list(&setup.state(), &list, &added, asked);
+    let enter = |wish| enter_in_list(&setup.state(), &list, &added, wish);
     let journal = std::fs::read_to_string(setup.state()).unwrap();
 
     std::fs::write(setup.state(), "not json").unwrap();
-    assert!(matches!(enter(true), Entered::Failed(_)));
+    assert!(matches!(enter(Wish::Answered), Entered::Failed(_)));
     assert!(!list.exists());
     std::fs::write(setup.state(), &journal).unwrap();
     std::fs::write(&list, "not = [toml").unwrap();
-    assert!(matches!(enter(true), Entered::Failed(_)));
+    assert!(matches!(enter(Wish::Answered), Entered::Failed(_)));
     assert_eq!(std::fs::read_to_string(&list).unwrap(), "not = [toml");
     let state = AutoState::load(&setup.state()).unwrap();
     assert_eq!(state.added[0].listed, Some(false), "still to be done");
     std::fs::remove_file(&list).unwrap();
 
     AutoState::update(&setup.state(), |state| state.enabled = false).unwrap();
-    assert!(matches!(enter(false), Entered::Refused(_)));
+    assert!(matches!(enter(Wish::Nobody), Entered::Refused(_)));
     assert!(!list.exists());
 
     let text = std::fs::read_to_string(&added.dat_path).unwrap();
     std::fs::write(&added.dat_path, "something else").unwrap();
-    assert!(matches!(enter(true), Entered::Refused(_)));
+    assert!(matches!(enter(Wish::Answered), Entered::Refused(_)));
     std::fs::remove_file(&added.dat_path).unwrap();
-    assert!(matches!(enter(true), Entered::Refused(_)));
+    assert!(matches!(enter(Wish::Answered), Entered::Refused(_)));
     assert!(!list.exists());
     std::fs::write(&added.dat_path, text).unwrap();
     assert!(
-        matches!(enter(true), Entered::Added(_)),
+        matches!(enter(Wish::Answered), Entered::Added(_)),
         "the person asked for it"
     );
 }
@@ -372,7 +372,7 @@ fn undo_takes_the_list_off_the_saved_catalogue_list_or_says_it_could_not() {
     let added = setup.run(&["dim"], &Fake::default()).added.remove(0);
     let own = "[[sources]]\nid = \"own\"\ndisplay_name = \"own\"\npath = \"/own/own.dat\"\nkind = \"file\"\nnewer = 7\n";
     std::fs::write(&list, own).unwrap();
-    let entered = enter_in_list(&setup.state(), &list, &added, false);
+    let entered = enter_in_list(&setup.state(), &list, &added, Wish::Nobody);
     let Entered::Added(entered) = entered else {
         panic!("{entered:?}");
     };
@@ -400,4 +400,90 @@ fn undo_takes_the_list_off_the_saved_catalogue_list_or_says_it_could_not() {
             .contains("newer = 7")
     );
     assert_eq!(config.removed_sources.unwrap().len(), 1, "a way back");
+}
+
+impl Setup {
+    fn ask(&self, owned: &[&str], fake: &Fake) -> RunReport {
+        let owned: BTreeSet<String> = owned.iter().map(|s| s.to_string()).collect();
+        run_asked_for(
+            &self.state(),
+            &self.registry(),
+            &self.root(),
+            "Sharp X68000",
+            &|_| owned.clone(),
+            &StaticResolver::new().with(
+                libretro::ALLOWED_HOST,
+                &["185.199.108.133".parse().unwrap()],
+            ),
+            fake,
+            1_700_000_001,
+        )
+    }
+}
+
+/// The button works with the automatic setting off and after an Undo, and
+/// gives back a list that is there already instead of fetching it again.
+#[test]
+fn a_list_the_person_asks_for_is_added_whatever_the_automatic_setting_says() {
+    let setup = Setup::new();
+    let fake = Fake::default();
+    AutoState {
+        enabled: false,
+        ..AutoState::default()
+    }
+    .save(&setup.state())
+    .unwrap();
+    let added = setup.ask(&["dim"], &fake).added;
+    assert_eq!(added.len(), 1);
+    assert_eq!(setup.ask(&["dim"], &fake).added, added);
+    assert_eq!(*fake.fetches.borrow(), 1);
+    undo_it(&setup, &added[0]).unwrap();
+    assert_eq!(setup.ask(&["dim"], &fake).added.len(), 1);
+    let state = AutoState::load(&setup.state()).unwrap();
+    assert!(!state.enabled, "the setting stays the person's");
+    assert_eq!(state.added.len(), 1);
+    assert!(!state.added[0].undone);
+}
+
+/// The person deleted the downloaded file: the button says so instead of
+/// ending without a word.
+#[test]
+fn asking_for_a_list_whose_file_is_gone_says_so() {
+    let setup = Setup::new();
+    let fake = Fake::default();
+    let added = setup.ask(&["dim"], &fake).added.remove(0);
+    std::fs::remove_file(&added.dat_path).unwrap();
+    let report = setup.ask(&["dim"], &fake);
+    assert!(report.added.is_empty());
+    assert_eq!(report.gone, [added.label]);
+}
+
+#[test]
+fn asking_for_a_list_that_does_not_fit_says_why_and_adds_nothing() {
+    let setup = Setup::new();
+    let fake = Fake::default();
+    setup.run(&["d88"], &fake);
+    let report = setup.ask(&["d88"], &fake);
+    assert!(report.added.is_empty());
+    assert_eq!(report.declined.len(), 1, "{report:?}");
+    assert_eq!(setup.ask(&[], &fake).problems.len(), 1);
+}
+
+/// The person took the list out earlier and now presses the button for it:
+/// that is their own wish, so it comes back, once.
+#[test]
+fn the_button_gives_back_a_list_the_person_took_out() {
+    let setup = Setup::new();
+    let fake = Fake::default();
+    let list = setup.dir.path().join("dat_sources.toml");
+    let added = setup.run(&["dim"], &fake).added.remove(0);
+    let enter = |wish| enter_in_list(&setup.state(), &list, &added, wish);
+    assert!(matches!(enter(Wish::Nobody), Entered::Added(_)));
+    std::fs::write(&list, "").unwrap();
+    assert!(matches!(enter(Wish::Nobody), Entered::Settled(_)));
+    assert_eq!(setup.ask(&["dim"], &fake).added.len(), 1);
+    assert!(matches!(enter(Wish::Button), Entered::Added(_)));
+    assert!(matches!(enter(Wish::Button), Entered::Settled(_)));
+    let config = crate::dat::sources::load_dat_sources_config_from(&list).unwrap();
+    assert_eq!(config.sources.unwrap().len(), 1);
 }

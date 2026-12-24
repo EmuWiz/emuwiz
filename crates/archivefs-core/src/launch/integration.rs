@@ -4208,6 +4208,43 @@ mod tests {
     }
 
     #[test]
+    fn pcsx2_choosing_a_bios_never_changes_the_chosen_emulator() {
+        let input = |id: &str, firmware| StandaloneProfileInput {
+            adapter_id: "pcsx2",
+            profile_id: id.to_string(),
+            profile_path: Some(PathBuf::from(format!("/profiles/{id}"))),
+            eligible: true,
+            firmware,
+        };
+        let remembered = [RememberedPreference {
+            adapter_id: "pcsx2".to_string(),
+            profile_id: "chooses".to_string(),
+        }];
+        let plan = build_launch_plan(
+            &resolved("PS2", "SLES-12345"),
+            &resolved_content(),
+            &[
+                input("chooses", FirmwareReadiness::EmulatorChooses),
+                input("verified", FirmwareReadiness::Verified),
+            ],
+            &empty_retroarch(),
+            &remembered,
+        );
+        let by = |id: &str| {
+            plan.candidates
+                .iter()
+                .find(|c| matches!(&c.target, LaunchTarget::Standalone { profile_id, .. } if profile_id == id))
+                .unwrap_or_else(|| panic!("no {id}"))
+        };
+        // The remembered copy stays the chosen one, with its note; the other
+        // verified copy is not substituted for it.
+        assert_eq!(by("chooses").preference, CandidatePreference::Remembered);
+        assert_eq!(by("chooses").readiness, LaunchReadiness::ReadyWithWarnings);
+        assert!(by("chooses").blockers.is_empty());
+        assert_ne!(by("verified").preference, CandidatePreference::Remembered);
+    }
+
+    #[test]
     fn psx_chd_remembered_duckstation_is_not_changed_by_the_ordering() {
         let remembered = [RememberedPreference {
             adapter_id: "duckstation".to_string(),

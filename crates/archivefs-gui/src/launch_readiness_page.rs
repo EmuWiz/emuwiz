@@ -152,10 +152,10 @@ use archivefs_core::launch::{
     LaunchCommandSpec, LaunchContainerKind, LaunchExecutionError, LaunchExitReport, LaunchPlan,
     LaunchPreflightErrorKind, LaunchReadiness, LaunchSpawnError, LaunchTarget, LaunchWarning,
     LaunchWarningKind, LaunchedDolphinProcess, LaunchedPcsx2Process, LaunchedRetroArchProcess,
-    MameCommandPlan, MameLaunchRequest, PCSX2_SUPPORTED_PLATFORM_ID, Pcsx2LaunchExecutionError,
-    Pcsx2LaunchExitReport, Pcsx2LaunchPreflightErrorKind, Pcsx2LaunchRequest,
-    Pcsx2LaunchSpawnError, RetroArchLaunchRequest, preflight_and_launch_dolphin,
-    preflight_and_launch_pcsx2, preflight_mame_launch,
+    MameCommandPlan, MameLaunchRequest, PCSX2_SUPPORTED_PLATFORM_ID, Pcsx2ExpectedFirmware,
+    Pcsx2LaunchExecutionError, Pcsx2LaunchExitReport, Pcsx2LaunchPreflightErrorKind,
+    Pcsx2LaunchRequest, Pcsx2LaunchSpawnError, RetroArchLaunchRequest,
+    preflight_and_launch_dolphin, preflight_and_launch_pcsx2, preflight_mame_launch,
 };
 use archivefs_core::patch_manager::{
     DolphinLocalDiscoveryRoots, DolphinLocalProfileDiscovery, Pcsx2ProfileDiscovery,
@@ -212,6 +212,16 @@ pub(crate) enum IdentityUnknownReason {
     /// [`Self::FolderOnly`] would be; this only says what happened. No try is
     /// offered: the file is restored, or scanned again as what it now is.
     ChangedSinceVerified(&'static str),
+    /// The file was verified as a game for this system (`system`: its display
+    /// name), but whether it is still that file could not be looked at in
+    /// time, or its saved match was not confirmed in time (`by_match`).
+    /// Treated as a game that is not verified; `tryable` says whether
+    /// something installed can try it once.
+    NotLookedAt {
+        system: &'static str,
+        tryable: bool,
+        by_match: bool,
+    },
     /// No system is recorded for this game at all, but its format is one that
     /// at least one system with an installed launch route lists, and its own
     /// bytes rule none of those out. The person may try it once as one of
@@ -252,6 +262,7 @@ impl IdentityUnknownReason {
                 | Self::NotConfirmed
                 | Self::FolderOnly(_)
                 | Self::FolderOnlyNoRoute(_)
+                | Self::NotLookedAt { .. }
                 | Self::SystemUnknown
                 | Self::MediaConflict { .. }
         )
@@ -298,6 +309,10 @@ impl IdentityUnknownReason {
             ),
             Self::ChangedSinceVerified(system) => format!(
                 "This file has changed since EmuWiz verified it as {a_system} game. It is no longer that verified file and may not be a valid {system} game file, so EmuWiz will not start it. Put the original file back, or rescan its folder so it is checked again.", a_system = archivefs_core::platform::with_article(system)),
+            Self::NotLookedAt { system, by_match: true, .. } => format!(
+                "EmuWiz has not finished checking this game against your catalogues, so it cannot say yet whether this is a verified {system} game. The page changes by itself when the check has finished."),
+            Self::NotLookedAt { system, .. } => format!(
+                "EmuWiz could not look at this file just now, so it cannot say whether it is still the file it verified as {a_system} game. Press Retry readiness check to look again.", a_system = archivefs_core::platform::with_article(system)),
             Self::SystemUnknown => {
                 "No system is recorded for this game. Try it once as a compatible system, or choose the system on the identity screen.".into()
             }
@@ -324,6 +339,8 @@ impl IdentityUnknownReason {
             Self::FolderOnly(_) => "System taken from the folder name",
             Self::FolderOnlyNoRoute(_) => "Nothing installed here can try this game",
             Self::ChangedSinceVerified(_) => "This file has changed since it was verified",
+            Self::NotLookedAt { by_match: true, .. } => "The check has not finished yet",
+            Self::NotLookedAt { .. } => "Could not look at this file just now",
             Self::SystemUnknown => "System not known",
             Self::NoLaunchRoute(_) => "No emulator installed for this system",
             Self::MediaConflict { .. } => "The file says it is for another system",
@@ -387,6 +404,15 @@ impl IdentityUnknownReason {
                  to change it, put the original file back. Otherwise rescan its folder so \
                  EmuWiz checks the file as it is now. Nothing was started, and EmuWiz did \
                  not change the file.", a_system = archivefs_core::platform::with_article(system)),
+            Self::NotLookedAt { tryable, .. } => format!(
+                "{} Until then it is treated like a game that is not verified{}.",
+                self.blocker_text(),
+                if tryable {
+                    ": you can try it once below, with a warning"
+                } else {
+                    ""
+                }
+            ),
             Self::SystemUnknown => {
                 "EmuWiz has no system recorded for this game and the file does not say which \
                  system it is for. You can try it once as one of the compatible systems listed \
@@ -1166,6 +1192,31 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
     action
 }
 
+/// What the PS2 card showed about the BIOS when Play was pressed: `Some` only
+/// when it offered a PCSX2 start. A start built after the press must not turn
+/// a verified BIOS into "PCSX2 chooses" without the person being asked.
+pub(crate) fn pcsx2_firmware_shown(input: &LaunchReadinessInput) -> Option<Pcsx2ExpectedFirmware> {
+    match gamer_play_action(input) {
+        GamerPlayAction::Launch(request) => match &*request {
+            TypedLaunchRequest::Pcsx2(request, _) => Some(request.expected_firmware),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Keeps what the card showed: a verified BIOS stays "verified" in the request.
+pub(crate) fn keep_shown_firmware(
+    request: &mut TypedLaunchRequest,
+    shown: Option<Pcsx2ExpectedFirmware>,
+) {
+    if let (TypedLaunchRequest::Pcsx2(request, _), Some(Pcsx2ExpectedFirmware::Verified)) =
+        (request, shown)
+    {
+        request.expected_firmware = Pcsx2ExpectedFirmware::Verified;
+    }
+}
+
 fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
     // Atari ST: a single, fully preflighted Hatari profile launches through
     // the isolated disposable session (see `hatari`).
@@ -1762,6 +1813,32 @@ pub(crate) struct XeniaLaunchContext {
     pub(crate) verified_xex_media_id: Option<String>,
 }
 
+/// FS-UAE plays a WHDLoad game from a private copy that is deleted when it
+/// closes, and everything the game saved with it. Said before the start.
+pub(crate) const WHDLOAD_SAVES_NOT_KEPT: &str =
+    "Saves made inside this game aren't kept after you close it yet.";
+
+impl AmigaWHDLoadLaunchContext {
+    /// Whether `target` starts a WHDLoad game that way. Disk games have
+    /// starts of their own and are not meant.
+    pub(crate) fn loses_saves(&self, target: &LaunchTarget) -> bool {
+        let LaunchTarget::Standalone {
+            adapter_id,
+            profile_id,
+            ..
+        } = target
+        else {
+            return false;
+        };
+        self.requests.iter().any(|(adapter, profile, request)| {
+            adapter == adapter_id
+                && profile == profile_id
+                && request.profile.emulator
+                    == archivefs_core::patch_manager::AmigaEmulatorKind::FsUae
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AmigaWHDLoadLaunchContext {
     pub(crate) requests: Vec<(String, String, WHDLoadLaunchInput)>,
@@ -1893,7 +1970,7 @@ impl AmigaWHDLoadLaunchState {
             };
             let result = preflight_and_launch_amiga_whdload(&plan)
                 .map(AmigaWHDLoadProcess::Running)
-                .map_err(|error: AmigaWHDLoadLaunchError| format!("{error:?}"));
+                .map_err(|error: AmigaWHDLoadLaunchError| error.detail);
             let _ = sender.send(result);
         });
         self.tracked = Some((path, adapter, AmigaWHDLoadStage::Starting(receiver)));
@@ -2955,6 +3032,9 @@ pub(crate) struct Pcsx2LaunchContext {
     /// executable CRC when no serial was verified) - see
     /// [`pcsx2_launch_request`].
     pub(crate) verified_ps2_serial: Option<String>,
+    /// Per profile id, when PCSX2 will choose a BIOS itself: the short note
+    /// for Game Details and the details behind "Readiness details".
+    pub(crate) choice_notes: std::collections::HashMap<String, (String, String)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3330,11 +3410,13 @@ fn record_states_of(
                         // Recorded first, without reading the game; its
                         // SHA-1 is read afterwards in a thread of its own,
                         // so a slow or hung game drive never holds this one.
-                        if state_origin::record_retroarch_run(&root, &run, &folder, unix_now())
-                            .is_ok()
-                        {
-                            state_origin::link_game_sha1_in_background(root, &run, &GAME_SHA1_READ);
-                        }
+                        let _ = state_origin::record_then_link(
+                            &root,
+                            &run,
+                            &folder,
+                            unix_now(),
+                            &GAME_SHA1_READ,
+                        );
                     }
                 }
             })
@@ -4847,13 +4929,27 @@ fn pcsx2_launch_request(
         return None;
     }
     let verified_ps2_serial = context.verified_ps2_serial.clone()?;
-    if candidate.readiness != LaunchReadiness::Ready {
-        return None;
+    // Verified BIOS and a clean candidate, or PCSX2 choosing a BIOS itself:
+    // then the one note is exactly that, never a verified BIOS.
+    let chooses = candidate.readiness == LaunchReadiness::ReadyWithWarnings
+        && candidate.firmware == FirmwareReadiness::EmulatorChooses
+        && !candidate.warnings.is_empty()
+        && candidate
+            .warnings
+            .iter()
+            .all(|warning| warning.kind == LaunchWarningKind::Pcsx2ChoosesBios);
+    if !chooses {
+        if candidate.readiness != LaunchReadiness::Ready {
+            return None;
+        }
+        if candidate.firmware != FirmwareReadiness::Verified {
+            return None;
+        }
+        if !candidate.warnings.is_empty() {
+            return None;
+        }
     }
-    if candidate.firmware != FirmwareReadiness::Verified {
-        return None;
-    }
-    if !candidate.blockers.is_empty() || !candidate.warnings.is_empty() {
+    if !candidate.blockers.is_empty() {
         return None;
     }
     if candidate.content.requires_mount {
@@ -4892,6 +4988,11 @@ fn pcsx2_launch_request(
         expected_executable: binding.executable,
         expected_user_directory_mode: binding.user_directory_mode,
         expected_installation: binding.installation,
+        expected_firmware: if chooses {
+            Pcsx2ExpectedFirmware::EmulatorChooses
+        } else {
+            Pcsx2ExpectedFirmware::Verified
+        },
     })
 }
 
@@ -4931,6 +5032,9 @@ fn pcsx2_launch_error_message(error: &Pcsx2LaunchExecutionError) -> (&'static st
                 | Pcsx2LaunchPreflightErrorKind::BindingUnavailable
                 | Pcsx2LaunchPreflightErrorKind::BindingDrift => {
                     "PCSX2 installation changed; refresh readiness."
+                }
+                Pcsx2LaunchPreflightErrorKind::FirmwareChanged => {
+                    "The PS2 BIOS changed since you looked: PCSX2 would now choose one itself. Check the BIOS, then press Play again."
                 }
                 Pcsx2LaunchPreflightErrorKind::RequestedCandidateNotFound
                 | Pcsx2LaunchPreflightErrorKind::CandidateNotReady
@@ -6054,8 +6158,17 @@ fn sega_pico_first_candidate(plan: &LaunchPlan) -> Option<usize> {
         })
 }
 
-fn readiness_label_and_tone(readiness: LaunchReadiness) -> (&'static str, widgets::StatusTone) {
-    match readiness {
+fn readiness_label_and_tone(candidate: &LaunchCandidate) -> (&'static str, widgets::StatusTone) {
+    // What could not be looked at is never called ready.
+    if candidate.blockers.is_empty()
+        && candidate
+            .warnings
+            .iter()
+            .any(|warning| warning.kind == LaunchWarningKind::WhdloadHelperNotChecked)
+    {
+        return ("Not checked", widgets::StatusTone::Warning);
+    }
+    match candidate.readiness {
         LaunchReadiness::Ready => ("Ready", widgets::StatusTone::Success),
         LaunchReadiness::ReadyWithWarnings => ("Ready with warnings", widgets::StatusTone::Warning),
         LaunchReadiness::Blocked => ("Blocked", widgets::StatusTone::Blocked),
@@ -6109,8 +6222,7 @@ fn show_launch_recipe(
         xenia,
         melonds,
     );
-    let readiness =
-        readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate.readiness));
+    let readiness = readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate));
 
     widgets::card(ui, |ui| {
         ui.label(egui::RichText::new("Launch recipe").strong());
@@ -6457,6 +6569,12 @@ fn firmware_summary(firmware: FirmwareReadiness, blockers: &[LaunchBlocker]) -> 
             status: "Firmware state unknown",
             description: "EmuWiz could not determine whether the required firmware is ready.",
             tone: widgets::StatusTone::Pending,
+            show_doctor_action: true,
+        },
+        FirmwareReadiness::EmulatorChooses => FirmwareSummary {
+            status: "PCSX2 chooses the BIOS",
+            description: "PCSX2 will choose a BIOS itself. EmuWiz has not verified which.",
+            tone: widgets::StatusTone::Warning,
             show_doctor_action: true,
         },
         FirmwareReadiness::NotRequired => FirmwareSummary {
@@ -7269,9 +7387,7 @@ fn typed_launch_request(
                 .find(|(candidate_adapter, candidate_profile, _)| {
                     candidate_adapter == adapter_id && candidate_profile == profile_id
                 })
-        && candidate.readiness == LaunchReadiness::Ready
-        && candidate.blockers.is_empty()
-        && candidate.warnings.is_empty()
+        && amiga_boot::whdload_status_allows_request(candidate)
     {
         let _ = (candidate_adapter, candidate_profile);
         return Some(TypedLaunchRequest::AmigaWHDLoad(request.clone()));
@@ -7977,7 +8093,7 @@ fn show_candidate(
             || rmg_blocked)
             .then_some(("Needs attention", widgets::StatusTone::Blocked));
         let (readiness_label, readiness_tone) =
-            readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate.readiness));
+            readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate));
 
         let recommended = recommended_gba_candidate(plan, |c| {
             retroarch_launch_request_checked(plan, c, retroarch).is_ok()
@@ -8884,7 +9000,7 @@ fn show_amiga_whdload_launch_action(
         Some(request.profile.emulator),
     );
     if request.profile.emulator == archivefs_core::patch_manager::AmigaEmulatorKind::FsUae {
-        ui.small("Disposable WHDLoad session: new saves are discarded after exit.");
+        ui.small(WHDLOAD_SAVES_NOT_KEPT);
     }
     let same_request = state.tracked.as_ref().is_some_and(|(path, adapter, _)| {
         let request_path = request
@@ -9551,6 +9667,7 @@ mod amiga_retry_tests;
 
 pub(crate) mod amiga_boot;
 mod component_repair;
+mod held_look;
 
 #[cfg(test)]
 mod panel_intro_tests {

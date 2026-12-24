@@ -44,11 +44,11 @@ pub(crate) struct ReadinessSources<'a> {
     pub(crate) platform_source: &'a dyn Fn(&Path) -> Option<String>,
     /// The system a current verified catalogue match gives exactly this
     /// unchanged file (see `unverified_media::Established`).
-    pub(crate) verified_system: &'a dyn Fn(&Path) -> Option<&'static str>,
+    pub(crate) verified_system: &'a dyn Fn(&Path) -> Checked<Option<&'static str>>,
     /// The system exactly this path was verified as, when the file has
     /// plainly been changed since (`VerifiedSystem::changed_since_verified`).
     /// Only words the refusal; it never allows a launch.
-    pub(crate) verified_then_changed: &'a dyn Fn(&Path) -> Option<&'static str>,
+    pub(crate) verified_then_changed: &'a dyn Fn(&Path) -> Checked<Option<&'static str>>,
     /// A one-launch "Try anyway" system for exactly this path (in memory
     /// only; see `unverified_media`). Background workers never have one.
     pub(crate) system_trial: &'a dyn Fn(&Path) -> Option<&'static str>,
@@ -226,6 +226,9 @@ impl ReadinessSources<'_> {
     ) -> launch_readiness_page::LaunchReadinessInput {
         use launch_readiness_page::LaunchReadinessInput;
 
+        if let Some(path) = self.focused {
+            crate::storage_gate::readiness_begins(path);
+        }
         if !matches!(
             self.evidence,
             selected_evidence_page::SelectedEvidenceState::Ready { .. }
@@ -465,12 +468,14 @@ impl ReadinessSources<'_> {
                 }),
             )
         {
+            // It only words the note beside Play, so Play never waits for it.
+            let verified = (self.verified_system)(path)
+                == Checked::Known(Some(archivefs_core::launch::ryujinx::PLATFORM_ID));
             return LaunchReadinessInput::Switch(
                 crate::emulator_setup::ryujinx::Controller::snapshot(
                     &self.readiness.ryujinx,
                     path.into(),
-                    (self.verified_system)(path)
-                        == Some(archivefs_core::launch::ryujinx::PLATFORM_ID),
+                    verified,
                 ),
             );
         }
@@ -734,6 +739,17 @@ impl ReadinessSources<'_> {
                             .is_none_or(|copy| copy.platform_id == *system)
                     })
                 };
+                // A verified match is about the library's own file, never
+                // about a prepared copy of it.
+                let verified_system = if prepared_copy.is_none() {
+                    (self.verified_system)(path)
+                } else {
+                    Checked::Known(None)
+                };
+                let not_known = match verified_system {
+                    Checked::Failed(why) => Some(why),
+                    _ => None,
+                };
                 match crate::emulator_setup::unverified_media::resolve(
                     prepared_copy
                         .as_ref()
@@ -744,12 +760,7 @@ impl ReadinessSources<'_> {
                     own_system((self.system_trial)(path)),
                     own_system((self.remembered_system)(path)),
                     crate::emulator_setup::unverified_media::Established {
-                        // A verified match is about the library's own file,
-                        // never about a prepared copy of it.
-                        verified_system: prepared_copy
-                            .is_none()
-                            .then(|| (self.verified_system)(path))
-                            .flatten(),
+                        verified_system,
                         member_shows_system: prepared_copy.is_none()
                             && archivefs_core::canonical_platform_for_alias(&hint).is_some_and(
                                 |platform| {
@@ -770,7 +781,15 @@ impl ReadinessSources<'_> {
                         // The same refusal, said as what happened: this is
                         // not the file that was verified any more.
                         let changed = prepared_copy.is_none()
-                            && (self.verified_then_changed)(path) == Some(platform);
+                            && not_known.is_none()
+                            && match (self.verified_then_changed)(path) {
+                                Checked::Known(system) => system == Some(platform),
+                                Checked::Checking => {
+                                    crate::storage_gate::holds_play(path);
+                                    return LaunchReadinessInput::EvidenceNotLoaded;
+                                }
+                                Checked::Failed(_) => false,
+                            };
                         let name = archivefs_core::platform::display_name_for(platform);
                         // "Try anyway" is promised only where something
                         // installed can give it: the same list the Launch
@@ -798,11 +817,21 @@ impl ReadinessSources<'_> {
                                 },
                             ) {
                                 Ok(systems) => !systems.is_empty(),
+                                // This game has been waited for already: that
+                                // is said now, and Try once is offered as soon
+                                // as what could be tried is known.
+                                Err(_) if not_known.is_some() => false,
                                 Err(Outcome::NotChecked(why)) => return not_checked(why),
                                 Err(_) => return LaunchReadinessInput::EvidenceNotLoaded,
                             };
                         lane_reason = Some(if changed {
                             Reason::ChangedSinceVerified(name)
+                        } else if let Some(why) = not_known {
+                            Reason::NotLookedAt {
+                                system: name,
+                                tryable,
+                                by_match: why == crate::storage_gate::MATCH_NOT_CHECKED,
+                            }
                         } else if tryable {
                             Reason::FolderOnly(name)
                         } else {
@@ -818,6 +847,10 @@ impl ReadinessSources<'_> {
                         );
                     }
                     Outcome::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                    Outcome::AwaitingVerification => {
+                        crate::storage_gate::holds_play(path);
+                        return LaunchReadinessInput::EvidenceNotLoaded;
+                    }
                     Outcome::NotChecked(why) => return not_checked(why),
                     Outcome::NotApplicable if system_unknown => {
                         let offered = match unverified_media::checked_trial_systems(
@@ -1097,36 +1130,26 @@ impl ReadinessSources<'_> {
         // WHDLoad is an additive, content-bound launch seam.  The package
         // and slave are accepted only after the existing bounded LHA
         // inspector found exactly one valid slave; ADF/HDF and arbitrary
-        // paths never enter this branch.
+        // paths never enter this branch. The package is the selected game's
+        // own path: Blue loads no live record of it.
         let mut amiga_whdload_profiles = Vec::new();
         let mut amiga_whdload_requests = Vec::new();
         let mut verified_whdload_content = None;
-        if let Some(record) = focused_record
-            && matches!(
-                identity_status,
-                archivefs_core::launch::CanonicalIdentityStatus::Resolved(_)
-            )
-            && record
-                .mount_plan
-                .archive
-                .path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    matches!(extension.to_ascii_lowercase().as_str(), "lha" | "lzh")
-                })
+        if let Some(package) = focused
+            && let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
+                &identity_status
+            && resolved.platform_id == "Amiga"
         {
-            let cancel = AtomicBool::new(false);
-            if let Ok(discovery) =
-                archivefs_core::amiga_whdload_archive::discover_whdload_slaves_in_archive(
-                    &record.mount_plan.archive.path,
-                    &cancel,
-                )
-                && discovery.candidates.len() == 1
-            {
-                let candidate = &discovery.candidates[0];
+            // Until the package has answered there is no plan, so "no
+            // emulator" is never said of a game nobody has looked at.
+            let found = match media_checks::whdload(package) {
+                Checked::Known(found) => found,
+                Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                Checked::Failed(why) => return not_checked(why),
+            };
+            if let Some(candidate) = found {
                 let mut artifact = candidate.artifact.clone();
-                artifact.path = record.mount_plan.archive.path.clone();
+                artifact.path = package.to_path_buf();
                 let selected_name = Path::new(&candidate.member_path)
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -1135,12 +1158,12 @@ impl ReadinessSources<'_> {
                 if let Some(selected_name) = selected_name {
                     artifact.name = selected_name.clone();
                     let target = archivefs_core::launch::VerifiedWHDLoadTarget {
-                        package_path: record.mount_plan.archive.path.clone(),
+                        package_path: package.to_path_buf(),
                         format: archivefs_core::launch::WhdloadPackageFormat::Lha,
                     };
                     let selected_slave = archivefs_core::launch::SelectedWHDLoadSlave {
                         sha256: artifact.hashes.sha256.clone(),
-                        artifact_path: record.mount_plan.archive.path.clone(),
+                        artifact_path: package.to_path_buf(),
                         name: selected_name.clone(),
                         parsed: artifact.parsed.clone(),
                     };
@@ -1149,87 +1172,53 @@ impl ReadinessSources<'_> {
                             target: target.clone(),
                             selected_slave: selected_slave.clone(),
                         });
-                    if let Some(roots) =
-                        archivefs_core::patch_manager::AmigaProfileDiscoveryRoots::from_environment(
-                        )
-                    {
-                        let discovery =
-                            archivefs_core::patch_manager::discover_amiga_profiles(&roots);
-                        let identity = match &identity_status {
-                            archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity) => {
-                                identity
-                            }
-                            _ => unreachable!(),
-                        };
-                        for profile in &discovery.profiles {
-                            let emulator = profile.emulator;
-                            let candidate_count = discovery
-                                .profiles
-                                .iter()
-                                .filter(|other| other.emulator == emulator)
-                                .count();
-                            let inspection =
-                                archivefs_core::patch_manager::inspect_amiga_whdload_game(
-                                    profile,
-                                    &archivefs_core::patch_manager::AmigaGameRequest {
-                                        verified_amiga_identity: Some(identity.game_key.clone()),
-                                        bare_slaves: vec![artifact.clone()],
-                                        ..Default::default()
-                                    },
-                                );
-                            let executable = match profile.executable_candidates.as_slice() {
-                                [executable] => Some(executable.path.clone()),
-                                _ => None,
-                            };
-                            let mut request = archivefs_core::launch::WHDLoadLaunchInput {
-                                #[cfg(target_os = "linux")]
-                                boot: Err(
-                                    "No authorized WHDLoad boot template has been inspected."
-                                        .into(),
-                                ),
-                                identity: identity_status.clone(),
-                                target: Some(target.clone()),
-                                slave: Some(selected_slave.clone()),
-                                profile: archivefs_core::launch::WHDLoadProfileInput {
-                                    emulator,
-                                    profile_id: profile.profile_id.clone(),
-                                    executable,
-                                    configuration: profile.global_config_path.clone(),
-                                    candidate_count,
-                                    eligible: profile.eligible,
-                                    kickstart: inspection.health.kickstart.state,
-                                    verified_identity: identity.game_key.clone(),
-                                },
-                            };
+                    let setups = match launch_readiness_page::amiga_boot::setups(
+                        &resolved.game_key,
+                        &artifact,
+                    ) {
+                        Checked::Known(setups) => setups,
+                        Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                        Checked::Failed(why) => return not_checked(why),
+                    };
+                    for profile in setups {
+                        let emulator = profile.emulator;
+                        let mut request = archivefs_core::launch::WHDLoadLaunchInput {
                             #[cfg(target_os = "linux")]
-                            if emulator == archivefs_core::patch_manager::AmigaEmulatorKind::FsUae {
-                                request.boot =
-                                    archivefs_core::launch::fsuae_whdload_boot::inspect_boot(
-                                        &request,
-                                    );
-                            }
-                            let adapter_id = match emulator {
-                                archivefs_core::patch_manager::AmigaEmulatorKind::Amiberry => {
-                                    "amiberry"
-                                }
-                                archivefs_core::patch_manager::AmigaEmulatorKind::FsUae => "fsuae",
-                            };
-                            amiga_whdload_profiles.push(
-                                archivefs_core::launch::StandaloneProfileInput {
-                                    adapter_id,
-                                    profile_id: profile.profile_id.clone(),
-                                    profile_path: profile.global_config_path.clone(),
-                                    eligible: profile.eligible,
-                                    firmware:
-                                        archivefs_core::launch::FirmwareReadiness::NotRequired,
-                                },
-                            );
-                            amiga_whdload_requests.push((
-                                adapter_id.to_string(),
-                                profile.profile_id.clone(),
-                                request,
-                            ));
+                            boot: Err(
+                                "No authorized WHDLoad boot template has been inspected.".into()
+                            ),
+                            identity: identity_status.clone(),
+                            target: Some(target.clone()),
+                            slave: Some(selected_slave.clone()),
+                            profile: profile.clone(),
+                        };
+                        #[cfg(target_os = "linux")]
+                        if emulator == archivefs_core::patch_manager::AmigaEmulatorKind::FsUae {
+                            request.boot = launch_readiness_page::amiga_boot::boot_set(&request);
                         }
+                        let adapter_id = match emulator {
+                            archivefs_core::patch_manager::AmigaEmulatorKind::Amiberry => {
+                                "amiberry"
+                            }
+                            archivefs_core::patch_manager::AmigaEmulatorKind::FsUae => "fsuae",
+                        };
+                        amiga_whdload_profiles.push(
+                            archivefs_core::launch::StandaloneProfileInput {
+                                adapter_id,
+                                profile_id: profile.profile_id.clone(),
+                                profile_path: profile.configuration.clone(),
+                                eligible: profile.eligible
+                                    && !launch_readiness_page::amiga_boot::chosen_program_is_out(
+                                        &profile,
+                                    ),
+                                firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
+                            },
+                        );
+                        amiga_whdload_requests.push((
+                            adapter_id.to_string(),
+                            profile.profile_id.clone(),
+                            request,
+                        ));
                     }
                 }
             }
@@ -1363,13 +1352,14 @@ impl ReadinessSources<'_> {
                 | Pcsx2FirmwareEvidenceState::Loading { .. }
                 | Pcsx2FirmwareEvidenceState::Error(_) => &[],
             };
-        let pcsx2_context = match &self.readiness.pcsx2_launch_profiles {
+        let mut pcsx2_context = match &self.readiness.pcsx2_launch_profiles {
             Pcsx2LaunchProfilesState::Ready(ready) => {
                 Some(launch_readiness_page::Pcsx2LaunchContext {
                     discovery: ready.discovery.clone(),
                     roots: ready.roots.clone(),
                     firmware_evidence: pcsx2_firmware_evidence.to_vec(),
                     verified_ps2_serial: verified_ps2_serial.clone(),
+                    choice_notes: Default::default(),
                 })
             }
             Pcsx2LaunchProfilesState::NotScanned
@@ -1381,36 +1371,66 @@ impl ReadinessSources<'_> {
         // ever read the profile's own global config and `bios/` directory
         // - so an all-`None` `Pcsx2GameRequest` here is a genuine,
         // honest inspection, not a placeholder.
+        // Per profile: the words for "PCSX2 will choose a BIOS itself", put on
+        // the card's note below.
+        let mut pcsx2_choice_words: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
+        // Reached only once the game's system is resolved (an unknown one
+        // returned above). Whether it is PS2 is read from what the card goes
+        // by: the resolved identity, the report's platform, or the system
+        // the folder or catalogue says.
+        let is_ps2_game = is_ps2_game(
+            &identity_status,
+            selected_game_identity_report.map(|report| report.platform),
+            focused
+                .and_then(|path| (self.platform_hint)(path))
+                .as_deref(),
+            focused_record.and_then(|r| r.mount_plan.archive.identity.platform.as_deref()),
+        );
         let pcsx2_standalone_profiles: Vec<archivefs_core::launch::StandaloneProfileInput> =
             pcsx2_context
                 .as_ref()
                 .map(|context| {
-                    let verifications = self.readiness.pcsx2_bios_cache.answers(
-                        self.firmware_use,
-                        &(&context.discovery.profiles, &context.firmware_evidence),
-                        std::time::Instant::now(),
-                        |index| {
-                            archivefs_core::patch_manager::pcsx2_profile_bios_inputs(
-                                &context.discovery.profiles[index],
-                            )
-                        },
-                        || {
-                            let profiles = context.discovery.profiles.clone();
-                            let evidence = context.firmware_evidence.clone();
-                            move |index: usize| {
-                                archivefs_core::patch_manager::pcsx2_profile_bios_verification(
-                                    &profiles[index],
-                                    &evidence,
+                    let watched_profiles = context.discovery.profiles.clone();
+                    // PCSX2's BIOS folder is looked at only for a PS2 game: a game
+                    // of another system never makes this page touch it.
+                    let verifications = if is_ps2_game {
+                        self.readiness.pcsx2_bios_cache.answers(
+                            self.firmware_use,
+                            &(&context.discovery.profiles, &context.firmware_evidence),
+                            std::time::Instant::now(),
+                            move |index| {
+                                archivefs_core::patch_manager::pcsx2_profile_bios_inputs(
+                                    &watched_profiles[index],
                                 )
-                            }
-                        },
-                    );
+                            },
+                            || {
+                                let profiles = context.discovery.profiles.clone();
+                                let evidence = context.firmware_evidence.clone();
+                                move |index: usize| {
+                                    archivefs_core::patch_manager::pcsx2_profile_bios_answer(
+                                        &profiles[index],
+                                        &evidence,
+                                    )
+                                }
+                            },
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     context
                         .discovery
                         .profiles
                         .iter()
-                        .zip(verifications)
-                        .map(|(profile, verification)| {
+                        .enumerate()
+                        .map(|(index, profile)| {
+                            // Not answered yet: the BIOS is being checked on
+                            // another thread. Unknown, never a refusal.
+                            let answer = verifications.get(index);
+                            let verification = answer.map(|answer| answer.state);
+                            if let Some(words) = answer.and_then(|answer| answer.words.clone()) {
+                                pcsx2_choice_words.insert(profile.profile_id.clone(), words);
+                            }
                             archivefs_core::launch::StandaloneProfileInput {
                                 adapter_id: "pcsx2",
                                 profile_id: profile.profile_id.clone(),
@@ -1423,14 +1443,19 @@ impl ReadinessSources<'_> {
                                     &context.roots,
                                 )
                                 .is_ok(),
-                                firmware: archivefs_core::launch::pcsx2_firmware_readiness(
-                                    verification,
+                                firmware: verification.map_or(
+                                    archivefs_core::launch::FirmwareReadiness::Unknown,
+                                    archivefs_core::launch::pcsx2_firmware_readiness,
                                 ),
                             }
                         })
                         .collect()
                 })
                 .unwrap_or_default();
+
+        if let Some(context) = pcsx2_context.as_mut() {
+            context.choice_notes = pcsx2_choice_words;
+        }
 
         // Flycast is additive to the existing readiness view. Its adapter
         // already owns configuration, executable and firmware inspection;
@@ -1445,13 +1470,14 @@ impl ReadinessSources<'_> {
             match &self.readiness.flycast_profiles {
                 FlycastProfilesState::Ready(ready) => {
                     let profiles = &ready.discovery.profiles;
+                    let watched_profiles = profiles.clone();
                     let bios = self.readiness.flycast_bios_cache.answers(
                         self.firmware_use,
                         profiles,
                         std::time::Instant::now(),
-                        |index| {
+                        move |index| {
                             archivefs_core::patch_manager::flycast_profile_dreamcast_bios_inputs(
-                                &profiles[index],
+                                &watched_profiles[index],
                             )
                         },
                         || {
@@ -1465,8 +1491,9 @@ impl ReadinessSources<'_> {
                     );
                     profiles
                         .iter()
-                        .zip(bios)
-                        .map(|(profile, dreamcast_bios)| {
+                        .enumerate()
+                        .map(|(index, profile)| {
+                            let dreamcast_bios = bios.get(index).cloned();
                             archivefs_core::launch::StandaloneProfileInput {
                                 adapter_id: "flycast",
                                 profile_id: profile.profile_id.clone(),
@@ -1476,8 +1503,9 @@ impl ReadinessSources<'_> {
                                         profile,
                                     )
                                     .is_ok(),
-                                firmware: archivefs_core::launch::flycast_firmware_readiness(
-                                    dreamcast_bios,
+                                firmware: dreamcast_bios.map_or(
+                                    archivefs_core::launch::FirmwareReadiness::Unknown,
+                                    archivefs_core::launch::flycast_firmware_readiness,
                                 ),
                             }
                         })
@@ -2190,14 +2218,26 @@ impl ReadinessSources<'_> {
             (archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity), Some(path))
                 if identity.platform_id == "NES" =>
             {
+                let verified = (self.verified_system)(path);
                 let snapshot = crate::emulator_setup::mesen::Controller::snapshot(
                     &self.readiness.mesen,
                     crate::emulator_setup::mesen::Selection {
                         path: path.into(),
                         identity: identity_status.clone(),
-                        verified: (self.verified_system)(path) == Some("NES"),
+                        verified: verified == Checked::Known(Some("NES")),
                     },
                 );
+                // Other emulators, and games Mesen takes as they are, do not
+                // wait for it.
+                let snapshot = match verified {
+                    Checked::Known(_) => snapshot,
+                    Checked::Checking => snapshot.without_a_verification_answer(
+                        "EmuWiz is still checking whether this game is verified; Mesen can only start it if it is.",
+                    ),
+                    Checked::Failed(_) => snapshot.without_a_verification_answer(
+                        "EmuWiz could not look at this file just now, so it cannot say whether this game is verified; Mesen can only start it if it is. Choose RetroArch, or press Retry readiness check.",
+                    ),
+                };
                 standalone_profiles.extend(snapshot.inputs());
                 Some(snapshot)
             }
@@ -3581,9 +3621,34 @@ mod xemu_profile_input_tests {
     }
 }
 
+/// Whether the game's system is PS2, from what the card itself goes by.
+pub(crate) fn is_ps2_game(
+    identity: &archivefs_core::launch::CanonicalIdentityStatus,
+    report_platform: Option<archivefs_core::game_identity::IdentityPlatform>,
+    hint: Option<&str>,
+    record_platform: Option<&str>,
+) -> bool {
+    use archivefs_core::game_identity::IdentityPlatform;
+    matches!(
+        identity,
+        archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved)
+            if resolved.platform_id == "PS2"
+    ) || report_platform == Some(IdentityPlatform::PlayStation2)
+        || IdentityPlatform::from_catalogue(hint) == IdentityPlatform::PlayStation2
+        || IdentityPlatform::from_catalogue(record_platform) == IdentityPlatform::PlayStation2
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "readiness_input_whdload_tests.rs"]
+mod whdload_tests;
+
 #[cfg(test)]
 #[path = "readiness_input_arcade_tests.rs"]
 mod arcade_check_tests;
+
+#[cfg(test)]
+#[path = "readiness_input_ps2_tests.rs"]
+mod ps2_look_tests;
 
 #[cfg(test)]
 mod xemu_choice_tests {

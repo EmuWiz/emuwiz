@@ -763,6 +763,34 @@ fn tosec_spellings_of_known_systems_are_recognised_and_saved_for_the_same_system
     ));
 }
 
+/// The save guard read "MSX MSX2+" as the plain MSX, so MSX2 chosen by hand
+/// was refused as a contradiction and nothing was ever saved.
+#[test]
+fn an_extended_msx_list_serves_the_system_the_person_chose() {
+    use crate::dat::identity::{CatalogueSystems, catalogue_systems};
+    for name in ["MSX MSX2+ - Games - [DSK]", "MSX TurboR - Games - [DSK]"] {
+        for chosen in ["MSX2", "MSX"] {
+            let source = crate::dat::library_identity_summary::DatSourceProvenance {
+                source_id: "list".into(),
+                source_name: "list".into(),
+                ecosystem: Some(DatEcosystem::Tosec),
+                variant: None,
+                source_revision: None,
+                catalogue_sha256: None,
+                author: None,
+                configured_platform: Some(chosen.to_string()),
+                catalogue_names: vec![name.to_string()],
+                dat_path: String::new(),
+            };
+            assert_eq!(
+                catalogue_systems(&source),
+                CatalogueSystems::One(chosen.to_string()),
+                "{name}"
+            );
+        }
+    }
+}
+
 #[test]
 fn different_or_extended_machines_get_no_system_by_themselves() {
     for name in [

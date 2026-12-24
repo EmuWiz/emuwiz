@@ -1080,6 +1080,24 @@ impl PersistedTosecPack {
             .collect()
     }
 
+    /// Turns one catalogue off and leaves the others of its group as they are.
+    pub fn leave_out(&mut self, relative_path: &Path) {
+        let Some(key) = self
+            .dats
+            .iter()
+            .find(|dat| dat.relative_path == relative_path)
+            .map(TosecPackDat::selection_key)
+        else {
+            return;
+        };
+        if self.selections.remove(&key) {
+            let group = self.dats.iter().filter(|dat| dat.selection_key() == key);
+            self.ticked_dats
+                .extend(group.map(|dat| dat.relative_path.clone()));
+        }
+        self.ticked_dats.remove(relative_path);
+    }
+
     /// Turns a whole group on or off. Off also covers its catalogues that are
     /// not there now. On covers only what is there: a catalogue that was left
     /// off and comes back later is still off.
@@ -1298,6 +1316,9 @@ pub enum TosecRevisionComparison {
 pub struct TosecManagedCandidate {
     /// Selected catalogues left out because they cannot be read as a DAT.
     pub unusable: Vec<UnusableDat>,
+    /// Catalogues whose own header does not name TOSEC, recognised only by the
+    /// release they came with.
+    pub by_release: Vec<PathBuf>,
     pub validated: ValidatedCandidate,
     pub snapshot: TosecManagedSnapshot,
 }
@@ -1403,6 +1424,7 @@ impl TosecManagedSnapshotStore {
         let mut total_bytes = 0_u64;
         // Catalogues that cannot be used are left out and named.
         let mut unusable = Vec::new();
+        let mut by_release = Vec::new();
         let mut dats = Vec::with_capacity(selected.len());
         for dat in selected {
             let path = resolve_inventory_dat_path(&inventory.pack_root, &dat.relative_path)?;
@@ -1447,6 +1469,9 @@ impl TosecManagedSnapshotStore {
                     "TOSEC snapshot exceeds {} byte aggregate DAT limit",
                     MAX_TOSEC_SNAPSHOT_DAT_BYTES
                 )));
+            }
+            if imported.recognised_by_release {
+                by_release.push(dat.relative_path.clone());
             }
             dats.push((
                 TosecManagedDat {
@@ -1510,6 +1535,7 @@ impl TosecManagedSnapshotStore {
         )?;
         Ok(TosecManagedCandidate {
             unusable,
+            by_release,
             validated,
             snapshot: TosecManagedSnapshot {
                 pack_id: manifest.pack_id,

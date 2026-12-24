@@ -274,6 +274,74 @@ fn bios_and_console_state_are_copied_verified_and_never_pointed_back_at_producti
 }
 
 #[test]
+fn a_bios_that_is_a_link_to_a_catalogue_file_works_with_cheats_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    for name in ["bios", "memcards", "sstates", "snaps", "videos"] {
+        std::fs::create_dir_all(real.join(name)).unwrap();
+    }
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let bios = b"linked synthetic BIOS fixture";
+    std::fs::write(elsewhere.join("kept.bin"), bios).unwrap();
+    symlink(elsewhere.join("kept.bin"), real.join("bios/test.bin")).unwrap();
+    let ini = config::Ini::parse("[Filenames]\nBIOS=test.bin\n").unwrap();
+    let workspace = dir.path().join("cheats-bios-link");
+    let mut overlay = config::overlay(
+        ini,
+        &profile(&real),
+        &workspace,
+        &dir.path().join("game.iso"),
+    )
+    .unwrap();
+    use md5::Md5;
+    use sha1::{Sha1, digest::Digest};
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let evidence = FirmwareIdentityRecord {
+        system: crate::dat::firmware_evidence::FirmwareSystem::PlayStation2,
+        provider: crate::dat::model::DatEcosystem::Redump,
+        name: "Synthetic fixture".into(),
+        description: None,
+        size_bytes: bios.len() as u64,
+        crc32: crate::identity_source::hashing::Crc32::of(bios),
+        md5: hex(&Md5::digest(bios)),
+        sha1: hex(&Sha1::digest(bios)),
+        dat_version: None,
+    };
+    let (mut sources, mut files) = (vec![], vec![]);
+    config::stage_bios(
+        &mut overlay,
+        &[evidence],
+        &workspace.join("PCSX2"),
+        &mut sources,
+        &mut files,
+    )
+    .expect("a linked BIOS is resolved, opened and fingerprinted");
+    let image = files
+        .iter()
+        .find(|f| f.kind == RuntimeFileKind::VerifiedResource)
+        .unwrap();
+    assert_eq!(image.bytes, bios);
+    assert_eq!(
+        image.path,
+        workspace.join("PCSX2/bios/test.bin"),
+        "staged under the name the settings give"
+    );
+    // A catalogue mismatch behind the link is still refused.
+    let (mut sources, mut files) = (vec![], vec![]);
+    assert!(
+        config::stage_bios(
+            &mut overlay,
+            &[],
+            &workspace.join("PCSX2"),
+            &mut sources,
+            &mut files
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn hardcore_refusal_respects_the_effective_per_game_settings() {
     let global = config::Ini::parse("[Achievements]\nEnabled=true\nChallengeMode=false\n").unwrap();
     global.validate_hardcore(None).unwrap();

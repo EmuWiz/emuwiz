@@ -131,6 +131,12 @@ pub(super) struct DatKnowledge {
     /// The saved catalogue header, used only to check which system the
     /// catalogue is for. Nothing stored is changed.
     pub header: CatalogueHeader,
+    /// The saved result itself, kept only so the review page can offer a
+    /// choice of title (see `archivefs_core::dat::title_choice`) and say when
+    /// the title is the person's. Absent where the knowledge was not read from
+    /// a saved result.
+    pub saved:
+        Option<Box<archivefs_core::dat::library_identity_summary::PersistedLibraryDatIdentity>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -289,6 +295,7 @@ impl DatKnowledge {
                 names: summary.source.catalogue_names.clone(),
                 ecosystem: summary.source.ecosystem,
             },
+            saved: None,
         }
     }
 
@@ -304,11 +311,28 @@ impl DatKnowledge {
         }
     }
 
-    /// The most decisive of several sources' answers for one game.
-    pub(super) fn best(all: Vec<Self>) -> Option<Self> {
-        all.into_iter()
-            .filter(|knowledge| !knowledge.stale)
-            .max_by_key(Self::rank)
+    /// The most decisive of several sources' answers for one game. Of equally
+    /// trusted ones that verify it and name it alike but for a release number,
+    /// the plain name.
+    pub(super) fn best(mut all: Vec<Self>) -> Option<Self> {
+        all.retain(|knowledge| !knowledge.stale);
+        let verifies =
+            |one: &&Self| matches!(one.state, DatVerificationState::VerifiedSingleMatch { .. });
+        let trusted = all.iter().filter(verifies).any(|one| one.trusted_source);
+        let verified: Vec<(usize, &str)> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, one)| verifies(one) && one.trusted_source == trusted)
+            .filter_map(|(index, one)| Some((index, one.title.as_deref()?)))
+            .collect();
+        let names: Vec<&str> = verified.iter().map(|(_, name)| *name).collect();
+        if names.iter().any(|name| *name != names[0])
+            && let Some(plain) = archivefs_core::dat::release_names::plain_name(&names)
+        {
+            let index = verified[plain].0;
+            return Some(all.swap_remove(index));
+        }
+        all.into_iter().max_by_key(Self::rank)
     }
 }
 
@@ -398,6 +422,11 @@ impl Review {
             ReviewState::Conflict { detail } if partly(detail) => {
                 "Only part of this game was matched"
             }
+            ReviewState::Conflict { detail }
+                if archivefs_core::dat::title_choice::is_known_bad_dump(detail) =>
+            {
+                archivefs_core::dat::title_choice::KNOWN_BAD_DUMP
+            }
             ReviewState::Conflict { .. } => "The evidence disagrees",
             ReviewState::Ambiguous { .. } => "We found more than one possible match",
             ReviewState::NoSystem => "This game needs a system",
@@ -433,6 +462,9 @@ impl Review {
                 "This set was checked against the MAME reference data.".to_string()
             }
             ReviewState::Conflict { detail } if partly(detail) => detail.clone(),
+            ReviewState::Conflict { detail } if archivefs_core::dat::title_choice::is_known_bad_dump(detail) => {
+                archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE.to_string()
+            }
             ReviewState::Conflict { detail } => format!(
                 "Trusted evidence disagrees about what this is ({detail}). EmuWiz will not pick one for you."
             ),

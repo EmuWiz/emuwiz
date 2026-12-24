@@ -375,6 +375,17 @@ fn reset_changes_can_be_brought_back_exactly_and_neither_action_deletes() {
     assert!(journal_of(&overlay).contains("brought back"));
 }
 
+/// A folder that cannot be read counts for nothing: its size is never given
+/// as exact, nor as zero.
+#[test]
+fn what_is_left_is_given_as_the_least_it_can_be() {
+    assert_eq!(least_left(0), None);
+    assert!(least_left(7).unwrap().starts_with("at least "));
+    let error = std::io::Error::other("refused");
+    let said = partly_removed(Path::new("/nowhere/.upper.removing"), &error);
+    assert!(said.contains("What is left is in"), "{said}");
+}
+
 /// Review R1 of #776: when the removal's journal line cannot be written,
 /// nothing is deleted and the folder is put back where it was.
 #[test]
@@ -396,5 +407,87 @@ fn a_removal_that_cannot_be_written_down_deletes_nothing() {
     assert_eq!(
         fs::read_to_string(kept.join("SAVE.DAT")).unwrap(),
         "level 3"
+    );
+}
+
+#[test]
+fn only_a_removal_emuwiz_began_itself_is_listed_and_finished() {
+    let world = world();
+    let game = world.game("keen");
+    let overlay = world.store.open(&world.row("Keen"), &game, "c1").unwrap();
+    save(&overlay, "level 3");
+    let kept = overlay.reset().unwrap().unwrap();
+    let left = overlay.folder.join(format!(
+        ".{}.removing",
+        kept.file_name().unwrap().to_string_lossy()
+    ));
+    fs::rename(&kept, &left).unwrap();
+    // Not names a removal ever makes, and a link with such a name.
+    for name in [
+        ".removing",
+        ".notes.removing",
+        ".upper.removing",
+        "x.removing",
+    ] {
+        fs::create_dir(overlay.folder.join(name)).unwrap();
+    }
+    let link = overlay.folder.join(".copy.reset-1700000000.removing");
+    std::os::unix::fs::symlink(&game.path, &link).unwrap();
+
+    assert_eq!(overlay.unfinished_removals(), vec![left.clone()]);
+    for other in [
+        overlay.folder.join(".notes.removing"),
+        link,
+        overlay.mount.upper.clone(),
+        game.path.clone(),
+    ] {
+        assert!(overlay.finish_removal(&other).is_err());
+        assert!(other.exists());
+    }
+    assert_eq!(overlay.finish_removal(&left).unwrap(), 7);
+    assert!(!left.exists());
+    assert!(overlay.unfinished_removals().is_empty());
+    assert!(journal_of(&overlay).contains("removal finished by the player"));
+}
+
+#[test]
+fn bringing_back_that_was_cut_off_is_told_with_both_places_until_it_is_settled() {
+    let world = world();
+    let game = world.game("keen");
+    let overlay = world.store.open(&world.row("Keen"), &game, "c1").unwrap();
+    save(&overlay, "first");
+    let first = overlay.reset().unwrap().unwrap();
+    save(&overlay, "second");
+    assert_eq!(overlay.interrupted_use_again(), None);
+    // Exactly the steps of `use_again` before its last rename.
+    journal(
+        &overlay.folder,
+        &format!("{BRINGING_BACK}{}", first.display()),
+    )
+    .unwrap();
+    let second = move_aside_for(
+        &overlay.mount.upper,
+        "upper",
+        SetAsideReason::ReplacedByEarlier,
+    )
+    .unwrap();
+
+    let told = Some(InterruptedUseAgain {
+        chosen: first.clone(),
+        moved_aside: vec![second.clone()],
+    });
+    assert_eq!(overlay.interrupted_use_again(), told);
+    // Making the layer ready again (an empty one) does not hide it.
+    let again = world.store.open(&world.row("Keen"), &game, "c1").unwrap();
+    assert_eq!(again.interrupted_use_again(), told);
+
+    overlay.use_again(&first).unwrap();
+    assert_eq!(saved(&overlay).as_deref(), Some("first"));
+    assert_eq!(overlay.interrupted_use_again(), None);
+    overlay.reset().unwrap();
+    assert_eq!(overlay.interrupted_use_again(), None);
+    assert_eq!(
+        fs::read_to_string(second.join("SAVE.DAT")).unwrap(),
+        "second"
     );
 }

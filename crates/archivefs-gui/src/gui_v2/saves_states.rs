@@ -4,6 +4,10 @@
 //! neutral records into a compact, beginner-friendly view. Restore/export
 //! actions use the established PS2 Save Vault embedded in this Blue page.
 
+/// EmuWiz's own picture for the Save Centre: an original handheld under blossom
+/// (scripts/art/hero_save_centre.py OUT.jpg handheld).
+const HERO: &[u8] = include_bytes!("../../assets/hero_save_centre_handheld.jpg");
+
 use super::{
     App,
     imagery::{EmptyArt, empty_state},
@@ -18,6 +22,8 @@ use archivefs_core::persistent_state_inventory::{
 };
 use archivefs_core::sram_provenance::{CheatTrackingFailure, CheatTrackingNotice};
 use eframe::egui;
+
+use super::nav_groups::NavIcon;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Filter {
@@ -60,10 +66,50 @@ pub(super) struct SavesStatesState {
     /// The games each listed save could belong to by name (likely matches
     /// and same-file-name games), worked out once by the inventory worker.
     pub(super) suggestions: NameSuggestions,
-    /// The library the last inventory was matched against. A different one
-    /// (a rescan, an upgrade, a repair) means the matches and suggestions
-    /// above are re-worked by a fresh inventory, never per frame.
-    pub(super) matched_library: Option<usize>,
+    /// The library number (`App::library_number`) the last inventory was
+    /// matched against. A different library (a rescan, a rename, an upgrade,
+    /// a repair) means a fresh inventory, never per frame. The same load's
+    /// catalogue results completing its first rows keep the number: nothing
+    /// the check reads changes then (names, paths, ids, identity reports are
+    /// in the first rows), so the save folders are not read a second time.
+    pub(super) matched_library: Option<u64>,
+    /// When the list shown is the kept last check (not this run's own):
+    /// when that check finished. None once a fresh check has arrived.
+    pub(super) kept_from: Option<i64>,
+    /// The kept last check, read once by a short worker thread.
+    pub(super) kept_read:
+        Option<std::sync::mpsc::Receiver<Option<super::save_centre_kept::KeptCheck>>>,
+    pub(super) kept_tried: bool,
+    /// Commands changing saves that have not finished (restore, Undo, a
+    /// copy, a remembered choice): no check starts while one runs.
+    pub(super) changing: std::collections::BTreeSet<u64>,
+    /// Commands that change what is listed only once they finish (a local
+    /// copy, a remembered choice): checks go on while they run; when one
+    /// ends, a running check is dropped and the list is checked again
+    /// quietly, buttons kept (review C R3, R5).
+    pub(super) quiet_changes: std::collections::BTreeSet<u64>,
+    pub(super) recheck_quietly: bool,
+    /// Remembered-choice jobs still writing the choices file: a check that
+    /// read the file before is never taken over meanwhile, or the next
+    /// choice would write the file without this one (review C N1).
+    pub(super) choices_writing: std::collections::BTreeSet<u64>,
+    /// "EmuWiz is finishing another save step": said on its own, never as a
+    /// failed check (review C L4).
+    pub(super) step_busy: Option<String>,
+    /// The library number the kept list's game names were worked out for.
+    pub(super) kept_rows_for: Option<u64>,
+    /// Goes up when such a command starts and again when it ends, and when
+    /// a running check is stopped: a result asked for under another number
+    /// is never shown or kept.
+    pub(super) change_epoch: u64,
+    /// The list shown is from before a save changed; it is checked again,
+    /// and nothing on it can be acted on until that check is in.
+    pub(super) recheck_after_change: bool,
+    /// The change number the last check started under (one try per change,
+    /// so a failing check is not started again every frame).
+    pub(super) started_epoch: Option<u64>,
+    /// Stops the running check early (see `Command::PersistentStateInventory`).
+    pub(super) cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// What an unmatched save's own contents suggest, read by the worker.
     pub(super) content_hints: super::save_content_hints::ContentHints,
     /// When each listed save last changed, as the inventory worker read it.
@@ -78,6 +124,126 @@ pub(super) struct SavesStatesState {
     pub(super) cheat_tracking_dismissed: std::collections::BTreeSet<String>,
     /// Saves the person may confirm as a game's, and those confirmed.
     pub(super) tracking: super::save_tracking::State,
+}
+
+impl SavesStatesState {
+    /// A command that changes saves is starting: a running check is stopped
+    /// and its result will not be used; the list is checked again after.
+    pub(super) fn change_started(&mut self, id: u64) {
+        self.changing.insert(id);
+        self.supersede_running_check();
+        self.recheck_after_change = true;
+    }
+
+    /// A command that changes the list only once it finishes is starting.
+    pub(super) fn quiet_change_started(&mut self, id: u64) {
+        self.quiet_changes.insert(id);
+    }
+
+    /// A job writing the remembered choices is starting: checks may run,
+    /// but none is taken over until it has finished.
+    pub(super) fn choices_write_started(&mut self, id: u64) {
+        self.choices_writing.insert(id);
+        self.quiet_changes.insert(id);
+    }
+
+    /// A command that changed saves has ended (whatever its outcome).
+    pub(super) fn change_finished(&mut self, id: u64) {
+        if self.changing.remove(&id) {
+            self.supersede_running_check();
+            self.recheck_after_change = true;
+        } else if self.quiet_changes.remove(&id) {
+            self.choices_writing.remove(&id);
+            self.supersede_running_check();
+            self.recheck_quietly = true;
+            self.step_busy = None;
+        }
+    }
+
+    /// The list on screen is from before (the kept last check, or before a
+    /// save changed): nothing that decides from it (backups, restore points)
+    /// is read for it, and no action is offered on it.
+    pub(super) fn showing_past_list(&self) -> bool {
+        self.kept_from.is_some() || (self.recheck_after_change && self.changing.is_empty())
+    }
+
+    /// A fresh check was shown: what was read for the list before it (backup
+    /// history, restore points, untied saves) is read again for this one.
+    pub(super) fn fresh_list_shown(&mut self) {
+        self.kept_from = None;
+        self.kept_read = None;
+        self.recheck_after_change = false;
+        self.recheck_quietly = false;
+        self.snapshots.loaded_for = None;
+        self.snapshots.untied.for_key = None;
+        self.card_restore.loaded_for = None;
+    }
+
+    /// Whatever check runs now is from before: it stops at its next step
+    /// and its result is dropped by the change number.
+    pub(super) fn supersede_running_check(&mut self) {
+        self.change_epoch = self.change_epoch.wrapping_add(1);
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// A finished check may be shown: asked for under the current change
+    /// number, with nothing changing saves now.
+    pub(super) fn accepts_check(&self, generation: u64, change_epoch: u64) -> bool {
+        generation == self.generation
+            && change_epoch == self.change_epoch
+            && self.changing.is_empty()
+            && self.choices_writing.is_empty()
+    }
+
+    /// A save changed since the list was checked, and no check has been
+    /// started for that yet.
+    pub(super) fn wants_recheck(&self) -> bool {
+        (self.recheck_after_change || self.recheck_quietly)
+            && self.changing.is_empty()
+            && self.started_epoch != Some(self.change_epoch)
+    }
+
+    /// Shows the kept last check while there is nothing newer: read once,
+    /// off the page's thread, and only used if no fresh check arrived first.
+    pub(super) fn take_kept_check(&mut self, library: &[Game]) {
+        if !self.kept_tried {
+            self.kept_tried = true;
+            if self.inventory.is_none() && !cfg!(test) {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let started = std::thread::Builder::new()
+                    .name("save-centre-kept-check".into())
+                    .spawn(move || {
+                        let kept = super::save_centre_kept::default_path()
+                            .and_then(|path| super::save_centre_kept::read(&path));
+                        let _ = sender.send(kept);
+                    });
+                if started.is_ok() {
+                    self.kept_read = Some(receiver);
+                }
+            }
+        }
+        let Some(receiver) = &self.kept_read else {
+            return;
+        };
+        match receiver.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) | Ok(None) => self.kept_read = None,
+            Ok(Some(kept)) => {
+                self.kept_read = None;
+                if self.inventory.is_none() {
+                    self.row_games =
+                        super::save_centre_rows::confirmed_games(&kept.inventory.records, library);
+                    self.modified = kept.modified;
+                    self.name_matches = kept.name_matches;
+                    self.inventory = Some(kept.inventory);
+                    self.kept_rows_for = None;
+                    self.kept_from = Some(kept.taken_unix);
+                }
+            }
+        }
+    }
 }
 
 /// The card line for a save the player confirmed: their statement, not
@@ -334,7 +500,7 @@ pub(super) fn name_suggestions(
     out
 }
 
-fn matched_by_name(record: &PersistentStateRecord) -> bool {
+pub(super) fn matched_by_name(record: &PersistentStateRecord) -> bool {
     record.emulator == StateEmulator::RetroArch
         && record.game_identity.is_empty()
         && match record.state_type {
@@ -353,7 +519,7 @@ fn matched_by_name(record: &PersistentStateRecord) -> bool {
 pub(super) fn name_matches(
     records: &[PersistentStateRecord],
     names: &archivefs_core::save_library::state_names::Associations,
-    games: &[archivefs_core::save_library::state_names::Candidate],
+    games: &archivefs_core::save_library::state_names::CandidateIndex,
 ) -> NameMatches {
     records
         .iter()
@@ -361,7 +527,7 @@ pub(super) fn name_matches(
         .map(|record| {
             (
                 record.path.clone(),
-                names.game_for_listed(&record.path, games),
+                names.game_for_listed_in(&record.path, games),
             )
         })
         .collect()
@@ -526,9 +692,13 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 .count(),
         ]
     });
+    // Nothing listed (not looked yet, or looked and none found): the way to look
+    // is a button with words, not a small icon.
+    let nothing_listed = counts.is_none_or(|counts| counts.iter().sum::<usize>() == 0);
     let mut refresh = false;
     {
         use crate::ui::page_kit;
+        use crate::ui::theme::blue;
         let title = if app.saves_states.vault_open {
             "PS2 Save Vault"
         } else if selected_game.is_some() {
@@ -541,10 +711,57 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         } else if selected_game.is_some() {
             "Progress EmuWiz has tied to this game, with restore points and Undo."
         } else {
-            "Your game saves, memory cards and savestates in one place. Inspection never changes them."
+            "Your game saves, memory cards and save states in one place. Inspection never changes them."
         };
-        crate::ui::page_kit::hero_banner(ui, title, subtitle, None);
-        if !app.saves_states.vault_open {
+        let main_page = !app.saves_states.vault_open && selected_game.is_none();
+        if main_page {
+            // The tall hero: picture, title, subtitle and the counters.
+            super::hero_panel::hero_panel(
+                ui,
+                "save-centre-hero",
+                HERO,
+                super::nav_groups::NavIcon::Card,
+                title,
+                subtitle,
+                |ui| {
+                    if let Some([saves, cards, states]) = counts {
+                        let name = |count: usize, one: &'static str, many: &'static str| {
+                            if count == 1 { one } else { many }
+                        };
+                        for (count, what, accent) in [
+                            (saves, name(saves, "game save", "game saves"), blue::CYAN),
+                            (
+                                states,
+                                name(states, "save state", "save states"),
+                                blue::VIOLET,
+                            ),
+                            (
+                                cards,
+                                name(cards, "memory card", "memory cards"),
+                                blue::MAGENTA,
+                            ),
+                        ] {
+                            super::hero_panel::stat_pill(ui, &count.to_string(), what, accent);
+                        }
+                    } else if loading {
+                        ui.spinner();
+                        ui.label("Looking for your saves…");
+                    }
+                    page_kit::status_chip(
+                        ui,
+                        if loading {
+                            "Inspecting save locations"
+                        } else {
+                            "Read-only inspection"
+                        },
+                        page_kit::Chip::Good,
+                    );
+                },
+            );
+        } else {
+            crate::ui::page_kit::hero_banner_art(ui, title, subtitle, None, None);
+        }
+        if !app.saves_states.vault_open && !main_page {
             let label = if has_inventory {
                 "Refresh save locations"
             } else {
@@ -581,50 +798,94 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             ui.add_space(8.0);
         }
         if !app.saves_states.vault_open {
-            if let Some([saves, cards, states]) = counts {
+            if main_page {
+            } else if let Some([saves, cards, states]) = counts {
                 count_tiles(ui, saves, states, cards);
             } else if loading {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Looking for your saves…");
                 });
+            } else if !app.library_ready_for_saves() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Waiting for the library…");
+                });
             }
             // What this page does to your files, at the top where it is
             // seen: it only looks until you confirm an action.
-            page_kit::status_chip(
-                ui,
-                if loading {
-                    "Inspecting save locations"
+            if !main_page {
+                page_kit::status_chip(
+                    ui,
+                    if loading {
+                        "Inspecting save locations"
+                    } else {
+                        "Read-only inspection"
+                    },
+                    page_kit::Chip::Good,
+                );
+                ui.add_space(8.0);
+            }
+            if main_page {
+                if nothing_listed && !app.library_ready_for_saves() {
+                    // Waiting for the library: the check starts by itself.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                        centre_buttons(ui, app, false);
+                    });
+                } else if nothing_listed {
+                    // Nothing listed: a bright button with words comes first, so
+                    // there is something to press; the row wraps if it must.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                        if icon_button(ui, NavIcon::Refresh, "Find my saves", true).clicked()
+                            && !loading
+                        {
+                            refresh = true;
+                        }
+                        centre_buttons(ui, app, false);
+                    });
                 } else {
-                    "Read-only inspection"
-                },
-                page_kit::Chip::Good,
-            );
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
-                if page_kit::primary_button(ui, "Save Editor").clicked() {
-                    app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
+                    // One line of small icon buttons; refresh is the small one at the right.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                        centre_buttons(ui, app, true);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_only_button(ui, NavIcon::Refresh, "Refresh save locations")
+                                .clicked()
+                                && !loading
+                            {
+                                refresh = true;
+                            }
+                        });
+                    });
                 }
-                if page_kit::secondary_button(ui, "Memory Cards").clicked() {
-                    app.go(Route::Tool(super::routes::ToolPage::MemoryCards));
-                }
-                if page_kit::secondary_button(ui, "Open PS2 Save Vault")
-                    .on_hover_text(SAVE_VAULT_PURPOSE)
-                    .clicked()
-                {
-                    app.saves_states.vault_open = true;
-                }
-                if page_kit::secondary_button(ui, "Save Manager")
-                    .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
-                    .clicked()
-                {
-                    app.go(Route::Tool(super::routes::ToolPage::SaveManager));
-                }
-                if page_kit::secondary_button(ui, "Open Emulator Setup").clicked() {
-                    app.go(Route::Section(Section::Emulators));
-                }
-            });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
+                    if page_kit::primary_button(ui, "Save Editor").clicked() {
+                        app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
+                    }
+                    if page_kit::secondary_button(ui, "Memory Cards").clicked() {
+                        app.go(Route::Tool(super::routes::ToolPage::MemoryCards));
+                    }
+                    if page_kit::secondary_button(ui, "Open PS2 Save Vault")
+                        .on_hover_text(SAVE_VAULT_PURPOSE)
+                        .clicked()
+                    {
+                        app.saves_states.vault_open = true;
+                    }
+                    if page_kit::secondary_button(ui, "Save Manager")
+                        .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
+                        .clicked()
+                    {
+                        app.go(Route::Tool(super::routes::ToolPage::SaveManager));
+                    }
+                    if page_kit::secondary_button(ui, "Open Emulator Setup").clicked() {
+                        app.go(Route::Section(Section::Emulators));
+                    }
+                });
+            }
             if !loading && !has_inventory && app.saves_states.error.is_none() {
                 // Read-only and off the page thread: looking costs nothing.
                 refresh = true;
@@ -653,6 +914,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             ))
         });
         if workflows.show_save_vault(ui, advanced) {
+            super::setup_target::request(ui.ctx(), "PCSX2");
             app.go(Route::Section(Section::Emulators));
         }
         return;
@@ -664,6 +926,9 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     if loading {
         ui.spinner();
         ui.label("Checking save locations in the background. You can keep browsing; another check can start when this one finishes.");
+    }
+    if let Some(busy) = &app.saves_states.step_busy {
+        ui.colored_label(theme::warning(ui), busy);
     }
     if let Some(error) = &app.saves_states.error {
         ui.colored_label(theme::warning(ui), "Save locations could not be checked. Reconnect the drive or review Emulator Setup, then refresh. Your saves were not changed.");
@@ -686,17 +951,107 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         super::kept_copies::show(app, ui, game);
     }
 
+    // The last check, kept from before, is a picture of the past: it says
+    // when it is from and that it is checked again, and nothing on it can
+    // be acted on until the fresh check has listed it again.
+    if let Some(taken) = app.saves_states.kept_from {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |after| i64::try_from(after.as_secs()).unwrap_or(0));
+        ui.horizontal_wrapped(|ui| {
+            if app.saves_states.loading {
+                ui.spinner();
+            }
+            let when = super::save_centre_kept::from_words(taken, now);
+            ui.label(past_list_words(
+                &format!("These are your saves {when}."),
+                app.saves_states.loading,
+                app.saves_states.error.as_deref(),
+                app.library_ready_for_saves(),
+            ));
+        });
+        ui.add_enabled_ui(false, |ui| {
+            show_records(app, ui, &selected_game, &state_target);
+        });
+        return;
+    }
+    // A save changed after this list was checked (restore, Undo, a copy):
+    // it is from before, and is checked again before anything acts on it.
+    if app.saves_states.recheck_after_change && app.saves_states.changing.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            if app.saves_states.loading {
+                ui.spinner();
+            }
+            ui.label(past_list_words(
+                "A save just changed since this list was made.",
+                app.saves_states.loading,
+                app.saves_states.error.as_deref(),
+                app.library_ready_for_saves(),
+            ));
+        });
+        ui.add_enabled_ui(false, |ui| {
+            show_records(app, ui, &selected_game, &state_target);
+        });
+        return;
+    }
+    show_records(app, ui, &selected_game, &state_target);
+}
+
+/// What the note above a past list says: still checking, or why not.
+pub(super) fn past_list_words(
+    what: &str,
+    loading: bool,
+    error: Option<&str>,
+    library_ready: bool,
+) -> String {
+    if !library_ready {
+        format!("{what} They are checked again as soon as your library is ready.")
+    } else if loading {
+        format!("{what} EmuWiz is checking them again; buttons return when that is done.")
+    } else if let Some(error) = error {
+        format!(
+            "{what} The new check did not finish ({error}). Press Refresh save locations to try again."
+        )
+    } else {
+        format!("{what} Press Refresh save locations to check them again.")
+    }
+}
+
+/// The listed saves, and everything that acts on them.
+fn show_records(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    selected_game: &Option<Game>,
+    state_target: &Option<(
+        archivefs_core::save_state_compatibility::SaveStateCompatibilityTarget,
+        Vec<archivefs_core::launch::LaunchBlocker>,
+    )>,
+) {
     let Some(inventory) = app.saves_states.inventory.as_ref() else {
-        if !app.saves_states.loading
-            && empty_state(
-                ui,
-                &mut app.imagery,
-                EmptyArt::Glyph("cartridge"),
-                "No saves checked yet",
-                "EmuWiz is ready to look for game saves, memory cards and savestates in your configured emulator locations. Inspection never changes them.",
-                Some("Refresh save locations"),
-            )
-        {
+        // The check starts by itself once the library is there: say so,
+        // with no buttons that suggest the person has to do something.
+        if !app.library_ready_for_saves() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Waiting for your library…");
+            });
+            return;
+        }
+        if app.saves_states.loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Looking for your saves…");
+            });
+            return;
+        }
+        if empty_state(
+            ui,
+            &mut app.imagery,
+            EmptyArt::Glyph("cartridge"),
+            "No saves checked yet",
+            "EmuWiz is ready to look for game saves, memory cards and save states in your configured emulator locations. Inspection never changes them.",
+            Some("Refresh save locations"),
+        ) {
             app.start_saves_inventory();
         }
         return;
@@ -736,8 +1091,10 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             &app.saves_states.name_matches,
         );
         let key = super::save_snapshots::pre_cheat_key(game);
-        super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
-        super::save_snapshots::ensure_untied(app, game.archive.id, untied);
+        if !app.saves_states.showing_past_list() {
+            super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
+            super::save_snapshots::ensure_untied(app, game.archive.id, untied);
+        }
         snapshot_overview(ui, &app.saves_states.snapshots);
         super::save_snapshots::show_pre_cheat_backups(ui, app);
         super::save_compatibility::show(app, ui, game);
@@ -776,7 +1133,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             (Filter::All, "All"),
             (Filter::GameSaves, "Game saves"),
             (Filter::MemoryCards, "Memory cards"),
-            (Filter::SaveStates, "Savestates"),
+            (Filter::SaveStates, "Save states"),
             (Filter::SystemStorage, "System storage"),
             (Filter::NeedsAttention, "Needs attention"),
         ] {
@@ -833,6 +1190,11 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 "No saves match these filters",
                 "This does not mean your saves are missing. Clear the search and filters to see all records in this view.",
             )
+        } else if selected_game.is_some() && app.saves_states.showing_past_list() {
+            (
+                "Checking this game's saves…",
+                "EmuWiz is checking your save locations again. Saves for this game appear here when that is done.",
+            )
         } else if selected_game.is_some() {
             (
                 "No saves found for this game",
@@ -846,7 +1208,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         } else if split_cheat_tracking(&inventory.warnings).1.is_empty() {
             (
                 "No saves found yet",
-                "EmuWiz looks for game saves, memory cards and savestates in the configured emulator locations. None were found yet; inspection never changes them.",
+                "EmuWiz looks for game saves, memory cards and save states in the configured emulator locations. None were found yet; inspection never changes them.",
             )
         } else {
             (
@@ -895,8 +1257,15 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 super::card_restore::card_location(record, &inventory.records).ok()
             })
             .collect();
-        super::card_restore::ensure_history(app, locations);
-        super::card_restore::panel::show(ui, app);
+        if !app.saves_states.showing_past_list() {
+            super::card_restore::ensure_history(app, locations);
+        }
+        // Restore records and storage come after the person's own saves
+        // (at 1280x720 they hid every save, 2026-12-23), unless a record
+        // needs attention: restores are paused then, and that is seen first.
+        if super::card_restore::panel::needing_attention(app) > 0 {
+            super::card_restore::panel::show(ui, app);
+        }
     }
     {
         {
@@ -905,19 +1274,6 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |after| i64::try_from(after.as_secs()).unwrap_or(0));
-                    record_card(
-                        ui,
-                        record,
-                        RowContext {
-                            game: app.saves_states.row_games.get(&record.path),
-                            hint: app.saves_states.content_hints.get(&record.path),
-                            modified: &app.saves_states.modified,
-                            now,
-                            imagery: &mut app.imagery,
-                            artwork: &mut app.artwork,
-                        },
-                    );
-                    super::save_state_guidance::show(ui, record, state_target.as_ref());
                     let association = selected_game.as_ref().and_then(|game| {
                         game_association_listed(
                             record,
@@ -927,6 +1283,20 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             &app.saves_states.name_matches,
                         )
                     });
+                    record_card(
+                        ui,
+                        record,
+                        RowContext {
+                            listed_as: association,
+                            game: app.saves_states.row_games.get(&record.path),
+                            hint: app.saves_states.content_hints.get(&record.path),
+                            modified: &app.saves_states.modified,
+                            now,
+                            imagery: &mut app.imagery,
+                            artwork: &mut app.artwork,
+                        },
+                    );
+                    super::save_state_guidance::show(ui, record, state_target.as_ref());
                     if association == Some(GameAssociation::MatchedBySaveSerial) {
                         serial_match_note(ui);
                     } else if let Some(
@@ -977,6 +1347,10 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             }
         }
     }
+    if selected_game.is_none() && super::card_restore::panel::needing_attention(app) == 0 {
+        ui.add_space(theme::SPACE_SM);
+        super::card_restore::panel::show(ui, app);
+    }
     if !inventory_warnings.is_empty() {
         ui.colored_label(theme::warning(ui), "Some save locations could not be fully checked. This list may be incomplete; review Emulator Setup and refresh after correcting the locations.");
         ui.collapsing("Advanced inventory details", |ui| {
@@ -985,6 +1359,18 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             }
         });
     }
+}
+
+/// Whether a card says "Not matched to a game yet": never for a save tied to
+/// a game, confirmed by the player, or listed on this game's page by its
+/// contents, file name or serial (the note below the card says how; real
+/// run 2026-12-22 showed both lines at once, contradicting each other).
+fn shows_not_matched(
+    tied: bool,
+    confirmed_by_player: bool,
+    listed_as: Option<GameAssociation>,
+) -> bool {
+    !tied && !confirmed_by_player && listed_as.is_none()
 }
 
 /// A state listed by its file name: says so, and lets the person correct it.
@@ -998,11 +1384,11 @@ fn filename_match_note(
     let (label, hover) = match (kind == GameAssociation::SameGameContents, state) {
         (true, true) => (
             SAME_GAME_CONTENTS,
-            "Made while EmuWiz ran a copy of this game with the same contents under another file name. Not verified: its restore is Try restore, with your current state backed up first and Undo.",
+            "Made while EmuWiz ran a game with exactly these contents: this file or a copy of it. Not verified: its restore is Try restore, with your current state backed up first and Undo.",
         ),
         (true, false) => (
             SAME_GAME_CONTENTS,
-            "Made while EmuWiz ran a copy of this game with the same contents under another file name. Not verified, so EmuWiz keeps no backups of it and offers no restore until it is tracked as this game's save.",
+            "Made while EmuWiz ran a game with exactly these contents: this file or a copy of it. Not verified, so EmuWiz keeps no backups of it and offers no restore until it is tracked as this game's save.",
         ),
         (false, true) => (
             MATCHED_BY_FILENAME,
@@ -1133,7 +1519,7 @@ fn suggest_game_for_save(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
         return;
     }
     if app.saves_states.tracking.job.is_some() {
-        app.saves_states.error =
+        app.saves_states.step_busy =
             Some("EmuWiz is finishing another save step. Try again in a moment.".into());
         return;
     }
@@ -1215,7 +1601,7 @@ fn choose_game_for_state(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
         return;
     }
     if app.saves_states.tracking.job.is_some() {
-        app.saves_states.error =
+        app.saves_states.step_busy =
             Some("EmuWiz is finishing another save step. Choose again in a moment.".into());
         return;
     }
@@ -1415,6 +1801,94 @@ fn serial_match_note(ui: &mut egui::Ui) {
     );
 }
 
+/// A small button with its icon at the left (the page's one-line action row).
+/// The Save Centre's one row of tool buttons.
+fn centre_buttons(ui: &mut egui::Ui, app: &mut App, save_editor_primary: bool) {
+    if icon_button(ui, NavIcon::Pencil, "Save Editor", save_editor_primary).clicked() {
+        app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
+    }
+    if icon_button(ui, NavIcon::Card, "Memory Cards", false).clicked() {
+        app.go(Route::Tool(super::routes::ToolPage::MemoryCards));
+    }
+    if icon_button(ui, NavIcon::Disk, "PS2 Save Vault", false)
+        .on_hover_text(SAVE_VAULT_PURPOSE)
+        .clicked()
+    {
+        app.saves_states.vault_open = true;
+    }
+    if icon_button(ui, NavIcon::Folder, "Save Manager", false)
+        .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
+        .clicked()
+    {
+        app.go(Route::Tool(super::routes::ToolPage::SaveManager));
+    }
+    if icon_button(ui, NavIcon::Gear, "Emulator Setup", false).clicked() {
+        app.go(Route::Section(Section::Emulators));
+    }
+}
+
+fn icon_button(ui: &mut egui::Ui, icon: NavIcon, label: &str, primary: bool) -> egui::Response {
+    use crate::ui::{page_kit, theme::blue};
+    let fill = if primary {
+        blue::PRIMARY_ACTION
+    } else {
+        blue::RAISED_SURFACE
+    };
+    // The text stays exactly the label (screen readers and tests read it);
+    // the side padding leaves room for the painted icon at the left: icon
+    // from 10 to 26 px, text from 34 px (it lay on the first letter).
+    let response = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding.x = ICON_BUTTON_PADDING;
+            ui.add(
+                egui::Button::new(egui::RichText::new(label).size(page_kit::BODY))
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(1.0_f32, blue::BORDER_STRONG))
+                    .corner_radius(10)
+                    .min_size(egui::vec2(0.0, 40.0)),
+            )
+        })
+        .inner;
+    super::nav_groups::paint_icon(
+        ui.painter(),
+        icon,
+        icon_slot(response.rect),
+        blue::PRIMARY_TEXT,
+    );
+    response
+}
+
+/// Side padding of an icon button: the text starts this far in.
+const ICON_BUTTON_PADDING: f32 = 34.0;
+
+/// Where an icon button's icon is painted: 16 px, ending 8 px before the
+/// text.
+fn icon_slot(button: egui::Rect) -> egui::Rect {
+    egui::Rect::from_center_size(
+        egui::pos2(button.left() + 18.0, button.center().y),
+        egui::vec2(16.0, 16.0),
+    )
+}
+
+/// A small square icon button; the name is its hover text.
+fn icon_only_button(ui: &mut egui::Ui, icon: NavIcon, hover: &str) -> egui::Response {
+    use crate::ui::theme::blue;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+    let fill = if response.hovered() {
+        blue::BORDER_STRONG
+    } else {
+        blue::RAISED_SURFACE
+    };
+    ui.painter().rect_filled(rect, 10, fill);
+    super::nav_groups::paint_icon(
+        ui.painter(),
+        icon,
+        egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0)),
+        blue::PRIMARY_TEXT,
+    );
+    response.on_hover_text(hover)
+}
+
 /// Game-page snapshot status: last result and unreadable snapshot entries.
 /// The three real counts, side by side where they fit.
 fn count_tiles(ui: &mut egui::Ui, saves: usize, states: usize, cards: usize) {
@@ -1515,7 +1989,7 @@ pub(super) enum GameAssociation {
     /// identity: backups and restores of it are always Try restore.
     MatchedByFilename,
     /// A save state written while EmuWiz ran a game with this game's
-    /// verified contents, under another file name. Treated exactly as
+    /// verified contents (the same file or a copy). Treated exactly as
     /// `MatchedByFilename` (Try restore only); only its label differs.
     SameGameContents,
 }
@@ -1558,7 +2032,9 @@ pub(super) fn fill_member_names(
 }
 
 /// For an existing RetroArch save state with no recorded identity: the game
-/// its file name (or the person's remembered choice) points to.
+/// its file name (or the person's remembered choice) points to. Tests only:
+/// it builds a candidate for every library game, so the page never calls it.
+#[cfg(test)]
 pub(super) fn state_name_match(
     record: &PersistentStateRecord,
     library: &[Game],
@@ -1569,18 +2045,20 @@ pub(super) fn state_name_match(
     matched_by_name(record).then(|| names.game_for_listed(&record.path, &name_candidates(library)))
 }
 
-/// As [`state_name_match`], from what the inventory worker already found;
-/// worked out here only for a record it did not see.
+/// A state's file-name match, as the inventory worker found it. A record it
+/// did not match has none here ("not known yet"): working it out on the
+/// window thread built a candidate for every library game, per save and per
+/// frame (the dev.10.3 hang; again with the kept last check, review C B1).
 pub(super) fn listed_name_match(
     record: &PersistentStateRecord,
-    library: &[Game],
-    names: &archivefs_core::save_library::state_names::Associations,
+    _library: &[Game],
+    _names: &archivefs_core::save_library::state_names::Associations,
     found: &NameMatches,
 ) -> Option<archivefs_core::save_library::state_names::FilenameMatch> {
-    match found.get(&record.path) {
-        Some(found) if matched_by_name(record) => Some(found.clone()),
-        _ => state_name_match(record, library, names),
-    }
+    found
+        .get(&record.path)
+        .filter(|_| matched_by_name(record))
+        .cloned()
 }
 
 /// The association, if any, that lists `record` on `game`'s page.
@@ -1591,7 +2069,12 @@ pub(super) fn game_association(
     library: &[Game],
     names: &archivefs_core::save_library::state_names::Associations,
 ) -> Option<GameAssociation> {
-    game_association_listed(record, game, library, names, &NameMatches::new())
+    // What the worker would have found for this record.
+    let found: NameMatches = state_name_match(record, library, names)
+        .map(|found| (record.path.clone(), found))
+        .into_iter()
+        .collect();
+    game_association_listed(record, game, library, names, &found)
 }
 
 /// As [`game_association`], taking a state's file-name match from what the
@@ -1948,7 +2431,17 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                     save_cover(ui, row.artwork, game.id, egui::vec2(side * 0.75, side));
                 }
                 None => {
-                    if let Some(platform) = emulator_platform_artwork(record.emulator) {
+                    // A memory card with no game to show is drawn as the card
+                    // it is (where the emulator has one kind only).
+                    if let (SaveKind::MemoryCard, Some(look)) = (
+                        kind,
+                        super::card_picture::CardLook::for_emulator(record.emulator),
+                    ) {
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
+                        super::card_picture::paint(ui.painter(), rect, look);
+                        response.on_hover_text(look.label());
+                    } else if let Some(platform) = emulator_platform_artwork(record.emulator) {
                         row.imagery.platform_icon(ui, platform, side);
                     }
                 }
@@ -1984,8 +2477,7 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                     .sram_origin
                     .as_ref()
                     .is_some_and(|origin| origin.adopted.is_some());
-                if row.game.is_none()
-                    && !confirmed_by_player
+                if shows_not_matched(row.game.is_some(), confirmed_by_player, row.listed_as)
                     && matches!(kind, SaveKind::GameSave | SaveKind::SaveState)
                 {
                     ui.colored_label(
@@ -2096,6 +2588,8 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
 /// What a row needs besides the record: the game it was matched to, when it
 /// last changed, "now", and the picture caches.
 pub(super) struct RowContext<'a> {
+    /// How the open game's page lists this save, when it is a game's page.
+    pub listed_as: Option<GameAssociation>,
     pub game: Option<&'a super::save_centre_rows::RowGame>,
     pub hint: Option<&'a super::save_content_hints::ContentHint>,
     pub modified: &'a super::save_centre_rows::Modified,
@@ -2156,7 +2650,7 @@ fn state_type_label(value: PersistentStateType) -> &'static str {
     match value {
         PersistentStateType::NativeSave => "Game save",
         PersistentStateType::MemoryCard => "Memory card",
-        PersistentStateType::SaveState => "Savestate",
+        PersistentStateType::SaveState => "Save state",
         PersistentStateType::NandOrVirtualDisk => "System storage",
         PersistentStateType::ConfigBoundState => "Emulator settings/state",
         PersistentStateType::CloudManaged => "Managed externally",
@@ -2410,6 +2904,24 @@ mod tests {
             None,
             "the game's own SHA-256 decides when it has one"
         );
+    }
+
+    /// Real run 2026-12-22: a state listed on Zelda's page as "Same game
+    /// contents" also said "Not matched to a game yet". A card listed on a
+    /// game's page by contents, file name or serial, tied to a game or
+    /// confirmed by the player never says it; an untied card elsewhere does.
+    #[test]
+    fn a_card_listed_on_a_games_page_never_says_not_matched() {
+        for listed in [
+            GameAssociation::SameGameContents,
+            GameAssociation::MatchedByFilename,
+            GameAssociation::MatchedBySaveSerial,
+        ] {
+            assert!(!shows_not_matched(false, false, Some(listed)), "{listed:?}");
+        }
+        assert!(!shows_not_matched(true, false, None));
+        assert!(!shows_not_matched(false, true, None));
+        assert!(shows_not_matched(false, false, None));
     }
 
     /// Review of B (F2): the "play once" hint only where one Play can read
@@ -2978,7 +3490,7 @@ mod tests {
         );
         assert_eq!(
             state_type_label(PersistentStateType::SaveState),
-            "Savestate"
+            "Save state"
         );
         assert_eq!(
             portability_label(PortabilityClass::SafeToCopy),
@@ -3114,7 +3626,7 @@ mod tests {
         );
         assert_eq!(
             state_type_label(PersistentStateType::SaveState),
-            "Savestate"
+            "Save state"
         );
     }
 
@@ -3503,5 +4015,36 @@ mod tests {
         assert_eq!(games[0].members, ["Hero Quest (USA).sfc"]);
         assert!(games[1].members.is_empty());
         assert_eq!(match_state(state, &games), FilenameMatch::Unique(1));
+    }
+}
+
+#[cfg(test)]
+mod save_centre_note_tests {
+    use super::*;
+
+    /// ORACLE 2026-12-23: the note above a past list says what happens next
+    /// in each state; it never asks for Refresh while the check will start
+    /// by itself.
+    #[test]
+    fn the_past_list_note_says_what_happens_next() {
+        let what = "These are your saves from 2 minutes ago.";
+        assert_eq!(
+            past_list_words(what, false, None, false),
+            "These are your saves from 2 minutes ago. They are checked again as soon as your library is ready."
+        );
+        assert!(past_list_words(what, true, None, true).contains("checking them again"));
+        let failed = past_list_words(what, false, Some("drive gone"), true);
+        assert!(failed.contains("did not finish (drive gone)"));
+        assert!(past_list_words(what, false, None, true).contains("Press Refresh"));
+    }
+
+    /// The icon of an icon button ends before the text begins (it lay on
+    /// the first letter of every button in the row).
+    #[test]
+    fn an_icon_button_s_icon_never_covers_its_text() {
+        let button = egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(200.0, 40.0));
+        let icon = icon_slot(button);
+        assert!(icon.right() + 4.0 <= button.left() + ICON_BUTTON_PADDING);
+        assert!(icon.left() >= button.left() + 4.0);
     }
 }

@@ -160,7 +160,7 @@ installation.
 | Managed identity/provider data | Under the effective data root, with subsystem-specific paths such as `identity/` and managed DAT state. | Must remain documented as user data/cache, not release payload. |
 | Caches/artwork | Subsystem-specific cache roots under XDG cache/data or explicit roots; artwork and provider caches are bounded/read-only or explicitly managed by their workflows. | Optional and recoverable; missing cache should not block first start. |
 | Journals/history/backups | Workflow-specific directories under effective data/config roots, including rename/shared transaction history and database backups. | Important for recovery; upgrade tests and docs should name these locations clearly. |
-| Temporary files | `tempfile` or destination-adjacent transactional staging in relevant workflows; no release payload dependency. | No production `/home/davedap` dependency found in the audited startup/release paths. |
+| Temporary files | `tempfile` or destination-adjacent transactional staging in relevant workflows; no release payload dependency. | No production `/home/user` dependency found in the audited startup/release paths. |
 | Installer ownership manifest | `$XDG_DATA_HOME/emuwiz-installer/manifest` from `install.sh`, separate from application data. | Good separation; only applies when `install.sh` is actually shipped. |
 | AppImage state | Normal EmuWiz XDG resolution, not AppDir; `AppRun` does not rewrite HOME/XDG/PATH. | Good portability property. |
 
@@ -192,7 +192,7 @@ Discovery is adapter-specific and largely read-only. Current code combines:
 
 The GUI controller calls the relevant `...DiscoveryRoots::from_environment()`
 and profile discovery functions (`crates/archivefs-gui/src/emulator_setup/controller.rs`).
-The code does not use the audit worktree or `/home/davedap` as a production
+The code does not use the audit worktree or `/home/user` as a production
 default. Developer-like absolute paths appear in tests and comments only, not
 as release discovery roots.
 

@@ -785,7 +785,7 @@ pub(crate) fn featured_typed_launch_action(
     if matches!(request, launch_readiness_page::TypedLaunchRequest::AmigaWHDLoad(request)
         if request.profile.emulator == archivefs_core::patch_manager::AmigaEmulatorKind::FsUae)
     {
-        ui.small("Disposable WHDLoad session: new saves are discarded after exit.");
+        ui.small(launch_readiness_page::WHDLOAD_SAVES_NOT_KEPT);
     }
     match request {
         launch_readiness_page::TypedLaunchRequest::RetroArch(request, _) => {

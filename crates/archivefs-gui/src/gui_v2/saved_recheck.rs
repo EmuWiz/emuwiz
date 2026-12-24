@@ -247,6 +247,7 @@ impl State {
         self.run_with(plan, |plan, cancel, progress| {
             let database = archivefs_core::default_database_path().map_err(|e| e.to_string())?;
             let catalogues = ReauditCatalogues::load_default()?;
+            let configured = catalogues.configured();
             let trusted = archivefs_core::Config::load_default()
                 .ok()
                 .as_ref()
@@ -255,7 +256,7 @@ impl State {
             run_reaudit(
                 &database,
                 plan,
-                &|source_id| catalogues.resolve(source_id),
+                &|source_id| catalogues.resolve_in(&configured, source_id),
                 &trusted,
                 cancel,
                 ReauditLimits::default(),

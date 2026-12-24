@@ -70,6 +70,9 @@ pub struct ImportedTosecSource {
     pub artifact_path: PathBuf,
     pub entry_count: usize,
     pub rom_count: usize,
+    /// Its own header does not name the project: it was accepted because of
+    /// the release it lies in (see [`release_member`]).
+    pub recognised_by_release: bool,
     pub dat: ParsedDat,
     pub index: DatIndex,
 }
@@ -151,9 +154,11 @@ pub fn import_tosec_dat(path: &Path) -> Result<ImportedTosecSource, TosecImportE
         parse_dat_file_bound(path, DatLimits::default()).map_err(TosecImportError::Parse)?;
     let dat = outcome.dat;
 
-    let recognised = dat.source.ecosystem == DatEcosystem::Tosec
-        && (header_identifies_tosec_dataset(&dat) || release_member::is_release_member(path, &dat));
-    if !recognised {
+    let is_tosec = dat.source.ecosystem == DatEcosystem::Tosec;
+    let names_itself = is_tosec && header_identifies_tosec_dataset(&dat);
+    let recognised_by_release =
+        is_tosec && !names_itself && release_member::is_release_member(path, &dat);
+    if !names_itself && !recognised_by_release {
         return Err(TosecImportError::NotTosec {
             path: path.to_path_buf(),
             detected_ecosystem: dat.source.ecosystem,
@@ -185,6 +190,7 @@ pub fn import_tosec_dat(path: &Path) -> Result<ImportedTosecSource, TosecImportE
         artifact_path: path.to_path_buf(),
         entry_count: dat.source.entry_count,
         rom_count: dat.source.rom_count,
+        recognised_by_release,
         dat,
         index,
     })

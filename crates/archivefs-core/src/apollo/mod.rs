@@ -21,10 +21,12 @@
 //! remembered style that stops being supported (for example after an
 //! emulator update) is skipped with a warning; it never blocks Play.
 
+pub mod duckstation;
 pub mod fsuae;
 pub mod mame;
 pub mod pcsx2;
 pub mod presets;
+pub(crate) mod private_section;
 pub mod retroarch;
 pub mod store;
 

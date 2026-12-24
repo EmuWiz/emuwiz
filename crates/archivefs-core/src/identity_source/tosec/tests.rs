@@ -659,6 +659,23 @@ fn a_catalogue_without_the_project_name_is_refused_without_a_recognised_release(
     )));
 }
 
+/// The known limit: an exact imitation put inside a real release folder looks
+/// like the hundred official catalogues that do not name themselves. EmuWiz
+/// cannot tell them apart, so it says how it recognised the file and the
+/// person decides. Accepting it settles its origin, not any game.
+#[test]
+fn an_exact_imitation_inside_a_real_release_is_accepted_and_marked() {
+    let dir = tempdir().unwrap();
+    let imitation = release_folder(dir.path(), 50, "<homepage>TOSEC</homepage>");
+    assert!(import_tosec_dat(&imitation).unwrap().recognised_by_release);
+    let genuine = std::fs::read_dir(imitation.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| *path != imitation)
+        .unwrap();
+    assert!(!import_tosec_dat(&genuine).unwrap().recognised_by_release);
+}
+
 #[test]
 fn a_release_folder_does_not_vouch_for_a_file_that_breaks_the_convention() {
     let dir = tempdir().unwrap();

@@ -39,8 +39,21 @@ pub fn compatible_release_names(a: &str, b: &str) -> bool {
         && !video_contradicts(&b, &a)
 }
 
+/// Which of `names` is the plain one, when the others only have a release
+/// number in front of it: the name to show and to rename to, in whatever order
+/// the catalogues come. `None` when they differ in anything else, or when none
+/// of them is without a number.
+pub fn plain_name(names: &[&str]) -> Option<usize> {
+    names.iter().position(|plain| {
+        names
+            .iter()
+            .all(|name| name == plain || numbered_form_of(name, plain))
+    })
+}
+
 /// `numbered` is exactly `plain` with a release number in front, as some
-/// lists of the same catalogue publish it (`2921 - Game (USA)`).
+/// lists of the same catalogue publish it (`2921 - Game (USA)`). No-Intro uses
+/// four forms, and only those count: `2921`, `x476`, `z002` and `xB14`.
 fn numbered_form_of(numbered: &str, plain: &str) -> bool {
     let Some(prefix) = numbered
         .strip_suffix(plain)
@@ -48,11 +61,11 @@ fn numbered_form_of(numbered: &str, plain: &str) -> bool {
     else {
         return false;
     };
-    let digits = prefix.strip_prefix('x').unwrap_or(prefix);
-    !plain.is_empty()
-        && prefix.len() == 4
-        && digits.len() >= 3
-        && digits.bytes().all(|b| b.is_ascii_digit())
+    let digits = prefix
+        .strip_prefix("xB")
+        .or_else(|| prefix.strip_prefix(['x', 'z']))
+        .unwrap_or(prefix);
+    !plain.is_empty() && prefix.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A European-only video standard against a release only for 60 Hz regions.
@@ -387,7 +400,7 @@ fn fold_title(title: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::compatible_release_names as same;
+    use super::{compatible_release_names as same, plain_name};
 
     #[test]
     fn two_conventions_of_one_release_are_compatible() {
@@ -423,6 +436,14 @@ mod tests {
             (
                 "Driv3r (Europe) (Beta 1) [b]",
                 "x476 - Driv3r (Europe) (Beta 1) [b]",
+            ),
+            (
+                "Zoids Saga II (Japan) (Rev 1) (Proto)",
+                "z001 - Zoids Saga II (Japan) (Rev 1) (Proto)",
+            ),
+            (
+                "[BIOS] Nintendo Game Boy Advance Boot ROM (World) (Beta)",
+                "xB01 - [BIOS] Nintendo Game Boy Advance Boot ROM (World) (Beta)",
             ),
             ("Radar (USA)", "Radar (1987)(Froggo)[aka Cruise Missile]"),
             (
@@ -551,9 +572,34 @@ mod tests {
             ("(USA)", "(Japan)"),
             ("2921 - Game (USA)", "Other (USA)"),
             ("1942 - Game", "Game 2"),
+            ("z002 - Game (USA)", "Game (USA) (Rev 1)"),
+            ("xB14 - Game (USA)", "Game (Europe)"),
+            // Not a release number of No-Intro.
+            ("zB14 - Game (USA)", "Game (USA)"),
+            ("y002 - Game (USA)", "Game (USA)"),
+            ("xC14 - Game (USA)", "Game (USA)"),
+            ("z02 - Game (USA)", "Game (USA)"),
+            ("z0021 - Game (USA)", "Game (USA)"),
+            ("Z002 - Game (USA)", "Game (USA)"),
+            ("z002 Game (USA)", "Game (USA)"),
+            ("The z002 - Game (USA)", "Game (USA)"),
+            ("Zoids - Legacy (USA)", "Legacy (USA)"),
         ] {
             assert!(!same(a, b) && !same(b, a), "{a} / {b}");
         }
+    }
+
+    #[test]
+    fn the_plain_name_is_found_in_any_order_and_only_beside_numbered_ones() {
+        for numbered in ["2921 - Game", "x476 - Game", "z002 - Game", "xB14 - Game"] {
+            assert_eq!(plain_name(&["Game", numbered]), Some(0));
+            assert_eq!(plain_name(&[numbered, "Game"]), Some(1));
+            assert_eq!(plain_name(&[numbered, "Game", "Other"]), None);
+            assert_eq!(plain_name(&[numbered, "Game (Rev 1)"]), None);
+        }
+        assert_eq!(plain_name(&["z002 - Game", "2921 - Game"]), None);
+        assert_eq!(plain_name(&["Game"]), Some(0));
+        assert_eq!(plain_name(&[]), None);
     }
 
     #[test]

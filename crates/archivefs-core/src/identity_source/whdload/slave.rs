@@ -62,6 +62,10 @@ pub struct ParsedWHDLoadSlave {
     pub kick_name: Option<String>,
     pub kick_size: Option<u32>,
     pub kick_crc: Option<u16>,
+    /// Kickstarts an older slave (before version 16, whose header cannot name
+    /// one) has as a file name in its code, as `kick34005.A500`. A hint only:
+    /// the game may need others, and none here proves nothing.
+    pub kick_hints: Vec<&'static str>,
     pub config: Option<String>,
     /// Versioned trailing fields whose semantics are not needed in this batch.
     pub extension_bytes: Vec<u8>,
@@ -152,6 +156,11 @@ pub fn parse_whdload_slave(bytes: &[u8]) -> Result<ParsedWHDLoadSlave, SlaveErro
         },
         kick_size: (version >= 16).then(|| be32(code, 44)).transpose()?,
         kick_crc: (version >= 16).then(|| be16(code, 48)).transpose()?,
+        kick_hints: if version < 16 {
+            kickstart_names(code)
+        } else {
+            Vec::new()
+        },
         config: if version >= 17 {
             pointer(50, "ws_config")?
         } else {
@@ -159,6 +168,51 @@ pub fn parse_whdload_slave(bytes: &[u8]) -> Result<ParsedWHDLoadSlave, SlaveErro
         },
         extension_bytes: code.get(52..size).unwrap_or_default().to_vec(),
     })
+}
+
+/// The Kickstart files WHDLoad's documentation names. `resload_LoadKick` is
+/// given the name without `kick`, in small letters.
+const KICKSTART_NAMES: [&str; 8] = [
+    "kick33180.A500",
+    "kick33192.A500",
+    "kick34005.A500",
+    "kick37175.A500",
+    "kick39106.A1200",
+    "kick40063.A600",
+    "kick40068.A1200",
+    "kick40068.A4000",
+];
+
+/// The names that stand in `code` as a string of their own: ended by a zero,
+/// and not the end of a longer text.
+fn kickstart_names(code: &[u8]) -> Vec<&'static str> {
+    // Machine code before a string can look like a letter or two.
+    const TEXT: usize = 4;
+    let stands_alone = |short: &[u8], at: usize| {
+        let mut before = &code[..at];
+        if let Some((rest, prefix)) = before.split_last_chunk::<4>()
+            && prefix.eq_ignore_ascii_case(b"kick")
+        {
+            before = rest;
+        }
+        code.get(at + short.len()) == Some(&0)
+            && before
+                .iter()
+                .rev()
+                .take(TEXT)
+                .take_while(|byte| matches!(byte, b' '..=b'~'))
+                .count()
+                < TEXT
+    };
+    KICKSTART_NAMES
+        .into_iter()
+        .filter(|name| {
+            let short = &name.as_bytes()["kick".len()..];
+            code.windows(short.len())
+                .enumerate()
+                .any(|(at, held)| held.eq_ignore_ascii_case(short) && stands_alone(short, at))
+        })
+        .collect()
 }
 
 pub fn inspect_whdload_slave_file(path: &Path) -> Result<SlaveArtifact, SlaveError> {

@@ -83,6 +83,9 @@ pub(crate) fn compute_ppsspp_resolution(inputs: &PpssppResolutionInputs) -> Reso
     ResolutionView {
         mode,
         selection_note,
+        // PPSSPP's Play does not read this resolver's choice yet, so its
+        // panel keeps showing the automatic answer it starts.
+        choice_unreadable: false,
         outcome,
     }
 }

@@ -272,7 +272,13 @@ pub(super) fn stage_bios(
             .ok_or("Missing BIOS folder")?
             .join(configured)
     };
-    let bytes = read_source(&source, 8 * 1024 * 1024)?;
+    // A BIOS folder made of links to files kept elsewhere is an ordinary
+    // setup (PCSX2 follows them). Resolve the link to the real file, then open
+    // THAT without following anything, check it is a regular file and read the
+    // bytes the catalogue check below fingerprints from the same handle.
+    let real = std::fs::canonicalize(&source)
+        .map_err(|e| format!("The BIOS {} cannot be resolved: {e}", source.display()))?;
+    let bytes = read_source(&real, 8 * 1024 * 1024)?;
     use crate::dat::firmware_evidence::{
         ComputedFirmwareDigests, FirmwareSystem, matching_firmware_records,
     };
@@ -299,7 +305,7 @@ pub(super) fn stage_bios(
         name.to_str().ok_or("BIOS filename is not UTF-8")?,
     )?;
     sources.push(SourceBinding {
-        path: source.clone(),
+        path: real.clone(),
         expected_sha256: hash(&bytes),
     });
     files.push(RuntimeFile::new(
@@ -308,9 +314,11 @@ pub(super) fn stage_bios(
         RuntimeFileKind::VerifiedResource,
     ));
     for ext in ["nvm", "mec", "rom1", "rom2"] {
-        let path = source.with_extension(ext);
-        match std::fs::symlink_metadata(&path) {
+        let named = source.with_extension(ext);
+        match std::fs::symlink_metadata(&named) {
             Ok(_) => {
+                let path = std::fs::canonicalize(&named)
+                    .map_err(|e| format!("{} cannot be resolved: {e}", named.display()))?;
                 let resource = matches!(ext, "rom1" | "rom2");
                 let bytes = read_source(
                     &path,
@@ -371,10 +379,23 @@ pub(super) fn folder(value: Option<&str>, base: &Path, default: &str) -> Result<
     if value.contains([';', '\\', '\n', '\r', '\0']) {
         return Err("Folder contains ambiguous INI/sandbox characters".into());
     }
-    let path = if raw.is_absolute() {
+    let joined: PathBuf = if raw.is_absolute() {
         raw.into()
     } else {
         base.join(raw)
+    };
+    // A relative folder such as `../../mnt/x` is PCSX2's own ordinary form:
+    // resolve it to the place it really names FIRST, then judge that place
+    // (links and all) with the rules below. A path that cannot be resolved is
+    // refused, never guessed.
+    let path = if joined
+        .components()
+        .any(|p| matches!(p, std::path::Component::ParentDir))
+    {
+        std::fs::canonicalize(&joined)
+            .map_err(|e| format!("Folder {} could not be resolved: {e}", joined.display()))?
+    } else {
+        joined
     };
     if path.components().any(|p| {
         !matches!(

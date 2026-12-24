@@ -50,6 +50,41 @@ The recovery folder (originals, recovered copy, receipt) is never deleted by
 EmuWiz. Recovery never adds or upgrades saved evidence: whatever the cut-off
 write had not committed is simply absent, and a DAT re-check lists it again.
 
+### Undo, and what its receipt is for
+
+"Undo repair" puts the preserved pair back. Before that, the library as it was
+after the repair is set aside in `before-undo-<time>-<pid>/`. An undo that was
+cut off is finished with "Finish undoing"; until then EmuWiz does not open the
+library.
+
+Every rename and move remembers the library file it was recorded in. Undo puts
+another file in its place, and so do a restore and the rollback of a restore.
+Their finished receipts (`receipt.json` in the recovery folder,
+`library.sqlite3.restore-*.json` beside the library) are how EmuWiz knows that
+it put that file there itself, and so may still undo older renames. Keep them:
+without them those renames can no longer be undone. The same is true after a
+library file was replaced by hand.
+
+### Put the repaired library back by hand
+
+Only for this case: "Finish undoing" stops because a file of the safety copy
+is missing or has changed. The library as it was after the repair is still in
+the recovery folder.
+
+1. Close every EmuWiz window, and make a copy of the whole recovery folder
+   somewhere else.
+2. Beside `library.sqlite3`, move `library.sqlite3` and, if it is there,
+   `library.sqlite3-journal` into a new folder. Move both: a journal that stays
+   behind would be applied to the wrong file.
+3. Copy `library.sqlite3` from the `before-undo-<time>-<pid>/` folder (the
+   newest, if there are several) to where the library was. If that is missing,
+   the one in `recovered/` is the same library as the repair left it.
+4. Start EmuWiz, or press Try again. Keep the moved files and the recovery
+   folder until everything is as you expect.
+
+Afterwards EmuWiz cannot undo renames and moves recorded before this: the
+library file was not put there by EmuWiz.
+
 Anything prepare cannot establish is refused with the reason, and the manual
 sequence below still applies.
 

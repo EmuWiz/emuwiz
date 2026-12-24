@@ -755,11 +755,12 @@ fn run_first_time(
         include_remote,
         confirmed_remote,
     } = options;
+    let configured = catalogues.configured();
     let mut first = plan_first_matching_in(
         database,
-        &catalogues.configured(),
+        &configured,
         &|platform| catalogues.for_platform(platform),
-        &|source_id| catalogues.resolve(source_id),
+        &|source_id| catalogues.resolve_in(&configured, source_id),
         FirstMatchScope {
             platform,
             game,
@@ -852,10 +853,11 @@ fn execute(
         limits.max_games_per_set = games;
     }
     let started = std::time::Instant::now();
+    let configured = catalogues.configured();
     let report = run_reaudit(
         database,
         plan,
-        &|source_id| catalogues.resolve(source_id),
+        &|source_id| catalogues.resolve_in(&configured, source_id),
         &trusted,
         &STOP,
         limits,

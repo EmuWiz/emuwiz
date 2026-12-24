@@ -162,9 +162,70 @@ impl Default for EnvironmentSnapshot {
     }
 }
 
-/// Gather all filesystem/process probes used by the v2 onboarding and Doctor.
-/// This is called only from the existing GUI-v2 background worker.
+/// What the Setup page says about the library database. Read on the
+/// backend's queue, so never beside a load, upgrade or restore the queue
+/// runs; repair and recovery have workers of their own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DatabaseFacts {
+    pub schema: Option<i64>,
+    pub error: Option<String>,
+    pub upgrade_required: bool,
+}
+
+impl DatabaseFacts {
+    pub(super) fn read() -> Self {
+        let data_path = archivefs_core::default_database_path().ok();
+        let present = data_path.as_deref().is_some_and(path_present);
+        let (schema, error) = if present {
+            // The schema number only: no full check of every page, which
+            // took seconds on a large library and would hold the queue.
+            let health = data_path
+                .as_deref()
+                .map(archivefs_core::check_database_health);
+            let schema = health.as_ref().and_then(|health| health.schema_version);
+            let error = health.as_ref().and_then(|health| {
+                ((!health.database_opens || health.error.is_some()) && schema.is_none())
+                    .then(|| "The library database could not be opened safely.".to_string())
+            });
+            (schema, error)
+        } else {
+            (None, None)
+        };
+        // An index-only upgrade is asked about above the page; the library
+        // opens without it.
+        let upgrade_required = schema
+            .is_some_and(|schema| schema < archivefs_core::latest_schema_version())
+            && data_path
+                .as_deref()
+                .and_then(archivefs_core::pending_index_only_upgrade)
+                .is_none();
+        Self {
+            schema,
+            error,
+            upgrade_required,
+        }
+    }
+}
+
+impl EnvironmentSnapshot {
+    pub(super) fn set_database(&mut self, facts: DatabaseFacts) {
+        self.database_schema = facts.schema;
+        self.database_error = facts.error;
+        self.database_upgrade_required = facts.upgrade_required;
+    }
+}
+
+/// Gather all filesystem/process probes used by the v2 onboarding and Doctor,
+/// except the library database (see [`DatabaseFacts`]). Runs on its own
+/// thread beside the GUI-v2 background queue.
 pub(super) fn gather() -> EnvironmentSnapshot {
+    let began = std::time::Instant::now();
+    let step = |name: &str| {
+        log::debug!(
+            "Setup check: {name} done at {} ms",
+            began.elapsed().as_millis()
+        );
+    };
     let config_path = archivefs_core::default_config_path().ok();
     let data_path = archivefs_core::default_database_path().ok();
     let config_present = config_path.as_deref().is_some_and(path_present);
@@ -180,6 +241,7 @@ pub(super) fn gather() -> EnvironmentSnapshot {
             .and_then(|path| path.parent())
             .map(PathBuf::from)
     });
+    step("diagnostics");
     let active_data_root = data_path
         .as_ref()
         .and_then(|path| path.parent().map(PathBuf::from));
@@ -202,6 +264,7 @@ pub(super) fn gather() -> EnvironmentSnapshot {
             Err(error) => (0, 0, Vec::new(), Some(error.to_string())),
         };
 
+    step("sources");
     crate::dat_catalogue_picker::check_unchecked_catalogues_at_startup();
     let dat_setup = crate::dat_catalogue_picker::load_inventory_snapshot()
         .ok()
@@ -215,19 +278,14 @@ pub(super) fn gather() -> EnvironmentSnapshot {
     let identification_data_count = dat_setup.as_ref().map_or(0, |status| status.configured);
     let identification_data_ready = dat_setup.as_ref().is_some_and(|status| status.ready > 0);
 
+    step("catalogues");
     let (lifecycle, lifecycle_chosen_notes, lifecycle_checked_choices) = lifecycle_projections();
+    step("emulator installations");
     let retroarch_cores = installed_retroarch_cores();
-    let (database_schema, database_error) = if database_present {
-        let report = data_path.as_deref().map(archivefs_core::diagnose_database);
-        let schema = report.as_ref().and_then(|report| report.schema_version);
-        let error = report.as_ref().and_then(|report| {
-            (!report.diagnostics.is_empty() && schema.is_none())
-                .then(|| "The library database could not be opened safely.".to_string())
-        });
-        (schema, error)
-    } else {
-        (None, None)
-    };
+    step("RetroArch cores");
+    // The library database itself is looked at by `DatabaseFacts::read`, on
+    // the queue after loading: never while a load, upgrade, repair or
+    // restore has it open.
     let required_schema = archivefs_core::latest_schema_version();
 
     let (legacy_config_present, legacy_data_present, both_roots_conflict) = legacy_roots();
@@ -243,13 +301,7 @@ pub(super) fn gather() -> EnvironmentSnapshot {
             .then(|| report.mount_root.clone())
             .flatten()
     });
-    // An index-only upgrade is asked about above the page; the library opens
-    // without it.
-    let database_upgrade_required = database_schema.is_some_and(|schema| schema < required_schema)
-        && data_path
-            .as_deref()
-            .and_then(archivefs_core::pending_index_only_upgrade)
-            .is_none();
+    let (database_schema, database_error, database_upgrade_required) = (None, None, false);
     EnvironmentSnapshot {
         config_path,
         data_path,

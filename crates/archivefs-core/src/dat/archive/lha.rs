@@ -28,9 +28,9 @@ use sha2::{Digest, Sha256};
 use crate::identity_source::hashing::Crc32;
 use crate::safe_read::{TrustedRoots, open_bounded_read};
 
-use super::external_process::{ProcessError, ProcessLimits, run_supervised};
+use super::external_process::{ProcessError, ProcessLimits, run_supervised, run_supervised_until};
 use super::lha_header::{Crc16, LhaEntryKind, LhaRawEntry, scan_headers};
-use super::limits::ArchiveLimits;
+use super::limits::{ArchiveLimits, with_commas};
 use super::{
     ArchiveMemberEvidence, ArchiveMemberHashes, ArchiveMemberSource, ArchiveMemberStatus,
     ArchivePassCompletion, ArchivePassOutcome, ArchivePassStopReason, ArchiveRunBudget,
@@ -121,8 +121,9 @@ impl LhaProvider {
         }
         let listing = list_members(&self.executable, self.process_limits, &file, timeout)?;
         if listing.len() > limits.max_members {
-            return Err(LhaError::RefusedLimits {
-                reason: "member count",
+            return Err(LhaError::TooManyMembers {
+                found: listing.len(),
+                allowed: limits.max_members,
             });
         }
         // The raw headers are authoritative for member type; 7-Zip supplies
@@ -167,23 +168,6 @@ struct LhaMember {
     /// The header's CRC-16 of the decoded bytes; the streamed payload must
     /// reproduce it.
     crc16: u16,
-}
-
-/// What a streamed member must reproduce: its declared size and the CRC-16
-/// from its raw header.
-#[derive(Debug, Clone, Copy)]
-struct MemberCheck {
-    declared_size: u64,
-    crc16: u16,
-}
-
-impl MemberCheck {
-    fn of(member: &LhaMember) -> Self {
-        Self {
-            declared_size: member.logical_size,
-            crc16: member.crc16,
-        }
-    }
 }
 
 /// One 7-Zip `-slt` member block.  Its `Folder`, `Size`, `Packed Size`,
@@ -237,7 +221,10 @@ impl ArchiveMemberSource for LhaArchiveSource {
         cancel: &AtomicBool,
         run_budget: &mut ArchiveRunBudget,
     ) -> ArchivePassOutcome {
+        // First what each member's header already decides, then one read of all
+        // that remain.
         let mut members = Vec::with_capacity(self.members.len());
+        let mut to_read = Vec::new();
         let mut archive_logical = 0_u64;
         let mut completion = ArchivePassCompletion::Complete;
         for (index, member) in self.members.iter().enumerate() {
@@ -344,36 +331,37 @@ impl ArchiveMemberSource for LhaArchiveSource {
                 break;
             }
             archive_logical = next;
-            match hash_member(
-                &self.executable,
-                self.process_limits,
-                &self.file,
-                &member.path,
-                MemberCheck::of(member),
-                self.timeout,
-                cancel,
-            ) {
-                Ok(hashes) => {
-                    members.push(evidence(ArchiveMemberStatus::HashComplete, Some(hashes)))
-                }
+            to_read.push(index);
+            // Replaced below, or cut off when the read is cancelled before it.
+            members.push(evidence(
+                ArchiveMemberStatus::NotVerified { reason: "not read" },
+                None,
+            ));
+        }
+        self.read_many::<StreamingHasher>(&to_read, cancel, &mut |index, read| {
+            let (status, hashes) = match read {
+                Ok(hashes) => (ArchiveMemberStatus::HashComplete, Some(hashes)),
                 Err(LhaError::Cancelled) => {
                     completion = ArchivePassCompletion::Incomplete {
                         reason: ArchivePassStopReason::Cancelled,
                     };
-                    break;
+                    members.truncate(index);
+                    return false;
                 }
-                Err(LhaError::RefusedLimits { reason }) => members.push(evidence(
-                    ArchiveMemberStatus::RefusedLimits { reason },
-                    None,
-                )),
-                Err(error) => members.push(evidence(
+                Err(LhaError::RefusedLimits { reason }) => {
+                    (ArchiveMemberStatus::RefusedLimits { reason }, None)
+                }
+                Err(error) => (
                     ArchiveMemberStatus::Corrupt {
                         detail: error.to_string(),
                     },
                     None,
-                )),
-            }
-        }
+                ),
+            };
+            members[index].status = status;
+            members[index].hashes = hashes;
+            true
+        });
         if !self.outer_identity_unchanged() {
             completion = ArchivePassCompletion::Incomplete {
                 reason: ArchivePassStopReason::OuterFileChanged,
@@ -386,6 +374,9 @@ impl ArchiveMemberSource for LhaArchiveSource {
         }
     }
 }
+
+/// One member's bytes, or why they could not be read.
+pub type MemberBytes = Result<Vec<u8>, LhaError>;
 
 /// One archive member's name and declared logical size - enough for a
 /// caller (e.g. WHDLoad archive-member inspection) to decide which member(s)
@@ -436,10 +427,59 @@ impl LhaArchiveSource {
         max_bytes: u64,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>, LhaError> {
-        let member = self
+        let index = self.readable(path, max_bytes)?;
+        self.read_one::<Vec<u8>>(&self.members[index], cancel)
+    }
+
+    /// [`read_member`](Self::read_member) for many members with as few passes
+    /// over the archive as possible. `each` gets the path and what reading it
+    /// gave: first every path that may not be read, before anything is, then
+    /// the others in archive order. An error from `each` ends it.
+    pub fn read_members<E>(
+        &self,
+        paths: &[&str],
+        max_bytes: u64,
+        cancel: &AtomicBool,
+        each: &mut dyn FnMut(&str, MemberBytes) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let by_path: BTreeMap<&str, usize> = self
             .members
             .iter()
-            .find(|member| member.path == path)
+            .enumerate()
+            .map(|(index, member)| (member.path.as_str(), index))
+            .collect();
+        let mut wanted = BTreeSet::new();
+        for path in paths {
+            match self.readable_at(by_path.get(path).copied(), path, max_bytes) {
+                Ok(index) => {
+                    wanted.insert(index);
+                }
+                Err(refused) => each(path, Err(refused))?,
+            }
+        }
+        let wanted: Vec<usize> = wanted.into_iter().collect();
+        let mut result = Ok(());
+        self.read_many::<Vec<u8>>(&wanted, cancel, &mut |index, read| {
+            result = each(&self.members[index].path, read);
+            result.is_ok()
+        });
+        result
+    }
+
+    /// The member called `path`, when it may be read.
+    fn readable(&self, path: &str, max_bytes: u64) -> Result<usize, LhaError> {
+        let index = self.members.iter().position(|member| member.path == path);
+        self.readable_at(index, path, max_bytes)
+    }
+
+    fn readable_at(
+        &self,
+        index: Option<usize>,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<usize, LhaError> {
+        let (index, member) = index
+            .map(|index| (index, &self.members[index]))
             .ok_or_else(|| LhaError::Unsupported {
                 detail: format!("no such archive member: {path}"),
             })?;
@@ -465,15 +505,7 @@ impl LhaArchiveSource {
                 reason: "member size",
             });
         }
-        read_member_bytes(
-            &self.executable,
-            self.process_limits,
-            &self.file,
-            &member.path,
-            MemberCheck::of(member),
-            self.timeout,
-            cancel,
-        )
+        Ok(index)
     }
 }
 
@@ -484,6 +516,7 @@ pub enum LhaError {
     Corrupt { detail: String },
     Unsupported { detail: String },
     RefusedLimits { reason: &'static str },
+    TooManyMembers { found: usize, allowed: usize },
     Cancelled,
     Timeout,
     ProcessOutputLimit { limit: u64 },
@@ -494,7 +527,52 @@ pub enum LhaError {
 
 impl std::fmt::Display for LhaError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{self:?}")
+        // These reach the screen, so they are sentences, never the Rust form.
+        match self {
+            Self::BackendNotFound => {
+                formatter.write_str("no 7-Zip that can open LHA packages was found")
+            }
+            Self::Open { detail } => write!(formatter, "the package could not be opened: {detail}"),
+            Self::Corrupt { detail } => write!(formatter, "the package looks damaged: {detail}"),
+            Self::Unsupported { detail } => {
+                write!(
+                    formatter,
+                    "EmuWiz cannot open this kind of package: {detail}"
+                )
+            }
+            Self::RefusedLimits { reason } => write!(
+                formatter,
+                "the package is larger or more complex than EmuWiz opens safely ({reason})"
+            ),
+            Self::TooManyMembers { found, allowed } => write!(
+                formatter,
+                "the package holds {} files and folders, and the most EmuWiz can open is {}",
+                with_commas(*found),
+                with_commas(*allowed)
+            ),
+            Self::Cancelled => formatter.write_str("opening the package was stopped"),
+            Self::Timeout => formatter.write_str("opening the package took too long"),
+            Self::ProcessOutputLimit { .. } => {
+                formatter.write_str("the package's file list is longer than EmuWiz reads safely")
+            }
+            Self::BackendFailure { status, detail } => match status {
+                Some(code) => write!(
+                    formatter,
+                    "7-Zip could not read the package (exit code {code}): {detail}"
+                ),
+                None => write!(formatter, "7-Zip could not read the package: {detail}"),
+            },
+            Self::Listing { detail } => {
+                write!(
+                    formatter,
+                    "the package's file list could not be read: {detail}"
+                )
+            }
+            Self::SizeMismatch { declared, received } => write!(
+                formatter,
+                "a file in the package has {received} bytes instead of {declared}"
+            ),
+        }
     }
 }
 
@@ -682,137 +760,224 @@ fn check_header_crc(computed: Crc16, expected: u16) -> Result<(), LhaError> {
     Ok(())
 }
 
-fn hash_member(
-    executable: &Path,
-    limits: ProcessLimits,
-    file: &File,
-    path: &str,
-    expected: MemberCheck,
-    timeout: Duration,
-    cancel: &AtomicBool,
-) -> Result<ArchiveMemberHashes, LhaError> {
-    let MemberCheck {
-        declared_size,
-        crc16: expected_crc16,
-    } = expected;
-    let fd = file.as_raw_fd();
-    let mut command = Command::new(executable);
-    command.args(extract_args(fd, path));
-    let mut hasher = StreamingHasher::new();
-    let mut header_crc = Crc16::default();
-    let mut received = 0_u64;
-    let outcome = run_supervised(
-        command,
-        limits,
-        timeout,
-        declared_size,
-        |chunk| {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("cancelled".to_string());
-            }
-            received = received
-                .checked_add(chunk.len() as u64)
-                .ok_or_else(|| "member byte count overflow".to_string())?;
-            if received > declared_size {
-                return Err("member output exceeds declared size".to_string());
-            }
-            hasher.update(chunk);
-            header_crc.update(chunk);
-            Ok(())
-        },
-        Some(pin_fd_pre_exec(fd)),
-    );
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(ProcessError::Sink { detail }) if detail == "cancelled" => {
-            return Err(LhaError::Cancelled);
-        }
-        Err(error) => return Err(process_error(error)),
-    };
-    if !outcome.status.success() {
-        return Err(LhaError::BackendFailure {
-            status: outcome.status.code(),
-            detail: String::from_utf8_lossy(&outcome.stderr).into_owned(),
-        });
-    }
-    if received != declared_size {
-        return Err(LhaError::SizeMismatch {
-            declared: declared_size,
-            received,
-        });
-    }
-    check_header_crc(header_crc, expected_crc16)?;
-    Ok(hasher.finish())
+/// What becomes of a member's bytes as they arrive.
+trait Collect {
+    type Done;
+    fn begin(size: u64) -> Self;
+    fn add(&mut self, bytes: &[u8]);
+    fn done(self) -> Self::Done;
 }
 
-/// Bounded stdout-streaming extraction of one member's exact bytes into
-/// memory, mirroring [`hash_member`] above but collecting a buffer instead
-/// of a running hash. `declared_size` is trusted only as an upper bound
-/// enforced twice: once as the supervisor's own `max_stdout` ceiling, and
-/// again per-chunk against the running `received` total, exactly as
-/// `hash_member` does - a member cannot make this read more than its own
-/// declared size, whatever the backend actually emits.
-fn read_member_bytes(
-    executable: &Path,
-    limits: ProcessLimits,
-    file: &File,
-    path: &str,
-    expected: MemberCheck,
-    timeout: Duration,
-    cancel: &AtomicBool,
-) -> Result<Vec<u8>, LhaError> {
-    let MemberCheck {
-        declared_size,
-        crc16: expected_crc16,
-    } = expected;
-    let fd = file.as_raw_fd();
-    let mut command = Command::new(executable);
-    command.args(extract_args(fd, path));
-    let mut buffer = Vec::with_capacity(declared_size as usize);
-    let mut header_crc = Crc16::default();
-    let mut received = 0_u64;
-    let outcome = run_supervised(
-        command,
-        limits,
-        timeout,
-        declared_size,
-        |chunk| {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("cancelled".to_string());
+impl Collect for StreamingHasher {
+    type Done = ArchiveMemberHashes;
+    fn begin(_: u64) -> Self {
+        Self::new()
+    }
+    fn add(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
+    fn done(self) -> ArchiveMemberHashes {
+        self.finish()
+    }
+}
+
+impl Collect for Vec<u8> {
+    type Done = Self;
+    fn begin(size: u64) -> Self {
+        Self::with_capacity(size as usize)
+    }
+    fn add(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+    fn done(self) -> Self {
+        self
+    }
+}
+
+/// Members read by one 7-Zip start: at most this many, with at most this many
+/// decoded bytes and bytes of names (they are its arguments).
+const BATCH_MEMBERS: usize = 4096;
+const BATCH_BYTES: u64 = 64 * 1024 * 1024;
+const BATCH_NAME_BYTES: usize = 128 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// 7-Zip starts that decode members, on this thread.
+    static DECODING_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl LhaArchiveSource {
+    /// Streams `members` (in archive order) out of one 7-Zip start. 7-Zip puts
+    /// their bytes one after another; the raw headers say where each ends.
+    ///
+    /// `Ok` only when 7-Zip succeeded, every member had exactly its declared
+    /// size and reproduced the CRC-16 of its own header, and nothing followed.
+    /// Otherwise none of it counts. Memory use is the caller's to bound.
+    fn stream<C: Collect>(
+        &self,
+        members: &[&LhaMember],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<C::Done>, LhaError> {
+        let declared = members
+            .iter()
+            .try_fold(0_u64, |sum, member| sum.checked_add(member.logical_size))
+            .ok_or(LhaError::RefusedLimits {
+                reason: "member size",
+            })?;
+        #[cfg(test)]
+        DECODING_STARTS.with(|starts| starts.set(starts.get() + 1));
+        let fd = self.file.as_raw_fd();
+        let mut command = Command::new(&self.executable);
+        command.args(extract_args(fd, members.iter().map(|m| m.path.as_str())));
+        let mut done: Vec<C::Done> = Vec::with_capacity(members.len());
+        let mut waiting = members.iter();
+        let mut current = waiting.next().map(|member| Incoming::<C>::of(member));
+        let mut received = 0_u64;
+        let mut refused = None;
+        // Hands on every member that is complete, also those without bytes.
+        let mut settle = |current: &mut Option<Incoming<C>>| -> Result<(), LhaError> {
+            while let Some(full) = current.take_if(|incoming| incoming.missing == 0) {
+                check_header_crc(full.crc, full.expected_crc)?;
+                done.push(full.collected.done());
+                *current = waiting.next().map(|member| Incoming::of(member));
             }
-            received = received
-                .checked_add(chunk.len() as u64)
-                .ok_or_else(|| "member byte count overflow".to_string())?;
-            if received > declared_size {
-                return Err("member output exceeds declared size".to_string());
-            }
-            buffer.extend_from_slice(chunk);
-            header_crc.update(chunk);
             Ok(())
-        },
-        Some(pin_fd_pre_exec(fd)),
-    );
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(ProcessError::Sink { detail }) if detail == "cancelled" => {
-            return Err(LhaError::Cancelled);
+        };
+        let outcome = run_supervised_until(
+            &|| cancel.load(Ordering::Relaxed),
+            command,
+            self.process_limits,
+            // A little longer for many members, never as long as one by one.
+            self.timeout
+                .saturating_mul(members.len().clamp(1, 6) as u32),
+            declared,
+            |mut chunk| {
+                received = received
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| "member byte count overflow".to_string())?;
+                while !chunk.is_empty() {
+                    if let Err(error) = settle(&mut current) {
+                        let detail = error.to_string();
+                        refused = Some(error);
+                        return Err(detail);
+                    }
+                    let Some(incoming) = current.as_mut() else {
+                        return Err("member output exceeds declared size".to_string());
+                    };
+                    let take = incoming.missing.min(chunk.len() as u64);
+                    let (now, rest) = chunk.split_at(take as usize);
+                    incoming.collected.add(now);
+                    incoming.crc.update(now);
+                    incoming.missing -= take;
+                    chunk = rest;
+                }
+                Ok(())
+            },
+            Some(pin_fd_pre_exec(fd)),
+        );
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => return Err(refused.unwrap_or_else(|| process_error(error))),
+        };
+        if !outcome.status.success() {
+            return Err(LhaError::BackendFailure {
+                status: outcome.status.code(),
+                detail: String::from_utf8_lossy(&outcome.stderr).into_owned(),
+            });
         }
-        Err(error) => return Err(process_error(error)),
-    };
-    if !outcome.status.success() {
-        return Err(LhaError::BackendFailure {
-            status: outcome.status.code(),
-            detail: String::from_utf8_lossy(&outcome.stderr).into_owned(),
-        });
+        if received != declared {
+            return Err(LhaError::SizeMismatch { declared, received });
+        }
+        settle(&mut current)?;
+        Ok(done)
     }
-    if received != declared_size {
-        return Err(LhaError::SizeMismatch {
-            declared: declared_size,
-            received,
-        });
+
+    /// Reads the members at `wanted` (indexes in archive order) with as few
+    /// 7-Zip starts as possible and tells `each` about every one, in order;
+    /// `false` ends it. Members of a batch that did not pass as a whole are
+    /// read one by one, so each gets exactly the answer it would get alone.
+    fn read_many<C: Collect>(
+        &self,
+        wanted: &[usize],
+        cancel: &AtomicBool,
+        each: &mut dyn FnMut(usize, Result<C::Done, LhaError>) -> bool,
+    ) {
+        let mut rest = wanted;
+        while !rest.is_empty() {
+            let (mut bytes, mut names) = (0_u64, 0_usize);
+            let fits = rest
+                .iter()
+                .take(BATCH_MEMBERS)
+                .take_while(|index| {
+                    let member = &self.members[**index];
+                    bytes = bytes.saturating_add(member.logical_size);
+                    names += member.path.len() + 1;
+                    bytes <= BATCH_BYTES && names <= BATCH_NAME_BYTES
+                })
+                .count();
+            let (batch, later) = rest.split_at(fits.max(1));
+            rest = later;
+            if cancel.load(Ordering::Relaxed) {
+                each(batch[0], Err(LhaError::Cancelled));
+                return;
+            }
+            if batch.len() > 1 {
+                let members: Vec<&LhaMember> = batch.iter().map(|i| &self.members[*i]).collect();
+                match self.stream::<C>(&members, cancel) {
+                    Ok(done) => {
+                        for (index, done) in batch.iter().zip(done) {
+                            if !each(*index, Ok(done)) {
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                    Err(LhaError::Cancelled) => {
+                        each(batch[0], Err(LhaError::Cancelled));
+                        return;
+                    }
+                    Err(_) => {}
+                }
+            }
+            for index in batch {
+                if !each(*index, self.read_one::<C>(&self.members[*index], cancel)) {
+                    return;
+                }
+            }
+        }
     }
-    check_header_crc(header_crc, expected_crc16)?;
-    Ok(buffer)
+
+    fn read_one<C: Collect>(
+        &self,
+        member: &LhaMember,
+        cancel: &AtomicBool,
+    ) -> Result<C::Done, LhaError> {
+        self.stream::<C>(&[member], cancel)?
+            .pop()
+            .ok_or(LhaError::SizeMismatch {
+                declared: member.logical_size,
+                received: 0,
+            })
+    }
+}
+
+/// A member whose bytes are arriving.
+struct Incoming<C> {
+    collected: C,
+    crc: Crc16,
+    expected_crc: u16,
+    missing: u64,
+}
+
+impl<C: Collect> Incoming<C> {
+    fn of(member: &LhaMember) -> Self {
+        Self {
+            collected: C::begin(member.logical_size),
+            crc: Crc16::default(),
+            expected_crc: member.crc16,
+            missing: member.logical_size,
+        }
+    }
 }
 
 fn run_listing(
@@ -862,13 +1027,13 @@ fn list_args(bare: bool, fd: RawFd) -> Vec<OsString> {
     args
 }
 
-fn extract_args(fd: RawFd, path: &str) -> Vec<OsString> {
+fn extract_args<'a>(fd: RawFd, paths: impl IntoIterator<Item = &'a str>) -> Vec<OsString> {
     let mut args = Vec::new();
     for flag in ["x", "-so", "-p-", "-y", "-bd", "-bb0", "-spd", "-ssc", "--"] {
         args.push(flag.into());
     }
     args.push(proc_self_fd(fd));
-    args.push(path.into());
+    args.extend(paths.into_iter().map(OsString::from));
     args
 }
 
@@ -924,6 +1089,7 @@ fn process_error(error: ProcessError) -> LhaError {
     match error {
         ProcessError::Io { detail } => LhaError::Open { detail },
         ProcessError::Timeout => LhaError::Timeout,
+        ProcessError::Cancelled => LhaError::Cancelled,
         ProcessError::OutputLimitExceeded { limit } => LhaError::ProcessOutputLimit { limit },
         ProcessError::InvalidLimits => LhaError::Open {
             detail: "invalid process limits".to_string(),
@@ -1062,6 +1228,42 @@ mod tests {
     }
 
     #[test]
+    fn no_failure_shows_its_rust_form_to_a_person() {
+        let detail = || "why".to_string();
+        for error in [
+            LhaError::BackendNotFound,
+            LhaError::Open { detail: detail() },
+            LhaError::Corrupt { detail: detail() },
+            LhaError::Unsupported { detail: detail() },
+            LhaError::RefusedLimits {
+                reason: "member size",
+            },
+            LhaError::TooManyMembers {
+                found: 4_097,
+                allowed: 4_096,
+            },
+            LhaError::Cancelled,
+            LhaError::Timeout,
+            LhaError::ProcessOutputLimit { limit: 1 },
+            LhaError::BackendFailure {
+                status: Some(2),
+                detail: detail(),
+            },
+            LhaError::Listing { detail: detail() },
+            LhaError::SizeMismatch {
+                declared: 2,
+                received: 1,
+            },
+        ] {
+            let shown = error.to_string();
+            assert!(!shown.contains(['{', '}']), "{shown}");
+            let variant = format!("{error:?}");
+            let variant = variant.split(' ').next().unwrap();
+            assert!(!shown.contains(variant), "{shown}");
+        }
+    }
+
+    #[test]
     fn lha_listing_parser_requires_the_expected_member_facts() {
         let members = parse_members_for_test(
             "Path = Game/Game.Slave\nFolder = -\nSize = 12\nPacked Size = 7\nMethod = -lh5-\n",
@@ -1093,7 +1295,7 @@ mod tests {
 
     #[test]
     fn extraction_uses_the_pinned_fd_and_never_an_output_directory() {
-        let args = extract_args(7, "Game/Game.Slave")
+        let args = extract_args(7, ["Game/Game.Slave"])
             .into_iter()
             .map(|arg| arg.into_string().unwrap())
             .collect::<Vec<_>>();
@@ -1104,12 +1306,10 @@ mod tests {
 
     #[test]
     fn optional_backend_hashes_a_real_lha_member_without_extracting_to_disk() {
-        let Ok(provider) = LhaProvider::discover(Duration::from_secs(10)) else {
-            // LHA remains correctly unavailable on systems where the user
-            // has not installed a capable 7-Zip. The parser tests above
-            // remain deterministic there.
-            return;
-        };
+        // LHA remains correctly unavailable on systems where the user has not
+        // installed a capable 7-Zip. The parser tests above remain
+        // deterministic there.
+        let Some(provider) = provider() else { return };
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("game.lha");
         std::fs::write(&path, stored_lha("Game/Game.Slave", b"fixture slave bytes")).unwrap();
@@ -1148,8 +1348,20 @@ mod tests {
 
     const ROM: &[u8] = b"synthetic rom-like payload \x00\x01\x02\xfe\xff";
 
+    /// The installed 7-Zip. Without one the tests of real `.lha` files cannot
+    /// run: said aloud on a person's computer, a failure on a build machine.
     fn provider() -> Option<LhaProvider> {
-        LhaProvider::discover(Duration::from_secs(10)).ok()
+        match LhaProvider::discover(Duration::from_secs(10)) {
+            Ok(provider) => Some(provider),
+            Err(error) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "a build machine needs a 7-Zip that reads .lha files: {error}"
+                );
+                eprintln!("SKIPPED, NOT TESTED: no 7-Zip here reads .lha files ({error})");
+                None
+            }
+        }
     }
 
     fn open_bytes(
@@ -1414,6 +1626,241 @@ mod tests {
         let mut expected = StreamingHasher::new();
         expected.update(&payload);
         assert_eq!(outcome.members[0].hashes.as_ref(), Some(&expected.finish()));
+    }
+
+    // ---- one pass for many members ----
+
+    type NamedBytes = Vec<(String, Vec<u8>)>;
+
+    /// Every file in the archive with its own content, a few of them empty,
+    /// and with things between them that are never read.
+    fn package(files: usize) -> (NamedBytes, Vec<Entry>) {
+        let mut contents = Vec::new();
+        let mut entries = Vec::new();
+        for n in 0..files {
+            let name = format!("Game/file{n:04}.dat");
+            let bytes: Vec<u8> = (0..(n * 37) % 5000).map(|i| (i * 7 + n) as u8).collect();
+            entries.push(Entry::unix(&name, &bytes, 0o100644).level(2));
+            if n % 50 == 7 {
+                let link = format!("Game/link{n}|file0001.dat");
+                entries.push(Entry::unix(&link, b"file0001.dat", 0o120777).level(2));
+                entries.push(Entry::unix(&format!("Game/{n}.zip"), ROM, 0o100644).level(2));
+            }
+            contents.push((name, bytes));
+        }
+        (contents, entries)
+    }
+
+    fn starts(run: impl FnOnce()) -> usize {
+        let before = DECODING_STARTS.with(std::cell::Cell::get);
+        run();
+        DECODING_STARTS.with(std::cell::Cell::get) - before
+    }
+
+    #[test]
+    fn a_package_of_many_files_is_read_with_one_start_and_exact_hashes() {
+        let Some(provider) = provider() else { return };
+        let (contents, entries) = package(300);
+        let (_dir, source) = open_bytes(&provider, &archive(&entries));
+        let mut source = source.unwrap();
+        let mut outcome = None;
+        assert_eq!(starts(|| outcome = Some(verify(&mut source))), 1);
+        let outcome = outcome.unwrap();
+        assert!(outcome.is_complete());
+        assert_eq!(outcome.members.len(), entries.len());
+        for (name, bytes) in &contents {
+            let member = outcome
+                .members
+                .iter()
+                .find(|member| member.member_name_display == *name)
+                .unwrap();
+            if bytes.is_empty() {
+                assert_eq!(member.status, ArchiveMemberStatus::EmptyFile, "{name}");
+                continue;
+            }
+            let mut expected = StreamingHasher::new();
+            expected.update(bytes);
+            assert_eq!(member.status, ArchiveMemberStatus::HashComplete, "{name}");
+            assert_eq!(member.hashes.as_ref(), Some(&expected.finish()), "{name}");
+        }
+        for member in &outcome.members {
+            let read = contents
+                .iter()
+                .any(|(name, bytes)| *name == member.member_name_display && !bytes.is_empty());
+            assert_eq!(
+                member.hashes.is_some(),
+                read,
+                "{}",
+                member.member_name_display
+            );
+        }
+    }
+
+    #[test]
+    fn one_damaged_file_spoils_no_other_answer() {
+        let Some(provider) = provider() else { return };
+        let (_, mut entries) = package(40);
+        entries[21].declared_crc = Some(0x1234);
+        let (_dir, source) = open_bytes(&provider, &archive(&entries));
+        let mut source = source.unwrap();
+        let alone: Vec<bool> = (0..source.members.len())
+            .map(|index| {
+                let member = &source.members[index];
+                let cancel = AtomicBool::new(false);
+                source.read_one::<StreamingHasher>(member, &cancel).is_ok()
+            })
+            .collect();
+        assert!(!alone[21]);
+        let outcome = verify(&mut source);
+        assert!(outcome.is_complete());
+        for (index, member) in outcome.members.iter().enumerate() {
+            match &member.status {
+                ArchiveMemberStatus::HashComplete => assert!(alone[index], "{index}"),
+                ArchiveMemberStatus::Corrupt { .. } => assert_eq!(index, 21),
+                _ => assert!(member.hashes.is_none()),
+            }
+        }
+        assert!(outcome.members[20].is_hash_complete() && outcome.members[22].is_hash_complete());
+    }
+
+    #[test]
+    fn many_members_are_handed_over_in_archive_order_with_their_own_bytes() {
+        let Some(provider) = provider() else { return };
+        let (contents, entries) = package(120);
+        let (_dir, source) = open_bytes(&provider, &archive(&entries));
+        let source = source.unwrap();
+        // Asked for backwards, empty ones included.
+        let paths: Vec<&str> = contents
+            .iter()
+            .rev()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let cancel = AtomicBool::new(false);
+        let mut got = Vec::new();
+        let count = starts(|| {
+            source
+                .read_members(&paths, 1 << 20, &cancel, &mut |path, bytes| {
+                    got.push((path.to_string(), bytes?));
+                    Ok::<(), LhaError>(())
+                })
+                .unwrap();
+        });
+        assert_eq!(count, 1);
+        assert_eq!(got, contents);
+        // A refused path is told before anything is read.
+        let refused = starts(|| {
+            let result = source.read_members(
+                &["Game/file0002.dat", "Game/link7|file0001.dat"],
+                1 << 20,
+                &cancel,
+                &mut |_, bytes| bytes.map(drop),
+            );
+            assert!(matches!(result, Err(LhaError::Unsupported { .. })));
+        });
+        assert_eq!(refused, 0);
+    }
+
+    #[test]
+    fn a_cancelled_read_keeps_nothing_it_did_not_finish() {
+        let Some(provider) = provider() else { return };
+        let (_, entries) = package(60);
+        let (_dir, source) = open_bytes(&provider, &archive(&entries));
+        let mut source = source.unwrap();
+        let outcome =
+            source.verify_all(&AtomicBool::new(true), &mut ArchiveRunBudget::new(1 << 30));
+        assert!(!outcome.is_complete());
+        assert!(outcome.members.iter().all(|member| member.hashes.is_none()));
+    }
+
+    /// 7-Zip has handed over half of the files and then says nothing more.
+    #[test]
+    fn a_read_stopped_halfway_ends_at_once_and_keeps_nothing() {
+        let Some(provider) = provider() else { return };
+        let (contents, entries) = package(60);
+        let (dir, source) = open_bytes(&provider, &archive(&entries));
+        let mut source = source.unwrap();
+        let program = dir.path().join("half-7z");
+        let (half, said) = (dir.path().join("half"), dir.path().join("said"));
+        let first: Vec<u8> = contents[..30]
+            .iter()
+            .flat_map(|(_, bytes)| bytes.clone())
+            .collect();
+        std::fs::write(&half, &first).unwrap();
+        let script = format!(
+            "#!/bin/sh\ncat '{}'\ntouch '{}'\nexec sleep 60\n",
+            half.display(),
+            said.display()
+        );
+        std::fs::write(dir.path().join("source"), script).unwrap();
+        // Written by another process: a program this one has open for writing
+        // when another test starts one cannot be run ("Text file busy").
+        let installed = Command::new("install")
+            .args(["-m", "755"])
+            .arg(dir.path().join("source"))
+            .arg(&program)
+            .status()
+            .unwrap();
+        assert!(installed.success());
+        source.executable = program;
+        source.timeout = Duration::from_secs(60);
+        let cancel = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let outcome = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !said.exists() && started.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            source.verify_all(&cancel, &mut ArchiveRunBudget::new(1 << 30))
+        });
+        assert!(said.exists(), "it was stopped halfway, not before");
+        assert!(
+            started.elapsed() < Duration::from_secs(45),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            outcome.completion,
+            ArchivePassCompletion::Incomplete {
+                reason: ArchivePassStopReason::Cancelled
+            }
+        );
+        assert!(outcome.members.iter().all(|member| member.hashes.is_none()));
+    }
+
+    #[test]
+    fn files_on_both_sides_of_a_batch_boundary_get_their_own_hashes() {
+        let Some(provider) = provider() else { return };
+        // Long names fill a batch first: an archive with more files than one
+        // batch may hold is refused before anything is read.
+        let files = 1000;
+        let contents: Vec<(String, Vec<u8>)> = (0..files)
+            .map(|n| {
+                let name = format!("{n:05}{}", "x".repeat(155));
+                (name, format!("content of {n}").into_bytes())
+            })
+            .collect();
+        let names: usize = contents.iter().map(|(name, _)| name.len() + 1).sum();
+        assert!(names > BATCH_NAME_BYTES && names < 2 * BATCH_NAME_BYTES);
+        let entries: Vec<Entry> = contents
+            .iter()
+            .map(|(name, bytes)| Entry::unix(name, bytes, 0o100644).level(2))
+            .collect();
+        let (_dir, source) = open_bytes(&provider, &archive(&entries));
+        let mut source = source.unwrap();
+        let mut outcome = None;
+        assert_eq!(starts(|| outcome = Some(verify(&mut source))), 2);
+        let outcome = outcome.unwrap();
+        assert!(outcome.is_complete());
+        assert_eq!(outcome.members.len(), files);
+        for (member, (name, bytes)) in outcome.members.iter().zip(&contents) {
+            let mut expected = StreamingHasher::new();
+            expected.update(bytes);
+            assert_eq!(member.member_name_display, *name);
+            assert_eq!(member.hashes.as_ref(), Some(&expected.finish()), "{name}");
+        }
     }
 
     // ---- backend disagreement: any conflict refuses, never "best effort" ----

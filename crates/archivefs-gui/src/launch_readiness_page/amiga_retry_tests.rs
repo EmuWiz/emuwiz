@@ -128,6 +128,12 @@ fn game_details_repeat_dispatch_reenters_preflight_after_exit_and_failure() {
             state.failure_detail().is_some(),
             "fresh blocked input must refuse"
         );
+        // Words, not the error as the program writes it.
+        let why = state.failure_detail().unwrap();
+        assert!(why.starts_with("WHDLoad launch blocked"), "{why}");
+        let output = render(&mut state);
+        assert!(contains(&output, "WHDLoad launch blocked"));
+        assert!(!contains(&output, "AmigaWHDLoadLaunchError"));
     }
 }
 
@@ -175,5 +181,62 @@ fn a_package_replaced_after_readiness_is_refused_at_play() {
                 panic!("no answer");
             });
         }
+    }
+}
+
+/// Blue's card says before Play that the saves are lost, only where they are:
+/// for a WHDLoad game in FS-UAE, not in Amiberry and not for a disk game.
+#[test]
+fn the_play_card_says_that_the_saves_of_this_start_are_lost() {
+    use crate::gui_v2::launch_readiness_summary::{
+        ReadinessAction, ReadinessFreshness, compact, project,
+        tests::{candidate, plan},
+    };
+    use archivefs_core::launch::{CandidatePreference, FirmwareReadiness};
+    for (emulator, whdload, lost) in [
+        (AmigaEmulatorKind::FsUae, true, true),
+        (AmigaEmulatorKind::Amiberry, true, false),
+        (AmigaEmulatorKind::FsUae, false, false),
+    ] {
+        let adapter_id = match emulator {
+            AmigaEmulatorKind::Amiberry => "amiberry",
+            AmigaEmulatorKind::FsUae => "fsuae",
+        };
+        let mut only = candidate(
+            LaunchReadiness::Ready,
+            FirmwareReadiness::Verified,
+            vec![],
+            vec![],
+            CandidatePreference::SoleEligible,
+            Some("/disposable/game"),
+        );
+        only.target = LaunchTarget::Standalone {
+            adapter_id,
+            profile_id: "synthetic".into(),
+            profile_path: None,
+        };
+        let mut whdload_request = request();
+        whdload_request.profile.emulator = emulator;
+        let mut input = plan(vec![only]);
+        let LaunchReadinessInput::Plan { amiga_whdload, .. } = &mut input else {
+            unreachable!()
+        };
+        *amiga_whdload = Some(AmigaWHDLoadLaunchContext {
+            requests: whdload
+                .then(|| (adapter_id.into(), "synthetic".into(), whdload_request))
+                .into_iter()
+                .collect(),
+            adf: vec![],
+            ipf_zip: vec![],
+            #[cfg(target_os = "linux")]
+            amiberry_adf: vec![],
+        });
+        let summary = project(&input, ReadinessFreshness::Current);
+        assert_eq!(summary.primary_action, Some(ReadinessAction::Play));
+        let said = |text: &String| text == WHDLOAD_SAVES_NOT_KEPT;
+        assert_eq!(summary.warnings.iter().any(said), lost, "{adapter_id}");
+        let small = compact(&summary, false);
+        assert_eq!(said(&small.reason), lost, "{adapter_id}: {}", small.reason);
+        assert!(small.play_enabled);
     }
 }

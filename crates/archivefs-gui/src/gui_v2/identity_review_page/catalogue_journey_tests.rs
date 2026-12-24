@@ -23,7 +23,7 @@ fn verification_navigation_preserves_canonical_platform_and_never_mutates_identi
 }
 
 #[test]
-fn installed_data_guidance_requires_explicit_preview_and_confirmation() {
+fn guidance_says_what_a_check_does_and_what_is_missing() {
     let game = crate::gui_v2::tests::archive(1, "Fixture", Some("Amiga"));
     let library = Library::new(vec![game]);
     let context = IdentityContext::default();
@@ -31,19 +31,14 @@ fn installed_data_guidance_requires_explicit_preview_and_confirmation() {
     review.state = ReviewState::NotCompared;
     let before = review.clone();
     let guidance = verification_guidance(&review);
-    for text in [
-        "No completed content check",
-        "preview first",
-        "until you confirm",
-        "Not checked",
-    ] {
+    for text in ["No completed content check", "only this game's file"] {
         assert!(guidance.contains(text));
     }
     assert_eq!(review, before);
     review.state = ReviewState::NoData {
         reference_source_exists: true,
     };
-    assert!(verification_guidance(&review).contains("installation alone does not check"));
+    assert!(verification_guidance(&review).contains("There is none for this system yet"));
     review.state = ReviewState::NoMatch(NoMatchReason::NoUsableEvidence);
     let guidance = verification_guidance(&review);
     assert!(guidance.contains("unsupported or unavailable"));

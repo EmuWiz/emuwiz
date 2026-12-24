@@ -12,13 +12,12 @@ use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
-use archivefs_core::emulator_inventory::InventoryEmulator;
 use archivefs_core::emulator_profile_resolver::desktop::default_desktop_directories;
 use archivefs_core::emulator_profile_resolver::{
-    CandidateAssessment, CandidateIdentity, ConfigurationWarning, DuckStationAdapter,
-    EmulatorSelectionMode, ForcedRefusal, PreferenceBypassReason, PreferenceState, ProfileLayout,
-    RankFactor, ResolutionOutcome, ResolutionWarning, SelectionModeKind, SelectionReason, Standing,
-    UnusableReason, load_selection_from, resolve_emulator_profile,
+    CandidateAssessment, CandidateIdentity, ConfigurationWarning, EmulatorSelectionMode,
+    ForcedRefusal, PreferenceBypassReason, PreferenceState, ProfileLayout, RankFactor,
+    ResolutionOutcome, ResolutionWarning, SelectionModeKind, SelectionReason, Standing,
+    UnusableReason,
 };
 use archivefs_core::patch_manager::DuckStationProfileDiscoveryRoots;
 
@@ -70,6 +69,9 @@ pub(crate) struct DuckStationResolutionView {
     /// Set when the remembered policy could not be read; the outcome is then
     /// the AUTO answer and the page says so instead of pretending otherwise.
     pub(crate) selection_note: Option<String>,
+    /// The remembered choice exists but cannot be read: Launch starts no
+    /// copy (an automatic pick could replace the one the player chose).
+    pub(crate) choice_unreadable: bool,
     pub(crate) outcome: ResolutionOutcome,
 }
 
@@ -77,27 +79,20 @@ pub(crate) struct DuckStationResolutionView {
 pub(crate) fn compute_duckstation_resolution(
     inputs: &DuckStationResolutionInputs,
 ) -> DuckStationResolutionView {
-    let (mode, selection_note) = match &inputs.selection_path {
-        None => (
-            EmulatorSelectionMode::Auto,
-            Some("The settings folder is unavailable, so no remembered choice was read.".into()),
-        ),
-        Some(path) => match load_selection_from(path, InventoryEmulator::DuckStation) {
-            Ok(mode) => (mode, None),
-            Err(error) => (
-                EmulatorSelectionMode::Auto,
-                Some(format!(
-                    "The remembered choice could not be read ({error}); showing the automatic answer. Nothing was changed."
-                )),
-            ),
+    // The one reading Play and the pages share (core's
+    // `play_installation::duckstation::resolve_for_play`).
+    let resolution = archivefs_core::launch::play_installation::duckstation::resolve_for_play(
+        &archivefs_core::launch::play_installation::duckstation::DuckStationPlayInputs {
+            roots: inputs.roots.clone(),
+            desktop_directories: inputs.desktop_directories.clone(),
+            selection_path: inputs.selection_path.clone(),
         },
-    };
-    let adapter = DuckStationAdapter::new(inputs.roots.clone(), inputs.desktop_directories.clone());
-    let outcome = resolve_emulator_profile(&adapter, &mode);
+    );
     DuckStationResolutionView {
-        mode,
-        selection_note,
-        outcome,
+        mode: resolution.mode,
+        selection_note: resolution.note,
+        choice_unreadable: resolution.choice_unreadable,
+        outcome: resolution.outcome,
     }
 }
 
@@ -203,6 +198,12 @@ pub(crate) struct DuckStationLaunchSelection {
 }
 
 pub(crate) fn launch_authority(view: &DuckStationResolutionView) -> DuckStationLaunchAuthority {
+    if view.choice_unreadable {
+        return DuckStationLaunchAuthority::Refused {
+            reason: archivefs_core::launch::play_installation::duckstation::CHOICE_UNREADABLE
+                .into(),
+        };
+    }
     let presentation = present_resolution(view);
     match &view.outcome {
         ResolutionOutcome::Resolved(resolution) => DuckStationLaunchAuthority::Authorised {
@@ -248,56 +249,29 @@ pub(crate) fn select_for_launch_from_view(
     view: &DuckStationResolutionView,
 ) -> DuckStationLaunchSelection {
     let mut authority = launch_authority(view);
-    let mut roots = inputs.roots.clone();
-    if let DuckStationLaunchAuthority::Authorised {
-        profile_root,
-        layout,
-        ..
-    } = &authority
-    {
-        // The resolver has already proven this exact pair. Make the legacy
-        // discovery materialise that profile (it may live outside the
-        // locations legacy discovery would search on its own) so that the
-        // launch binding and the preflight, which re-run discovery with these
-        // same roots, describe the same pair.
-        let list = if *layout == ProfileLayout::Portable {
-            &mut roots.portable_configuration_roots
-        } else {
-            &mut roots.explicit_configuration_roots
-        };
-        if !list.contains(profile_root) {
-            list.push(profile_root.clone());
-        }
-    }
-    if let DuckStationLaunchAuthority::Authorised { executable, .. } = &authority
-        && roots.explicit_executables.contains(executable)
-    {
-        // Legacy discovery attaches every explicit executable to the default
-        // profile and then calls the result ambiguous. The resolver has
-        // already chosen between them, so offer only its executable (the
-        // preflight re-runs discovery with these same roots) and do not let
-        // PATH add another.
-        roots.explicit_executables = vec![executable.clone()];
-        roots.path_override = Some(Vec::new());
-        // Nor the folder of EmuWiz's own AppImage (`$APPIMAGE` of this
-        // process): it is where EmuWiz was started from, not where the
-        // chosen DuckStation is, and could add a second program.
-        roots.appimage_directory = None;
-    }
-    let mut discovery = archivefs_core::patch_manager::discover_duckstation_profiles(&roots);
+    // The one narrowing Play and every page use (core's
+    // `play_installation::duckstation::narrow_for_play`), so a page asking
+    // which DuckStation Play starts cannot get a different answer.
+    let authorised = match &authority {
+        DuckStationLaunchAuthority::Authorised {
+            executable,
+            profile_root,
+            layout,
+            ..
+        } => Some((executable.as_path(), profile_root.as_path(), *layout)),
+        DuckStationLaunchAuthority::Refused { .. } => None,
+    };
+    let (roots, discovery) =
+        archivefs_core::launch::play_installation::duckstation::narrow_for_play(
+            &inputs.roots,
+            authorised,
+        );
     match &authority {
         DuckStationLaunchAuthority::Authorised {
             executable,
             profile_root,
             ..
         } => {
-            discovery.profiles.retain(|profile| {
-                profile.configuration_path == *profile_root
-                    && archivefs_core::patch_manager::resolve_duckstation_native_launch_binding(
-                        profile, &roots,
-                    )
-                    .is_ok_and(|binding| binding.executable == *executable)
-            });
             if discovery.profiles.is_empty() {
                 authority = DuckStationLaunchAuthority::Refused {
                     reason: format!(
@@ -308,7 +282,8 @@ pub(crate) fn select_for_launch_from_view(
                 };
             }
         }
-        DuckStationLaunchAuthority::Refused { .. } => discovery.profiles.clear(),
+        // Nothing authorised: the narrowing left no profile.
+        DuckStationLaunchAuthority::Refused { .. } => {}
     }
     DuckStationLaunchSelection {
         roots,
@@ -705,6 +680,19 @@ pub(crate) fn present_resolution_for(
                 "Restore that exact installation and configuration, or clear the forced choice to let EmuWiz choose automatically.".into(),
             );
         }
+    }
+    // Play starts no copy while the remembered choice cannot be read: the
+    // page says the same and names no copy, so the two never contradict.
+    if view.choice_unreadable {
+        presentation.health = ResolutionHealth::Unavailable;
+        presentation.headline =
+            archivefs_core::launch::play_installation::duckstation::CHOICE_UNREADABLE.into();
+        presentation.executable = None;
+        presentation.profile_directory = None;
+        presentation.layout = None;
+        presentation.next_steps = vec![format!(
+            "Choose which {name} to use with \"Use this installation\" in Emulator Setup. The unreadable choice is kept, not deleted."
+        )];
     }
     presentation
 }

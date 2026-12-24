@@ -243,12 +243,13 @@ pub(crate) fn not_read_again(path: &Path) -> UnhashedFile {
 
 /// The digest under which an answer from one catalogue is remembered. Raw
 /// disks are compared with DIM images now, so an answer about an X68000 game
-/// from before that is not the one the same catalogue gives today.
+/// from before that is not the one the same catalogue gives today; nor is one
+/// from before libretro's list could verify any (2).
 pub(crate) fn answer_digest(platform: &str, catalogue_sha256: &str) -> String {
     if !is_x68000(Some(platform)) {
         return catalogue_sha256.to_string();
     }
-    sha2::Sha256::digest(format!("raw disks as DIM\n{catalogue_sha256}"))
+    sha2::Sha256::digest(format!("raw disks as DIM 2\n{catalogue_sha256}"))
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -363,16 +364,91 @@ fn missing_files(
     })
 }
 
+/// The files of a TOSEC list that EmuWiz downloaded from libretro, each of
+/// which is all its entry lists. There the entries' own names leave out what
+/// tells disks and dumps apart (`Game (Disk 1)`, for several of them), while
+/// the files keep TOSEC's names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownloadedDisks(BTreeSet<String>);
+
+#[cfg(test)]
+thread_local! {
+    /// Where a test keeps its downloaded catalogues.
+    pub(crate) static TEST_MANAGED_ROOT: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn managed_root() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = TEST_MANAGED_ROOT.with_borrow(Clone::clone) {
+        return Some(root);
+    }
+    super::updates::managed_dat_root().ok()
+}
+
+impl DownloadedDisks {
+    /// The disks of the list at `path`, when EmuWiz's own record says that it
+    /// downloaded exactly these bytes.
+    pub(crate) fn recorded(path: &Path, sha256: &str) -> Option<Self> {
+        let store = managed_root()?.join("custom");
+        let recorded = super::libretro_source::tosec_download(path, &store)?;
+        (recorded == sha256).then(|| Self::read(path)).flatten()
+    }
+
+    /// Reads the entries as they are written: that one lists a single disk of
+    /// a game is what is counted here.
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        let limits = super::limits::DatLimits::default();
+        let list = super::parsers::clrmamepro::parse_clrmamepro(path, limits).ok()?;
+        Some(Self::of(&list.dat.games))
+    }
+
+    /// A file whose name counts the disks stands for the one it says; any
+    /// other only when its name leaves no doubt that it is the whole game.
+    fn of(games: &[super::model::DatGameEntry]) -> Self {
+        let mut marked = games.to_vec();
+        super::entry_parts::mark(&mut marked);
+        let whole = super::entry_parts::whole_by_name(games);
+        let counted = |name: &str| {
+            let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+            disk_of(stem).is_some_and(|(game, _)| game.of > 1)
+        };
+        let mut times: BTreeMap<&str, usize> = BTreeMap::new();
+        for rom in games.iter().flat_map(|game| &game.roms) {
+            *times.entry(&rom.name).or_default() += 1;
+        }
+        let alone = games
+            .iter()
+            .enumerate()
+            .filter_map(|(at, game)| match &game.roms[..] {
+                [rom]
+                    if !game.unsupported_structure
+                        && game.disks.is_empty()
+                        && game.parts.is_empty()
+                        && times[rom.name.as_str()] == 1
+                        && (counted(&rom.name)
+                            || (whole[at] && !marked[at].unsupported_structure)) =>
+                {
+                    Some(rom.name.clone())
+                }
+                _ => None,
+            });
+        Self(alone.collect())
+    }
+}
+
 /// What an archive with X68000 disks is according to a TOSEC catalogue, and
 /// the member that stands for it. TOSEC lists every disk as an entry of its
 /// own, so the disks are counted here. `None`: nothing can be said, or the
-/// archive holds several whole games.
+/// archive holds several whole games. No verdict: every file matches exactly,
+/// but nothing confirms that this is the whole game.
 pub(crate) fn judge_archive<'a>(
     outcome: &DatAuditOutcome,
     archive: &'a DatArchiveAudit,
-) -> Option<(&'a DatArchiveMemberAudit, AuditVerdict)> {
+) -> Option<(&'a DatArchiveMemberAudit, Option<AuditVerdict>)> {
     if !is_x68000(outcome.platform.as_deref())
-        || outcome.catalogue_ecosystem != Some(DatEcosystem::Tosec)
+        || (outcome.catalogue_ecosystem != Some(DatEcosystem::Tosec)
+            && outcome.downloaded_disks.is_none())
         || archive.completion != ArchivePassCompletion::Complete
         || archive.outer_identity.is_none()
     {
@@ -394,17 +470,36 @@ pub(crate) fn judge_archive<'a>(
             (
                 ArchiveMemberStatus::HashComplete,
                 Some(
-                    verdict @ (AuditVerdict::Exact { game_name, .. }
-                    | AuditVerdict::Probable { game_name, .. }),
+                    verdict @ (AuditVerdict::Exact {
+                        game_name,
+                        rom_name,
+                        ..
+                    }
+                    | AuditVerdict::Probable {
+                        game_name,
+                        rom_name,
+                    }),
                 ),
             ) => {
-                let (game, number) = disk_of(game_name)?;
+                let entry = match &outcome.downloaded_disks {
+                    Some(_) => rom_name
+                        .rsplit_once('.')
+                        .map_or(rom_name.as_str(), |(stem, _)| stem),
+                    None => game_name.as_str(),
+                };
+                let (game, number) = disk_of(entry)?;
                 games.entry(game).or_default().insert(number);
                 if matches!(verdict, AuditVerdict::Probable { .. }) {
                     likely.push(name);
                 }
-                if let Some(missing) = missing_files(outcome, archive, game_name) {
-                    short.insert(game_name, missing);
+                let missing = match &outcome.downloaded_disks {
+                    Some(alone) => (!alone.0.contains(rom_name)).then(|| {
+                        "the catalogue entry could not be confirmed as a whole".to_string()
+                    }),
+                    None => missing_files(outcome, archive, game_name),
+                };
+                if let Some(missing) = missing {
+                    short.insert(entry, missing);
                 }
                 if first.is_none_or(|(known, _)| number < known) {
                     first = Some((number, member));
@@ -412,7 +507,7 @@ pub(crate) fn judge_archive<'a>(
             }
             (ArchiveMemberStatus::HashComplete, Some(AuditVerdict::Ambiguous { detail })) => {
                 let detail = format!("{name}: {detail}");
-                return Some((member, AuditVerdict::Ambiguous { detail }));
+                return Some((member, Some(AuditVerdict::Ambiguous { detail })));
             }
             (
                 ArchiveMemberStatus::HashComplete,
@@ -431,18 +526,41 @@ pub(crate) fn judge_archive<'a>(
         if games.len() > 1 {
             return None;
         }
+        // Several disks are the game, not its first disk.
+        let whole_game = games.keys().find(|game| game.of > 1);
+        let named = |game_name| whole_game.map_or(game_name, |game| game.title.clone());
         let verdict = match member.verdict.clone()? {
             AuditVerdict::Exact {
                 game_name,
                 rom_name,
-                ..
-            } if !likely.is_empty() => AuditVerdict::Probable {
+                algorithm,
+            } if likely.is_empty() => AuditVerdict::Exact {
+                game_name: named(game_name),
+                rom_name,
+                algorithm,
+            },
+            AuditVerdict::Exact {
                 game_name,
+                rom_name,
+                ..
+            }
+            | AuditVerdict::Probable {
+                game_name,
+                rom_name,
+            } => AuditVerdict::Probable {
+                game_name: named(game_name),
                 rom_name,
             },
             verdict => verdict,
         };
-        return Some((member, verdict));
+        return Some((member, Some(verdict)));
+    }
+    if outcome.downloaded_disks.is_some()
+        && unlisted.is_empty()
+        && likely.is_empty()
+        && games.iter().all(whole)
+    {
+        return Some((member, None));
     }
     let mut parts: Vec<String> = games
         .iter()
@@ -475,7 +593,7 @@ pub(crate) fn judge_archive<'a>(
         parts.push(format!("not in this catalogue: {}", unlisted.join(", ")));
     }
     let detail = format!("{PARTLY}{}.", parts.join("; "));
-    Some((member, AuditVerdict::Ambiguous { detail }))
+    Some((member, Some(AuditVerdict::Ambiguous { detail })))
 }
 
 #[cfg(test)]

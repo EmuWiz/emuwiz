@@ -16,7 +16,7 @@ Release readiness is judged against `r2-practical-safety-contract.md`.
 ## Ownership and baseline
 
 - Original implementation owner: Codex `/root`.
-- Worktree: `/home/davedap/emuwiz-r2-real-integration-20261015`.
+- Worktree: `/home/user/emuwiz-r2-real-integration-20261015`.
 - Branch: `integration/r2-real-recovery-20261015`.
 - Fetched `origin/main`: `ce8815d63c6d2797fdc480c9d1f7d840035ca6f1`.
 - Candidate starts at that exact main, with no merges of the donor branches.
@@ -33,7 +33,7 @@ Release readiness is judged against `r2-practical-safety-contract.md`.
   are preserved. No cleanup, push, merge, release, or production activation.
 
 Evidence lives in
-`/home/davedap/emuwiz-audit-ledger/2026-10-15-r2-real-integration/`.
+`/home/user/emuwiz-audit-ledger/2026-10-15-r2-real-integration/`.
 `OWNERSHIP.txt` records the claim. Initial current-main rename tests passed
 206/206. Existing unrelated compiler warnings remain; they are not repaired here.
 

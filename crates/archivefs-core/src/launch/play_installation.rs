@@ -147,6 +147,11 @@ pub fn installation_for_play(candidate: &LaunchCandidate) -> PlayInstallation {
             Ok(roots) => xemu(profile_id, &roots),
             Err(error) => gone("xemu", error),
         },
+        LaunchTarget::Standalone {
+            adapter_id: "duckstation",
+            profile_id,
+            ..
+        } => duckstation::for_candidate(profile_id),
         LaunchTarget::Standalone { adapter_id, .. } => PlayInstallation::NotYetShared {
             emulator: (*adapter_id).to_string(),
         },
@@ -254,6 +259,7 @@ fn answer_for_profile(emulator: &str, profile_id: &str) -> PlayInstallation {
             Ok(roots) => xemu(profile_id, &roots),
             Err(error) => gone("xemu", error),
         },
+        "duckstation" => duckstation::by_profile(profile_id),
         other => PlayInstallation::NotYetShared {
             emulator: other.to_string(),
         },
@@ -287,6 +293,7 @@ pub fn installations_of(emulator: &str) -> Vec<(String, PlayInstallation)> {
                     .collect()
             })
             .unwrap_or_default(),
+        "duckstation" => duckstation::profile_ids(),
         _ => Vec::new(),
     };
     let mut answers: Vec<(String, PlayInstallation)> = profile_ids
@@ -344,6 +351,10 @@ pub fn installation_play_uses(emulator: &str) -> PlayInstallation {
         "pcsx2" => match pcsx2_roots() {
             Ok(roots) => pcsx2_play_uses(&roots),
             Err(error) => gone("pcsx2", error),
+        },
+        "duckstation" => match duckstation::DuckStationPlayInputs::from_environment() {
+            Ok(inputs) => duckstation::duckstation_play_uses(&inputs),
+            Err(error) => gone("duckstation", error),
         },
         other => PlayInstallation::NotYetShared {
             emulator: other.to_string(),
@@ -672,6 +683,9 @@ pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayI
 
 #[path = "play_installation_retroarch.rs"]
 mod retroarch;
+
+#[path = "play_installation_duckstation.rs"]
+pub mod duckstation;
 
 #[cfg(test)]
 #[path = "play_installation_tests.rs"]

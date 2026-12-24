@@ -43,7 +43,9 @@ use sha2::{Digest, Sha256};
 
 use crate::dat::rename_apply::{NoClobberError, rename_noreplace};
 use crate::launch::process_spawn::PreparedProcessCommand;
-use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
+use crate::memory_card_inventory::restore_guard::{
+    CardLeaseAttempt, CardWriteLease, LeasePatience,
+};
 use crate::save_snapshots::tree_restore::safety::{
     DirectorySaveBinding, EmulatorQuiescence, QuiescenceProvider, ResolvedSaveGame,
 };
@@ -459,6 +461,15 @@ pub(super) fn move_aside_for(
     Ok(aside)
 }
 
+/// The reason and time in a name [`move_aside_for`] gives for `what`.
+fn set_aside_name(name: &str, what: &str) -> Option<(SetAsideReason, u64)> {
+    let rest = name.strip_prefix(what)?.strip_prefix('.')?;
+    let (reason, rest) = SetAsideReason::ALL
+        .into_iter()
+        .find_map(|reason| Some((reason, rest.strip_prefix(reason.word())?.strip_prefix('-')?)))?;
+    Some((reason, rest.split('-').next()?.parse().ok()?))
+}
+
 /// The folders in `folder` that [`move_aside_for`] made for `what`, newest
 /// first.
 pub(super) fn set_aside_in(folder: &Path, what: &str) -> Vec<SetAside> {
@@ -468,11 +479,7 @@ pub(super) fn set_aside_in(folder: &Path, what: &str) -> Vec<SetAside> {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            let rest = name.strip_prefix(what)?.strip_prefix('.')?;
-            let (reason, rest) = SetAsideReason::ALL.into_iter().find_map(|reason| {
-                Some((reason, rest.strip_prefix(reason.word())?.strip_prefix('-')?))
-            })?;
-            let unix_seconds = rest.split('-').next()?.parse().ok()?;
+            let (reason, unix_seconds) = set_aside_name(&name, what)?;
             let path = entry.path();
             if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
                 return None;
@@ -640,7 +647,7 @@ impl GameOverlay {
         }
         journal(
             &self.folder,
-            &format!("bringing back {}", earlier.display()),
+            &format!("{BRINGING_BACK}{}", earlier.display()),
         )?;
         let copy = self.folder.join(COPY_FOLDER);
         let has_copy = std::fs::symlink_metadata(&copy).is_ok();
@@ -718,7 +725,8 @@ impl GameOverlay {
     }
 }
 
-/// The bytes in the files under `folder` (names and sizes only).
+/// The bytes in the files under `folder` (names and sizes only). A folder that
+/// cannot be read counts for nothing, so there may be more.
 #[must_use]
 pub fn bytes_in(folder: &Path) -> u64 {
     let mut total = 0u64;
@@ -733,6 +741,99 @@ pub fn bytes_in(folder: &Path) -> u64 {
         }
     }
     total
+}
+
+/// How much is left of a removal that did not end, for a sentence: a folder
+/// that could not be removed often cannot be read either, so this is the
+/// least it can be. `None` when nothing could be counted.
+#[must_use]
+pub fn least_left(bytes: u64) -> Option<String> {
+    (bytes > 0).then(|| format!("at least {}", super::dosbox_folder_copy::size_words(bytes)))
+}
+
+/// See [`GameOverlay::interrupted_use_again`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedUseAgain {
+    /// The earlier changes the player chose; still among the earlier ones.
+    pub chosen: PathBuf,
+    /// What had been in use and was already moved aside.
+    pub moved_aside: Vec<PathBuf>,
+}
+
+/// How a journal line of "Use this one again" starts.
+const BRINGING_BACK: &str = "bringing back ";
+
+/// In the reason of a removal that stopped after deleting began. Every other
+/// refusal of a removal deleted nothing.
+pub const PARTLY_REMOVED: &str = "part of it may already be gone";
+
+/// Deletes a `.removing` folder: what is in its folders first, its own files
+/// last, so that a record in it still says what it was if this is cut off.
+pub(super) fn delete_removed(removing: &Path) -> Result<(), String> {
+    let partly = |error: std::io::Error| partly_removed(removing, &error);
+    for entry in std::fs::read_dir(removing).map_err(partly)? {
+        let entry = entry.map_err(partly)?;
+        if entry.file_type().map_err(partly)?.is_dir() {
+            std::fs::remove_dir_all(entry.path()).map_err(partly)?;
+        }
+    }
+    std::fs::remove_dir_all(removing).map_err(partly)
+}
+
+/// The folders called `.<name>.removing` in `folder`, where `removes` knows
+/// `<name>` as one EmuWiz removes there.
+pub(super) fn unfinished_removals_in(folder: &Path, removes: fn(&str) -> bool) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(removing_name)
+                .is_some_and(removes)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
+}
+
+/// Deletes what is left of exactly this one of [`unfinished_removals_in`],
+/// after writing it down. Returns `<name>` and the bytes freed.
+pub(super) fn finish_removal_in(
+    folder: &Path,
+    removing: &Path,
+    removes: fn(&str) -> bool,
+) -> Result<(String, u64), String> {
+    let name = unfinished_removals_in(folder, removes)
+        .iter()
+        .find(|found| *found == removing)
+        .and_then(|found| removing_name(found.file_name()?.to_str()?))
+        .ok_or("that unfinished removal is no longer there")?
+        .to_owned();
+    let bytes = bytes_in(removing);
+    journal(
+        folder,
+        &format!("removal finished by the player: {name} ({bytes} bytes were left)"),
+    )?;
+    delete_removed(removing)?;
+    Ok((name, bytes))
+}
+
+fn partly_removed(removing: &Path, error: &std::io::Error) -> String {
+    format!(
+        "{PARTLY_REMOVED} ({error}). What is left{} is in {}",
+        least_left(bytes_in(removing)).map_or_else(String::new, |least| format!(" ({least})")),
+        removing.display()
+    )
+}
+
+/// `<name>` of a folder called `.<name>.removing`.
+fn removing_name(name: &str) -> Option<&str> {
+    name.strip_prefix('.')?.strip_suffix(".removing")
 }
 
 /// The running-emulator protection the kept disks use, for a DOS game's
@@ -774,9 +875,10 @@ impl GameOverlay {
                 }
             }
         }
+        let patience = LeasePatience::whole_job();
         let mut leases = Vec::with_capacity(files.len());
         for file in &files {
-            match CardWriteLease::acquire(file, None) {
+            match CardWriteLease::acquire_within(file, None, &patience) {
                 CardLeaseAttempt::Held(lease) => leases.push(lease),
                 CardLeaseAttempt::Writers => return Some(IN_USE.into()),
                 CardLeaseAttempt::Changed | CardLeaseAttempt::Unavailable => {
@@ -862,11 +964,78 @@ impl GameOverlay {
         ) {
             return Err(put_back(&removing, folder, &error));
         }
-        std::fs::remove_dir_all(&removing)
-            .map_err(|error| format!("{} could not be deleted: {error}", removing.display()))?;
+        delete_removed(&removing)?;
         // The small note beside a moved-aside copy goes with it.
         let _ = std::fs::remove_file(aside_record(folder));
         Ok(bytes)
+    }
+
+    /// Removals the player confirmed that did not end (EmuWiz closed, or
+    /// something could not be deleted): `.<name>.removing` in this game's own
+    /// folder, and only where `<name>` is one [`Self::remove_folder`] is ever
+    /// given. Listed so the space is not lost out of sight; nothing is
+    /// deleted before the player asks for it.
+    #[must_use]
+    pub fn unfinished_removals(&self) -> Vec<PathBuf> {
+        unfinished_removals_in(&self.folder, Self::removes)
+    }
+
+    /// Whether [`Self::remove_folder`] is ever given something of this name.
+    fn removes(name: &str) -> bool {
+        name.starts_with(super::dosbox_folder_copy::PARTIAL_PREFIX)
+            || set_aside_name(name, "upper").is_some()
+            || set_aside_name(name, COPY_FOLDER).is_some()
+    }
+
+    /// Deletes what is left of exactly this one of
+    /// [`Self::unfinished_removals`], after the player confirmed it. Written
+    /// down first. Returns the bytes freed.
+    pub fn finish_removal(&self, removing: &Path) -> Result<u64, String> {
+        let (name, bytes) = finish_removal_in(&self.folder, removing, Self::removes)?;
+        let _ = std::fs::remove_file(aside_record(&self.folder.join(name)));
+        Ok(bytes)
+    }
+
+    /// A "Use this one again" that was stopped between moving the current
+    /// changes aside and putting the chosen ones in their place: nothing is
+    /// in use now, and both sets are still there. `None` when the game has
+    /// changes in use, or a Reset or a later "Use again" came after it.
+    #[must_use]
+    pub fn interrupted_use_again(&self) -> Option<InterruptedUseAgain> {
+        if self.has_changes() || std::fs::symlink_metadata(self.folder.join(COPY_FOLDER)).is_ok() {
+            return None;
+        }
+        let journal = std::fs::read(self.folder.join(JOURNAL_FILE)).ok()?;
+        let journal = String::from_utf8_lossy(&journal);
+        let (started, chosen) = journal.lines().rev().find_map(|line| {
+            let (time, what) = line.split_once(' ')?;
+            if let Some(chosen) = what.strip_prefix(BRINGING_BACK) {
+                return Some(Some((time.parse::<u64>().ok()?, chosen)));
+            }
+            (what.starts_with("brought back ") || what.starts_with("reset")).then_some(None)
+        })??;
+        // By name: the game's folder may have been brought over to another
+        // library path since.
+        let chosen = Path::new(chosen).file_name()?;
+        let earlier = self.earlier();
+        let chosen = earlier
+            .iter()
+            .find(|kept| kept.path.file_name() == Some(chosen))?
+            .path
+            .clone();
+        let moved_aside = earlier
+            .into_iter()
+            .filter(|kept| {
+                kept.reason == SetAsideReason::ReplacedByEarlier
+                    && kept.unix_seconds >= started
+                    && kept.path != chosen
+            })
+            .map(|kept| kept.path)
+            .collect();
+        Some(InterruptedUseAgain {
+            chosen,
+            moved_aside,
+        })
     }
 
     /// "Remove unfinished copy": the player's own, confirmed removal of one

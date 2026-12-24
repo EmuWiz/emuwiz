@@ -272,6 +272,46 @@ fn passes_of_one_run_plan_once_and_end_where_planning_every_time_ends() {
     assert!(plans.is_some());
 }
 
+/// The first pass after a count uses what the count planned: it looks up no
+/// system's catalogues again and ends exactly where a pass that plans ends. A
+/// plan made with other catalogues is not used.
+#[test]
+fn a_pass_after_a_count_does_not_plan_again() {
+    use crate::dat::collection_counts::collection_counts_since_change;
+    use std::sync::atomic::AtomicUsize;
+    let f = world();
+    f.sized();
+    let never = AtomicBool::new(false);
+    let registry = f.registry();
+    let inputs = inputs_for(&registry, &f);
+    let mut configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
+    let (note, outdated) = (f.dir.path().join("note"), f.dir.path().join("outdated"));
+    let looked_at = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    crate::dat::reaudit::show_progress_in(looked_at.clone());
+    let (_, planned) =
+        collection_counts_since_change(&f.db, inputs, &never, &note, &outdated).unwrap();
+    let planned = planned.expect("nothing changed during the count");
+    let games = 7;
+    assert!(
+        looked_at.load(Ordering::Relaxed) >= games,
+        "a count shows that it gets on, game by game"
+    );
+    let mut plans = AutoPassPlans::from_count(&f.db, &configured, planned.clone(), &never);
+    assert!(plans.as_ref().is_some_and(|plans| plans.games() > 0));
+
+    let lookups = AtomicUsize::new(0);
+    let report = pass_reusing(&f, limits(100, 2), &|| false, &mut plans, &lookups);
+    assert_eq!(lookups.load(Ordering::Relaxed), 0, "planned once");
+    let g = world();
+    let same = pass(&g, limits(100, 2));
+    assert_eq!(report.read(), same.read());
+    assert_eq!(rows(&f), rows(&g));
+
+    let one = configured.keys().next().unwrap().clone();
+    configured.remove(&one);
+    assert!(AutoPassPlans::from_count(&f.db, &configured, planned, &never).is_none());
+}
+
 #[test]
 fn a_closed_writer_gate_or_other_library_work_reads_and_writes_nothing() {
     let f = world();
@@ -1008,4 +1048,227 @@ fn a_pause_during_the_backup_leaves_no_partial_copy_and_resume_takes_a_whole_one
     let resumed = pass(&f, limits(100, 100));
     assert!(resumed.backup_taken.is_some());
     assert!(recorded_first_run_backup(&f.db).is_some());
+}
+
+// What a check of one game (the button on its page) that settles nothing means
+// for the background check.
+impl Fixture {
+    /// The Spectrum catalogue with one entry that states no checksum, so "no
+    /// entry fits" is no certain answer for a tape, and with `also` listed.
+    fn write_unsure_dat(&self, version: &str, also: Option<&[u8]>) {
+        self.write_games_dat(3, version);
+        let mut entries =
+            String::from("<game name=\"Unsure\"><rom name=\"Unsure.tap\" size=\"9\"/></game>");
+        if let Some(content) = also {
+            let sha1: String = Sha1::digest(content)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            entries.push_str(&format!(
+                "<game name=\"Also\"><rom name=\"Also.tap\" size=\"{}\" sha1=\"{sha1}\"/></game>",
+                content.len()
+            ));
+        }
+        let xml = std::fs::read_to_string(&self.dat).unwrap();
+        std::fs::write(
+            &self.dat,
+            xml.replace("</datafile>", &format!("{entries}</datafile>")),
+        )
+        .unwrap();
+    }
+
+    fn check_one(&self, id: i64, name: &str) -> VerificationTotals {
+        self.sized();
+        self.game_preview(id, name)
+            .unwrap()
+            .execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
+            .unwrap()
+    }
+
+    fn checked_without_result(&self, id: i64, name: &str) -> Option<bool> {
+        let database = Database::open_read_only(&self.db).unwrap();
+        crate::dat::reaudit::checked_without_result(&database, id, &self.root.join(name))
+            .unwrap()
+            .map(|last| last.settled)
+    }
+}
+
+#[test]
+fn a_one_game_check_that_settles_nothing_holds_only_for_this_file_and_catalogue() {
+    let unsure = || {
+        let f = world();
+        f.write_unsure_dat("v2", None);
+        let totals = f.check_one(11, "unknown.tap");
+        assert_eq!((totals.saved, totals.unchecked.len()), (0, 1), "{totals:?}");
+        assert_eq!(f.checked_without_result(11, "unknown.tap"), Some(true));
+        f
+    };
+    let f = unsure();
+    let same = pass(&f, limits(100, 2));
+    assert_eq!(same.settled_before, 1, "{same:#?}");
+    assert!(!rows(&f).contains_key(&11));
+
+    // The catalogue changed, and lists it now.
+    f.write_unsure_dat("v3", Some(b"in no catalogue"));
+    let changed = pass(&f, limits(100, 2));
+    assert_eq!(changed.settled_before, 0, "{changed:#?}");
+    assert!(rows(&f).contains_key(&11), "{changed:#?}");
+
+    // The file changed.
+    let g = unsure();
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    std::fs::write(g.root.join("unknown.tap"), body(1)).unwrap();
+    assert_eq!(g.checked_without_result(11, "unknown.tap"), None);
+    let changed = pass(&g, limits(100, 2));
+    assert_eq!(changed.settled_before, 0, "{changed:#?}");
+    assert!(rows(&g).contains_key(&11), "{changed:#?}");
+}
+
+#[test]
+fn a_one_game_check_with_one_catalogue_leaves_the_others_to_the_background_check() {
+    let f = world();
+    // An entry without a checksum in this one, so it cannot say "no" for sure.
+    f.registry();
+    let listed = std::fs::read_to_string(f.dir.path().join("gb-one.dat")).unwrap();
+    let unsure = f.dir.path().join("gb-one-unsure.dat");
+    std::fs::write(
+        &unsure,
+        listed.replace(
+            "</datafile>",
+            "<game name=\"Unsure\"><rom name=\"unsure.gb\" size=\"9\"/></game></datafile>",
+        ),
+    )
+    .unwrap();
+    let mut registry = DatSourceRegistry::default();
+    registry
+        .add(DatSourceEntry::new(
+            "gb-one".into(),
+            "gb-one".into(),
+            unsure,
+            DatSourceKind::File,
+        ))
+        .unwrap();
+    f.sized();
+    let totals = preview_game_verification(
+        resolve_catalogue(&CatalogueRef::local("gb-one"), inputs_for(&registry, &f)).unwrap(),
+        f.db.clone(),
+        "Game Boy".into(),
+        13,
+        f.root.join("game.gb"),
+    )
+    .unwrap()
+    .execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
+    .unwrap();
+    assert_eq!((totals.saved, totals.unchecked.len()), (0, 1), "{totals:?}");
+    let notes = f.notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        (notes[0].archive_id, &*notes[0].dat_source_id),
+        (13, "gb-one")
+    );
+
+    // Set by hand: the saved note gets the fingerprint of the installed
+    // "gb-one", as if the check had used that very file. Otherwise the pass
+    // could read the game again only because the catalogue looks changed.
+    let digest = sha256_of(&f.dir.path().join("gb-one.dat"));
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "UPDATE dat_recheck_attempts SET catalogue_sha256 = ?1",
+            [digest],
+        )
+        .unwrap();
+
+    let report = pass(&f, limits(100, 2));
+    assert_eq!(
+        (report.settled_before, report.retry_later),
+        (0, 0),
+        "{report:#?}"
+    );
+    // 10, 11 and 13 are read, the last against both of its catalogues.
+    let first = report.first_match.as_ref().unwrap();
+    assert_eq!(first.planned, 3, "{report:#?}");
+}
+
+#[test]
+fn a_cancelled_or_unreadable_one_game_check_is_no_answer_and_holds_nothing_back() {
+    let f = world();
+    f.sized();
+    let cancel = AtomicBool::new(false);
+    let cancelled =
+        f.game_preview(11, "unknown.tap")
+            .unwrap()
+            .execute(&TrustedRoots::none(), &cancel, &|_| {
+                cancel.store(true, Ordering::Relaxed)
+            });
+    assert!(cancelled.is_err(), "{cancelled:?}");
+    assert!(f.notes().is_empty());
+    assert_eq!(f.checked_without_result(11, "unknown.tap"), None);
+
+    // A ZIP whose content does not agree with its own checksum.
+    f.add(20, "broken.zip", Some(b"placeholder"), Some("ZX Spectrum"));
+    f.zip_stored("broken.zip", "game.tap", b"broken tape");
+    let path = f.root.join("broken.zip");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(11)
+        .position(|window| window == b"broken tape")
+        .unwrap();
+    bytes[at] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let totals = f.check_one(20, "broken.zip");
+    let answers = (totals.verified, totals.no_match, totals.ambiguous);
+    assert_eq!((answers, totals.errors), ((0, 0, 0), 1), "{totals:?}");
+    assert!(f.notes().is_empty(), "{:?}", f.notes());
+    assert_eq!(f.checked_without_result(20, "broken.zip"), None);
+
+    let report = pass(&f, limits(100, 2));
+    assert_eq!(
+        (report.settled_before, report.retry_later),
+        (0, 0),
+        "{report:#?}"
+    );
+}
+
+/// The drive goes away in the middle of the read but still answers for the
+/// file's size and date.
+#[test]
+fn a_zip_not_read_because_its_drive_went_away_is_never_settled() {
+    let f = world();
+    f.add(20, "broken.zip", Some(b"placeholder"), Some("ZX Spectrum"));
+    f.zip_stored("broken.zip", "game.tap", b"broken tape");
+    let path = f.root.join("broken.zip");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(11)
+        .position(|window| window == b"broken tape")
+        .unwrap();
+    bytes[at] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+
+    STORAGE_AWAY.with(|away| away.set(true));
+    let totals = f.check_one(20, "broken.zip");
+    STORAGE_AWAY.with(|away| away.set(false));
+    assert_eq!((totals.saved, totals.errors), (0, 1), "{totals:?}");
+    assert!(
+        totals.unchecked[0].reason.contains("stopped answering"),
+        "{totals:?}"
+    );
+    assert!(!rows(&f).contains_key(&20));
+    assert!(f.notes().is_empty(), "{:?}", f.notes());
+
+    // So the background check reads it. The drive is back and the ZIP itself
+    // is damaged: that is saved, and read again only when the file changes.
+    let first = pass(&f, limits(100, 2));
+    assert!(rows(&f).contains_key(&20), "{first:#?}");
+    let read_again = || {
+        let plan = f.plan();
+        let mut items = plan.groups.iter().flat_map(|group| &group.items);
+        items.any(|item| item.archive_id == 20)
+    };
+    assert!(!read_again());
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    std::fs::write(&path, body(1)).unwrap();
+    f.sized();
+    assert!(read_again());
 }

@@ -580,7 +580,7 @@ pub(crate) fn observation_text(path: &Path) -> Option<String> {
     .observation()
 }
 
-fn observe_file(path: &Path) -> (Option<u64>, Option<i64>, Option<u32>) {
+pub(super) fn observe_file(path: &Path) -> (Option<u64>, Option<i64>, Option<u32>) {
     let Ok(metadata) = std::fs::metadata(path) else {
         return (None, None, None);
     };

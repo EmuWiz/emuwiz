@@ -22,7 +22,7 @@ mutation should be part of the first slice.
 ## Scope and evidence
 
 The local inspection was performed against EmuWiz worktree
-`/home/davedap/emuwiz-main-release-fix` at commit
+`/home/user/emuwiz-main-release-fix` at commit
 `c11ddeceabd156c0ec7c16af8f67b16b243fa662`. The worktree contained unrelated
 dirty and untracked changes; none were altered by this audit. This document is
 research only.

@@ -118,7 +118,7 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
     match cause {
         Cause::InspectionIncomplete => (
             "Rescan to finish checking this game",
-            "The last scan could not finish reading this game's file, so what EmuWiz saved about it may be out of date. Nothing about the game or its file was changed.",
+            archivefs_core::launch::INSPECTION_INCOMPLETE_REASON,
             Some(ReadinessAction::CheckGamesFolder),
         ),
         Cause::ArcadeCheckDidNotFinish => (
@@ -435,6 +435,20 @@ const AMIBERRY_OWN_REASON: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+const WHDLOAD_HELPER_MISSING: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "An Amiga file this game needs is missing",
+    why: "WHDLoad games need a small Amiga program and an Amiga Kickstart that the emulator has to have. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::RecheckReadiness),
+};
+
+const WHDLOAD_PROGRAM_MISSING: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "The Amiga emulator's program is missing or not chosen",
+    why: "EmuWiz found the emulator's settings, but not one program it can start. In Emulator Setup, choose the program, or install the emulator. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
 const CHOSEN_COPY_GONE: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "The emulator copy you chose can't be found",
@@ -536,6 +550,8 @@ const AMIBERRY_REFUSES_FILE: Wording = Wording {
 fn own_refusal(blocker: &LaunchBlocker, adapter: Option<&str>) -> Option<(Wording, String)> {
     let wording = match blocker.kind {
         LaunchBlockerKind::MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
+        LaunchBlockerKind::WhdloadExecutableMissing => WHDLOAD_PROGRAM_MISSING,
+        LaunchBlockerKind::WhdloadHelperMissing => WHDLOAD_HELPER_MISSING,
         LaunchBlockerKind::AmiberryContentFormatUnsupported if adapter == Some("amiberry") => {
             AMIBERRY_REFUSES_FILE
         }
@@ -605,11 +621,13 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
             by_cause.push((cause, wording, vec![line]));
         }
     };
-    let refusal = candidate
-        .blockers
+    // Without a program, what else the emulator lacks can wait.
+    let mut blockers: Vec<&LaunchBlocker> = candidate.blockers.iter().collect();
+    blockers.sort_by_key(|blocker| blocker.kind != LaunchBlockerKind::WhdloadExecutableMissing);
+    let refusal = blockers
         .iter()
         .find_map(|blocker| own_refusal(blocker, adapter));
-    for blocker in &candidate.blockers {
+    for blocker in blockers {
         if let Some((refused, _)) = &refusal
             && blocker.kind == LaunchBlockerKind::ProfileIneligible
             && blocker.detail == PROFILE_NOT_ELIGIBLE

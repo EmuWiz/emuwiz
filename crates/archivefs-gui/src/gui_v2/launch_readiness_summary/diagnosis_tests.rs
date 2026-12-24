@@ -709,6 +709,88 @@ fn amiga_ipf_and_missing_settings_point_at_the_emulator_setup() {
     }
 }
 
+#[test]
+fn a_missing_amiga_helper_program_is_named_and_offers_check_again() {
+    let mut candidate = blocked(
+        &[
+            LaunchBlockerKind::WhdloadHelperMissing,
+            LaunchBlockerKind::WhdloadKickstartUnavailable,
+        ],
+        Some("/g/game.lha"),
+        FirmwareReadiness::NotRequired,
+    );
+    candidate.target = LaunchTarget::Standalone {
+        adapter_id: "amiberry",
+        profile_id: "default".into(),
+        profile_path: None,
+    };
+    candidate.blockers[0].detail =
+        "Amiberry does not have the Amiga helper program WHDLoad. Press Check again here.".into();
+    let summary = project(&plan(vec![candidate]), ReadinessFreshness::Current);
+    let finding = &summary.findings[0];
+    assert_eq!(finding.title, "An Amiga file this game needs is missing");
+    assert!(
+        finding
+            .missing
+            .as_deref()
+            .is_some_and(|said| said.contains("helper program WHDLoad"))
+    );
+    assert_eq!(
+        summary.primary_action,
+        Some(ReadinessAction::RecheckReadiness)
+    );
+}
+
+/// The page said only "The emulator setup is incomplete" of an Amiga emulator
+/// whose program was not found.
+#[test]
+fn a_missing_amiga_emulator_program_is_said_first_with_one_button() {
+    let mut candidate = blocked(
+        &[
+            LaunchBlockerKind::WhdloadHelperMissing,
+            LaunchBlockerKind::WhdloadExecutableMissing,
+        ],
+        Some("/g/game.lha"),
+        FirmwareReadiness::NotRequired,
+    );
+    candidate.target = LaunchTarget::Standalone {
+        adapter_id: "amiberry",
+        profile_id: "default".into(),
+        profile_path: None,
+    };
+    candidate.blockers[1].detail = "EmuWiz found no Amiberry program.".into();
+    let summary = project(&plan(vec![candidate]), ReadinessFreshness::Current);
+    assert_eq!(summary.findings.len(), 1);
+    let finding = &summary.findings[0];
+    assert_eq!(
+        finding.title,
+        "The Amiga emulator's program is missing or not chosen"
+    );
+    assert_eq!(
+        finding.missing.as_deref(),
+        Some("EmuWiz found no Amiberry program")
+    );
+    assert_eq!(finding.fixes().len(), 1);
+    assert_eq!(summary.primary_action, Some(ReadinessAction::SetUpEmulator));
+}
+
+#[test]
+fn helper_files_that_could_not_be_checked_are_never_called_ready() {
+    let mut candidate = blocked(&[], Some("/g/game.lha"), FirmwareReadiness::NotRequired);
+    candidate.readiness = LaunchReadiness::ReadyWithWarnings;
+    candidate
+        .warnings
+        .push(archivefs_core::launch::LaunchWarning::new(
+            archivefs_core::launch::LaunchWarningKind::WhdloadHelperNotChecked,
+            "Not checked: why",
+        ));
+    let summary = project(&plan(vec![candidate]), ReadinessFreshness::Current);
+    assert_eq!(summary.headline, "Not checked");
+    assert_eq!(summary_label(&summary), "Not checked");
+    assert_eq!(summary.explanation, "Not checked: why");
+    assert_eq!(summary.primary_action, Some(ReadinessAction::Play));
+}
+
 /// `WhdloadProfileMissing` also stands for a refused WHDLoad boot preparation,
 /// so it must not tell the person to save emulator settings.
 #[test]
