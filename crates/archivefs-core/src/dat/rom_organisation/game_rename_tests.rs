@@ -6597,6 +6597,91 @@ fn the_catch_up_keeps_the_mark_while_the_games_drive_is_away() {
     assert_eq!(pending_follow_count(&lib.journal()), 0);
 }
 
+/// Two renames wait for their lists, one game on a drive that does not
+/// answer: its journal is held back unread (never waited on), its mark stays
+/// with the sentence, and the other rename's list still follows and its mark
+/// goes, in the same pass, within seconds.
+#[test]
+fn a_silent_drive_holds_back_only_its_own_rename_in_the_catch_up() {
+    use super::playlist_follow::{
+        GAMES_AWAY, finish_follows, mark_follow_pending, pending_follow_count,
+    };
+    use crate::dat::rename_apply::journal::{
+        display_read::DisplayRead, drive_did_not_answer, list_journals,
+    };
+    crate::test_environment::isolate_test_data();
+    let mut lib = Lib::new("Near Game.nes", Some("nes"));
+    let far = add_game_in_folder(&mut lib, "far", "Far Game.nes");
+    add_game_in_folder(&mut lib, "far", "Far Other.nes");
+    let home = lib.temp.path().join("home");
+    let list = playlist(
+        &home.join(".config/retroarch/playlists"),
+        "Nintendo - NES.lpl",
+        &[&lib.game, &far],
+    );
+    let mut renamed = Vec::new();
+    for (game, name) in [(&lib.game, "Near New"), (&far, "Far New")] {
+        let preview = preview_game_rename(&lib.db, game, name, 1, &none()).unwrap();
+        let outcome =
+            apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+        mark_follow_pending(&lib.journal(), &outcome.transaction.transaction_id);
+        renamed.push(preview.destination);
+    }
+    let [near_new, far_new] = <[_; 2]>::try_from(renamed).unwrap();
+    assert_eq!(far_new.parent(), far.parent(), "renamed inside its folder");
+
+    // The far folder is a drive that does not answer: one look is held.
+    let mounted = far.parent().unwrap().canonicalize().unwrap();
+    let gate = gate_with_silent(&mounted.to_string_lossy());
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    assert_eq!(gate.ask(&mounted, move || held.recv().is_ok()), None);
+    let (release_read, held_read) = std::sync::mpsc::channel::<()>();
+    let read_gate = std::sync::Arc::try_unwrap(gate_with_silent(&mounted.to_string_lossy()))
+        .ok()
+        .unwrap();
+    assert_eq!(
+        read_gate.ask(&mounted, move || held_read.recv().is_ok()),
+        None
+    );
+    let started = std::time::Instant::now();
+    let said = {
+        let _read = DisplayRead::begin_with(read_gate);
+        let (_, unreadable) = list_journals(&lib.journal());
+        assert!(
+            unreadable
+                .iter()
+                .any(|problem| drive_did_not_answer(problem)),
+            "the far rename's journal is held back"
+        );
+        crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None))
+    };
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert!(
+        said.as_deref()
+            .is_some_and(|said| said.contains(GAMES_AWAY))
+    );
+    assert_eq!(
+        listed(&list),
+        [near_new.to_string_lossy(), far.to_string_lossy()],
+        "the near list entry followed; the far one is untouched"
+    );
+    // Only the far rename is still noted: its entry follows below, from
+    // that note alone.
+    assert_eq!(pending_follow_count(&lib.journal()), 1);
+    release.send(()).unwrap();
+    release_read.send(()).unwrap();
+
+    // The drive answers: the far list entry follows and its mark goes.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let plain = std::sync::Arc::new(crate::bounded_paths::PathGate::new());
+    crate::bounded_paths::with_gate(&plain, || finish_follows(Some(&home), &lib.journal(), None));
+    assert_eq!(
+        listed(&list),
+        [near_new.to_string_lossy(), far_new.to_string_lossy()]
+    );
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}
+
 #[test]
 fn a_mark_stays_while_a_journal_cannot_be_read() {
     use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};

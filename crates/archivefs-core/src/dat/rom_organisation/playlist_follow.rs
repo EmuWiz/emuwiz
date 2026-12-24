@@ -1116,7 +1116,15 @@ pub fn finish_follows(
     if ids.is_empty() {
         return None;
     }
-    let (journals, unreadable) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    // Read as for display: each folder a journal names is looked at through
+    // the storage gate, so a silent drive holds its rename back (its mark
+    // stays, below) instead of holding the whole catch-up until it answers
+    // (window 2026-12-24: Finish pending waited as long as the drive did).
+    let (journals, unreadable) = {
+        use crate::dat::rename_apply::journal::{display_read::DisplayRead, list_journals};
+        let _bounded = DisplayRead::begin();
+        list_journals(journal_dir)
+    };
     let before: Vec<usize> = ids
         .iter()
         .map(|id| events_of(journal_dir, id).len())
@@ -1127,7 +1135,9 @@ pub fn finish_follows(
     let staged = ids.len() > 1;
     // (history id, moves) of the batches whose lists are still to follow.
     let mut later: [Vec<(&str, BTreeMap<PathBuf, PathBuf>)>; 2] = [Vec::new(), Vec::new()];
-    let mut games_away = false;
+    let mut games_away = unreadable
+        .iter()
+        .any(|problem| crate::dat::rename_apply::journal::drive_did_not_answer(problem));
     // Renames with a game whose whereabouts are not settled (at neither
     // name, or a different file at each): the others follow, the mark stays
     // and is never removed meanwhile.
@@ -1219,7 +1229,14 @@ pub fn finish_follows(
             .zip(before)
             .flat_map(|(id, seen)| events_of(journal_dir, id).split_off(seen))
             .collect();
-        return summarise(&new, &lines);
+        // The account counts what followed; that some games' drive is away
+        // is said as well, or those renames would wait unmentioned.
+        let summary = summarise(&new, &lines);
+        return match (summary, games_away) {
+            (Some(summary), true) => Some(format!("{summary} {GAMES_AWAY}")),
+            (None, true) => Some(GAMES_AWAY.to_string()),
+            (summary, false) => summary,
+        };
     }
     (!lines.is_empty()).then(|| lines.join(" "))
 }
