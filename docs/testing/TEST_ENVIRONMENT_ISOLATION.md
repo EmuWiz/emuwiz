@@ -146,7 +146,7 @@ On the committed tree, through `scripts/cargo-iso`:
 * All 35 test executables (3 library binaries and 32 integration binaries, CLI
   345 / core 11625 / GUI 3624 library tests; every one passing) were run under
   `strace -f`, logging every open-for-write/create, `mkdir`, rename, unlink,
-  symlink, link, truncate or rmdir whose path is **anywhere under `/home/davedap`**,
+  symlink, link, truncate or rmdir whose path is **anywhere under `/home/user`**,
   excluding only this worktree's own build directory. Result: zero
   open-for-write events; the only `mkdir` calls were the `create_dir_all`
   walk over the three existing ancestors of that build directory (`EEXIST`,
@@ -156,7 +156,7 @@ On the committed tree, through `scripts/cargo-iso`:
   `emuwiz-cargo-targets` directory) also found nothing; the broader run
   replaced it because that exclusion was too wide. A control open of a real
   file `O_RDWR` showed the filter fires.
-* Not covered by that evidence: writes outside `/home/davedap` (for example
+* Not covered by that evidence: writes outside `/home/user` (for example
   `/tmp` or a mounted ROM share), reads of the real home, writes by processes
   that tests spawn without `strace -f` following them (it did follow children),
   and doc-tests (the workspace has none today; a future doc-test would run in a

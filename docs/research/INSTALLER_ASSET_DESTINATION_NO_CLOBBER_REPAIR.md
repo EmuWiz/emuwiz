@@ -5,7 +5,7 @@ Review candidate on `fix/installer-asset-noclobber`, based on authoritative main
 
 ## Base and scope
 
-- Main belongs to `/home/davedap/emuwiz-main-release-fix`.
+- Main belongs to `/home/user/emuwiz-main-release-fix`.
 - Main already contains `fix(installer): bind ownership validation across publication`.
 - The tracked main tree was clean before work and remains clean.
 - At preflight, local `origin/main` was `7aabe00badb4dda9eca4ab31c59a374ab3f040f6`:
@@ -13,7 +13,7 @@ Review candidate on `fix/installer-asset-noclobber`, based on authoritative main
   tracking ref advanced to the recorded main SHA; final local parity is exact.
   This task did not fetch, push, or write either ref.
 - Untracked research files and caches on main were observed and left untouched.
-- Dedicated worktree: `/home/davedap/emuwiz-installer-asset-noclobber`.
+- Dedicated worktree: `/home/user/emuwiz-installer-asset-noclobber`.
 - Allowed files: `install.sh`, `tests/test_install.sh`,
   `tests/test_installer_asset_races.py`, `.github/workflows/ci.yml`, and this report.
 - No changes to manifest parsing, accepted slot names, fingerprints, old-content

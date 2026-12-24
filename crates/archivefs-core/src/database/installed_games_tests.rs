@@ -493,7 +493,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/catalogue_health.rs", 4),
     ("database/collection_records.rs", 2),
     ("database/collections.rs", 6),
-    ("database/confirmed_folders.rs", 1),
+    // The games of a folder (installed games excluded), and the read-only count of present games
+    // that tells Detect Systems whether the library changed since its last look.
+    ("database/confirmed_folders.rs", 2),
     ("database/dat_current.rs", 8),
     // Read-only, by archive id: the saved archive-member identity.
     ("database/member_key.rs", 1),

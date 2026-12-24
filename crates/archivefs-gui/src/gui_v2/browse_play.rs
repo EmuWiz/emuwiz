@@ -641,15 +641,21 @@ fn status_line(
             ..Default::default()
         },
     );
-    job.append(
-        &format!("  ·  DAT: {}", game.dat_identity_summary()),
-        0.0,
-        egui::TextFormat {
-            font_id: font,
-            color: theme::SECONDARY_TEXT,
-            ..Default::default()
-        },
-    );
+    // One status per card. The catalogue half is added only where it says
+    // something the status does not: "Verified · DAT: Not checked" and
+    // "Verified · DAT: Verified" were two statements about one question.
+    let dat = game.dat_identity_summary();
+    if super::status_words::dat_adds_something(&status, dat) {
+        job.append(
+            &format!("  ·  DAT: {dat}"),
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color: theme::SECONDARY_TEXT,
+                ..Default::default()
+            },
+        );
+    }
     job.wrap = egui::text::TextWrapping {
         max_width: width,
         max_rows: 1,
@@ -2579,7 +2585,10 @@ impl App {
 
     /// Title and system, and which copy this is when another shares the title:
     /// favourites belong to one copy, not to a title.
-    fn game_hover(&self, game: &Game) -> String {
+    /// The card's tip: only what the card does not already show. The title
+    /// and system are readable on it, so the tip appears only to tell two
+    /// copies of one title apart.
+    fn game_hover(&self, game: &Game) -> Option<String> {
         let copy = self
             .library
             .has_title_twin(game.archive.id)
@@ -2591,10 +2600,7 @@ impl App {
                 )
             })
             .flatten();
-        match copy {
-            Some(copy) => format!("{}\n{}\n{copy}", game.title, game.platform),
-            None => format!("{}\n{}", game.title, game.platform),
-        }
+        copy.map(|copy| format!("{}\n{}\n{copy}", game.title, game.platform))
     }
 
     /// A whole-card button: picture, two-line title, and "system · status".
@@ -2660,16 +2666,18 @@ impl App {
                 },
             );
             let blue = theme::blue_profile(&child);
-            child.add(
-                egui::Label::new(status_line(
-                    game,
-                    inner.width(),
-                    blue,
-                    self.browse_play.readiness.not_ready_reason(game),
-                ))
-                .wrap()
-                .selectable(false),
-            );
+            child
+                .add(
+                    egui::Label::new(status_line(
+                        game,
+                        inner.width(),
+                        blue,
+                        self.browse_play.readiness.not_ready_reason(game),
+                    ))
+                    .wrap()
+                    .selectable(false),
+                )
+                .on_hover_text(super::status_words::hover(game));
             // The star stays usable while games are multi-selected; it sits
             // beside the selection tick, never under it.
             if !self.batch_selecting {
@@ -2683,9 +2691,11 @@ impl App {
                 self.note_focused_star(badge, id);
             }
             Self::paint_selection_mark(ui, rect, in_set);
-            let response = response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(self.game_hover(game));
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let response = match self.game_hover(game) {
+                Some(tip) => response.on_hover_text(tip),
+                None => response,
+            };
             self.rename_game_menu(&response, id);
             if self.batch_selecting {
                 let mark = if self.batch_selection.contains(id) {
@@ -2803,7 +2813,8 @@ impl App {
                     ))
                     .wrap()
                     .selectable(false),
-                );
+                )
+                .on_hover_text(super::status_words::hover(game));
             });
             // Centred in the row, so below the selection tick in its corner.
             if !self.batch_selecting {
@@ -2813,9 +2824,11 @@ impl App {
                 self.note_focused_star(star, id);
             }
             Self::paint_selection_mark(ui, rect, in_set);
-            let response = response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(self.game_hover(game));
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let response = match self.game_hover(game) {
+                Some(tip) => response.on_hover_text(tip),
+                None => response,
+            };
             self.rename_game_menu(&response, id);
             if self.batch_selecting {
                 let mark = if self.batch_selection.contains(id) {
@@ -2892,7 +2905,7 @@ impl App {
                                             ))
                                             .wrap()
                                             .selectable(false),
-                                        );
+                                        ).on_hover_text(super::status_words::hover(game));
                                         this.game_collection_actions(ui, id, &game.title);
                                     },
                                 );
@@ -2923,7 +2936,7 @@ impl App {
                                         ))
                                         .wrap()
                                         .selectable(false),
-                                    );
+                                    ).on_hover_text(super::status_words::hover(game));
                                 } else {
                                     ui.label(
                                         RichText::new(&game.platform).color(theme::SECONDARY_TEXT),
@@ -3499,11 +3512,11 @@ pub(super) fn retired_note(library: &super::library::Library) -> Option<(String,
     };
     Some((
         format!(
-            "{} older records not listed (their library location was removed).",
+            "{} older records not listed",
             thousands(library.retired.len())
         ),
         format!(
-            "Kept in the database, not deleted. {} have a file with the same name in your library that could not be confirmed as the same game; {} were not found in your library.",
+            "Their library location was removed. Kept in the database, not deleted. {} have a file with the same name in your library that could not be confirmed as the same game; {} were not found in your library.",
             thousands(count(Retirement::UnresolvedCopies)),
             thousands(count(Retirement::NotFoundAnywhere))
         ),

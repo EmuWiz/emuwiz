@@ -166,6 +166,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         activity_attention_only: false,
         reconcile: Default::default(),
         folder_systems: Default::default(),
+        folder_names_running: false,
+        folder_names_reload: false,
         library_folders: Default::default(),
         identify_games: Default::default(),
         verification: None,
@@ -205,6 +207,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         discovery_import_history: Default::default(),
         database_recovery: Default::default(),
         kept_cheat_files: Default::default(),
+        waiting_settings: Default::default(),
         duckstation_history: Default::default(),
         retroarch_cheat_history: Default::default(),
         title_history: Default::default(),
@@ -8717,6 +8720,11 @@ fn absent_rows_of_a_removed_source_are_retired_not_listed_and_not_organised() {
     assert_eq!(library.retired.len(), 2, "kept, not deleted");
     let (note, detail) = super::browse_play::retired_note(&library).expect("a note");
     assert!(note.starts_with("2 older records not listed"), "{note}");
+    assert_eq!(note, "2 older records not listed", "short on the page");
+    assert!(
+        detail.contains("library location was removed"),
+        "the reason is in the tip: {detail}"
+    );
     assert!(
         detail.contains("not deleted")
             && detail.contains("1 have a file with the same name")
@@ -13725,6 +13733,37 @@ fn the_cheats_centre_renders_at_every_size_and_scale_without_clipping_panics() {
             frame(&context, &mut app, size);
         }
     }
+}
+
+/// The Save Centre follows the window's library number: a replacement
+/// (a scan, a rename: the same games) is checked again and its member names
+/// read again; the same load completing its first rows is not, so the save
+/// folders are read once per load (PANTHEON A, 2026-12-23).
+#[test]
+fn the_save_centre_checks_a_new_library_again_but_not_the_completed_first_rows() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.replace_library(Arc::new(Library::default()));
+    let first = app.library_number;
+    app.saves_states.matched_library = Some(first);
+    // First rows completed in place: same number.
+    app.first_rows_completed(Arc::new(Library::default()));
+    assert_eq!(app.library_number, first);
+    assert_eq!(app.saves_states.matched_library, Some(app.library_number));
+    // A partial first page (games still arriving) does not start a check.
+    app.loaded = true;
+    assert!(app.library_ready_for_saves());
+    app.first_rows_completed(Arc::new(Library {
+        arriving: true,
+        ..Library::default()
+    }));
+    assert!(
+        !app.library_ready_for_saves(),
+        "not before every row is known"
+    );
+    // A rescan or rename brings another library: another number.
+    app.replace_library(Arc::new(Library::default()));
+    assert_ne!(app.saves_states.matched_library, Some(app.library_number));
 }
 
 /// At 1280x720 the readiness choices and Big Picture are two separate

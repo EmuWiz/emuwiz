@@ -1017,9 +1017,36 @@ impl App {
 
     fn saves_states(&mut self, ui: &mut egui::Ui, game_id: Option<i64>) {
         self.vmu_entry(ui);
-        let library = std::sync::Arc::as_ptr(&self.library) as usize;
-        if !self.saves_states.loading
-            && (self.saves_states.inventory.is_none()
+        let library = self.library_number;
+        self.saves_states.take_kept_check(&self.library.games);
+        // The kept list's game names, once for each library (it may arrive
+        // before the library has loaded; then it had no games to name).
+        if self.saves_states.kept_from.is_some()
+            && self.library_ready_for_saves()
+            && self.saves_states.kept_rows_for != Some(library)
+            && let Some(inventory) = &self.saves_states.inventory
+        {
+            self.saves_states.row_games =
+                super::save_centre_rows::confirmed_games(&inventory.records, &self.library.games);
+            self.saves_states.kept_rows_for = Some(library);
+        }
+        // Another library arrived while a check runs: that check stops early
+        // and the next frame starts one for the new library.
+        if self.saves_states.loading
+            && self
+                .saves_states
+                .matched_library
+                .is_some_and(|seen| seen != library)
+        {
+            self.saves_states.supersede_running_check();
+        }
+        // Names need the game list: a check before it has loaded matched
+        // nothing and was done again at once (cold start, 2026-12-23).
+        if self.library_ready_for_saves()
+            && !self.saves_states.loading
+            && ((self.saves_states.inventory.is_none() && self.saves_states.error.is_none())
+                || (self.saves_states.kept_from.is_some() && self.saves_states.error.is_none())
+                || self.saves_states.wants_recheck()
                 || self
                     .saves_states
                     .matched_library
@@ -1803,6 +1830,8 @@ impl App {
     }
 
     fn home(&mut self, ui: &mut egui::Ui) {
+        // A choice for RetroArch settings from a game, when one is open.
+        self.waiting_settings.show(ui);
         if self.simple.simple_navigation() {
             self.home_blue(ui);
             return;
@@ -2217,11 +2246,18 @@ impl App {
                 detail_on_tile,
             );
             // Small tiles have no room for words; the tooltip carries them.
-            let hover = match &label.detail {
-                Some(detail) => format!("{}\n{detail}", label.headline),
-                None => label.headline.to_string(),
+            // Where the words fit they are drawn on the tile already; a
+            // tip then adds only what is not drawn (never the same words).
+            let labelled = rect.width() > 90.0 && rect.height() > 90.0;
+            let hover = match (&label.detail, labelled) {
+                (Some(detail), false) => Some(format!("{}\n{detail}", label.headline)),
+                (None, false) => Some(label.headline.to_string()),
+                (Some(detail), true) if !detail_on_tile => Some(detail.clone()),
+                (_, true) => None,
             };
-            response.on_hover_text(hover);
+            if let Some(hover) = hover {
+                response.on_hover_text(hover);
+            }
         }
     }
 
@@ -3985,7 +4021,7 @@ impl App {
             // The kind of storage this console's saves live on, when it has a
             // recognisable one.
             if let Some(look) = super::card_picture::CardLook::for_system(&game.platform) {
-                super::card_picture::with_label(ui, look, 36.0);
+                super::card_picture::with_label(ui, look, 72.0);
             }
             ui.label("Create a local backup of your save before making changes.");
             ui.label("Save files and save states are kept as different kinds of data.");
