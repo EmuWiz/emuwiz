@@ -50,6 +50,7 @@ use serde::{Deserialize, Serialize};
 
 use super::amiga_hdf_working_copy::ensure_private_dir;
 use super::game_working_copy::{self, digest_of};
+use super::kept_disk_turns::Turn;
 use crate::memory_card_inventory::restore_guard::{
     CardLeaseAttempt, CardWriteLease, LeasePatience,
 };
@@ -624,6 +625,7 @@ pub fn reset(
     reason: Reason,
     observer: &dyn QuiescenceProvider,
 ) -> Result<Earlier, String> {
+    let _turn = Turn::action(root)?;
     move_aside(root, folder, reason, observer)
 }
 
@@ -657,10 +659,24 @@ pub struct UsedAgain {
 ///
 /// Refuses, changing nothing, when the earlier copy is no longer exactly
 /// what its record says.
+///
+/// The copy is read back and compared with the record before anything is
+/// moved, so a disk that did not arrive whole never becomes the one played.
 pub fn use_again(
     root: &Path,
     entry: &Path,
     observer: &dyn QuiescenceProvider,
+) -> Result<UsedAgain, String> {
+    use_again_copying(root, entry, observer, &|from, to| std::fs::copy(from, to))
+}
+
+/// [`use_again`] with the way one file is copied, so that a test can have a
+/// copy go wrong.
+fn use_again_copying(
+    root: &Path,
+    entry: &Path,
+    observer: &dyn QuiescenceProvider,
+    copy: &dyn Fn(&Path, &Path) -> std::io::Result<u64>,
 ) -> Result<UsedAgain, String> {
     let chosen = earlier_at(entry.to_path_buf())
         .filter(|chosen| {
@@ -669,6 +685,9 @@ pub fn use_again(
                     .is_ok_and(|all| entry.parent() == Some(all.join(&chosen.record.key).as_path()))
         })
         .ok_or("this is not an earlier saved disk; nothing was changed")?;
+    // Until the chosen disk is in its place: a game started in between would
+    // make a new copy of the original there.
+    let _turn = Turn::action(root)?;
     let listing = files_of(&chosen.copy)?;
     let recorded: Vec<ListedFile> = chosen
         .record
@@ -684,11 +703,11 @@ pub fn use_again(
         unchanged = unchanged && digest_of(&chosen.copy.join(&file.path))? == file.sha256;
     }
     if !unchanged {
-        return Err(
+        return Err(format!(
             "This earlier saved disk is no longer what was recorded when it was set aside, so \
-             it was not used. Nothing was changed"
-                .into(),
-        );
+             it was not used. Nothing was changed. It is still in {}",
+            chosen.copy.display()
+        ));
     }
     ensure_private_dir(root)?;
     // Copied to one side first, so the kept folder appears whole or not at all.
@@ -711,7 +730,7 @@ pub fn use_again(
         let copied = to
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::copy(chosen.copy.join(&file.path), &to));
+            .and_then(|()| copy(&chosen.copy.join(&file.path), &to));
         if let Err(e) = copied {
             let why = if e.raw_os_error() == Some(libc::ENOSPC) {
                 format!(
@@ -723,6 +742,13 @@ pub fn use_again(
                 format!("cannot bring the saved disk back: {e}. Nothing was changed")
             };
             return Err(give_up(why));
+        }
+        if digest_of(&to).map_err(&give_up)? != file.sha256 {
+            return Err(give_up(
+                "The copy of this saved disk did not come out as it was recorded, so it was not \
+                 used. Nothing was changed"
+                    .into(),
+            ));
         }
     }
     let folder = root.join(&chosen.record.key);

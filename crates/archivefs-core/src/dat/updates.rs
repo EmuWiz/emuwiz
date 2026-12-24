@@ -5794,6 +5794,31 @@ kind = "file"
         sources
     }
 
+    /// The list added for the person's library is fetched in the same run:
+    /// the top-up adds it as automatic and the update that follows installs
+    /// it (a local stand-in for the download), after which it is current.
+    #[test]
+    fn a_list_added_for_the_library_is_downloaded_in_the_same_run() {
+        use crate::dat::managed_sources::{ManagedDatSources, add_lists_for_owned_systems};
+        let mut sources = ManagedDatSources::new();
+        let owned = std::collections::BTreeSet::from(["Amstrad GX4000".to_string()]);
+        let mut offered = std::collections::BTreeSet::new();
+        let added = add_lists_for_owned_systems(&mut sources, &owned, &mut offered).unwrap();
+        assert_eq!(added, vec!["gx4000".to_string()]);
+        let root = tempfile::tempdir().unwrap();
+        let transport = FakeTransport::new(vec![
+            Ok(revision("0123456789abcdef0123456789abcdef01234567")),
+            Ok(FakeReply::ok(mame_xml("gx4000", "invented"))),
+        ]);
+        let options = update_options(root.path().to_path_buf());
+        let outcomes = run_due_automatic_updates(&sources, &options, &transport).unwrap();
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(
+            matches!(outcomes[0].1, Ok(ManagedDatUpdateOutcome::Updated { .. })),
+            "{outcomes:?}"
+        );
+    }
+
     /// An automatic source that was never installed is downloaded through
     /// the ordinary verified update; a manual or disabled one is never
     /// touched, and nothing is fetched again until it is due.

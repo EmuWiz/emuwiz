@@ -634,8 +634,10 @@ fn status_line(
     };
     let font = egui::FontId::proportional(theme::METADATA_SIZE);
     let mut job = egui::text::LayoutJob::default();
+    // The system comes last: some have long names, and the status is what the
+    // card must still say when the line is cut.
     job.append(
-        &format!("{} · {status}", game.platform),
+        &status,
         0.0,
         egui::TextFormat {
             font_id: font.clone(),
@@ -652,12 +654,21 @@ fn status_line(
             &format!("  ·  DAT: {dat}"),
             0.0,
             egui::TextFormat {
-                font_id: font,
+                font_id: font.clone(),
                 color: theme::SECONDARY_TEXT,
                 ..Default::default()
             },
         );
     }
+    job.append(
+        &format!(" · {}", game.system_name()),
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color: theme::SECONDARY_TEXT,
+            ..Default::default()
+        },
+    );
     job.wrap = egui::text::TextWrapping {
         max_width: width,
         max_rows: 1,
@@ -928,7 +939,8 @@ impl App {
     ) {
         let mut chosen = Vec::new();
         if !self.filter.platform.is_empty() {
-            chosen.push(self.filter.platform.clone());
+            chosen
+                .push(archivefs_core::platform::display_name_for(&self.filter.platform).to_owned());
         }
         // Every hidden choice is named, so a filter inside is never a surprise.
         chosen.extend(self.library_more_marks());
@@ -1116,7 +1128,7 @@ impl App {
                 .changed();
             let scope = match self.filter.platform.as_str() {
                 "" => "in all systems",
-                platform => &format!("in {platform}"),
+                platform => &format!("in {}", archivefs_core::platform::display_name_for(platform)),
             };
             let games = format!(
                 "{} missing {}",
@@ -1939,7 +1951,7 @@ impl App {
         } else {
             format!(
                 "Check your {} games against trusted catalogues. Opens Check Games; no game file is read until you preview and confirm.",
-                self.filter.platform
+                archivefs_core::platform::display_name_for(&self.filter.platform)
             )
         };
         if ui.button(VERIFY_GAMES).on_hover_text(hint).clicked() {
@@ -1997,22 +2009,7 @@ impl App {
     ) {
         let ordered: Vec<(String, usize)> = match self.collections.scoped() {
             Some(view) => view.platforms.clone(),
-            None => {
-                let mut ordered: Vec<(String, usize)> = library
-                    .platforms
-                    .iter()
-                    .map(|(name, count)| {
-                        let hidden = match self.filter.shows_missing() {
-                            true => 0,
-                            false => library.known_missing.get(name).copied().unwrap_or(0),
-                        };
-                        (name.clone(), count.saturating_sub(hidden))
-                    })
-                    .filter(|(name, count)| *count > 0 || *name == self.filter.platform)
-                    .collect();
-                ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                ordered
-            }
+            None => library.systems_to_choose(self.filter.shows_missing(), &self.filter.platform),
         };
         let total: usize = ordered.iter().map(|(_, count)| count).sum();
         let mut chosen: Option<String> = None;
@@ -2038,7 +2035,8 @@ impl App {
             }
             for (name, count) in shown {
                 let selected = self.filter.platform == *name;
-                if self.system_chip(ui, Some(name), name, *count, selected) {
+                let shown = archivefs_core::platform::display_name_for(name);
+                if self.system_chip(ui, Some(name), shown, *count, selected) {
                     chosen = Some(name.clone());
                 }
             }
@@ -2050,7 +2048,10 @@ impl App {
                 })
                 .collect();
             if !rest.is_empty() {
-                rest.sort_by(|a, b| a.0.cmp(&b.0));
+                rest.sort_by(|a, b| {
+                    let name = archivefs_core::platform::display_name_for;
+                    name(&a.0).cmp(name(&b.0))
+                });
                 egui::ComboBox::from_id_salt("v2_browse_play_more_systems")
                     .selected_text(format!("More systems ({})", rest.len()))
                     // A known width lets the wrapping row place it instead of overflowing.
@@ -2063,7 +2064,11 @@ impl App {
                             if ui
                                 .selectable_label(
                                     false,
-                                    format!("{name}  ·  {}", thousands(*count)),
+                                    format!(
+                                        "{}  ·  {}",
+                                        archivefs_core::platform::display_name_for(name),
+                                        thousands(*count)
+                                    ),
                                 )
                                 .clicked()
                             {
@@ -2468,7 +2473,10 @@ impl App {
             }
             if !self.filter.platform.is_empty()
                 && ui
-                    .small_button(format!("in {}  ×", self.filter.platform))
+                    .small_button(format!(
+                        "in {}  ×",
+                        archivefs_core::platform::display_name_for(&self.filter.platform)
+                    ))
                     .on_hover_text("Show all systems")
                     .clicked()
             {

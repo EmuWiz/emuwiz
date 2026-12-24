@@ -60,7 +60,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 use super::ArchiveMemberHashes;
-use super::external_process::{ProcessError, ProcessLimits, run_supervised};
+use super::external_process::{ProcessError, ProcessLimits, run_supervised, run_supervised_until};
 use crate::identity_source::hashing::Crc32;
 
 const LIST_STDOUT_LIMIT: u64 = 8 * 1024 * 1024;
@@ -147,10 +147,20 @@ impl RarProvider {
     /// [`RarSession`] owns the open file for its entire lifetime; the
     /// pathname is never touched again.
     pub fn open(&self, archive_path: &Path, timeout: Duration) -> Result<RarSession, RarError> {
+        self.open_until(archive_path, timeout, &|| false)
+    }
+
+    /// [`Self::open`] that ends with [`RarError::Cancelled`] once `stop` says so.
+    fn open_until(
+        &self,
+        archive_path: &Path,
+        timeout: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<RarSession, RarError> {
         let file = open_pinned(archive_path)?;
         let opened_at = fstat_snapshot(&file)?;
         let (archive, members) =
-            list_via_fd(&self.executable, self.process_limits, &file, timeout)?;
+            list_via_fd(&self.executable, self.process_limits, &file, timeout, stop)?;
         validate_archive(&archive)?;
         validate_members(&members)?;
         Ok(RarSession {
@@ -235,7 +245,7 @@ impl RarSession {
         max_output: u64,
         timeout: Duration,
     ) -> Result<RarReadResult, RarError> {
-        self.read_member_inner(stable_index, max_output, timeout, None)
+        self.read_member_inner(stable_index, max_output, timeout, None, &|| false)
     }
 
     /// [`Self::read_member_hashes`], also handing every received chunk to
@@ -250,7 +260,7 @@ impl RarSession {
         timeout: Duration,
         sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
     ) -> Result<RarReadResult, RarError> {
-        self.read_member_inner(stable_index, max_output, timeout, Some(sink))
+        self.read_member_inner(stable_index, max_output, timeout, Some(sink), &|| false)
     }
 
     fn read_member_inner(
@@ -259,6 +269,7 @@ impl RarSession {
         max_output: u64,
         timeout: Duration,
         mut sink: Option<&mut RarChunkSink<'_>>,
+        stop: &dyn Fn() -> bool,
     ) -> Result<RarReadResult, RarError> {
         let selected = self
             .members
@@ -287,8 +298,13 @@ impl RarSession {
         }
 
         // Relist through the SAME held fd - never the pathname.
-        let (fresh_archive, fresh_members) =
-            list_via_fd(&self.executable, self.process_limits, &self.file, timeout)?;
+        let (fresh_archive, fresh_members) = list_via_fd(
+            &self.executable,
+            self.process_limits,
+            &self.file,
+            timeout,
+            stop,
+        )?;
         validate_archive(&fresh_archive).map_err(|_| RarError::SelectionChanged)?;
         validate_members(&fresh_members).map_err(|_| RarError::SelectionChanged)?;
         if fresh_archive != self.archive || fresh_members != self.members {
@@ -306,7 +322,8 @@ impl RarSession {
         let fd = self.file.as_raw_fd();
         let mut command = Command::new(&self.executable);
         command.args(extract_args(fd, &selected.path));
-        let outcome = run_supervised(
+        let outcome = run_supervised_until(
+            stop,
             command,
             self.process_limits,
             timeout,
@@ -446,9 +463,10 @@ fn list_via_fd(
     limits: ProcessLimits,
     file: &File,
     timeout: Duration,
+    stop: &dyn Fn() -> bool,
 ) -> Result<RarListing, RarError> {
     let fd = file.as_raw_fd();
-    let archive_text = run_listing(executable, limits, fd, false, timeout)?;
+    let archive_text = run_listing(executable, limits, fd, false, timeout, stop)?;
     let archive = parse_archive_properties(&archive_text)?;
     // Validated here, before the second (member) listing child is even
     // spawned: an archive already refused on type/solid/encrypted/
@@ -456,7 +474,7 @@ fn list_via_fd(
     // member-listing schema differs enough from RAR5's that parsing it
     // first would misreport a clean RAR4 refusal as an ambiguous schema.
     validate_archive(&archive)?;
-    let members_text = run_listing(executable, limits, fd, true, timeout)?;
+    let members_text = run_listing(executable, limits, fd, true, timeout, stop)?;
     let members = parse_member_listing(&members_text)?;
     Ok((archive, members))
 }
@@ -467,11 +485,13 @@ fn run_listing(
     fd: RawFd,
     bare: bool,
     timeout: Duration,
+    stop: &dyn Fn() -> bool,
 ) -> Result<String, RarError> {
     let mut command = Command::new(executable);
     command.args(list_args(bare, fd));
     let mut captured = Vec::new();
-    let outcome = run_supervised(
+    let outcome = run_supervised_until(
+        stop,
         command,
         limits,
         timeout,
@@ -639,27 +659,62 @@ pub struct RarReadResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RarError {
     BackendNotFound,
-    BackendUnavailable { detail: String },
-    Io { detail: String },
+    BackendUnavailable {
+        detail: String,
+    },
+    Io {
+        detail: String,
+    },
     Timeout,
-    ProcessOutputLimit { limit: u64 },
-    OutputLimitExceeded { limit: u64 },
+    /// The caller asked to stop.
+    Cancelled,
+    ProcessOutputLimit {
+        limit: u64,
+    },
+    OutputLimitExceeded {
+        limit: u64,
+    },
     InvalidSignature,
-    CorruptArchive { detail: String },
+    CorruptArchive {
+        detail: String,
+    },
     EncryptedArchive,
-    UnsupportedArchive { detail: String },
-    AmbiguousListing { detail: String },
-    DuplicatePath { path: String },
-    MemberNotFound { stable_index: usize },
-    ZeroSizedMember { stable_index: usize },
-    MemberTooLarge { declared: u64, limit: u64 },
+    UnsupportedArchive {
+        detail: String,
+    },
+    AmbiguousListing {
+        detail: String,
+    },
+    DuplicatePath {
+        path: String,
+    },
+    MemberNotFound {
+        stable_index: usize,
+    },
+    ZeroSizedMember {
+        stable_index: usize,
+    },
+    MemberTooLarge {
+        declared: u64,
+        limit: u64,
+    },
     SelectionChanged,
-    BackendFailure { status: Option<i32>, detail: String },
-    SizeMismatch { declared: u64, received: u64 },
-    InvalidExpectedHash { detail: String },
+    BackendFailure {
+        status: Option<i32>,
+        detail: String,
+    },
+    SizeMismatch {
+        declared: u64,
+        received: u64,
+    },
+    InvalidExpectedHash {
+        detail: String,
+    },
     HashMismatch,
     InvalidProcessLimits,
-    CleanupFailure { detail: String },
+    CleanupFailure {
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for RarError {
@@ -675,9 +730,7 @@ fn process_error(error: ProcessError) -> RarError {
         ProcessError::OutputLimitExceeded { limit } => RarError::ProcessOutputLimit { limit },
         ProcessError::InvalidLimits => RarError::InvalidProcessLimits,
         ProcessError::Sink { detail } => RarError::Io { detail },
-        ProcessError::Cancelled => RarError::Io {
-            detail: "stopped on request".to_string(),
-        },
+        ProcessError::Cancelled => RarError::Cancelled,
         ProcessError::CleanupFailure { detail } => RarError::CleanupFailure { detail },
     }
 }
@@ -1204,8 +1257,11 @@ impl RarArchiveSource {
         limits: ArchiveLimits,
         open_timeout: Duration,
         member_timeout: Duration,
+        cancel: &AtomicBool,
     ) -> Result<Self, ArchiveMemberSourceError> {
-        let session = provider.open(path, open_timeout).map_err(rar_open_error)?;
+        let session = provider
+            .open_until(path, open_timeout, &|| cancel.load(Ordering::Relaxed))
+            .map_err(rar_open_error)?;
         if session.members.len() > limits.max_members {
             return Err(ArchiveMemberSourceError::RefusedLimits {
                 reason: super::limits::MEMBER_COUNT,
@@ -1341,10 +1397,12 @@ impl ArchiveMemberSource for RarArchiveSource {
             }
             archive_logical = next_archive_logical;
 
-            match self.session.read_member_hashes(
+            match self.session.read_member_inner(
                 member.stable_index,
                 member.size,
                 self.member_timeout,
+                None,
+                &|| cancel.load(Ordering::Relaxed),
             ) {
                 Ok(result) => {
                     members.push(self.evidence(
@@ -1352,6 +1410,12 @@ impl ArchiveMemberSource for RarArchiveSource {
                         ArchiveMemberStatus::HashComplete,
                         Some(result.hashes),
                     ));
+                }
+                Err(RarError::Cancelled) => {
+                    completion = ArchivePassCompletion::Incomplete {
+                        reason: ArchivePassStopReason::Cancelled,
+                    };
+                    break;
                 }
                 Err(error) if member_error_is_content_local(&error) => {
                     // Content-local by construction: `validate_extraction`
@@ -1442,6 +1506,7 @@ fn rar_open_error(error: RarError) -> ArchiveMemberSourceError {
                 ),
             }
         }
+        RarError::Cancelled => ArchiveMemberSourceError::Cancelled,
         RarError::EncryptedArchive => ArchiveMemberSourceError::Encrypted,
         RarError::UnsupportedArchive { detail }
         | RarError::AmbiguousListing { detail }
@@ -1491,6 +1556,88 @@ mod tests {
 
     fn fixture(name: &str) -> PathBuf {
         PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rar")).join(name)
+    }
+
+    /// 7-Zip says nothing for a minute: listing the archive, and unpacking a
+    /// file of it.
+    #[test]
+    fn opening_and_reading_end_at_once_when_asked_to_stop() {
+        let real = provider();
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let silent = |name: &str, lists: bool| {
+            let program = dir.path().join(name);
+            let list = if lists {
+                format!(
+                    "[ \"$1\" = l ] && exec '{}' \"$@\"\n",
+                    real.executable.display()
+                )
+            } else {
+                String::new()
+            };
+            let source = dir.path().join(format!("{name}.sh"));
+            let script = format!(
+                "#!/bin/sh\n{list}touch '{}'\nexec sleep 60\n",
+                started.display()
+            );
+            std::fs::write(&source, script).unwrap();
+            // By another process, so that this one never has it open for writing.
+            let installed = Command::new("install")
+                .args(["-m", "755"])
+                .arg(&source)
+                .arg(&program)
+                .status()
+                .unwrap();
+            assert!(installed.success());
+            RarProvider {
+                executable: program,
+                ..real.clone()
+            }
+        };
+        let archive = fixture("test_read_format_rar5_stored.rar");
+        let minute = Duration::from_secs(60);
+        for lists in [false, true] {
+            let _ = std::fs::remove_file(&started);
+            let backend = silent(if lists { "lists" } else { "silent" }, lists);
+            let cancel = AtomicBool::new(false);
+            let begun = std::time::Instant::now();
+            let completion = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !started.exists() && begun.elapsed() < Duration::from_secs(30) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    cancel.store(true, Ordering::Relaxed);
+                });
+                RarArchiveSource::open(
+                    &archive,
+                    &backend,
+                    ArchiveLimits::default(),
+                    minute,
+                    minute,
+                    &cancel,
+                )
+                .map(|mut source| {
+                    source
+                        .verify_all(&cancel, &mut ArchiveRunBudget::new(1 << 30))
+                        .completion
+                })
+            });
+            assert!(started.exists(), "it was stopped halfway, not before");
+            assert!(begun.elapsed() < Duration::from_secs(45), "{lists}");
+            if lists {
+                assert_eq!(
+                    completion.unwrap(),
+                    ArchivePassCompletion::Incomplete {
+                        reason: ArchivePassStopReason::Cancelled
+                    }
+                );
+            } else {
+                assert!(matches!(
+                    completion,
+                    Err(ArchiveMemberSourceError::Cancelled)
+                ));
+            }
+        }
     }
 
     #[test]
@@ -1902,6 +2049,7 @@ mod tests {
             file.as_raw_fd(),
             bare,
             short_timeout(),
+            &|| false,
         )
         .unwrap()
     }
@@ -2318,6 +2466,7 @@ mod tests {
 
         fn index_by_filename(filename: &str, refs: Vec<DatRomRef>) -> DatIndex {
             DatIndex {
+                parts_of_a_set: Default::default(),
                 by_crc32: HashMap::new(),
                 by_md5: HashMap::new(),
                 by_sha1: HashMap::new(),
@@ -2341,6 +2490,7 @@ mod tests {
                 ArchiveLimits::default(),
                 short_timeout(),
                 short_timeout(),
+                &no_cancel(),
             )
         }
 
@@ -2542,6 +2692,7 @@ mod tests {
                 );
             }
             let index = DatIndex {
+                parts_of_a_set: Default::default(),
                 by_crc32: HashMap::new(),
                 by_md5: HashMap::new(),
                 by_sha1: HashMap::new(),
@@ -2635,6 +2786,7 @@ mod tests {
         fn envelope_refusals_surface_as_archive_member_source_errors_never_a_source() {
             let backend = provider();
             let empty_index = DatIndex {
+                parts_of_a_set: Default::default(),
                 by_crc32: HashMap::new(),
                 by_md5: HashMap::new(),
                 by_sha1: HashMap::new(),
@@ -2828,6 +2980,7 @@ mod tests {
                 },
                 short_timeout(),
                 short_timeout(),
+                &no_cancel(),
             )
             .unwrap();
 

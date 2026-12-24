@@ -327,6 +327,30 @@ fn a_failed_write_keeps_everything_and_is_tried_again() {
     assert_eq!(again[0].state, WaitingState::Saved);
 }
 
+/// A program being started at that moment holds a copy of every open file
+/// until it runs. A lock let go is free all the same: the next look finds
+/// the launch, and the settings file is not taken for busy.
+#[test]
+fn a_lock_let_go_is_free_although_a_starting_program_still_has_a_copy() {
+    let d = tempfile::tempdir().unwrap();
+    let l = launch(d.path(), "copy", 10, (gone_pid(), None));
+    let held = hold(&l.root).unwrap();
+    let copy = held.file.try_clone().unwrap();
+    assert!(hold(&l.root).is_none(), "held until it is let go");
+    drop(held);
+    assert_eq!(
+        resume_with(std::slice::from_ref(&l.approved), &[], &free, &running).len(),
+        1
+    );
+    drop(copy);
+
+    let held = lock_settings_file(&l.data, &l.real).unwrap();
+    let copy = held.file.try_clone().unwrap();
+    drop(held);
+    assert!(lock_settings_file(&l.data, &l.real).is_ok());
+    drop(copy);
+}
+
 /// EmuWiz stopped after the replace but before the journal said so: the
 /// next look finds the values already there and changes nothing.
 #[test]

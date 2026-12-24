@@ -605,7 +605,11 @@ pub(crate) fn show_pages(
             }
 
             if app.view == MainView::CheckGames {
-                app.show_dat_sources_page_mode(ui, false);
+                app.show_dat_sources_page_mode(
+                    ui,
+                    false,
+                    crate::dat_sources_page::front::DatPagePart::All,
+                );
                 return;
             }
             if app.view == MainView::Home && app.ui_mode == GuiMode::Simple {

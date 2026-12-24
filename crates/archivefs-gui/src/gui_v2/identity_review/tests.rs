@@ -38,6 +38,7 @@ fn known(state: State, title: Option<&str>) -> DatKnowledge {
         candidates: Vec::new(),
         technical: "technical".into(),
         header: Default::default(),
+        chosen_by_person: false,
         saved: None,
     }
 }
@@ -313,6 +314,39 @@ fn the_name_without_a_release_number_is_shown_in_any_order() {
     old.stale = true;
     let best = DatKnowledge::best(vec![exact("2921 - Game (USA)"), old]).unwrap();
     assert_eq!(best.title.as_deref(), Some("2921 - Game (USA)"));
+}
+
+/// As in a rename: no catalogue's name goes before the title the person chose.
+#[test]
+fn the_title_the_person_chose_is_shown_before_any_catalogues() {
+    let choice = |saved: &str| {
+        let mut chosen = summary(State::VerifiedSingleMatch {
+            algorithm: "SHA-1".into(),
+        });
+        chosen.canonical.canonical_dat_name = Some(saved.into());
+        chosen.person_choice = Some(archivefs_core::dat::title_choice::PersonTitleChoice {
+            title: saved.into(),
+            offered: vec![saved.into(), "Another (USA)".into()],
+            chosen_at: "now".into(),
+        });
+        DatKnowledge::from_summary(&chosen)
+    };
+    let mine = "2921 - Mine (Europe)";
+    for all in [
+        vec![choice(mine), exact("Mine (Europe)")],
+        vec![exact("Mine (Europe)"), choice(mine)],
+        vec![choice(mine), known(State::Probable, Some("x"))],
+    ] {
+        assert_eq!(
+            DatKnowledge::best(all).unwrap().title.as_deref(),
+            Some(mine)
+        );
+    }
+    // Out of date it counts no more than any other.
+    let mut old = choice(mine);
+    old.stale = true;
+    let best = DatKnowledge::best(vec![old, exact("Mine (Europe)")]).unwrap();
+    assert_eq!(best.title.as_deref(), Some("Mine (Europe)"));
 }
 
 fn summary(state: State) -> LibraryDatIdentitySummary {

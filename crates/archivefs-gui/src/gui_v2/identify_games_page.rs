@@ -12,7 +12,7 @@ use eframe::egui;
 use super::App;
 use super::identity_review_page::{CheckSummary, summarize_platform};
 use super::library::UNKNOWN_PLATFORM;
-use super::routes::{Route, ToolPage};
+use super::routes::{Route, Section, ToolPage};
 use crate::dat_sources_page::simple::ArcadeSetupState;
 use crate::ui::page_kit::{self, Chip};
 
@@ -67,14 +67,22 @@ pub(super) struct Tally {
 }
 
 impl Tally {
-    fn add(&mut self, part: &Buckets) {
+    /// `special_lists_only`: nothing but special lists were asked about these
+    /// games, so what is not in them still waits for a normal one, as on the
+    /// catalogue page.
+    fn add(&mut self, part: &Buckets, special_lists_only: bool) {
         let waiting = |why| part.waiting.get(&why).copied().unwrap_or(0);
         self.games += part.current_games - part.file_moved;
         self.identified += part.verified + part.arcade_sets_checked;
         self.choose += part.needs_choice;
-        self.not_confirmed += part.checked_unsettled;
-        self.not_listed += part.checked_no_match;
+        if special_lists_only {
+            self.no_catalogue += part.checked_unsettled + part.checked_no_match;
+        } else {
+            self.not_confirmed += part.checked_unsettled;
+            self.not_listed += part.checked_no_match;
+        }
         self.not_checked += part.ready_to_check
+            + part.tried_again_later
             + part.needs_checking_again
             + part.unplaced
             + waiting(WaitingFor::FileAccess)
@@ -98,7 +106,9 @@ impl Tally {
 fn tallies(counts: &CollectionCounts) -> BTreeMap<String, Tally> {
     let mut systems: BTreeMap<String, Tally> = BTreeMap::new();
     for (system, part) in &counts.by_system {
-        systems.entry(library_name(system)).or_default().add(part);
+        let special = counts.special_lists_only(system);
+        let tally = systems.entry(library_name(system)).or_default();
+        tally.add(part, special);
     }
     systems.remove(UNKNOWN_PLATFORM);
     systems.retain(|_, tally| tally.games > 0);
@@ -109,6 +119,24 @@ fn tallies(counts: &CollectionCounts) -> BTreeMap<String, Tally> {
 struct Card {
     platform: String,
     tally: Tally,
+    /// Games an emulator installed itself. With the tally's games they are the
+    /// Library's number.
+    installed: usize,
+}
+
+impl Card {
+    /// Every game of the system, the installed ones by name.
+    fn games_words(&self) -> String {
+        let games = lists::games(self.tally.games);
+        match self.installed {
+            0 => games,
+            1 => format!("{games} and 1 installed game"),
+            n => format!(
+                "{games} and {} installed games",
+                super::job_card::count(n as u64)
+            ),
+        }
+    }
 }
 
 /// The plain-words result for one system, in a sentence a player can read
@@ -152,6 +180,19 @@ enum Pressed {
 }
 
 impl App {
+    /// Opens a page from the sidebar. Its own entry, clicked while Identify
+    /// Games shows one system or one list, goes back to the top of that page.
+    /// Coming from another page keeps what was open there.
+    pub(super) fn go_from_sidebar(&mut self, route: Route, context: &egui::Context) {
+        if route == Route::Section(Section::Check) && self.router.current == route {
+            self.check_platform = None;
+            self.verification = None;
+            self.identify_games.listed = None;
+            super::page_memory::go_to_top(context);
+        }
+        self.go(route);
+    }
+
     fn identify_made(&self) -> Made {
         (
             std::sync::Arc::as_ptr(&self.library) as usize,
@@ -166,19 +207,32 @@ impl App {
         {
             return cards.clone();
         }
+        // Installed games have no file to compare, so they are in no part.
+        let mut installed: BTreeMap<&str, usize> = BTreeMap::new();
+        for game in self.library.games.iter().filter(|g| g.is_installed_game()) {
+            *installed.entry(game.platform.as_str()).or_default() += 1;
+        }
+        let installed = |system: &str| installed.get(system).copied().unwrap_or(0);
         let cards: Vec<Card> = match &self.auto_identify.counts {
             Some(counts) => tallies(counts)
                 .into_iter()
-                .map(|(platform, tally)| Card { platform, tally })
+                .map(|(platform, tally)| Card {
+                    installed: installed(&platform),
+                    platform,
+                    tally,
+                })
                 .collect(),
             None => self
                 .library
-                .platforms
-                .iter()
+                .totals()
+                .map(|(platform, games)| (platform, games.saturating_sub(installed(platform))))
+                // A game that is not here cannot be read.
+                .filter(|(_, games)| *games > 0)
                 .map(|(platform, games)| Card {
+                    installed: installed(platform),
                     platform: platform.clone(),
                     tally: Tally::before_the_count(
-                        *games,
+                        games,
                         &summarize_platform(&self.library, platform),
                     ),
                 })
@@ -209,15 +263,15 @@ impl App {
         }
         let mut rows = Vec::new();
         if let Some(counts) = &self.auto_identify.counts {
+            let special = counts.special_lists_only(platform);
             for game in self
                 .library
                 .games
                 .iter()
                 .filter(|game| game.platform == platform)
             {
-                if let Some((order, label)) =
-                    counts.by_game.get(&game.archive.id).and_then(row_label)
-                {
+                let check = counts.by_game.get(&game.archive.id);
+                if let Some((order, label)) = check.and_then(|check| row_label(check, special)) {
                     rows.push((order, game.archive.id, label));
                 }
             }
@@ -233,7 +287,12 @@ impl App {
     pub(super) fn identify_system_cards(&mut self, ui: &mut egui::Ui) {
         let cards = self.identify_cards();
         if cards.is_empty() {
-            ui.label("Add a game folder first, then come back to identify your games.");
+            ui.label(match self.library.games.is_empty() {
+                true => "Add a game folder first, then come back to identify your games.",
+                false => {
+                    "The files of all your games are missing, so there is nothing to identify."
+                }
+            });
             return;
         }
         // Arcade readiness is read from the saved DAT registry, the same way
@@ -275,15 +334,7 @@ impl App {
                         .size(page_kit::H3)
                         .strong(),
                     );
-                    ui.label(format!(
-                        "{} {}",
-                        count(card.tally.games),
-                        if card.tally.games == 1 {
-                            "game"
-                        } else {
-                            "games"
-                        }
-                    ));
+                    ui.label(card.games_words());
                 });
             });
             ui.add_space(6.0);

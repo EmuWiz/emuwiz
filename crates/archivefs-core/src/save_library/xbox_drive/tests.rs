@@ -1791,3 +1791,97 @@ fn a_title_folder_listed_twice_is_refused_as_damage() {
     );
     assert!(game_backups(&root, "4D530004").is_empty());
 }
+
+/// A second whole-drive backup "B" of the journey's drive whose first save
+/// differs from both the played drive (X) and the journey's backup (A); the
+/// drive is left as the played one. Backups are named by the second, so this
+/// one waits a moment past the journey's.
+fn second_backup(j: &Journey) -> (crate::save_snapshots::SaveSnapshot, Vec<u8>) {
+    let mut other = j.data.clone();
+    other[1] ^= 0x5A;
+    let played = std::fs::read(&j.drive).unwrap();
+    let (mut disk, _) = console_drive();
+    disk.cluster(7, &other[..CLUSTER as usize]);
+    std::fs::remove_file(&j.drive).unwrap();
+    disk.qcow2(&j.drive, |_, _| {});
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let b = backup_drive(&j.context(), &Sees(EmulatorQuiescence::Closed)).unwrap();
+    let wanted = first_save_bytes(&j.drive);
+    std::fs::remove_file(&j.drive).unwrap();
+    std::fs::write(&j.drive, played).unwrap();
+    (b, wanted)
+}
+
+fn restore_backup(j: &Journey, snapshot: &crate::save_snapshots::SaveSnapshot) {
+    let closed = Sees(EmulatorQuiescence::Closed);
+    let preview = preview_drive_restore(snapshot, &j.context(), &closed).unwrap();
+    j.now.set(j.now.get() + 1);
+    restore_drive(
+        snapshot,
+        &preview,
+        &j.context(),
+        &j.backups,
+        &j.receipts,
+        &closed,
+        j.now.get(),
+    )
+    .unwrap();
+}
+
+/// Review B1 (2026-12-24), Xbox drive: each Undo takes the first listed
+/// record, as the page's "Undo last drive restore" does.
+fn undo_first_listed(j: &Journey) {
+    let first = drive_restores(&j.drive, &j.backups, &j.receipts)
+        .into_iter()
+        .next()
+        .expect("an Undo is offered");
+    undo_drive_restore(&first, &Sees(EmulatorQuiescence::Closed)).unwrap();
+}
+
+/// X, then A, B, A: three Undos end at the played drive X.
+#[test]
+fn three_drive_undos_after_restoring_a_b_a_reach_the_played_drive() {
+    let j = Journey::new();
+    let (b, b_bytes) = second_backup(&j);
+    for snapshot in [&j.backup, &b, &j.backup] {
+        restore_backup(&j, snapshot);
+    }
+    for expected in [&b_bytes, &j.data, &j.played] {
+        undo_first_listed(&j);
+        assert_eq!(&first_save_bytes(&j.drive), expected);
+    }
+}
+
+/// X, then A, B, A, B (the second A to B reuses the first one's record):
+/// four Undos end at the played drive X.
+#[test]
+fn four_drive_undos_after_restoring_a_b_a_b_reach_the_played_drive() {
+    let j = Journey::new();
+    let (b, b_bytes) = second_backup(&j);
+    for snapshot in [&j.backup, &b, &j.backup, &b] {
+        restore_backup(&j, snapshot);
+    }
+    for expected in [&j.data, &b_bytes, &j.data, &j.played] {
+        undo_first_listed(&j);
+        assert_eq!(&first_save_bytes(&j.drive), expected);
+    }
+}
+
+/// ORACLE 2026-12-24: P, then A, B, A; Undo; A again (the third restore's
+/// record is reused and stands, though `.undone` is still beside it). The
+/// Undos then give B, A, P: a restore made again is never passed over.
+#[test]
+fn a_drive_restore_made_again_after_its_undo_is_undone_first() {
+    let j = Journey::new();
+    let (b, b_bytes) = second_backup(&j);
+    for snapshot in [&j.backup, &b, &j.backup] {
+        restore_backup(&j, snapshot);
+    }
+    undo_first_listed(&j);
+    assert_eq!(first_save_bytes(&j.drive), b_bytes);
+    restore_backup(&j, &j.backup);
+    for expected in [&b_bytes, &j.data, &j.played] {
+        undo_first_listed(&j);
+        assert_eq!(&first_save_bytes(&j.drive), expected);
+    }
+}

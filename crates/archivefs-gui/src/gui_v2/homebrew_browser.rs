@@ -571,14 +571,20 @@ fn filters(ui: &mut egui::Ui, state: &mut State) {
             ),
         );
         egui::ComboBox::from_id_salt("homebrew_platform")
-            .selected_text(state.filter.platform.as_deref().unwrap_or("Any platform"))
+            .selected_text(
+                state
+                    .filter
+                    .platform
+                    .as_deref()
+                    .map_or("Any platform", archivefs_core::platform::display_name_for),
+            )
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut state.filter.platform, None, "Any platform");
                 for platform in &state.platforms {
                     ui.selectable_value(
                         &mut state.filter.platform,
                         Some(platform.clone()),
-                        platform,
+                        archivefs_core::platform::display_name_for(platform),
                     );
                 }
             });

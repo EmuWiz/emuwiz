@@ -32,6 +32,12 @@ pub(super) fn plain_error(raw: &str) -> PlainError {
             true,
         );
     }
+    if lower.contains("is empty: it was never set up") {
+        return known(
+            "Your library file is empty. If EmuWiz was closed while it made the library, choose Search for Games. If you had a library here before, restore a backup of it first.",
+            false,
+        );
+    }
     if lower.contains("database is locked") || lower.contains("database is busy") {
         return known(
             "Another EmuWiz window or task is using your library. Wait a moment and try again.",
@@ -133,6 +139,14 @@ mod tests {
         assert!(plain.needs_upgrade);
         assert!(plain.summary.contains("needs the upgrade"));
         assert!(!plain.summary.contains("schema"));
+        assert!(!plain.summary.contains('/'));
+    }
+
+    #[test]
+    fn an_empty_library_file_is_never_offered_the_upgrade() {
+        let plain = plain_error("the library database at /x/y is empty: it was never set up");
+        assert!(!plain.needs_upgrade);
+        assert!(plain.summary.contains("choose Search for Games"));
         assert!(!plain.summary.contains('/'));
     }
 

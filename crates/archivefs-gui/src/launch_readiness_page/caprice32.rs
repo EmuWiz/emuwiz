@@ -39,7 +39,7 @@ pub(crate) const SAVE_CAVEAT: &str = "Caprice32 does not write a game's saves to
 pub(crate) const MANUAL_SAVE: &str = "To keep what the game saved, save the disk yourself before closing Caprice32: press F1, choose Load/Save, then Save, Drive A, select disk.dsk and confirm. EmuWiz keeps that disk for next time. Without this step Caprice32 discards the game's disk changes when it closes.";
 
 /// Whether the game is a disk (kept working disk) rather than a tape.
-fn is_disk(path: &Path) -> bool {
+pub(super) fn is_disk(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("dsk"))
 }

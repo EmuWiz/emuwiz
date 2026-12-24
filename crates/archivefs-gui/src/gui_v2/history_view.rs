@@ -2866,7 +2866,7 @@ fn show_row(
             if let Some(game) = entry.games.first() {
                 let extra = entry.games.len().saturating_sub(1);
                 ui.label(if extra == 0 {
-                    format!("Game: {} · {}", game.title, game.platform)
+                    format!("Game: {} · {}", game.title, archivefs_core::platform::display_name_for(&game.platform))
                 } else {
                     format!("Game: {} and {extra} more", game.title)
                 });
