@@ -1454,7 +1454,36 @@ pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
     }
 }
 
+/// Whether the file is verified now, and only lists that name games by short
+/// codes did it: there is no name to have, but the check itself is proved. A
+/// title a person chose, or storage that cannot confirm the file, is no proof.
+pub(crate) fn proved_without_a_name(rows: &[SavedDatNameRow]) -> bool {
+    let current = || {
+        let rows = rows.iter();
+        rows.filter(|row| row.status == SavedDatEvidenceStatus::Current)
+    };
+    let verified = || current().filter(|row| row.saved_verdict == "verified_single_match");
+    verified().next().is_some()
+        && verified().all(|row| names_games_by_short_code(row.ecosystem) && !row.person_choice)
+        && !current().any(|row| {
+            matches!(
+                row.saved_verdict.as_str(),
+                "conflicting" | "ambiguous_multiple_candidates"
+            )
+        })
+}
+
 impl Database {
+    /// [`proved_without_a_name`] for one library item. Read-only.
+    pub(crate) fn is_proved_without_a_name(
+        &self,
+        archive_id: i64,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+    ) -> Result<bool> {
+        let rows = self.judged_name_rows(archive_id, catalogues)?;
+        Ok(rows.is_some_and(|rows| proved_without_a_name(&rows)))
+    }
+
     /// The verified catalogue name for one library item, judged by the same
     /// currency rule as every other consumer (live file state, catalogue
     /// digest, revision marks). Read-only; no matching or hashing of ROMs.

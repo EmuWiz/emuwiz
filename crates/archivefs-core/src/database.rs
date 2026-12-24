@@ -155,7 +155,9 @@ pub use dat_current::{
     names_games_by_short_code,
 };
 #[cfg(test)]
-pub(crate) use dat_current::{SavedDatNameRow, decide_dat_name, decide_verified_dat_name};
+pub(crate) use dat_current::{
+    SavedDatNameRow, decide_dat_name, decide_verified_dat_name, proved_without_a_name,
+};
 pub use disc_order::DatDiscOrderOutcome;
 #[cfg(test)]
 #[path = "database/catalogue_health_tests.rs"]

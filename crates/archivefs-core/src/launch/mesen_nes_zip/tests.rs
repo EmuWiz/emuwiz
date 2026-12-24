@@ -487,7 +487,6 @@ fn a_mapper_conflict_with_mesens_database_is_settled_by_the_catalogue_header() {
 /// game is verified, so another catalogue's mapper does not stop Mesen's own.
 #[test]
 fn a_game_only_a_software_list_verified_starts_whatever_another_list_says() {
-    use crate::database::{SOFTWARE_LIST_NAMES_NO_FILE, VerifiedDatName};
     let data = member(32, 8, 5);
     let f = fixture("Game (USA).unh", &data);
     let db = MesenNesDb::parse(&db_row(crc_of(&data), 11, 32, 8));
@@ -495,23 +494,15 @@ fn a_game_only_a_software_list_verified_starts_whatever_another_list_says() {
     let text = headered_dat("v", &[(header, &data, headered_sha(&header, &data))]);
     let headered = write_dat(&f, "headered.dat", &text);
     let catalogues = std::collections::HashMap::from([(headered.source_id.clone(), headered)]);
-    let route = |verified: VerifiedDatName| {
-        let evidence = evidence_of(Some(verified), |_| false, &catalogues);
+    let route = |proved: bool| {
+        let evidence = MesenNesCatalogueEvidence::without_a_name(proved, &catalogues);
         let dat = evidence.headered_catalogue.as_ref();
         let dat = dat.map(|one| load_headered_nes_dat(one).unwrap());
-        let verified = evidence.library_verified;
-        (
-            verified,
-            decide_mesen_nes_route(&data, Some(&db), dat.as_ref(), verified),
-        )
+        decide_mesen_nes_route(&data, Some(&db), dat.as_ref(), evidence.library_verified)
     };
-    let by_list = VerifiedDatName::NotUsable(SOFTWARE_LIST_NAMES_NO_FILE.into());
-    assert_eq!(route(by_list), (true, Ok(MesenNesRoute::Native)));
+    assert_eq!(route(true), Ok(MesenNesRoute::Native));
     // Not verified at all: the catalogue's other mapper still counts.
-    assert_eq!(
-        route(VerifiedDatName::None),
-        (false, Err(MESEN_NES_NO_VERIFIED_DATA.into()))
-    );
+    assert_eq!(route(false), Err(MESEN_NES_NO_VERIFIED_DATA.into()));
 }
 
 #[test]

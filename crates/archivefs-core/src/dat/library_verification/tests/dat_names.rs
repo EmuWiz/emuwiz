@@ -168,6 +168,45 @@ fn a_short_code_never_names_a_file() {
     assert_eq!(proved(&[arcade]), "barb2.gba");
 }
 
+/// Without a name, but verified: a game that needs the proof only (to start)
+/// has it. Unconfirmed storage or a person's own choice proves nothing.
+#[test]
+fn a_file_only_a_software_list_verified_is_proved_without_a_name() {
+    use crate::dat::model::DatEcosystem as E;
+    use crate::database::proved_without_a_name;
+    let of = |ecosystem, row: SavedDatNameRow| SavedDatNameRow {
+        ecosystem: Some(ecosystem),
+        ..row
+    };
+    let code = of(E::MAMESoftwareList, ranked("list", 1, "barb2.gba"));
+    let no_match = |status| {
+        let row = row("other", status, "no_match", None);
+        of(E::NoIntro, row)
+    };
+    assert!(proved_without_a_name(std::slice::from_ref(&code)));
+    assert!(proved_without_a_name(&[
+        code.clone(),
+        no_match(Status::Current)
+    ]));
+    assert!(!proved_without_a_name(&[]));
+    assert!(!proved_without_a_name(&[unproved(code.clone())]));
+    let chosen = SavedDatNameRow {
+        person_choice: true,
+        ..code.clone()
+    };
+    assert!(!proved_without_a_name(&[chosen]));
+    let unclear = row(
+        "other",
+        Status::Current,
+        "ambiguous_multiple_candidates",
+        None,
+    );
+    assert!(!proved_without_a_name(&[code.clone(), unclear]));
+    // A catalogue with names verified it: that one's name decides.
+    let named = of(E::NoIntro, ranked("other", 0, "Barbarian II (Europe).gba"));
+    assert!(!proved_without_a_name(&[code, named]));
+}
+
 #[test]
 fn names_of_one_release_give_the_primary_lists_name() {
     let no_intro = ranked("a", 0, "Racer (USA).gba");
