@@ -406,9 +406,16 @@ pub(super) fn show(
             Some(look) => match &look.found {
                 Ok(Some(choice)) => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("{IN_USE} · {} cheat(s)", choice.rows.len()));
+                        let on = choice.rows.iter().filter(|row| row.on_by_default()).count();
+                        ui.label(format!(
+                            "{IN_USE} · {} cheat(s), {on} switched on there",
+                            choice.rows.len()
+                        ));
                         if ui.button("Choose from these").clicked() {
                             in_use = Some(choice.clone());
+                        }
+                        if ui.button("Switch them on or off in RetroArch").clicked() {
+                            state.open_cheats_mods = true;
                         }
                     });
                 }
