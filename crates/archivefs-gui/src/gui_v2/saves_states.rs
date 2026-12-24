@@ -460,6 +460,18 @@ pub(super) struct Silent {
 pub(super) const KEPT_FROM_LAST_CHECK: &str =
     "Not checked this time: its save location did not answer. Shown as it was at the last check.";
 
+/// Why a save kept from the last check offers nothing to do.
+pub(super) const NOT_CHECKED_NO_ACTIONS: &str = "Restore, backups and changes are off for this save until its save location answers again. Refresh to check it.";
+
+/// A save kept from the last check because its location did not answer
+/// ([`keep_unanswered_saves`]): shown, never acted on from this entry.
+pub(super) fn not_checked_now(record: &PersistentStateRecord) -> bool {
+    record
+        .warnings
+        .iter()
+        .any(|warning| warning == KEPT_FROM_LAST_CHECK)
+}
+
 /// A fresh check that left folders out (they did not answer) keeps the saves
 /// the list before it had there, marked as not checked this time, with
 /// their dates and name matches: a folder that hangs never makes its saves
@@ -1312,8 +1324,15 @@ fn show_records(
         summary(ui, &records);
     }
     if let Some(game) = &selected_game {
+        // A save kept from the last check (its location did not answer) is
+        // never a restore or backup target until it is checked again.
+        let checked: Vec<&PersistentStateRecord> = records
+            .iter()
+            .copied()
+            .filter(|record| !not_checked_now(record))
+            .collect();
         let targets = history_targets(
-            &records,
+            &checked,
             game,
             &app.library.games,
             &app.saves_states.state_names,
@@ -1322,7 +1341,7 @@ fn show_records(
                 .ps1_unique(game.archive.id, app.library_number),
         );
         let untied = untied_battery_saves(
-            &records,
+            &checked,
             game,
             &app.library.games,
             &app.saves_states.state_names,
@@ -1508,6 +1527,7 @@ fn show_records(
         let locations = inventory
             .records
             .iter()
+            .filter(|record| !not_checked_now(record))
             .filter_map(|record| {
                 super::card_restore::card_location(record, &inventory.records).ok()
             })
@@ -1554,7 +1574,10 @@ fn show_records(
                         },
                     );
                     super::save_state_guidance::show(ui, record, state_target.as_ref());
-                    if association == Some(GameAssociation::MatchedBySaveSerial) {
+                    if not_checked_now(record) {
+                        // Shown as it was; nothing may act on the old entry.
+                        ui.colored_label(theme::warning(ui), NOT_CHECKED_NO_ACTIONS);
+                    } else if association == Some(GameAssociation::MatchedBySaveSerial) {
                         serial_match_note(ui);
                     } else if let Some(
                         kind @ (GameAssociation::MatchedByFilename

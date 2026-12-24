@@ -13980,3 +13980,39 @@ fn a_save_location_that_did_not_answer_is_named_never_shown_as_no_saves() {
         "never 'no saves' for a location that was not read"
     );
 }
+
+/// ORACLE 2026-12-24: a save kept from the last check because its location
+/// did not answer is shown, but nothing is offered on its old entry.
+#[test]
+fn a_save_not_checked_this_time_offers_no_restore_or_change() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut record = state_record(PersistentStateType::NativeSave, StateEmulator::RetroArch);
+    record
+        .warnings
+        .push(super::saves_states::KEPT_FROM_LAST_CHECK.into());
+    app.saves_states.inventory = Some(saves_inventory(vec![record]));
+    app.router.current = Route::Section(Section::Saves);
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::NOT_CHECKED_NO_ACTIONS)),
+        "says why nothing is offered"
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::RESTORE_FROM_GAME)),
+        "no restore route from the old entry"
+    );
+    // The same save checked now gets its usual row.
+    let checked = state_record(PersistentStateType::NativeSave, StateEmulator::RetroArch);
+    app.saves_states.inventory = Some(saves_inventory(vec![checked]));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::NOT_CHECKED_NO_ACTIONS))
+    );
+}
