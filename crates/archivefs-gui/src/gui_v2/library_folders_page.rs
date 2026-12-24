@@ -44,9 +44,9 @@ pub(super) struct State {
     /// itself again does not wipe it.
     error_from_action: bool,
     last_was_load: bool,
-    /// Games without a system, counted once per library size (never on every
-    /// redraw): `(games in the library, games without a system)`.
-    without_system: Option<(usize, usize)>,
+    /// Games without a system, counted once per shown library (never on every
+    /// redraw): `(App::library_number, games without a system)`.
+    without_system: Option<(u64, usize)>,
 }
 
 /// What the background job does.
@@ -175,6 +175,23 @@ fn rescan_each(
 /// Game Library is, so a newcomer with well-named folders takes no detour.
 fn detect_systems_is_main_step(library_loaded: bool, games_without_system: usize) -> bool {
     !library_loaded || games_without_system > 0
+}
+
+/// The cached count for this library, counting only when a different library
+/// (a reload, however many games it holds) has taken the place of the last.
+fn counted_once(
+    cache: &mut Option<(u64, usize)>,
+    library_number: u64,
+    count: impl FnOnce() -> usize,
+) -> usize {
+    match *cache {
+        Some((number, counted)) if number == library_number => counted,
+        _ => {
+            let counted = count();
+            *cache = Some((library_number, counted));
+            counted
+        }
+    }
 }
 
 impl App {
@@ -372,20 +389,18 @@ impl App {
         // so the person is never left on a result with nowhere to go.
         let mut next_step = None;
         let without_system = if self.library_folders.report.is_some() {
-            let games = self.library.games.len();
-            match self.library_folders.without_system {
-                Some((counted_for, count)) if counted_for == games => count,
-                _ => {
-                    let count = self
-                        .library
+            let library = &self.library;
+            counted_once(
+                &mut self.library_folders.without_system,
+                self.library_number,
+                || {
+                    library
                         .games
                         .iter()
                         .filter(|game| game.platform == super::library::UNKNOWN_PLATFORM)
-                        .count();
-                    self.library_folders.without_system = Some((games, count));
-                    count
-                }
-            }
+                        .count()
+                },
+            )
         } else {
             0
         };
@@ -779,7 +794,23 @@ mod friendly_time_tests {
 
 #[cfg(test)]
 mod next_step_tests {
-    use super::detect_systems_is_main_step;
+    use super::{counted_once, detect_systems_is_main_step};
+
+    #[test]
+    fn the_count_is_taken_again_when_the_library_is_reloaded_with_the_same_number_of_games() {
+        let mut cache = None;
+        // 10 games, 4 without a system.
+        assert_eq!(counted_once(&mut cache, 7, || 4), 4);
+        // Redraws of the same library never count again.
+        assert_eq!(
+            counted_once(&mut cache, 7, || panic!("counted on a redraw")),
+            4
+        );
+        // Detect Systems placed them; the library reloaded (still 10 games).
+        let after = counted_once(&mut cache, 8, || 0);
+        assert_eq!(after, 0);
+        assert!(!detect_systems_is_main_step(true, after));
+    }
 
     #[test]
     fn detect_systems_leads_when_games_have_no_system() {
