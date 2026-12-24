@@ -38,3 +38,25 @@ fn the_panel_is_there_where_a_saved_disk_is_kept_and_absent_elsewhere() {
     // A disc image is played in place too.
     assert_eq!(row(&request("Sega Saturn", "/games/made-up.cue")), None);
 }
+
+#[test]
+fn a_refused_retroarch_start_is_not_shown_as_program_text() {
+    use super::{RetroArchLaunchKey, RetroArchLaunchStage, RetroArchLaunchState};
+    use archivefs_core::launch::{LaunchExecutionError, LaunchSpawnError};
+    let made_up = request("Commodore 64", "/games/made-up.d64");
+    let mut state = RetroArchLaunchState::default();
+    state.tracked = Some((
+        RetroArchLaunchKey::from_request(&made_up),
+        RetroArchLaunchStage::Failed {
+            error: LaunchExecutionError::Spawn(LaunchSpawnError::Spawn(std::io::Error::other(
+                "the settings file has no entry for the saves folder",
+            ))),
+        },
+    ));
+    let shown = state.failure_detail().expect("a failure is shown");
+    assert_eq!(shown, "the settings file has no entry for the saves folder");
+    assert!(
+        !shown.contains("Spawn(") && !shown.contains("Custom {"),
+        "{shown}"
+    );
+}

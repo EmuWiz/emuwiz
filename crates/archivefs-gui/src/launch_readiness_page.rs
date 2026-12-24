@@ -3830,7 +3830,12 @@ impl RetroArchLaunchState {
 
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
-            Some((_, RetroArchLaunchStage::Failed { error })) => Some(format!("{error:?}")),
+            // The program's own wording of what failed (for a refusal its kind and
+            // reason, for a failed start the system's message), not the Rust
+            // debug text of the error value.
+            Some((_, RetroArchLaunchStage::Failed { error })) => {
+                Some(launch_error_message(error).1)
+            }
             Some((_, RetroArchLaunchStage::FailedCheats { message })) => Some(message.clone()),
             _ => None,
         }
