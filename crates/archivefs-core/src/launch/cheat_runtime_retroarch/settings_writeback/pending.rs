@@ -376,18 +376,14 @@ fn state_of(outcome: &Writeback) -> (WaitingState, Option<String>, Option<PathBu
         // What was left out is carried in `reason`, which a finished state
         // does not otherwise use (an older EmuWiz ignores it there), so it
         // is still said after a restart.
-        Writeback::Partly {
-            done,
-            include_held_back,
-            newer_account,
-        } => {
+        Writeback::Partly { done, left } => {
             let (state, _, kept) = match **done {
-                Writeback::NothingChanged if *include_held_back => {
+                Writeback::NothingChanged if left.include_held_back => {
                     (WaitingState::NotAdded, None, None)
                 }
                 _ => state_of(done),
             };
-            let said = super::left_out_words(*include_held_back, newer_account);
+            let said = left.words();
             (state, Some(said).filter(|s| !s.is_empty()), kept)
         }
     }

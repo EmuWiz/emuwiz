@@ -440,15 +440,10 @@ fn a_file_with_an_include_gets_no_added_settings() {
     };
     played(&c, &[("fps_show", "true"), ("video_fullscreen", "true")]);
     let r = write_back(&w);
-    let Writeback::Partly {
-        done,
-        include_held_back,
-        ..
-    } = &r
-    else {
+    let Writeback::Partly { done, left } = &r else {
         panic!("{r:?}");
     };
-    assert!(*include_held_back);
+    assert!(left.include_held_back);
     assert!(matches!(&**done, Writeback::Saved { keys, .. } if keys == &["video_fullscreen"]));
     assert!(!fs::read_to_string(&w.real).unwrap().contains("fps_show"));
     assert!(r.words().contains("#include"), "{}", r.words());
@@ -569,16 +564,11 @@ fn an_account_setting_is_saved_without_its_value_and_never_kept_aside() {
     );
     fs::write(&c.w.real, format!("{REAL}cheevos_token = \"tok-newer\"\n")).unwrap();
     let r = write_back(&c.w);
-    let Writeback::Partly {
-        done,
-        newer_account,
-        ..
-    } = &r
-    else {
+    let Writeback::Partly { done, left } = &r else {
         panic!("{r:?}");
     };
     assert!(matches!(&**done, Writeback::Saved { keys, .. } if keys == &["fps_show"]));
-    assert_eq!(newer_account, &["cheevos_token"]);
+    assert_eq!(left.newer_account, &["cheevos_token"]);
     let now = fs::read_to_string(&c.w.real).unwrap();
     assert!(
         now.contains("tok-newer") && !now.contains("tok-from-play"),
@@ -608,4 +598,96 @@ fn addresses_and_access_keys_are_account_settings() {
     for key in ["video_fullscreen", "input_player1_a", "menu_driver"] {
         assert!(!account_like(key), "{key}");
     }
+}
+
+/// An override file in the configuration folder next to the player's file.
+fn override_file(c: &Case, core: &str, name: &str, text: &str) {
+    let dir = c.w.real.parent().unwrap().join("config").join(core);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(name), text).unwrap();
+}
+
+/// A value that came from a game, core or folder override (or a remap) is not
+/// the player's: with a short file it is never added to the main file, and
+/// nothing is said about it; the player's own change is still kept.
+#[test]
+fn an_override_value_is_never_added_to_a_short_file() {
+    for (core, name, line) in [
+        (
+            "Genesis Plus GX",
+            "Batman Returns (World).cfg",
+            "video_font_size",
+        ),
+        ("Genesis Plus GX", "Genesis Plus GX.cfg", "video_font_size"),
+        ("Genesis Plus GX", "Folder Name.cfg", "video_font_size"),
+        (
+            "Genesis Plus GX",
+            "Batman Returns (World).rmp",
+            "video_font_size",
+        ),
+    ] {
+        let c = case();
+        override_file(&c, core, name, &format!("{line} = \"61.000000\"\n"));
+        played(&c, &[(line, "61.000000"), ("fps_show", "true")]);
+        let r = write_back(&c.w);
+        let Writeback::Saved { keys, .. } = &r else {
+            panic!("{name}: {r:?}");
+        };
+        assert_eq!(keys, &["fps_show"], "{name}");
+        let now = fs::read_to_string(&c.w.real).unwrap();
+        assert!(!now.contains(line), "{name}: {now}");
+        assert!(!r.words().contains("61"), "{name}");
+    }
+}
+
+/// A long file that lists the setting: RetroArch writes the override's value
+/// on exit, which looks like a change; it is not written, and nothing said.
+#[test]
+fn an_override_value_is_not_written_over_a_listed_setting() {
+    let c = case();
+    override_file(&c, "Core", "Game.cfg", "audio_volume = \"-12.000000\"\n");
+    played(&c, &[("audio_volume", "-12.000000")]);
+    assert_eq!(write_back(&c.w), Writeback::NothingChanged);
+    assert_eq!(fs::read_to_string(&c.w.real).unwrap(), REAL);
+}
+
+/// Changed during play and listed in an override: not guessed. The main file
+/// stays as it is and the name is said (never a value).
+#[test]
+fn a_setting_the_player_changed_that_an_override_lists_is_left_and_named() {
+    let c = case();
+    override_file(&c, "Core", "Game.cfg", "audio_volume = \"-12.000000\"\n");
+    played(
+        &c,
+        &[("audio_volume", "-3.000000"), ("video_fullscreen", "true")],
+    );
+    let r = write_back(&c.w);
+    let Writeback::Partly { done, left } = &r else {
+        panic!("{r:?}");
+    };
+    assert!(matches!(&**done, Writeback::Saved { keys, .. } if keys == &["video_fullscreen"]));
+    assert_eq!(left.overridden, &["audio_volume"]);
+    let now = fs::read_to_string(&c.w.real).unwrap();
+    assert!(now.contains("audio_volume = \"0.000000\""), "{now}");
+    assert!(r.words().contains("audio_volume"));
+    assert!(!r.words().contains("-3.0") && !r.words().contains("-12.0"));
+}
+
+/// An override that exists but cannot be read: nothing it might cover is
+/// added, and it is said; settings the file already lists are still kept.
+#[test]
+fn an_unreadable_override_stops_additions_and_is_said() {
+    let c = case();
+    let dir = c.w.real.parent().unwrap().join("config/Core");
+    fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&c.w.real, dir.join("Game.cfg")).unwrap();
+    played(&c, &[("fps_show", "true"), ("video_fullscreen", "true")]);
+    let r = write_back(&c.w);
+    let Writeback::Partly { done, left } = &r else {
+        panic!("{r:?}");
+    };
+    assert!(matches!(&**done, Writeback::Saved { keys, .. } if keys == &["video_fullscreen"]));
+    assert!(left.override_unreadable);
+    assert!(!fs::read_to_string(&c.w.real).unwrap().contains("fps_show"));
+    assert!(r.words().contains("override"), "{}", r.words());
 }
