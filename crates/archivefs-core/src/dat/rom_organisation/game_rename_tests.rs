@@ -5518,6 +5518,7 @@ fn a_bulk_rename_with_a_save_drive_away_renames_nothing() {
         unavailable: vec![super::game_rename::UnavailableSaveFolder {
             folder: PathBuf::from("/mnt/made-up/saves"),
             setting: "savefile_directory in /made-up/retroarch.cfg".into(),
+            no_answer: false,
         }],
         ..Default::default()
     };
@@ -5530,6 +5531,115 @@ fn a_bulk_rename_with_a_save_drive_away_renames_nothing() {
     );
     assert!(lib.game.exists());
     assert!(!lib.root.join("nes").join("Zelda (USA).nes").exists());
+}
+
+/// ORACLE (2026-12-24): a save folder that is not there and one that did not
+/// answer or could not be read both refuse, but they are told apart. Only the
+/// first asks whether a drive is connected; the second says EmuWiz could not
+/// look into it just now and to try again. Rename, move and Undo alike.
+#[cfg(unix)]
+#[test]
+fn a_save_folder_not_there_and_one_that_cannot_be_read_are_told_apart() {
+    use super::game_rename::{
+        AwayFor, SaveDriveView, save_drive_away_on_undo, save_drive_away_refusal,
+    };
+    use crate::emulator_environment::retroarch::SaveDirectoryStatus as S;
+    use std::os::unix::fs::PermissionsExt;
+    let zelda = Path::new("/games/Zelda.nes");
+
+    // Not there: a drive that is away.
+    let (_home, env) =
+        retroarch_home("savefile_directory = \"/mnt/emuwiz-made-up-drive-not-there/saves\"\n");
+    let found = RetroArchSaveLocations::discover_with_drives(&env, &SaveDriveView::default());
+    assert_eq!(found.unavailable.len(), 1, "{found:?}");
+    assert!(!found.unavailable[0].no_answer, "{found:?}");
+    let refused = super::game_rename::find_retroarch_saves(zelda, &found).unwrap_err();
+    assert!(
+        refused.contains("is not available (is its drive connected?)"),
+        "{refused}"
+    );
+    assert!(refused.contains("Nothing was renamed"), "{refused}");
+    assert!(!refused.contains("could not look into"), "{refused}");
+
+    // Could not be read: a folder in the home folder EmuWiz may not enter.
+    let (home, env) = retroarch_home("savefile_directory = \"~/locked/saves\"\n");
+    let locked = home.path().join("locked");
+    std::fs::create_dir_all(locked.join("saves")).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        // Running as root: a folder without permission can still be read.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped the unreadable-folder half: permissions do not apply here");
+    } else {
+        let found = RetroArchSaveLocations::discover_with_drives(&env, &SaveDriveView::default());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(found.unavailable.len(), 1, "{found:?}");
+        assert!(found.unavailable[0].no_answer, "{found:?}");
+        let refused = super::game_rename::find_retroarch_saves(zelda, &found).unwrap_err();
+        assert!(
+            refused.contains("EmuWiz could not look into your save folder")
+                && refused.contains("just now")
+                && refused.contains("Nothing was renamed")
+                && refused.contains("Try again in a moment."),
+            "{refused}"
+        );
+        assert!(!refused.contains("drive connected"), "{refused}");
+    }
+
+    // The words for a move and an Undo, each kind.
+    let folder = |path: &str, no_answer| super::game_rename::UnavailableSaveFolder {
+        folder: PathBuf::from(path),
+        setting: "savefile_directory in retroarch.cfg".into(),
+        no_answer,
+    };
+    let quiet = [folder("/home/user/saves", true)];
+    let moved = save_drive_away_refusal(&quiet, AwayFor::Move);
+    assert!(moved.contains("could not look into") && moved.contains("Nothing was moved"));
+    assert!(!moved.contains("drive connected") && !moved.contains("gone for good"));
+    let undo = save_drive_away_on_undo(&quiet, false);
+    assert!(undo.contains("could not look into") && undo.contains("Press Undo again in a moment."));
+    assert!(!undo.contains("Connect the drive"), "{undo}");
+    let gone = [folder("/media/user/saves", false)];
+    let undo = save_drive_away_on_undo(&gone, false);
+    assert!(undo.contains("is its drive connected?") && undo.contains("Connect the drive"));
+    // Both at once: each named under its own sentence.
+    let both = save_drive_away_refusal(
+        &[
+            folder("/media/user/saves", false),
+            folder("/home/user/states", true),
+        ],
+        AwayFor::Rename,
+    );
+    assert!(
+        both.contains("Your save folder /media/user/saves is not available"),
+        "{both}"
+    );
+    assert!(
+        both.contains("could not look into your save folder /home/user/states"),
+        "{both}"
+    );
+
+    // Which kind the drive table gives: not there, or no answer.
+    let view = SaveDriveView {
+        listed: vec![PathBuf::from("/var/mnt/data")],
+        mounted: vec![PathBuf::from("/")],
+    };
+    assert_eq!(
+        view.trouble(Path::new("/mnt/disk/saves"), S::Missing),
+        Some(false)
+    );
+    assert_eq!(
+        view.trouble(Path::new("/mnt/disk/saves"), S::Uncheckable),
+        Some(true)
+    );
+    assert_eq!(
+        view.trouble(Path::new("/var/mnt/data/saves"), S::Uncheckable),
+        Some(false)
+    );
+    assert_eq!(
+        view.trouble(Path::new("/home/user/saves"), S::Missing),
+        None
+    );
 }
 
 /// Reviewer C B1 and ORACLE point 2: links are followed before a save
@@ -5679,6 +5789,7 @@ fn undo_waits_for_a_save_drive_that_is_away_and_goes_through_after() {
             unavailable: vec![UnavailableSaveFolder {
                 folder: PathBuf::from("/mnt/made-up/saves"),
                 setting: "savefile_directory in /made-up/retroarch.cfg".into(),
+                no_answer: false,
             }],
             ..Default::default()
         }
@@ -5742,6 +5853,7 @@ fn an_interrupted_undo_says_nothing_more_was_undone() {
     let away = [UnavailableSaveFolder {
         folder: PathBuf::from("/media/user/saves"),
         setting: "savefile_directory in retroarch.cfg".into(),
+        no_answer: false,
     }];
     assert!(save_drive_away_on_undo(&away, true).contains("Nothing more was undone"));
     let before = save_drive_away_on_undo(&away, false);
