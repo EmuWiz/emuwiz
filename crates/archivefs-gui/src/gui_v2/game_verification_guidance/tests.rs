@@ -360,7 +360,7 @@ fn guidance_rendering_names_the_reason_and_navigation_action() {
         },
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show(ui, &guidance, Action::Audit, None);
+                show(ui, &guidance, Action::Audit, None, false);
             });
         },
     );
@@ -380,7 +380,9 @@ fn guidance_rendering_names_the_reason_and_navigation_action() {
         gather(&shape.shape, &mut texts);
     }
     assert!(
-        texts.iter().any(|t| t == "Verification: Not checked yet"),
+        texts
+            .iter()
+            .any(|t| t == "Catalogue check: Not checked yet"),
         "{texts:?}"
     );
     // The one-game check has one button, under "More for this game"; the
@@ -399,7 +401,7 @@ fn guidance_rendering_names_the_reason_and_navigation_action() {
     assert!(
         !texts
             .iter()
-            .any(|t| t.starts_with("Verification: Verified"))
+            .any(|t| t.starts_with("Catalogue check: Verified"))
     );
     assert!(
         texts
@@ -448,7 +450,7 @@ fn the_card_points_at_the_one_game_check_and_offers_no_second_button() {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     // The same show function the Game Details dispatch uses.
-                    clicked = show(ui, &guidance, Action::Audit, None);
+                    clicked = show(ui, &guidance, Action::Audit, None, false);
                 });
             },
         )
@@ -1071,7 +1073,7 @@ fn a_checked_game_says_what_was_checked_and_not_that_it_was_not() {
             .unwrap_or_else(|| panic!("no {start}: {texts:#?}"))
     };
     let order = [
-        at("Verification: Checked, no certain match"),
+        at("Catalogue check: Checked, no certain match"),
         at("Checked on 2026-12-22 with"),
         at("Going by the file name, you likely have version 1.0"),
         at("You can keep the game as it is."),
@@ -1212,12 +1214,12 @@ fn an_older_count_never_hides_what_the_last_check_said() {
     for (why, headline, button) in [
         (
             CheckWhy::Ready,
-            "Verification: Checked, no certain match",
+            "Catalogue check: Checked, no certain match",
             None,
         ),
         (
             CheckWhy::Unsettled("only a weak checksum matched".into()),
-            "Verification: Checked, not settled",
+            "Catalogue check: Checked, not settled",
             Some("See why"),
         ),
     ] {
@@ -1253,4 +1255,81 @@ fn an_older_count_never_hides_what_the_last_check_said() {
         assert_eq!(all.matches("you likely have version 1.0").count(), 1);
         assert_eq!(texts.iter().any(|text| text == "See why"), button.is_some());
     }
+}
+
+/// Everything the card puts on screen for one answer.
+fn card_text(guidance: &Guidance, identity_verified: bool) -> Vec<String> {
+    let context = egui::Context::default();
+    let output = context.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 500.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show(ui, guidance, Action::SelectDat, None, identity_verified);
+            });
+        },
+    );
+    fn gather(shape: &egui::Shape, texts: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => texts.push(t.galley.text().to_string()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| gather(shape, texts)),
+            _ => (),
+        }
+    }
+    let mut texts = Vec::new();
+    for shape in output.shapes {
+        gather(&shape.shape, &mut texts);
+    }
+    texts
+}
+
+#[test]
+fn a_verified_game_is_never_asked_to_set_up_a_catalogue() {
+    let f = fixture("PS1", "cue");
+    // No catalogue at all: the card's answer is "no game list yet".
+    let guidance = explain(
+        &f.game,
+        true,
+        true,
+        0,
+        DatProvenanceFreshness::Unknown,
+        Ok(&[]),
+        None,
+    );
+    assert_eq!(Outcome::of(guidance.reason), Outcome::NeedsSetup);
+
+    let verified = card_text(&guidance, true);
+    assert!(
+        verified.iter().any(|t| t == "Catalogue check: not needed"),
+        "{verified:?}"
+    );
+    assert!(
+        !verified.iter().any(|t| t.contains("Needs setup")
+            || t.contains("Set up")
+            || t.contains("needs a trusted")),
+        "{verified:?}"
+    );
+    assert!(
+        !verified.iter().any(|t| t == guidance.action.label()),
+        "{verified:?}"
+    );
+
+    // The same answer for a game that is not verified still says what is
+    // missing and offers the way there.
+    let unverified = card_text(&guidance, false);
+    assert!(
+        unverified
+            .iter()
+            .any(|t| t == "Catalogue check: No game list for this system yet"),
+        "{unverified:?}"
+    );
+    assert!(
+        unverified.iter().any(|t| t == guidance.action.label()),
+        "{unverified:?}"
+    );
 }
