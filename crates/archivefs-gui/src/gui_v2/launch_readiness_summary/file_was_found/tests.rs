@@ -170,7 +170,7 @@ fn a_missing_program_is_said_before_the_identity_is_asked_for() {
     assert_eq!(summary.status, State::Blocked);
     assert_eq!(
         summary.primary_action,
-        Some(ReadinessAction::RecheckReadiness)
+        Some(ReadinessAction::InstallRatarmount)
     );
     assert!(!format!("{summary:?}").contains("Verify identity"));
 }
@@ -227,7 +227,7 @@ fn the_missing_program_is_named() {
     assert!(summary.headline.contains("Ratarmount"));
     assert_eq!(
         summary.primary_action,
-        Some(ReadinessAction::RecheckReadiness)
+        Some(ReadinessAction::InstallRatarmount)
     );
 }
 

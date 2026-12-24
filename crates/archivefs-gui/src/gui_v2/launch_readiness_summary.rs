@@ -91,6 +91,10 @@ pub(crate) enum ReadinessAction {
     /// default, no installation choice, no remembered profile; the next
     /// Play asks again.
     PlayOnceInstead,
+    /// Ratarmount (the program that opens ZIP, 7z and RAR files in place) is
+    /// missing: ask once, then install the project's own checked release into
+    /// EmuWiz's tools folder. Never replaces a Ratarmount the person has.
+    InstallRatarmount,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2239,6 +2243,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
         ReadinessAction::UseOtherCopy(_) => "Use the other copy instead",
         ReadinessAction::PlayOnceInstead => "Play once",
+        ReadinessAction::InstallRatarmount => "Install Ratarmount",
     }
 }
 

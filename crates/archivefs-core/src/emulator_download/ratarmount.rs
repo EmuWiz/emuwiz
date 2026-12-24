@@ -47,14 +47,52 @@ pub fn expected_asset_name(tag: &str) -> Option<String> {
     plain.then(|| format!("ratarmount-{version}-x86_64.AppImage"))
 }
 
+/// What would be installed, and how big the file is as the release says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    pub plan: EmulatorDownloadPlan,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct Sizes {
+    #[serde(default)]
+    assets: Vec<SizedAsset>,
+}
+
+#[derive(Deserialize)]
+struct SizedAsset {
+    name: String,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
 /// What this release would install, read-only. Nothing is written.
 pub fn resolve_plan(
     root: &Path,
     transport: &dyn EmulatorDownloadTransport,
     options: &EmulatorDownloadOptions,
-) -> Result<EmulatorDownloadPlan, DownloadError> {
+) -> Result<Offer, DownloadError> {
     ensure_not_cancelled(options)?;
-    let release = fetch_release_metadata(RELEASE_URL, &SPEC, transport, options)?;
+    validate_endpoint_url(RELEASE_URL, &SPEC, EndpointKind::Metadata, true)?;
+    let mut bytes = Vec::new();
+    download_with_redirects(
+        RELEASE_URL,
+        &SPEC,
+        EndpointKind::Metadata,
+        transport,
+        &mut bytes,
+        options,
+    )?;
+    if bytes.is_empty() {
+        return Err(DownloadError::InvalidRelease(
+            "release metadata response was empty".into(),
+        ));
+    }
+    let release: EmulatorRelease = serde_json::from_slice(&bytes).map_err(|error| {
+        DownloadError::InvalidRelease(format!("release metadata is invalid: {error}"))
+    })?;
+    let sizes: Sizes = serde_json::from_slice(&bytes).unwrap_or_default();
     let release = select_release(std::slice::from_ref(&release), options.release_policy)?;
     let wanted = expected_asset_name(&release.tag_name).ok_or_else(|| {
         DownloadError::InvalidAsset("the release's version is not a plain number".into())
@@ -95,7 +133,12 @@ pub fn resolve_plan(
         fs::symlink_metadata(&destination_path),
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink()
     ) && destination_path.parent().is_some_and(is_emuwiz_managed);
-    Ok(EmulatorDownloadPlan {
+    let size_bytes = sizes
+        .assets
+        .iter()
+        .find(|sized| sized.name == asset.name)
+        .and_then(|sized| sized.size);
+    let plan = EmulatorDownloadPlan {
         emulator_id: ID.into(),
         display_name: SPEC.display_name.into(),
         distribution: EmulatorDistribution::GithubAppImage,
@@ -110,7 +153,8 @@ pub fn resolve_plan(
         destination_path,
         selection_policy: options.release_policy,
         replaces_existing_managed,
-    })
+    };
+    Ok(Offer { plan, size_bytes })
 }
 
 /// Downloads, checks and installs exactly what an approved plan names. The file
@@ -458,7 +502,9 @@ mod tests {
             asset(&full(), Some(digest_of(&bytes))),
         ];
         let t = transport(vec![release_json(all)]);
-        let plan = resolve_plan(root.path(), &t, &EmulatorDownloadOptions::default()).unwrap();
+        let offer = resolve_plan(root.path(), &t, &EmulatorDownloadOptions::default()).unwrap();
+        let plan = offer.plan;
+        assert_eq!(offer.size_bytes, None);
         assert_eq!(plan.asset_name, full());
         assert_eq!(plan.expected_sha256.unwrap(), sha256_hex(&bytes));
         assert!(!plan.replaces_existing_managed);
@@ -478,6 +524,27 @@ mod tests {
         ];
         let t = transport(vec![release_json(twice)]);
         assert!(resolve_plan(root.path(), &t, &EmulatorDownloadOptions::default()).is_err());
+    }
+
+    #[test]
+    fn the_offer_names_the_size_the_release_publishes() {
+        let root = tempfile::tempdir().unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "tag_name": "v1.3.0",
+            "assets": [{
+                "name": full(),
+                "browser_download_url": format!(
+                    "https://github.com/mxmlnkn/ratarmount/releases/download/v1.3.0/{}",
+                    full()
+                ),
+                "digest": digest_of(b"x"),
+                "size": 95_988_216u64,
+            }],
+        }))
+        .unwrap();
+        let t = transport(vec![body]);
+        let offer = resolve_plan(root.path(), &t, &EmulatorDownloadOptions::default()).unwrap();
+        assert_eq!(offer.size_bytes, Some(95_988_216));
     }
 
     #[test]
@@ -506,7 +573,7 @@ mod tests {
             bytes,
         ]);
         let options = EmulatorDownloadOptions::default();
-        let plan = resolve_plan(root, &t, &options).unwrap();
+        let plan = resolve_plan(root, &t, &options).unwrap().plan;
         install(root, &plan, &t, &options).unwrap()
     }
 
@@ -539,7 +606,7 @@ mod tests {
             tampered,
         ]);
         let options = EmulatorDownloadOptions::default();
-        let plan = resolve_plan(root.path(), &t, &options).unwrap();
+        let plan = resolve_plan(root.path(), &t, &options).unwrap().plan;
         assert!(matches!(
             install(root.path(), &plan, &t, &options),
             Err(DownloadError::ChecksumMismatch { .. })

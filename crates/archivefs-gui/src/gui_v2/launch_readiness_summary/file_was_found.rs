@@ -167,8 +167,8 @@ fn not_opened(path: &Path, system: &str, refusal: Checked<Option<MountRefusal>>)
         }
         Checked::Known(Some(MountRefusal::ToolMissing)) => {
             told.title = "EmuWiz needs Ratarmount to play this disc from its ZIP";
-            told.why = "Your game file was found. Install Ratarmount, a free program that opens ZIP files, then press Check again.";
-            told.fix = Some(ReadinessAction::RecheckReadiness);
+            told.why = "Your game file was found. Ratarmount is a free program that opens ZIP files. EmuWiz can install it for you after you say yes; you can also install it yourself and press Check again.";
+            told.fix = Some(ReadinessAction::InstallRatarmount);
         }
         Checked::Known(Some(MountRefusal::TooLarge)) => {
             told.title = "This disc is too big to play smoothly from inside its ZIP";
