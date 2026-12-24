@@ -3557,13 +3557,7 @@ impl App {
         let recovery = &mut self.tools.game_recovery;
         recovery.poll();
         recovery.maintain(ui.ctx());
-        let target = super::game_recovery::Target {
-            game_id: game.archive.id,
-            title: game.title.clone(),
-            path: path.clone(),
-            platform: platform.map(str::to_string),
-            platform_source: game.archive.platform_source.clone(),
-        };
+        let target = super::game_recovery::Target::of(game);
         // Looking opens the file (its index): not for a system whose games
         // may be remote, until the person opens the recovery page.
         let idle = recovery.report_for(path).is_none() && !recovery.is_working_on(path);
