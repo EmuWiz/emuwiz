@@ -2669,6 +2669,72 @@ pub fn is_unfinished_rename(transaction: &RenameTransaction) -> bool {
     unfinished_rename_paths(transaction).is_some()
 }
 
+/// After an Undo that did not finish, or one that held games back: each
+/// renamed file not yet back whose old name is still free, as (its old name,
+/// where it is now). Those names stay reserved for that Undo: no other file
+/// may take one, though the game itself may be renamed back. The reservation
+/// ends by itself when the Undo finishes or the old name is no longer free
+/// (the game renamed back by hand, for example). An ordinary rename never
+/// undone, and an export's links (whose source is the real game), reserve
+/// nothing. One bounded look per name; no answer keeps it reserved.
+pub fn names_an_undo_needs(transaction: &RenameTransaction) -> Vec<(PathBuf, PathBuf)> {
+    names_an_undo_may_need(transaction)
+        .into_iter()
+        .filter(|(old, _)| old_name_still_free(old))
+        .collect()
+}
+
+/// Whether a reserved old name is still free: one bounded look; no answer
+/// keeps it reserved. Asked only for a name a move would really take.
+pub fn old_name_still_free(old: &Path) -> bool {
+    #[cfg(test)]
+    FREE_LOOKS.with(|looks| looks.set(looks.get() + 1));
+    !matches!(
+        crate::source_availability::SourceProber::live().stat_bounded(old, false),
+        crate::source_availability::Bounded::Answered(_)
+    )
+}
+
+#[cfg(test)]
+thread_local!(pub(crate) static FREE_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// [`names_an_undo_needs`] without looking at the disk: the candidates, to
+/// compare in memory first.
+pub fn names_an_undo_may_need(transaction: &RenameTransaction) -> Vec<(PathBuf, PathBuf)> {
+    use crate::dat::rename_apply::model::{EntryState, TransactionOperation, TransactionState};
+    let undo_started = match transaction.state {
+        TransactionState::RollbackFailed => true,
+        // A held game: the Undo put the others back and kept the
+        // transaction Applied for it.
+        TransactionState::Applied => transaction
+            .entries
+            .iter()
+            .any(|entry| entry.state == EntryState::RolledBack),
+        _ => false,
+    };
+    if !undo_started {
+        return Vec::new();
+    }
+    transaction
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(entry.operation, TransactionOperation::RenameMove)
+                && matches!(
+                    entry.state,
+                    EntryState::Applied | EntryState::RollbackFailed
+                )
+        })
+        .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
+        .collect()
+}
+
+/// A path as compared for reserved names: without regard to case (a drive
+/// may ignore it; refusing a little more is harmless).
+fn fold_case(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
 /// The paths of what is unfinished in `transaction`, or `None` when it is
 /// finished. Interrupted (an entry renaming or being put back, or a state
 /// recovery must settle), or sheets not rewritten: every path of it. After
@@ -2765,6 +2831,27 @@ pub fn refuse_if_unfinished_rename(
             "An earlier rename of this game did not finish (History: {}). Open History and Undo it first; it puts the game and its saves back. Nothing was changed.",
             transaction.transaction_id
         ));
+    }
+    // A name an unfinished Undo still needs is never taken by another file;
+    // a file going back to its own old name is that Undo's own wish.
+    let mut moves = vec![(preview.source.as_path(), preview.destination.as_path())];
+    for save in &preview.saves {
+        moves.push((save.source.as_path(), save.destination.as_path()));
+    }
+    for transaction in journals.iter() {
+        // In memory first; one look only for a name a move really takes.
+        for (old, now) in names_an_undo_may_need(transaction) {
+            if moves.iter().any(|(from, to)| {
+                fold_case(to) == fold_case(&old) && fold_case(from) != fold_case(&now)
+            }) && old_name_still_free(&old)
+            {
+                return Err(format!(
+                    "{} is the old name of a file that an earlier Undo could not put back yet (History: {}). Choose another name, or finish that Undo first in History. Nothing was changed.",
+                    file_name_of(&old),
+                    transaction.transaction_id
+                ));
+            }
+        }
     }
     if let Some(problem) = problems.first() {
         return Err(format!(
