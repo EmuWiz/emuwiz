@@ -2989,6 +2989,11 @@ impl App {
                                     ui.label(
                                         RichText::new(&game.platform).color(theme::SECONDARY_TEXT),
                                     );
+                                    if let Some(discs) =
+                                        this.library.disc_lines.get(&game.archive.absolute_path)
+                                    {
+                                        ui.label(RichText::new(discs).color(theme::SECONDARY_TEXT));
+                                    }
                                     let (status, colour) = status_text(game, blue);
                                     match not_ready {
                                         Some(reason) => ui.label(

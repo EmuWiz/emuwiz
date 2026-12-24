@@ -3432,7 +3432,12 @@ impl App {
                 discs: self
                     .game_detail_facts
                     .discs_for(id, &self.library)
-                    .map(|found| found.guidance.headline.as_str()),
+                    .map(|found| {
+                        found
+                            .certain
+                            .as_deref()
+                            .unwrap_or(found.guidance.headline.as_str())
+                    }),
                 // From the BIOS panel's worker; absent until it has answered,
                 // and then the row names the copy and says nothing about
                 // who chose it.
