@@ -309,13 +309,21 @@ fn a_record_whose_drive_did_not_answer_never_offers_undo_and_is_asked_about_agai
     evidence[held].status =
         seal::EvidenceStatus::Unavailable("the drive did not answer in time".into());
     assert!(!evidence[held].status.trusted(), "never trusted");
+    // As the backend builds it: only trusted records become organisations
+    // that can offer Undo.
+    let organisations: Vec<_> = organisations
+        .into_iter()
+        .filter(|transaction| transaction.transaction_id != transaction_id)
+        .collect();
     app.canonical_organisation_history = organisations;
     app.journal_evidence = evidence;
     app.repair_history_read = true;
     app.refresh_history_model();
-    for entry in (app.history_view.entries.iter())
+    let shown: Vec<_> = (app.history_view.entries.iter())
         .filter(|entry| entry.transaction.transaction_id == transaction_id)
-    {
+        .collect();
+    assert!(!shown.is_empty(), "the record is still listed");
+    for entry in shown {
         assert!(
             matches!(
                 entry.undo,

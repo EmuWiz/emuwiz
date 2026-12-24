@@ -793,6 +793,97 @@ fn drawn_at(output: &egui::FullOutput, needle: &str) -> Option<egui::Rect> {
     output.shapes.iter().find_map(|s| visit(&s.shape, needle))
 }
 
+/// A large library showing only its first rows, as at a start: the app,
+/// its context, the load's sender and id, the rows and the last frame.
+fn loading_with_first_rows() -> (
+    egui::Context,
+    App,
+    std::sync::mpsc::Sender<crate::gui_v2::backend::Event>,
+    u64,
+    Vec<archivefs_core::PersistedArchive>,
+    egui::FullOutput,
+) {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let temp = dat_fixture(&names(1));
+    let template = load_library(&temp.db).unwrap().games[0].archive.clone();
+    let count = crate::gui_v2::browse_play::IMMEDIATE_FILTER_LIMIT + 50;
+    let archives = many_archives(&template, count);
+    let mut page_library = Library::new(archives[..300].to_vec());
+    page_library.mark_checks_pending();
+    page_library.mark_storage_pending();
+    let page = start_page::StartPage {
+        indices: Arc::new((0..300).collect()),
+        library: Arc::new(page_library),
+        total: None,
+        view: start_page::view_of(&Filter::default(), false, false).unwrap(),
+        systems: None,
+    };
+    let (sender, id) = show_start_page(&context, &mut app, page);
+    let mut first = Library::new(archives.clone());
+    first.mark_checks_pending();
+    first.mark_storage_pending();
+    sender
+        .send(crate::gui_v2::backend::Event::FirstRows {
+            id,
+            library: Arc::new(first),
+        })
+        .unwrap();
+    app.poll(&context);
+    let size = [1400.0, 900.0];
+    let shown = frame(&context, &mut app, size);
+    assert!(app.browse_play.start_shown.is_some(), "only the first rows");
+    assert!(!app.library.settled(), "the list is still loading");
+    (context, app, sender, id, archives, shown)
+}
+
+/// A click into the drawn "Search games" box, as a person does.
+fn click_search(context: &egui::Context, app: &mut App, shown: &egui::FullOutput) {
+    let size = [1400.0, 900.0];
+    let at = drawn_at(shown, "Search games")
+        .expect("the search box is drawn while loading")
+        .center();
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame_with_events(
+        context,
+        app,
+        size,
+        vec![egui::Event::PointerMoved(at), button(true)],
+    );
+    frame_with_events(context, app, size, vec![button(false)]);
+    frame(context, app, size);
+}
+
+#[test]
+fn a_click_into_the_search_while_loading_focuses_it() {
+    let (context, mut app, _sender, _id, _archives, shown) = loading_with_first_rows();
+    click_search(&context, &mut app, &shown);
+    assert!(context.text_edit_focused(), "the click focuses the search");
+}
+
+#[test]
+fn every_letter_typed_while_loading_is_kept_and_the_box_keeps_the_focus() {
+    let (context, mut app, _sender, _id, _archives, shown) = loading_with_first_rows();
+    click_search(&context, &mut app, &shown);
+    let mut typed = String::new();
+    for letters in ["G", "ame", " ", "0000", "7"] {
+        frame_with_events(
+            &context,
+            &mut app,
+            [1400.0, 900.0],
+            vec![egui::Event::Text(letters.into())],
+        );
+        typed.push_str(letters);
+        assert_eq!(app.filter.search, typed, "after {letters:?}");
+        assert!(context.text_edit_focused(), "focus after {letters:?}");
+    }
+}
+
 #[test]
 fn letters_typed_into_the_search_while_only_the_first_rows_are_there_stay_and_are_answered() {
     let context = egui::Context::default();
