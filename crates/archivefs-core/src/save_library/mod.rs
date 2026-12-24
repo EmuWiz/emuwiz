@@ -348,7 +348,8 @@ fn entries_of(folder: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
 
 /// Lower-case names and paths of what is in a folder on local storage.
 fn listed(folder: &Path, guard: &Guard) -> Vec<(String, PathBuf)> {
-    if !guard.is_local(folder) {
+    // Through the check's gate before is_local looks at it (review X2).
+    if !answers_where_local(guard, folder) || !guard.is_local(folder) {
         return Vec::new();
     }
     entries_of(folder)
@@ -369,13 +370,17 @@ fn listed(folder: &Path, guard: &Guard) -> Vec<(String, PathBuf)> {
 /// (a portable install). Follows the link a launcher name usually is, on
 /// local storage only.
 fn portable_folder(executable: &Path, marker: &str, guard: &Guard) -> Option<PathBuf> {
-    if !guard.is_local(executable) {
+    // Through the check's gate first (review X2): a launcher that is a link
+    // to a local drive that does not answer holds up nothing.
+    if !answers_where_local(guard, executable) || !guard.is_local(executable) {
         return None;
     }
     let real = fs::canonicalize(executable).ok()?;
     let folder = real.parent()?;
     let marker = folder.join(marker);
-    (fs::metadata(&real).is_ok_and(|meta| meta.is_file())
+    (answers_where_local(guard, &real)
+        && fs::metadata(&real).is_ok_and(|meta| meta.is_file())
+        && answers_where_local(guard, &marker)
         && guard.is_local(&marker)
         && fs::metadata(&marker).is_ok_and(|meta| meta.is_file()))
     .then(|| folder.to_path_buf())
@@ -478,8 +483,6 @@ pub fn plain_code(code: &str) -> String {
         .collect()
 }
 
-/// A save folder that was not looked into.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 /// Why a folder was skipped: its drive did not answer in time.
 pub const DID_NOT_ANSWER_NOW: &str =
     "its drive did not answer in time, so it was not read now; nothing was changed";
@@ -511,6 +514,8 @@ pub fn note_unreachable_as_skipped(
     }
 }
 
+/// A save folder that was not looked into.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct SkippedFolder {
     pub path: PathBuf,
     /// Whose, for example `RetroArch save folder`.

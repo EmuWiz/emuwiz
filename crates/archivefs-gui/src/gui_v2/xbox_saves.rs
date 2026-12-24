@@ -526,7 +526,7 @@ pub(super) fn run(job: Job) -> Outcome {
             // One fresh look at the drive file first (owner 2026-12-24).
             archivefs_core::bounded_paths::refuse_unless_answering(&drive)
                 .and_then(|()| roots())
-                .and_then(|roots| backup_folders_answer(roots))
+                .and_then(backup_folders_answer)
                 .and_then(|(snapshots, backups, _)| {
                     let consoles = console_root(&snapshots);
                     let context = xbox_drive::DriveContext {
@@ -565,7 +565,7 @@ pub(super) fn run(job: Job) -> Outcome {
         } => Outcome::Restored(
             archivefs_core::bounded_paths::refuse_unless_answering(&preview.drive)
                 .and_then(|()| roots())
-                .and_then(|roots| backup_folders_answer(roots))
+                .and_then(backup_folders_answer)
                 .and_then(|(snapshots, backups, receipts)| {
                     let consoles = console_root(&snapshots);
                     let context = xbox_drive::DriveContext {

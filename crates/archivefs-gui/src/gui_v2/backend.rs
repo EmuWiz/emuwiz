@@ -2147,6 +2147,16 @@ pub(super) fn execute(
             // only: restore, backup, delete and adopt look again themselves.
             let check_gate = std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new());
             let gate: &archivefs_core::bounded_paths::PathGate = &check_gate;
+            // Which mount each save folder was on when it last answered: a
+            // folder gone with its whole drive (pulled out) is disconnected,
+            // its saves kept. EmuWiz's own small file, beside the kept list.
+            #[cfg(not(test))]
+            let mounts_file = super::saves_states::folder_mounts::default_path();
+            #[cfg(test)]
+            let mounts_file: Option<std::path::PathBuf> = None;
+            if let Some(path) = &mounts_file {
+                gate.remember_mounts(super::saves_states::folder_mounts::read(path));
+            }
             archivefs_core::bounded_paths::with_gate(&check_gate, || {
                 // Where the Save Centre's wait goes, stage by stage (owner's
                 // real library: ~3 min before any save showed, 2026-12-23).
@@ -2170,29 +2180,11 @@ pub(super) fn execute(
                 stage("EmuWiz Snes9x folders", keys);
                 // A folder on storage that hangs is named and left out; the rest
                 // are read (shared stuck-reader management, one gate per check).
-                // Which mount each folder was on when it last answered: a
-                // folder gone with its whole mount (a drive pulled out) is
-                // disconnected, its saves kept; EmuWiz's own small file.
-                #[cfg(not(test))]
-                let mounts_file = super::saves_states::FolderMounts::default_path();
-                #[cfg(test)]
-                let mounts_file: Option<std::path::PathBuf> = None;
-                let mut known = mounts_file
-                    .as_deref()
-                    .map(super::saves_states::FolderMounts::read)
-                    .unwrap_or_default();
-                let (answering, mut silent) = super::saves_states::roots_that_answer_knowing(
+                let (answering, mut silent) = super::saves_states::roots_that_answer(
                     roots,
                     gate,
                     super::saves_states::first_look,
-                    &known,
                 );
-                known.note(&answering, gate);
-                if let Some(path) = &mounts_file
-                    && let Err(error) = known.write(path)
-                {
-                    log::debug!("save centre: folder mounts not kept: {error}");
-                }
                 roots = answering;
                 stage("save folders answering", silent.folders.len());
                 stop_if_superseded!();
@@ -2212,6 +2204,12 @@ pub(super) fn execute(
                 inventory.warnings.extend(cards_unread);
                 // Folders given up while being read: named and kept like the rest.
                 silent.add_noted(check_gate.not_answering());
+                if let Some(path) = &mounts_file
+                    && let Err(error) =
+                        super::saves_states::folder_mounts::write(path, &gate.remembered_mounts())
+                {
+                    log::debug!("save centre: folder mounts not kept: {error}");
+                }
                 // A folder reached through a link: its saves were recorded
                 // under where it really is, so they are kept by that too.
                 let real: Vec<_> = silent

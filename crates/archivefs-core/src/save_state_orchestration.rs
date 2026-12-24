@@ -298,6 +298,11 @@ fn configured_dir(
 /// Why a configured save-state folder is not listed: it is not there (yet).
 pub(crate) const PATH_UNAVAILABLE: &str = "effective configured path is unavailable";
 
+/// Why a configured save folder is not listed: it is there in name, but a
+/// loop of links (or a name the system refuses) leads nowhere.
+pub(crate) const PATH_UNREADABLE: &str =
+    "effective configured path cannot be followed (a loop of links or an unusable name)";
+
 fn root_or_unavailable(
     roots: &mut Vec<PersistentStateRoot>,
     unavailable: &mut Vec<UnavailableStateRoot>,
@@ -326,10 +331,20 @@ fn root_or_unavailable(
             | crate::bounded_paths::Storage::Disconnected) => {
                 crate::bounded_paths::note_unreachable(&root.path, why);
             }
-            crate::bounded_paths::Storage::Present => roots.push(root),
+            crate::bounded_paths::Storage::Present => {
+                crate::bounded_paths::note_answered(&root.path);
+                roots.push(root);
+            }
+            crate::bounded_paths::Storage::Unreadable => {
+                unavailable.push(UnavailableStateRoot {
+                    emulator: root.emulator,
+                    profile: Some(profile.into()),
+                    path: Some(root.path),
+                    reason: PATH_UNREADABLE.into(),
+                });
+            }
             crate::bounded_paths::Storage::Missing
-            | crate::bounded_paths::Storage::NoPermission
-            | crate::bounded_paths::Storage::Unreadable => {
+            | crate::bounded_paths::Storage::NoPermission => {
                 unavailable.push(UnavailableStateRoot {
                     emulator: root.emulator,
                     profile: Some(profile.into()),
@@ -621,5 +636,52 @@ mod tests {
         assert_eq!(locations.read_only, full.read_only);
         assert_eq!(locations.lifecycle_projections, 0);
         assert_eq!(duckstation_cards(&locations).len(), 1);
+    }
+
+    /// ORACLE U3: a standalone emulator's card or save folder on a USB drive.
+    /// Pulled out, its folder is disconnected (named, saves kept), not
+    /// "unavailable"; a loop of links gets its own reason.
+    #[test]
+    fn a_standalone_folder_on_a_pulled_out_drive_is_disconnected() {
+        use crate::bounded_paths::{PathGate, Storage, with_gate};
+        use crate::repair::duplicate_storage::StorageMap;
+        let plugged = PathGate::with(
+            StorageMap::from_mountinfo(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 8:49 / /media-u3-test rw - vfat /dev/d rw\n",
+            ),
+            std::time::Duration::from_millis(200),
+            std::time::Duration::MAX,
+        );
+        let cards = PathBuf::from("/media-u3-test/duckstation/memcards");
+        plugged.note_answered(&cards);
+        let pulled = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo("1 1 8:1 / / rw - ext4 /dev/a rw\n"),
+            std::time::Duration::from_millis(200),
+            std::time::Duration::MAX,
+        ));
+        pulled.remember_mounts(plugged.remembered_mounts());
+        let home = tempfile::tempdir().unwrap();
+        let looped = home.path().join("loop");
+        std::os::unix::fs::symlink(home.path().join("other"), &looped).unwrap();
+        std::os::unix::fs::symlink(&looped, home.path().join("other")).unwrap();
+        let (mut roots, mut unavailable) = (Vec::new(), Vec::new());
+        with_gate(&pulled, || {
+            for path in [cards.clone(), looped.clone()] {
+                root_or_unavailable(
+                    &mut roots,
+                    &mut unavailable,
+                    PersistentStateRoot::configured(
+                        StateEmulator::DuckStation,
+                        path,
+                        Some(PersistentStateType::MemoryCard),
+                    ),
+                    "duckstation",
+                );
+            }
+        });
+        assert!(roots.is_empty());
+        assert_eq!(pulled.not_answering(), [(cards, Storage::Disconnected)]);
+        assert_eq!(unavailable.len(), 1);
+        assert_eq!(unavailable[0].reason, PATH_UNREADABLE);
     }
 }

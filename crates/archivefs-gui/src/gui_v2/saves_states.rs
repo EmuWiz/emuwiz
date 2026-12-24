@@ -485,34 +485,23 @@ pub(super) fn roots_that_answer(
     gate: &archivefs_core::bounded_paths::PathGate,
     look: impl Fn(std::path::PathBuf) -> archivefs_core::bounded_paths::Storage + Clone + Send + 'static,
 ) -> (Vec<PersistentStateRoot>, Silent) {
-    roots_that_answer_knowing(roots, gate, look, &FolderMounts::default())
-}
-
-/// [`roots_that_answer`], knowing which mount each folder was on when it
-/// last answered: a folder that is not there because its whole mount has
-/// gone (a USB drive pulled out) is disconnected, not missing; its saves are
-/// kept, marked and named. With the drive there and the folder not, it is
-/// missing, as before.
-pub(super) fn roots_that_answer_knowing(
-    roots: Vec<PersistentStateRoot>,
-    gate: &archivefs_core::bounded_paths::PathGate,
-    look: impl Fn(std::path::PathBuf) -> archivefs_core::bounded_paths::Storage + Clone + Send + 'static,
-    known: &FolderMounts,
-) -> (Vec<PersistentStateRoot>, Silent) {
+    // Judged with the mount each folder was on when it last answered
+    // (`gate.remember_mounts`): one gone with its whole drive (a USB drive
+    // pulled out, the folder missing or the empty folder it was mounted on)
+    // is disconnected, its saves kept, marked and named; with the drive
+    // there and the folder not, it is missing, as before.
     let mut silent = Silent::default();
     let answering = roots
         .into_iter()
         .filter(|root| {
             let path = root.path.clone();
             let look = look.clone();
-            let said = match gate.ask(&root.path, move || look(path)) {
+            let said = match gate
+                .ask(&root.path, move || look(path))
+                .map(|found| gate.judged(&root.path, found))
+            {
                 None => DID_NOT_ANSWER,
                 Some(archivefs_core::bounded_paths::Storage::Disconnected) => DISCONNECTED,
-                Some(archivefs_core::bounded_paths::Storage::Missing)
-                    if known.mount_gone(&root.path, gate) =>
-                {
-                    DISCONNECTED
-                }
                 Some(_) => return true,
             };
             silent.warnings.push(format!(
@@ -527,18 +516,18 @@ pub(super) fn roots_that_answer_knowing(
     (answering, silent)
 }
 
-/// Which mount each save folder was on when it last answered (EmuWiz's own
-/// small file beside the kept list). A folder not listed is judged as before.
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct FolderMounts(std::collections::BTreeMap<std::path::PathBuf, std::path::PathBuf>);
+/// Which mount each save folder was on when it last answered, kept in
+/// EmuWiz's own small file between checks (see `PathGate::remember_mounts`).
+pub(super) mod folder_mounts {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
 
-impl FolderMounts {
-    pub(super) fn default_path() -> Option<std::path::PathBuf> {
+    pub(in super::super) fn default_path() -> Option<PathBuf> {
         archivefs_core::app_dirs::data_path("save-folder-mounts.json").ok()
     }
 
     /// The file's folders, or none (missing, unreadable or too large).
-    pub(super) fn read(path: &std::path::Path) -> Self {
+    pub(in super::super) fn read(path: &Path) -> BTreeMap<PathBuf, PathBuf> {
         std::fs::symlink_metadata(path)
             .ok()
             .filter(|meta| meta.is_file() && meta.len() < 4 * 1024 * 1024)
@@ -547,34 +536,11 @@ impl FolderMounts {
             .unwrap_or_default()
     }
 
-    pub(super) fn write(&self, path: &std::path::Path) -> Result<(), String> {
-        archivefs_core::save_library::state_origin::save_json(path, self)
-    }
-
-    /// Remembers the mount of each folder that answered now (`gate` names
-    /// where it really is); folders not read now keep what was known.
-    pub(super) fn note(
-        &mut self,
-        answered: &[PersistentStateRoot],
-        gate: &archivefs_core::bounded_paths::PathGate,
-    ) {
-        for root in answered {
-            if let Some(mount) = gate.mount_of(&root.path) {
-                self.0.insert(root.path.clone(), mount);
-            }
-        }
-    }
-
-    /// Whether `folder` was last on a mount (not the system's own) that is no
-    /// longer in the mount table.
-    pub(super) fn mount_gone(
-        &self,
-        folder: &std::path::Path,
-        gate: &archivefs_core::bounded_paths::PathGate,
-    ) -> bool {
-        self.0
-            .get(folder)
-            .is_some_and(|mount| mount != std::path::Path::new("/") && !gate.has_mount(mount))
+    pub(in super::super) fn write(
+        path: &Path,
+        known: &BTreeMap<PathBuf, PathBuf>,
+    ) -> Result<(), String> {
+        archivefs_core::save_library::state_origin::save_json(path, known)
     }
 }
 
@@ -4961,13 +4927,15 @@ mod tests {
             )]
         };
         // It answered once, on the USB drive's mount: remembered.
-        let mut known = FolderMounts::default();
-        known.note(&roots(), &gate(with_usb));
-        assert!(!known.0.is_empty());
+        let first = gate(with_usb);
+        first.note_answered(&folder);
+        let known = first.remembered_mounts();
+        assert!(!known.is_empty());
         let missing = |_: std::path::PathBuf| Storage::Missing;
         // Pulled out: the mount has gone and the folder is not there.
-        let (answering, silent) =
-            roots_that_answer_knowing(roots(), &gate(without_usb), missing, &known);
+        let pulled = gate(without_usb);
+        pulled.remember_mounts(known.clone());
+        let (answering, silent) = roots_that_answer(roots(), &pulled, missing);
         assert!(answering.is_empty());
         assert_eq!(silent.folders, std::slice::from_ref(&folder));
         assert!(
@@ -4976,17 +4944,13 @@ mod tests {
             silent.warnings
         );
         // The drive is there, the folder is not: missing, read as before.
-        let (answering, silent) =
-            roots_that_answer_knowing(roots(), &gate(with_usb), missing, &known);
+        let there = gate(with_usb);
+        there.remember_mounts(known);
+        let (answering, silent) = roots_that_answer(roots(), &there, missing);
         assert_eq!(answering.len(), 1);
         assert!(silent.folders.is_empty());
         // Never remembered (an older kept list): as before.
-        let (answering, silent) = roots_that_answer_knowing(
-            roots(),
-            &gate(without_usb),
-            missing,
-            &FolderMounts::default(),
-        );
+        let (answering, silent) = roots_that_answer(roots(), &gate(without_usb), missing);
         assert_eq!(answering.len(), 1);
         assert!(silent.folders.is_empty());
     }
@@ -4997,13 +4961,11 @@ mod tests {
     fn remembered_folder_mounts_are_kept_across_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("save-folder-mounts.json");
-        assert_eq!(FolderMounts::read(&file), FolderMounts::default());
-        let mut known = FolderMounts::default();
-        known
-            .0
-            .insert("/media-usb/saves".into(), "/media-usb".into());
-        known.write(&file).unwrap();
-        assert_eq!(FolderMounts::read(&file), known);
+        assert!(folder_mounts::read(&file).is_empty());
+        let mut known = std::collections::BTreeMap::new();
+        known.insert("/media-usb/saves".into(), "/media-usb".into());
+        folder_mounts::write(&file, &known).unwrap();
+        assert_eq!(folder_mounts::read(&file), known);
     }
 
     /// R6 (review C): a PS2 Save Vault restore or a Save Editor Apply/Undo

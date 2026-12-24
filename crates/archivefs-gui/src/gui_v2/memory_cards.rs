@@ -360,7 +360,7 @@ impl State {
                     .take(GIST_LIMIT)
                     .filter_map(|card| {
                         let asked = card.clone();
-                        archivefs_core::bounded_paths::look(&card.path, move || gist_of(&asked))
+                        archivefs_core::bounded_paths::look_while_progressing(&card.path, move || gist_of(&asked))
                             .answered()
                             .map(|gist| (card.path.clone(), gist))
                     })

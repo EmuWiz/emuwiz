@@ -196,6 +196,30 @@ pub fn still_going() {
 /// Records, for the reading check running on this thread, that the save
 /// place `path` was not read because its storage did not answer: the check
 /// names it and keeps what was known about it ([`PathGate::not_answering`]).
+fn disconnected_error() -> std::io::Error {
+    std::io::Error::from_raw_os_error(libc::ENOTCONN)
+}
+
+/// Most folders remembered with their mount (a bound on EmuWiz's own file).
+const MOST_REMEMBERED: usize = 4096;
+
+/// `found` (what a look at the folder `path` said), judged with the mount
+/// `path` was on when it last answered (this thread's gate; as it is
+/// outside one): a folder that is not there, or is the empty folder a drive
+/// was mounted on, while that drive (not the system's own) has gone from
+/// the mount table, is [`Storage::Disconnected`]: a drive pulled out.
+pub fn judged(path: &Path, found: Storage) -> Storage {
+    current_gate().map_or(found, |gate| gate.judged(path, found))
+}
+
+/// Remembers, for this thread's gate, the mount the folder `path` is on
+/// now, as it answered.
+pub fn note_answered(path: &Path) {
+    if let Some(gate) = current_gate() {
+        gate.note_answered(path);
+    }
+}
+
 pub fn note_not_answering(path: &Path) {
     note_unreachable(path, Storage::NotAnswering);
 }
@@ -236,7 +260,20 @@ pub fn list_folder(folder: &Path) -> Looked<std::io::Result<Vec<(PathBuf, bool)>
         Looked::Answered(Err(error)) if Storage::from_error(error).keeps_last_known() => {
             note_unreachable(folder, Storage::from_error(error));
         }
-        Looked::Answered(_) => {}
+        // Not there, or the empty folder a drive was mounted on, with that
+        // drive gone from the mount table: disconnected, never "no saves".
+        Looked::Answered(Err(_)) if judged(folder, Storage::Missing) == Storage::Disconnected => {
+            note_unreachable(folder, Storage::Disconnected);
+            return Looked::Answered(Err(disconnected_error()));
+        }
+        Looked::Answered(Ok(entries))
+            if entries.is_empty() && judged(folder, Storage::Present) == Storage::Disconnected =>
+        {
+            note_unreachable(folder, Storage::Disconnected);
+            return Looked::Answered(Err(disconnected_error()));
+        }
+        Looked::Answered(Ok(_)) => note_answered(folder),
+        Looked::Answered(Err(_)) => {}
     }
     listed
 }
@@ -286,8 +323,8 @@ pub fn storage_of(path: &Path) -> Storage {
     // Links followed: the gate picks the drive the path really is on.
     match look(path, move || std::fs::metadata(&asked).map(|_| ())) {
         Looked::NotAnswering => Storage::NotAnswering,
-        Looked::Answered(Ok(())) => Storage::Present,
-        Looked::Answered(Err(error)) => Storage::from_error(&error),
+        Looked::Answered(Ok(())) => judged(path, Storage::Present),
+        Looked::Answered(Err(error)) => judged(path, Storage::from_error(&error)),
     }
 }
 
@@ -319,6 +356,8 @@ pub struct PathGate {
     state: Mutex<State>,
     /// Save places a check left unread because their storage did not answer.
     noted: Mutex<Vec<(PathBuf, Storage)>>,
+    /// Which mount each save folder was on when it last answered.
+    remembered: Mutex<std::collections::BTreeMap<PathBuf, PathBuf>>,
 }
 
 impl PathGate {
@@ -348,7 +387,107 @@ impl PathGate {
             bound_local: None,
             state: Mutex::default(),
             noted: Mutex::default(),
+            remembered: Mutex::default(),
         }
+    }
+
+    /// Starts from what an earlier check remembered: folder → mount.
+    pub fn remember_mounts(&self, known: std::collections::BTreeMap<PathBuf, PathBuf>) {
+        *self
+            .remembered
+            .lock()
+            .unwrap_or_else(|held| held.into_inner()) = known;
+    }
+
+    /// What is remembered now, to keep for the next check.
+    pub fn remembered_mounts(&self) -> std::collections::BTreeMap<PathBuf, PathBuf> {
+        self.remembered
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .clone()
+    }
+
+    /// Remembers the mount the folder `path` is on now (it answered), under
+    /// its spelling and where it really is. A name that is not valid UTF-8
+    /// is not remembered (the file is JSON), and never stops the rest.
+    pub fn note_answered(&self, path: &Path) {
+        let Some(mount) = self.mount_of(path) else {
+            return;
+        };
+        let real = self.real_spelling(path);
+        let mut remembered = self
+            .remembered
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        for folder in [path.to_path_buf(), real] {
+            if folder.to_str().is_none() || mount.to_str().is_none() {
+                continue;
+            }
+            if remembered.len() < MOST_REMEMBERED || remembered.contains_key(&folder) {
+                remembered.insert(folder, mount.clone());
+            }
+        }
+    }
+
+    /// The remembered mount of the folder `path` (by its spelling, then by
+    /// where it really is) when that mount is not the system's own and is
+    /// no longer in the mount table.
+    fn gone_mount(&self, path: &Path) -> Option<PathBuf> {
+        let remembered = self
+            .remembered
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        let mount = remembered.get(path).cloned().or_else(|| {
+            drop(remembered);
+            let real = self.real_spelling(path);
+            self.remembered
+                .lock()
+                .unwrap_or_else(|held| held.into_inner())
+                .get(&real)
+                .cloned()
+        })?;
+        (mount != Path::new("/") && !self.points.contains(&mount)).then_some(mount)
+    }
+
+    /// See [`judged`].
+    pub fn judged(&self, path: &Path, found: Storage) -> Storage {
+        if !matches!(found, Storage::Missing | Storage::Present) || self.gone_mount(path).is_none()
+        {
+            return found;
+        }
+        if found == Storage::Missing {
+            return Storage::Disconnected;
+        }
+        // There: the drive's own folder now shows the folder it was mounted
+        // on. Empty, it is that: the drive is out.
+        let asked = path.to_path_buf();
+        let empty = self.ask(path, move || {
+            std::fs::read_dir(&asked).is_ok_and(|mut entries| entries.next().is_none())
+        });
+        if empty == Some(true) {
+            Storage::Disconnected
+        } else {
+            found
+        }
+    }
+
+    /// Mounts inside `folder` (not `folder` itself): those in the mount
+    /// table now, and those remembered there that have gone from it.
+    pub fn mounts_inside(&self, folder: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let inside = |point: &Path| point != folder && point.starts_with(folder);
+        let mut now: Vec<PathBuf> = self.points.iter().filter(|p| inside(p)).cloned().collect();
+        now.sort();
+        let mut gone: Vec<PathBuf> = self
+            .remembered
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .values()
+            .filter(|point| inside(point) && !self.points.contains(*point))
+            .cloned()
+            .collect();
+        gone.sort();
+        gone.dedup();
+        (now, gone)
     }
 
     /// Local disks bounded too, except the mount `own` is on (tests and
@@ -1035,5 +1174,74 @@ mod tests {
         pretend_not_answering_for_tests(Path::new("/pretend-silent"));
         let why = refuse_unless_answering(Path::new("/pretend-silent/a.srm")).unwrap_err();
         assert!(why.contains("not answering, so nothing was changed"));
+    }
+
+    /// ORACLE U1: the save folder IS the drive's mount point. Pulled out, the
+    /// empty folder it was mounted on is there: with the drive remembered
+    /// and gone from the table, that is disconnected, and the record is
+    /// kept (not replaced). A folder with things in it is read as before.
+    #[test]
+    fn the_empty_folder_a_pulled_out_drive_was_mounted_on_is_disconnected() {
+        let home = tempfile::tempdir().unwrap();
+        let point = home.path().join("usb");
+        std::fs::create_dir(&point).unwrap();
+        let table = format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 8:49 / {} rw - vfat /dev/d rw\n",
+            point.display()
+        );
+        let plugged = PathGate::with(StorageMap::from_mountinfo(&table), WAIT, NO_TOTAL);
+        plugged.note_answered(&point);
+        let known = plugged.remembered_mounts();
+        assert_eq!(known.get(&point), Some(&point));
+        let pulled = Arc::new(gate("/net-u1-unused", 200));
+        pulled.remember_mounts(known.clone());
+        assert_eq!(
+            pulled.judged(&point, Storage::Present),
+            Storage::Disconnected
+        );
+        assert_eq!(
+            with_gate(&pulled, || storage_of(&point)),
+            Storage::Disconnected
+        );
+        assert!(matches!(
+            with_gate(&pulled, || list_folder(&point)),
+            Looked::Answered(Err(_))
+        ));
+        assert_eq!(
+            pulled.not_answering(),
+            [(point.clone(), Storage::Disconnected)]
+        );
+        // The record stays as it was: the next check judges the same way.
+        assert_eq!(pulled.remembered_mounts(), known);
+        // Something in it (written there meanwhile): read as before.
+        std::fs::write(point.join("a.srm"), b"x").unwrap();
+        assert_eq!(pulled.judged(&point, Storage::Present), Storage::Present);
+    }
+
+    /// ORACLE U2: the save folder is a link onto the drive. Remembered by
+    /// where it really is, so the dangling link is judged by that drive.
+    #[test]
+    fn a_link_onto_a_pulled_out_drive_is_disconnected() {
+        let home = tempfile::tempdir().unwrap();
+        let link = home.path().join("saves");
+        std::os::unix::fs::symlink("/media-u2-test/retroarch/saves", &link).unwrap();
+        let plugged = PathGate::with(
+            StorageMap::from_mountinfo(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 8:49 / /media-u2-test rw - vfat /dev/d rw\n",
+            ),
+            WAIT,
+            NO_TOTAL,
+        );
+        // As the check saw it while plugged in: under its real spelling.
+        plugged.note_answered(Path::new("/media-u2-test/retroarch/saves"));
+        let pulled = gate("/net-u2-unused", 200);
+        pulled.remember_mounts(plugged.remembered_mounts());
+        assert_eq!(
+            pulled.judged(&link, Storage::Missing),
+            Storage::Disconnected
+        );
+        // Never remembered: missing, as before.
+        let fresh = gate("/net-u2-unused", 200);
+        assert_eq!(fresh.judged(&link, Storage::Missing), Storage::Missing);
     }
 }

@@ -215,7 +215,21 @@ fn found(path: &Path, emulator: Option<&str>) -> Option<FoundCard> {
     match crate::bounded_paths::look(path, move || found_directly(&asked, emulator.as_deref())) {
         Looked::NotAnswering => unreachable(Storage::NotAnswering),
         Looked::Answered(Err(why)) => unreachable(why),
-        Looked::Answered(Ok(card)) => card,
+        // No card there, while the drive its folder was last on has gone
+        // from the mount table (a USB drive pulled out): disconnected, its
+        // cards kept; never "no card". Only the table is consulted.
+        Looked::Answered(Ok(None))
+            if crate::bounded_paths::judged(path.parent().unwrap_or(path), Storage::Missing)
+                == Storage::Disconnected =>
+        {
+            unreachable(Storage::Disconnected)
+        }
+        Looked::Answered(Ok(card)) => {
+            if card.is_some() {
+                crate::bounded_paths::note_answered(path.parent().unwrap_or(path));
+            }
+            card
+        }
     }
 }
 

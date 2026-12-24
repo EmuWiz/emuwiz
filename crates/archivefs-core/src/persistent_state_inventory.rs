@@ -243,7 +243,34 @@ pub fn inventory_persistent_state(roots: &[PersistentStateRoot]) -> PersistentSt
         roots_inspected: roots.len(),
         read_only: true,
     };
-    for root in roots {
+    // A drive mounted inside a save folder is read as a root of its own,
+    // through its own mount's look (review: the outer folder's walk never
+    // enters it, so a silent inner drive holds up nothing, and one pulled
+    // out is named and its saves kept).
+    let mut queue: std::collections::VecDeque<PersistentStateRoot> =
+        roots.iter().cloned().collect();
+    let mut seen: Vec<PathBuf> = roots.iter().map(|root| root.path.clone()).collect();
+    while let Some(root) = queue.pop_front() {
+        let root = &root;
+        let (inner, gone) = crate::bounded_paths::current_gate()
+            .map(|gate| gate.mounts_inside(&root.path))
+            .unwrap_or_default();
+        for point in &gone {
+            crate::bounded_paths::note_unreachable(
+                point,
+                crate::bounded_paths::Storage::Disconnected,
+            );
+        }
+        for point in &inner {
+            if !seen.contains(point) {
+                seen.push(point.clone());
+                queue.push_back(PersistentStateRoot {
+                    path: point.clone(),
+                    ..root.clone()
+                });
+            }
+        }
+        let skip: Vec<PathBuf> = inner.into_iter().chain(gone).collect();
         if inventory.records.len() >= MAX_INVENTORY_ENTRIES {
             inventory.warnings.push(format!(
                 "inventory entry limit ({MAX_INVENTORY_ENTRIES}) reached; remaining state was not inspected"
@@ -261,7 +288,7 @@ pub fn inventory_persistent_state(roots: &[PersistentStateRoot]) -> PersistentSt
                 roots_inspected: 0,
                 read_only: true,
             };
-            if let Err(error) = inspect_root(&asked, &mut found) {
+            if let Err(error) = inspect_root(&asked, &skip, &mut found) {
                 found.warnings.push(error.to_string());
             }
             found
@@ -280,6 +307,7 @@ pub fn inventory_persistent_state(roots: &[PersistentStateRoot]) -> PersistentSt
                 );
             }
             crate::bounded_paths::Looked::Answered(found) => {
+                crate::bounded_paths::note_answered(&root.path);
                 inventory.records.extend(found.records);
                 inventory.warnings.extend(found.warnings);
             }
@@ -299,6 +327,7 @@ pub fn inventory_persistent_state(roots: &[PersistentStateRoot]) -> PersistentSt
 
 fn inspect_root(
     root: &PersistentStateRoot,
+    skip: &[PathBuf],
     inventory: &mut PersistentStateInventory,
 ) -> Result<(), PersistentStateInventoryError> {
     let metadata = fs::symlink_metadata(&root.path)
@@ -333,13 +362,14 @@ fn inspect_root(
         )?;
         return Ok(());
     }
-    walk_directory(root, &root.path, 0, inventory)
+    walk_directory(root, &root.path, 0, skip, inventory)
 }
 
 fn walk_directory(
     root: &PersistentStateRoot,
     directory: &Path,
     depth: usize,
+    skip: &[PathBuf],
     inventory: &mut PersistentStateInventory,
 ) -> Result<(), PersistentStateInventoryError> {
     if depth > MAX_RECURSION_DEPTH {
@@ -364,6 +394,11 @@ fn walk_directory(
             PersistentStateInventoryError::Io(directory.to_path_buf(), error.to_string())
         })?;
         let path = item.path();
+        // A drive mounted here is read as its own root (never stat'ed here:
+        // a silent one would hold this walk).
+        if skip.contains(&path) {
+            continue;
+        }
         let metadata = fs::symlink_metadata(&path)
             .map_err(|error| PersistentStateInventoryError::Io(path.clone(), error.to_string()))?;
         if metadata.file_type().is_symlink() {
@@ -374,7 +409,7 @@ fn walk_directory(
             if should_record_directory(root, &path) {
                 inspect_path(root, &path, root.container_path.clone(), inventory)?;
             }
-            walk_directory(root, &path, depth + 1, inventory)?;
+            walk_directory(root, &path, depth + 1, skip, inventory)?;
         } else if metadata.is_file() {
             inspect_path(root, &path, root.container_path.clone(), inventory)?;
         }
@@ -1021,5 +1056,67 @@ mod tests {
                 .as_ref()
                 .is_some_and(|item| item.selected)
         }));
+    }
+
+    /// ORACLE: a drive mounted INSIDE a save folder is read as its own root.
+    /// Silent, it holds up nothing and the outer saves are listed; one that
+    /// was mounted there and has gone is named as disconnected (its saves
+    /// kept), never walked as an empty folder.
+    #[test]
+    fn a_drive_mounted_inside_a_save_folder_is_read_on_its_own() {
+        use crate::bounded_paths::{PathGate, Storage, with_gate};
+        use crate::repair::duplicate_storage::StorageMap;
+        use std::time::{Duration, Instant};
+        let home = tempfile::tempdir().unwrap();
+        let saves = home.path().join("saves");
+        let inner = saves.join("usb");
+        let gone = saves.join("usb2");
+        fs::create_dir_all(&inner).unwrap();
+        fs::create_dir_all(&gone).unwrap();
+        fs::write(saves.join("a.srm"), b"a").unwrap();
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:53 / {} rw - nfs4 a:/x rw\n",
+                inner.display()
+            )),
+            Duration::from_millis(200),
+            Duration::MAX,
+        ));
+        let mut known = std::collections::BTreeMap::new();
+        known.insert(gone.clone(), gone.clone());
+        gate.remember_mounts(known);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let _ = gate.ask(&inner.join("x"), move || held.recv().is_ok());
+        let started = Instant::now();
+        let found = with_gate(&gate, || {
+            inventory_persistent_state(&[PersistentStateRoot::configured(
+                StateEmulator::RetroArch,
+                saves.clone(),
+                Some(PersistentStateType::NativeSave),
+            )])
+        });
+        assert!(started.elapsed() < Duration::from_secs(2), "held up");
+        assert!(
+            found
+                .records
+                .iter()
+                .any(|record| record.path == saves.join("a.srm"))
+        );
+        assert!(
+            !found
+                .records
+                .iter()
+                .any(|record| record.path.starts_with(&inner))
+        );
+        let noted = gate.not_answering();
+        assert!(
+            noted.contains(&(inner.clone(), Storage::NotAnswering)),
+            "{noted:?}"
+        );
+        assert!(
+            noted.contains(&(gone.clone(), Storage::Disconnected)),
+            "{noted:?}"
+        );
+        let _ = release.send(());
     }
 }
