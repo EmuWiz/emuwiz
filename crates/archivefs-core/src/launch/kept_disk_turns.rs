@@ -124,12 +124,15 @@ mod tests {
         let root = dir.path();
         let (starting, moving) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let together = std::sync::Barrier::new(2);
+        // Long enough for the other side to ask while the turn is held.
+        let held = std::time::Duration::from_micros(50);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 together.wait();
-                for _ in 0..5000 {
+                for _ in 0..500 {
                     if let Ok(turn) = Turn::start(root) {
                         starting.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(held);
                         assert_eq!(moving.load(Ordering::SeqCst), 0);
                         starting.fetch_sub(1, Ordering::SeqCst);
                         drop(turn);
@@ -138,9 +141,10 @@ mod tests {
             });
             scope.spawn(|| {
                 together.wait();
-                for _ in 0..5000 {
+                for _ in 0..500 {
                     if let Ok(turn) = Turn::action(root) {
                         moving.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(held);
                         assert_eq!(starting.load(Ordering::SeqCst), 0);
                         moving.fetch_sub(1, Ordering::SeqCst);
                         drop(turn);
