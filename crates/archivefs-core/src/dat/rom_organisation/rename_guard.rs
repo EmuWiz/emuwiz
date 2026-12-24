@@ -438,6 +438,54 @@ pub fn bulk_save_entries(
     Ok(out)
 }
 
+/// Reorders `entries` (Organise, Bulk Rename) so each save entry (SAVE_KEY, naming its game) comes
+/// right after its game's last entry (the game, or the last file of its
+/// set); everything else keeps its order. A Stop then finishes at most one
+/// game's saves, and a crash leaves the shortest gap.
+pub fn saves_after_their_games(
+    entries: &mut Vec<crate::dat::rename_apply::model::TransactionEntry>,
+) {
+    let game_of = |entry: &crate::dat::rename_apply::model::TransactionEntry| {
+        entry
+            .unknown
+            .get(crate::database::organisation_paths::SAVE_KEY)
+            .and_then(|v| v.get("game"))
+            .and_then(|v| v.as_str())
+            .map(std::path::PathBuf::from)
+    };
+    let lead_of = |entry: &crate::dat::rename_apply::model::TransactionEntry| {
+        entry
+            .unknown
+            .get(crate::database::organisation_paths::COMPANION_KEY)
+            .and_then(|v| v.get("lead"))
+            .and_then(|v| v.as_str())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| entry.source_path.clone())
+    };
+    let (saves, rest): (Vec<_>, Vec<_>) = std::mem::take(entries)
+        .into_iter()
+        .partition(|entry| game_of(entry).is_some());
+    // The last entry of each game (its lead, or its set's last member).
+    let mut last: std::collections::BTreeMap<std::path::PathBuf, usize> =
+        std::collections::BTreeMap::new();
+    for (index, entry) in rest.iter().enumerate() {
+        last.insert(lead_of(entry), index);
+    }
+    let mut after: std::collections::BTreeMap<usize, Vec<_>> = std::collections::BTreeMap::new();
+    let mut unplaced = Vec::new();
+    for save in saves {
+        match game_of(&save).and_then(|game| last.get(&game).copied()) {
+            Some(index) => after.entry(index).or_default().push(save),
+            None => unplaced.push(save),
+        }
+    }
+    for (index, entry) in rest.into_iter().enumerate() {
+        entries.push(entry);
+        entries.extend(after.remove(&index).unwrap_or_default());
+    }
+    entries.extend(unplaced);
+}
+
 /// Each folder's sidecars, read once per guard run.
 #[derive(Default)]
 struct SidecarCache {

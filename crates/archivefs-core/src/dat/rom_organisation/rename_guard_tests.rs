@@ -1958,3 +1958,118 @@ fn an_undo_that_starts_during_a_run_holds_the_games_still_to_come() {
             .contains("the disc set Disc loose.nes")
     );
 }
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+fn stop_at_b(source: &Path) {
+    if source.file_name().is_some_and(|n| n == "b.sfc") {
+        STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(stop_at_b));
+}
+
+/// ORACLE (2026-12-24): Bulk Rename appends every save after ALL games. A
+/// Stop after a game with saves was renamed finishes that game's saves (also
+/// when an open window had already marked them `Applying`), starts nothing
+/// new, and Undo brings everything back.
+fn stop_after_a_renamed_game_with_a_save(windows: bool) {
+    let mut lib = Lib::new();
+    let names = ["a", "b", "c", "d"];
+    let games: Vec<PathBuf> = names
+        .iter()
+        .map(|n| lib.game("snes", &format!("{n}.sfc"), "snes"))
+        .collect();
+    let folder = lib.root.join("snes");
+    for n in ["b", "c"] {
+        std::fs::write(folder.join(format!("{n}.srm")), format!("{n} progress")).unwrap();
+    }
+    let locations = RetroArchSaveLocations::default();
+    let renames: Vec<(PathBuf, String)> = games
+        .iter()
+        .zip(names)
+        .map(|(g, n)| (g.clone(), format!("{} (USA).sfc", n.to_uppercase())))
+        .collect();
+    let pairs: Vec<(&Path, &str)> = renames
+        .iter()
+        .map(|(g, n)| (g.as_path(), n.as_str()))
+        .collect();
+    let mut plan = lib.plan(OrganisationMode::RenameInPlace, &pairs);
+    assert_eq!(guard_bulk_rename_plan(&lib.db, &mut plan, &locations), 0);
+    let approved = approved_suggested(&plan);
+    let extra = bulk_save_entries(&lib.db, &plan, &approved, &locations).unwrap();
+    assert_eq!(extra.entries.len(), 2, "b's and c's saves");
+    prepare_organisation_catalogue(&mut plan, &lib.db).unwrap();
+    let mut transaction = build_organisation_transaction(&plan, &approved, 1).unwrap();
+    let mut all = approved.clone();
+    transaction.entries.extend(extra.entries);
+    all.extend(extra.approved);
+    let journal = lib.journal();
+    let _windows = windows.then(crate::dat::rename_apply::executor::WindowGuard::enter);
+    STOP.store(false, std::sync::atomic::Ordering::SeqCst);
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(stop_at_b));
+    let applied = apply_organisation_transaction(
+        &mut transaction,
+        &all,
+        1,
+        crate::safe_read::TrustedRoots::from_paths([lib.root.clone()]),
+        &journal,
+        &STOP,
+        OrganisationMode::RenameInPlace,
+        &lib.root,
+        &lib.db,
+    );
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(None);
+    applied.expect("a Stop is not an error");
+    let why = format!("windows {windows}");
+    // a and b renamed, b with its save; c and d not started, c's save untouched.
+    assert!(folder.join("A (USA).sfc").exists(), "{why}");
+    assert!(folder.join("B (USA).sfc").exists(), "{why}");
+    assert_eq!(
+        std::fs::read(folder.join("B (USA).srm")).ok().as_deref(),
+        Some(&b"b progress"[..]),
+        "{why}: b's save renamed with it"
+    );
+    assert!(!folder.join("b.srm").exists(), "{why}");
+    assert!(
+        folder.join("c.sfc").exists() && folder.join("d.sfc").exists(),
+        "{why}"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("c.srm")).ok().as_deref(),
+        Some(&b"c progress"[..]),
+        "{why}"
+    );
+    assert!(!folder.join("C (USA).srm").exists(), "{why}");
+    let undo = rollback_organisation_transaction(
+        &mut transaction,
+        &journal,
+        &AtomicBool::new(false),
+        &lib.root,
+    )
+    .unwrap();
+    assert_eq!(
+        undo.rollback.result,
+        RollbackResult::FullyRolledBack,
+        "{why}"
+    );
+    for n in names {
+        assert!(folder.join(format!("{n}.sfc")).exists(), "{why}: {n} back");
+    }
+    assert_eq!(
+        std::fs::read(folder.join("b.srm")).ok().as_deref(),
+        Some(&b"b progress"[..]),
+        "{why}"
+    );
+    assert!(!folder.join("B (USA).srm").exists(), "{why}");
+}
+
+#[test]
+fn bulk_rename_stop_with_the_saves_already_in_the_window_finishes_them() {
+    stop_after_a_renamed_game_with_a_save(true);
+}
+
+#[test]
+fn bulk_rename_stop_before_any_window_finishes_the_moved_games_saves() {
+    stop_after_a_renamed_game_with_a_save(false);
+}

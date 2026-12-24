@@ -643,7 +643,9 @@ pub fn apply(
     // crash between a game and its saves leaves the shortest gap, and the
     // executor finishes the saves of a game that already moved.
     if !root_plan.saves.is_empty() {
-        saves_after_their_games(&mut transaction.entries);
+        crate::dat::rom_organisation::rename_guard::saves_after_their_games(
+            &mut transaction.entries,
+        );
     }
     let has_sets = !root_plan.sets.is_empty() || !root_plan.saves.is_empty();
     // Approving a set approves exactly the files it names.
@@ -732,50 +734,6 @@ pub fn apply(
         }
         Err(error) => Err((error, Some(Box::new(transaction)))),
     }
-}
-
-/// Reorders `entries` so each save entry (SAVE_KEY, naming its game) comes
-/// right after its game's last entry (the game, or the last file of its
-/// set); everything else keeps its order.
-fn saves_after_their_games(entries: &mut Vec<crate::dat::rename_apply::model::TransactionEntry>) {
-    let game_of = |entry: &crate::dat::rename_apply::model::TransactionEntry| {
-        entry
-            .unknown
-            .get(crate::database::organisation_paths::SAVE_KEY)
-            .and_then(|v| v.get("game"))
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from)
-    };
-    let lead_of = |entry: &crate::dat::rename_apply::model::TransactionEntry| {
-        entry
-            .unknown
-            .get(crate::database::organisation_paths::COMPANION_KEY)
-            .and_then(|v| v.get("lead"))
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| entry.source_path.clone())
-    };
-    let (saves, rest): (Vec<_>, Vec<_>) = std::mem::take(entries)
-        .into_iter()
-        .partition(|entry| game_of(entry).is_some());
-    // The last entry of each game (its lead, or its set's last member).
-    let mut last: BTreeMap<PathBuf, usize> = BTreeMap::new();
-    for (index, entry) in rest.iter().enumerate() {
-        last.insert(lead_of(entry), index);
-    }
-    let mut after: BTreeMap<usize, Vec<_>> = BTreeMap::new();
-    let mut unplaced = Vec::new();
-    for save in saves {
-        match game_of(&save).and_then(|game| last.get(&game).copied()) {
-            Some(index) => after.entry(index).or_default().push(save),
-            None => unplaced.push(save),
-        }
-    }
-    for (index, entry) in rest.into_iter().enumerate() {
-        entries.push(entry);
-        entries.extend(after.remove(&index).unwrap_or_default());
-    }
-    entries.extend(unplaced);
 }
 
 /// A save entry and its game that did not end on the same side: the first

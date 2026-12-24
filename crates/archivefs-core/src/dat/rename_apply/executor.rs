@@ -692,7 +692,7 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
                 .filter(|entry| entry.state == EntryState::Applied)
                 .filter_map(crate::database::organisation_paths::disc_set_of)
                 .collect();
-            owed_saves = saves_of_moved_games(transaction);
+            owed_saves = saves_of_moved_games(transaction, index);
             if !started.is_empty() || !owed_saves.is_empty() {
                 finishing = Some(started);
             }
@@ -1416,8 +1416,13 @@ thread_local! {
 }
 
 /// Indexes of the save entries (organisation_paths SAVE_KEY, naming their
-/// game) not yet moved whose game has moved: finished after a cancel.
-fn saves_of_moved_games(transaction: &RenameTransaction) -> std::collections::BTreeSet<usize> {
+/// game) not yet moved whose game has moved: finished after a cancel. Not
+/// yet moved = from `from` (the entry the loop is at) on, `Planned`, or
+/// `Applying` because an open window marked it ahead (Bulk Rename).
+fn saves_of_moved_games(
+    transaction: &RenameTransaction,
+    from: usize,
+) -> std::collections::BTreeSet<usize> {
     let moved: std::collections::BTreeSet<&std::path::Path> = transaction
         .entries
         .iter()
@@ -1428,7 +1433,8 @@ fn saves_of_moved_games(transaction: &RenameTransaction) -> std::collections::BT
         .entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| entry.state == EntryState::Planned)
+        .skip(from)
+        .filter(|(_, entry)| matches!(entry.state, EntryState::Planned | EntryState::Applying))
         .filter(|(_, entry)| {
             entry
                 .unknown
