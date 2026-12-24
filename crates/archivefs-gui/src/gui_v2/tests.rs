@@ -3000,14 +3000,16 @@ fn gui_v2_fresh_profile_opens_plain_language_welcome() {
     app.router.current = Route::Section(Section::Setup);
     let strings = text(&frame(&context, &mut app, [1280.0, 1200.0]));
     assert!(strings.iter().any(|value| value == "Welcome to EmuWiz"));
-    assert!(strings.iter().any(|value| value == "Get started"));
-    assert!(strings.iter().any(|value| value == "Suggested first steps"));
-    assert!(strings.iter().any(|value| value == "Scan / inspect"));
+    assert!(strings.iter().any(|value| value == "First step"));
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("Set up the basics"))
+            .any(|value| value == "Choose my games folder")
     );
+    // No catalogue or preservation terms on a first-ever screen.
+    assert!(strings.iter().all(|value| !value.contains("Parent / clone")
+        && !value.contains("Provenance")
+        && !value.contains("CHD")));
     assert!(strings.iter().all(|value| value != "DAT registry"));
 }
 

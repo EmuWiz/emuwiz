@@ -2328,6 +2328,11 @@ impl App {
                 self.welcome_dismissed = true;
                 self.preferences_dirty = Some(Instant::now());
             }
+            Some(onboarding::Action::DismissAndAddFolder) => {
+                self.welcome_dismissed = true;
+                self.preferences_dirty = Some(Instant::now());
+                self.quick_target(quick_actions::QuickTarget::AddFolder);
+            }
             Some(onboarding::Action::DismissAndGoHome) => {
                 self.welcome_dismissed = true;
                 self.preferences_dirty = Some(Instant::now());
