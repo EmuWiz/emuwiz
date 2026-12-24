@@ -68,12 +68,25 @@ fn binding(file: &File) -> io::Result<SourceRootBinding> {
         return Err(io::ErrorKind::NotADirectory.into());
     }
     let (filesystem_type, filesystem_id) = filesystem(file)?;
+    #[cfg(test)]
+    let filesystem_id = TEST_FILESYSTEM_ID
+        .get()
+        .map_or(filesystem_id, |id| id.to_vec());
     Ok(SourceRootBinding {
         device: m.dev(),
         inode: m.ino(),
         filesystem_type,
         filesystem_id,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The identity every folder's filesystem has for this test, so that a test
+    /// of a proven drive does not depend on the machine (a container's overlay
+    /// has none).
+    pub(crate) static TEST_FILESYSTEM_ID: std::cell::Cell<Option<[u8; 8]>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The type and the own identity of the filesystem `file` is on. The identity
