@@ -15,7 +15,7 @@
 > **Current status note:** treat the ranked gaps and shortlist below as
 > historical research conclusions, not an active task list.
 
-**Repo:** `/home/davedap/archivefs` · **Branch:** `feature/archivefs-unified-platform` · tree clean except one file
+**Repo:** `/home/user/archivefs` · **Branch:** `feature/archivefs-unified-platform` · tree clean except one file
 **Question:** does the current pre-RC shortlist miss any genuinely high-value **user-facing** gap?
 **Method:** re-verified the live state of every projection/launch/Doctor surface this pass (`es_de_export.rs`, `romm_platform_mapping.rs`, `launch/platform_map.rs`, `launch/` module list, `launch_readiness_page.rs`, `diagnostics/profiles.rs`, `game_identity.rs` inspect arms).
 

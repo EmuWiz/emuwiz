@@ -3,8 +3,8 @@
 ## Isolated integration
 
 Authoritative main is deliberately untouched at `89da3a13e6c75054c11dad5c8c5c841359fc3a2f`
-in `/home/davedap/emuwiz-main-release-fix`.
-Worktree: `/home/davedap/emuwiz-needs-attention-integration`.
+in `/home/user/emuwiz-main-release-fix`.
+Worktree: `/home/user/emuwiz-needs-attention-integration`.
 Branch: `feature/needs-attention-integration`.
 No branch merge or push is part of this task.
 

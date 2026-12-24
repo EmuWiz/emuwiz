@@ -24,7 +24,7 @@
   immutability, emulator inventory, or viewport checks because its execution
   environment had no display variables. That was a session limitation, not a
   claim that Saltbox lacks a desktop: the later `c7a068a` spot check proved
-  `DISPLAY=:0`, `/home/davedap/.Xauthority`, and
+  `DISPLAY=:0`, `/home/user/.Xauthority`, and
   `XDG_RUNTIME_DIR=/run/user/1000` work against the real Xorg/XFCE Sunshine /
   Moonlight session. Current-artifact interactive acceptance remains a
   release-owner follow-up.
@@ -238,13 +238,13 @@ persisted to disk after every single step (verified by reading
   native dialog: synthetic `xdotool` clicks on its "Select" button were
   unreliable — a host GTK-dialog automation limitation, not an EmuWiz
   defect — and mid-attempt a stray keyboard-navigation selection highlighted
-  a real `/mnt/usbdrive/games` row; I cancelled immediately rather than
+  a real `/media/games` row; I cancelled immediately rather than
   risk confirming a real path. "Mount root: unknown" was unchanged
   afterward — cancel worked correctly and nothing was written.)
 
 ## /mnt result
 
-Real `/mnt/*` entries (e.g. `/mnt/usbdrive`, `/mnt/games`,
+Real `/mnt/*` entries (e.g. `/media/games`, `/mnt/games`,
 `/mnt/nvme2/remote-decypharr-mnt`) were visible and selectable in the
 native folder picker, proving no `/mnt` masking. A dedicated
 `/tmp/emuwiz-fresh-appimage-qa/test-mnt` disposable directory was created
@@ -329,7 +329,7 @@ long-lived real install with real DAT/cheat/library data). Since every
 disposable-HOME launch in this QA exported an explicit `HOME=` override,
 and `archivefs-core::app_dirs::home()` reads `env::var_os("HOME")`
 directly, none of my launches could have resolved to the real
-`/home/davedap` directories for `config.toml`/`onboarding_state.txt`/
+`/home/user` directories for `config.toml`/`onboarding_state.txt`/
 `library.sqlite3` (confirmed directly: every launch's own stderr logged
 the disposable path being read).
 

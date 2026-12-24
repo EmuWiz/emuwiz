@@ -320,16 +320,16 @@ RVZ/WBFS conversion and GUI exposure remain deferred.
 Initial ownership scan checked **426 registered worktrees**. Dirty overlapping
 integration points were:
 
-- `crates/archivefs-core/src/game_identity.rs` in `/home/davedap/archivefs`,
+- `crates/archivefs-core/src/game_identity.rs` in `/home/user/archivefs`,
   `emuwiz-082-9f-tape-refactor`, `emuwiz-082-batch1-dryrun`,
   `emuwiz-082-batch1a-dryrun`, `emuwiz-082-batch1b-dryrun`,
   `emuwiz-082-batch3-launch`, `emuwiz-082-batch4-dat-dryrun`,
   `emuwiz-082-batch4-dat-v2`, `emuwiz-082-first-wave-reapply-check`,
-  `emuwiz-082-integration`, and `emuwiz-internal-gold` (all under `/home/davedap`).
+  `emuwiz-082-integration`, and `emuwiz-internal-gold` (all under `/home/user`).
 - `crates/archivefs-core/src/repair/optical_conversion.rs` in
-  `/home/davedap/emuwiz-arcade-readiness`, `emuwiz-custom-dat-lifecycle`,
+  `/home/user/emuwiz-arcade-readiness`, `emuwiz-custom-dat-lifecycle`,
   `emuwiz-scummvm-dosbox-readiness`, `emuwiz-snes9x-stella-readiness`, and
-  `emuwiz-vita3k-readiness` (all under `/home/davedap`).
+  `emuwiz-vita3k-readiness` (all under `/home/user`).
 
 The final scope scan checked 427 worktrees, including this new worktree,
 and found no changed foundation paths elsewhere.
@@ -345,7 +345,7 @@ fixture is a sparse **8,511,160,320-byte** Wii-shaped file; inspection still
 reads 1,096 bytes. The largest recovery candidate is **2 MiB + 17 bytes**, which
 exercises multiple 64 KiB hashing chunks. These are header/resource tests,
 not evidence of full-disc reconstruction. A filename search under
-`/home/davedap` found **zero** `.nkit.iso`, `.nkit.gcz` or `.nkit` files; no real
+`/home/user` found **zero** `.nkit.iso`, `.nkit.gcz` or `.nkit` files; no real
 image was opened or converted. This was not a mounted-library inventory.
 
 Validation used isolated `CARGO_TARGET_DIR=/tmp/emuwiz-nkit-target` on the
