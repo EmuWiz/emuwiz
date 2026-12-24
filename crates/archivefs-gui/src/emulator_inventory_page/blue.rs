@@ -186,6 +186,14 @@ pub(super) struct BlueUpdateState {
     /// number of the newest read asked for.
     pub(super) records_job: Option<mpsc::Receiver<RecordsRead>>,
     pub(super) records_seq: u64,
+    /// A search for the installed emulators was started and no answer has
+    /// brought the list yet: the next read must search too, since starting
+    /// it drops the one still running.
+    pub(super) search_out: bool,
+    /// Whether a search still owed may run programs to read versions.
+    pub(super) search_may_probe: bool,
+    /// The folders the last read looked in, for a search started after it.
+    pub(super) last_roots: Vec<PathBuf>,
     /// Folders that did not answer when the records were last read.
     pub(super) silent_folders: Vec<(PathBuf, super::Held)>,
     /// Stopped reads tried again by themselves, and whether the last one ended
@@ -227,6 +235,8 @@ pub(super) struct RecordsRead {
     pub(super) assessment: archivefs_core::emulator_update::RecordAssessment,
     /// Folders that did not answer in time: their records are not known.
     pub(super) silent: Vec<(PathBuf, super::Held)>,
+    /// The emulators the worker found, when it searched for them.
+    pub(super) inventory: Option<emulator_inventory::EmulatorInventory>,
 }
 
 /// What the user asked for during one frame; applied after drawing.
@@ -375,8 +385,7 @@ impl EmulatorInventoryPageState {
         };
         match roots {
             Ok(roots) => {
-                let inventory = emulator_inventory::discover_installed_emulators_read_only();
-                self.start_records_read(inventory, roots);
+                self.start_records_read(super::InventorySource::ReadOnly, roots);
                 #[cfg(test)]
                 self.wait_for_records();
             }
@@ -387,12 +396,8 @@ impl EmulatorInventoryPageState {
     }
 
     fn start_check(&mut self, ctx: &egui::Context) {
-        if self.inventory.is_none() {
-            self.refresh();
-        }
-        let Some(inventory) = self.inventory.clone() else {
-            return;
-        };
+        // No list yet: the search runs inside the job, never here.
+        let known = self.inventory.clone();
         let backend = self.backend();
         // Each install follows the release channel the person chose for it
         // (stable, beta, nightly...), if any; otherwise its own.
@@ -404,6 +409,8 @@ impl EmulatorInventoryPageState {
             PathBuf::new(),
             "Asking each emulator's official release source for its latest version…",
             move |_| {
+                let inventory =
+                    known.unwrap_or_else(emulator_inventory::discover_installed_emulators);
                 let mut resolved = inventory.clone();
                 backend.resolve(&mut resolved);
                 let mut installations = resolved.installations.clone();
@@ -943,7 +950,11 @@ impl EmulatorInventoryPageState {
     fn blue_recovery(&self, ui: &mut egui::Ui, busy: bool, intent: &mut Option<Intent>) {
         if self.records_checking() {
             ui.separator();
-            ui.label("Checking earlier updates…");
+            ui.label(if self.inventory.is_none() {
+                "Looking for your emulators…"
+            } else {
+                "Checking earlier updates…"
+            });
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
             return;

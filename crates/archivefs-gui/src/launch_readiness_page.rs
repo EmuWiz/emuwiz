@@ -9717,7 +9717,7 @@ mod amiga_retry_tests;
 
 pub(crate) mod amiga_boot;
 mod component_repair;
-mod held_look;
+pub(crate) mod held_look;
 
 #[cfg(test)]
 mod panel_intro_tests {
