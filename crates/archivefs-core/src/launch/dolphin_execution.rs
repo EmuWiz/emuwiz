@@ -439,18 +439,13 @@ pub fn preflight_dolphin_launch(
 }
 
 /// Adds the remembered APOLLO picture style as Dolphin `-C` options for this
-/// start only (nothing is written). Native installations only: the Flatpak
-/// argument wrapping is not changed. Never blocks Play.
+/// start only (nothing is written). Emulator arguments come after the
+/// application name in every installation kind (Flatpak included), so the
+/// options are appended the same way. Never blocks Play.
 fn add_picture_style(
     command: &mut DolphinCommand,
     profile: &crate::patch_manager::DolphinLocalProfile,
 ) {
-    if matches!(
-        command.selection.installation,
-        crate::launch::installation::LaunchInstallation::Flatpak { .. }
-    ) {
-        return;
-    }
     let version = profile
         .executable_candidates
         .iter()
