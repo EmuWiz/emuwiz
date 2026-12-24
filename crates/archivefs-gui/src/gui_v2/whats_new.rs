@@ -38,14 +38,62 @@ pub(super) fn entries() -> Vec<Entry> {
     vec![
         Entry {
             card: Card {
-                title: "Patch a Saturn game from a ZIP",
-                icon: NavIcon::Puzzle,
-                line: "Apply a patch to a Saturn game that is in a ZIP. EmuWiz patches a copy, you can Play it, and Undo puts things back.",
-                button: "Open Mods & Patches",
-                route: Route::Section(Section::Mods),
+                title: "Identify Games asks only real questions",
+                icon: NavIcon::Tag,
+                line: "Only a game that two titles share, or a folder whose system is unknown, is called a decision. You answer once per folder, so the number you see is the work that is left.",
+                button: "Open Identify Games",
+                route: Route::Section(Section::Check),
                 limit: "",
             },
-            find: "Mods & Patches, then pick the Saturn game and the patch.",
+            find: "Identify Games, then Check my games.",
+            picture: None,
+        },
+        Entry {
+            card: Card {
+                title: "One page for your game lists",
+                icon: NavIcon::Book,
+                line: "DAT Management shows one set of numbers and says in plain words what each list does. Only Check for updates installs anything, so the other buttons only look or read.",
+                button: "Open DAT Management",
+                route: Route::Section(Section::Dat),
+                limit: "",
+            },
+            find: "DAT Management, then Check for updates.",
+            picture: None,
+        },
+        Entry {
+            card: Card {
+                title: "Each game says if it is checked",
+                icon: NavIcon::Magnifier,
+                line: "A game's page now says whether it is checked against a game list, and which step is missing. A game that is already verified is never asked for a list.",
+                button: "Open your games",
+                route: Route::Section(Section::Games),
+                limit: "A game list covers only the systems it was made for.",
+            },
+            find: "Game Library, open a game, then the Catalogue check line.",
+            picture: None,
+        },
+        Entry {
+            card: Card {
+                title: "Choose which save to use",
+                icon: NavIcon::Undo,
+                line: "When a Super Nintendo game has several saves, EmuWiz shows the date of each one's progress and marks the newest only when that is certain. Nothing starts until you choose.",
+                button: "Open Saves & States",
+                route: Route::Section(Section::Saves),
+                limit: "A copy made before this build has no date, so it is never marked newest.",
+            },
+            find: "Game Library, open a Super Nintendo game and press Play.",
+            picture: None,
+        },
+        Entry {
+            card: Card {
+                title: "RetroArch settings come back after a restart",
+                icon: NavIcon::Wrench,
+                line: "If EmuWiz closes while RetroArch is open, your RetroArch settings are saved back afterwards. Anything you changed meanwhile is kept, and you are asked before anything is replaced.",
+                button: "Open Activity",
+                route: Route::Section(Section::Activity),
+                limit: "",
+            },
+            find: "Home or Activity, where settings that are waiting are shown.",
             picture: None,
         },
         Entry {
@@ -69,55 +117,19 @@ pub(super) fn entries() -> Vec<Entry> {
                 route: Route::Section(Section::Games),
                 limit: "",
             },
-            find: "Game Library, open a PlayStation 2 game, then Can I play it?",
+            find: "Game Library, open a PlayStation 2 game and open the \"Can I play it?\" section.",
             picture: None,
         },
         Entry {
             card: Card {
-                title: "DOS games: Reset and Remove keep EmuWiz responding",
-                icon: NavIcon::Wrench,
-                line: "Pressing \"Reset this game's changes\" or \"Remove…\" on a DOS game no longer makes EmuWiz stop responding.",
-                button: "Open your games",
-                route: Route::Section(Section::Games),
+                title: "Patch a Saturn game from a ZIP",
+                icon: NavIcon::Puzzle,
+                line: "Apply a patch to a Saturn game that is in a ZIP. EmuWiz patches a copy, you can Play it, and Undo puts things back.",
+                button: "Open Mods & Patches",
+                route: Route::Section(Section::Mods),
                 limit: "",
             },
-            find: "Game Library, open a DOS game, then Can I play it?",
-            picture: None,
-        },
-        Entry {
-            card: Card {
-                title: "Why a game waits or will not start",
-                icon: NavIcon::Sparkle,
-                line: "When a game is waiting or cannot start, EmuWiz says why in plain words and shows the button that fixes it.",
-                button: "Open your games",
-                route: Route::Section(Section::Games),
-                limit: "",
-            },
-            find: "Game Library, open a game, then Can I play it?",
-            picture: None,
-        },
-        Entry {
-            card: Card {
-                title: "Museum pictures and readable names",
-                icon: NavIcon::Book,
-                line: "The ROSETTA Museum shows pictures and names you can read for what it knows about a game.",
-                button: "Open ROSETTA Museum",
-                route: Route::Tool(ToolPage::RosettaMuseum),
-                limit: "",
-            },
-            find: "All Tools, then ROSETTA Museum.",
-            picture: None,
-        },
-        Entry {
-            card: Card {
-                title: "Emulator crashes explained",
-                icon: NavIcon::Box,
-                line: "If an emulator stops unexpectedly, EmuWiz tells you in words what happened instead of leaving you at an empty screen.",
-                button: "Open your games",
-                route: Route::Section(Section::Launch),
-                limit: "",
-            },
-            find: "Shown on the game's page right after the emulator closes.",
+            find: "Mods & Patches, then pick the Saturn game and the patch.",
             picture: None,
         },
     ]
@@ -129,6 +141,8 @@ pub(super) fn smaller_improvements() -> &'static [&'static str] {
         "A game whose file is missing is no longer counted as ready to play.",
         "Snes9x cheat files can be imported, including older ones.",
         "Game names with a release number are now recognised.",
+        "Pressing Reset or Remove on a DOS game no longer makes EmuWiz stop responding.",
+        "When a game waits or cannot start, EmuWiz says why and shows the button that fixes it.",
         "The Details of a game stay in view when you open them.",
     ]
 }
@@ -288,7 +302,7 @@ pub(super) fn home_card(ui: &mut egui::Ui) -> bool {
                 );
                 ui.label(
                     RichText::new(format!(
-                        "{} new things to try, from patching a Saturn game to setting up a controller.",
+                        "{} new things to try, from clearer game checks to choosing the right save.",
                         entries().len()
                     ))
                     .size(page_kit::BODY),
