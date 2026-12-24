@@ -52,9 +52,22 @@ pub(crate) struct EmulatorInventoryPageState {
 /// has not delivered its list. A handed-in list is only the list already
 /// known: it never pays the debt, and the search is started again after that
 /// read has answered.
-fn source_for(source: InventorySource, search_out: bool) -> (InventorySource, bool) {
+///
+/// `may_probe` is false right after a recovery: the search then never runs a
+/// program to read a version on the bytes just recovered. (A full search that
+/// is already running when it is dropped keeps running in the background and
+/// may still probe; that cannot be undone.)
+fn source_for(
+    source: InventorySource,
+    search_out: bool,
+    may_probe: bool,
+) -> (InventorySource, bool) {
     match source {
+        InventorySource::ReadOnly if search_out && !may_probe => {
+            (InventorySource::SearchReadOnly, true)
+        }
         InventorySource::ReadOnly if search_out => (InventorySource::Discover, true),
+        InventorySource::Discover if !may_probe => (InventorySource::SearchReadOnly, true),
         InventorySource::Discover => (InventorySource::Discover, true),
         InventorySource::SearchReadOnly => (InventorySource::SearchReadOnly, true),
         other => (other, search_out),
@@ -110,7 +123,8 @@ impl EmulatorInventoryPageState {
         // Starting a read drops the one still running, and with it a search
         // whose list has not arrived: this one searches as well.
         self.blue.last_roots.clone_from(&roots);
-        let (source, search_out) = source_for(source, self.blue.search_out);
+        let (source, search_out) =
+            source_for(source, self.blue.search_out, self.blue.search_may_probe);
         self.blue.search_out = search_out;
         self.blue.records_seq += 1;
         self.blue.records_failed = false;

@@ -728,18 +728,23 @@ fn a_chosen_emulator_stays_chosen_while_the_search_is_out() {
 #[test]
 fn a_read_started_while_a_search_is_out_searches_too() {
     // No search owed: the read-only read stays read-only, nothing is owed.
-    let (source, owed) = source_for(InventorySource::ReadOnly, false);
+    let (source, owed) = source_for(InventorySource::ReadOnly, false, true);
     assert!(matches!(source, InventorySource::ReadOnly) && !owed);
     // A search is out: the later read searches as well, and the list is
     // still owed until an answer brings it.
-    let (source, owed) = source_for(InventorySource::ReadOnly, true);
+    let (source, owed) = source_for(InventorySource::ReadOnly, true, true);
     assert!(matches!(source, InventorySource::Discover) && owed);
-    let (source, owed) = source_for(InventorySource::Discover, false);
+    let (source, owed) = source_for(InventorySource::Discover, false, true);
     assert!(matches!(source, InventorySource::Discover) && owed);
+    // Right after a recovery no program is run to read a version.
+    let (source, owed) = source_for(InventorySource::ReadOnly, true, false);
+    assert!(matches!(source, InventorySource::SearchReadOnly) && owed);
+    let (source, _) = source_for(InventorySource::Discover, false, false);
+    assert!(matches!(source, InventorySource::SearchReadOnly));
     // A list handed in is only the known one: the search is still owed.
-    let (source, owed) = source_for(InventorySource::Given(Default::default()), true);
+    let (source, owed) = source_for(InventorySource::Given(Default::default()), true, true);
     assert!(matches!(source, InventorySource::Given(_)) && owed);
-    let (_, owed) = source_for(InventorySource::Given(Default::default()), false);
+    let (_, owed) = source_for(InventorySource::Given(Default::default()), false, true);
     assert!(!owed);
 }
 
