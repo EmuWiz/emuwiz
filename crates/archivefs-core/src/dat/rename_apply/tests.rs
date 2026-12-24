@@ -1009,6 +1009,121 @@ fn duplicate_batch_destinations_are_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// Reads for display (History, the Library start) and reads for writing
+// ---------------------------------------------------------------------------
+
+/// One applied rename in `dir`/roms, its journal in `dir`/journal.
+fn applied_rename(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let roms = dir.join("roms");
+    std::fs::create_dir_all(&roms).unwrap();
+    let source = write(&roms, "a.bin");
+    let journal = dir.join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let plan = plan(
+        vec![proposal(
+            source.to_str().unwrap(),
+            "a.bin",
+            "b.bin",
+            ProposalState::Suggested,
+        )],
+        1,
+        &roms,
+    );
+    let cancel = no_cancel();
+    let outcome = apply(
+        &plan,
+        approved_of(&[&source]),
+        TrustedRoots::from_paths([&roms]),
+        &journal,
+        HardConflictMode::AbortAll,
+        &cancel,
+    )
+    .unwrap();
+    let path = journal_path(&journal, &outcome.transaction.transaction_id).unwrap();
+    (roms, journal, path)
+}
+
+#[test]
+fn after_a_display_read_found_a_folder_good_a_read_for_writing_looks_again() {
+    use super::journal::display_read::DisplayRead;
+    let dir = tempfile::tempdir().unwrap();
+    let (roms, _journal, path) = applied_rename(dir.path());
+    {
+        let read = DisplayRead::begin();
+        read_journal(&path).expect("the folder is where the journal says");
+        assert!(read.folders_looked_at() >= 1, "looked at, once each");
+    }
+    // The folder is redirected after that read.
+    let real = dir.path().join("roms-elsewhere");
+    std::fs::rename(&roms, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &roms).unwrap();
+    // Outside a display read (Undo, Try again, Recovery) every look is
+    // direct: the earlier good answer is never reused.
+    let refused = read_journal(&path).expect_err("a read for writing looks afresh");
+    // Refused as redirected (or by the recovery evidence check before it),
+    // never passed and never "did not answer".
+    let said = refused.to_string();
+    assert!(
+        said.contains("redirected") || said.contains("FD recovery evidence"),
+        "{said}"
+    );
+    assert!(!super::journal::drive_did_not_answer(&refused.to_string()));
+}
+
+#[test]
+fn within_a_display_read_a_folder_whose_drive_does_not_answer_is_unavailable_not_damaged() {
+    use super::journal::display_read::DisplayRead;
+    use super::seal::{EvidenceStatus, history_evidence};
+    let dir = tempfile::tempdir().unwrap();
+    let (roms, journal, path) = applied_rename(dir.path());
+    // The roms folder's drive as a network mount, given up by the real path
+    // gate: one look that never comes back sets it aside.
+    let mounted = roms.display().to_string();
+    let table =
+        format!("1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n");
+    let gate = || {
+        crate::bounded_paths::PathGate::with(
+            crate::repair::duplicate_storage::StorageMap::from_mountinfo(&table),
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        )
+    };
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    assert_eq!(
+        gate().ask(&roms.join("a"), move || held.recv().is_ok()),
+        None,
+        "the drive does not answer"
+    );
+    {
+        let _read = DisplayRead::begin_with(gate());
+        let error = read_journal(&path).expect_err("not passed while silent");
+        assert!(
+            super::journal::drive_did_not_answer(&error.to_string()),
+            "{error}"
+        );
+        let evidence = history_evidence(&journal, &[]);
+        assert_eq!(evidence.len(), 1);
+        assert!(
+            matches!(evidence[0].status, EvidenceStatus::Unavailable(_)),
+            "{:?}",
+            evidence[0].status
+        );
+        assert!(!matches!(evidence[0].status, EvidenceStatus::Corrupt(_)));
+    }
+    // The drive answers again: the next read passes the journal.
+    release.send(()).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let _read = DisplayRead::begin_with(gate());
+        if read_journal(&path).is_ok() {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "answers again");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Journal ordering and crash recovery
 // ---------------------------------------------------------------------------
 

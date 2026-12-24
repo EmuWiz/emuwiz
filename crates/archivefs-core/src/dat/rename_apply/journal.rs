@@ -499,13 +499,24 @@ pub mod display_read {
         }
 
         fn open(records_only: bool) -> Self {
+            Self::open_with(crate::bounded_paths::PathGate::new(), records_only)
+        }
+
+        /// [`DisplayRead::begin`] with this gate (its own mount table), for
+        /// tests of storage that does not answer.
+        #[cfg(test)]
+        pub(crate) fn begin_with(gate: crate::bounded_paths::PathGate) -> Self {
+            Self::open_with(gate, false)
+        }
+
+        fn open_with(gate: crate::bounded_paths::PathGate, records_only: bool) -> Self {
             let outer = SCOPE.with(|scope| {
                 let mut scope = scope.borrow_mut();
                 if scope.is_some() {
                     return false;
                 }
                 *scope = Some(Scope {
-                    gate: crate::bounded_paths::PathGate::new(),
+                    gate,
                     answers: HashMap::new(),
                     records_only,
                 });

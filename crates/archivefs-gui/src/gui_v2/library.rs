@@ -902,6 +902,28 @@ impl Library {
         }
     }
 
+    /// The split made again from `renames` (the checked answer): every row
+    /// this library holds, listed, older location or retired, is placed
+    /// again, so none is lost and none is listed twice.
+    pub(super) fn split_again(
+        &mut self,
+        renames: &[(std::path::PathBuf, std::path::PathBuf)],
+        configured_sources: Option<&std::collections::HashSet<i64>>,
+        is_absent: impl Fn(&std::path::Path) -> bool,
+    ) {
+        let archives: Vec<PersistedArchive> = (self.games.iter())
+            .chain(&self.historical)
+            .chain(&self.retired)
+            .map(|game| game.archive.clone())
+            .collect();
+        self.take_split(Self::with_history_retiring(
+            archives,
+            renames,
+            configured_sources,
+            is_absent,
+        ));
+    }
+
     /// Takes the split of `rebuilt` (which rows are listed, older locations
     /// and retired rows, with their indexes), keeping everything else this
     /// library already holds. Every listed row again waits for its checks

@@ -2840,22 +2840,12 @@ pub(super) fn library_add_the_rest(
             recorded.for_display().len(),
             checked.len()
         );
-        let archives: Vec<archivefs_core::PersistedArchive> = (library.games.iter())
-            .chain(&library.historical)
-            .chain(&library.retired)
-            .map(|game| game.archive.clone())
-            .collect();
-        library.take_split(Library::with_history_retiring(
-            archives,
-            &checked,
-            Some(&configured),
-            |path| {
-                let file = path.to_path_buf();
-                gate.ask(path, move || std::fs::symlink_metadata(file).err())
-                    .flatten()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            },
-        ));
+        library.split_again(&checked, Some(&configured), |path| {
+            let file = path.to_path_buf();
+            gate.ask(path, move || std::fs::symlink_metadata(file).err())
+                .flatten()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        });
     }
     // First, and whatever follows: a later failure still knows its storage.
     let looked = Instant::now();
