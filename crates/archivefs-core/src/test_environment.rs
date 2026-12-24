@@ -654,9 +654,10 @@ pub fn cleared_variables() -> impl Iterator<Item = &'static str> {
 /// When the shared bounded reader started this test binary as its child
 /// (`SourceProber::live()` runs `/proc/self/exe` with the reader's argument),
 /// answers as the program's own `main` does, through the same
-/// [`crate::source_availability::run_helper`], and exits. Without it a test
-/// binary is libtest, so every look off this computer's own disks (on CI an
-/// overlay `/tmp` counts as such) got no answer. Test builds only.
+/// [`crate::source_availability::run_helper`], and exits. Without it the
+/// reader started from a test binary is libtest, which never answers, so a
+/// test could not go through the real reader (for example a folder EmuWiz
+/// may not read, which is asked of the reader). Test builds only.
 /// The arguments are read from `/proc/self/cmdline`: before `main` the
 /// standard library's own copy may not be set up yet.
 pub fn answer_as_probe_reader() {

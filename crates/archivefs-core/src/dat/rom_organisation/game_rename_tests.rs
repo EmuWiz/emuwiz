@@ -5533,6 +5533,58 @@ fn a_bulk_rename_with_a_save_drive_away_renames_nothing() {
     assert!(!lib.root.join("nes").join("Zelda (USA).nes").exists());
 }
 
+/// ORACLE (2026-12-24): a folder simply never made on this computer's own
+/// disk is "not there", told by the disk itself, without starting a reader.
+/// Before, every such look asked the reader program; with none that could
+/// start (here: a reader program that does not exist; for a player, the
+/// readers' cap reached) the folder became "no answer" and every rename was
+/// refused for a save folder that was never created. A folder EmuWiz may not
+/// read still has no answer.
+#[cfg(unix)]
+#[test]
+fn a_folder_never_made_on_this_disk_is_not_there_without_asking_a_reader() {
+    use super::game_rename::{SaveDriveView, resolve_links};
+    use crate::source_availability::{Bounded, SourceProber};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let no_reader =
+        SourceProber::new(dir.path().join("no such program"), Vec::new()).with_own_ledger();
+    let missing = dir.path().join("never-made/saves");
+    assert!(
+        matches!(no_reader.stat_bounded(&missing, false), Bounded::Absent),
+        "a missing folder on this disk is not there"
+    );
+    assert!(matches!(
+        no_reader.list_bounded(&missing, 10),
+        Bounded::Absent
+    ));
+    assert!(matches!(
+        no_reader.read_link_bounded(&missing.join("link")),
+        Bounded::Absent
+    ));
+    let real = std::fs::canonicalize(dir.path()).unwrap();
+    assert_eq!(
+        resolve_links(&no_reader, &missing),
+        Some(real.join("never-made/saves"))
+    );
+
+    // A home without RetroArch's folders: nothing is unavailable.
+    let (_home, env) = retroarch_home("savefile_directory = \"~/never-made/saves\"\n");
+    let found = RetroArchSaveLocations::discover_with_drives(&env, &SaveDriveView::default());
+    assert!(found.unavailable.is_empty(), "{found:?}");
+
+    // A folder EmuWiz may not read stays "no answer".
+    let locked = dir.path().join("locked");
+    std::fs::create_dir_all(locked.join("saves")).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&locked).is_ok();
+    let looked = resolve_links(&no_reader, &locked.join("saves"));
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !readable {
+        assert_eq!(looked, None, "a folder that cannot be read has no answer");
+    }
+}
+
 /// ORACLE (2026-12-24): a save folder that is not there and one that did not
 /// answer or could not be read both refuse, but they are told apart. Only the
 /// first asks whether a drive is connected; the second says EmuWiz could not
