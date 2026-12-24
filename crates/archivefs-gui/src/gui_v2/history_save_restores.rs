@@ -33,6 +33,10 @@ pub(super) struct State {
     was_busy: bool,
     /// Receipt whose Undo preview is open, and what the check found.
     preview: Option<(String, Result<Box<SaveRestoreReceipt>, &'static str>)>,
+    /// Damaged restore records the person set aside, and the last result of
+    /// putting one back.
+    set_aside: Vec<std::path::PathBuf>,
+    put_back: Option<(bool, String)>,
 }
 
 impl State {
@@ -104,6 +108,8 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App) {
         state
             .receipts
             .sort_by_key(|receipt| std::cmp::Reverse(receipt.applied_unix_seconds));
+        state.set_aside =
+            archivefs_core::save_snapshots::set_aside_restore_records(&dirs.receipt_root);
         state.loaded = true;
         if finished {
             state.preview = None;
@@ -206,6 +212,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App) {
         };
         state.preview = Some((receipt.transaction_id.clone(), found));
     }
+    set_aside_section(ui, &mut state);
     app.saves_states.history_restores = state;
     if let Some(receipt) = undo_request
         && let Some(emulator) = emulator_of(&receipt)
@@ -322,5 +329,52 @@ mod tests {
         assert!(tests::page_reachability::visible_text(&output, CHANGED));
         assert!(!tests::page_reachability::visible_text(&output, UNDO_NOW));
         assert!(app.saves_states.single_file.job.is_none());
+    }
+}
+
+pub(super) const SET_ASIDE_HEADING: &str = "Damaged restore records set aside";
+pub(super) const PUT_BACK: &str = "Put it back";
+
+/// The damaged restore records the person set aside from a Saves page (owner
+/// 2026-12-24): each is kept, named, and can be put back where it was (never
+/// over a file). Nothing here deletes anything.
+fn set_aside_section(ui: &mut egui::Ui, state: &mut State) {
+    if state.set_aside.is_empty() && state.put_back.is_none() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.strong(SET_ASIDE_HEADING);
+    if let Some((ok, message)) = &state.put_back {
+        let color = if *ok {
+            crate::ui::theme::success(ui)
+        } else {
+            crate::ui::theme::warning(ui)
+        };
+        ui.colored_label(color, message);
+    }
+    let mut put_back = None;
+    for kept in &state.set_aside {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(format!("Kept: {}", kept.display()));
+            ui.label(
+                "Undo of a restore it could belong to is judged without it while it is set aside.",
+            );
+            if ui.button(PUT_BACK).clicked() {
+                put_back = Some(kept.clone());
+            }
+        });
+    }
+    if let Some(kept) = put_back {
+        state.put_back = Some(
+            match archivefs_core::save_snapshots::put_back_restore_record(&kept) {
+                Ok(to) => (
+                    true,
+                    format!("Put back as {}. Nothing was deleted.", to.display()),
+                ),
+                Err(why) => (false, why),
+            },
+        );
+        state.loaded = false;
     }
 }

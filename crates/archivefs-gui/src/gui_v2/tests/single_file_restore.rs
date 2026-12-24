@@ -2103,3 +2103,107 @@ fn game_bs_page_never_restores_game_as_backup_taken_before_cheats() {
     );
     assert_eq!(std::fs::read(&other).unwrap(), b"GAME-B-PROGRESS");
 }
+
+/// Owner 2026-12-24: a damaged restore record of this save refuses its Undo
+/// with the record named; the page offers to set it aside, which (after
+/// confirmation) moves it beside, deletes nothing, and lets Undo be judged
+/// afresh. History lists it with Put it back.
+#[test]
+fn a_damaged_record_of_this_save_is_named_and_can_be_set_aside_from_the_page() {
+    use sha2::{Digest, Sha256};
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    std::fs::write(&world.save, b"CHECKPOINT-TWO-LATER").unwrap();
+    let mut app = world.app(&context);
+    prepare(&world, &mut app, &CLOSED);
+    let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
+        panic!("preview expected")
+    };
+    let outcome = checked(
+        &app,
+        &world,
+        Job::Apply {
+            preview,
+            dirs: world.dirs(),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    world.reload_history(&mut app);
+    let receipt = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save]
+        .undoable
+        .clone()
+        .expect("undoable");
+    // A record named for this save, later than this restore, cut off.
+    let token: String = Sha256::digest(world.save.to_string_lossy().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()[..12]
+        .to_string();
+    let damaged = world.dirs().receipt_root.join(format!(
+        "save-restore-{}-{token}.json",
+        receipt.applied_unix_seconds + 1
+    ));
+    std::fs::write(&damaged, b"{\"transaction_id\":").unwrap();
+    let outcome = checked(
+        &app,
+        &world,
+        Job::Undo {
+            receipt: receipt.clone(),
+            target: Box::new(target.clone()),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    assert_eq!(
+        std::fs::read(&world.save).unwrap(),
+        b"CHECKPOINT-ONE",
+        "nothing changed"
+    );
+    let strings = shown(&context, &mut app);
+    let name = damaged.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        has(&strings, &name) && has(&strings, "is damaged"),
+        "{strings:?}"
+    );
+    click(&context, &mut app, sfr::SET_ASIDE_OFFER);
+    let strings = shown(&context, &mut app);
+    assert!(
+        has(&strings, "no longer tell"),
+        "the confirmation says what is lost: {strings:?}"
+    );
+    assert!(damaged.exists(), "nothing moved before the confirmation");
+    click(&context, &mut app, "Set it aside");
+    assert!(!damaged.exists());
+    let kept = world
+        .dirs()
+        .receipt_root
+        .join(archivefs_core::save_snapshots::SET_ASIDE_FOLDER)
+        .join(&name);
+    assert_eq!(
+        std::fs::read(&kept).unwrap(),
+        b"{\"transaction_id\":",
+        "kept, not deleted"
+    );
+    assert_eq!(
+        archivefs_core::save_snapshots::set_aside_restore_records(&world.dirs().receipt_root),
+        vec![kept]
+    );
+    // Undo is judged afresh: it goes ahead now.
+    let outcome = checked(
+        &app,
+        &world,
+        Job::Undo {
+            receipt,
+            target: Box::new(target),
+        },
+        &CLOSED,
+    );
+    let Outcome::Undone { result, .. } = outcome else {
+        panic!("an Undo outcome")
+    };
+    result.expect("undone once the record is set aside");
+    assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-TWO-LATER");
+}

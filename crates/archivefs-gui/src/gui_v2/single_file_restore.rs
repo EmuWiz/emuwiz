@@ -144,6 +144,9 @@ pub(super) struct State {
     pub(super) owner_ack: bool,
     /// (save path, success, message) for the last action.
     pub(super) feedback: Option<(PathBuf, bool, String)>,
+    /// (save path, damaged restore record, confirming) after an Undo was
+    /// refused for that record: offered to be set aside.
+    pub(super) damaged: Option<(PathBuf, PathBuf, bool)>,
     /// Multi-disc carry-overs that can still be undone, and when they were
     /// last read (see [`show_carried`]).
     carried: Vec<SaveRestoreReceipt>,
@@ -373,6 +376,7 @@ fn refused(job: Job, why: String) -> Outcome {
             receipt,
             target,
             result: Err(why),
+            damaged: None,
         },
         Job::UndoKeepingNewer {
             receipt, target, ..
@@ -380,6 +384,7 @@ fn refused(job: Job, why: String) -> Outcome {
             receipt,
             target,
             result: Err(why),
+            damaged: None,
         },
     }
 }
@@ -396,6 +401,9 @@ pub(super) enum Outcome {
         receipt: Box<SaveRestoreReceipt>,
         target: Box<SnapshotTarget>,
         result: Result<bool, String>,
+        /// Refused because of this damaged restore record (owner
+        /// 2026-12-24): the page names it and offers to set it aside.
+        damaged: Option<PathBuf>,
     },
     /// (a program may have opened the save meanwhile, where the newer
     /// progress was kept)
@@ -403,6 +411,7 @@ pub(super) enum Outcome {
         receipt: Box<SaveRestoreReceipt>,
         target: Box<SnapshotTarget>,
         result: Result<(bool, Option<PathBuf>), String>,
+        damaged: Option<PathBuf>,
     },
 }
 
@@ -449,12 +458,15 @@ pub(super) fn run_with(job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
             }
         }
         Job::Undo { receipt, target } => {
-            let result = undo_is_for_this_save(&receipt, &target)
-                .and_then(|()| undo(&receipt, &target, observer));
+            let (result, damaged) = match undo_is_for_this_save(&receipt, &target) {
+                Ok(()) => undo(&receipt, &target, observer),
+                Err(why) => (Err(why), None),
+            };
             Outcome::Undone {
                 receipt,
                 target,
                 result,
+                damaged,
             }
         }
         Job::UndoKeepingNewer {
@@ -462,12 +474,15 @@ pub(super) fn run_with(job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
             target,
             dirs,
         } => {
-            let result = undo_is_for_this_save(&receipt, &target)
-                .and_then(|()| undo_keeping_newer(&receipt, &target, &dirs, observer));
+            let (result, damaged) = match undo_is_for_this_save(&receipt, &target) {
+                Ok(()) => undo_keeping_newer(&receipt, &target, &dirs, observer),
+                Err(why) => (Err(why), None),
+            };
             Outcome::UndoneKeepingNewer {
                 receipt,
                 target,
                 result,
+                damaged,
             }
         }
     }
@@ -616,13 +631,26 @@ fn undo(
     receipt: &SaveRestoreReceipt,
     target: &SnapshotTarget,
     observer: &dyn QuiescenceProvider,
-) -> Result<bool, String> {
-    undo_single_file_guarded(receipt, target.emulator, observer)
-        .map(|done| done.opened_during_undo)
-        .map_err(|error| {
-            refused_on_unwatchable(&error, &target.location.path)
-                .unwrap_or_else(|| format!("Undo did not change the save. {}", explain(&error)))
-        })
+) -> (Result<bool, String>, Option<PathBuf>) {
+    match undo_single_file_guarded(receipt, target.emulator, observer) {
+        Ok(done) => (Ok(done.opened_during_undo), None),
+        Err(error) => (
+            Err(refused_on_unwatchable(&error, &target.location.path)
+                .unwrap_or_else(|| format!("Undo did not change the save. {}", explain(&error)))),
+            damaged_record(&error),
+        ),
+    }
+}
+
+/// The damaged restore record an Undo was refused for, if that was why.
+fn damaged_record(error: &archivefs_core::save_snapshots::SaveRestoreError) -> Option<PathBuf> {
+    use archivefs_core::save_snapshots::{SaveRestoreError, SaveRestoreRefusal};
+    match error {
+        SaveRestoreError::Refused(SaveRestoreRefusal::DamagedRestoreRecord(path)) => {
+            Some(path.clone())
+        }
+        _ => None,
+    }
 }
 
 fn undo_keeping_newer(
@@ -630,17 +658,22 @@ fn undo_keeping_newer(
     target: &SnapshotTarget,
     dirs: &Dirs,
     observer: &dyn QuiescenceProvider,
-) -> Result<(bool, Option<PathBuf>), String> {
+) -> (Result<(bool, Option<PathBuf>), String>, Option<PathBuf>) {
     let keep = NewerProgressKeep {
         backup_root: dirs.backup_root.clone(),
         now_unix_seconds: now(),
     };
-    undo_single_file_keeping_newer_guarded(receipt, target.emulator, observer, &keep)
-        .map(|done| (done.opened_during_undo, done.newer_progress_kept))
-        .map_err(|error| {
-            refused_on_unwatchable(&error, &target.location.path)
-                .unwrap_or_else(|| format!("Undo did not change the save. {}", explain(&error)))
-        })
+    match undo_single_file_keeping_newer_guarded(receipt, target.emulator, observer, &keep) {
+        Ok(done) => (
+            Ok((done.opened_during_undo, done.newer_progress_kept)),
+            None,
+        ),
+        Err(error) => (
+            Err(refused_on_unwatchable(&error, &target.location.path)
+                .unwrap_or_else(|| format!("Undo did not change the save. {}", explain(&error)))),
+            damaged_record(&error),
+        ),
+    }
 }
 
 /// The shared sentence when the writer could not tell whether anything is
@@ -663,6 +696,11 @@ fn explain(error: &archivefs_core::save_snapshots::SaveRestoreError) -> String {
         SaveRestoreError::Refused(SaveRestoreRefusal::RollbackFailed) => {
             "The restore failed and could not be reversed safely. Your pre-restore backup is kept in EmuWiz's restore-backups folder; do not start the emulator until you have checked the save.".into()
         }
+        SaveRestoreError::Refused(SaveRestoreRefusal::DamagedRestoreRecord(path)) => format!(
+            "The restore record {} in {} is damaged and may belong to this save, so EmuWiz cannot tell whether a later restore of this save is still in place. EmuWiz never removes it. If you set it aside (it is moved into a folder beside it, not deleted), Undo is judged again from the other records. Nothing was changed.",
+            path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned()),
+            path.parent().map_or_else(String::new, |folder| folder.display().to_string()),
+        ),
         SaveRestoreError::Refused(reason) => format!("Reason: {reason}. Nothing was changed."),
         other => format!("{other}. Check the save before starting the emulator."),
     }
@@ -821,6 +859,7 @@ fn receive_outcome(app: &mut super::App, id: u64, outcome: Outcome) -> (String, 
             receipt,
             target,
             result,
+            damaged,
         } => match result {
             Ok(opened) => {
                 let message = if opened {
@@ -840,6 +879,7 @@ fn receive_outcome(app: &mut super::App, id: u64, outcome: Outcome) -> (String, 
             }
             Err(error) => {
                 state.feedback = Some((target.location.path.clone(), false, error.clone()));
+                state.damaged = damaged.map(|record| (target.location.path.clone(), record, false));
                 if !matches!(state.flow, Flow::Done { .. }) {
                     state.flow = Flow::Done {
                         receipt,
@@ -855,6 +895,7 @@ fn receive_outcome(app: &mut super::App, id: u64, outcome: Outcome) -> (String, 
             receipt,
             target,
             result,
+            damaged,
         } => match result {
             Ok((opened, kept)) => {
                 let kept_note = kept
@@ -887,6 +928,7 @@ fn receive_outcome(app: &mut super::App, id: u64, outcome: Outcome) -> (String, 
                 // Nothing was changed: the page offers the step again from
                 // the re-read save, never a plain Undo that would refuse.
                 state.feedback = Some((target.location.path.clone(), false, error.clone()));
+                state.damaged = damaged.map(|record| (target.location.path.clone(), record, false));
                 state.flow = Flow::Idle;
                 (error, false)
             }
@@ -948,6 +990,48 @@ pub(super) fn begin_preview_into(
     app.start_single_file_restore("Previewing a save restore", job);
 }
 
+/// After an Undo was refused for a damaged restore record (owner
+/// 2026-12-24): "Set this damaged record aside…", confirmed, moves it into a
+/// folder beside it (never deleted, never over a file); History lists it with
+/// Put it back. A small local folder of EmuWiz's own records.
+fn damaged_record_offer(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
+    let Some((save, record, confirming)) = app.saves_states.single_file.damaged.clone() else {
+        return;
+    };
+    if save != path {
+        return;
+    }
+    if !confirming {
+        if ui.button(SET_ASIDE_OFFER).clicked() {
+            app.saves_states.single_file.damaged = Some((save, record, true));
+        }
+        return;
+    }
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.label(format!("Set aside {}?", record.display()));
+        ui.label(SET_ASIDE_CONFIRM);
+        ui.horizontal(|ui| {
+            if ui.button("Set it aside").clicked() {
+                let message = match archivefs_core::save_snapshots::set_aside_damaged_restore_record(&record) {
+                    Ok(kept) => (true, format!(
+                        "The damaged record was moved to {}. Nothing was deleted; History > Save restores can put it back. Press Undo again: it is judged afresh from the other records.",
+                        kept.display()
+                    )),
+                    Err(why) => (false, why),
+                };
+                app.saves_states.single_file.feedback = Some((save.clone(), message.0, message.1));
+                app.saves_states.single_file.damaged = None;
+            }
+            if ui.button("Cancel").clicked() {
+                app.saves_states.single_file.damaged = Some((save.clone(), record.clone(), false));
+            }
+        });
+    });
+}
+
+pub(super) const SET_ASIDE_OFFER: &str = "Set this damaged record aside\u{2026}";
+pub(super) const SET_ASIDE_CONFIRM: &str = "It is moved into a \"set-aside\" folder beside it, not deleted, and History can put it back. Afterwards EmuWiz can no longer tell whether that record was a later restore of this save: Undo is then judged from the other records and from whether the save still holds exactly what the restore wrote.";
+
 /// Preview / Done / feedback for the record at `path`.
 pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
     // A step already running goes on; a new one waits for this game's own
@@ -973,6 +1057,7 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
         };
         ui.colored_label(color, message);
     }
+    damaged_record_offer(ui, app, path);
     let flow = app.saves_states.single_file.flow.clone();
     if flow.path() != Some(path) {
         return;
