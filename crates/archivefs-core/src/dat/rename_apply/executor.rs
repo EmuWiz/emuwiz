@@ -719,6 +719,17 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
         if transaction.entries[index].state == EntryState::Skipped {
             continue;
         }
+        // Held back since the preview (O8): skipped with the reason, never
+        // once it is in flight.
+        if index >= window_end
+            && finishing.is_none()
+            && transaction.entries[index].state == EntryState::Planned
+            && let Some(reason) = held_back(&transaction.entries[index])
+        {
+            transaction.entries[index].state = EntryState::Skipped;
+            transaction.entries[index].failure_reason = Some(reason);
+            continue;
+        }
 
         // The first file of a disc set to move: every file of the set is
         // checked first, so a set that cannot move whole does not start.
@@ -1031,6 +1042,39 @@ impl Drop for WindowGuard {
     }
 }
 
+pub type HoldBackGate = Box<dyn FnMut(&TransactionEntry) -> Option<String>>;
+
+thread_local! {
+    static HOLD_BACK: std::cell::RefCell<Option<HoldBackGate>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While entered, asked before each entry that is not part of a disc set
+/// starts (and before one joins a window): `Some(reason)` skips it, with
+/// the reason, and the run carries on. Bulk Rename uses it for games that
+/// RetroArch loads during a long run (O8).
+pub struct HoldBack(());
+
+impl HoldBack {
+    pub fn enter(gate: HoldBackGate) -> Self {
+        HOLD_BACK.with(|slot| *slot.borrow_mut() = Some(gate));
+        HoldBack(())
+    }
+}
+
+impl Drop for HoldBack {
+    fn drop(&mut self) {
+        HOLD_BACK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn held_back(entry: &TransactionEntry) -> Option<String> {
+    if crate::database::organisation_paths::disc_set_of(entry).is_some() {
+        return None;
+    }
+    HOLD_BACK.with(|slot| slot.borrow_mut().as_mut().and_then(|gate| gate(entry)))
+}
+
 pub(crate) fn windows_enabled() -> bool {
     WINDOWS.with(|depth| depth.get() > 0)
 }
@@ -1106,6 +1150,10 @@ fn open_window(
     while end < transaction.entries.len() && end - index < WINDOW_ENTRIES {
         let entry = &transaction.entries[end];
         if entry.state != EntryState::Planned || !is_windowable(entry) {
+            break;
+        }
+        // One to hold back is reached alone, outside the window.
+        if held_back(entry).is_some() {
             break;
         }
         let count = match crate::database::organisation_paths::disc_set_of(entry) {
@@ -1267,7 +1315,9 @@ pub(crate) fn apply_mutation_in(
         Ok(_) => {
             return Err((
                 EntryState::ApplyFailed,
-                "the source changed after review; it was not moved".to_string(),
+                "the source changed after review, or its drive has another number now; it was not \
+                 moved. Make a new preview to rename it"
+                    .to_string(),
             ));
         }
         Err(error) => {

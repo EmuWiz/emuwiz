@@ -60,6 +60,15 @@ pub(super) const CARD_RESTORE_WHERE: &str = "Memory-card saves are restored one 
 
 static NEXT_WORK_FILE: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a card's row carries the snapshot and restore block at all. Only
+/// PCSX2 cards can do it; the rows of every other emulator's cards stay quiet
+/// instead of repeating "only available for PCSX2" under each card.
+pub(super) fn shows_restore_block(record: &PersistentStateRecord) -> bool {
+    record.state_type == PersistentStateType::MemoryCard
+        && record.container_path.is_none()
+        && record.emulator == StateEmulator::Pcsx2
+}
+
 /// The live PCSX2 card a record names, or why it cannot be offered.
 pub(super) fn card_location(
     record: &PersistentStateRecord,
@@ -960,7 +969,7 @@ pub(super) fn show(
         );
         return;
     }
-    if record.state_type != PersistentStateType::MemoryCard || record.container_path.is_some() {
+    if !shows_restore_block(record) {
         return;
     }
     ui.add_space(theme::SPACE_XS);

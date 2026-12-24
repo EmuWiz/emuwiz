@@ -152,6 +152,42 @@ pub(crate) fn show(ui: &mut egui::Ui, transaction: &RenameTransaction, undo_offe
             widgets::status_badge(ui, "Review recovery", StatusTone::Warning);
         }
     });
+    for line in held_back_lines(transaction) {
+        ui.label(line);
+    }
+}
+
+/// Files the run left alone on purpose, with why (for example a game
+/// RetroArch loaded during the run): the first few by name, then a count.
+pub(crate) fn held_back_lines(transaction: &RenameTransaction) -> Vec<String> {
+    use archivefs_core::dat::rename_apply::model::EntryState;
+    let held: Vec<_> = transaction
+        .entries
+        .iter()
+        .filter(|entry| entry.state == EntryState::Skipped)
+        .filter_map(|entry| Some((entry, entry.failure_reason.as_deref()?)))
+        .collect();
+    let mut lines: Vec<String> = held
+        .iter()
+        .take(3)
+        .map(|(entry, why)| {
+            format!(
+                "Not renamed: {}. {why}",
+                entry
+                    .source_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            )
+        })
+        .collect();
+    if held.len() > 3 {
+        lines.push(format!(
+            "And {} more not renamed for the same kind of reason.",
+            held.len() - 3
+        ));
+    }
+    lines
 }
 
 #[cfg(test)]

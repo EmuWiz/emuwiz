@@ -652,8 +652,10 @@ fn a_game_marked_missing_is_left_out_until_its_storage_answers_never_listed_and_
     assert!(early.iter().all(|id| later.contains(id)), "only added");
     assert!(marked.iter().all(|id| later.contains(id)));
     // "Show missing" and Needs attention still list every game at once.
-    let mut filter = Filter::default();
-    filter.show_missing = true;
+    let filter = Filter {
+        show_missing: true,
+        ..Filter::default()
+    };
     assert_eq!(first.filter(&filter).len(), 6);
 }
 
@@ -699,15 +701,21 @@ fn the_whole_list_replacing_the_early_cards_keeps_the_first_visible_game_not_the
     let anchor = app.browse_play.top_visible.expect("a game at the top");
     let early_position = (anchor - 1_000_000) as usize;
     assert!((50..=100).contains(&early_position), "{early_position}");
+    // The list request goes out; its answer is what the worker would send.
     app.filter_dirty = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
-    for _ in 0..500 {
-        if app.browse_play.start_shown.is_none() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        app.poll(&context);
-        frame(&context, &mut app, [1400.0, 900.0]);
-    }
+    app.poll(&context);
+    assert!(app.filter_inflight, "the list was asked for");
+    sender
+        .send(crate::gui_v2::backend::Event::Finished {
+            id: crate::gui_v2::backend::LIST_REQUEST_ID,
+            outcome: Ok(crate::gui_v2::backend::Payload::Filter {
+                indices: app.library.filter(&app.filter),
+                generation: app.filter_generation,
+            }),
+        })
+        .unwrap();
+    app.poll(&context);
+    frame(&context, &mut app, [1400.0, 900.0]);
     assert!(app.browse_play.start_shown.is_none(), "the answer arrived");
     frame(&context, &mut app, [1400.0, 900.0]);
     frame(&context, &mut app, [1400.0, 900.0]);

@@ -409,6 +409,14 @@ pub(super) enum Command {
         game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
         generation: u64,
     },
+    /// What an Undo of a rename or move would do with saves made since
+    /// (read-only, for its preview). Off the queue: it reads RetroArch's
+    /// settings, the process list and the library.
+    UndoCheck {
+        id: String,
+        number: u64,
+        entry: Box<super::history_view::HistoryEntry>,
+    },
     /// The drive check of battery saves listed only by their file name. Runs
     /// on its own thread: a drive that never answers holds up nothing else.
     UntiedSaveCheck {
@@ -513,6 +521,7 @@ impl Command {
             Command::XboxSaves(..) => "XboxSaves",
             Command::SaveLocalCopy { .. } => "SaveLocalCopy",
             Command::UntiedSaveCheck { .. } => "UntiedSaveCheck",
+            Command::UndoCheck { .. } => "UndoCheck",
             #[cfg(test)]
             Command::Block(..) => "Block",
             #[cfg(test)]
@@ -636,6 +645,8 @@ impl Command {
                 | Command::LooseChecksums { .. }
                 | Command::SaveLocalCopy { .. }
                 | Command::UntiedSaveCheck { .. }
+                // History's Undo check reads files and RetroArch's settings.
+                | Command::UndoCheck { .. }
                 | Command::CreateSaveSnapshot {
                     off_queue: true,
                     ..
@@ -799,6 +810,9 @@ pub(super) enum Payload {
         /// by the worker: the Save Centre shows dates, and the page thread
         /// never touches a file.
         modified: super::save_centre_rows::Modified,
+        /// The console of each RetroArch memory card, read from its header by
+        /// the worker, so its row can show the right card.
+        card_looks: super::save_centre_rows::CardLooks,
         change_epoch: u64,
         generation: u64,
     },
@@ -821,6 +835,14 @@ pub(super) enum Payload {
         result: Result<
             archivefs_core::save_storage_guard::LocalCopy,
             archivefs_core::save_storage_guard::CopyStopped,
+        >,
+    },
+    UndoCheck {
+        id: String,
+        number: u64,
+        preview: Box<super::history_view::UndoPreview>,
+        outlook: Option<
+            Result<archivefs_core::dat::rom_organisation::game_rename::UndoSaveOutlook, String>,
         >,
     },
     UntiedSaveCheck {
@@ -2170,6 +2192,15 @@ pub(super) fn execute(
             stage("modified times", inventory.records.len());
             // Newest first: the save the person played last is at the top.
             super::save_centre_rows::newest_first(&mut inventory.records, &modified);
+            // The console of each RetroArch card, from its header (kept by
+            // file, length and time, so unchanged cards are not opened again).
+            // Stops between cards when a newer check or a save change has
+            // made this one pointless.
+            let card_looks = super::save_centre_rows::card_looks(&inventory.records, &|| {
+                cancel.load(Ordering::Relaxed)
+            });
+            stage("card kinds", card_looks.len());
+            stop_if_superseded!();
             log::info!(
                 "save centre: whole check took {} ms",
                 started.elapsed().as_millis()
@@ -2180,6 +2211,7 @@ pub(super) fn execute(
                 suggestions,
                 content_hints,
                 modified,
+                card_looks,
                 change_epoch,
                 inventory,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
@@ -2230,6 +2262,18 @@ pub(super) fn execute(
             }
             Ok(Payload::SaveLocalCopy { result, original })
         }
+        Command::UndoCheck { id, number, entry } => Ok(Payload::UndoCheck {
+            id,
+            number,
+            preview: Box::new(super::history_view::check_undo_safety(&entry)),
+            outlook: (entry.source == super::history_view::Source::CanonicalOrganisation).then(
+                || {
+                    archivefs_core::dat::rom_organisation::game_rename::undo_save_outlook(
+                        &entry.transaction,
+                    )
+                },
+            ),
+        }),
         Command::UntiedSaveCheck { saves, key } => Ok(Payload::UntiedSaveCheck {
             checked: super::save_snapshots::untied_storage(
                 &saves,
