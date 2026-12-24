@@ -162,6 +162,10 @@ impl DiscZipRequest {
         }
     }
 
+    pub(crate) fn is_xemu(&self) -> bool {
+        matches!(self.roots, DiscZipRoots::Xbox(..))
+    }
+
     pub(super) fn execute(self) -> Result<StandaloneProcess, String> {
         self.roots.hold_before_unpacking()?;
         let platform = match self.roots {

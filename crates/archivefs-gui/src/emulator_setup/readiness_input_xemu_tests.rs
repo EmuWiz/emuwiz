@@ -1268,7 +1268,7 @@ fn use_once_is_used_up_only_by_a_successful_start_of_its_game() {
         before.base.clone(),
         false,
     ));
-    app.launch_standalone.note_start_result(false);
+    app.launch_standalone.note_start_result(None);
     crate::app_polling::poll_and_reconcile(&mut app, &context);
     assert!(
         app.emulator_readiness.launch_choices.once.is_some(),
@@ -1284,11 +1284,11 @@ fn use_once_is_used_up_only_by_a_successful_start_of_its_game() {
     crate::app_polling::poll_and_reconcile(&mut other, &context);
     assert!(other.emulator_readiness.launch_choices.once.is_some());
     // A successful xemu start of ANOTHER game leaves it too.
-    other.launch_standalone.note_start_result(false);
+    other.launch_standalone.note_start_result(None);
     other
         .emulator_readiness
         .launch_choices
-        .xemu_started("another");
+        .xemu_started("another", &fixture.native_profile());
     assert!(other.emulator_readiness.launch_choices.once.is_some());
     // A successful xemu start of this game uses it up.
     app.launch_standalone.start(StandaloneLaunchRequest::Xemu(
@@ -1296,7 +1296,10 @@ fn use_once_is_used_up_only_by_a_successful_start_of_its_game() {
         before.base.clone(),
         true,
     ));
-    app.launch_standalone.note_start_result(true);
+    app.launch_standalone.note_start_result(Some((
+        before.request.expected_game_key.clone(),
+        fixture.native_profile(),
+    )));
     crate::app_polling::poll_and_reconcile(&mut app, &context);
     assert!(
         app.emulator_readiness.launch_choices.once.is_none(),
@@ -1389,7 +1392,12 @@ fn another_games_start_keeps_the_choice_and_a_refusal_says_where_it_stands() {
     assert!(state.once.is_some(), "another emulator's start");
     state.observe_launch_states([true, false, false, false]);
     assert!(state.once.is_some(), "another emulator's launch");
-    state.xemu_started("this");
+    state.xemu_started("this", "xemu:/other");
+    assert!(
+        state.once.is_some(),
+        "a start with another xemu of the same game"
+    );
+    state.xemu_started("this", "xemu:/c");
     assert!(state.once.is_none(), "this game's successful xemu start");
     let said = crate::launch_readiness_page::said_once_is_over(
         "It did not start".into(),
@@ -1458,4 +1466,41 @@ fn a_second_launch_state_starting_uses_the_choice_up_beside_a_running_one() {
         state.once.is_some(),
         "an xemu choice survives another emulator"
     );
+}
+
+/// ZIP and program match: the running process carries its game and program
+/// (so a ZIP's game, known only after unpacking, is reported too), and a
+/// start with ANOTHER program of the same game does not use the choice up.
+#[test]
+fn a_running_start_names_its_game_and_program_and_matches_only_its_own_choice() {
+    use archivefs_core::emulator_install_choice::Choice;
+    let mut fixture = Fixture::new();
+    let kvm = fixture.home.join("Applications/xemu-kvm");
+    set_in_memory_for_test("xemu", Some(Choice::Path { path: kvm }));
+    let native = fixture.native_profile();
+    fixture.save_system_choice(&native);
+    let drawn = BeforeStart::of(&fixture);
+    let Ok(crate::launch_readiness_page::StandaloneProcess::Xemu(process)) =
+        StandaloneLaunchRequest::Xemu(drawn.request.clone(), drawn.base.clone(), false).execute()
+    else {
+        panic!("the stand-in should start");
+    };
+    assert_eq!(process.game_key, drawn.request.expected_game_key);
+    assert_eq!(process.command_facts.profile_id, drawn.request.profile_id);
+    let mut state = crate::launch_readiness_page::launch_choice::LaunchChoiceState::default();
+    let once = |option: String| archivefs_core::launch::launch_choice::LaunchOnceChoice {
+        platform_id: "Xbox".into(),
+        game_key: process.game_key.clone(),
+        option_id: option,
+    };
+    // The player chose B once while A's start of the same game ran up.
+    state.once = Some(once("standalone/xemu/xemu:/b".into()));
+    state.xemu_started(&process.game_key, &process.command_facts.profile_id);
+    assert!(state.once.is_some(), "A's success must not eat B's choice");
+    state.once = Some(once(format!(
+        "standalone/xemu/{}",
+        process.command_facts.profile_id
+    )));
+    state.xemu_started(&process.game_key, &process.command_facts.profile_id);
+    assert!(state.once.is_none(), "its own choice is used up");
 }

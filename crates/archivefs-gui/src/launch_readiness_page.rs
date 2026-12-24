@@ -2142,10 +2142,8 @@ pub(crate) struct StandaloneLaunchState {
     /// The game the one-time choice in force belongs to, and whether it is an
     /// xemu choice (set each frame).
     once_for: Option<(String, bool)>,
-    /// The game of the xemu start in flight; it is the one a success is for.
-    starting_xemu_game: Option<String>,
-    /// The game of an xemu start that succeeded, until it is taken.
-    xemu_succeeded: Option<String>,
+    /// An xemu start that succeeded (game, program id), until it is taken.
+    xemu_succeeded: Option<(String, String)>,
     disc_progress: Option<std::sync::Arc<disc_zip::DiscProgress>>,
     /// The user's optional melonDS cheat choice for the game on screen.
     melonds_cheats: Option<melonds_cheats::Choice>,
@@ -2379,16 +2377,21 @@ impl StandaloneLaunchState {
         let (next, changed) = match stage {
             StandaloneLaunchStage::Starting(receiver) => match receiver.try_recv() {
                 Ok(Ok(process)) => {
-                    self.note_start_result(true);
+                    self.note_start_result(match &process {
+                        StandaloneProcess::Xemu(xemu) => {
+                            Some((xemu.game_key.clone(), xemu.command_facts.profile_id.clone()))
+                        }
+                        _ => None,
+                    });
                     (StandaloneLaunchStage::Running(process), true)
                 }
                 Ok(Err(error)) => {
-                    self.note_start_result(false);
+                    self.note_start_result(None);
                     (StandaloneLaunchStage::Failed(error), true)
                 }
                 Err(TryRecvError::Empty) => (StandaloneLaunchStage::Starting(receiver), false),
                 Err(TryRecvError::Disconnected) => {
-                    self.note_start_result(false);
+                    self.note_start_result(None);
                     (
                         StandaloneLaunchStage::Failed("launch worker stopped unexpectedly".into()),
                         true,
@@ -2615,15 +2618,12 @@ impl StandaloneLaunchState {
 
     /// Records how the start in flight ended: only a start that succeeded
     /// counts for the one-time xemu choice.
-    pub(crate) fn note_start_result(&mut self, succeeded: bool) {
-        let game = self.starting_xemu_game.take();
-        if succeeded {
-            self.xemu_succeeded = game;
-        }
+    pub(crate) fn note_start_result(&mut self, started: Option<(String, String)>) {
+        self.xemu_succeeded = started;
     }
 
     /// The game of an xemu start that succeeded since the last call.
-    pub(crate) fn take_xemu_success(&mut self) -> Option<String> {
+    pub(crate) fn take_xemu_success(&mut self) -> Option<(String, String)> {
         self.xemu_succeeded.take()
     }
 
@@ -2638,11 +2638,17 @@ impl StandaloneLaunchState {
             StandaloneLaunchRequest::Xemu(xemu, ..) => Some(xemu.expected_game_key.clone()),
             _ => None,
         };
-        self.starting_xemu_game = self.last_start_game.clone();
         // What a refusal says about a one-time choice: an xemu one stands
         // (only a success uses it up); another emulator's is over.
+        let xbox_zip = matches!(
+            &request,
+            StandaloneLaunchRequest::DiscZip(zip) if zip.is_xemu()
+        );
         let once_over = match (&self.once_for, &self.last_start_game) {
             (Some((game, true)), Some(start)) if game == start => OnceNote::Stands,
+            // A ZIP's game is known only after unpacking: its refusal
+            // names an xemu one-time choice as standing too.
+            (Some((_, true)), None) if xbox_zip => OnceNote::Stands,
             (Some((_, false)), None) => OnceNote::Over,
             _ => OnceNote::None,
         };

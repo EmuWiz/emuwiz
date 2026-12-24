@@ -37,8 +37,10 @@ pub(crate) fn poll_and_reconcile(app: &mut ArchiveFsApp, context: &egui::Context
     );
     // A one-time xemu choice is used up only by an xemu start of its game
     // that succeeded.
-    if let Some(game) = app.launch_standalone.take_xemu_success() {
-        app.emulator_readiness.launch_choices.xemu_started(&game);
+    if let Some((game, program)) = app.launch_standalone.take_xemu_success() {
+        app.emulator_readiness
+            .launch_choices
+            .xemu_started(&game, &program);
     }
     app.launch_standalone
         .set_once_for(

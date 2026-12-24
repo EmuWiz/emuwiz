@@ -139,8 +139,13 @@ impl LaunchChoiceState {
     /// An xemu start of `game` succeeded: it used up that game's one-time xemu
     /// choice (and nothing else does: refused starts and other launches leave
     /// it in place).
-    pub(crate) fn xemu_started(&mut self, game: &str) {
-        if self.once_is_xemu() && self.once.as_ref().is_some_and(|once| once.game_key == game) {
+    pub(crate) fn xemu_started(&mut self, game: &str, program_id: &str) {
+        let option = format!("standalone/xemu/{program_id}");
+        if self
+            .once
+            .as_ref()
+            .is_some_and(|once| once.game_key == game && once.option_id == option)
+        {
             self.once = None;
         }
     }

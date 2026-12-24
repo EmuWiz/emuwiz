@@ -588,6 +588,9 @@ pub use crate::launch::process_spawn::ProcessExitReport as XemuLaunchExitReport;
 pub struct LaunchedXemuProcess {
     pub pid: u32,
     pub command_facts: XemuLaunchCommandFacts,
+    /// The game this start was for (its request's key), so a success can be
+    /// matched with a one-time choice, also for a game from a ZIP.
+    pub game_key: String,
     started: std::time::Instant,
     /// How long it ran, once it has ended.
     ran: Option<std::time::Duration>,
@@ -655,6 +658,7 @@ pub fn spawn_xemu(command: XemuCommand) -> Result<LaunchedXemuProcess, XemuLaunc
     Ok(LaunchedXemuProcess {
         pid: watched.pid,
         command_facts: facts,
+        game_key: String::new(),
         watched,
         started: std::time::Instant::now(),
         ran: None,
@@ -675,7 +679,9 @@ pub fn preflight_and_launch_xemu(
     roots: &XemuProfileDiscoveryRoots,
 ) -> Result<LaunchedXemuProcess, XemuLaunchExecutionError> {
     let command = preflight_xemu_launch(request, roots)?;
-    Ok(spawn_xemu(command)?)
+    let mut process = spawn_xemu(command)?;
+    process.game_key = request.expected_game_key.clone();
+    Ok(process)
 }
 
 /// What every route (Play, Play from ZIP, the card, saves and drive pages,
