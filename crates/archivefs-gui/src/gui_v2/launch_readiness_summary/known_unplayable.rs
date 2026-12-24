@@ -542,20 +542,6 @@ mod tests {
         );
         assert!(summary.explanation.contains("Install Packages/Raps/Edats"));
     }
-}
-
-#[cfg(test)]
-mod by_hand {
-    /// Read-only and run by hand: `EMUWIZ_PROBE_FILE=/path/to/file scripts/cargo-iso test -p archivefs-gui
-    /// --lib known_unplayable::by_hand -- --ignored --nocapture` prints what one real file proves.
-    #[test]
-    #[ignore = "reads the file named in EMUWIZ_PROBE_FILE; run by hand"]
-    fn this_file() {
-        let path = std::env::var_os("EMUWIZ_PROBE_FILE").expect("set EMUWIZ_PROBE_FILE");
-        let path = std::path::Path::new(&path);
-        println!("{:?}", super::inspect(path));
-        println!("{:?}", super::zip_index(path));
-    }
 
     #[test]
     fn a_zip_with_a_cue_sheet_is_played_from_its_zip_only_when_filed_as_playstation() {
@@ -585,5 +571,19 @@ mod by_hand {
         let before = other.clone();
         note_known_unplayable(&mut other, &path, Some("Sega Saturn"));
         assert_eq!(other, before);
+    }
+}
+
+#[cfg(test)]
+mod by_hand {
+    /// Read-only and run by hand: `EMUWIZ_PROBE_FILE=/path/to/file scripts/cargo-iso test -p archivefs-gui
+    /// --lib known_unplayable::by_hand -- --ignored --nocapture` prints what one real file proves.
+    #[test]
+    #[ignore = "reads the file named in EMUWIZ_PROBE_FILE; run by hand"]
+    fn this_file() {
+        let path = std::env::var_os("EMUWIZ_PROBE_FILE").expect("set EMUWIZ_PROBE_FILE");
+        let path = std::path::Path::new(&path);
+        println!("{:?}", super::inspect(path));
+        println!("{:?}", super::zip_index(path));
     }
 }
