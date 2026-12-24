@@ -406,7 +406,12 @@ fn a_game_marked_gone_on_a_drive_that_is_away_is_no_decision() {
         assert_eq!(*why, CheckWhy::Waiting(WaitingFor::FileAccess));
     }
     let games = Database::open_read_only(&f.db).unwrap().all_folder_games();
-    assert!(games.unwrap().iter().all(|game| ![1, 5].contains(&game.archive_id)));
+    assert!(
+        games
+            .unwrap()
+            .iter()
+            .all(|game| ![1, 5].contains(&game.archive_id))
+    );
 }
 
 /// The catalogue lists the same title twice: there is one title, so nothing to
