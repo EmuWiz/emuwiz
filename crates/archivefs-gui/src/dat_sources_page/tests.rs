@@ -7120,10 +7120,30 @@ fn recovery_cleanup_is_checked_once_in_the_background_and_reused_by_every_frame(
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    // Listing an interrupted journal can rewrite it, so the page reads the
+    // folder once more at its next look, a second later. On a slow computer
+    // that look is this one: made to happen here on every computer.
+    page.recovery_stamp_checked = None;
     assert!(
         page.poll(),
         "the page repaints once the worker has delivered its answer"
     );
+    // Drawing the page never reads the folder again: once the answer for the
+    // list as it is now is there, nothing replaces it.
+    loop {
+        let _ = page.view();
+        {
+            let shared = page.recovery_cleanup.shared.lock().unwrap();
+            if shared.completed == Some(shared.epoch) {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the check of the list as read again never finished"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert_eq!(
         page.view().rename_apply.recovery[0].cleanup,
         archivefs_core::dat::rename_apply::classify_recovery_cleanup(
@@ -7136,6 +7156,17 @@ fn recovery_cleanup_is_checked_once_in_the_background_and_reused_by_every_frame(
     let first = page.recovery_cleanup.results(&page.recovery_transactions);
     let second = page.recovery_cleanup.results(&page.recovery_transactions);
     assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+    // The page has caught up with its own rewrite: a later look finds the
+    // folder unchanged and keeps the answer.
+    page.recovery_stamp_checked = None;
+    page.poll();
+    let third = page.recovery_cleanup.results(&page.recovery_transactions);
+    assert!(std::sync::Arc::ptr_eq(&first, &third));
+    {
+        let shared = page.recovery_cleanup.shared.lock().unwrap();
+        assert_eq!(shared.completed, Some(shared.epoch));
+    }
 
     // Re-reading the journals invalidates it, so the next look recomputes.
     page.refresh_recovery();

@@ -984,6 +984,15 @@ impl SourceProber {
     /// probe. Never reads the file.
     pub fn stat_bounded(&self, path: &Path, follow: bool) -> Bounded<FileFacts> {
         let place = Mounts::live().place(path);
+        if place.absent && !place.through_link {
+            // The walk to it has just looked on this computer's own disk and
+            // found a name not there: no reader to ask (in a test binary or
+            // with the readers' cap reached, asking would turn a folder that
+            // was simply never made into "no answer"). Not when a link led
+            // there: a no-follow look must still see the link itself, and a
+            // link to nowhere may be storage that is not connected.
+            return Bounded::Absent;
+        }
         self.stat_at(path, follow, &place)
     }
 
@@ -1018,7 +1027,12 @@ impl SourceProber {
     ///
     /// [`stat_bounded`]: Self::stat_bounded
     pub fn list_bounded(&self, path: &Path, max_names: usize) -> Bounded<Listing> {
-        self.list_at(path, max_names, &Mounts::live().place(path))
+        let place = Mounts::live().place(path);
+        if place.absent && !place.through_link {
+            // As in `stat_bounded`: found not there on this computer's own disk.
+            return Bounded::Absent;
+        }
+        self.list_at(path, max_names, &place)
     }
 
     pub fn list_at(&self, path: &Path, max_names: usize, place: &Place) -> Bounded<Listing> {
@@ -1071,7 +1085,13 @@ impl SourceProber {
     /// [`stat_bounded`]: Self::stat_bounded
     pub fn read_link_bounded(&self, path: &Path) -> Bounded<PathBuf> {
         let parent = path.parent().unwrap_or(Path::new("/"));
-        self.read_link_at(path, &Mounts::live().place(parent))
+        let place = Mounts::live().place(parent);
+        if place.absent && !place.through_link {
+            // Its folder was found not there on this computer's own disk, so
+            // the link is not there either (as in `stat_bounded`).
+            return Bounded::Absent;
+        }
+        self.read_link_at(path, &place)
     }
 
     /// `place`: where the link's own folder is kept.

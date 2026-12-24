@@ -1792,6 +1792,11 @@ fn history_row(
                 )
                 .on_disabled_hover_text_if(blocked)
                 .clicked();
+            // Said beside the button, not only in its hover (review
+            // follow-up 2026-12-24); the full reason is the notice below.
+            if blocked.is_some() {
+                ui.weak(RESTORE_NOT_OFFERED_HERE);
+            }
         }
         if let Some(enabled) = into_copy {
             clicked_copy = ui
@@ -1814,6 +1819,10 @@ pub(super) const STATE_NOTE: &str = "Save state: it loads only in the emulator b
 
 /// Shown on a snapshot EmuWiz kept before cheats were switched on.
 pub(super) const PRE_CHEAT_BADGE: &str = "Before cheats";
+
+/// Beside a "Preview restore…" that is off because of where the save is kept.
+pub(super) const RESTORE_NOT_OFFERED_HERE: &str =
+    "Restoring is not offered for a save kept here; the reason is in the note below.";
 
 /// The restore button's words: a pre-cheat snapshot says what it brings back.
 pub(super) fn restore_button_text(snapshot: &SaveSnapshot) -> &'static str {

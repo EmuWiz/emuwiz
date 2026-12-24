@@ -606,7 +606,7 @@ pub fn plan_second_pad_for(
             kind: ChangeKind::AddLine,
             key: k.key.into(),
             label: k.label.into(),
-            before: None,
+            before: Some(values.join("\n")),
             after: format!("{prefix}{tail}"),
         });
     }
