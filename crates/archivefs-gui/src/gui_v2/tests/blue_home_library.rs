@@ -172,6 +172,28 @@ fn home_figures_are_the_librarys_own_and_unknown_ones_are_not_zero() {
 fn mr_wizzy_counts_the_games_with_no_system_and_offers_the_page_for_them() {
     let context = egui::Context::default();
     let mut app = blue_app(&context, vec![archive(1, "Unsorted", None)]);
+    // Before the games were counted no number is said.
+    let words = app.home_wizzy_line().unwrap().words;
+    assert!(!words.contains("no system"), "{words}");
+    let asked = |games: Vec<i64>| archivefs_core::dat::collection_counts::CollectionCounts {
+        decisions: archivefs_core::dat::open_decisions::OpenDecisions {
+            folders: vec![archivefs_core::dat::open_decisions::UnknownFolder {
+                folder: "/fixture".into(),
+                system: archivefs_core::dat::open_decisions::FolderSystem::Ask("Why.".into()),
+                games,
+                kinds: Default::default(),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    app.auto_identify.counts = Some(asked(vec![1, 2]));
+    let words = app.home_wizzy_line().unwrap().words;
+    assert!(
+        words.starts_with("2 games in one folder have no system yet."),
+        "{words}"
+    );
+    app.auto_identify.counts = Some(asked(vec![1]));
     let line = app.home_wizzy_line().unwrap();
     let (words, action) = (line.words, line.action);
     assert!(words.starts_with("One game has no system yet."), "{words}");

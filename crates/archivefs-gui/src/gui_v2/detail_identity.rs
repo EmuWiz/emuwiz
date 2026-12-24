@@ -495,7 +495,16 @@ pub(super) fn identity_wording(
                 wording(
                     Confidence::Ambiguous,
                     archivefs_core::dat::title_choice::KNOWN_BAD_DUMP,
-                    archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE,
+                    archivefs_core::dat::title_choice::known_bad_dump_sentence(detail),
+                )
+            }
+            ReviewState::Conflict { detail }
+                if archivefs_core::dat::title_choice::is_part_of_disc(detail) =>
+            {
+                wording(
+                    Confidence::Ambiguous,
+                    archivefs_core::dat::title_choice::PART_OF_DISC,
+                    archivefs_core::dat::title_choice::PART_OF_DISC_SENTENCE,
                 )
             }
             ReviewState::Conflict { .. } => wording(
