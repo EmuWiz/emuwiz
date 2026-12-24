@@ -816,19 +816,64 @@ fn chosen_real_path(path: &Path) -> Option<PathBuf> {
     fs::canonicalize(path).ok()
 }
 
+/// The folders searched for the programs by name, set by a test of another
+/// crate so that what the computer has on its own PATH does not change what
+/// it proves. `None` = the PATH as it is.
+static SEARCH_PATH_FOR_TEST: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
+/// Held while a test has the search set, so two such tests never overlap.
+static SEARCH_PATH_ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Search only `directories` for the programs by name until the guard drops.
+/// For tests only; the PATH of the process is not changed. Another test that
+/// asks for it waits until the guard is dropped.
+#[must_use]
+pub fn search_path_for_test(directories: Vec<PathBuf>) -> SearchPathForTest {
+    let turn = SEARCH_PATH_ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *SEARCH_PATH_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(directories);
+    SearchPathForTest(turn)
+}
+
+/// Puts the search of the PATH back (see [`search_path_for_test`]).
+pub struct SearchPathForTest(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl Drop for SearchPathForTest {
+    fn drop(&mut self) {
+        *SEARCH_PATH_FOR_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 /// `(the path to compare with the saved choice, the program)`.
 fn discover_executables_all(roots: &AmigaProfileDiscoveryRoots) -> Vec<(PathBuf, AmigaExecutable)> {
     let mut values = roots.explicit_executables.clone();
     // Tests never read the machine's own PATH: what they prove would differ on
     // every machine. They put what they need in `explicit_executables`.
-    #[cfg(not(test))]
-    if let Some(path) = env::var_os("PATH") {
-        for directory in env::split_paths(&path).take(128) {
-            values.extend([
-                (AmigaEmulatorKind::Amiberry, directory.join("amiberry")),
-                (AmigaEmulatorKind::FsUae, directory.join("fs-uae")),
-            ]);
-        }
+    // (A test of another crate, which this crate is not built as a test for,
+    // names the folders itself with `search_path_for_test`.)
+    let directories: Option<Vec<PathBuf>> = SEARCH_PATH_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .or_else(|| {
+            #[cfg(not(test))]
+            {
+                env::var_os("PATH").map(|path| env::split_paths(&path).take(128).collect())
+            }
+            #[cfg(test)]
+            {
+                None
+            }
+        });
+    for directory in directories.into_iter().flatten() {
+        values.extend([
+            (AmigaEmulatorKind::Amiberry, directory.join("amiberry")),
+            (AmigaEmulatorKind::FsUae, directory.join("fs-uae")),
+        ]);
     }
     values.sort_by(|a, b| a.1.cmp(&b.1));
     values.dedup_by(|a, b| a.1 == b.1);

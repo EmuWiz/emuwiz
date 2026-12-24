@@ -931,31 +931,9 @@ pub(crate) fn explain_candidates(
         let Some(entry) = found.iter().find(|entry| entry.adapter_id == adapter_id) else {
             continue;
         };
-        let mut explained = false;
         for blocker in &mut candidate.blockers {
             if blocker.kind == LaunchBlockerKind::ProfileIneligible {
                 blocker.detail.clone_from(&entry.sentence);
-                used = Some(entry.sentence.clone());
-                explained = true;
-            }
-        }
-        // A chosen program that is known to be gone stands in place of the
-        // emulator's own helper blocker (FS-UAE's WHDLoad start-up set): the
-        // helper cannot be set up for a program that is not there, and saying
-        // both confuses. Any other check's blocker is left as it is.
-        if entry.problem == Some(ChosenCopyProblem::Gone) {
-            if explained {
-                // The chosen program already stands as the reason.
-                candidate
-                    .blockers
-                    .retain(|blocker| blocker.kind != LaunchBlockerKind::WhdloadHelperMissing);
-            } else if let Some(helper) = candidate
-                .blockers
-                .iter_mut()
-                .find(|blocker| blocker.kind == LaunchBlockerKind::WhdloadHelperMissing)
-            {
-                helper.kind = LaunchBlockerKind::ProfileIneligible;
-                helper.detail.clone_from(&entry.sentence);
                 used = Some(entry.sentence.clone());
             }
         }
