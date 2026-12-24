@@ -404,7 +404,11 @@ impl State {
                         })?;
                     }
                 }
-                let folder_previews = org::preview_folders(&database, &roots, &folders);
+                let mut folder_previews = org::preview_folders(&database, &roots, &folders);
+                let journal =
+                    archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
+                        .map_err(|e| e.to_string())?;
+                org::hold_reserved_names(&mut plans, &mut folder_previews, &journal)?;
                 Ok((plans, folder_previews, excluded))
             })();
             let _ = sender.send(Message::Planned(result, then_apply));

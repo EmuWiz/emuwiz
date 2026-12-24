@@ -255,7 +255,7 @@ fn pack_groups_live_under_the_advanced_section_and_open_on_request() {
     ));
     assert!(!rendered_text_contains(&output, "23 DATs found"));
     // The everyday card stays visible with the section closed.
-    assert!(rendered_text_contains(&output, "Update All"));
+    assert!(rendered_text_contains(&output, "Check for updates"));
     let mut open = DatSourcesPageUi {
         advanced_open: Some(true),
         ..DatSourcesPageUi::default()

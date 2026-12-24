@@ -90,6 +90,7 @@ fn installed_games_are_library_rows_that_the_planners_loader_never_returns() {
     // The Library asks for them explicitly.
     let rows = database.load_library_archives().unwrap();
     assert_eq!(rows.len(), 2);
+    assert_eq!(database.shown_installed_games().unwrap(), 2);
     for row in &rows {
         assert!(row.is_installed_game());
         assert_eq!(row.archive_kind, INSTALLED_GAME_ARCHIVE_KIND);
@@ -506,6 +507,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/discovery_import.rs", 4),
     ("database/forget_missing.rs", 7),
     ("database/missing_cleanup.rs", 9),
+    // The listed games of one scanned, enabled game folder (an installed game belongs to its own
+    // `installed_games` source, never to one), split into those inside a folder just taken out.
+    ("database/new_folder.rs", 1),
     ("database/organisation_leftover.rs", 5),
     ("database/organisation_paths.rs", 10),
     ("database/platform_corrections.rs", 3),

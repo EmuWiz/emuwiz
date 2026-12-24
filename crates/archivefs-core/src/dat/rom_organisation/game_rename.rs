@@ -316,6 +316,11 @@ pub struct RetroArchSaveLocations {
     /// Configured folders that could not be examined reliably. Any entry
     /// refuses the rename: saves there could not be ruled out.
     pub uncheckable: Vec<String>,
+    /// Configured save or state folders whose drive is away (a folder under
+    /// /mnt, /media or /run/media that is not there or does not answer, or
+    /// one on a drive the system table lists that is not mounted now). Any
+    /// entry refuses the rename: the saves there would lose their game.
+    pub unavailable: Vec<UnavailableSaveFolder>,
     /// RetroArch was running when this was read: it may be playing the game
     /// and write its save under the old name, so saves are not renamed then.
     pub retroarch_running: bool,
@@ -325,6 +330,428 @@ pub struct RetroArchSaveLocations {
     /// A RetroArch profile may write a game's first battery save beside the
     /// game (see [`first_save_lands_beside`]).
     pub first_save_beside: bool,
+}
+
+/// A configured RetroArch folder whose drive is away, and where it is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnavailableSaveFolder {
+    pub folder: PathBuf,
+    /// The setting and the settings file that name it.
+    pub setting: String,
+    /// It did not answer, or could not be read, rather than being not
+    /// there: a slow or stuck drive, or no permission. It refuses the same,
+    /// but the player is told to try again, not to connect a drive.
+    pub no_answer: bool,
+    /// What the folder is to RetroArch, so the sentence calls it that.
+    pub kind: FolderKind,
+}
+
+/// What a refused folder is to RetroArch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderKind {
+    /// A save or save-state folder.
+    Saves,
+    /// RetroArch's own settings folder.
+    Settings,
+    /// The folder RetroArch loads its cores from.
+    Cores,
+    /// The folder of the cores' descriptions.
+    CoreInfo,
+    /// The folder of RetroArch's per-core and per-game settings.
+    Overrides,
+}
+
+impl FolderKind {
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Saves => "your save folder",
+            Self::Settings => "RetroArch's settings folder",
+            Self::Cores => "RetroArch's cores folder",
+            Self::CoreInfo => "RetroArch's core information folder",
+            Self::Overrides => "RetroArch's folder of per-core and per-game settings",
+        }
+    }
+}
+
+/// What was refused because a save drive is away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AwayFor {
+    Rename,
+    Move,
+}
+
+/// Each folder as what it is and where it is ("your save folder X",
+/// "RetroArch's settings folder Y"), joined; and whether there is more than
+/// one.
+fn joined(folders: &[&UnavailableSaveFolder]) -> (String, bool) {
+    let names: Vec<String> = folders
+        .iter()
+        .map(|a| format!("{} {}", a.kind.noun(), a.folder.display()))
+        .collect();
+    match names.as_slice() {
+        [one] => (one.clone(), false),
+        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), true),
+        [] => (String::new(), false),
+    }
+}
+
+/// `text` with its first letter a capital.
+fn sentence_case(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// What the refused folders have in common to say.
+struct AwayWords {
+    /// One sentence per kind of trouble, naming every folder once.
+    list: String,
+    /// Some folder is not there (a drive away), not only silent.
+    any_gone: bool,
+    /// More than one folder did not answer ("them", not "it").
+    quiet_many: bool,
+    /// Where every refused folder is set.
+    settings: String,
+}
+
+/// Every refused folder, named once as what it is, by what was wrong:
+/// "Your save folder X is not available (is its drive connected?)." for one
+/// not there, and "EmuWiz could not look into your save folder Y just now
+/// (…)." for one that did not answer or could not be read.
+fn away_folders(away: &[UnavailableSaveFolder]) -> AwayWords {
+    let gone: Vec<&UnavailableSaveFolder> = away.iter().filter(|a| !a.no_answer).collect();
+    let quiet: Vec<&UnavailableSaveFolder> = away.iter().filter(|a| a.no_answer).collect();
+    let mut sentences = Vec::new();
+    match joined(&gone) {
+        (names, _) if names.is_empty() => {}
+        (one, false) => sentences.push(format!(
+            "{} is not available (is its drive connected?).",
+            sentence_case(&one)
+        )),
+        (many, true) => sentences.push(format!(
+            "{} are not available (are their drives connected?).",
+            sentence_case(&many)
+        )),
+    }
+    let (quiet_names, quiet_many) = joined(&quiet);
+    if !quiet_names.is_empty() {
+        sentences.push(if quiet_many {
+            format!(
+                "EmuWiz could not look into {quiet_names} just now (their drives may be slow or not responding, or EmuWiz may not be allowed to read them)."
+            )
+        } else {
+            format!(
+                "EmuWiz could not look into {quiet_names} just now (its drive may be slow or not responding, or EmuWiz may not be allowed to read it)."
+            )
+        });
+    }
+    let mut settings: Vec<&str> = Vec::new();
+    for a in gone.iter().chain(&quiet) {
+        if !settings.contains(&a.setting.as_str()) {
+            settings.push(&a.setting);
+        }
+    }
+    AwayWords {
+        list: sentences.join(" "),
+        any_gone: !gone.is_empty(),
+        quiet_many,
+        settings: settings.join("; "),
+    }
+}
+
+/// For a folder that only did not answer: what to do if that never ends
+/// (EmuWiz may never be allowed to read it), and where it is set.
+fn if_it_keeps_happening(words: &AwayWords) -> String {
+    let it = if words.quiet_many { "them" } else { "it" };
+    format!(
+        "If this keeps happening, check that EmuWiz may read {it}, or change the folder in RetroArch ({}).",
+        words.settings
+    )
+}
+
+/// The refusal for a rename or a move while a save drive is away or does
+/// not answer.
+pub fn save_drive_away_refusal(away: &[UnavailableSaveFolder], what: AwayFor) -> String {
+    let words = away_folders(away);
+    let done = match what {
+        AwayFor::Rename => "Nothing was renamed",
+        AwayFor::Move => "Nothing was moved",
+    };
+    if words.any_gone {
+        format!(
+            "{} {done}, so your saves stay with their games. Connect it and try again. If that drive is gone for good, change the folder in RetroArch ({}).",
+            words.list, words.settings
+        )
+    } else {
+        format!(
+            "{} {done}, so your saves stay with their games. Try again in a moment. {}",
+            words.list,
+            if_it_keeps_happening(&words)
+        )
+    }
+}
+
+/// The refusal for an Undo (of a rename or a move) while a save drive is
+/// away or does not answer: nothing is undone, so no game is parted from its
+/// saves.
+pub fn save_drive_away_on_undo(away: &[UnavailableSaveFolder], partly_undone: bool) -> String {
+    let words = away_folders(away);
+    let nothing = if partly_undone {
+        "Nothing more was undone"
+    } else {
+        "Nothing was undone"
+    };
+    if words.any_gone {
+        format!(
+            "{} {nothing}, so your saves stay with their games. Connect the drive and press Undo again. If that drive is gone for good, change the folder in RetroArch ({}).",
+            words.list, words.settings
+        )
+    } else {
+        format!(
+            "{} {nothing}, so your saves stay with their games. Press Undo again in a moment. {}",
+            words.list,
+            if_it_keeps_happening(&words)
+        )
+    }
+}
+
+/// `Err` with the Undo's words while a save drive is away.
+pub(crate) fn refuse_undo_while_save_drive_away(
+    locations: &RetroArchSaveLocations,
+    partly_undone: bool,
+) -> Result<(), String> {
+    if locations.unavailable.is_empty() {
+        Ok(())
+    } else {
+        Err(save_drive_away_on_undo(
+            &locations.unavailable,
+            partly_undone,
+        ))
+    }
+}
+
+/// `Err` with the move's words while a save drive is away.
+pub(crate) fn refuse_move_while_save_drive_away(
+    locations: &RetroArchSaveLocations,
+) -> Result<(), String> {
+    if locations.unavailable.is_empty() {
+        Ok(())
+    } else {
+        Err(save_drive_away_refusal(
+            &locations.unavailable,
+            AwayFor::Move,
+        ))
+    }
+}
+
+/// The drives this computer knows: the mount points the system table
+/// (/etc/fstab) lists, and the real filesystems mounted now (an automount
+/// placeholder is not a mounted drive). Read from local files only; links in
+/// the listed points are resolved before they are compared.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SaveDriveView {
+    pub listed: Vec<PathBuf>,
+    pub mounted: Vec<PathBuf>,
+}
+
+const REMOVABLE_ROOTS: [&str; 3] = ["/mnt", "/media", "/run/media"];
+
+impl SaveDriveView {
+    pub fn read(prober: &crate::source_availability::SourceProber) -> Self {
+        let field = |raw: &str| PathBuf::from(unescape_mount_field(raw));
+        let listed = std::fs::read_to_string("/etc/fstab")
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .filter_map(|line| line.split_whitespace().nth(1))
+            .filter(|point| point.starts_with('/'))
+            .map(field)
+            .map(|point| resolve_links(prober, &point).unwrap_or(point))
+            .collect();
+        let mounted = std::fs::read_to_string("/proc/self/mountinfo")
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| {
+                line.split(" - ")
+                    .nth(1)
+                    .and_then(|rest| rest.split(' ').next())
+                    != Some("autofs")
+            })
+            .filter_map(|line| line.split(' ').nth(4))
+            .map(field)
+            .collect();
+        Self { listed, mounted }
+    }
+
+    /// A drive the table lists, holding `path`, that is not mounted now.
+    fn listed_but_away(&self, path: &Path) -> bool {
+        self.listed
+            .iter()
+            .filter(|point| point.as_path() != Path::new("/"))
+            .filter(|point| path.starts_with(point))
+            .any(|point| !self.mounted.contains(point))
+    }
+
+    /// Whether a configured folder (links already resolved) with this status
+    /// is on a drive that is away. Under /mnt, /media or /run/media a folder
+    /// that is not there is away unless a real drive mounted below that root
+    /// holds it (then it was only never created); one that does not answer
+    /// is always away. Elsewhere only a listed drive that is not mounted is.
+    pub fn drive_away(
+        &self,
+        resolved: &Path,
+        status: crate::emulator_environment::retroarch::SaveDirectoryStatus,
+    ) -> bool {
+        self.trouble(resolved, status).is_some()
+    }
+
+    /// The same, and which of the two it is: `Some(false)` not there (a
+    /// drive away), `Some(true)` no answer or not readable.
+    pub fn trouble(
+        &self,
+        resolved: &Path,
+        status: crate::emulator_environment::retroarch::SaveDirectoryStatus,
+    ) -> Option<bool> {
+        use crate::emulator_environment::retroarch::SaveDirectoryStatus as S;
+        let root = REMOVABLE_ROOTS
+            .iter()
+            .map(Path::new)
+            .find(|root| resolved.starts_with(root));
+        let on_a_mounted_drive = root.is_some_and(|root| {
+            self.mounted
+                .iter()
+                .any(|m| m.starts_with(root) && resolved.starts_with(m))
+        });
+        let gone = self.listed_but_away(resolved);
+        let away = match status {
+            S::Missing | S::NotADirectory => gone || (root.is_some() && !on_a_mounted_drive),
+            // A listed drive that is not mounted is away; otherwise it did
+            // not answer.
+            S::Uncheckable => return (gone || root.is_some()).then_some(!gone),
+            // An empty folder where a listed drive is not mounted.
+            S::Usable | S::NotWritable => gone,
+            // A link is judged by where it leads (see `resolve_links`).
+            S::Symlink => false,
+        };
+        away.then_some(false)
+    }
+}
+
+/// `path` with every link in it followed (at most 40), each look bounded;
+/// `None` when a look got no answer. A part that is not there ends the walk
+/// with the rest appended as written.
+pub(crate) fn resolve_links(
+    prober: &crate::source_availability::SourceProber,
+    path: &Path,
+) -> Option<PathBuf> {
+    use crate::source_availability::{Bounded, FileKind};
+    use std::path::Component;
+    let mut done = PathBuf::from("/");
+    let mut rest: std::collections::VecDeque<std::ffi::OsString> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_os_string()),
+            Component::ParentDir => Some("..".into()),
+            _ => None,
+        })
+        .collect();
+    let mut hops = 0;
+    while let Some(part) = rest.pop_front() {
+        if part == ".." {
+            done.pop();
+            continue;
+        }
+        let next = done.join(&part);
+        match prober.stat_bounded(&next, false) {
+            Bounded::Answered(facts) if facts.kind == FileKind::Link => {
+                hops += 1;
+                if hops > 40 {
+                    return None;
+                }
+                let target = prober.read_link_bounded(&next).answered()?;
+                if target.is_absolute() {
+                    done = PathBuf::from("/");
+                }
+                for c in target.components().rev() {
+                    match c {
+                        Component::Normal(p) => rest.push_front(p.to_os_string()),
+                        Component::ParentDir => rest.push_front("..".into()),
+                        _ => {}
+                    }
+                }
+            }
+            Bounded::Answered(_) => done = next,
+            Bounded::Absent => {
+                done = next;
+                done.extend(rest);
+                return Some(done);
+            }
+            _ => return None,
+        }
+    }
+    Some(done)
+}
+
+/// The host filesystem, with every look at a path that is not on this
+/// computer's own disks bounded (a drive that does not answer is reported
+/// as an error after the deadline, never waited on).
+struct BoundedLookFilesystem {
+    prober: crate::source_availability::SourceProber,
+}
+
+impl crate::emulator_environment::ReadOnlyHostFilesystem for BoundedLookFilesystem {
+    fn probe(&self, path: &Path) -> crate::emulator_environment::FsProbe {
+        use crate::emulator_environment::FsProbe;
+        use crate::source_availability::{Bounded, FileKind};
+        match self.prober.stat_bounded(path, false) {
+            Bounded::Answered(facts) => match facts.kind {
+                FileKind::File => FsProbe::PresentFile,
+                FileKind::Folder => FsProbe::PresentDirectory,
+                FileKind::Link => FsProbe::Symlink,
+                FileKind::Other => FsProbe::WrongType,
+            },
+            Bounded::Absent => FsProbe::Missing,
+            _ => FsProbe::IoError,
+        }
+    }
+    fn directory_writable(&self, path: &Path) -> Option<bool> {
+        crate::emulator_environment::HostReadOnlyFilesystem.directory_writable(path)
+    }
+    fn size_no_follow(&self, path: &Path) -> Option<u64> {
+        crate::emulator_environment::HostReadOnlyFilesystem.size_no_follow(path)
+    }
+    fn probe_executable(&self, path: &Path) -> crate::emulator_environment::ExecutableProbe {
+        crate::emulator_environment::HostReadOnlyFilesystem.probe_executable(path)
+    }
+    fn resolve_executable(&self, path: &Path) -> Option<PathBuf> {
+        crate::emulator_environment::HostReadOnlyFilesystem.resolve_executable(path)
+    }
+    fn probe_firmware_candidate(&self, path: &Path) -> crate::emulator_environment::FsProbe {
+        crate::emulator_environment::HostReadOnlyFilesystem.probe_firmware_candidate(path)
+    }
+    fn read_bounded(
+        &self,
+        path: &Path,
+        max_bytes: usize,
+    ) -> crate::emulator_environment::BoundedReadResult {
+        crate::emulator_environment::HostReadOnlyFilesystem.read_bounded(path, max_bytes)
+    }
+    fn executable_header(&self, path: &Path) -> crate::emulator_environment::BoundedReadResult {
+        crate::emulator_environment::HostReadOnlyFilesystem.executable_header(path)
+    }
+    fn list_dir_bounded(
+        &self,
+        path: &Path,
+        max_entries: usize,
+    ) -> crate::emulator_environment::BoundedListResult {
+        crate::emulator_environment::HostReadOnlyFilesystem.list_dir_bounded(path, max_entries)
+    }
+    fn probe_regular_file_executable_bit(&self, path: &Path) -> Option<bool> {
+        crate::emulator_environment::HostReadOnlyFilesystem.probe_regular_file_executable_bit(path)
+    }
 }
 
 impl RetroArchSaveLocations {
@@ -347,11 +774,72 @@ impl RetroArchSaveLocations {
     pub fn discover_in(
         environment: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
     ) -> Self {
-        use crate::emulator_environment::HostReadOnlyFilesystem;
+        // The drives are read after the folders were looked at, so a drive
+        // an automount brought in by that look counts as mounted.
+        Self::discover_then(environment, SaveDriveView::read)
+    }
+
+    /// [`Self::discover_in`] with a given view of the drives (tests use a
+    /// made-up table, never the real one).
+    pub fn discover_with_drives(
+        environment: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
+        drives: &SaveDriveView,
+    ) -> Self {
+        Self::discover_then(environment, |_| drives.clone())
+    }
+
+    fn discover_then(
+        environment: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
+        drives: impl FnOnce(&crate::source_availability::SourceProber) -> SaveDriveView,
+    ) -> Self {
+        use crate::emulator_environment::FsProbe;
         use crate::emulator_environment::retroarch::{
             SaveDirectoryStatus, discover_retroarch_environment,
         };
-        let report = match discover_retroarch_environment(&HostReadOnlyFilesystem, environment) {
+        let filesystem = BoundedLookFilesystem {
+            prober: crate::source_availability::SourceProber::live(),
+        };
+        let report = discover_retroarch_environment(&filesystem, environment);
+        // A save folder that is itself an automount point is mounted only
+        // when something looks inside it: one bounded look into each folder
+        // under /mnt, /media and /run/media before the mount list is read.
+        if let Ok(report) = &report {
+            for finding in report.profiles.iter().flat_map(|p| &p.save_directories) {
+                if let Some(directory) = &finding.directory {
+                    let path = Path::new(&directory.display);
+                    if REMOVABLE_ROOTS.iter().any(|root| path.starts_with(root)) {
+                        let _ = filesystem.prober.list_bounded(path, 1);
+                    }
+                }
+            }
+        }
+        let drives = drives(&filesystem.prober);
+        let status_of = |probe: FsProbe| match probe {
+            FsProbe::PresentDirectory => SaveDirectoryStatus::Usable,
+            FsProbe::Missing => SaveDirectoryStatus::Missing,
+            FsProbe::Symlink => SaveDirectoryStatus::Symlink,
+            FsProbe::PresentFile | FsProbe::WrongType => SaveDirectoryStatus::NotADirectory,
+            _ => SaveDirectoryStatus::Uncheckable,
+        };
+        // Links are followed (bounded) before a folder is judged, and a
+        // folder that is itself a link is judged by the place it leads to,
+        // looked at again (bounded). No answer counts as away.
+        let resolve = |path: &Path, status: SaveDirectoryStatus| {
+            let resolved = resolve_links(&filesystem.prober, path)?;
+            let status = if status == SaveDirectoryStatus::Symlink {
+                use crate::emulator_environment::ReadOnlyHostFilesystem;
+                status_of(filesystem.probe(&resolved))
+            } else {
+                status
+            };
+            Some((resolved, status))
+        };
+        let away = |path: &Path, status: SaveDirectoryStatus| match resolve(path, status) {
+            Some((resolved, status)) => drives.trouble(&resolved, status),
+            // No answer while following its links.
+            None => Some(true),
+        };
+        let report = match report {
             Ok(report) => report,
             Err(error) => {
                 return Self {
@@ -366,10 +854,91 @@ impl RetroArchSaveLocations {
             first_save_beside: first_save_lands_beside(&report),
             ..Self::default()
         };
+        let away_at = |locations: &mut Self,
+                       folder: PathBuf,
+                       setting: String,
+                       no_answer: bool,
+                       kind: FolderKind| {
+            if !locations
+                .unavailable
+                .iter()
+                .any(|known| known.folder == folder)
+            {
+                locations.unavailable.push(UnavailableSaveFolder {
+                    folder,
+                    setting,
+                    no_answer,
+                    kind,
+                });
+            }
+        };
+        let home = environment
+            .home
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        for profile in &report.profiles {
+            let settings = &profile.config_file.path.display;
+            // RetroArch's own folders on a drive that is away hide its save
+            // folders (the settings, the per-core settings, the cores and
+            // their descriptions): the same refusal.
+            let config_dir = Path::new(&profile.config_directory.path.display);
+            if let Some(no_answer) = away(config_dir, status_of(profile.config_directory.probe)) {
+                away_at(
+                    &mut locations,
+                    config_dir.to_path_buf(),
+                    "RetroArch's settings folder".into(),
+                    no_answer,
+                    FolderKind::Settings,
+                );
+            }
+            for path in profile.paths.iter().filter(|path| {
+                matches!(
+                    path.purpose,
+                    crate::emulator_environment::retroarch::PathPurpose::Cores
+                        | crate::emulator_environment::retroarch::PathPurpose::CoreInfo
+                )
+            }) {
+                if let (Some(resolved), Some(probe)) = (&path.resolved_path, path.probe)
+                    && let Some(no_answer) = away(Path::new(&resolved.display), status_of(probe))
+                {
+                    away_at(
+                        &mut locations,
+                        PathBuf::from(&resolved.display),
+                        format!("{} in {settings}", path.config_key),
+                        no_answer,
+                        if path.purpose
+                            == crate::emulator_environment::retroarch::PathPurpose::Cores
+                        {
+                            FolderKind::Cores
+                        } else {
+                            FolderKind::CoreInfo
+                        },
+                    );
+                }
+            }
+            if let Some(overrides) =
+                crate::emulator_environment::retroarch::configured_override_folder(
+                    &filesystem,
+                    Path::new(settings),
+                    &home,
+                )
+            {
+                use crate::emulator_environment::ReadOnlyHostFilesystem;
+                if let Some(no_answer) = away(&overrides, status_of(filesystem.probe(&overrides))) {
+                    away_at(
+                        &mut locations,
+                        overrides,
+                        format!("rgui_config_directory in {settings}"),
+                        no_answer,
+                        FolderKind::Overrides,
+                    );
+                }
+            }
+        }
         for profile in &report.profiles {
             // A settings file that exists but was not read completely could
             // name a save folder this check never sees.
-            use crate::emulator_environment::FsProbe;
             use crate::emulator_environment::retroarch::ConfigReadOutcome;
             let read_fully = matches!(
                 profile.config_file.read,
@@ -387,6 +956,42 @@ impl RetroArchSaveLocations {
             .iter()
             .flat_map(|profile| &profile.save_directories)
         {
+            // A folder whose drive is away: the saves there would lose
+            // their game, so the rename waits for it.
+            if let Some(directory) = &finding.directory
+                && let Some(no_answer) = away(Path::new(&directory.display), finding.status)
+            {
+                away_at(
+                    &mut locations,
+                    PathBuf::from(&directory.display),
+                    format!(
+                        "{} in {}",
+                        finding.config_key, finding.settings_file.display
+                    ),
+                    no_answer,
+                    FolderKind::Saves,
+                );
+                continue;
+            }
+            // A folder that is a link to a healthy place: searched where it
+            // leads; nothing there: no saves there.
+            if let Some(directory) = &finding.directory
+                && finding.status == SaveDirectoryStatus::Symlink
+                && !directory.lossy
+                && let Some((resolved, status)) =
+                    resolve(Path::new(&directory.display), finding.status)
+            {
+                match status {
+                    SaveDirectoryStatus::Usable | SaveDirectoryStatus::NotWritable => {
+                        if !locations.directories.contains(&resolved) {
+                            locations.directories.push(resolved);
+                        }
+                        continue;
+                    }
+                    SaveDirectoryStatus::Missing | SaveDirectoryStatus::NotADirectory => continue,
+                    _ => {}
+                }
+            }
             match (&finding.directory, finding.status) {
                 // Nothing there: RetroArch writes beside the game instead.
                 (Some(_), SaveDirectoryStatus::Missing | SaveDirectoryStatus::NotADirectory) => {}
@@ -665,17 +1270,25 @@ pub fn undo_save_outlook(
         hold_game(&mut found, &groups, entry, reason);
     }
     // Saves made since, and saves renamed with the game that playing has
-    // changed: both go back with it.
-    let saves_of = |game: &Path| {
+    // changed: both go back with it. A save is recorded under the file it was
+    // found by, which for a disc set may be another disc than the one that
+    // counts as the game (review C #1244 L2): it counts for the whole set.
+    let saves_of = |game: &crate::dat::rename_apply::model::TransactionEntry| {
+        let members: Vec<&Path> = groups
+            .of(game)
+            .iter()
+            .map(|member| member.source_path.as_path())
+            .collect();
+        let ours = |path: &Path| members.contains(&path);
         found
             .carry
             .iter()
-            .filter(|save| save_game_of(save).is_some_and(|recorded| recorded == game))
+            .filter(|save| save_game_of(save).is_some_and(ours))
             .count()
             + found
                 .refresh
                 .iter()
-                .filter(|(_, _, owner)| owner == game)
+                .filter(|(_, _, owner)| ours(owner))
                 .count()
     };
     let games = transaction
@@ -688,12 +1301,7 @@ pub fn undo_save_outlook(
             ) && is_game_entry(entry)
                 && !found.keep.contains(&entry.destination_path)
         })
-        .map(|entry| {
-            (
-                file_name_of(&entry.source_path),
-                saves_of(&entry.source_path),
-            )
-        })
+        .map(|entry| (file_name_of(&entry.source_path), saves_of(entry)))
         .collect();
     Ok(UndoSaveOutlook {
         games,
@@ -721,6 +1329,13 @@ pub(crate) fn first_save_on_undo(
     locations: &RetroArchSaveLocations,
 ) -> Result<UndoFirstSave, String> {
     use crate::dat::rename_apply::model::{EntryState, TransactionOperation};
+    refuse_undo_while_save_drive_away(
+        locations,
+        transaction
+            .entries
+            .iter()
+            .any(|entry| entry.state == EntryState::RolledBack),
+    )?;
     use crate::database::organisation_paths::SAVE_KEY;
     let applied: Vec<_> = transaction
         .entries
@@ -2703,13 +3318,16 @@ thread_local!(pub(crate) static FREE_LOOKS: std::cell::Cell<usize> = const { std
 pub fn names_an_undo_may_need(transaction: &RenameTransaction) -> Vec<(PathBuf, PathBuf)> {
     use crate::dat::rename_apply::model::{EntryState, TransactionOperation, TransactionState};
     let undo_started = match transaction.state {
-        TransactionState::RollbackFailed => true,
+        // `RollingBack`: cut off by a crash, or still running.
+        TransactionState::RollbackFailed | TransactionState::RollingBack => true,
         // A held game: the Undo put the others back and kept the
         // transaction Applied for it.
-        TransactionState::Applied => transaction
-            .entries
-            .iter()
-            .any(|entry| entry.state == EntryState::RolledBack),
+        TransactionState::Applied => transaction.entries.iter().any(|entry| {
+            matches!(
+                entry.state,
+                EntryState::RolledBack | EntryState::RollingBack
+            )
+        }),
         _ => false,
     };
     if !undo_started {
@@ -2722,17 +3340,313 @@ pub fn names_an_undo_may_need(transaction: &RenameTransaction) -> Vec<(PathBuf, 
             matches!(entry.operation, TransactionOperation::RenameMove)
                 && matches!(
                     entry.state,
-                    EntryState::Applied | EntryState::RollbackFailed
+                    EntryState::Applied | EntryState::RollbackFailed | EntryState::RollingBack
                 )
         })
         .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
         .collect()
 }
 
-/// A path as compared for reserved names: without regard to case (a drive
-/// may ignore it; refusing a little more is harmless).
+/// The game a journal entry belongs to: a save's game, a disc set's or a
+/// companion's lead, otherwise the file itself.
+pub(crate) fn game_key_of(entry: &crate::dat::rename_apply::model::TransactionEntry) -> PathBuf {
+    if let Some(game) = save_game_of(entry) {
+        return game.to_path_buf();
+    }
+    if let Some(lead) = crate::database::organisation_paths::disc_set_of(entry) {
+        return PathBuf::from(lead);
+    }
+    entry
+        .unknown
+        .get(crate::database::organisation_paths::COMPANION_KEY)
+        .and_then(|value| value.get("lead"))
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| entry.source_path.clone(), PathBuf::from)
+}
+
+#[derive(Debug, Clone)]
+struct Reserved {
+    old: PathBuf,
+    now: PathBuf,
+    history: String,
+}
+
+/// The old names that Undos which did not finish still need, read once per
+/// run. Compared without regard to case (a drive may ignore it): refusing a
+/// little more is harmless, and the file itself stays free to go back.
+#[derive(Debug, Clone, Default)]
+pub struct ReservedNames {
+    by_name: std::collections::BTreeMap<String, Vec<Reserved>>,
+    /// History records that are damaged (do not parse), named once.
+    pub damaged: Vec<String>,
+    /// Records whose places on disk could not be confirmed; the names in
+    /// them count all the same.
+    unchecked: Vec<String>,
+}
+
+/// What one History record says about reserved names.
+#[derive(Debug, Clone)]
+struct RecordNames {
+    reserved: Vec<Reserved>,
+    fault: Option<RecordFault>,
+}
+
+#[derive(Debug, Clone)]
+enum RecordFault {
+    Unread(String),
+    Damaged(String),
+    Unchecked(String),
+}
+
+impl RecordNames {
+    fn read(path: &Path) -> Self {
+        use crate::dat::rename_apply::journal::{JournalFaultKind, read_journal_or_fault};
+        let (transaction, fault) = match read_journal_or_fault(path) {
+            Ok(transaction) => (Some(Box::new(transaction)), None),
+            Err(found) => {
+                let why = format!("{}: {}", path.display(), found.error);
+                match found.kind {
+                    JournalFaultKind::Unread => (None, Some(RecordFault::Unread(why))),
+                    JournalFaultKind::Damaged => (None, Some(RecordFault::Damaged(why))),
+                    JournalFaultKind::Unchecked(transaction) => (
+                        Some(transaction),
+                        Some(RecordFault::Unchecked(file_name_of(path))),
+                    ),
+                }
+            }
+        };
+        Self {
+            reserved: transaction.map_or_else(Vec::new, |found| reserved_in(&found)),
+            fault,
+        }
+    }
+}
+
+/// In memory only: the disk is asked for a name really wanted.
+fn reserved_in(transaction: &RenameTransaction) -> Vec<Reserved> {
+    names_an_undo_may_need(transaction)
+        .into_iter()
+        .map(|(old, now)| Reserved {
+            old,
+            now,
+            history: transaction.transaction_id.clone(),
+        })
+        .collect()
+}
+
 fn fold_case(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
+}
+
+impl ReservedNames {
+    pub fn from_journals(journals: &[RenameTransaction]) -> Self {
+        let mut names = Self::default();
+        for transaction in journals {
+            names.reserve(reserved_in(transaction));
+        }
+        names
+    }
+
+    fn reserve(&mut self, reserved: Vec<Reserved>) {
+        for one in reserved {
+            self.by_name
+                .entry(fold_case(&one.old))
+                .or_default()
+                .push(one);
+        }
+    }
+
+    fn from_records<'a>(
+        records: impl Iterator<Item = &'a RecordNames>,
+        listing: &[String],
+    ) -> Result<Self, String> {
+        let unreachable = |problem: &str| {
+            format!(
+                "History could not be read ({problem}). It may hold an Undo that did not finish and still needs a name this would take, so nothing was changed. Check that the drive with your EmuWiz data is connected and try again."
+            )
+        };
+        if let Some(problem) = listing.first() {
+            return Err(unreachable(problem));
+        }
+        let mut names = Self::default();
+        for record in records {
+            match &record.fault {
+                Some(RecordFault::Unread(why)) => return Err(unreachable(why)),
+                Some(RecordFault::Damaged(why)) => names.damaged.push(why.clone()),
+                Some(RecordFault::Unchecked(name)) => names.unchecked.push(name.clone()),
+                None => (),
+            }
+            names.reserve(record.reserved.clone());
+        }
+        Ok(names)
+    }
+
+    /// Reads History once for this run. A damaged record is named in
+    /// `damaged` and the run goes on; History that cannot be reached (a
+    /// folder or a record that did not answer) refuses, as the names could
+    /// be read a moment later.
+    pub fn read(journal_dir: &Path) -> Result<Self, String> {
+        let listed = super::run_cache::journals(journal_dir);
+        if listed.1.is_empty() {
+            return Ok(Self::from_journals(&listed.0));
+        }
+        // Something is wrong with a record: read once more, by kind.
+        let (files, problems) = crate::dat::rename_apply::journal::journal_files(journal_dir);
+        let records: Vec<_> = files.iter().map(|path| RecordNames::read(path)).collect();
+        Self::from_records(records.iter(), &problems)
+    }
+
+    /// As [`read`](Self::read), for Organise and folder moves, which refuse
+    /// while any History record cannot be read.
+    pub fn read_whole(journal_dir: &Path) -> Result<Self, String> {
+        Self::read(journal_dir)?.whole()
+    }
+
+    fn whole(self) -> Result<Self, String> {
+        match self.damaged_notice() {
+            Some(notice) => Err(format!("{notice} Nothing was moved.")),
+            None => Ok(self),
+        }
+    }
+
+    /// Why `from` may not take the name `to`, if it is one an unfinished
+    /// Undo needs and `from` is not that very file where the rename left it.
+    pub fn conflict(&self, from: &Path, to: &Path) -> Option<String> {
+        let own = fold_case(from);
+        self.by_name
+            .get(&fold_case(to))?
+            .iter()
+            .find(|r| fold_case(&r.now) != own && old_name_still_free(&r.old))
+            .map(|r| {
+                format!(
+                    "{} is the old name of a file that an earlier Undo could not put back yet (History: {}). Choose another name, or finish that Undo first in History.",
+                    file_name_of(&r.old),
+                    r.history
+                )
+            })
+    }
+
+    /// Why a whole folder may not move from `source` to `destination`: a file
+    /// an unfinished Undo still needs is inside one of them (it would be
+    /// carried off, or its old name taken).
+    pub fn conflict_in_folders(&self, source: &Path, destination: &Path) -> Option<String> {
+        let (source, destination) = (fold_case(source), fold_case(destination));
+        let inside = |path: &Path, folder: &str| {
+            let path = fold_case(path);
+            path.strip_prefix(folder)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        self.by_name.values().flatten().find_map(|r| {
+            (inside(&r.now, &source)
+                || inside(&r.old, &source)
+                || inside(&r.old, &destination))
+                .then_some(r)
+                .filter(|r| old_name_still_free(&r.old))
+                .map(|r| {
+                    format!(
+                        "{} belongs to an earlier Undo that could not finish yet (History: {}), so this folder does not move. Finish that Undo first in History.",
+                        file_name_of(&r.old),
+                        r.history
+                    )
+                })
+        })
+    }
+
+    /// One sentence for the whole run when a History record is damaged.
+    pub fn damaged_notice(&self) -> Option<String> {
+        let named = |records: &[String]| {
+            let first = records.first()?;
+            Some(match records.len() {
+                1 => first.clone(),
+                n => format!("{first} and {} more", n - 1),
+            })
+        };
+        let damaged = named(&self.damaged).map(|which| {
+            format!(
+                "A History record could not be read ({which}). If it is an Undo that did not finish, a name it needs is not protected in this run. Open History to see it."
+            )
+        });
+        let unchecked = named(&self.unchecked).map(|which| {
+            format!(
+                "A History record names a folder that is somewhere else now ({which}). Names its Undo needs are protected only at the place it names. Open History to see it."
+            )
+        });
+        match (damaged, unchecked) {
+            (Some(damaged), Some(unchecked)) => Some(format!("{damaged} {unchecked}")),
+            (damaged, unchecked) => damaged.or(unchecked),
+        }
+    }
+}
+
+/// When a file or folder last changed, and its size.
+type Stamp = Option<(std::time::SystemTime, u64)>;
+
+fn stamp_of(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// [`ReservedNames`] for a run that writes: History is looked at again when
+/// its folder changed (an Undo may start meanwhile), and then only the
+/// records that changed are read. The run's own record is left out: it
+/// changes with every step and reserves nothing for itself.
+#[derive(Debug)]
+pub struct ReservedWatch {
+    dir: PathBuf,
+    own: Option<PathBuf>,
+    whole: bool,
+    folder: Option<Stamp>,
+    records: std::collections::BTreeMap<PathBuf, (Stamp, RecordNames)>,
+    names: Result<ReservedNames, String>,
+}
+
+impl ReservedWatch {
+    /// `whole`: any record with a problem refuses, as
+    /// [`ReservedNames::read_whole`].
+    pub fn open(journal_dir: &Path, own_id: &str, whole: bool) -> Result<Self, String> {
+        let mut watch = Self {
+            dir: journal_dir.to_path_buf(),
+            own: crate::dat::rename_apply::journal_path(journal_dir, own_id),
+            whole,
+            folder: None,
+            records: std::collections::BTreeMap::new(),
+            names: Ok(ReservedNames::default()),
+        };
+        watch.current()?;
+        Ok(watch)
+    }
+
+    /// The names reserved now.
+    pub fn current(&mut self) -> Result<&ReservedNames, String> {
+        // Taken before reading: a change during it is seen next time.
+        let folder = stamp_of(&self.dir);
+        if self.names.is_err() || self.folder != Some(folder) {
+            let (files, problems) = crate::dat::rename_apply::journal::journal_files(&self.dir);
+            let mut before = std::mem::take(&mut self.records);
+            for path in files {
+                if self.own.as_ref() == Some(&path) {
+                    continue;
+                }
+                let stamp = stamp_of(&path);
+                let known = before.remove(&path).filter(|(was, names)| {
+                    stamp.is_some()
+                        && *was == stamp
+                        && !matches!(names.fault, Some(RecordFault::Unread(_)))
+                });
+                let names = known.map_or_else(|| RecordNames::read(&path), |(_, names)| names);
+                self.records.insert(path, (stamp, names));
+            }
+            let records = self.records.values().map(|(_, names)| names);
+            let names = ReservedNames::from_records(records, &problems);
+            self.names = if self.whole {
+                names.and_then(ReservedNames::whole)
+            } else {
+                names
+            };
+            self.folder = Some(folder);
+        }
+        self.names.as_ref().map_err(Clone::clone)
+    }
 }
 
 /// The paths of what is unfinished in `transaction`, or `None` when it is
@@ -2834,23 +3748,14 @@ pub fn refuse_if_unfinished_rename(
     }
     // A name an unfinished Undo still needs is never taken by another file;
     // a file going back to its own old name is that Undo's own wish.
+    let reserved = ReservedNames::from_journals(journals);
     let mut moves = vec![(preview.source.as_path(), preview.destination.as_path())];
     for save in &preview.saves {
         moves.push((save.source.as_path(), save.destination.as_path()));
     }
-    for transaction in journals.iter() {
-        // In memory first; one look only for a name a move really takes.
-        for (old, now) in names_an_undo_may_need(transaction) {
-            if moves.iter().any(|(from, to)| {
-                fold_case(to) == fold_case(&old) && fold_case(from) != fold_case(&now)
-            }) && old_name_still_free(&old)
-            {
-                return Err(format!(
-                    "{} is the old name of a file that an earlier Undo could not put back yet (History: {}). Choose another name, or finish that Undo first in History. Nothing was changed.",
-                    file_name_of(&old),
-                    transaction.transaction_id
-                ));
-            }
+    for (from, to) in moves {
+        if let Some(why) = reserved.conflict(from, to) {
+            return Err(format!("{why} Nothing was changed."));
         }
     }
     if let Some(problem) = problems.first() {
@@ -2874,6 +3779,17 @@ pub(crate) fn find_retroarch_saves(
     super::run_cache::with_save_index(|index| find_retroarch_saves_with(source, locations, index))
 }
 
+/// [`find_retroarch_saves`] for a move (and its Undo): a refusal says
+/// "Nothing was moved".
+pub(crate) fn find_retroarch_saves_for_move(
+    source: &Path,
+    locations: &RetroArchSaveLocations,
+) -> Result<Vec<PathBuf>, String> {
+    super::run_cache::with_save_index(|index| {
+        find_saves_refusing_as(source, locations, index, AwayFor::Move)
+    })
+}
+
 /// [`find_retroarch_saves`] reading folders through `index`, so a bulk check
 /// lists each shared folder once instead of once per game. The index belongs
 /// to one check: build a new one for every preview and every Apply.
@@ -2882,6 +3798,19 @@ pub(crate) fn find_retroarch_saves_with(
     locations: &RetroArchSaveLocations,
     index: &mut SaveSearchIndex,
 ) -> Result<Vec<PathBuf>, String> {
+    find_saves_refusing_as(source, locations, index, AwayFor::Rename)
+}
+
+/// The search; `what` words a refusal for a folder that is away.
+fn find_saves_refusing_as(
+    source: &Path,
+    locations: &RetroArchSaveLocations,
+    index: &mut SaveSearchIndex,
+    what: AwayFor,
+) -> Result<Vec<PathBuf>, String> {
+    if !locations.unavailable.is_empty() {
+        return Err(save_drive_away_refusal(&locations.unavailable, what));
+    }
     if let Some(folder) = locations.uncheckable.first() {
         return Err(format!(
             "RetroArch's save setting {folder} could not be checked, so saves for this game cannot be ruled out. Nothing was changed."
@@ -2907,6 +3836,19 @@ pub(crate) fn find_retroarch_saves_with(
         }
     }
     for root in &locations.directories {
+        // Discovery saw this folder; gone now means its drive went away
+        // between the look and the rename, never "no saves there".
+        if index.listing(root)?.is_none() {
+            return Err(save_drive_away_refusal(
+                &[UnavailableSaveFolder {
+                    folder: root.clone(),
+                    setting: "RetroArch's settings".into(),
+                    no_answer: false,
+                    kind: FolderKind::Saves,
+                }],
+                what,
+            ));
+        }
         saves.extend(index.saves_named_after(root, &stem, source, true)?);
         let children = index.subdirectories(root)?;
         for child in &children.plain {

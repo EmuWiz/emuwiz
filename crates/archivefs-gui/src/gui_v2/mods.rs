@@ -621,6 +621,10 @@ impl ModsPageState {
         self.tab = Tab::TexturePacks;
     }
 
+    pub(super) fn select_catalogues(&mut self) {
+        self.tab = Tab::Catalogues;
+    }
+
     pub(super) fn select_cheats(&mut self) {
         self.tab = Tab::Cheats;
     }
@@ -1258,7 +1262,7 @@ fn selected_game_strip(ui: &mut egui::Ui, game: Option<&crate::gui_v2::library::
                             .strong(),
                     );
                     ui.horizontal_wrapped(|ui| {
-                        widgets::info_chip(ui, &game.platform);
+                        widgets::info_chip(ui, game.system_name());
                         widgets::status_badge(ui, "Game selected", widgets::StatusTone::Active);
                     });
                     ui.label(
@@ -1593,7 +1597,7 @@ fn add_package(
     };
     widgets::card(ui, |ui| {
         ui.heading("Inspect a mod package");
-        ui.label(format!("Game: {} · {}", game.title, game.platform));
+        ui.label(format!("Game: {} · {}", game.title, game.system_name()));
         ui.label("Choose a local package or folder. Inspection is read-only and shows every file, conflict and compatibility decision before apply.");
     });
     show_local_mod_package_panel_with_catalogue(

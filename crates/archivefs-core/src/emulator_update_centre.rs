@@ -722,10 +722,10 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let file = dir.path().join("shadps4.AppImage");
+        let file = dir.path().join("Cemu.AppImage");
         std::fs::write(&file, b"x").unwrap();
         let shad = install(
-            InventoryEmulator::ShadPs4,
+            InventoryEmulator::Cemu,
             file.to_str().unwrap(),
             InstallationType::AppImage,
         );
@@ -738,7 +738,7 @@ mod tests {
                 )),
             ),
         );
-        // shadPS4 now has a feed, so it is one-click and needs no manual page.
+        // An AppImage of an emulator with a feed is one-click and needs no manual page.
         assert!(row.auto_unavailable_reason.is_none());
         assert!(row.manual.is_none());
     }

@@ -242,6 +242,44 @@ fn while_the_package_is_looked_into_the_window_says_checking() {
     assert!(waited > 0);
 }
 
+/// The first moment: the worker has not answered yet. The card says it is
+/// still checking and nothing starts (the route is blocked), never a start on
+/// a guess; the same input, once the worker has answered, says the program is
+/// gone (the test above).
+#[test]
+fn before_the_worker_has_answered_the_chosen_program_is_still_checked_and_nothing_starts() {
+    use archivefs_core::emulator_install_choice::{Choice, set_in_memory_for_test};
+    let Some(game) = Game::new() else {
+        return;
+    };
+    let _worker = crate::storage_gate::as_worker();
+    launch_readiness_page::amiga_boot::use_roots(AmigaProfileDiscoveryRoots {
+        home: game.root.path().to_path_buf(),
+        xdg_config_home: game.root.path().join("config"),
+        xdg_data_home: game.root.path().join("data"),
+        explicit_configuration_roots: Vec::new(),
+        portable_configuration_roots: Vec::new(),
+        explicit_executables: Vec::new(),
+        known_version_outputs: Default::default(),
+    });
+    crate::emulator_setup::chosen_copy::FIRST_MOMENT.set(true);
+    let gone = game.root.path().join("Amiberry-gone.AppImage");
+    set_in_memory_for_test("Amiberry", Some(Choice::Path { path: gone }));
+    let input = game.input();
+    set_in_memory_for_test("Amiberry", None);
+    crate::emulator_setup::chosen_copy::FIRST_MOMENT.set(false);
+    let candidate = candidate_of("amiberry", &input).expect("the emulator is named");
+    assert_eq!(candidate.readiness, LaunchReadiness::Blocked);
+    assert!(
+        candidate
+            .blockers
+            .iter()
+            .any(|blocker| blocker.detail.contains("still checking the Amiberry")),
+        "{:?}",
+        candidate.blockers
+    );
+}
+
 /// A program the player chose and that has gone is named as that, not as
 /// "none found" or "no choice".
 #[test]
@@ -496,8 +534,8 @@ fn a_picked_copy_alone_does_not_change_what_plays_a_floppy() {
             card.chosen_copy_aside.map(|aside| aside.line).as_deref(),
             Some(
                 "FS-UAE plays this game. The Amiberry you picked in Emulator Setup can't start it yet: \
-                 No Amiberry .uae profile was found. Save one for an ordinary Amiga with your \
-                 Kickstart, then check again."
+                 No Amiberry .uae profile was found. In Amiberry, set up an ordinary Amiga with \
+                 your Kickstart and save it as a configuration, then check again."
             ),
             "known: {known}"
         );
@@ -545,11 +583,29 @@ fn a_floppy_is_held_when_the_chosen_amiberry_cannot_start_it() {
                     Some("Play once using FS-UAE"),
                     "{case}"
                 );
+                // The real reason, in the words of the card of a game FS-UAE
+                // plays, whichever way Amiberry was chosen.
                 assert!(
-                    !held.fixes.is_empty() && held.line.to_lowercase().contains("amiberry"),
+                    held.line.contains(
+                        "No Amiberry .uae profile was found. In Amiberry, set up an ordinary \
+                         Amiga with your Kickstart and save it as a configuration, then check \
+                         again."
+                    ) && !held.line.contains("never been opened")
+                        && !held.line.contains("plays them")
+                        && !held.line.contains('/'),
                     "{case}: {}",
                     held.line
                 );
+                // Put right in Amiberry itself, so the button checks again.
+                use crate::gui_v2::launch_readiness_summary::{ReadinessAction, setup_card_for};
+                assert_eq!(
+                    held.fixes,
+                    [(ReadinessAction::RecheckReadiness, "Check again".to_owned())],
+                    "{case}"
+                );
+                assert_eq!(held.name.as_deref(), Some("Amiberry"), "{case}");
+                // Emulator Setup opens at the chosen emulator, not at the top.
+                assert_eq!(setup_card_for(&input), Some("amiberry"), "{case}");
             }
         }
     }

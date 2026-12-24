@@ -115,7 +115,7 @@ pub fn check_catalogues(
                 .push((entry.display_name.clone(), report.summary.clone())),
         }
         if let Some(target) = registry.get_mut(&id) {
-            target.health = health;
+            target.set_health(health);
         }
     }
     if !outcome.checked_any() {

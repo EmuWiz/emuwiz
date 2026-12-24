@@ -53,6 +53,10 @@ pub(super) struct SystemChoice {
 }
 
 /// A platform's identity tally, from the same state function every page uses.
+/// Its parts add up to the platform's number in [`Library::totals`]: games
+/// known to be missing are in none.
+///
+/// [`Library::totals`]: super::library::Library::totals
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct CheckSummary {
     pub verified: usize,
@@ -76,7 +80,7 @@ pub(super) fn summarize_platform(
     for game in library
         .games
         .iter()
-        .filter(|game| game.platform == platform)
+        .filter(|game| game.platform == platform && !game.may_be_missing())
     {
         let review = review_for(game, &library.identity_context, None);
         match review.state {
@@ -106,8 +110,6 @@ pub(super) fn summarize_platform(
 pub(super) struct ReviewUi {
     /// Read-only Game Details guidance; separate from identity decisions.
     pub verification_guidance: super::game_verification_guidance::State,
-    /// The platform tally last computed, keyed by library snapshot and platform.
-    pub check_cache: Option<(usize, String, CheckSummary)>,
     /// Recorded DAT answer for `knowledge_for`, once loaded.
     pub knowledge: Option<DatKnowledge>,
     pub knowledge_for: Option<i64>,
@@ -739,21 +741,6 @@ impl App {
         self.load(false);
     }
 
-    /// The tally Check Games shows, recomputed only when the library or the
-    /// chosen platform changes.
-    pub(super) fn check_summary(&mut self, platform: &str) -> CheckSummary {
-        let key = std::sync::Arc::as_ptr(&self.library) as usize;
-        if let Some((cached, name, summary)) = &self.review.check_cache
-            && *cached == key
-            && name == platform
-        {
-            return summary.clone();
-        }
-        let summary = summarize_platform(&self.library, platform);
-        self.review.check_cache = Some((key, platform.to_string(), summary.clone()));
-        summary
-    }
-
     /// The one-line identity status every page shows for a game.
     pub(super) fn identity_review_for(&self, id: i64) -> Option<Review> {
         let game = self.library.game(id)?;
@@ -868,7 +855,14 @@ fn show_state(
                 let case = saved.and_then(|saved| {
                     archivefs_core::dat::title_choice::match_case(saved, &file_name(game))
                 });
+                // Several short codes of a MAME software list: nothing to choose.
+                let no_titles = saved
+                    .filter(|_| case.is_none())
+                    .and_then(archivefs_core::dat::title_choice::no_choice_sentence);
                 match (saved, case) {
+                    _ if no_titles.is_some() => {
+                        ui.add(egui::Label::new(no_titles.unwrap_or_default()).wrap());
+                    }
                     (
                         Some(saved),
                         Some(archivefs_core::dat::title_choice::MatchCase::SameBytes {

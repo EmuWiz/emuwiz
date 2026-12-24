@@ -148,7 +148,9 @@ impl Compare {
         match (before.contains(&id), now.verified > 0) {
             (true, true) | (false, false) => {}
             (false, true) => tally.newly_verified += 1,
-            (true, false) if now.needs_checking_again + now.ready_to_check > 0 => {
+            (true, false)
+                if now.needs_checking_again + now.ready_to_check + now.tried_again_later > 0 =>
+            {
                 tally.to_recheck += 1;
                 self.waiting.push(id);
             }
@@ -243,8 +245,7 @@ mod tests {
         assert_eq!(nothing_noted, None);
     }
 
-    /// On a copy of the owner's library 286 saved results had lapsed long
-    /// before; using a pack before the first count called them lost.
+    /// Saved results can have lapsed long before a change; using a pack before the first count called them lost.
     #[test]
     fn a_result_that_lapsed_before_an_uncounted_change_is_not_called_lost() {
         let folder = tempfile::tempdir().unwrap();

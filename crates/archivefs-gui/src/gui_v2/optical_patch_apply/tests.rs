@@ -129,7 +129,7 @@ fn saturn_patch_makes_a_new_verified_copy_lists_it_and_undo_keeps_everything() {
         vec![0x55; 2352 * 2]
     );
     assert_eq!(
-        fs::read(applied.destination.join("game - patched.cue")).unwrap(),
+        fs::read(applied.destination.join("Game (Japan) - patched.cue")).unwrap(),
         fs::read(&f.cue).unwrap()
     );
     assert_eq!(snapshot(&f.folder), before, "original set unchanged");
@@ -519,9 +519,65 @@ fn workflow_panel_needs_a_preview_and_an_explicit_confirmation() {
     assert!(preview.contains("Create patched copy"));
     assert!(!shared.lock().unwrap().confirmed);
     assert!(!library.join("Game (Japan) - patched").exists());
+    // What decides is in sight; full paths and checksums wait under Details.
+    for shown in [
+        "New folder: Game (Japan) - patched",
+        "this is disc 1 by its own header",
+        "cannot prove it was made for this exact disc",
+        "Details",
+    ] {
+        assert!(preview.contains(shown), "{shown}");
+    }
+    assert!(!preview.contains("SHA-256"));
+    assert!(!preview.contains(f.temp.path().to_str().unwrap()));
+    let state = shared.lock().unwrap();
+    let details = state.reviewed.as_ref().unwrap().details.join("\n");
+    drop(state);
+    assert!(details.contains(f.patch.to_str().unwrap()));
+    assert_eq!(details.matches("SHA-256").count(), 2);
     // Changing an input throws the Preview away.
     shared.lock().unwrap().clear_review();
     assert!(!render(&shared).contains("Create patched copy"));
+}
+
+#[test]
+fn what_undo_did_is_brought_into_view_once() {
+    let f = saturn();
+    let shared = Shared::default();
+    let library = f.temp.path().join("library");
+    let context = egui::Context::default();
+    let offset = || {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let mut offset = 0.0;
+        let _ = context.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let page = egui::ScrollArea::vertical().animated(false).show(ui, |ui| {
+                    ui.add_space(2000.0);
+                    show_workflow(ui, &shared, "I confirm", &beside(&library, &f.folder));
+                    ui.add_space(2000.0);
+                });
+                offset = page.state.offset.y;
+            });
+        });
+        offset
+    };
+    assert_eq!(offset(), 0.0);
+    {
+        let mut state = shared.lock().unwrap();
+        state.note = Some(UNDONE.into());
+        state.note_is_new = true;
+    }
+    offset();
+    let seen = offset();
+    assert!((1700.0..2200.0).contains(&seen), "{seen}");
+    // Only once: afterwards the page is the person's to scroll.
+    assert!(!shared.lock().unwrap().note_is_new);
 }
 
 fn render_workflow(shared: &Shared, parent: &Path, bound: &Path) -> String {
@@ -765,7 +821,12 @@ fn a_zipped_saturn_game_gets_a_patched_copy_with_undo_and_no_leftovers() {
     run(Action::Undo, &applied.journal).unwrap();
     assert!(!applied.destination.exists());
     run(Action::Publish, &applied.journal).unwrap();
-    assert!(applied.destination.join("game - patched.cue").is_file());
+    assert!(
+        applied
+            .destination
+            .join("Zipped Game (v1.0) (Japan) - patched.cue")
+            .is_file()
+    );
     assert_eq!(fs::read(&source).unwrap(), before);
     assert_eq!(snapshot(&f.home()), games, "the game folder is only read");
 }
@@ -896,12 +957,39 @@ fn a_copy_inside_a_game_folder_is_listed_without_adding_the_folder_again() {
     archivefs_core::scan_source_folder_at(&config, &database, &games, "test").unwrap();
     assert_eq!(listed(&database), now);
 
-    // Undo: the row stays until that search, and the page says so.
-    fs::rename(&copy, root.join("kept")).unwrap();
+    // Undo takes the copy off the list at once, and only the copy.
+    let present = || -> Vec<PathBuf> {
+        archivefs_core::Database::open_read_only(&database)
+            .unwrap()
+            .load_archives()
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.last_verified_missing_at.is_none())
+            .map(|row| row.absolute_path)
+            .collect()
+    };
+    let kept = root.join("kept");
+    fs::rename(&copy, &kept).unwrap();
     assert_eq!(
         place::update_library_at(&config, &database, &copy),
-        LibraryUpdate::Later
+        LibraryUpdate::Read
     );
+    assert_eq!(present(), before);
+    // Asked again, there is no entry left to take off, and the page says so.
+    let again = place::update_library_at(&config, &database, &copy);
+    assert_eq!(again, LibraryUpdate::NoneFound);
+    let said = library_note(Action::Undo, Some(&again)).unwrap();
+    assert!(
+        said.starts_with("If it is still in your Game Library"),
+        "{said}"
+    );
+    // Put back, it is listed again, once.
+    fs::rename(&kept, &copy).unwrap();
+    assert_eq!(
+        place::update_library_at(&config, &database, &copy),
+        LibraryUpdate::Read
+    );
+    assert_eq!(present(), now);
     assert_eq!(game_folders(&config), [games]);
 }
 

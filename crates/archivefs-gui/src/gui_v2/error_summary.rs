@@ -14,6 +14,15 @@ pub(super) struct PlainError {
 /// Longest summary shown when no known pattern matched.
 const SUMMARY_LIMIT: usize = 180;
 
+/// What a person reads when the library file holds nothing at all, the same on
+/// every page. The next scan fills it.
+pub(super) const EMPTY_LIBRARY: &str = "Your library file is empty. If EmuWiz was closed while it made the library, choose Search for Games. If you had a library here before, restore a backup of it first.";
+
+/// Whether this error says that the library file is empty.
+pub(super) fn is_empty_library(raw: &str) -> bool {
+    raw.contains("is empty: it was never set up")
+}
+
 /// Turns a raw error into a short plain summary. Known causes get their own
 /// wording; anything else keeps its first sentence, shortened.
 pub(super) fn plain_error(raw: &str) -> PlainError {
@@ -31,6 +40,9 @@ pub(super) fn plain_error(raw: &str) -> PlainError {
             "Your library needs the upgrade before EmuWiz can do this. Your games and files were not changed.",
             true,
         );
+    }
+    if is_empty_library(raw) {
+        return known(EMPTY_LIBRARY, false);
     }
     if lower.contains("database is locked") || lower.contains("database is busy") {
         return known(
@@ -133,6 +145,14 @@ mod tests {
         assert!(plain.needs_upgrade);
         assert!(plain.summary.contains("needs the upgrade"));
         assert!(!plain.summary.contains("schema"));
+        assert!(!plain.summary.contains('/'));
+    }
+
+    #[test]
+    fn an_empty_library_file_is_never_offered_the_upgrade() {
+        let plain = plain_error("the library database at /x/y is empty: it was never set up");
+        assert!(!plain.needs_upgrade);
+        assert!(plain.summary.contains("choose Search for Games"));
         assert!(!plain.summary.contains('/'));
     }
 

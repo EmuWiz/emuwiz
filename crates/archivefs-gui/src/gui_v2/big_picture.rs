@@ -879,14 +879,10 @@ impl App {
         Some(Overlay::Platforms { grid, rows })
     }
 
-    fn platform_rows(&self) -> Vec<(String, usize)> {
-        let mut rows: Vec<(String, usize)> = self
+    pub(super) fn platform_rows(&self) -> Vec<(String, usize)> {
+        let mut rows = self
             .library
-            .platforms
-            .iter()
-            .map(|(name, count)| (name.clone(), *count))
-            .collect();
-        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            .systems_to_choose(self.filter.shows_missing(), &self.filter.platform);
         let total = rows.iter().map(|(_, count)| count).sum();
         rows.insert(0, (String::new(), total));
         rows
@@ -1268,7 +1264,13 @@ impl App {
         library: &Arc<Library>,
     ) {
         if library.games.is_empty() {
-            let (title, body) = if self.loaded {
+            let failed = self.library_read_failed();
+            let (title, body) = if failed {
+                (
+                    "Your game library could not be loaded",
+                    "Open the Library in the desktop view to see why and what helps.",
+                )
+            } else if self.loaded {
                 (
                     "No games have been added yet",
                     "Add a game folder in the desktop view, then scan it into your library.",
@@ -1276,7 +1278,7 @@ impl App {
             } else {
                 ("Loading your game list…", "Nothing is being changed.")
             };
-            centred_message(ui, title, body, !self.loaded);
+            centred_message(ui, title, body, !self.loaded && !failed);
             return;
         }
         if library.games.len() > super::browse_play::IMMEDIATE_FILTER_LIMIT
@@ -1921,7 +1923,7 @@ mod tests {
             labels,
             [
                 "Choose emulator",
-                "Choose another",
+                "Fix DuckStation",
                 "Play once using PCSX2",
                 "Game details"
             ]

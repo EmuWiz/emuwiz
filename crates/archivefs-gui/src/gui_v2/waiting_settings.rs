@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use archivefs_core::launch::cheat_runtime::CheatRuntimeRoots;
 use archivefs_core::launch::cheat_runtime_retroarch::settings_writeback::{
     kept_aside::{self, KeptChoice, KeptSummary},
-    pending::{WaitingItem, WaitingState, resume_waiting_settings},
+    pending::{WaitingItem, WaitingState, clear_settled_launch, resume_waiting_settings},
 };
 use eframe::egui;
 
@@ -39,6 +39,11 @@ pub(super) struct WaitingSettings {
     next: Option<Instant>,
     /// Activity entries, one per launch, while it waits.
     shown: HashMap<PathBuf, u64>,
+    /// The line each waiting launch has on the page notice, so a later state
+    /// replaces it (one line per game, the latest).
+    lines: HashMap<PathBuf, String>,
+    /// Old observer folders are looked for at the first look only.
+    swept: bool,
     /// Launches already told as settled: one that cannot be marked finished
     /// on disk (the journal could not be updated) is found again at every
     /// look, and is said once.
@@ -56,6 +61,52 @@ pub(super) struct WaitingSettings {
 /// Settled choices stay on Home this long, then leave (they stay in the
 /// kept folder and in Activity).
 const SETTLED_STAYS: u64 = 24 * 60 * 60;
+
+/// The few RetroArch settings a person is likely to change while playing, in
+/// plain words. RetroArch's own word stays beside it so the line can still be
+/// matched with the settings file; any other setting is shown as it is.
+fn plain_setting_name(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "video_fullscreen" => "Full screen",
+        "video_vsync" => "Vertical sync",
+        "video_smooth" => "Smooth picture",
+        "video_scale_integer" => "Whole-number scaling",
+        "video_shader_enable" => "Shaders",
+        "video_aspect_ratio_index" => "Aspect ratio",
+        "audio_volume" => "Volume",
+        "audio_mute_enable" => "Mute",
+        "input_overlay_enable" => "On-screen overlay",
+        _ => return None,
+    })
+}
+
+/// "Full screen (video_fullscreen), some_other_setting".
+fn plain_setting_names(keys: &[String]) -> String {
+    keys.iter()
+        .map(|key| match plain_setting_name(key) {
+            Some(plain) => format!("{plain} ({key})"),
+            None => key.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Takes a line out of the page notice; the notice goes when nothing is left.
+pub(super) fn drop_line(notice: &mut Option<Notice>, line: &str) {
+    let Some(shown) = notice.as_mut() else {
+        return;
+    };
+    let kept: Vec<&str> = shown
+        .message
+        .split("\n\n")
+        .filter(|part| *part != line)
+        .collect();
+    if kept.is_empty() {
+        *notice = None;
+    } else {
+        shown.message = kept.join("\n\n");
+    }
+}
 
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
@@ -115,9 +166,23 @@ impl WaitingSettings {
         };
         let (sender, receiver) = mpsc::channel();
         self.job = Some(receiver);
+        let sweep = !std::mem::replace(&mut self.swept, true);
         let context = context.clone();
         super::backend::spawn_worker(move || {
             let items = resume_waiting_settings(&launch_roots, &[data.join("apollo")]);
+            // A recovered save ends like an ordinary run: its launch folder
+            // goes (never one that waits or has a choice open), and so do
+            // observer folders a closed EmuWiz left in the temp folder (first look only).
+            for item in &items {
+                clear_settled_launch(&launch_roots, item);
+            }
+            if sweep {
+                // Once per start, with an age no play session reaches.
+                archivefs_core::sram_provenance::sweep_stale_observer_folders(
+                    &std::env::temp_dir(),
+                    Duration::from_secs(7 * 24 * 60 * 60),
+                );
+            }
             let kept = kept_aside::list(&data.join(kept_aside::KEPT_DIR));
             let _ = sender.send(Answer { items, kept });
             context.request_repaint_after(EVERY);
@@ -179,16 +244,26 @@ impl WaitingSettings {
                     );
                     activity.start(id);
                     self.shown.insert(item.launch_root.clone(), id);
+                }
+                // Said once per reason: a new reason replaces the old line.
+                if self.lines.get(&item.launch_root) != Some(&words) {
+                    if let Some(old) = self.lines.insert(item.launch_root.clone(), words.clone()) {
+                        drop_line(notice, &old);
+                    }
                     add_to_notice(
                         notice,
                         Notice {
                             message: words,
                             done: false,
-                            technical: String::new(),
+                            technical: item.technical(),
                         },
                     );
                 }
                 continue;
+            }
+            // Saved (or otherwise settled): the "waiting" line goes.
+            if let Some(old) = self.lines.remove(&item.launch_root) {
+                drop_line(notice, &old);
             }
             if !self.settled.insert(item.launch_root.clone()) {
                 if let Some(id) = self.shown.remove(&item.launch_root) {
@@ -233,6 +308,9 @@ impl WaitingSettings {
             .cloned()
             .collect();
         for root in gone {
+            if let Some(old) = self.lines.remove(&root) {
+                drop_line(notice, &old);
+            }
             if let Some(id) = self.shown.remove(&root) {
                 activity.finish_minor(
                     id,
@@ -312,7 +390,7 @@ impl WaitingSettings {
             ));
             for kept in &open {
                 ui.separator();
-                let names = kept.settings.join(", ");
+                let names = plain_setting_names(&kept.settings);
                 match &kept.choice {
                     None => {
                         ui.label(format!(
@@ -384,6 +462,19 @@ impl WaitingSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn common_settings_get_a_plain_word_beside_retroarchs_own() {
+        let keys = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            plain_setting_names(&keys(&["video_fullscreen"])),
+            "Full screen (video_fullscreen)"
+        );
+        assert_eq!(
+            plain_setting_names(&keys(&["audio_volume", "netplay_nickname"])),
+            "Volume (audio_volume), netplay_nickname"
+        );
+        assert_eq!(plain_setting_names(&[]), "");
+    }
 
     #[test]
     fn nothing_waiting_says_nothing_and_shows_nothing() {
@@ -405,5 +496,91 @@ mod tests {
         assert!(notice.is_none());
         assert_eq!(activity.active(), 0);
         assert!(waiting.kept.is_empty());
+    }
+
+    fn item(state: WaitingState, reason: Option<&str>) -> WaitingItem {
+        WaitingItem {
+            launch_root: PathBuf::from("/launches/cheats-a"),
+            game: "Game".into(),
+            created_unix: 1,
+            state,
+            reason: reason.map(str::to_string),
+            kept_file: None,
+            closed_proven_now: false,
+        }
+    }
+
+    fn look(waiting: &mut WaitingSettings, items: Vec<WaitingItem>, notice: &mut Option<Notice>) {
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(Answer {
+                items,
+                kept: Vec::new(),
+            })
+            .unwrap();
+        waiting.job = Some(receiver);
+        waiting.poll(notice, &mut Activity::default());
+    }
+
+    #[test]
+    fn a_saved_game_has_one_line_and_it_is_an_ordinary_note() {
+        let mut waiting = WaitingSettings::default();
+        let mut notice = None;
+        look(
+            &mut waiting,
+            vec![item(WaitingState::Waiting, None)],
+            &mut notice,
+        );
+        let shown = notice.as_ref().unwrap();
+        assert!(!shown.done);
+        assert!(shown.message.contains("are waiting to be saved"));
+        // Saved: the waiting line is gone and what is left is not "Needs attention".
+        look(
+            &mut waiting,
+            vec![item(WaitingState::Saved, None)],
+            &mut notice,
+        );
+        let shown = notice.as_ref().unwrap();
+        assert_eq!(shown.message, "Settings from Game were saved.");
+        assert!(shown.done);
+    }
+
+    #[test]
+    fn a_new_reason_replaces_the_old_line_and_other_games_lines_stay() {
+        let mut waiting = WaitingSettings::default();
+        let mut notice = None;
+        let mut other = item(WaitingState::Waiting, None);
+        other.launch_root = PathBuf::from("/launches/cheats-b");
+        other.game = "Other".into();
+        look(
+            &mut waiting,
+            vec![item(WaitingState::Waiting, None), other.clone()],
+            &mut notice,
+        );
+        look(
+            &mut waiting,
+            vec![
+                item(
+                    WaitingState::Waiting,
+                    Some(
+                        "your settings file could not be written (Permission denied (os error 13))",
+                    ),
+                ),
+                other,
+            ],
+            &mut notice,
+        );
+        let shown = notice.as_ref().unwrap();
+        assert_eq!(
+            shown
+                .message
+                .matches("Settings from Game are waiting")
+                .count(),
+            1
+        );
+        assert!(shown.message.contains("write-protected"));
+        assert!(!shown.message.contains("os error"));
+        assert!(shown.technical.contains("os error 13"));
+        assert!(shown.message.contains("Settings from Other are waiting"));
     }
 }

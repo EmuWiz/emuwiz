@@ -651,6 +651,39 @@ pub fn cleared_variables() -> impl Iterator<Item = &'static str> {
     ])
 }
 
+/// When the shared bounded reader started this test binary as its child
+/// (`SourceProber::live()` runs `/proc/self/exe` with the reader's argument),
+/// answers as the program's own `main` does, through the same
+/// [`crate::source_availability::run_helper`], and exits. Without it the
+/// reader started from a test binary is libtest, which never answers, so a
+/// test could not go through the real reader (for example a folder EmuWiz
+/// may not read, which is asked of the reader). Test builds only.
+/// The arguments are read from `/proc/self/cmdline`: before `main` the
+/// standard library's own copy may not be set up yet.
+pub fn answer_as_probe_reader() {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(raw) = std::fs::read("/proc/self/cmdline") else {
+        return;
+    };
+    let arguments: Vec<OsString> = raw
+        .split(|byte| *byte == 0)
+        .map(|part| std::ffi::OsStr::from_bytes(part).to_os_string())
+        .collect();
+    // The final NUL leaves one empty part at the end.
+    let arguments = match arguments.split_last() {
+        Some((last, rest)) if last.is_empty() => rest,
+        _ => &arguments[..],
+    };
+    if arguments.get(1).map(OsString::as_os_str)
+        == Some(std::ffi::OsStr::new(
+            crate::source_availability::HELPER_ARGUMENT,
+        ))
+    {
+        let result = crate::source_availability::run_helper(&arguments[2..]);
+        std::process::exit(result.is_err() as i32);
+    }
+}
+
 /// Installs the isolation in the calling test binary. Put it once at the top of
 /// each test crate root (`lib.rs` under `#[cfg(test)]`, or an integration
 /// test file). On non-Linux targets it expands to nothing.
@@ -662,6 +695,7 @@ macro_rules! install_test_environment {
         #[unsafe(link_section = ".init_array")]
         static EMUWIZ_TEST_ENVIRONMENT_CONSTRUCTOR: extern "C" fn() = {
             extern "C" fn install() {
+                $crate::test_environment::answer_as_probe_reader();
                 $crate::test_environment::isolate_process_environment();
             }
             install

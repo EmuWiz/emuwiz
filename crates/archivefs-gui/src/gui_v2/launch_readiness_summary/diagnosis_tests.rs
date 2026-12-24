@@ -1197,7 +1197,7 @@ fn a_chosen_copy_that_has_gone_says_so_and_offers_emulator_setup() {
     assert_eq!(
         finding.missing.as_deref(),
         Some(
-            "The copy of DuckStation you chose can't be found. If it's on a drive that isn't connected, connect it and press Look again. Or press Choose another to pick another copy"
+            "The copy of DuckStation you chose can't be found. If it's on a drive that isn't connected, connect it and press Look again. Or press Fix DuckStation to pick another copy"
         )
     );
     assert_eq!(finding.fix, Some(ReadinessAction::SetUpEmulator));
@@ -1245,7 +1245,7 @@ fn a_gone_mgba_choice_names_the_copy_and_offers_choose_another_and_look_again() 
     assert_eq!(
         finding.fixes(),
         vec![
-            (ReadinessAction::SetUpEmulator, "Choose another".to_owned()),
+            (ReadinessAction::SetUpEmulator, "Fix mGBA".to_owned()),
             (ReadinessAction::RecheckReadiness, "Look again".to_owned()),
         ]
     );
@@ -1284,7 +1284,7 @@ fn a_gone_mgba_choice_names_the_copy_and_offers_choose_another_and_look_again() 
             if both { 2 } else { 1 },
             "{problem:?}"
         );
-        assert_eq!(finding.fixes()[0].1, "Choose another");
+        assert_eq!(finding.fixes()[0].1, "Fix DuckStation");
     }
 }
 
@@ -1369,7 +1369,10 @@ fn a_chosen_flatpak_that_cannot_start_offers_one_button_to_the_other_copy() {
             .expect("the refusal is explained");
         assert_eq!(
             finding.fixes(),
-            vec![(ReadinessAction::SetUpEmulator, "Choose another".to_owned())]
+            vec![(
+                ReadinessAction::SetUpEmulator,
+                format!("Fix {display_name}")
+            )]
         );
     }
 }

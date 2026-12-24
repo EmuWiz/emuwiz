@@ -12,13 +12,14 @@ use std::sync::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use archivefs_core::catalogue_health::{FolderFinding, FolderState};
+use archivefs_core::dat::workflow_status::VerifiedNow;
 use eframe::egui::{self, Color32, CornerRadius, Rect, RichText, Sense, Stroke, pos2, vec2};
 
 use super::super::{
     App,
     backend::SpawnWorkerThread as _,
     guidance::GuidanceCategory,
-    library::{CHECKING, UNKNOWN_PLATFORM},
+    library::{CHECKING, NOT_READ, UNKNOWN_PLATFORM},
     media_sources::Kind,
     nav_groups::{self, NavIcon, paint_icon},
     played_page::{Filter, did_not_start},
@@ -454,7 +455,16 @@ impl App {
 
     /// The five figures, each with the page that explains it.
     pub(in crate::gui_v2) fn home_figures(&self) -> Vec<Figure> {
-        let known = |value: Option<usize>| value.map_or_else(|| "…".to_owned(), grouped);
+        let said = |unknown: &'static str| {
+            move |value: Option<usize>| value.map_or_else(|| unknown.to_owned(), grouped)
+        };
+        let looked_up = said("…");
+        // What comes from the library, once that could not be read.
+        let known = said(if self.library_read_failed() {
+            NOT_READ
+        } else {
+            "…"
+        });
         let library = |value: usize| known(self.loaded.then_some(value));
         let systems = self
             .library
@@ -475,17 +485,16 @@ impl App {
             },
             Figure {
                 label: "Verified",
-                // Catalogue results still being read: no figure yet.
-                value: if self.loaded && self.library.checks_pending() {
-                    CHECKING.to_owned()
-                } else {
-                    library(self.library.verification.verified)
+                value: match self.verified_now() {
+                    VerifiedNow::Reading => CHECKING.to_owned(),
+                    VerifiedNow::NotRead => NOT_READ.to_owned(),
+                    read => known(read.number()),
                 },
                 route: Route::Section(Section::Check),
             },
             Figure {
                 label: "Emulators",
-                value: known(
+                value: looked_up(
                     self.environment
                         .as_ref()
                         .map(|environment| environment.installed_emulator_count()),
@@ -504,7 +513,7 @@ impl App {
         ]
     }
 
-    pub(super) fn home_figure_row(&mut self, ui: &mut egui::Ui) {
+    pub(in crate::gui_v2) fn home_figure_row(&mut self, ui: &mut egui::Ui) {
         let figures = self.home_figures();
         let width = ui.available_width();
         let columns = page_kit::columns_for(width, TILE_MIN_WIDTH).clamp(1, figures.len());
@@ -684,6 +693,10 @@ impl App {
     }
 
     pub(super) fn home_recent(&mut self, ui: &mut egui::Ui) {
+        if self.library_read_failed() {
+            // Said at the top of the page, with what helps.
+            return;
+        }
         if !self.loaded {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -729,8 +742,8 @@ impl App {
                     continue;
                 };
                 let when = match played.at.and_then(|at| played_ago(at, now)) {
-                    Some(ago) => format!("{} • {ago}", game.platform),
-                    None => game.platform.clone(),
+                    Some(ago) => format!("{} • {ago}", game.system_name()),
+                    None => game.system_name().to_owned(),
                 };
                 let featured = index == 0 && row.played;
                 // Two editions of one game say which is which.
@@ -852,6 +865,14 @@ impl App {
     /// Mr Wizzy's line and where its button leads: games with no system yet,
     /// when there are some, else the guidance engine's tip for Home.
     pub(in crate::gui_v2) fn home_wizzy_line(&mut self) -> Option<WizzyLine> {
+        if self.library_read_failed() {
+            return Some(WizzyLine {
+                words: "I couldn't read your library. The top of this page says what helps."
+                    .to_owned(),
+                action: None,
+                pictured: true,
+            });
+        }
         // The library is still being read: claiming "no games" would be wrong.
         if !self.loaded {
             return Some(WizzyLine {
@@ -860,19 +881,25 @@ impl App {
                 pictured: true,
             });
         }
-        let unsorted = self
-            .library
-            .platforms
-            .get(UNKNOWN_PLATFORM)
-            .copied()
-            .unwrap_or(0);
-        if self.loaded && unsorted > 0 {
+        // The one count of the collection, the same as on Identify Games:
+        // folders that wait for a system, without records whose file is gone.
+        // No number is said before the games were counted.
+        let (folders, unsorted) = self.auto_identify.counts.as_ref().map_or((0, 0), |counts| {
+            let decisions = &counts.decisions;
+            (decisions.folders_to_ask().count(), decisions.games_to_ask())
+        });
+        if unsorted > 0 {
             let words = if unsorted == 1 {
                 "One game has no system yet. Detect Systems can help sort it.".to_owned()
             } else {
                 format!(
-                    "{} games have no system yet. Detect Systems can help sort them.",
-                    grouped(unsorted)
+                    "{} games in {} have no system yet. Detect Systems can help sort them.",
+                    grouped(unsorted),
+                    if folders == 1 {
+                        "one folder".to_owned()
+                    } else {
+                        format!("{} folders", grouped(folders))
+                    }
                 )
             };
             let action = nav_groups::entry("detect-systems")
@@ -890,7 +917,12 @@ impl App {
         else {
             // No tip applies: Mr Wizzy still says hello, so Home always has him.
             return self.loaded.then(|| WizzyLine {
-                words: friendly_greeting(self.library.total()),
+                words: match self.library.total() {
+                    0 if !self.library.games.is_empty() => "The files of all your games are missing from their folders. \
+                         Nothing was removed from your library. In Games, \u{201c}Show missing games\u{201d} lists them."
+                        .to_owned(),
+                    games => friendly_greeting(games),
+                },
                 action: (!self.library.games.is_empty())
                     .then_some(("Open my games", Route::BrowsePlay)),
                 pictured: true,

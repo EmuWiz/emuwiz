@@ -86,13 +86,23 @@ fn library_verify_games_keeps_the_chosen_system() {
     assert_eq!(app.check_platform.as_deref(), Some("SNES"));
     let strings = shown(&context, &mut app, DESKTOP);
     assert!(
-        strings.iter().any(|line| line == "SNES games"),
+        strings
+            .iter()
+            .any(|line| line == "Super Nintendo Entertainment System games"),
         "{strings:?}"
     );
-    // The existing tally, from saved results only: nothing is checked yet,
-    // so nothing is called verified.
+    // The collection is not counted yet: the page says so and gives no
+    // number of identified games.
     assert!(
-        strings.iter().any(|line| line == "0 verified"),
+        strings
+            .iter()
+            .any(|line| line == "Checking\u{2026} 2 games here."),
+        "{strings:?}"
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|line| line.contains("identified,") || line.ends_with("games identified.")),
         "{strings:?}"
     );
     assert!(
@@ -222,10 +232,10 @@ fn a_missing_catalogue_is_explained_and_links_dat_management() {
         action = game_dat_check::show(ui, &mut state, 1);
     });
     for wanted in [
-        "No ready catalogue covers SNES. Set one up first; nothing has been checked.",
+        "No ready catalogue covers Super Nintendo Entertainment System. Set one up first; nothing has been checked.",
         MISSING_CATALOGUE_HELP,
         "Set up verification",
-        "Choose a catalogue for SNES",
+        "Choose a catalogue for Super Nintendo Entertainment System",
         game_dat_check::NOT_NEEDED_TO_PLAY,
     ] {
         assert!(painted.contains(wanted), "{wanted}: {painted}");

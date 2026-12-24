@@ -244,8 +244,6 @@ pub(super) struct NativeWorkflows {
     /// The explicit CUE disc re-check running for one game, if any.
     disc_recheck_job: Option<(PathBuf, std::sync::mpsc::Receiver<String>)>,
     status_ui: crate::workflow_status_view::StatusUi,
-    /// Open Details at the next drawing of the catalogue page.
-    open_dat_details: bool,
     /// The last re-check's result, for the game it was run on.
     disc_recheck_message: Option<(PathBuf, String)>,
     /// The platform the Check My Games page was last aimed at from a route.
@@ -954,7 +952,6 @@ impl NativeWorkflows {
             dat_verification_seen: 0,
             disc_recheck_job: None,
             status_ui: Default::default(),
-            open_dat_details: false,
             disc_recheck_message: None,
             platform_check_applied: None,
             cheat_job: None,
@@ -3129,7 +3126,7 @@ impl NativeWorkflows {
             .show(ui, |ui| {
                 if let Some((title, _, platform)) = selected {
                     ui.heading("Tape Inspector");
-                    ui.label(format!("Selected media: {title} · {platform}"));
+                    ui.label(format!("Selected media: {title} · {}", archivefs_core::platform::display_name_for(platform)));
                     ui.label("Read-only bounded analysis. The source file is not modified.");
                     ui.add_space(8.0);
                 }
@@ -3610,6 +3607,12 @@ impl NativeWorkflows {
             // The full health section sits in the page flow, above the folder
             // list, not inside the list's own (short) scroll area where it would
             // collapse to a sliver once provider setup takes the page.
+            // The answer to "Check this folder" shows here too, by its button.
+            if let Some(feedback) = &self.app.feedback
+                && feedback.message.starts_with("Folder confirmed: ")
+            {
+                ui.label(&feedback.message);
+            }
             {
                 let row_view = self
                     .app
@@ -3903,36 +3906,66 @@ impl NativeWorkflows {
         });
     }
 
+    /// The person has no catalogue at all, as far as that is known.
+    pub(super) fn has_no_catalogue(&self) -> bool {
+        let page = self.app.sources_ui.dat_sources_page.as_ref();
+        page.is_some_and(crate::dat_sources_page::DatSourcesPageState::has_no_catalogue)
+    }
+
+    /// See [`crate::dat_sources_page::DatSourcesPageState::lists_without_system`].
+    pub(super) fn lists_without_system(&self) -> Option<u64> {
+        let page = self.app.sources_ui.dat_sources_page.as_ref()?;
+        page.lists_without_system()
+    }
+
     /// The one status, on the catalogue page and in Activity. Returns what
     /// is not done here: a step of identification, or a page to open.
     pub(super) fn show_workflow_status(
         &mut self,
         ui: &mut egui::Ui,
         identification: crate::workflow_status_view::Identification,
-        details: bool,
+        part: crate::workflow_status_view::StatusPart,
     ) -> Option<crate::workflow_status_view::Ask> {
-        use crate::workflow_status_view::Ask;
+        use crate::workflow_status_view::{Ask, StatusPart};
         use archivefs_core::dat::workflow_status::Step;
         // Without a settings folder the page below says so.
         self.app.ensure_dat_sources_page_loaded().ok()?;
         let page = self.app.sources_ui.dat_sources_page.as_mut()?;
+        let counting_again = identification.updating || page.counting_catalogues();
+        let library = identification.library;
+        if part == StatusPart::Top {
+            page.note_outcome_of_suggested(identification.by_system.as_ref());
+        }
         let status = page.workflow_status(identification);
         let list = &mut self.app.sources_ui.dat_sources_ui;
         if list.local_source_status == crate::dat_sources_page::LocalDatStatusFilter::NeedsSystem {
             // While it counts anew, the list stays.
+            list.counting_again = counting_again;
             list.needs_system = needs_system(&status).or(list.needs_system.take());
         }
         let ui_state = &mut self.status_ui;
-        let ask = if details {
+        ui_state.updates_on_page = part == StatusPart::Details;
+        ui_state.unsaved = page.is_dirty();
+        ui_state.counting = page.counting_catalogues();
+        let ask = if matches!(part, StatusPart::Details | StatusPart::ActivityDetails) {
             crate::workflow_status_view::show_details(ui, &status, ui_state)
+        } else if part == StatusPart::Offers {
+            crate::workflow_status_view::show_offers(ui, &status, ui_state, part)
         } else {
-            let ask = crate::workflow_status_view::show(ui, &status, ui_state);
+            let ask = crate::workflow_status_view::show(ui, &status, ui_state, part, library);
             let (said, removed) = (page.status_said(), page.just_removed());
+            let outcome = page.outcome_of_suggested();
             let way_back = crate::workflow_status_view::show_way_back(
                 ui,
                 said,
                 removed,
-                page.pack_just_used(),
+                if page.pack_just_used() {
+                    Some(Ask::UndoPack)
+                } else {
+                    page.named_systems_just_used()
+                        .then_some(Ask::UndoNamedSystems)
+                },
+                outcome.filter(|_| page.named_systems_just_used()),
             );
             crate::workflow_status_view::show_not_added(ui, page.not_added());
             ask.or(way_back)
@@ -3948,7 +3981,6 @@ impl NativeWorkflows {
                     let list = &mut self.app.sources_ui.dat_sources_ui;
                     list.needs_system = needs_system(&status);
                     list.show_needs_system();
-                    self.open_dat_details = true;
                 }
                 if *step == Step::ShowUnused {
                     let list = &mut self.app.sources_ui.dat_sources_ui;
@@ -3957,14 +3989,12 @@ impl NativeWorkflows {
                         crate::dat_sources_page::LocalDatStatusFilter::Unassigned;
                     list.show_unassigned_local_dat_sources = true;
                     list.go_to_local_source = true;
-                    self.open_dat_details = true;
                 }
                 // Reading again also counts the library again.
                 (!done || *step == Step::ReadAgain).then_some(ask)
             }
             Ask::FindCatalogue(id) => {
                 self.app.sources_ui.dat_sources_ui.show_entry(id);
-                self.open_dat_details = true;
                 Some(ask)
             }
             Ask::Pause => Some(ask),
@@ -3980,6 +4010,10 @@ impl NativeWorkflows {
                 page.apply(crate::dat_sources_page::DatSourcesPageAction::UndoTosecPackUpdate);
                 None
             }
+            Ask::UndoNamedSystems => {
+                page.undo_named_systems();
+                None
+            }
             Ask::UndoRemoval(batch) => {
                 page.undo_removal(batch);
                 None
@@ -3993,56 +4027,32 @@ impl NativeWorkflows {
         self.app.sources_ui.dat_sources_page.as_mut()
     }
 
-    /// Whether a button of the status led into the details.
-    pub(super) fn take_open_dat_details(&mut self) -> bool {
-        std::mem::take(&mut self.open_dat_details)
-    }
-
     /// Whether the catalogue page goes to its list when it is drawn next.
+    #[cfg(test)]
     pub(super) fn jump_to_catalogues(&mut self) -> &mut bool {
         &mut self.app.sources_ui.dat_sources_ui.go_to_local_source
+    }
+
+    /// The system the catalogue page is opened for.
+    pub(super) fn dat_page_system(&mut self, platform: Option<String>) {
+        self.app.sources_ui.dat_sources_ui.for_system = platform;
     }
 
     pub(super) fn show_dat_sources(
         &mut self,
         ui: &mut egui::Ui,
         activity: &mut Activity,
+        part: crate::dat_sources_page::front::DatPagePart,
     ) -> Option<Route> {
+        use crate::dat_sources_page::front::DatPagePart;
         self.app
             .navigate_to_sources_tab(crate::navigation::SourcesTab::Dats);
         app_polling::start_view_gated_work(&mut self.app, ui.ctx());
-        // Inventory enumeration and managed snapshot checks already run on
-        // the picker worker. Do not construct the entire DAT page a second
-        // time here just to show counts; its own renderer builds it once.
-        let picker = &mut self.app.sources_ui.dat_sources_ui.catalogue_picker;
-        picker.ensure_loaded();
-        if picker.poll() {
-            ui.ctx().request_repaint();
-        } else if picker.loading {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(50));
+        self.app.show_dat_sources_page_mode(ui, false, part);
+        if part == DatPagePart::Details {
+            self.app.sources_ui.dat_duel.show_section(ui);
         }
-        let inventory = if picker.loading {
-            "Counting your catalogues…".to_owned()
-        } else if let Some(error) = &picker.error {
-            format!("Your catalogues could not be counted: {error}")
-        } else {
-            crate::dat_catalogue_picker::in_plain_words(picker.summaries())
-        };
-        self.app.show_dat_sources_with_duel(ui);
         self.observe_dat_activity(activity);
-        crate::ui::components::card(ui, |ui| {
-            ui.strong("Catalogues on this computer");
-            ui.label(inventory);
-            ui.label("This counts catalogues, not games. EmuWiz checks your games against them in the background while automatic identification is on. To check one system yourself, open Identify Games.");
-        });
-        ui.heading("Import a catalogue");
-        crate::ui::components::card(ui, |ui| {
-            ui.strong("No-Intro pack import");
-            // The working chooser lives in the No-Intro card further down; this
-            // card only points at it, so it must not look like a control.
-            ui.label(format!("Download the pack from No-Intro's website in your browser, then press \u{201c}{}\u{201d} in the No-Intro card above. EmuWiz checks the pack before any game check can use it.", crate::dat_sources_page::NO_INTRO_CHOOSER));
-        });
         (self.app.view == crate::navigation::MainView::CheckGames).then(|| {
             self.app
                 .sources_ui
@@ -4052,187 +4062,6 @@ impl NativeWorkflows {
                 .map(|p| Route::PlatformCheck(p.to_string()))
                 .unwrap_or(Route::Section(Section::Check))
         })
-    }
-
-    #[cfg(any())]
-    fn show_native_dat_content(&mut self, ui: &mut egui::Ui) {
-        let Some(view) = self.app.native_dat_sources_view(ui.ctx()) else {
-            crate::ui::components::card(ui, |ui| {
-                ui.heading("DAT setup is unavailable");
-                ui.label("EmuWiz could not open its DAT registry location.");
-            });
-            return;
-        };
-
-        let mut action = None;
-        crate::ui::components::card(ui, |ui| {
-            ui.strong("Import verification data");
-            ui.label("Choose a DAT file or folder. EmuWiz validates it before it becomes available to game checks.");
-            ui.horizontal_wrapped(|ui| {
-                let pick_clicked = ui.button("Choose DAT file").clicked();
-                if let Some(path) =
-                    crate::ui::picker::Dialog::new().pick_file_if(ui.ctx(), pick_clicked)
-                {
-                    action = Some(
-                        crate::dat_sources_page::DatSourcesPageAction::ImportVerificationData {
-                            path,
-                        },
-                    );
-                }
-                let pick_clicked = ui.button("Choose DAT folder").clicked();
-                if let Some(path) =
-                    crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
-                {
-                    action =
-                        Some(crate::dat_sources_page::DatSourcesPageAction::AddFolder { path });
-                }
-            });
-            ui.weak(
-                "Supported DAT formats and detailed parser diagnostics are shown after import.",
-            );
-        });
-
-        ui.add_space(8.0);
-        crate::ui::components::card(ui, |ui| {
-            ui.strong("No-Intro pack import");
-            ui.label("Download the pack externally, choose its ZIP here, inspect its bounded DAT members, then stage and activate a content-addressed snapshot.");
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Download No-Intro pack externally").clicked() {
-                    action = Some(
-                        crate::dat_sources_page::DatSourcesPageAction::OpenNoIntroDownloadPage,
-                    );
-                }
-                let pick_clicked = ui.button("Choose No-Intro ZIP").clicked();
-                if let Some(path) =
-                    crate::ui::picker::Dialog::new().pick_file_if(ui.ctx(), pick_clicked)
-                {
-                    action = Some(
-                        crate::dat_sources_page::DatSourcesPageAction::ChooseNoIntroPack { path },
-                    );
-                }
-                if view.no_intro_selected_pack.is_some() && ui.button("Inspect ZIP").clicked() {
-                    action =
-                        Some(crate::dat_sources_page::DatSourcesPageAction::InspectNoIntroPack);
-                }
-                if view.no_intro_inspection.is_some() && ui.button("Stage snapshot").clicked() {
-                    action = Some(crate::dat_sources_page::DatSourcesPageAction::StageNoIntroPack);
-                }
-                if view.no_intro_staged.is_some() && ui.button("Activate snapshot").clicked() {
-                    action =
-                        Some(crate::dat_sources_page::DatSourcesPageAction::ActivateNoIntroPack);
-                }
-            });
-            if let Some((name, size)) = &view.no_intro_selected_pack {
-                ui.label(format!("Selected ZIP: {name} ({size} bytes)"));
-            }
-            if let Some(inspection) = view.no_intro_inspection.as_ref() {
-                ui.label(format!(
-                    "Inspection: {} accepted member(s), {} rejected · pack SHA-256 {}",
-                    inspection.accepted.len(),
-                    inspection.rejected.len(),
-                    inspection.pack_sha256
-                ));
-            }
-            if let Some(installed) = view.no_intro_installed.as_ref() {
-                ui.label(format!(
-                    "Installed snapshot: {} member(s) · pack SHA-256 {}",
-                    installed.accepted.len(),
-                    installed.pack_sha256
-                ));
-            }
-            if let Some(error) = view.no_intro_action_error.as_deref() {
-                ui.colored_label(egui::Color32::from_rgb(180, 45, 45), error);
-            }
-        });
-
-        ui.add_space(8.0);
-        ui.heading("Installed and imported DATs");
-        if view.rows.is_empty() && view.managed_rows.iter().all(|row| !row.installed) {
-            ui.label("No local DAT sources are installed yet.");
-        }
-        for row in &view.rows {
-            ui.push_id(("dat", &row.id), |ui| {
-                crate::ui::components::card(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(&row.display_name);
-                        ui.label(row.kind_label);
-                        ui.label(if row.readable_but_unused() {
-                            crate::dat_sources_page::not_used_yet_label(row.health_state)
-                        } else {
-                            dat_health_label(row.health_state)
-                        });
-                    });
-                    ui.label(format!(
-                        "Ecosystem / platform: {}",
-                        row.platform_display.as_deref().unwrap_or("not assigned")
-                    ));
-                    ui.label(format!("Source: {}", row.path));
-                    if let Some(version) = row.arcade_verification.as_deref() {
-                        ui.label(format!("Version: {version}"));
-                    }
-                    if let Some(detail) = row.health_detail.as_deref() {
-                        ui.weak(detail);
-                    }
-                    if ui
-                        .button(
-                            if row.health_state
-                                == archivefs_core::dat::sources::DatHealthState::NotChecked
-                            {
-                                "Validate"
-                            } else {
-                                "Validate again"
-                            },
-                        )
-                        .clicked()
-                    {
-                        action = Some(crate::dat_sources_page::DatSourcesPageAction::Validate {
-                            id: row.id.clone(),
-                        });
-                    }
-                });
-            });
-        }
-        for row in view.managed_rows.iter().filter(|row| row.installed) {
-            ui.push_id(("managed-dat", format!("{:?}", row.source_id)), |ui| {
-                crate::ui::components::card(ui, |ui| {
-                    ui.strong(&row.authoritative_name);
-                    ui.label(format!(
-                        "Managed {} · status: {:?}",
-                        row.source_label, row.status
-                    ));
-                    if let Some(hash) = row.technical.sha256.as_deref() {
-                        ui.label(format!("Snapshot SHA-256: {hash}"));
-                    }
-                    if let Some(revision) = row.current_revision.as_deref() {
-                        ui.label(format!("Version / revision: {revision}"));
-                    }
-                });
-            });
-        }
-
-        if let Some(error) = view.load_error.as_deref() {
-            ui.colored_label(
-                egui::Color32::from_rgb(180, 45, 45),
-                format!("DAT registry error: {error}"),
-            );
-        }
-        if !view.load_problems.is_empty() {
-            ui.collapsing("Errors and warnings", |ui| {
-                for problem in &view.load_problems {
-                    ui.label(problem);
-                }
-            });
-        }
-        ui.collapsing("Advanced validation details", |ui| {
-            ui.label("Validation diagnostics, provenance, and coverage remain available through the existing typed DAT state.");
-            ui.label(format!("Configured local sources: {} · managed sources: {}", view.rows.len(), view.managed_rows.len()));
-        });
-
-        if let Some(action) = action
-            && let Some(page) = self.app.sources_ui.dat_sources_page.as_mut()
-        {
-            page.apply(action);
-        }
     }
 
     pub(super) fn show_cheats(
@@ -4362,7 +4191,11 @@ impl NativeWorkflows {
             }
             return None;
         }
-        ui.label(format!("On the bench: {} · {}", game.title, game.platform));
+        ui.label(format!(
+            "On the bench: {} · {}",
+            game.title,
+            game.system_name()
+        ));
         ui.label(match workflow.adapter.display_name() {
             Some(adapter) => format!("Cheat controls ready for {adapter}"),
             None => "This game has no automatic cheat location yet".to_string(),

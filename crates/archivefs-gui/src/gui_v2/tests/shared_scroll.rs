@@ -147,8 +147,8 @@ fn targets(section: Section) -> Vec<&'static str> {
         Section::Emulators => vec!["Check Emulators"],
         Section::Sources => vec!["Add source", "ROM hack identification (HackHash)"],
         Section::Dat => vec![
-            "Import DAT…",
-            "No-Intro pack import",
+            "Add catalogues…",
+            "Your No-Intro packs",
             "Compare two DAT files (DAT Duel)",
         ],
         // Identify Games lists one card per system (title, counts, Identify).
@@ -248,7 +248,7 @@ fn native_primary_actions_receive_visible_tab_and_reverse_tab_focus() {
                     let target = match section {
                         Section::Emulators => "Check Emulators",
                         Section::Sources => "Add source",
-                        Section::Dat => "Import DAT…",
+                        Section::Dat => "Add catalogues…",
                         // One Identify button per system card.
                         Section::Check => "Identify these games",
                         _ => unreachable!(),

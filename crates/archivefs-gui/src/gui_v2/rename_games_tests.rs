@@ -19,7 +19,7 @@ fn frame(
         events,
         ..Default::default()
     };
-    let platforms = vec![("SNES".to_string(), 3)];
+    let platforms = vec![("SNES".to_string(), "3".to_string())];
     let output = ctx.run(input, |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
             action = show_rename_games(
@@ -65,6 +65,47 @@ fn rename_games_page_has_one_scope_card_and_no_second_apply() {
     );
     assert!(!shows(&output, "Apply"));
     assert!(action.is_none());
+}
+
+/// The chosen platform is named as people know it, not by its stored id.
+#[test]
+fn the_chosen_platform_is_named_as_on_every_other_page() {
+    let ctx = egui::Context::default();
+    let state = RomOrganisationPageState::default();
+    let mut page = RenameGamesUi {
+        platform_choice: "AmstradGX4000".into(),
+        ..Default::default()
+    };
+    let (output, _) = frame(&ctx, &state, &mut page, Vec::new());
+    assert!(shows(&output, "Amstrad GX4000"));
+    assert!(!shows(&output, "AmstradGX4000"));
+}
+
+/// No two systems EmuWiz knows are shown alike. A library can still hold one
+/// under a name that is not its stored one: then both rows say which is which.
+#[test]
+fn no_two_platforms_in_the_list_read_the_same() {
+    let list = |names: &[&str]| -> Vec<(String, String)> {
+        let row = |name: &&str| (name.to_string(), "1".to_string());
+        names.iter().map(row).collect()
+    };
+    let shown = |platforms: &[(String, String)]| -> Vec<String> {
+        let name = |(name, _): &(String, String)| listed_name(name, platforms);
+        platforms.iter().map(name).collect()
+    };
+    let known = list(&archivefs_core::canonical_platform_names());
+    for (name, (id, _)) in shown(&known).iter().zip(&known) {
+        assert_eq!(name, display_name_for(id), "nothing is added");
+    }
+    let twice = list(&["Enterprise", "Enterprise 64/128", "SNES"]);
+    assert_eq!(
+        shown(&twice),
+        [
+            "Enterprise 64/128 \u{b7} Enterprise",
+            "Enterprise 64/128 \u{b7} Enterprise 64/128",
+            "Super Nintendo Entertainment System",
+        ]
+    );
 }
 
 #[test]
