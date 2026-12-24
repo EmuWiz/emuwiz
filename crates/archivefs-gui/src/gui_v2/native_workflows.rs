@@ -2232,6 +2232,10 @@ impl NativeWorkflows {
         // launch, as the Launch page's "Use once" does (kept in memory,
         // never saved), then the ordinary Play with all its checks.
         let play_once = action == ReadinessAction::PlayOnceInstead && self.start_play_once(game_id);
+        if action == ReadinessAction::Play || play_once {
+            // A new Play, for this or any game: "Nothing was started" no longer stands.
+            self.choice_cancelled = None;
+        }
         if action == ReadinessAction::Play && !play_was_offered {
             // Nothing is queued: the Launch page shows the checks, and Play
             // is pressed again once they pass.
