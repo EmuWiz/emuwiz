@@ -315,6 +315,12 @@ fn refusal_for(
         }
         Ok(None) => {}
     }
+    if !save_locations.unavailable.is_empty() && mode != OrganisationMode::RenameInPlace {
+        return Some(super::game_rename::save_drive_away_refusal(
+            &save_locations.unavailable,
+            super::game_rename::AwayFor::Move,
+        ));
+    }
     match find_retroarch_saves_with(source, save_locations, saves) {
         Err(reason) => Some(reason),
         // O8: no save yet; only the game RetroArch has loaded is held back

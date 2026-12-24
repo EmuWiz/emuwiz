@@ -5042,9 +5042,29 @@ fn a_save_folder_through_a_link_is_judged_where_the_link_leads() {
     )
     .unwrap();
     let found = RetroArchSaveLocations::discover_with_drives(&env, &SaveDriveView::default());
+    // Judged where it leads: that drive is away, and it is named.
+    assert_eq!(found.unavailable.len(), 1, "{found:?}");
     assert!(
         super::game_rename::find_retroarch_saves(Path::new("/games/Zelda.nes"), &found).is_err()
     );
+    // The folder itself a link to a healthy folder: searched there, the
+    // save found, no refusal.
+    let (home, env) = retroarch_home("savefile_directory = \"~/healthy-link\"\n");
+    std::fs::create_dir_all(home.path().join("healthy")).unwrap();
+    std::fs::write(home.path().join("healthy/Zelda.srm"), b"made-up save").unwrap();
+    std::os::unix::fs::symlink(
+        home.path().join("healthy"),
+        home.path().join("healthy-link"),
+    )
+    .unwrap();
+    let found = RetroArchSaveLocations::discover_with_drives(&env, &SaveDriveView::default());
+    assert!(
+        found.unavailable.is_empty() && found.uncheckable.is_empty(),
+        "{found:?}"
+    );
+    let saves =
+        super::game_rename::find_retroarch_saves(Path::new("/games/Zelda.nes"), &found).unwrap();
+    assert_eq!(saves.len(), 1, "{saves:?}");
     // A link onto this computer's own disk, to a folder never created: no
     // refusal.
     let (home, env) = retroarch_home("savefile_directory = \"~/local-link/saves\"\n");
@@ -5174,5 +5194,44 @@ fn a_save_folder_gone_between_the_look_and_the_rename_refuses() {
     assert!(
         why.contains("is not available (is its drive connected?)"),
         "{why}"
+    );
+}
+
+/// ORACLE F1: a drive mounted exactly at /mnt (or /media) counts like any
+/// other drive: listed and not mounted, its folders are away; mounted, a
+/// missing folder there is just missing.
+#[test]
+fn a_drive_mounted_exactly_at_mnt_counts() {
+    use super::game_rename::SaveDriveView;
+    use crate::emulator_environment::retroarch::SaveDirectoryStatus as S;
+    for root in ["/mnt", "/media"] {
+        let saves = PathBuf::from(root).join("saves");
+        let unmounted = SaveDriveView {
+            listed: vec![PathBuf::from(root)],
+            mounted: vec![PathBuf::from("/")],
+        };
+        assert!(unmounted.drive_away(&saves, S::Missing), "{root}");
+        let mounted = SaveDriveView {
+            listed: vec![PathBuf::from(root)],
+            mounted: vec![PathBuf::from("/"), PathBuf::from(root)],
+        };
+        assert!(!mounted.drive_away(&saves, S::Missing), "{root}");
+    }
+}
+
+/// An Undo stopped part-way by a save drive that went away says that
+/// nothing MORE was undone; one stopped before it began, that nothing was.
+#[test]
+fn an_interrupted_undo_says_nothing_more_was_undone() {
+    use super::game_rename::{UnavailableSaveFolder, save_drive_away_on_undo};
+    let away = [UnavailableSaveFolder {
+        folder: PathBuf::from("/media/user/saves"),
+        setting: "savefile_directory in retroarch.cfg".into(),
+    }];
+    assert!(save_drive_away_on_undo(&away, true).contains("Nothing more was undone"));
+    let before = save_drive_away_on_undo(&away, false);
+    assert!(
+        before.contains("Nothing was undone") && !before.contains("more"),
+        "{before}"
     );
 }

@@ -383,21 +383,30 @@ pub fn save_drive_away_refusal(away: &[UnavailableSaveFolder], what: AwayFor) ->
 
 /// The refusal for an Undo (of a rename or a move) while a save drive is
 /// away: nothing is undone, so no game is parted from its saves.
-pub fn save_drive_away_on_undo(away: &[UnavailableSaveFolder]) -> String {
+pub fn save_drive_away_on_undo(away: &[UnavailableSaveFolder], partly_undone: bool) -> String {
     let (list, settings) = away_folders(away);
+    let nothing = if partly_undone {
+        "Nothing more was undone"
+    } else {
+        "Nothing was undone"
+    };
     format!(
-        "{list} Nothing was undone, so your saves stay with their games. Connect the drive and press Undo again. If that drive is gone for good, change the folder in RetroArch ({settings})."
+        "{list} {nothing}, so your saves stay with their games. Connect the drive and press Undo again. If that drive is gone for good, change the folder in RetroArch ({settings})."
     )
 }
 
 /// `Err` with the Undo's words while a save drive is away.
 pub(crate) fn refuse_undo_while_save_drive_away(
     locations: &RetroArchSaveLocations,
+    partly_undone: bool,
 ) -> Result<(), String> {
     if locations.unavailable.is_empty() {
         Ok(())
     } else {
-        Err(save_drive_away_on_undo(&locations.unavailable))
+        Err(save_drive_away_on_undo(
+            &locations.unavailable,
+            partly_undone,
+        ))
     }
 }
 
@@ -482,7 +491,7 @@ impl SaveDriveView {
         let on_a_mounted_drive = root.is_some_and(|root| {
             self.mounted
                 .iter()
-                .any(|m| m.starts_with(root) && m.as_path() != root && resolved.starts_with(m))
+                .any(|m| m.starts_with(root) && resolved.starts_with(m))
         });
         match status {
             S::Missing | S::NotADirectory => {
@@ -657,22 +666,43 @@ impl RetroArchSaveLocations {
             prober: crate::source_availability::SourceProber::live(),
         };
         let report = discover_retroarch_environment(&filesystem, environment);
+        // A save folder that is itself an automount point is mounted only
+        // when something looks inside it: one bounded look into each folder
+        // under /mnt, /media and /run/media before the mount list is read.
+        if let Ok(report) = &report {
+            for finding in report.profiles.iter().flat_map(|p| &p.save_directories) {
+                if let Some(directory) = &finding.directory {
+                    let path = Path::new(&directory.display);
+                    if REMOVABLE_ROOTS.iter().any(|root| path.starts_with(root)) {
+                        let _ = filesystem.prober.list_bounded(path, 1);
+                    }
+                }
+            }
+        }
         let drives = drives(&filesystem.prober);
-        // Links are followed (bounded) before a folder is judged; no answer
-        // counts as away.
-        let away = |path: &Path, status: SaveDirectoryStatus| match resolve_links(
-            &filesystem.prober,
-            path,
-        ) {
-            Some(resolved) => drives.drive_away(&resolved, status),
-            None => true,
-        };
         let status_of = |probe: FsProbe| match probe {
             FsProbe::PresentDirectory => SaveDirectoryStatus::Usable,
             FsProbe::Missing => SaveDirectoryStatus::Missing,
             FsProbe::Symlink => SaveDirectoryStatus::Symlink,
             FsProbe::PresentFile | FsProbe::WrongType => SaveDirectoryStatus::NotADirectory,
             _ => SaveDirectoryStatus::Uncheckable,
+        };
+        // Links are followed (bounded) before a folder is judged, and a
+        // folder that is itself a link is judged by the place it leads to,
+        // looked at again (bounded). No answer counts as away.
+        let resolve = |path: &Path, status: SaveDirectoryStatus| {
+            let resolved = resolve_links(&filesystem.prober, path)?;
+            let status = if status == SaveDirectoryStatus::Symlink {
+                use crate::emulator_environment::ReadOnlyHostFilesystem;
+                status_of(filesystem.probe(&resolved))
+            } else {
+                status
+            };
+            Some((resolved, status))
+        };
+        let away = |path: &Path, status: SaveDirectoryStatus| match resolve(path, status) {
+            Some((resolved, status)) => drives.drive_away(&resolved, status),
+            None => true,
         };
         let report = match report {
             Ok(report) => report,
@@ -775,7 +805,6 @@ impl RetroArchSaveLocations {
             // A folder whose drive is away: the saves there would lose
             // their game, so the rename waits for it.
             if let Some(directory) = &finding.directory
-                && finding.status != SaveDirectoryStatus::Symlink
                 && away(Path::new(&directory.display), finding.status)
             {
                 away_at(
@@ -787,6 +816,25 @@ impl RetroArchSaveLocations {
                     ),
                 );
                 continue;
+            }
+            // A folder that is a link to a healthy place: searched where it
+            // leads; nothing there: no saves there.
+            if let Some(directory) = &finding.directory
+                && finding.status == SaveDirectoryStatus::Symlink
+                && !directory.lossy
+                && let Some((resolved, status)) =
+                    resolve(Path::new(&directory.display), finding.status)
+            {
+                match status {
+                    SaveDirectoryStatus::Usable | SaveDirectoryStatus::NotWritable => {
+                        if !locations.directories.contains(&resolved) {
+                            locations.directories.push(resolved);
+                        }
+                        continue;
+                    }
+                    SaveDirectoryStatus::Missing | SaveDirectoryStatus::NotADirectory => continue,
+                    _ => {}
+                }
             }
             match (&finding.directory, finding.status) {
                 // Nothing there: RetroArch writes beside the game instead.
@@ -1074,7 +1122,13 @@ pub(crate) fn first_save_on_undo(
     locations: &RetroArchSaveLocations,
 ) -> Result<UndoFirstSave, String> {
     use crate::dat::rename_apply::model::{EntryState, TransactionOperation};
-    refuse_undo_while_save_drive_away(locations)?;
+    refuse_undo_while_save_drive_away(
+        locations,
+        transaction
+            .entries
+            .iter()
+            .any(|entry| entry.state == EntryState::RolledBack),
+    )?;
     use crate::database::organisation_paths::SAVE_KEY;
     let applied: Vec<_> = transaction
         .entries
