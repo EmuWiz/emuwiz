@@ -76,6 +76,7 @@ impl Lab {
             profile_paths: configs,
             executable_candidates: vec![AmigaExecutable {
                 path: self.exe.clone(),
+                kind: crate::patch_manager::AmigaEmulatorKind::Amiberry,
                 installation_type: AmigaInstallationType::Explicit,
                 version: None,
             }],

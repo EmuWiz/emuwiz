@@ -312,6 +312,21 @@ fn a_list_request_that_cannot_start_does_not_leave_the_list_waiting() {
 fn the_setup_check_runs_beside_the_queue_and_the_library_load_does_not() {
     use super::backend::Command;
     assert!(Command::EnvironmentCheck.runs_beside_queue());
+    let saves = Command::PersistentStateInventory {
+        roots: Vec::new(),
+        snes9x_keys: Vec::new(),
+        queued_at: std::time::Instant::now(),
+        library_stamp: 1,
+        change_epoch: 0,
+        cancel: Arc::new(AtomicBool::new(false)),
+        games: Vec::new(),
+        titles: Default::default(),
+        generation: 1,
+    };
+    assert!(
+        saves.runs_beside_queue(),
+        "the Save Centre check never waits for a load"
+    );
     let load = Command::Load {
         scan: false,
         cancel: Arc::new(AtomicBool::new(false)),
@@ -959,6 +974,118 @@ fn review_identity_stops_after_a_failure_and_starts_afresh_for_a_new_library() {
     assert_eq!(app.review.knowledge_for, None);
 }
 
+/// ORACLE 2026-12-23, point 1: the Save Centre check runs beside the queue,
+/// so a restore, Undo or copy can run at the same time. A check that began
+/// before such a change is stopped and never shown (nor kept): the change
+/// number goes up when the change starts and again when it ends. No check
+/// starts while it runs, and the list is checked again once after it.
+#[test]
+fn a_save_check_from_before_a_restore_is_never_taken_as_the_state_after_it() {
+    use std::sync::atomic::Ordering;
+    let mut saves = saves_states::SavesStatesState::default();
+    // A check is running, asked under change number 0.
+    let cancel = Arc::new(AtomicBool::new(false));
+    saves.cancel = Some(cancel.clone());
+    saves.started_epoch = Some(saves.change_epoch);
+    let asked = saves.change_epoch;
+    assert!(saves.accepts_check(saves.generation, asked));
+
+    saves.change_started(41);
+    assert!(
+        cancel.load(Ordering::Relaxed),
+        "the running check stops early"
+    );
+    assert!(!saves.accepts_check(saves.generation, asked));
+    assert!(!saves.wants_recheck(), "no check while the restore runs");
+    // A check asked during the restore would not be shown either.
+    assert!(!saves.accepts_check(saves.generation, saves.change_epoch));
+
+    saves.change_finished(41);
+    assert!(
+        !saves.accepts_check(saves.generation, asked),
+        "still from before"
+    );
+    assert!(
+        saves.recheck_after_change,
+        "the list shown is marked as from before"
+    );
+    assert!(
+        saves.wants_recheck(),
+        "checked again once the restore ended"
+    );
+    // The new check starts: it is the one that counts, and only once.
+    saves.started_epoch = Some(saves.change_epoch);
+    assert!(
+        !saves.wants_recheck(),
+        "a failing check is not retried every frame"
+    );
+    assert!(saves.accepts_check(saves.generation, saves.change_epoch));
+    // It is shown: the list is no longer from before the restore.
+    saves.fresh_list_shown();
+    assert!(!saves.showing_past_list());
+
+    // A copy or a remembered choice: checks go on while it runs; when it
+    // ends the running check is dropped and the list checked again quietly.
+    saves.started_epoch = Some(saves.change_epoch);
+    saves.quiet_change_started(52);
+    assert!(saves.accepts_check(saves.generation, saves.change_epoch));
+    let before_copy = saves.change_epoch;
+    saves.change_finished(52);
+    assert!(!saves.accepts_check(saves.generation, before_copy));
+    assert!(saves.wants_recheck());
+    assert!(!saves.showing_past_list(), "buttons stay for a copy (R5)");
+    saves.fresh_list_shown();
+    assert!(!saves.recheck_quietly);
+    // A finished command that was not a save change moves nothing.
+    let epoch = saves.change_epoch;
+    saves.change_finished(99);
+    assert_eq!(saves.change_epoch, epoch);
+}
+
+/// Point 2: a newer check (refresh, another library) supersedes the running
+/// one: it stops at its next step and its result is dropped.
+#[test]
+fn a_superseded_save_check_stops_and_is_not_shown() {
+    use std::sync::atomic::Ordering;
+    let mut saves = saves_states::SavesStatesState::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+    saves.cancel = Some(cancel.clone());
+    let asked = saves.change_epoch;
+    saves.supersede_running_check();
+    assert!(cancel.load(Ordering::Relaxed));
+    assert!(saves.cancel.is_none());
+    assert!(!saves.accepts_check(saves.generation, asked));
+}
+
+/// Reading saves changes nothing; restoring, Undo and deleting do.
+#[test]
+fn only_commands_that_change_saves_hold_up_the_save_check() {
+    use super::backend::Command;
+    use super::backend::SaveChange;
+    use super::xbox_saves::Job as Xbox;
+    assert_eq!(Command::EnvironmentCheck.save_change(), SaveChange::None);
+    assert_eq!(Command::DatabaseFacts.save_change(), SaveChange::None);
+    // Reading an Xbox drive, or listing its backups, changes nothing (B3).
+    assert_eq!(
+        Command::XboxSaves(Box::new(Xbox::Read)).save_change(),
+        SaveChange::None
+    );
+    // A card's restore records are only read (B3).
+    let records = Command::CardRestore(Box::new(card_restore::Job::Panel(
+        card_restore::panel::PanelJob::Records {
+            journal_dir: std::path::PathBuf::from("/journal"),
+        },
+    )));
+    assert_eq!(records.save_change(), SaveChange::None);
+    // Recovering an interrupted card restore writes the card.
+    let recover = Command::CardRestore(Box::new(card_restore::Job::Panel(
+        card_restore::panel::PanelJob::Recover {
+            journal_dir: std::path::PathBuf::from("/journal"),
+        },
+    )));
+    assert_eq!(recover.save_change(), SaveChange::WhileRunning);
+}
+
 /// A read started from Game Details that fails marks the game it was for, not
 /// the page open by then, and "Read again" starts exactly one new read.
 #[test]
@@ -1003,4 +1130,36 @@ fn a_failed_read_started_from_game_details_marks_its_own_game_and_reads_again_on
     app.read_identity_again(1);
     assert_eq!(reads(&mut app).len(), 1);
     assert_eq!(app.review.knowledge_failed, None);
+}
+
+/// Review C N1: a remembered choice (A) is written whole from what the page
+/// holds. A check that read the choices before A must not be taken over
+/// while A is written, or the next choice (B) would write the file without
+/// A. Checks still run meanwhile (a choice never holds them up, R3/R5).
+#[test]
+fn a_check_from_before_a_remembered_choice_is_not_taken_over_while_it_is_written() {
+    let mut saves = saves_states::SavesStatesState::default();
+    saves.started_epoch = Some(saves.change_epoch);
+    let asked = saves.change_epoch;
+    // Choice A is being written; the old check arrives.
+    saves.choices_write_started(61);
+    assert!(
+        !saves.accepts_check(saves.generation, asked),
+        "old choices never replace A"
+    );
+    assert!(!saves.showing_past_list(), "the list keeps its buttons");
+    // A finishes: the old check is still from before, and a new one is due.
+    saves.change_finished(61);
+    assert!(!saves.accepts_check(saves.generation, asked));
+    assert!(saves.wants_recheck());
+    // The new check (it read A) is taken over; choice B then starts from it.
+    saves.started_epoch = Some(saves.change_epoch);
+    assert!(saves.accepts_check(saves.generation, saves.change_epoch));
+    assert_eq!(
+        super::backend::Command::SaveTracking(save_tracking::Job::RememberStateChoices(
+            Default::default()
+        ))
+        .save_change(),
+        super::backend::SaveChange::WritesChoices
+    );
 }

@@ -489,6 +489,15 @@ pub(super) fn identity_wording(
                 "Partly matched",
                 "Some of this game's disks are in the identification data, not all of them.",
             ),
+            ReviewState::Conflict { detail }
+                if archivefs_core::dat::title_choice::is_known_bad_dump(detail) =>
+            {
+                wording(
+                    Confidence::Ambiguous,
+                    archivefs_core::dat::title_choice::KNOWN_BAD_DUMP,
+                    archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE,
+                )
+            }
             ReviewState::Conflict { .. } => wording(
                 Confidence::Ambiguous,
                 "Evidence disagrees",
