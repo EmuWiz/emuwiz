@@ -3833,6 +3833,81 @@ mod saves {
         });
     }
 
+    /// ORACLE (2026-12-24), the Organise side of check 2: after the crash the
+    /// game was played at its new place, so a new save sits where the old one
+    /// would go. Undo (the same first_save_on_undo path as Rename) keeps that
+    /// new save and its game, says "Partly undone", and never claims that
+    /// everything is back.
+    #[test]
+    fn a_save_made_after_a_crash_split_an_organised_game_from_its_save_is_kept_by_undo() {
+        let scene = scene();
+        std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
+        with(RetroArchSaveLocations::default(), || {
+            let (mut plans, _) = scene.preview();
+            prepare(&mut plans[0], &scene.lib.db).unwrap();
+            let approved = approve_all(&plans[0]);
+            crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(
+                crash_at_the_save,
+            ));
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                apply(
+                    &plans[0],
+                    &approved,
+                    &scene.lib.db,
+                    &scene.lib.journal,
+                    &AtomicBool::new(false),
+                )
+            }));
+            crate::dat::rename_apply::executor::set_test_before_rename_hook(None);
+            assert!(crashed.is_err(), "the simulated crash happened");
+            assert!(scene.place("Dat Game.zip").exists(), "the game moved");
+            assert!(scene.s("snes/Dat Game.srm").exists(), "its save did not");
+            // Played at its new place since: a new save beside the moved game.
+            std::fs::write(scene.place("Dat Game.srm"), b"played since").unwrap();
+
+            let (mut interrupted, problems) =
+                crate::dat::rename_apply::journal::find_recovery_transactions(&scene.lib.journal);
+            assert!(problems.is_empty(), "{problems:?}");
+            let mut found = interrupted.remove(0);
+            crate::dat::rename_apply::reconcile::reconcile_recovery(&mut found, &scene.lib.journal)
+                .unwrap();
+            let mut reopened = crate::dat::rom_organisation::open_history_transaction_for_undo(
+                &scene.lib.journal,
+                &found,
+            )
+            .unwrap();
+            let undo = rollback_organisation_transaction(
+                &mut reopened,
+                &scene.lib.journal,
+                &AtomicBool::new(false),
+                &scene.lib.root,
+            );
+            let fully = matches!(
+                &undo,
+                Ok(done) if done.rollback.result
+                    == crate::dat::rename_apply::RollbackResult::FullyRolledBack
+            );
+            assert!(
+                !fully,
+                "never all back while a newer save holds the game: {undo:?}"
+            );
+            assert_eq!(
+                scene.read(&scene.place("Dat Game.srm")).as_deref(),
+                Some(&b"played since"[..]),
+                "the new save is kept"
+            );
+            assert!(
+                scene.place("Dat Game.zip").exists(),
+                "and stays beside its game"
+            );
+            assert_eq!(
+                scene.read(&scene.s("snes/Dat Game.srm")).as_deref(),
+                Some(&b"made-up save"[..]),
+                "the older save is untouched"
+            );
+        });
+    }
+
     #[test]
     fn a_game_with_saves_in_retroarchs_own_flat_folder_moves() {
         let scene = scene();

@@ -628,7 +628,8 @@ pub fn apply_quarantine_transaction(
     let _live = crate::dat::rename_apply::journal::mark_transaction_live(
         journal_dir,
         &transaction.transaction_id,
-    );
+    )
+    .map_err(crate::dat::rename_apply::ApplyError::Journal)?;
     apply_quarantine_transaction_checkpointed(
         transaction,
         survivor_path,
@@ -1004,7 +1005,7 @@ pub fn rollback_quarantine_transaction(
     let _live = crate::dat::rename_apply::journal::mark_transaction_live(
         journal_dir,
         &transaction.transaction_id,
-    );
+    )?;
     let rollback = rollback_transaction(transaction, journal_dir, cancel)?;
     let quarantine_root = trusted_root.join(QUARANTINE_DIRECTORY_NAME);
 

@@ -1356,15 +1356,21 @@ pub(crate) fn first_save_on_undo(
     {
         return Err("RetroArch is running and may be writing these saves, so Undo would not put them back safely. Close RetroArch, then press Undo again. Nothing was undone.".into());
     }
+    // Files the run itself put or left there. An entry that never ran (the
+    // run stopped or EmuWiz ended first) put nothing at its destination: a
+    // file there now, such as a save made under the game's new name after a
+    // crash, is a save made since and is never taken for the run's own.
     let known: Vec<&Path> = transaction
         .entries
         .iter()
         .flat_map(|entry| {
+            let ran = !matches!(entry.state, EntryState::Planned | EntryState::Skipped);
             [
-                entry.source_path.as_path(),
-                entry.destination_path.as_path(),
+                Some(entry.source_path.as_path()),
+                ran.then_some(entry.destination_path.as_path()),
             ]
         })
+        .flatten()
         .collect();
     let groups = GameGroups::new(&transaction.entries);
     let mut index = SaveSearchIndex::default();

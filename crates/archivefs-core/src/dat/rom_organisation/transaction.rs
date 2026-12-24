@@ -1122,7 +1122,8 @@ pub(crate) fn apply_filesystem_organisation_transaction(
     let _live = crate::dat::rename_apply::journal::mark_transaction_live(
         journal_dir,
         &transaction.transaction_id,
-    );
+    )
+    .map_err(crate::dat::rename_apply::ApplyError::Journal)?;
     crate::dat::rename_apply::executor::validate_classifier_version(
         transaction.classifier_version.as_deref(),
     )?;
@@ -1292,7 +1293,7 @@ pub fn rollback_organisation_transaction(
     let _live = crate::dat::rename_apply::journal::mark_transaction_live(
         journal_dir,
         &transaction.transaction_id,
-    );
+    )?;
     // First of all, or every file on a drive that got another number would look
     // changed to the save checks below.
     #[cfg(unix)]

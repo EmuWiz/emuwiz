@@ -536,7 +536,8 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
     let _live = super::journal::mark_transaction_live(
         &execution.journal_dir,
         &execution.transaction.transaction_id,
-    );
+    )
+    .map_err(ApplyError::Journal)?;
     validate_classifier_version(execution.transaction.classifier_version.as_deref())?;
     if cancelled(execution.cancel) {
         return Err(ApplyError::Cancelled);

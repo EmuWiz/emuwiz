@@ -114,7 +114,43 @@ pub fn reconcile_recovery(
                 .into(),
         );
     }
-    reconcile_owned(transaction, journal_dir)
+    let before = transaction.clone();
+    let issues = reconcile_owned(transaction, journal_dir)?;
+    if *transaction != before {
+        *SETTLED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(journal_dir.to_path_buf())
+            .or_insert(0) += 1;
+        SETTLED_ANY.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(issues)
+}
+
+/// Counts, per journal folder, the journals recovery review settled
+/// (rewrote) in this process. A page holding a copy read before (History)
+/// reads them again when it changes, so its Undo is offered on the journal as
+/// it is now instead of being refused as changed.
+static SETTLED: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+static SETTLED_ANY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many journals [`reconcile_recovery`] has settled in this process, in
+/// any folder: cheap enough to look at every frame.
+pub fn settled_anywhere() -> u64 {
+    SETTLED_ANY.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// How many journals in `journal_dir` [`reconcile_recovery`] has settled in
+/// this process.
+pub fn settled_generation(journal_dir: &Path) -> u64 {
+    SETTLED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(journal_dir)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// [`reconcile_recovery`] for the operation that owns the live transaction

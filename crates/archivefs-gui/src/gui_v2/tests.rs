@@ -218,6 +218,10 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         play_history: Default::default(),
         canonical_organisation_generation: 0,
         canonical_organisation_history: Vec::new(),
+        history_settled_seen: (0, 0),
+        interrupted_renames: Vec::new(),
+        interrupted_rename_told: false,
+        interrupted_rename_undoing: false,
         mods: super::mods::ModsPageState::default(),
         finder_leave: None,
         native_workflows: None,
@@ -12522,6 +12526,7 @@ mod history_page {
                     organisations: vec![replacement],
                     mame_reconstructions: vec![],
                     evidence: vec![],
+                    interrupted_renames: vec![],
                 }),
             })
             .unwrap();
@@ -14178,5 +14183,30 @@ fn gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280() {
     assert!(
         !text_bounds(&output, "Search games").is_empty(),
         "the search hint is shown whole"
+    );
+}
+
+/// EmuWiz ended mid-run; at the next start recovery review settled the
+/// journal after History had read it. History must read again once (or its
+/// Undo is refused as "no longer matches" until a second restart), and only
+/// for a settle in EmuWiz's own journal folder.
+#[test]
+fn history_reads_again_once_a_journal_it_holds_was_settled() {
+    let mut seen = (0, 0);
+    assert!(!super::history_reload_due(&mut seen, 0, || unreachable!(
+        "cheap check first"
+    )));
+    assert!(
+        !super::history_reload_due(&mut seen, 1, || 0),
+        "a settle in another folder (a test, another library) is not ours"
+    );
+    assert!(
+        super::history_reload_due(&mut seen, 2, || 1),
+        "ours: read again"
+    );
+    assert!(!super::history_reload_due(&mut seen, 2, || 1), "once");
+    assert!(
+        super::history_reload_due(&mut seen, 3, || 2),
+        "and after the next"
     );
 }

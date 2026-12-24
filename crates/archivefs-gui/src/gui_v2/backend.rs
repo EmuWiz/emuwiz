@@ -771,6 +771,8 @@ pub(super) enum Payload {
         organisations: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
         mame_reconstructions: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
         evidence: Vec<archivefs_core::dat::rename_apply::seal::JournalEvidence>,
+        /// Renames EmuWiz ended in the middle of, read with History.
+        interrupted_renames: Vec<super::organise::InterruptedRename>,
     },
     LooseChecksums(archivefs_core::repair::loose_checksums::ChecksumReport),
     ZipLooseScan(Box<archivefs_core::repair::archive_loose_scan::ArchiveLooseScanReport>),
@@ -3089,5 +3091,6 @@ pub(super) fn load_repair_history(journal_dir: &Path, legacy_dirs: &[PathBuf]) -
         organisations,
         mame_reconstructions,
         evidence,
+        interrupted_renames: super::organise::interrupted_renames(journal_dir),
     }
 }

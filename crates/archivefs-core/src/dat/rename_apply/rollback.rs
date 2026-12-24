@@ -844,7 +844,7 @@ fn rollback_transaction_inner(
     if transaction.state.undo_surrendered() {
         return Err(undo_surrendered_message(transaction.state));
     }
-    let _live = super::journal::mark_transaction_live(journal_dir, &transaction.transaction_id);
+    let _live = super::journal::mark_transaction_live(journal_dir, &transaction.transaction_id)?;
     let mame_lock = crate::dat::mame_merged_reconstruction::staging_lifecycle::lock_undo(
         transaction,
         journal_dir,
@@ -2062,7 +2062,7 @@ pub fn abandon_unavailable_links(
     super::writer_gate::protect(journal_dir);
     super::writer_gate::protect(Path::new(&transaction.source_scan_root));
     super::writer_gate::check()?;
-    let _live = super::journal::mark_transaction_live(journal_dir, &transaction.transaction_id);
+    let _live = super::journal::mark_transaction_live(journal_dir, &transaction.transaction_id)?;
     if indices.is_empty() {
         return Err("no link was selected to abandon".into());
     }
