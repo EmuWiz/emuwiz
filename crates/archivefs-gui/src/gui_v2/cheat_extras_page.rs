@@ -99,7 +99,10 @@ pub(super) fn preview_lines(
         .map(|code| {
             let result =
                 decode_classic_game_genie(platform, code, &GameGenieRevisionEvidence::unverified());
-            let mut lines = vec![format!("Status: {:?}", result.status)];
+            let mut lines = vec![format!(
+                "Status: {}",
+                super::plain_words::code_reading(result.status)
+            )];
             if let Some(instruction) = result.instruction {
                 lines.push(format!(
                     "Address 0x{:X} · value 0x{:02X} · {} bits",

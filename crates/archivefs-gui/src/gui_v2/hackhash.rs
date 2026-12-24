@@ -254,7 +254,10 @@ impl HackHashPageState {
                             );
                             (path.clone(), observed, inspection)
                         })
-                        .map_err(|error| format!("Patch hash: {error:?}"))
+                        .map_err(|error| {
+                            log::debug!("hackhash patch hash refused: {error:?}");
+                            "The patch file could not be read to check it.".to_string()
+                        })
                 });
             let _ = sender.send(result);
         });
@@ -623,7 +626,10 @@ impl HackHashPageState {
                     readiness.expected_output_hashes.join("; ")
                 ));
                 ui.label(format!("Evidence: {}", readiness.provider_provenance));
-                ui.label(format!("Status: {:?}", readiness.status));
+                ui.label(format!(
+                    "Status: {}",
+                    super::plain_words::patch_readiness(readiness.status)
+                ));
                 ui.label(format!("Why: {}", readiness.explanation));
                 for reason in readiness
                     .refusal_reasons
@@ -738,7 +744,7 @@ impl HackHashPageState {
                     }
                 }
                 if let Some(status) = self.undo_status {
-                    ui.label(format!("Undo result: {status:?}"));
+                    ui.label(super::plain_words::apply_result(status));
                     if status == archivefs_core::patch_manager::SharedApplyStatus::Success {
                         ui.label("Generated output removed; the provenance remains attached to the rolled-back history entry.");
                     }
@@ -787,7 +793,7 @@ impl HackHashPageState {
 }
 
 fn show_apply_status(ui: &mut egui::Ui, result: &archivefs_core::patch_manager::SharedApplyResult) {
-    ui.label(format!("Apply result: {:?}", result.journal.status));
+    ui.label(super::plain_words::apply_result(result.journal.status));
     crate::shared_apply_warnings::show(ui, &crate::shared_apply_warnings::lines(result));
 }
 
