@@ -439,3 +439,67 @@ fn beside_then_remove_keyboard_then_two_undos_restore_the_original_file() {
     assert!(second.restored_exactly);
     assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
 }
+
+/// A streaming Apply on top of the beside Apply: two Undos give the original
+/// file back, and a button changed after the streaming Preview is refused.
+#[test]
+fn streaming_on_top_then_two_undos_restore_the_original_and_a_changed_button_is_refused() {
+    use crate::apollo::pcsx2::controller::plan_second_pad_for;
+    let original = digital_keyboard();
+    let f = applied(&original, Mode::BesideKeyboard);
+    let beside = fs::read_to_string(&f.ini).unwrap();
+    let spec = spec_for(&beside);
+    let extra = plan_second_pad_for(spec, &beside, 1).unwrap();
+    assert!(!extra.is_empty());
+    assert!(extra.iter().all(|c| c.before.is_some()));
+    // A button changed after the streaming Preview is refused, nothing written.
+    let edited = beside.replacen("Cross = SDL-0/A\n", "Cross = SDL-0/B\n", 1);
+    fs::write(&f.ini, &edited).unwrap();
+    let err = apply_with_program_for(spec, &f.stores, &f.ini, None, &extra, CLOSED).unwrap_err();
+    assert!(err.contains("changed since the preview"), "{err}");
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), edited);
+    fs::write(&f.ini, &beside).unwrap();
+    apply_with_program_for(spec, &f.stores, &f.ini, None, &extra, CLOSED).unwrap();
+    assert!(fs::read_to_string(&f.ini).unwrap().contains("SDL-1/"));
+    let first = undo_for(spec, &f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(first.restored_exactly);
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), beside);
+    let second = undo_for(spec, &f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(second.restored_exactly);
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+}
+
+/// Beside, then DuckStation reorders the two lines, then remove-keyboard,
+/// then Undo twice: nothing is lost, the controller line is never dropped.
+#[test]
+fn reordered_lines_then_remove_keyboard_then_undos_keep_the_controller_line() {
+    let original = digital_keyboard();
+    let f = applied(&original, Mode::BesideKeyboard);
+    let beside = fs::read_to_string(&f.ini).unwrap();
+    let reordered = beside.replacen(
+        "Cross = Keyboard/K\nCross = SDL-0/A\n",
+        "Cross = SDL-0/A\nCross = Keyboard/K\n",
+        1,
+    );
+    assert_ne!(reordered, beside);
+    fs::write(&f.ini, &reordered).unwrap();
+    let spec = spec_for(&reordered);
+    let changes = plan_for(spec, &reordered, 0, Mode::ReplaceKeyboard).unwrap();
+    apply_with_program_for(spec, &f.stores, &f.ini, None, &changes, CLOSED).unwrap();
+    let only = fs::read_to_string(&f.ini).unwrap();
+    assert!(only.contains("Cross = SDL-0/A"));
+    assert!(!only.contains("Keyboard/K"));
+    let first = undo_for(spec, &f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(first.restored_exactly);
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), reordered);
+    let second = undo_for(spec, &f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    // The file was reordered by "DuckStation" between the two Applies, so the
+    // second Undo is line by line and keeps the reordered text's own lines.
+    // Not the exact file any more, so it is not claimed to be: the line Apply
+    // added is taken back where it now stands, and that is said.
+    assert!(!second.restored_exactly);
+    assert!(!second.restored.is_empty());
+    let end = fs::read_to_string(&f.ini).unwrap();
+    assert!(end.contains("Cross = Keyboard/K"));
+    assert!(!end.contains("Cross = SDL-0/A"));
+}

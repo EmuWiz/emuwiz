@@ -412,11 +412,9 @@ fn keyboard_note(status: &PadStatus) -> Option<&'static str> {
         .then_some("Your keyboard buttons are kept too.")
 }
 
-/// "N of M buttons are mapped" while some have no binding; once every button
-/// has one, say how many still use only the keyboard instead.
 /// Buttons whose bindings are all keyboard or mouse ones (a combination with a
 /// controller part, like `Keyboard/Shift & SDL-0/A`, counts as a controller).
-fn keyboard_only_labels(status: &PadStatus) -> Vec<&'static str> {
+fn keyboard_only_rows(status: &PadStatus) -> impl Iterator<Item = &controller::PadRow> {
     status
         .rows
         .iter()
@@ -426,8 +424,10 @@ fn keyboard_only_labels(status: &PadStatus) -> Vec<&'static str> {
                 .iter()
                 .all(|b| controller::kind_of(b) == controller::BindingKind::Keyboard)
         })
-        .map(|r| r.label)
-        .collect()
+}
+
+fn keyboard_only_labels(status: &PadStatus) -> Vec<&'static str> {
+    keyboard_only_rows(status).map(|r| r.label).collect()
 }
 
 /// Buttons with a binding of a kind EmuWiz doesn't recognise and no controller
@@ -448,25 +448,44 @@ fn unrecognised_labels(status: &PadStatus) -> Vec<&'static str> {
         .collect()
 }
 
+/// "N of M buttons are mapped" while some have no binding; once every button
+/// has one, say how many still use only the keyboard instead.
 fn partial_headline(status: &PadStatus) -> String {
     let total = status.total_essential();
     let mapped = status.mapped_essential();
     if mapped < total {
         if keyboard_only_labels(status).len() == mapped && mapped > 0 {
-            return format!("{mapped} of {total} buttons are set, all on the keyboard.");
+            return format!(
+                "{mapped} of {total} buttons are set, all on the {}.",
+                keyboard_word(status)
+            );
         }
         return format!("{mapped} of {total} buttons are mapped.");
     }
     let keyboard_only = keyboard_only_labels(status).len();
     format!(
-        "{} of {total} buttons use a game controller; {} only the keyboard.",
+        "{} of {total} buttons use a game controller; {} only the {}.",
         total - keyboard_only,
         if keyboard_only == 1 {
             "1 still uses".to_string()
         } else {
             format!("{keyboard_only} still use")
-        }
+        },
+        keyboard_word(status)
     )
+}
+
+/// "keyboard", or "keyboard or mouse" when a mouse binding is on one of the
+/// buttons that are counted as keyboard-only. A mouse line on a button that
+/// also has a controller binding does not change what the others use.
+fn keyboard_word(status: &PadStatus) -> &'static str {
+    let mouse =
+        keyboard_only_rows(status).any(|r| r.bindings.iter().any(|b| b.starts_with("Pointer-")));
+    if mouse {
+        "keyboard or mouse"
+    } else {
+        "keyboard"
+    }
 }
 
 fn headline(status: &PadStatus) -> (String, Chip) {
@@ -1540,6 +1559,43 @@ mod tests {
         assert_eq!(
             partial_headline(&status),
             "1 of 2 buttons use a game controller; 1 still uses only the keyboard."
+        );
+    }
+
+    #[test]
+    fn keyboard_or_mouse_is_said_only_for_the_buttons_counted_as_keyboard_only() {
+        let row = |label: &'static str, bindings: &[&str]| controller::PadRow {
+            key: label,
+            label,
+            essential: true,
+            bindings: bindings.iter().map(|b| b.to_string()).collect(),
+        };
+        let status = |rows| PadStatus {
+            pad_type: None,
+            rows,
+            verdict: PadVerdict::Partial,
+            devices: vec![0],
+            keyboard_kept: false,
+            other_pad_type: false,
+        };
+        // A mouse line on a button that also has a controller binding: the
+        // keyboard-only buttons are still pure keyboard.
+        let mouse_on_a_controller_button = status(vec![
+            row("Cross", &["SDL-0/A", "Pointer-0/Button1"]),
+            row("Start", &["Keyboard/Enter"]),
+        ]);
+        assert_eq!(
+            partial_headline(&mouse_on_a_controller_button),
+            "1 of 2 buttons use a game controller; 1 still uses only the keyboard."
+        );
+        // A mouse line on a keyboard-only button does say it.
+        let mouse_on_a_keyboard_button = status(vec![
+            row("Cross", &["SDL-0/A"]),
+            row("Start", &["Keyboard/Enter", "Pointer-0/Button1"]),
+        ]);
+        assert_eq!(
+            partial_headline(&mouse_on_a_keyboard_button),
+            "1 of 2 buttons use a game controller; 1 still uses only the keyboard or mouse."
         );
     }
 
