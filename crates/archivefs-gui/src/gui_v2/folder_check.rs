@@ -1130,7 +1130,7 @@ impl App {
                             }
                         }
                         for (folder, n) in &by_folder {
-                            let new = if organise.existing_folders.contains(folder) { "" } else { " (new folder, created on approval)" };
+                            let new = if organise.existing_folders.contains(folder) { "" } else if organise.unchecked_folders.contains(folder) { " (could not be checked)" } else { " (new folder, created on approval)" };
                             ui.label(format!("{n} game(s) -> {}{new}", folder.display()));
                         }
                         for e in plan.plan.entries.iter().filter(|e| e.status != archivefs_core::dat::rom_organisation::OrganisationStatus::Suggested && e.status != archivefs_core::dat::rom_organisation::OrganisationStatus::AlreadyOrganised).take(50) {
@@ -1225,7 +1225,13 @@ impl App {
             }
             let listed = organise.committed.clone().unwrap_or_default();
             if !listed.is_empty() {
-                ui.label(format!("Folder moves you can put back ({}), newest first:", listed.len()));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Folder moves you can put back ({}), newest first:", listed.len()));
+                    if ui.small_button("Look again").clicked() {
+                        organise.look_again();
+                    }
+                });
+                ui.small("Games from earlier organisations are undone in History; their game folders are put back here.");
                 let shown = if organise.show_all_folder_moves {
                     listed.len()
                 } else {
@@ -1242,6 +1248,12 @@ impl App {
                             }
                             super::organise::Place::CannotCheckNow => {
                                 ui.small("Its drive did not answer: it cannot be checked now.");
+                            }
+                            super::organise::Place::NotChecked => {
+                                ui.small("Not checked: another folder on the same drive did not answer.");
+                            }
+                            super::organise::Place::NoAccess => {
+                                ui.small("EmuWiz may not look at this place (permission).");
                             }
                         }
                         if ui

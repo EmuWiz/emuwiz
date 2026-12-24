@@ -123,3 +123,22 @@ fn a_running_change_keeps_asking_for_a_repaint() {
         "a repaint is asked for soon, not only on input: {delay:?}"
     );
 }
+
+/// Entry points refuse, with a visible reason, while the Organise Library
+/// page is moving or undoing games (Rename Games, Game Details' rename).
+#[test]
+fn renaming_is_refused_with_a_reason_while_organise_undoes_games() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    frame(&context, &mut app, SIZE);
+    assert!(app.organisation_may_change(), "nothing running: allowed");
+    app.folder_check.organise.pretend_undo_running();
+    assert!(!app.organisation_may_change(), "refused while it runs");
+    assert!(
+        app.organisation
+            .busy_notice
+            .as_deref()
+            .is_some_and(|text| text.contains("Organise Library is moving or undoing")),
+        "the reason is shown, not dropped quietly"
+    );
+}

@@ -164,8 +164,16 @@ type Planned = (
     Vec<RootPlan>,
     FolderPreviews,
     Vec<(PathBuf, String)>,
-    std::collections::HashSet<PathBuf>,
+    FolderLooks,
 );
+
+/// What the worker found at the preview's destination folders.
+#[derive(Default)]
+struct FolderLooks {
+    existing: std::collections::HashSet<PathBuf>,
+    /// The drive did not answer, was not looked at, or may not be read.
+    unchecked: std::collections::HashSet<PathBuf>,
+}
 
 enum Message {
     Planned(Result<Planned, String>, bool),
@@ -354,6 +362,9 @@ pub(super) struct State {
     /// Destination folders that already exist, as the preview found them
     /// (Apply checks again): the preview never asks the disk while drawing.
     pub existing_folders: std::collections::HashSet<PathBuf>,
+    /// Destination folders the preview could not check (a drive that did not
+    /// answer): never called "new".
+    pub unchecked_folders: std::collections::HashSet<PathBuf>,
     /// What the running Undo is for: None = the last run, Some(id) = one folder move.
     undo_scope: Option<String>,
     /// The working phase is settling interrupted folder moves.
@@ -513,18 +524,28 @@ impl State {
                 let folder_previews = org::preview_folders(&database, &roots, &folders);
                 // Ask the disk once, here: drawing the preview never does.
                 let mut watch = DriveWatch::new();
-                let mut existing = std::collections::HashSet::new();
+                let mut looks = FolderLooks::default();
                 for plan in &plans {
                     for entry in plan.plan.suggested() {
-                        if let Some(parent) = entry.destination_path.parent()
-                            && !existing.contains(parent)
-                            && matches!(watch.look(parent), Some(Ok(())))
-                        {
-                            existing.insert(parent.to_path_buf());
+                        let Some(parent) = entry.destination_path.parent() else {
+                            continue;
+                        };
+                        if looks.existing.contains(parent) || looks.unchecked.contains(parent) {
+                            continue;
+                        }
+                        match watch.look(parent) {
+                            Look::Answer(Ok(())) => {
+                                looks.existing.insert(parent.to_path_buf());
+                            }
+                            Look::Answer(Err(error))
+                                if error.kind() == std::io::ErrorKind::NotFound => {}
+                            _ => {
+                                looks.unchecked.insert(parent.to_path_buf());
+                            }
                         }
                     }
                 }
-                Ok((plans, folder_previews, excluded, existing))
+                Ok((plans, folder_previews, excluded, looks))
             })();
             let _ = sender.send(Message::Planned(result, then_apply));
         });
@@ -584,6 +605,12 @@ impl State {
         });
     }
 
+    /// "Look again": forget the list so the next frame reads it and every
+    /// place afresh.
+    pub(super) fn look_again(&mut self) {
+        self.forget_listing();
+    }
+
     /// The journal's list is out of date (a run, an Undo or a settle changed
     /// it): drop it and any look still in flight, so the next frame reads it again.
     fn forget_listing(&mut self) {
@@ -618,8 +645,9 @@ impl State {
                 }
                 match result {
                     Ok((plans, folders, _, _)) if then_apply => self.start_apply(plans, folders),
-                    Ok((plans, folders, excluded, existing)) => {
-                        self.existing_folders = existing;
+                    Ok((plans, folders, excluded, looks)) => {
+                        self.existing_folders = looks.existing;
+                        self.unchecked_folders = looks.unchecked;
                         self.pending_folder_moves = Some(pending_folder_moves());
                         let summary = org::summarise(&plans);
                         self.phase = Phase::Preview(plans, folders, summary, excluded);
@@ -884,6 +912,15 @@ fn stat_bounded(path: &Path, wait: std::time::Duration) -> Option<std::io::Resul
     receiver.recv_timeout(wait).ok()
 }
 
+/// What one bounded look found.
+enum Look {
+    Answer(std::io::Result<()>),
+    /// No answer in time: this drive is now silent.
+    TimedOut,
+    /// Not looked at: the drive already did not answer.
+    Skipped,
+}
+
 /// Bounded looks at places, remembering which DRIVE (mount) did not answer:
 /// the places on it are then "cannot check now" without another wait, while
 /// places on a healthy drive are still looked at.
@@ -911,17 +948,20 @@ impl DriveWatch {
             .unwrap_or_else(|| PathBuf::from("/"))
     }
 
-    /// None = cannot be checked now (this drive did not answer).
-    fn look(&mut self, path: &Path) -> Option<std::io::Result<()>> {
+    /// One bounded look. Only a TIMEOUT makes a drive silent; a permission
+    /// error is an answer. A place on a drive that went silent is not looked at.
+    fn look(&mut self, path: &Path) -> Look {
         let mount = self.mount_of(path);
         if self.silent.contains(&mount) {
-            return None;
+            return Look::Skipped;
         }
-        let answer = stat_bounded(path, PLACE_WAIT);
-        if answer.is_none() {
-            self.silent.insert(mount);
+        match stat_bounded(path, PLACE_WAIT) {
+            Some(answer) => Look::Answer(answer),
+            None => {
+                self.silent.insert(mount);
+                Look::TimedOut
+            }
         }
-        answer
     }
 }
 
@@ -974,9 +1014,14 @@ fn list_committed_in(journal: &Path) -> Vec<ListedFolderMove> {
             // hanging drive) is "cannot check now", and so are the other
             // places on that same drive. A healthy drive is still looked at.
             let place = match watch.look(&record.destination) {
-                Some(Ok(())) => Place::Found,
-                Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Place::NotThere,
-                _ => Place::CannotCheckNow,
+                Look::Answer(Ok(())) => Place::Found,
+                Look::Answer(Err(error)) => match error.kind() {
+                    std::io::ErrorKind::NotFound => Place::NotThere,
+                    std::io::ErrorKind::PermissionDenied => Place::NoAccess,
+                    _ => Place::CannotCheckNow,
+                },
+                Look::TimedOut => Place::CannotCheckNow,
+                Look::Skipped => Place::NotChecked,
             };
             ListedFolderMove { record, place }
         })
@@ -1708,11 +1753,11 @@ mod tests {
             PathBuf::from("/mnt/b")
         );
         assert!(
-            watch.look(Path::new("/mnt/a/x")).is_none(),
+            matches!(watch.look(Path::new("/mnt/a/x")), Look::Skipped),
             "silent: not asked"
         );
         assert!(
-            watch.look(Path::new("/mnt/b/none-such")).is_some(),
+            matches!(watch.look(Path::new("/mnt/b/none-such")), Look::Answer(_)),
             "a healthy drive still answers"
         );
     }
