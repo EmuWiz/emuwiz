@@ -511,7 +511,8 @@ fn another_games_save_history_is_never_shown_after_a_switch_a_late_answer_or_a_f
     assert!(
         shown.iter().any(
             |s| s.contains("could not be read: the drive did not answer")
-                && s.contains("connect it and press Try again")
+                && s.contains("Press Try again")
+                && !s.contains("disconnected")
         ),
         "{shown:?}"
     );
@@ -538,6 +539,70 @@ fn another_games_save_history_is_never_shown_after_a_switch_a_late_answer_or_a_f
     history_try_again(&mut app);
     ensure_history(&mut app, 2, vec![target_b], None);
     assert!(app.saves_states.snapshots.history_problem.is_none());
+    assert_eq!(
+        app.saves_states.snapshots.history_for,
+        Some((2, generation))
+    );
+}
+
+/// A read for the game shown before hangs on a drive that does not answer:
+/// the page shown now lists nothing of that game, and after a while says
+/// that it is waiting, instead of "Checking" for ever.
+#[test]
+fn a_hanging_read_of_the_previous_game_is_named_and_lists_nothing() {
+    use super::super::save_snapshots::{
+        HISTORY_PATIENCE, ensure_history, history_received, waiting_for_another_games_read,
+    };
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let dir = tempfile::tempdir().unwrap();
+    app.saves_states.snapshots.root = Some(dir.path().join("snapshots"));
+    app.saves_states.snapshots.root_resolved = true;
+    let generation = app.saves_states.generation;
+    let save_a = dir.path().join("Game A.srm");
+    let save_b = dir.path().join("Game B.srm");
+    // A's read starts and hangs.
+    ensure_history(
+        &mut app,
+        1,
+        vec![target_for(&save_a, StateEmulator::RetroArch)],
+        None,
+    );
+    app.saves_states.snapshots.history_job = Some(21);
+    // B shown: nothing listed, B waits for A's read.
+    ensure_history(
+        &mut app,
+        2,
+        vec![target_for(&save_b, StateEmulator::RetroArch)],
+        None,
+    );
+    assert!(app.saves_states.snapshots.report.is_none());
+    assert!(waiting_for_another_games_read(&app.saves_states.snapshots).is_none());
+    app.saves_states.snapshots.history_started =
+        Some(std::time::Instant::now() - HISTORY_PATIENCE - std::time::Duration::from_secs(1));
+    let shown = render_backups(&context, &mut app);
+    assert!(
+        shown
+            .iter()
+            .any(|s| s.contains("still waiting for the saves of the game shown before")),
+        "{shown:?}"
+    );
+    // A's answer at last: not listed on B's page; B is read next.
+    history_received(
+        &mut app,
+        21,
+        Ok((
+            report_for(&save_a, EmulatorUseStatus::NotDetected),
+            generation,
+        )),
+    );
+    assert!(app.saves_states.snapshots.report.is_none());
+    ensure_history(
+        &mut app,
+        2,
+        vec![target_for(&save_b, StateEmulator::RetroArch)],
+        None,
+    );
     assert_eq!(
         app.saves_states.snapshots.history_for,
         Some((2, generation))

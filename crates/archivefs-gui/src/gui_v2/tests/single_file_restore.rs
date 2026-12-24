@@ -158,6 +158,14 @@ impl World {
         let generation = app.saves_states.generation;
         app.saves_states.snapshots.report = Some(report);
         app.saves_states.snapshots.loaded_for = Some((1, generation));
+        app.saves_states.snapshots.wanted = Some((1, generation));
+        app.saves_states.snapshots.report_for = Some((1, generation));
+        app.saves_states.snapshots.shown = Some(super::super::single_file_restore::ShownGame {
+            root: self.root(),
+            targets: vec![snapshot_target(&self.record, &self.game()).unwrap()],
+            game_content: None,
+            dirs: Some(dirs),
+        });
     }
 }
 
@@ -1592,4 +1600,62 @@ fn an_untied_save_with_backups_kept_before_cheats_is_not_said_to_have_none() {
         !has(&strings, &BACKUPS_START_WHEN_TRACKED[..80]),
         "{strings:?}"
     );
+}
+
+/// The owner's fourth line: before a Restore pressed on a game page, the
+/// worker reads the shown game's backups afresh from the page's own game and
+/// goes on only if exactly this backup is among them. A backup listed for
+/// another game (a stale list) is refused and nothing changes; an unknown
+/// shown game refuses too.
+#[test]
+fn a_restore_goes_ahead_only_for_a_backup_of_the_game_shown() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let app = world.app(&context);
+    let snapshot = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save].entries
+        [0]
+    .snapshot
+    .clone();
+    let before = std::fs::read(&world.save).unwrap();
+    let prepare = || Job::Prepare {
+        snapshot: Box::new(snapshot.clone()),
+        target: Box::new(target.clone()),
+        records: world.dirs().record_root,
+        working_copy: None,
+    };
+    let checked = |shown: Option<sfr::ShownGame>| Job::Checked {
+        shown: shown.map(Box::new),
+        job: Box::new(prepare()),
+    };
+    // The game shown is this save's game: it goes ahead.
+    let this_game = app.saves_states.snapshots.shown.clone().unwrap();
+    let Outcome::Prepared(result) = sfr::run_with(checked(Some(this_game.clone())), &CLOSED) else {
+        panic!("a preview outcome");
+    };
+    assert!(result.is_ok(), "{:?}", result.err());
+    // Another game shown (its own save places, none of them this one): the
+    // backup does not belong to it.
+    let other_save = world.dir.path().join("Another game.srm");
+    std::fs::write(&other_save, b"another game").unwrap();
+    let mut other_record = world.record.clone();
+    other_record.path = other_save;
+    let other_game = sfr::ShownGame {
+        targets: snapshot_target(&other_record, &world.game())
+            .into_iter()
+            .collect(),
+        ..this_game
+    };
+    let Outcome::Prepared(result) = sfr::run_with(checked(Some(other_game)), &CLOSED) else {
+        panic!("a preview outcome");
+    };
+    let why = result.err().expect("refused");
+    assert!(why.contains("does not belong to the game shown"), "{why}");
+    // The game shown unknown: refused.
+    let Outcome::Prepared(result) = sfr::run_with(checked(None), &CLOSED) else {
+        panic!("a preview outcome");
+    };
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&world.save).unwrap(), before);
 }

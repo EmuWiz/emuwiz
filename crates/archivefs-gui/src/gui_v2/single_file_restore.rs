@@ -199,6 +199,114 @@ pub(super) enum Job {
         target: Box<SnapshotTarget>,
         dirs: Dirs,
     },
+    /// A step pressed on a game page: before anything is read or written,
+    /// the worker reads that game's backups afresh from the page's own game
+    /// (`shown`, never from the list the button was in) and goes on only if
+    /// exactly this backup or this restore is among them.
+    Checked {
+        shown: Option<Box<ShownGame>>,
+        job: Box<Job>,
+    },
+}
+
+/// The game a game page showed when Restore or Undo was pressed: its save
+/// places and catalogue content as the page built them (the same input as
+/// its history read), not the listed backups.
+#[derive(Clone, Debug)]
+pub(super) struct ShownGame {
+    pub(super) root: PathBuf,
+    pub(super) targets: Vec<SnapshotTarget>,
+    pub(super) game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
+    /// Where this page's restore receipts and their backups are kept.
+    pub(super) dirs: Option<Dirs>,
+}
+
+/// `job` bound to the game page shown now (see [`Job::Checked`]).
+pub(super) fn for_shown_game(app: &super::App, job: Job) -> Job {
+    Job::Checked {
+        shown: app.saves_states.snapshots.shown.clone().map(Box::new),
+        job: Box::new(job),
+    }
+}
+
+/// Worker: whether `job`'s backup or restore belongs to `shown`, read afresh.
+fn belongs_to_shown_game(
+    shown: Option<&ShownGame>,
+    job: &Job,
+    observer: &dyn QuiescenceProvider,
+) -> Result<(), String> {
+    let Some(shown) = shown else {
+        return Err("The game shown could not be told, so nothing was restored or undone. Open the game again and retry. Nothing was changed.".into());
+    };
+    let report = super::save_snapshots::history_report_in(
+        &shown.root,
+        &shown.targets,
+        shown.game_content.as_ref(),
+        observer,
+        shown
+            .dirs
+            .as_ref()
+            .map(|dirs| (dirs.receipt_root.as_path(), dirs.backup_root.as_path())),
+    );
+    let snapshot_listed = |snapshot: &SaveSnapshot| {
+        report.records.values().any(|record| {
+            record
+                .entries
+                .iter()
+                .any(|entry| entry.snapshot == *snapshot)
+        }) || report
+            .pre_cheat
+            .iter()
+            .any(|(backup, _)| backup == snapshot)
+    };
+    let receipt_listed = |receipt: &SaveRestoreReceipt| {
+        let same = |listed: &SaveRestoreReceipt| listed.transaction_id == receipt.transaction_id;
+        report.records.values().any(|record| {
+            record.undoable.as_deref().is_some_and(same)
+                || record.played_since.as_deref().is_some_and(same)
+                || record
+                    .working_copies
+                    .iter()
+                    .any(|copy| copy.undoable.as_deref().is_some_and(same))
+        }) || report.pre_cheat_undo.values().any(|listed| same(listed))
+    };
+    let listed = match job {
+        Job::Prepare { snapshot, .. } => snapshot_listed(snapshot),
+        Job::Apply { preview, .. } => snapshot_listed(&preview.snapshot),
+        Job::Undo { receipt, .. } | Job::UndoKeepingNewer { receipt, .. } => {
+            receipt_listed(receipt)
+        }
+        Job::Checked { .. } => false,
+    };
+    if listed {
+        Ok(())
+    } else {
+        Err("This backup does not belong to the game shown, so nothing was restored or undone. Nothing was changed.".into())
+    }
+}
+
+/// The refusal for `job` without running it.
+fn refused(job: Job, why: String) -> Outcome {
+    match job {
+        Job::Prepare { .. } | Job::Checked { .. } => Outcome::Prepared(Err(why)),
+        Job::Apply { preview, .. } => Outcome::Applied {
+            target: Box::new(preview.target.clone()),
+            result: Err(why),
+            working_copy_of: preview.working_copy_of.clone(),
+        },
+        Job::Undo { receipt, target } => Outcome::Undone {
+            receipt,
+            target,
+            result: Err(why),
+        },
+        Job::UndoKeepingNewer {
+            receipt, target, ..
+        } => Outcome::UndoneKeepingNewer {
+            receipt,
+            target,
+            result: Err(why),
+        },
+    }
 }
 
 pub(super) enum Outcome {
@@ -239,6 +347,12 @@ pub(super) fn run(job: Job) -> Outcome {
 
 pub(super) fn run_with(job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
     match job {
+        Job::Checked { shown, job } => {
+            match belongs_to_shown_game(shown.as_deref(), &job, observer) {
+                Ok(()) => run_with(*job, observer),
+                Err(why) => refused(*job, why),
+            }
+        }
         Job::Prepare {
             snapshot,
             target,
@@ -706,8 +820,8 @@ pub(super) fn begin_preview_into(
         .unwrap_or_default();
     // A tick given for another restore never carries over.
     app.saves_states.single_file.owner_ack = false;
-    app.start_single_file_restore(
-        "Previewing a save restore",
+    let job = for_shown_game(
+        app,
         Job::Prepare {
             snapshot: Box::new(snapshot),
             target: Box::new(target),
@@ -715,6 +829,7 @@ pub(super) fn begin_preview_into(
             working_copy,
         },
     );
+    app.start_single_file_restore("Previewing a save restore", job);
 }
 
 /// Preview / Done / feedback for the record at `path`.
@@ -844,7 +959,8 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
             if cancel {
                 app.saves_states.single_file.flow = Flow::Idle;
             } else if confirm && let Some(dirs) = app.saves_states.single_file.dirs() {
-                app.start_single_file_restore("Restoring a save", Job::Apply { preview, dirs });
+                let job = for_shown_game(app, Job::Apply { preview, dirs });
+                app.start_single_file_restore("Restoring a save", job);
             }
         }
         Flow::ConfirmNewer { receipt, target } => {
@@ -869,13 +985,17 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
             if cancel {
                 app.saves_states.single_file.flow = Flow::Idle;
             } else if confirm && let Some(dirs) = app.saves_states.single_file.dirs() {
-                app.start_single_file_restore(
-                    "Undoing a save restore and keeping newer progress",
+                let job = for_shown_game(
+                    app,
                     Job::UndoKeepingNewer {
                         receipt,
                         target,
                         dirs,
                     },
+                );
+                app.start_single_file_restore(
+                    "Undoing a save restore and keeping newer progress",
+                    job,
                 );
             }
         }
@@ -900,7 +1020,8 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                 .on_hover_text("Puts back the save you had before this restore, if the file has not changed since.")
                 .clicked()
             {
-                app.start_single_file_restore("Undoing a save restore", Job::Undo { receipt, target });
+                let job = for_shown_game(app, Job::Undo { receipt, target });
+                app.start_single_file_restore("Undoing a save restore", job);
             }
         }
     }

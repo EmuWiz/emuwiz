@@ -166,9 +166,20 @@ pub(super) struct SnapshotPanelState {
     pub(super) report: Option<SnapshotReport>,
     /// (game, inventory generation) of the page shown now.
     pub(super) wanted: Option<(i64, u64)>,
+    /// The game page shown now, as the page built it (for the worker's
+    /// own check before a Restore or Undo; never taken from `report`).
+    pub(super) shown: Option<super::single_file_restore::ShownGame>,
+    /// (game, inventory generation) the listed report was read for: set
+    /// only when a read for the shown game is accepted. Restore and Undo
+    /// go ahead only while it equals `wanted` (a second, independent check
+    /// beside clearing the list).
+    pub(super) report_for: Option<(i64, u64)>,
     /// (game, inventory generation) the running history read is for: a
     /// result for any other is discarded.
     pub(super) history_for: Option<(i64, u64)>,
+    /// When the running history read began (to say, after a while, that a
+    /// drive is not answering).
+    pub(super) history_started: Option<std::time::Instant>,
     /// Why the shown game's history could not be read (a drive away, for
     /// example): said on the page, with Try again; nothing is listed.
     pub(super) history_problem: Option<String>,
@@ -320,6 +331,39 @@ pub(super) fn save_location(
     artifact_type: SaveArtifactType,
 ) -> SaveLocation {
     archivefs_core::save_library::pre_cheat::location_for(record, artifact_type)
+}
+
+/// Worker: one game's whole save history, as its page lists it: the
+/// snapshots of its save places and the backups taken before cheats (the
+/// history read and the check before a Restore or Undo use this same read).
+pub(super) fn history_report(
+    root: &std::path::Path,
+    targets: &[SnapshotTarget],
+    game_content: Option<&archivefs_core::save_library::pre_cheat::CataloguedGame>,
+    observer: &dyn QuiescenceProvider,
+) -> SnapshotReport {
+    let restore_roots = archivefs_core::save_snapshots::default_single_file_restore_roots().ok();
+    let receipt_roots = restore_roots
+        .as_ref()
+        .map(|(backups, receipts)| (receipts.as_path(), backups.as_path()));
+    history_report_in(root, targets, game_content, observer, receipt_roots)
+}
+
+/// [`history_report`] with the restore receipts kept in `receipt_roots`
+/// (receipts, backups).
+pub(super) fn history_report_in(
+    root: &std::path::Path,
+    targets: &[SnapshotTarget],
+    game_content: Option<&archivefs_core::save_library::pre_cheat::CataloguedGame>,
+    observer: &dyn QuiescenceProvider,
+    receipt_roots: Option<(&std::path::Path, &std::path::Path)>,
+) -> SnapshotReport {
+    let mut report = load_history(root, targets, observer, receipt_roots);
+    if let Some(content) = game_content {
+        report.pre_cheat = pre_cheat_backups(root, content, targets);
+        report.pre_cheat_undo = pre_cheat_undo(&report.pre_cheat, receipt_roots);
+    }
+    report
 }
 
 /// Worker: list, verify and compare snapshots and observe emulator closure.
@@ -629,12 +673,16 @@ pub(super) fn backup_target(
 /// "Backups taken before cheats" on a game page: each can be restored to the
 /// place it was kept from, with the unproved-owner warning and confirm.
 pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
+    if let Some(waiting) = waiting_for_another_games_read(&app.saves_states.snapshots) {
+        ui.add_space(theme::SPACE_XS);
+        ui.colored_label(theme::WARNING, waiting);
+    }
     if let Some(problem) = app.saves_states.snapshots.history_problem.clone() {
         ui.add_space(theme::SPACE_XS);
         ui.colored_label(
             theme::WARNING,
             format!(
-                "This game's earlier saves and backups could not be read: {problem}. If its save drive is disconnected, connect it and press Try again. Nothing is listed until they can be read, so nothing of another game can be restored here. Nothing was changed."
+                "This game's earlier saves and backups could not be read: {problem}. Nothing is listed until they can be read, so nothing of another game can be restored here. Press Try again to read them again. Nothing was changed."
             ),
         );
         if ui.button("Try again").clicked() {
@@ -715,16 +763,21 @@ pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
             super::single_file_restore::show_flow(ui, app, path);
         });
     }
-    if let Some((receipt, target)) = undo_chosen {
-        app.start_single_file_restore(
-            "Undoing a save restore",
+    if let Some((receipt, target)) = undo_chosen
+        && list_is_for_shown_game(app)
+    {
+        let job = super::single_file_restore::for_shown_game(
+            app,
             super::single_file_restore::Job::Undo {
                 receipt,
                 target: Box::new(target),
             },
         );
+        app.start_single_file_restore("Undoing a save restore", job);
     }
-    if let Some(snapshot) = chosen {
+    if let Some(snapshot) = chosen
+        && list_is_for_shown_game(app)
+    {
         let target = backup_target(&snapshot);
         super::single_file_restore::begin_preview(app, snapshot, target);
     }
@@ -740,13 +793,28 @@ pub(super) fn ensure_history(
     game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
 ) {
     let key = (game_id, app.saves_states.generation);
-    let panel = &mut app.saves_states.snapshots;
-    // Another game shown: its predecessor's list goes at once, before
-    // anything waits for a read still running.
-    if panel.wanted != Some(key) {
+    // Another game shown: its predecessor's list, and any confirmation
+    // opened on its page, go at once, before anything waits for a read
+    // still running.
+    if app.saves_states.snapshots.wanted != Some(key) {
+        if app.saves_states.single_file.job.is_none() {
+            app.saves_states.single_file.flow = super::single_file_restore::Flow::Idle;
+        }
+        let panel = &mut app.saves_states.snapshots;
         panel.wanted = Some(key);
         panel.report = None;
+        panel.report_for = None;
         panel.history_problem = None;
+    }
+    let dirs = app.saves_states.single_file.dirs();
+    let panel = &mut app.saves_states.snapshots;
+    if let Some(root) = panel.root() {
+        panel.shown = Some(super::single_file_restore::ShownGame {
+            root,
+            targets: targets.clone(),
+            game_content: game_content.clone(),
+            dirs,
+        });
     }
     if panel.history_job.is_some() || panel.create_job.is_some() || panel.loaded_for == Some(key) {
         return;
@@ -756,12 +824,15 @@ pub(super) fn ensure_history(
     };
     panel.loaded_for = Some(key);
     panel.report = None;
+    panel.report_for = None;
     panel.history_problem = None;
     if targets.is_empty() && game_content.is_none() {
         panel.report = Some(SnapshotReport::default());
+        panel.report_for = Some(key);
         return;
     }
     panel.history_for = Some(key);
+    panel.history_started = Some(std::time::Instant::now());
     app.start_snapshot_history(root, targets, game_content);
 }
 
@@ -783,10 +854,12 @@ pub(super) fn history_received(
     match result {
         Ok((report, of_generation)) if current && of_generation == generation => {
             panel.report = Some(report);
+            panel.report_for = for_key;
             panel.history_problem = None;
         }
         Err(why) if current => {
             panel.report = None;
+            panel.report_for = None;
             panel.history_problem = Some(why);
         }
         // For a game no longer shown, or an older inventory: never listed;
@@ -795,12 +868,47 @@ pub(super) fn history_received(
     }
 }
 
+/// How long a history read may take before the page says it is waiting.
+pub(super) const HISTORY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// While the read of the game shown BEFORE still runs (a drive that does
+/// not answer), this game's read waits for it: after a while the page says
+/// so instead of "Checking" for ever. Nothing of that other game is listed.
+pub(super) fn waiting_for_another_games_read(panel: &SnapshotPanelState) -> Option<&'static str> {
+    (panel.history_job.is_some()
+        && panel.history_for != panel.wanted
+        && panel
+            .history_started
+            .is_some_and(|started| started.elapsed() >= HISTORY_PATIENCE))
+    .then_some("EmuWiz is still waiting for the saves of the game shown before: their drive is not answering. This game's saves are read as soon as that ends. Nothing of that game is listed here, and nothing was changed.")
+}
+
 /// Try again after a failed read: nothing listed until it succeeds.
 pub(super) fn history_try_again(app: &mut App) {
     let panel = &mut app.saves_states.snapshots;
     panel.history_problem = None;
     panel.report = None;
+    panel.report_for = None;
     panel.loaded_for = None;
+}
+
+/// Directly before a Restore or Undo from this page: the listed backups
+/// must have been read for the game shown now. Otherwise nothing starts and
+/// the page says so.
+pub(super) fn list_is_for_shown_game(app: &mut App) -> bool {
+    let panel = &mut app.saves_states.snapshots;
+    let ok =
+        panel.report.is_some() && panel.report_for.is_some() && panel.report_for == panel.wanted;
+    if !ok {
+        panel.report = None;
+        panel.report_for = None;
+        panel.loaded_for = None;
+        panel.feedback = Some((
+            false,
+            "That list of backups was not read for the game shown now, so nothing was restored or undone. It is being read again for this game.".into(),
+        ));
+    }
+    ok
 }
 
 /// Starts the drive check of `game_id`'s untied battery saves when it is
@@ -977,24 +1085,28 @@ pub(super) fn show(
                 .on_hover_text("Puts back the save you had before the last EmuWiz restore, if the file has not changed since.")
                 .clicked()
         {
-            app.start_single_file_restore(
-                "Undoing a save restore",
+            let job = super::single_file_restore::for_shown_game(
+                app,
                 super::single_file_restore::Job::Undo {
                     receipt,
                     target: Box::new(target.clone()),
                 },
             );
+            app.start_single_file_restore("Undoing a save restore", job);
         }
         super::single_file_restore::show_flow(ui, app, &target.location.path);
     }
     if let Some(snapshot) = preview
         && blocked.is_none()
+        && list_is_for_shown_game(app)
     {
         super::single_file_restore::begin_preview(app, snapshot, target.clone());
     }
     if let Some(copy) = copies.first() {
         working_copy_section(ui, app, target, copy, copies.len() - 1, restore_busy);
-        if let Some(snapshot) = preview_into_copy {
+        if let Some(snapshot) = preview_into_copy
+            && list_is_for_shown_game(app)
+        {
             super::single_file_restore::begin_preview_into(
                 app,
                 snapshot,
@@ -1296,13 +1408,14 @@ fn working_copy_section(
             app.go(super::Route::Tool(super::routes::ToolPage::SaveEditor));
         }
         if undo && let Some(receipt) = entry.undoable.clone() {
-            app.start_single_file_restore(
-                "Undoing a restore into a working copy",
+            let job = super::single_file_restore::for_shown_game(
+                app,
                 super::single_file_restore::Job::Undo {
                     receipt,
                     target: Box::new(copy_target(target, copy)),
                 },
             );
+            app.start_single_file_restore("Undoing a restore into a working copy", job);
         }
         super::single_file_restore::show_flow(ui, app, &copy.copy);
     });
