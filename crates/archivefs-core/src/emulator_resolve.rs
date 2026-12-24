@@ -278,7 +278,58 @@ pub fn appimage_declared_version(path: &Path) -> Option<String> {
             }
         }
     }
-    None
+    duckstation_binary_version(path, offset, scratch.path(), &root)
+}
+
+/// The tokens a program file holds as text: runs of printable characters.
+fn printable_tokens(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split(|byte| !byte.is_ascii_graphic())
+        .filter(|token| !token.is_empty() && token.len() <= 40)
+}
+
+/// DuckStation's own version string, as the program file holds it twice: the
+/// release number alone (`0.1-13173`) and with the commit it was built from
+/// (`0.1-13173-gada626051`). Both must be there and agree; anything else is
+/// not a version EmuWiz reads (never a guess from a lone number).
+fn duckstation_version_in_bytes(bytes: &[u8]) -> Option<String> {
+    let tokens: std::collections::HashSet<&[u8]> = printable_tokens(bytes).collect();
+    tokens.iter().find_map(|token| {
+        let text = std::str::from_utf8(token).ok()?;
+        let (release, commit) = text.rsplit_once("-g")?;
+        let number = release.strip_prefix("0.1-")?;
+        let release_ok =
+            (3..=7).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit());
+        let commit_ok =
+            (7..=12).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit());
+        (release_ok && commit_ok && tokens.contains(release.as_bytes()))
+            .then(|| release.to_string())
+    })
+}
+
+/// DuckStation's AppImage declares no version in its desktop entry or
+/// metadata, so its version is read from its own program file inside the
+/// image: one file, extracted into `scratch` within the same time limit, never
+/// run. `None` for any other AppImage.
+fn duckstation_binary_version(
+    path: &Path,
+    offset: u64,
+    scratch: &Path,
+    root: &Path,
+) -> Option<String> {
+    const LIMIT: u64 = 128 * 1024 * 1024;
+    if !root.join("org.duckstation.DuckStation.desktop").is_file() {
+        return None;
+    }
+    if !appimage_extract(path, offset, "usr/bin/duckstation-qt", scratch) {
+        return None;
+    }
+    let program = root.join("usr/bin/duckstation-qt");
+    let meta = fs::symlink_metadata(&program).ok()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return None;
+    }
+    duckstation_version_in_bytes(&fs::read(&program).ok()?)
 }
 
 fn flatpak_for<'a>(apps: &'a [FlatpakInstallation], id: &str) -> Option<&'a FlatpakInstallation> {
@@ -1221,6 +1272,28 @@ mod tests {
             Less
         );
         assert_eq!(debian_compare("0.10", "0.9"), Greater);
+    }
+
+    #[test]
+    fn duckstation_version_is_read_only_when_the_release_and_its_commit_string_agree() {
+        let both = b"junk\0v1.2\00.1-13173\0more\00.1-13173-gada626051\0end";
+        assert_eq!(
+            duckstation_version_in_bytes(both).as_deref(),
+            Some("0.1-13173")
+        );
+        // A lone number, or a commit string whose release is not also there,
+        // or a different program's text, is not a version EmuWiz reads.
+        assert_eq!(duckstation_version_in_bytes(b"x\00.1-13173\0y"), None);
+        assert_eq!(
+            duckstation_version_in_bytes(b"x\00.1-13173-gada626051\0y"),
+            None
+        );
+        assert_eq!(
+            duckstation_version_in_bytes(b"0.1-99999\00.1-13173-gada626051\0"),
+            None
+        );
+        assert_eq!(duckstation_version_in_bytes(b"0.14.0\0v2.9.237\0"), None);
+        assert_eq!(duckstation_version_in_bytes(b""), None);
     }
 
     #[test]
