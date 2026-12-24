@@ -455,7 +455,16 @@ impl App {
 
     /// The five figures, each with the page that explains it.
     pub(in crate::gui_v2) fn home_figures(&self) -> Vec<Figure> {
-        let known = |value: Option<usize>| value.map_or_else(|| "…".to_owned(), grouped);
+        let said = |unknown: &'static str| {
+            move |value: Option<usize>| value.map_or_else(|| unknown.to_owned(), grouped)
+        };
+        let looked_up = said("…");
+        // A dash, not dots and never 0, once the library could not be read.
+        let known = said(if self.library_read_failed() {
+            "–"
+        } else {
+            "…"
+        });
         let library = |value: usize| known(self.loaded.then_some(value));
         let systems = self
             .library
@@ -485,7 +494,7 @@ impl App {
             },
             Figure {
                 label: "Emulators",
-                value: known(
+                value: looked_up(
                     self.environment
                         .as_ref()
                         .map(|environment| environment.installed_emulator_count()),
@@ -684,6 +693,10 @@ impl App {
     }
 
     pub(super) fn home_recent(&mut self, ui: &mut egui::Ui) {
+        if self.library_read_failed() {
+            // Said at the top of the page, with what helps.
+            return;
+        }
         if !self.loaded {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -852,6 +865,14 @@ impl App {
     /// Mr Wizzy's line and where its button leads: games with no system yet,
     /// when there are some, else the guidance engine's tip for Home.
     pub(in crate::gui_v2) fn home_wizzy_line(&mut self) -> Option<WizzyLine> {
+        if self.library_read_failed() {
+            return Some(WizzyLine {
+                words: "I couldn't read your library. The top of this page says what helps."
+                    .to_owned(),
+                action: None,
+                pictured: true,
+            });
+        }
         // The library is still being read: claiming "no games" would be wrong.
         if !self.loaded {
             return Some(WizzyLine {

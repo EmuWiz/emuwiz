@@ -8238,6 +8238,33 @@ fn failed_initial_load_shows_no_spinner_and_no_authoritative_zero_games() {
         assert!(has(&strings, "Technical details"), "{route:?}");
         assert!(!has(&strings, "Open upgrade tools"), "{route:?}");
     }
+
+    // Home keeps its page; no part of it still says that it is loading.
+    let context = egui::Context::default();
+    let mut app = failed_load_app(&context, "disk I/O error");
+    app.simple.enabled = true;
+    app.router.current = Route::Home;
+    let home = |app: &mut App| {
+        frame(&context, app, [1672.0, 2600.0]);
+        text(&frame(&context, app, [1672.0, 2600.0]))
+    };
+    let strings = home(&mut app);
+    assert!(has(&strings, "Your game library could not be loaded"));
+    assert!(has(&strings, "Retry"));
+    assert!(has(&strings, "I couldn't read your library."));
+    assert!(!has(&strings, "Loading your game"), "{strings:?}");
+    let values: Vec<_> = app
+        .home_figures()
+        .into_iter()
+        .filter(|figure| figure.label != "Emulators")
+        .map(|figure| figure.value)
+        .collect();
+    assert_eq!(values, ["–"; 4], "a dash: neither loading nor 0");
+    // A new try is loading again.
+    app.load_job = Some(1);
+    let strings = home(&mut app);
+    assert!(has(&strings, "Loading your game list"));
+    assert!(has(&strings, "Loading your games"));
 }
 
 /// An empty library file: Home and the Library pages give the same useful

@@ -160,6 +160,12 @@ impl App {
         self.forget_zip_loose_results();
     }
 
+    /// No game list, and the reading has ended with an error: nothing may
+    /// still say "Loading". A new try counts as loading again.
+    pub(super) fn library_read_failed(&self) -> bool {
+        !self.loaded && self.library_failure.is_some() && self.load_job.is_none()
+    }
+
     pub(super) fn retry_library_load(&mut self) {
         // `load` already refuses to queue a second job while one is running.
         self.load(false);
