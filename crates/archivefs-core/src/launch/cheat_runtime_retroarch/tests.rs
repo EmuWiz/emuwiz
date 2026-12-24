@@ -1614,8 +1614,15 @@ fn settings_that_cannot_be_read_at_the_end_still_wait_while_retroarch_is_open() 
 }
 
 /// Writes a launch's copy the way RetroArch does when it closes: every
-/// setting anew, in another order, one it adds, a folder under home as `~/`.
+/// setting anew, in another order, one it adds with nothing in it, a folder
+/// under home as `~/`. A setting with no value is nothing to save.
 fn write_anew(copy: &Path, video_driver: &str) {
+    write_anew_adding(copy, video_driver, "");
+}
+
+/// [`write_anew`], with the setting RetroArch adds holding `added`: with a
+/// value it is a setting the player's file lacks, which is saved.
+fn write_anew_adding(copy: &Path, video_driver: &str, added: &str) {
     let home = std::env::var("HOME").unwrap();
     let text = fs::read_to_string(copy).unwrap();
     let at_launch = format!("screenshot_directory = \"{home}/shots\"");
@@ -1627,7 +1634,7 @@ fn write_anew(copy: &Path, video_driver: &str) {
         .filter(|line| !line.starts_with('#'))
         .map(str::to_string)
         .collect();
-    lines.push("a_setting_retroarch_adds = \"1\"".into());
+    lines.push(format!("a_setting_retroarch_adds = \"{added}\""));
     lines.sort();
     fs::write(copy, lines.join("\n") + "\n").unwrap();
 }
@@ -1651,6 +1658,16 @@ fn one_changed_setting_among_those_written_anew_still_waits() {
 #[test]
 fn no_changed_setting_ends_the_launch_although_the_players_own_retroarch_is_open() {
     own_retroarch_open_at_the_end_does_not_matter(|_| {});
+}
+
+/// The same rewrite with one more setting that HAS a value, which the
+/// player's file lacks: that is something to save, so with the player's own
+/// RetroArch open it waits (and is saved after it closes, see
+/// `settings_from_play_are_saved_at_the_next_start_once_retroarch_has_closed`
+/// and `a_setting_missing_from_a_short_file_is_added_at_the_end`).
+#[test]
+fn a_setting_retroarch_adds_with_a_value_waits_while_the_players_own_retroarch_is_open() {
+    own_retroarch_open_at_the_end_waits(|copy| write_anew_adding(copy, "vulkan", "1"));
 }
 
 /// The same when RetroArch wrote its settings anew as it closed.
