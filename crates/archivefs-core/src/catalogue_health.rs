@@ -17,12 +17,12 @@ pub use nested_area::StableAreaIdentity;
 pub(crate) use nested_area::is_supported_area_filesystem;
 pub(crate) use nested_area::unescape_mount_field;
 pub(crate) use nested_area::{LiveArea, NestedBoundaryRecord, open_area, stable_identity};
-#[cfg(test)]
-pub(crate) use path_probe::test_mounts;
 pub(crate) use path_probe::{
     BoundRoot, LINKED_ROOT_BUDGET, NestedState, directory_filesystem_type, directory_mount,
     filesystem, mount_ids_are_unique,
 };
+#[cfg(test)]
+pub(crate) use path_probe::{TEST_FILESYSTEM_ID, test_mounts};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -42,12 +42,51 @@ pub struct SourceRootBinding {
     pub filesystem_type: i64,
     pub filesystem_id: Vec<u8>,
 }
+/// What became of the saved checks of a folder's games when the folder was
+/// confirmed on a drive with another device number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedChecks {
+    /// None named the old number, or it is the same number.
+    None,
+    /// So many games keep theirs through this confirmation (not those an
+    /// interrupted one had done): it is proven to be the same drive.
+    Kept(usize),
+    /// The same, but some records could not be read and stay as they are.
+    KeptReadable { games: usize, unreadable: usize },
+    /// Nothing proves that it is the same drive.
+    DriveNotProven,
+    /// No space for the safety copy.
+    NoSpace,
+    /// The safety copy could not be made.
+    NotCopied,
+    /// The copy of an interrupted change cannot be read. It is left as it is.
+    DamagedCopy(PathBuf),
+}
+
+/// The filesystem id Linux gives a filesystem without an identity of its own
+/// (FAT, exFAT, older XFS): the kernel's encoding of the device number.
+pub(crate) fn device_number_as_filesystem_id(device: u64) -> u64 {
+    let major = ((device >> 8) & 0xfff) | ((device >> 32) & !0xfff);
+    let minor = (device & 0xff) | ((device >> 12) & !0xff);
+    (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
+}
+
+/// Whether the filesystem id `id`, seen on `device`, is the filesystem's own.
+/// None at all, or only the device number again, tells no drive from another.
+pub(crate) fn own_filesystem_id(device: u64, id: &[u8]) -> bool {
+    let number = device_number_as_filesystem_id(device);
+    // Two 32-bit halves, the low one first.
+    let halves = [number as u32, (number >> 32) as u32].map(u32::to_ne_bytes);
+    id.iter().any(|byte| *byte != 0) && id != halves.concat()
+}
+
 impl SourceRootBinding {
     /// The same filesystem and folder. A disk's device number may change with a
     /// restart; its own identity does not.
-    pub(crate) fn same_storage(&self, other: &Self) -> bool {
+    pub fn same_storage(&self, other: &Self) -> bool {
         self == other
-            || (self.filesystem_id.iter().any(|byte| *byte != 0)
+            || (own_filesystem_id(self.device, &self.filesystem_id)
+                && own_filesystem_id(other.device, &other.filesystem_id)
                 && (self.inode, self.filesystem_type, &self.filesystem_id)
                     == (other.inode, other.filesystem_type, &other.filesystem_id))
     }
@@ -217,6 +256,11 @@ impl SourceRebindReview {
 
 /// Prefix of every refusal caused by a source that changed after review.
 pub const REBIND_REVIEW_AGAIN: &str = "the source changed since it was reviewed; review it again";
+
+/// Ends an error of a confirmation that had already carried saved checks over
+/// to the drive's new number; the number of games follows.
+pub const CHECKS_CARRIED_OVER: &str =
+    "Games whose saved checks were already carried over to the drive's new number: ";
 
 /// A nested mount root exactly as the scan walker saw it. Recording it as the
 /// accepted boundary requires the same mount to still be there.

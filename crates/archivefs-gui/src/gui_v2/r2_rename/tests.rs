@@ -274,6 +274,17 @@ fn a_recovery_folder_refusal_never_claims_nothing_changed() {
 }
 
 #[test]
+fn a_folder_no_longer_recognised_says_what_to_do() {
+    let text = super::copy::explain_refusal(
+        "R2 refused: fixture root rebound",
+        Some(std::path::Path::new("/games/nes")),
+    );
+    assert!(text.contains("connect the right one"), "{text}");
+    assert!(text.contains("do not delete"), "{text}");
+    assert!(!text.contains("Nothing was changed"), "{text}");
+}
+
+#[test]
 fn an_unknown_refusal_is_shown_unchanged() {
     assert_eq!(super::copy::explain_refusal("odd", None), "odd");
 }

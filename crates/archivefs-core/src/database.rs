@@ -108,6 +108,10 @@ pub use discovery_import::{
     DiscoveryImportUndoPreview, DiscoveryImportUndoResult,
 };
 mod catalogue_health;
+mod checks_follow_drive;
+#[cfg(test)]
+#[path = "database/checks_follow_drive_tests.rs"]
+mod checks_follow_drive_tests;
 mod nested_scan;
 pub use installed_games::{
     INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
@@ -9190,6 +9194,22 @@ impl Database {
 
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| db_error("failed to read archives", error))
+    }
+
+    /// [`Self::load_archives`] without the saved identity reports, which are
+    /// most of what a large library holds: for a question about places.
+    pub(crate) fn load_archives_without_reports(&self) -> Result<Vec<PersistedArchive>> {
+        let select = ARCHIVE_SELECT.replace("a.identity_report_json", "NULL");
+        let mut stmt = self
+            .connection
+            .prepare(&format!(
+                "{select} WHERE a.archive_kind <> '{}' ORDER BY a.id",
+                installed_games::INSTALLED_GAME_ARCHIVE_KIND
+            ))
+            .map_err(|error| db_error("failed to prepare the list of places", error))?;
+        stmt.query_map([], persisted_archive_from_row)
+            .and_then(Iterator::collect)
+            .map_err(|error| db_error("failed to read the list of places", error))
     }
 
     /// One archive, exactly as [`Self::load_archives`] would return it, or

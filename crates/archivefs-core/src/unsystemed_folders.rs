@@ -117,7 +117,7 @@ fn old_records(
     if games.iter().all(|game| game.source_configured) {
         return Ok(HashSet::new());
     }
-    let archives = database.load_archives()?;
+    let archives = database.load_archives_without_reports()?;
     crate::dat::reaudit::old_location_rows(database, beside, &archives)
         .map_err(crate::ArchiveFsError::Database)
 }
