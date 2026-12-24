@@ -3182,10 +3182,13 @@ impl App {
                 .collect(),
             systems: self.browse_play.systems_measured,
         };
+        let Some(target) = super::start_page::file() else {
+            return;
+        };
         let _ = std::thread::Builder::new()
             .name("start-page".into())
             .spawn(move || {
-                if let Err(error) = super::start_page::write(&remembered) {
+                if let Err(error) = super::start_page::write_to(&target, &remembered) {
                     log::debug!("gui_v2 library: the start page was not remembered: {error}");
                 }
             });

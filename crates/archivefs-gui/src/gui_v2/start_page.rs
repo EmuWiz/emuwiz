@@ -101,7 +101,14 @@ pub(super) fn view_of(filter: &Filter, one_per_game: bool, scoped: bool) -> Opti
         })
 }
 
+/// Where the remembered page is kept. A test's own data folder when it has
+/// one, as the library database is: tests run side by side in one process,
+/// and one shared file would be replaced by another test's page.
 pub(super) fn file() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(scope) = archivefs_core::test_environment::current_test_data_scope() {
+        return Some(scope.data_dir().join(FILE));
+    }
     archivefs_core::app_dirs::data_path(FILE).ok()
 }
 
@@ -178,8 +185,13 @@ pub(super) fn read() -> Option<Remembered> {
 
 /// Writes `remembered` whole: a temporary file beside it, then a rename.
 pub(super) fn write(remembered: &Remembered) -> Result<(), String> {
+    write_to(&file().ok_or("no data folder is known")?, remembered)
+}
+
+/// [`write`] to `target`, found by the caller: a writer thread of its own
+/// would not know a test's data folder.
+pub(super) fn write_to(target: &Path, remembered: &Remembered) -> Result<(), String> {
     use std::io::Write;
-    let target = file().ok_or("no data folder is known")?;
     let folder = target.parent().ok_or("no data folder is known")?;
     let bytes = serde_json::to_vec(remembered).map_err(|error| error.to_string())?;
     let mut temporary =
@@ -189,7 +201,7 @@ pub(super) fn write(remembered: &Remembered) -> Result<(), String> {
         .and_then(|()| temporary.as_file().sync_all())
         .map_err(|error| error.to_string())?;
     temporary
-        .persist(&target)
+        .persist(target)
         .map_err(|error| error.error.to_string())?;
     Ok(())
 }

@@ -187,6 +187,38 @@ fn cards_for_another_view_or_an_older_start_are_never_shown() {
 }
 
 #[test]
+fn another_test_writing_its_page_meanwhile_never_replaces_this_tests_page() {
+    let _scope = archivefs_core::test_environment::isolate_test_data();
+    let temp = dat_fixture(&names(3));
+    let whole = load_library(&temp.db).unwrap();
+    remember(
+        &temp.db,
+        whole.games.iter().map(|g| g.archive.id).collect(),
+        whole.games.len(),
+    );
+    assert!(start_page::for_start(&temp.db).is_some(), "its own page");
+    // Another test, side by side in this process, remembers its own library
+    // between this test's steps.
+    std::thread::spawn(|| {
+        let _other = archivefs_core::test_environment::isolate_test_data();
+        let other = dat_fixture(&names(2));
+        let theirs = load_library(&other.db).unwrap();
+        remember(
+            &other.db,
+            theirs.games.iter().map(|g| g.archive.id).collect(),
+            theirs.games.len(),
+        );
+        assert!(start_page::for_start(&other.db).is_some());
+    })
+    .join()
+    .unwrap();
+    assert!(
+        start_page::for_start(&temp.db).is_some(),
+        "this test's page is still there"
+    );
+}
+
+#[test]
 fn a_half_written_or_unreadable_file_is_ignored_without_a_word() {
     let _scope = archivefs_core::test_environment::isolate_test_data();
     let temp = dat_fixture(&names(3));
