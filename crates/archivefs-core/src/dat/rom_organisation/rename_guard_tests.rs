@@ -1959,6 +1959,8 @@ fn an_undo_that_starts_during_a_run_holds_the_games_still_to_come() {
     );
 }
 
+/// Only bulk_rename_stop_finishes_a_renamed_games_saves_with_and_without_windows
+/// uses it (one test, so no other test races on it).
 static STOP: AtomicBool = AtomicBool::new(false);
 
 fn stop_at_b(source: &Path) {
@@ -2064,12 +2066,10 @@ fn stop_after_a_renamed_game_with_a_save(windows: bool) {
     assert!(!folder.join("B (USA).srm").exists(), "{why}");
 }
 
+/// Both cases in ONE test, one after the other: they share the static
+/// STOP, which two tests running side by side would race on.
 #[test]
-fn bulk_rename_stop_with_the_saves_already_in_the_window_finishes_them() {
+fn bulk_rename_stop_finishes_a_renamed_games_saves_with_and_without_windows() {
     stop_after_a_renamed_game_with_a_save(true);
-}
-
-#[test]
-fn bulk_rename_stop_before_any_window_finishes_the_moved_games_saves() {
     stop_after_a_renamed_game_with_a_save(false);
 }
