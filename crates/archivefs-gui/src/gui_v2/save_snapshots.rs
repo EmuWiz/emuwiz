@@ -543,6 +543,8 @@ pub(super) fn load_history(
         warnings: listing.warnings,
         pre_cheat: Vec::new(),
         pre_cheat_undo: BTreeMap::new(),
+        unreadable: None,
+        unreadable_saves: BTreeMap::new(),
     }
 }
 
