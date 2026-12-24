@@ -943,16 +943,16 @@ pub(crate) fn explain_candidates(
         // emulator's own helper blocker (FS-UAE's WHDLoad start-up set): the
         // helper cannot be set up for a program that is not there, and saying
         // both confuses. Any other check's blocker is left as it is.
-        if !explained && entry.problem == Some(ChosenCopyProblem::Gone) {
-            if let Some(helper) = candidate
+        if !explained
+            && entry.problem == Some(ChosenCopyProblem::Gone)
+            && let Some(helper) = candidate
                 .blockers
                 .iter_mut()
                 .find(|blocker| blocker.kind == LaunchBlockerKind::WhdloadHelperMissing)
-            {
-                helper.kind = LaunchBlockerKind::ProfileIneligible;
-                helper.detail.clone_from(&entry.sentence);
-                used = Some(entry.sentence.clone());
-            }
+        {
+            helper.kind = LaunchBlockerKind::ProfileIneligible;
+            helper.detail.clone_from(&entry.sentence);
+            used = Some(entry.sentence.clone());
         }
     }
     used
