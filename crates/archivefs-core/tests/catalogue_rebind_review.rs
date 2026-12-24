@@ -471,7 +471,7 @@ fn a_review_cannot_be_replayed_and_a_matching_source_needs_no_review() {
 #[test]
 fn a_confirmed_review_survives_only_writes_that_change_nothing_shown() {
     let confirm = |f: &Fixture, review: &_| {
-        archivefs_core::rebind_source_after_review_at(f.db.path(), review)
+        archivefs_core::rebind_source_after_review_at(f.db.path(), review).map(|_| ())
     };
     let prepared = || {
         let mut f = Fixture::new(&["games", "other"]);

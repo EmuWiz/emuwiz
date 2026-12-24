@@ -66,7 +66,9 @@ pub(super) fn published(entry: &TransactionEntry) -> Result<bool, String> {
         Ok(true)
     } else {
         Err(
-            "replacement source, preserved original or target changed; manual review required"
+            "replacement source, preserved original or target changed, or their drive has another \
+             number now; manual review required. EmuWiz moves and removes nothing here: look at \
+             both files before you use or delete either"
                 .into(),
         )
     }
