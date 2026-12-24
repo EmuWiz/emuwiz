@@ -5,16 +5,20 @@
 //! thread and given up after a while; the mount it was on is then not asked
 //! again by the same gate. Nothing is opened for reading, written or changed.
 use crate::repair::duplicate_storage::{StorageClass, StorageMap};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// One look that takes longer is given up.
 const WAIT: Duration = Duration::from_secs(3);
-/// All looks at one mount together.
-const BUDGET: Duration = Duration::from_secs(60);
+/// All looks at one mount together, for [`PathGate::with_budget`] and
+/// [`PathGate::with`] callers that name one; [`PathGate::new`] has no total:
+/// a slow share that keeps answering is never called silent.
+const NO_TOTAL: Duration = Duration::MAX;
 /// A look this slow is logged.
 const SLOW: Duration = Duration::from_millis(500);
 
@@ -40,10 +44,140 @@ type Look = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 struct State {
-    worker: Option<Sender<Look>>,
+    /// One look thread per mount: a mount that does not answer holds only its
+    /// own thread, never the looks at another mount.
+    workers: HashMap<PathBuf, Sender<Look>>,
     spent: HashMap<PathBuf, Duration>,
-    /// By folder: its mount, or none for a local disk. The mount table is long.
+    /// By folder: its mount, or none when it is asked directly. The mount
+    /// table is long.
     folders: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+thread_local! {
+    /// Set on a gate's look threads: a look asked from inside a look runs
+    /// directly, so it never waits on itself.
+    static IN_LOOK: Cell<bool> = const { Cell::new(false) };
+    /// The gate of the reading check running on this thread ([`with_gate`]).
+    static SCOPED: RefCell<Option<Arc<PathGate>>> = const { RefCell::new(None) };
+}
+
+/// What storage said about one place. The four ways of not being there are
+/// kept apart: only `Missing` means it is not there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Storage {
+    Present,
+    /// The storage answered: nothing is there.
+    Missing,
+    /// The storage is gone (a share or FUSE mount whose connection ended).
+    Disconnected,
+    /// The storage answered: this account may not look.
+    NoPermission,
+    /// The storage did not answer in time.
+    NotAnswering,
+}
+
+impl Storage {
+    /// What an error from a look says. Anything that is not a clear answer
+    /// from the storage counts as not answering, never as missing.
+    pub fn from_error(error: &std::io::Error) -> Self {
+        match error.raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTDIR) => Self::Missing,
+            Some(libc::EACCES | libc::EPERM) => Self::NoPermission,
+            Some(libc::ENOTCONN | libc::ESTALE | libc::ENODEV | libc::EHOSTDOWN | libc::ENXIO) => {
+                Self::Disconnected
+            }
+            _ => match error.kind() {
+                std::io::ErrorKind::NotFound => Self::Missing,
+                std::io::ErrorKind::PermissionDenied => Self::NoPermission,
+                _ => Self::NotAnswering,
+            },
+        }
+    }
+
+    /// Whether what was known about the place stays as it was (its saves kept,
+    /// marked, their actions off): the storage is not there to say otherwise.
+    pub fn keeps_last_known(self) -> bool {
+        matches!(self, Self::Disconnected | Self::NotAnswering)
+    }
+}
+
+/// The answer of a look made through the scoped gate ([`look`]). Not
+/// answering is its own value at every place that asks, never "not there".
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Looked<T> {
+    Answered(T),
+    NotAnswering,
+}
+
+impl<T> Looked<T> {
+    pub fn answered(self) -> Option<T> {
+        match self {
+            Self::Answered(answer) => Some(answer),
+            Self::NotAnswering => None,
+        }
+    }
+}
+
+/// Runs `check` with `gate` as this thread's gate: every [`look`] in it goes
+/// through `gate`. For reading checks only; writes (restore, backup, delete,
+/// adopt) make their own fresh look just before writing. A thread started
+/// inside must take the gate along ([`current_gate`], then `with_gate`).
+pub fn with_gate<R>(gate: &Arc<PathGate>, check: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<PathGate>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            SCOPED.with(|scoped| *scoped.borrow_mut() = before);
+        }
+    }
+    let before = SCOPED.with(|scoped| scoped.borrow_mut().replace(Arc::clone(gate)));
+    let _restore = Restore(before);
+    check()
+}
+
+/// This thread's gate, if a reading check is running on it.
+pub fn current_gate() -> Option<Arc<PathGate>> {
+    SCOPED.with(|scoped| scoped.borrow().clone())
+}
+
+/// `op` (a look at `path`) through this thread's gate; outside a check it
+/// runs directly, as before.
+pub fn look<T: Send + 'static>(path: &Path, op: impl FnOnce() -> T + Send + 'static) -> Looked<T> {
+    match current_gate() {
+        None => Looked::Answered(op()),
+        Some(gate) => gate
+            .ask(path, op)
+            .map_or(Looked::NotAnswering, Looked::Answered),
+    }
+}
+
+/// The storage state of `path` (one look, links not followed), through this
+/// thread's gate when a check is running.
+pub fn storage_of(path: &Path) -> Storage {
+    let asked = path.to_path_buf();
+    match look(path, move || std::fs::symlink_metadata(&asked).map(|_| ())) {
+        Looked::NotAnswering => Storage::NotAnswering,
+        Looked::Answered(Ok(())) => Storage::Present,
+        Looked::Answered(Err(error)) => Storage::from_error(&error),
+    }
+}
+
+/// Handed to a long look ([`PathGate::ask_while_progressing`]): each call
+/// says it is still getting on, so a large file on a slow but healthy share
+/// is read to the end, while one that stops is given up.
+#[derive(Clone)]
+pub struct Progress(Arc<AtomicU64>, Instant);
+
+impl Progress {
+    pub fn tick(&self) {
+        let now = u64::try_from(self.1.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.0.store(now, Ordering::Relaxed);
+    }
+    fn quiet_for(&self) -> Duration {
+        let last = Duration::from_millis(self.0.load(Ordering::Relaxed));
+        self.1.elapsed().saturating_sub(last)
+    }
 }
 
 pub struct PathGate {
@@ -51,13 +185,23 @@ pub struct PathGate {
     storage: StorageMap,
     wait: Duration,
     budget: Duration,
+    /// Local disks are bounded too, except the one named here (EmuWiz's own
+    /// data); without it local disks are asked directly.
+    bound_local: Option<Option<PathBuf>>,
     state: Mutex<State>,
 }
 
 impl PathGate {
-    /// For one library load: the mount table as it is now.
+    /// For one check: the mount table as it is now. Every mount is bounded
+    /// (local drives too: a dying one hangs like a share) except the one
+    /// EmuWiz's own data is on, and there is no total per mount.
     pub fn new() -> Self {
-        Self::with(StorageMap::load(), WAIT, BUDGET)
+        let mut gate = Self::with(StorageMap::load(), WAIT, NO_TOTAL);
+        let own = crate::app_dirs::data_dir()
+            .ok()
+            .and_then(|data| gate.storage.mount_point_of(&data).map(Path::to_path_buf));
+        gate.bound_local = Some(own);
+        gate
     }
 
     /// With this much time for all looks at one mount.
@@ -71,8 +215,17 @@ impl PathGate {
             storage,
             wait,
             budget,
+            bound_local: None,
             state: Mutex::default(),
         }
+    }
+
+    /// Local disks bounded too, except the mount `own` is on (tests and
+    /// callers that build their own table).
+    pub fn bounding_local_except(mut self, own: Option<&Path>) -> Self {
+        let own = own.and_then(|own| self.storage.mount_point_of(own).map(Path::to_path_buf));
+        self.bound_local = Some(own);
+        self
     }
 
     /// The answer of `look`, or `None` when the storage under `path` did not
@@ -82,80 +235,135 @@ impl PathGate {
         path: &Path,
         look: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
-        let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
-        let Some(mount) = self.remote_mount(&mut state, path) else {
-            drop(state);
-            // A local disk is asked directly; a slow one is named (by its
-            // top folders only, never a file name).
-            let started = Instant::now();
-            let answer = look();
-            if started.elapsed() >= SLOW {
-                log::debug!(
-                    "path gate: a look on local storage under {} took {} ms",
-                    top_folders(path),
-                    started.elapsed().as_millis()
-                );
-            }
-            return Some(answer);
-        };
-        let spent = state.spent.get(&mount).copied().unwrap_or_default();
-        if spent >= self.budget || stuck(|mounts| mounts.contains(&mount)) {
-            return None;
+        self.run(path, None, look)
+    }
+
+    /// Like [`Self::ask`] for a long look (walking, hashing): given up only
+    /// when it has made no progress ([`Progress::tick`]) for the gate's wait,
+    /// never because the whole look takes long.
+    pub fn ask_while_progressing<T: Send + 'static>(
+        &self,
+        path: &Path,
+        look: impl FnOnce(&Progress) -> T + Send + 'static,
+    ) -> Option<T> {
+        let progress = Progress(Arc::new(AtomicU64::new(0)), Instant::now());
+        let handed = progress.clone();
+        self.run(path, Some(progress), move || look(&handed))
+    }
+
+    fn run<T: Send + 'static>(
+        &self,
+        path: &Path,
+        progress: Option<Progress>,
+        look: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        if IN_LOOK.get() {
+            return Some(look());
         }
-        let worker = match &state.worker {
-            Some(worker) => worker.clone(),
-            None => {
-                let (worker, looks) = channel::<Look>();
-                std::thread::Builder::new()
-                    .name("path-look".into())
-                    .spawn(move || looks.into_iter().for_each(|look| look()))
-                    .ok()?;
-                state.worker = Some(worker.clone());
-                worker
+        let (mount, worker, wait) = {
+            let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
+            let Some(mount) = self.bounded_mount(&mut state, path) else {
+                drop(state);
+                // Asked directly; a slow one is named (by its top folders
+                // only, never a file name).
+                let started = Instant::now();
+                let answer = look();
+                if started.elapsed() >= SLOW {
+                    log::debug!(
+                        "path gate: a direct look under {} took {} ms",
+                        top_folders(path),
+                        started.elapsed().as_millis()
+                    );
+                }
+                return Some(answer);
+            };
+            let spent = state.spent.get(&mount).copied().unwrap_or_default();
+            if spent >= self.budget || stuck(|mounts| mounts.contains(&mount)) {
+                return None;
             }
+            let worker = match state.workers.get(&mount) {
+                Some(worker) => worker.clone(),
+                None => {
+                    let (worker, looks) = channel::<Look>();
+                    std::thread::Builder::new()
+                        .name("path-look".into())
+                        .spawn(move || {
+                            IN_LOOK.set(true);
+                            looks.into_iter().for_each(|look| look());
+                        })
+                        .ok()?;
+                    state.workers.insert(mount.clone(), worker.clone());
+                    worker
+                }
+            };
+            (
+                mount,
+                worker,
+                self.wait.min(self.budget.saturating_sub(spent)),
+            )
         };
+        // The state is not held while waiting: looks at other mounts go on.
         let (answer, answers) = channel();
         let started = Instant::now();
-        worker
+        if worker
             .send(Box::new(move || drop(answer.send(look()))))
-            .ok()?;
-        let found = answers.recv_timeout(self.wait.min(self.budget - spent));
-        *state.spent.entry(mount.clone()).or_default() += started.elapsed();
-        if found.is_err() || started.elapsed() >= SLOW {
+            .is_err()
+        {
+            let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
+            state.workers.remove(&mount);
+            return None;
+        }
+        let found = match progress {
+            None => answers.recv_timeout(wait).ok(),
+            Some(progress) => loop {
+                match answers.recv_timeout(Duration::from_millis(50).min(wait)) {
+                    Ok(answer) => break Some(answer),
+                    Err(RecvTimeoutError::Disconnected) => break None,
+                    Err(RecvTimeoutError::Timeout) if progress.quiet_for() >= wait => break None,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            },
+        };
+        let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
+        let spent = state.spent.entry(mount.clone()).or_default();
+        *spent = spent.saturating_add(started.elapsed());
+        if found.is_none() || started.elapsed() >= SLOW {
             log::debug!(
                 "path gate: a look on {} took {} ms{}",
                 mount.display(),
                 started.elapsed().as_millis(),
-                if found.is_err() {
+                if found.is_none() {
                     " and did not answer; mount set aside"
                 } else {
                     ""
                 }
             );
         }
-        if found.is_err() {
+        if found.is_none() {
             state.spent.insert(mount.clone(), self.budget);
-            // The thread may never come back: the next look gets another. This
-            // one clears its mark when its look does return.
-            state.worker = None;
+            // Its thread may never come back: the next look at this mount gets
+            // another, once this one has returned and cleared its mark.
+            state.workers.remove(&mount);
             stuck(|mounts| mounts.insert(mount.clone()));
             let _ = worker.send(Box::new(move || {
                 stuck(|mounts| mounts.remove(&mount));
             }));
         }
-        found.ok()
+        found
     }
-}
 
-impl PathGate {
-    /// The mount `path` is on, unless that is a local disk. A path that is
-    /// itself a mount is asked for by itself, not through its folder.
-    fn remote_mount(&self, state: &mut State, path: &Path) -> Option<PathBuf> {
+    /// The mount `path` is on when looks there are bounded: any mount that is
+    /// not a local disk, and local disks too when bounded (except EmuWiz's
+    /// own). A path that is itself a mount is asked for by itself.
+    fn bounded_mount(&self, state: &mut State, path: &Path) -> Option<PathBuf> {
         let find = || {
-            (self.storage.class_of(path) != StorageClass::Local).then(|| {
-                let mount = self.storage.mount_point_of(path);
-                mount.unwrap_or(Path::new("/")).to_path_buf()
-            })
+            let mount = self.storage.mount_point_of(path).unwrap_or(Path::new("/"));
+            let bounded = match (&self.bound_local, self.storage.class_of(path)) {
+                (_, class) if class != StorageClass::Local => true,
+                (Some(own), _) => own.as_deref() != Some(mount),
+                (None, _) => false,
+            };
+            bounded.then(|| mount.to_path_buf())
         };
         let Some(folder) = path.parent() else {
             return find();
@@ -230,5 +438,180 @@ mod tests {
         let slow = || std::thread::sleep(Duration::from_millis(25));
         let answered = (0..20).filter(|_| gate.ask(file, slow).is_some()).count();
         assert!((1..=3).contains(&answered), "{answered}");
+    }
+
+    fn two_shares(wait_ms: u64) -> PathGate {
+        let table = "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /net-quiet-a rw - nfs4 a:/x rw\n3 1 0:51 / /net-busy-b rw - nfs4 b:/x rw\n";
+        PathGate::with(
+            StorageMap::from_mountinfo(table),
+            Duration::from_millis(wait_ms),
+            NO_TOTAL,
+        )
+    }
+
+    /// Owner 2026-12-24: one drive that does not answer must not delay the
+    /// others. Its look waits on its own thread; the state is not held while
+    /// waiting, so a look at another share answers at once meanwhile.
+    #[test]
+    fn a_silent_share_does_not_delay_looks_at_another() {
+        let gate = Arc::new(two_shares(400));
+        let (release, held) = channel::<()>();
+        let quiet = Arc::clone(&gate);
+        let waiting = std::thread::spawn(move || {
+            quiet.ask(Path::new("/net-quiet-a/saves"), move || held.recv().is_ok())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        assert_eq!(gate.ask(Path::new("/net-busy-b/saves"), || 7), Some(7));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(waiting.join().unwrap(), None);
+        // The share may already be set aside by another test: then the
+        // look never ran and nothing waits for this.
+        let _ = release.send(());
+    }
+
+    /// A slow but healthy share is not called silent: a long look that keeps
+    /// making progress is waited for; one that stops is given up.
+    #[test]
+    fn a_long_look_is_given_up_only_when_it_stops_making_progress() {
+        let gate = two_shares(150);
+        let path = Path::new("/net-busy-b/big.srm");
+        let read = gate.ask_while_progressing(path, |progress| {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(60));
+                progress.tick();
+            }
+            "all"
+        });
+        assert_eq!(
+            read,
+            Some("all"),
+            "600 ms of steady progress is read to the end"
+        );
+        let other = two_shares(150);
+        let stalled = other.ask_while_progressing(Path::new("/net-quiet-a/big.srm"), |progress| {
+            progress.tick();
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        assert_eq!(stalled, None);
+    }
+
+    /// A look asked from inside a look runs directly: it never waits on the
+    /// thread it is running on.
+    #[test]
+    fn a_look_inside_a_look_does_not_wait_on_itself() {
+        let gate = Arc::new(two_shares(300));
+        let inner = Arc::clone(&gate);
+        let answer = gate.ask(Path::new("/net-busy-b/a"), move || {
+            inner.ask(Path::new("/net-busy-b/b"), || 5)
+        });
+        assert_eq!(answer, Some(Some(5)));
+    }
+
+    /// Local drives are bounded too (a dying one hangs like a share), except
+    /// the one EmuWiz's own data is on.
+    #[test]
+    fn local_drives_are_bounded_except_emuwiz_own() {
+        let table = "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 8:17 / /disk-two rw - ext4 /dev/b rw\n";
+        let gate = PathGate::with(
+            StorageMap::from_mountinfo(table),
+            Duration::from_millis(100),
+            NO_TOTAL,
+        )
+        .bounding_local_except(Some(Path::new("/home/me/.local/share/emuwiz")));
+        let here = std::thread::current().id();
+        assert_eq!(
+            gate.ask(Path::new("/home/me/x"), || std::thread::current().id()),
+            Some(here),
+            "EmuWiz's own drive is asked directly"
+        );
+        assert_ne!(
+            gate.ask(Path::new("/disk-two/saves"), || std::thread::current().id()),
+            Some(here),
+            "another local drive is asked on its own thread"
+        );
+        assert_eq!(
+            gate.ask(Path::new("/disk-two/hangs"), || std::thread::sleep(
+                Duration::from_secs(1)
+            )),
+            None
+        );
+    }
+
+    /// The scope: looks go through the check's gate inside it, directly
+    /// outside, and the gate before is back afterwards.
+    #[test]
+    fn the_scoped_gate_holds_for_the_check_only() {
+        assert!(current_gate().is_none());
+        let here = std::thread::current().id();
+        assert_eq!(
+            look(Path::new("/net-busy-b/a"), move || std::thread::current()
+                .id()),
+            Looked::Answered(here),
+            "no check running: asked directly"
+        );
+        let gate = Arc::new(two_shares(100));
+        with_gate(&gate, || {
+            assert!(current_gate().is_some());
+            assert_ne!(
+                look(Path::new("/net-busy-b/a"), || std::thread::current().id()),
+                Looked::Answered(here)
+            );
+            assert_eq!(
+                look(Path::new("/net-quiet-a/a"), || std::thread::sleep(
+                    Duration::from_secs(1)
+                )),
+                Looked::NotAnswering
+            );
+            assert_eq!(
+                storage_of(Path::new("/net-quiet-a/a")),
+                Storage::NotAnswering
+            );
+        });
+        assert!(current_gate().is_none());
+    }
+
+    /// Missing, disconnected, no permission and not answering stay apart.
+    #[test]
+    fn the_four_ways_of_not_being_there_stay_apart() {
+        let of = |code| Storage::from_error(&std::io::Error::from_raw_os_error(code));
+        assert_eq!(of(libc::ENOENT), Storage::Missing);
+        assert_eq!(of(libc::EACCES), Storage::NoPermission);
+        assert_eq!(of(libc::ENOTCONN), Storage::Disconnected);
+        assert_eq!(of(libc::ESTALE), Storage::Disconnected);
+        assert_eq!(of(libc::EIO), Storage::NotAnswering);
+        assert!(!Storage::Missing.keeps_last_known());
+        assert!(Storage::Disconnected.keeps_last_known());
+        assert!(Storage::NotAnswering.keeps_last_known());
+    }
+
+    /// Owner: repeated retries must not pile up threads. A share set aside
+    /// is not asked again by later gates (later Refreshes) while its look is
+    /// out, so no further thread is started for it.
+    #[test]
+    fn later_gates_start_no_new_thread_for_a_share_still_out() {
+        let (release, held) = channel::<()>();
+        let first = two_shares(100);
+        assert_eq!(
+            first.ask(Path::new("/net-quiet-a/x"), move || held.recv().is_ok()),
+            None
+        );
+        for _ in 0..10 {
+            let again = two_shares(100);
+            let started = Instant::now();
+            assert_eq!(again.ask(Path::new("/net-quiet-a/x"), || true), None);
+            assert!(started.elapsed() < Duration::from_millis(50));
+            assert!(
+                again.state.lock().unwrap().workers.is_empty(),
+                "no thread started"
+            );
+        }
+        // The share may already be set aside by another test: then the
+        // look never ran and nothing waits for this.
+        let _ = release.send(());
     }
 }
