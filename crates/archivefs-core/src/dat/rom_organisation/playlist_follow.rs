@@ -1355,7 +1355,7 @@ pub fn follow_in_home(
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
-    let _one_at_a_time = follow_turn(journal_dir)?;
+    let _one_at_a_time = follow_turn_or_mark(journal_dir, history_ids)?;
     follow_in_home_locked(
         FollowStage::All,
         home,
@@ -1378,7 +1378,7 @@ pub fn follow_in_home_stage(
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
-    let _one_at_a_time = follow_turn(journal_dir)?;
+    let _one_at_a_time = follow_turn_or_mark(journal_dir, history_ids)?;
     follow_in_home_locked(stage, home, journal_dir, history_ids, kind, moves)
 }
 
@@ -1402,15 +1402,37 @@ struct FollowTurn {
 /// later (the next start, or Finish pending updates).
 const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// [`follow_turn`]; when the turn is not obtained in time, every History id
+/// is marked pending so that the catch-up finishes it later.
+fn follow_turn_or_mark(journal_dir: &Path, history_ids: &[&str]) -> Option<FollowTurn> {
+    let turn = follow_turn(journal_dir);
+    if turn.is_none() {
+        for id in history_ids {
+            mark_follow_pending(journal_dir, id);
+        }
+    }
+    turn
+}
+
 fn follow_turn(journal_dir: &Path) -> Option<FollowTurn> {
     follow_turn_within(journal_dir, TURN_WAIT)
 }
 
 fn follow_turn_within(journal_dir: &Path, wait: std::time::Duration) -> Option<FollowTurn> {
     use std::os::fd::AsRawFd;
-    let guard = FOLLOWING
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // The same time limit for this process's turn as for another's: a
+    // confirm on the window thread never waits for ever.
+    let started = std::time::Instant::now();
+    let guard = loop {
+        match FOLLOWING.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if started.elapsed() >= wait => return None,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+        }
+    };
     let folder = record_folder(journal_dir);
     // No folder to lock in (nothing recorded yet and it cannot be made):
     // there is nothing another process could be following either.
@@ -1423,7 +1445,6 @@ fn follow_turn_within(journal_dir: &Path, wait: std::time::Duration) -> Option<F
             .ok()
     });
     if let Some(file) = &file {
-        let started = std::time::Instant::now();
         // SAFETY: `file` is open for the whole call.
         while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             if started.elapsed() >= wait {
@@ -1566,7 +1587,7 @@ pub const HOME_LISTS_NOT_NOTED_UNDO: &str = "The games were put back. RetroArch,
 /// drive is disconnected): `home`'s RetroArch playlist folders, ES-DE's
 /// folder, its ROM folder (as set) and its artwork folder. Asked through the
 /// caller's storage gate, or one of its own.
-fn home_lists_not_answering(home: &Path) -> bool {
+pub fn home_lists_not_answering(home: &Path) -> bool {
     use crate::bounded_paths::{PathGate, Storage, current_gate, storage_of, with_gate};
     use crate::es_de_gamelist_relink as es_de;
     let gate = current_gate().unwrap_or_else(|| std::sync::Arc::new(PathGate::new()));
@@ -2084,6 +2105,46 @@ mod list_backup_tests {
         ];
         assert!(!copy_needed("one", &all_back));
         assert!(copy_needed("missing", &journals));
+    }
+
+    /// A follow in this process holds the turn (the start-up catch-up, say):
+    /// a confirm on the window thread waits only as long as for another
+    /// process, then gives up and leaves the follow marked for later.
+    #[test]
+    fn a_follow_held_in_this_process_is_waited_for_only_up_to_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        let (held, release) = (
+            std::sync::Arc::new(std::sync::Barrier::new(2)),
+            std::sync::mpsc::channel::<()>(),
+        );
+        let (release_tx, release_rx) = release;
+        let holder = {
+            let held = held.clone();
+            std::thread::spawn(move || {
+                let _theirs = FOLLOWING.lock().unwrap_or_else(|p| p.into_inner());
+                held.wait();
+                let _ = release_rx.recv();
+            })
+        };
+        held.wait();
+        let started = std::time::Instant::now();
+        let short = std::time::Duration::from_millis(300);
+        assert!(follow_turn_within(&journal, short).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        // Through the callers' path every History id is marked for later.
+        let turn = {
+            let turn = follow_turn_within(&journal, short);
+            if turn.is_none() {
+                mark_follow_pending(&journal, "waiting-id");
+            }
+            turn
+        };
+        assert!(turn.is_none());
+        assert_eq!(pending_follow_count(&journal), 1);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(follow_turn_within(&journal, short).is_some(), "free again");
     }
 
     /// A follow in another process holds the turn: this one waits, then gives
