@@ -118,7 +118,7 @@ pub fn advice_for(platform: &str, extension: &str) -> String {
         "n64" => "Catalogues list the standard (.z64) byte order. EmuWiz cannot yet check byte-swapped .n64 files.".to_owned(),
         "" => "Files without an extension cannot be matched to a catalogue format.".to_owned(),
         _ => format!(
-            "The catalogue checked does not list .{extension} files for {platform}. Add a trusted catalogue for this format in DAT Management."
+            "The catalogue checked does not list .{extension} files for {platform}. Add a trusted catalogue for this format in DAT Catalogues."
         ),
     }
 }
@@ -145,6 +145,6 @@ mod tests {
             );
         }
         assert!(advice_for("Game Boy Color", "cia").contains("cannot yet"));
-        assert!(advice_for("Some System", "xyz").contains("DAT Management"));
+        assert!(advice_for("Some System", "xyz").contains("DAT Catalogues"));
     }
 }

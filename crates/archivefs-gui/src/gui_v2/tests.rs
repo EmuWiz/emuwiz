@@ -170,6 +170,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         folder_systems: Default::default(),
         folder_names_running: false,
         folder_names_reload: false,
+        folder_names_notice: None,
         library_folders: Default::default(),
         identify_games: Default::default(),
         verification: None,
@@ -2873,7 +2874,7 @@ fn gui_v2_family_children_preserve_canonical_workflows() {
     assert!(dat.iter().any(|action| action.label == "Identify Games"));
     assert!(dat.iter().any(|action| action.label == "Quick Rename"));
     assert!(dat.iter().any(|action| action.label == "Advanced Rename"));
-    assert!(dat.iter().any(|action| action.label == "DAT Management"));
+    assert!(dat.iter().any(|action| action.label == "DAT Catalogues"));
 
     let cheats = routes::family_children(FeatureFamily::CheatsMods);
     assert!(cheats.iter().any(|action| action.label == "Cheats"));
@@ -3000,14 +3001,16 @@ fn gui_v2_fresh_profile_opens_plain_language_welcome() {
     app.router.current = Route::Section(Section::Setup);
     let strings = text(&frame(&context, &mut app, [1280.0, 1200.0]));
     assert!(strings.iter().any(|value| value == "Welcome to EmuWiz"));
-    assert!(strings.iter().any(|value| value == "Get started"));
-    assert!(strings.iter().any(|value| value == "Suggested first steps"));
-    assert!(strings.iter().any(|value| value == "Scan / inspect"));
+    assert!(strings.iter().any(|value| value == "First step"));
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("Set up the basics"))
+            .any(|value| value == "Choose my games folder")
     );
+    // No catalogue or preservation terms on a first-ever screen.
+    assert!(strings.iter().all(|value| !value.contains("Parent / clone")
+        && !value.contains("Provenance")
+        && !value.contains("CHD")));
     assert!(strings.iter().all(|value| value != "DAT registry"));
 }
 
@@ -5318,7 +5321,7 @@ fn gui_v2_advanced_is_a_specialist_escape_not_a_duplicate_dat_route() {
             .iter()
             .any(|value| value == "Open specialist interface")
     );
-    assert!(strings.iter().any(|value| value == "Open DAT Management"));
+    assert!(strings.iter().any(|value| value == "Open DAT Catalogues"));
     assert!(!strings.iter().any(|value| value == "DATs & Verification"));
 }
 

@@ -752,6 +752,7 @@ impl App {
         // view switch never sit flush against the window edge.
         let page_width = ui.available_width() - theme::SPACE_MD;
 
+        self.folder_names_notice_row(ui);
         let sort_in_toolbar = self.browse_play_toolbar(ui);
         let short = ui.ctx().screen_rect().height() < VIEW_MENU_BELOW;
         if preview.is_some() {
@@ -3516,9 +3517,9 @@ impl App {
                     ui.label("This can take a moment for a large library. Nothing is being changed.");
                 } else if library_empty {
                     ui.label(theme::section_title("No games have been added yet"));
-                    ui.label("Add a game folder in Sources & Providers, then scan it into the existing library.");
-                    if browse_primary(ui, "Open Sources") {
-                        self.go(Route::Section(Section::Sources));
+                    ui.label("Choose the folder your games are in. EmuWiz adds it and looks through it for you.");
+                    if browse_primary(ui, "Add a game folder") {
+                        self.quick_target(super::quick_actions::QuickTarget::AddFolder);
                     }
                 } else {
                     ui.label(theme::section_title("No games match"));

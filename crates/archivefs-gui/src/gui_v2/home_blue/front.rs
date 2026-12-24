@@ -467,6 +467,7 @@ impl App {
         });
         ui.add_space(if compact { 2.0 } else { 8.0 });
         let mut go = None;
+        let mut add_folder = false;
         let buttons = if stacked {
             egui::Layout::top_down(egui::Align::Min)
         } else {
@@ -482,7 +483,8 @@ impl App {
                 |p: &egui::Painter, r: Rect, c: Color32| paint_icon(p, NavIcon::Tools, r, c);
             if first_run {
                 if neon::primary_button(ui, Some(&plus), "Add game folder").clicked() {
-                    go = Some(Route::Section(Section::Sources));
+                    // The easy flow: pick a folder, and it is added and scanned.
+                    add_folder = true;
                 }
                 if neon::outline_button(ui, Some(&tools), "Check my setup").clicked() {
                     go = Some(Route::Section(Section::Setup));
@@ -498,6 +500,9 @@ impl App {
         });
         if let Some(route) = go {
             self.go(route);
+        }
+        if add_folder {
+            self.quick_target(super::super::quick_actions::QuickTarget::AddFolder);
         }
     }
 

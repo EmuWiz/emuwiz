@@ -132,6 +132,11 @@ enum TaskResult {
     Initialized(Result<ManagedAppImageBootstrapReceipt, ManagedAppImageBootstrapError>),
 }
 
+/// The emulator whose plan should be scrolled into view once it appears.
+fn plan_reveal_key() -> egui::Id {
+    egui::Id::new("emulator-download-plan-reveal")
+}
+
 /// Shared page state, held once on the app and threaded into Emulator Setup.
 #[derive(Default)]
 pub(crate) struct EmulatorDownloadPageState {
@@ -358,7 +363,12 @@ impl EmulatorDownloadPageState {
             EmulatorDownloadPageAction::ReviewSideBySide(id, picker) => {
                 self.start_side_by_side(id, picker, context)
             }
-            EmulatorDownloadPageAction::Resolve(id) => self.start_resolve(id, context),
+            EmulatorDownloadPageAction::Resolve(id) => {
+                // The person pressed Download: bring the plan into view once
+                // when it first appears (`show_entry` takes this back).
+                context.data_mut(|data| data.insert_temp(plan_reveal_key(), id.clone()));
+                self.start_resolve(id, context)
+            }
             EmulatorDownloadPageAction::Install(id) => self.start_install(id, context),
             EmulatorDownloadPageAction::Initialize(id) => self.request_initialization(id),
             EmulatorDownloadPageAction::ConfirmInitialization(id) => {
@@ -631,6 +641,16 @@ impl EmulatorDownloadPageState {
                 }
                 EmulatorDownloadEntryState::ReadyToDownload(_)
                 | EmulatorDownloadEntryState::AwaitingConfirmation(_) => {
+                    // Once, only after Download was pressed, so it never
+                    // fights the person's own scrolling.
+                    let wanted = ui
+                        .ctx()
+                        .data(|data| data.get_temp::<String>(plan_reveal_key()));
+                    if wanted.as_deref() == Some(id.as_str()) {
+                        ui.ctx()
+                            .data_mut(|data| data.remove::<String>(plan_reveal_key()));
+                        ui.scroll_to_cursor(Some(egui::Align::Center));
+                    }
                     widgets::status_badge(ui, "Ready to install", widgets::StatusTone::Active);
                 }
                 EmulatorDownloadEntryState::Downloading(_) => {

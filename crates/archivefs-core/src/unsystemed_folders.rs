@@ -206,7 +206,22 @@ pub fn unsystemed_folders(
             // but the choice is filled in so one press is enough.
             let name = folder.file_name()?.to_string_lossy().into_owned();
             let id = system_a_name_starts_with(&name)?;
-            together.contains(&id.as_str()).then_some(id)
+            if together.contains(&id.as_str()) {
+                return Some(id);
+            }
+            // The name says the system and at least one kind of file in the
+            // folder fits it (a collection with `.img` beside `.chd` and
+            // `.iso`): it is offered, first. Only what fits is ever set
+            // (the rest is shown as left out); nothing is confirmed by this.
+            // A kind with no ending (inside archives) says nothing.
+            let fits_a_kind = kinds
+                .iter()
+                .any(|kind| kind.extension.is_some() && kind.systems.contains(&id.as_str()));
+            let known = crate::platform::PLATFORMS.iter().find(|p| p.id == id)?;
+            fits_a_kind.then(|| {
+                together.push(known.id);
+                id
+            })
         });
         out.push(UnsystemedFolder {
             reach: (position < REACH_ASKED).then(|| folders::reach(prober, &folder)),
@@ -235,10 +250,19 @@ pub fn system_a_name_starts_with(folder_name: &str) -> Option<String> {
         .filter(|word| !word.is_empty())
         .map(str::to_lowercase)
         .collect();
-    (1..=words.len()).rev().find_map(|count| {
+    let (count, id) = (1..=words.len()).rev().find_map(|count| {
         crate::platform::detect::platform_for_folder_name(&words[..count].concat())
-            .map(|platform| platform.id.to_string())
-    })
+            .map(|platform| (count, platform.id))
+    })?;
+    // A name that goes on to name ANOTHER system (`amiga-cd32-cdtv-mix`) is
+    // not clear about which one the folder is: no hint, the person decides.
+    let names_another = (count..words.len()).any(|start| {
+        (start + 1..=words.len().min(start + 3)).any(|end| {
+            crate::platform::detect::platform_for_folder_name(&words[start..end].concat())
+                .is_some_and(|other| other.id != id)
+        })
+    });
+    (!names_another).then(|| id.to_string())
 }
 
 /// What confirming one folder for one system would do, counted with the same
@@ -469,5 +493,14 @@ mod prefix_tests {
         assert_eq!(starts("roms"), None);
         // Not at a word boundary: "msxy" is not "msx".
         assert_eq!(starts("msxy-things"), None);
+    }
+
+    #[test]
+    fn a_name_that_goes_on_to_name_another_system_suggests_nothing() {
+        assert_eq!(starts("amiga-cd32-cdtv-mix"), None);
+        assert_eq!(starts("pc-88-pc-98-collection"), None);
+        // One system named twice is still clear.
+        assert_eq!(starts("msx-msx-turbo").as_deref(), Some("MSX"));
+        assert_eq!(starts("cdtv-games").as_deref(), Some("Commodore CDTV"));
     }
 }

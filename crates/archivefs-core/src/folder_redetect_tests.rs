@@ -981,3 +981,67 @@ fn measure_the_automatic_passes_on_a_library_copy() {
         }
     }
 }
+
+fn offered(lib: &Lib, folder: &str) -> (Option<String>, Vec<&'static str>) {
+    let found = crate::unsystemed_folders::unsystemed_folders(
+        &lib.db,
+        &lib.store,
+        &crate::source_availability::SourceProber::live(),
+    )
+    .unwrap();
+    let folder = found
+        .folders
+        .iter()
+        .find(|candidate| candidate.folder.ends_with(folder))
+        .unwrap_or_else(|| panic!("{folder} is not asked about"));
+    (folder.suggested.clone(), folder.together.clone())
+}
+
+#[test]
+fn a_collection_folder_offers_the_system_its_name_starts_with_when_one_kind_of_file_fits() {
+    let mut lib = Lib::new();
+    // The CDTV lists `.iso`, `.cue`, `.bin` and `.chd` but not `.img`.
+    lib.game("commodore-cdtv-champion-collection/A.chd", None);
+    lib.game("commodore-cdtv-champion-collection/B.iso", None);
+    lib.game("commodore-cdtv-champion-collection/C.img", None);
+    let before: Vec<_> = lib
+        .db
+        .all_folder_games()
+        .unwrap()
+        .into_iter()
+        .map(|g| g.current)
+        .collect();
+    let (suggested, together) = offered(&lib, "commodore-cdtv-champion-collection");
+    assert_eq!(suggested.as_deref(), Some("Commodore CDTV"));
+    assert!(
+        together.contains(&"Commodore CDTV"),
+        "the person can choose it"
+    );
+    // A hint stays a hint: nothing was saved by offering it.
+    let after: Vec<_> = lib
+        .db
+        .all_folder_games()
+        .unwrap()
+        .into_iter()
+        .map(|g| g.current)
+        .collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn a_name_is_not_offered_against_every_kind_of_file_in_the_folder() {
+    let mut lib = Lib::new();
+    lib.game("msx-things/A.nes", None);
+    lib.game("msx-things/B.nes", None);
+    let (suggested, together) = offered(&lib, "msx-things");
+    assert_eq!(suggested, None);
+    assert!(!together.contains(&"MSX"));
+}
+
+#[test]
+fn a_name_that_begins_like_two_systems_offers_none_of_them_first() {
+    let mut lib = Lib::new();
+    lib.game("amiga-cd32-cdtv-mix/A.iso", None);
+    let (suggested, _) = offered(&lib, "amiga-cd32-cdtv-mix");
+    assert_eq!(suggested, None);
+}
