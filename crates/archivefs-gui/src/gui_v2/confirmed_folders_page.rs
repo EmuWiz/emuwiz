@@ -1129,7 +1129,6 @@ pub(super) fn ticked_list(names: &[String]) -> String {
     text
 }
 
-/// The folder's own name for a card title; the full path is on hover.
 /// The folder's name, with its parent folder beside it when another folder
 /// shown has the same name (two roots both holding a `vc-4000`).
 fn told_apart<'a>(folder: &Path, shown: impl Iterator<Item = &'a Path>) -> String {
@@ -1143,6 +1142,7 @@ fn told_apart<'a>(folder: &Path, shown: impl Iterator<Item = &'a Path>) -> Strin
     }
 }
 
+/// The folder's own name for a card title; the full path is on hover.
 fn folder_name(folder: &Path) -> String {
     folder
         .file_name()

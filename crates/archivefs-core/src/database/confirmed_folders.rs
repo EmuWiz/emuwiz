@@ -217,6 +217,19 @@ impl Database {
         Ok(looked + usize::try_from(confirmed).unwrap_or(0))
     }
 
+    /// What [`Self::set_from_folder_names`] would change for these games, read
+    /// only, so the record can hold it before the library is written.
+    pub fn plan_from_folder_names(&self, names: &[(i64, String)]) -> Result<Vec<FolderNameChange>> {
+        let mut planned = Vec::new();
+        for (archive_id, platform) in names {
+            let previous = self.current_platform_assignment(*archive_id)?;
+            if folder_name_may_set(&previous, platform) {
+                planned.push((*archive_id, platform.clone(), previous));
+            }
+        }
+        Ok(planned)
+    }
+
     /// Gives each game the system its folder name names, when it has none or
     /// only a guess from its path. Reads no game file. Returns what each game
     /// had before, so [`Self::restore_before_folder_names`] can put it back.
@@ -228,16 +241,7 @@ impl Database {
             let mut done = Vec::new();
             for (archive_id, platform) in names {
                 let previous = db.current_platform_assignment(*archive_id)?;
-                // No system, a path guess, or an earlier folder-name system
-                // the name now corrects (the alias list moved a system, as
-                // Apple IIGS left Apple II). Anything stronger stays.
-                let open = match &previous {
-                    None => true,
-                    Some((current, source)) => {
-                        source == crate::unsystemed_folders::GUESS_SOURCE
-                            || (source == "folder_alias" && current != platform)
-                    }
-                };
+                let open = folder_name_may_set(&previous, platform);
                 if !open {
                     continue;
                 }
@@ -448,9 +452,6 @@ fn path_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<PathBu
     }
 }
 
-/// Whether a file stored as it is uses a format the system's registry entry
-/// lists; games inside archives and systems the registry does not know are
-/// never second-guessed. The same rule as a source folder's default.
 /// Endings that hold games of any system (containers and plain disc or disk
 /// images): they say nothing about which system a file belongs to.
 const ANY_SYSTEM_ENDINGS: &[&str] = &[
@@ -472,6 +473,9 @@ fn another_system_owns_the_ending(platform: &str, extension: &str) -> bool {
     })
 }
 
+/// Whether a file stored as it is uses a format the system's registry entry
+/// lists; games inside archives and systems the registry does not know are
+/// never second-guessed. The same rule as a source folder's default.
 pub(crate) fn format_fits(direct: bool, path: &Path, platform: &str) -> bool {
     if !direct {
         return true;
@@ -489,5 +493,18 @@ pub(crate) fn format_fits(direct: bool, path: &Path, platform: &str) -> bool {
         }
         Some(known) => known.accepts_extension(&extension.to_ascii_lowercase()),
         None => true,
+    }
+}
+
+/// No system, a path guess, or an earlier folder-name system the name now
+/// corrects (the alias list moved a system, as Apple IIGS left Apple II).
+/// Anything stronger stays.
+fn folder_name_may_set(previous: &Option<(String, String)>, platform: &str) -> bool {
+    match previous {
+        None => true,
+        Some((current, source)) => {
+            source == crate::unsystemed_folders::GUESS_SOURCE
+                || (source == "folder_alias" && current != platform)
+        }
     }
 }

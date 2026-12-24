@@ -770,3 +770,37 @@ fn a_stopped_confirmation_keeps_what_it_wrote_and_the_next_start_finishes_it() {
             .is_none()
     );
 }
+
+#[test]
+fn a_record_written_before_the_library_changes_nothing_when_the_library_never_follows() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Game.iso", None);
+    lib.game("amiga/Mine.iso", Some(("Atari 2600", "manual")));
+    let names = from_folder_names(&lib.db, &[]).unwrap();
+    let planned = lib.db.plan_from_folder_names(&names).unwrap();
+    assert_eq!(planned.len(), 1, "only the game without a system");
+    // The crash: the record has the step, the library does not.
+    let mut record = Record::default();
+    record.last.items.extend(
+        planned
+            .into_iter()
+            .map(|(archive_id, platform, before)| Item {
+                archive_id,
+                platform,
+                before,
+            }),
+    );
+    save(&record_path(&lib.db_path), &record).unwrap();
+    let undone = undo_counted(&mut lib.db, &lib.db_path, &lib.store).unwrap();
+    assert_eq!(undone.back, 0);
+    assert_eq!(lib.system_of("amiga/Game.iso"), None);
+    assert_eq!(
+        lib.system_of("amiga/Mine.iso"),
+        Some(("Atari 2600".to_string(), "manual".to_string()))
+    );
+    // And the next start still does the whole step.
+    let looked = look_again_if_due(&mut lib.db, &lib.db_path, &lib.store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(looked.set, 1);
+}

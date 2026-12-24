@@ -277,23 +277,29 @@ pub fn look_again_stoppable(
         if index > 0 {
             std::thread::sleep(BATCH_PAUSE);
         }
+        // The step is written to the record first, with what each game had,
+        // then to the library: a crash between the two leaves a record that
+        // names games not yet changed, and Undo only touches games that really
+        // have the planned system from this source now. The one Undo takes
+        // back everything set since the last Undo, so earlier runs are added
+        // to, never replaced.
+        let planned = database.plan_from_folder_names(step)?;
+        record.last.items.extend(
+            planned
+                .into_iter()
+                .map(|(archive_id, platform, before)| Item {
+                    archive_id,
+                    platform,
+                    before,
+                }),
+        );
+        save(&path, &record)?;
         let done = database.set_from_folder_names(step)?;
         looked.set += done.len();
         looked.replaced_guess += done
             .iter()
             .filter(|(_, _, before)| before.is_some())
             .count();
-        // The one Undo takes back everything set since the last Undo, so
-        // earlier runs are added to, never replaced.
-        record
-            .last
-            .items
-            .extend(done.into_iter().map(|(archive_id, platform, before)| Item {
-                archive_id,
-                platform,
-                before,
-            }));
-        save(&path, &record)?;
     }
     record.table = version;
     save(&path, &record)?;
@@ -360,7 +366,11 @@ pub fn confirm_named_stoppable(
         if rest.cancelled {
             return Ok(None);
         }
-        record.unfinished = false;
+        // A folder that was away is not done: it comes again at the next start.
+        record.unfinished = rest
+            .inactive
+            .iter()
+            .any(|(away, _)| record.last.folders.iter().any(|(done, _)| done == away));
         save(&path, &record)?;
     }
     if record.confirmed_for == version {

@@ -1027,7 +1027,7 @@ pub const PLATFORMS: &[Platform] = &[
     Platform {
         id: "Daphne",
         display_name: "Daphne (laserdisc arcade)",
-        folder_aliases: &["daphne", "laserdisc", "laserdiscarcade"],
+        folder_aliases: &["daphne", "laserdiscarcade"],
         filename_aliases: &[],
         strong_extensions: &[],
         weak_extensions: &[],
