@@ -165,7 +165,7 @@ same emulator.
 
 ### "DAT path missing"
 
-Restore the DAT or select it again in **DAT Management**. Missing verification
+Restore the DAT or select it again in **DAT Catalogues**. Missing verification
 data is not replaced by guessing from file names.
 
 ### "An interrupted operation needs attention"

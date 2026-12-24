@@ -432,7 +432,7 @@ pub(super) fn family_children(family: FeatureFamily) -> Vec<FamilyAction> {
             ),
             action(
                 "dat-management",
-                "DAT Management",
+                "DAT Catalogues",
                 "Manage trusted identification data.",
                 Route::Section(Section::Dat),
                 Normal,

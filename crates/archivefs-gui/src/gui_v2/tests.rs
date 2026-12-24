@@ -2872,7 +2872,7 @@ fn gui_v2_family_children_preserve_canonical_workflows() {
     assert!(dat.iter().any(|action| action.label == "Identify Games"));
     assert!(dat.iter().any(|action| action.label == "Quick Rename"));
     assert!(dat.iter().any(|action| action.label == "Advanced Rename"));
-    assert!(dat.iter().any(|action| action.label == "DAT Management"));
+    assert!(dat.iter().any(|action| action.label == "DAT Catalogues"));
 
     let cheats = routes::family_children(FeatureFamily::CheatsMods);
     assert!(cheats.iter().any(|action| action.label == "Cheats"));

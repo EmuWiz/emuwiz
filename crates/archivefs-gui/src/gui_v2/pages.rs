@@ -3806,7 +3806,7 @@ impl App {
             ui.spacing_mut().button_padding.y = 4.0;
             // This game only, through the existing one-game DAT check (or the
             // existing system choice when the game has no known system). That
-            // page explains a missing catalogue and links DAT Management.
+            // page explains a missing catalogue and links DAT Catalogues.
             // Read the card's answer first, so this label and the card's
             // pointer to it agree on the frame that answer arrives.
             self.review.verification_guidance.poll(game, ui.ctx());

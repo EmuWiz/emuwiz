@@ -5020,7 +5020,7 @@ fn show_scope_result_summary(
             .unwrap_or(0)
             > 0
         {
-            ui.label("Needs verification is not a failure: these games have no current catalogue check. Check them in DAT Management, then preview again.");
+            ui.label("Needs verification is not a failure: these games have no current catalogue check. Check them in DAT Catalogues, then preview again.");
         }
         if !state.not_on_disk.is_empty() {
             ui.label(format!(
