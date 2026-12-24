@@ -976,7 +976,7 @@ fn each_reason_a_game_is_unchecked_opens_the_page_that_fixes_it_and_never_acts()
     );
     assert_eq!(
         button(CheckFix::AddCatalogue),
-        Some(("Add a catalogue", Route::Section(Section::Dat)))
+        Some(("Get a catalogue", Route::Section(Section::Dat)))
     );
     assert_eq!(
         button(CheckFix::ReconnectStorage),
@@ -1437,4 +1437,24 @@ fn the_one_problem_card_does_not_ask_a_verified_game_for_a_game_list() {
     for other in [CheckWhy::Ready, CheckWhy::NoMatch, CheckWhy::NeedsChoice] {
         assert!(!verified_needs_no_catalogue(&other, true), "{other:?}");
     }
+}
+
+#[test]
+fn the_sentence_under_the_card_heading_does_not_repeat_it_and_says_what_to_do() {
+    use archivefs_core::dat::collection_counts::WaitingFor;
+    use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+    let said = |why| card_sentence(&GameCheck { why });
+    assert_eq!(
+        said(CheckWhy::Ready),
+        "A catalogue is ready, so it can be checked now."
+    );
+    assert_eq!(
+        said(CheckWhy::Waiting(WaitingFor::Catalogue)),
+        "None of your catalogues covers this system yet."
+    );
+    // Other reasons keep their one shared sentence.
+    let other = GameCheck {
+        why: CheckWhy::NoMatch,
+    };
+    assert_eq!(card_sentence(&other), other.sentence());
 }
