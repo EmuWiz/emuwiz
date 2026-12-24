@@ -1231,7 +1231,7 @@ impl App {
                         organise.look_again();
                     }
                 });
-                ui.small("Games from earlier organisations are undone in History; their game folders are put back here.");
+                ui.small("Games from earlier organisations are undone in History. Organisations that were stopped, and game folders, are put back here.");
                 let shown = if organise.show_all_folder_moves {
                     listed.len()
                 } else {
