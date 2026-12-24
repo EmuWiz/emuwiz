@@ -22,6 +22,9 @@ pub struct FolderGame {
     pub path: PathBuf,
     /// The folder the scan started from.
     pub source_root: PathBuf,
+    /// That folder is still one of the person's game folders. A game of a
+    /// removed one can be an old record: see `unsystemed_folders`.
+    pub source_configured: bool,
     /// Played straight from the file (not from inside an archive).
     pub direct: bool,
     /// The current system and where it came from.
@@ -92,7 +95,8 @@ impl Database {
     }
 
     fn folder_games(&self, prefix: Option<&[u8]>, with_missing: bool) -> Result<Vec<FolderGame>> {
-        let sql = "SELECT a.id, a.absolute_path_cached, s.path, a.archive_kind, p.platform, p.source \
+        let sql = "SELECT a.id, a.absolute_path_cached, s.path, a.archive_kind, p.platform, p.source, \
+             s.removed_from_config_at IS NULL \
              FROM archives a JOIN source_folders s ON s.id = a.source_folder_id \
              LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1 \
              WHERE (?2 OR a.last_verified_missing_at IS NULL) \
@@ -112,17 +116,19 @@ impl Database {
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
+                    row.get::<_, bool>(6)?,
                 ))
             })
             .map_err(|error| db_error("failed to look up games in a folder", error))?;
         let mut games = Vec::new();
         for row in rows {
-            let (archive_id, path, root, kind, platform, source) =
+            let (archive_id, path, root, kind, platform, source, source_configured) =
                 row.map_err(|error| db_error("failed to read a game in a folder", error))?;
             games.push(FolderGame {
                 archive_id,
                 path,
                 source_root: root,
+                source_configured,
                 direct: kind == "direct_game_image",
                 current: platform.zip(source),
             });

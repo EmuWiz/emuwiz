@@ -204,6 +204,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState::default(),
         canonical_organisation_job: None,
         history_view: Default::default(),
+        undo_checks: Default::default(),
         discovery_import_history: Default::default(),
         database_recovery: Default::default(),
         kept_cheat_files: Default::default(),
@@ -9030,6 +9031,7 @@ pub(super) fn drain(
             .unwrap()
         {
             super::backend::Event::Started(_)
+            | super::backend::Event::StartPage { .. }
             | super::backend::Event::FirstRows { .. }
             | super::backend::Event::RestFailed { .. } => {}
             super::backend::Event::Progress {
@@ -9191,7 +9193,7 @@ fn gui_v2_duplicate_scan_survives_navigation_and_revisiting_never_enqueues_a_sec
     assert!(
         strings
             .iter()
-            .any(|s| s.contains("active jobs · 1 running")),
+            .any(|s| s.contains("active job") && s.contains("· 1 running")),
         "{strings:?}"
     );
 }
@@ -10124,23 +10126,227 @@ fn check_games_leads_with_what_verified_automatically_and_lists_only_the_rest() 
         ],
     );
     Arc::make_mut(&mut app.library).games[0].mark_dat_exact(Some("No-Intro"));
+    app.auto_identify.counts = Some({
+        use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+        use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+        CollectionCounts {
+            by_system: [(
+                "SNES".to_string(),
+                Buckets {
+                    current_games: 2,
+                    verified: 1,
+                    ready_to_check: 1,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            by_game: [(
+                2,
+                GameCheck {
+                    why: CheckWhy::Ready,
+                },
+            )]
+            .into(),
+            ..Default::default()
+        }
+    });
     app.check_platform = Some("SNES".into());
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
-    assert!(shows(&strings, "1 game identified"), "{strings:?}");
+    assert!(
+        shows(&strings, "1 game identified, 1 not checked yet"),
+        "{strings:?}"
+    );
     assert!(
         shows(&strings, "Identify these games"),
         "one real next action, in plain words"
     );
-    // The counts and the verification rule are one click away, not in the way.
-    assert!(!shows(&strings, "1 ready to verify (not checked yet)"));
     assert!(!shows(&strings, "Can be matched"));
-    assert!(shows(&strings, "Review 1 game"));
+    assert!(shows(&strings, "Not identified (1)"));
     assert!(
         shows(&strings, "Needs help") && !shows(&strings, "Good"),
         "only failures are listed"
     );
     assert!(!shows(&strings, "Manage DAT sources") && !shows(&strings, "Unknown:"));
+}
+
+/// The list a number opens holds exactly the games it counted, and a game in
+/// no catalogue is never called a decision.
+#[test]
+fn identify_games_opens_exactly_the_titles_it_counts() {
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+    use archivefs_core::dat::open_decisions::{OpenDecisions, OpenTitle};
+    let context = egui::Context::default();
+    let mut app = review_app(
+        &context,
+        vec![(1, "Two titles", "SNES"), (2, "In no list", "SNES")],
+    );
+    let part = Buckets {
+        current_games: 2,
+        needs_choice: 1,
+        checked_no_match: 1,
+        ..Default::default()
+    };
+    app.auto_identify.counts = Some(CollectionCounts {
+        all: part.clone(),
+        by_system: [("SNES".to_string(), part)].into(),
+        decisions: OpenDecisions {
+            titles: vec![OpenTitle {
+                archive_id: 1,
+                source_id: "list".into(),
+                suggested: Some("Two Titles (Japan)".into()),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    app.router.current = Route::Section(Section::Check);
+    let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    assert!(shows(
+        &strings,
+        "1 game needs you to say which title is yours"
+    ));
+    assert!(shows(
+        &strings,
+        "1 game checked, in none of your catalogues"
+    ));
+    assert!(!shows(&strings, "need your decision"), "{strings:?}");
+    app.identify_games.listed = Some(super::identify_games_page::Listed::Titles);
+    let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    assert!(shows(&strings, "Two titles") && !shows(&strings, "In no list"));
+    assert!(shows(&strings, "This is mine"), "{strings:?}");
+}
+
+/// Two games without a system, one of them gone from its place: Home, the page
+/// and its list say one, from the real count of the collection.
+#[test]
+fn home_the_page_and_its_list_say_the_same_number_without_gone_games() {
+    use super::dat_exact_tests::{counts, fixture as dat_fixture, load_library, names};
+    let temp = dat_fixture(&names(2));
+    let database = rusqlite::Connection::open(&temp.db).unwrap();
+    // `unlisted.gbc` of the made-up library has no system already.
+    database
+        .execute(
+            "UPDATE platform_assignments SET is_current = 0 WHERE archive_id = 1",
+            [],
+        )
+        .unwrap();
+    database
+        .execute(
+            "UPDATE archives SET last_verified_missing_at = '2026-09-22T16:18:04Z' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    drop(database);
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.library = Arc::new(load_library(&temp.db).unwrap());
+    app.loaded = true;
+    // The library itself also holds the record whose file is gone.
+    assert_eq!(app.library.platforms["Unknown system"], 2);
+    app.auto_identify.counts = Some(counts(&temp.db).unwrap());
+    let home = app.home_wizzy_line().unwrap().words;
+    assert!(home.starts_with("One game has no system yet."), "{home}");
+    app.router.current = Route::Section(Section::Check);
+    let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    assert!(
+        shows(&strings, "1 folder has no system yet (1 game)"),
+        "{strings:?}"
+    );
+    assert!(
+        shows(&strings, "1 old record whose file is no longer there"),
+        "{strings:?}"
+    );
+    app.identify_games.listed = Some(super::identify_games_page::Listed::Folders);
+    let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    assert!(shows(&strings, "1 game."), "{strings:?}");
+}
+
+/// The list of games that are not confirmed is made once for each count.
+#[test]
+fn the_not_confirmed_list_is_made_once_for_each_count() {
+    use archivefs_core::dat::collection_counts::CollectionCounts;
+    use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+    use archivefs_core::dat::open_decisions::{NothingToChoose, OpenDecisions};
+    let context = egui::Context::default();
+    let mut app = review_app(&context, vec![(1, "One", "SNES"), (2, "Two", "SNES")]);
+    let why = || GameCheck {
+        why: CheckWhy::Unsettled("its own reason".into()),
+    };
+    app.auto_identify.counts = Some(CollectionCounts {
+        by_game: [(2, why()), (1, why())].into(),
+        decisions: OpenDecisions {
+            nothing_to_choose: vec![NothingToChoose {
+                archive_id: 1,
+                sentence: Some("A bad dump.".into()),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let first = app.not_confirmed_rows();
+    assert_eq!(first[0], (1, "A bad dump.".to_string()));
+    assert_eq!(first[1].0, 2);
+    assert!(first[1].1.contains("its own reason"), "{first:?}");
+    assert!(Arc::ptr_eq(&first, &app.not_confirmed_rows()));
+    app.auto_identify.counts = Some(CollectionCounts::default());
+    app.auto_identify.counts_made += 1;
+    assert!(app.not_confirmed_rows().is_empty());
+}
+
+/// No list on Identify Games holds a game whose file is gone, and none offers
+/// to rename a file (a 7z or RAR keeps its name).
+#[test]
+fn identify_games_lists_no_missing_file_and_offers_no_rename() {
+    use super::identify_games_page::Listed;
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+    use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+    use archivefs_core::dat::open_decisions::{OpenDecisions, OpenTitle};
+    let context = egui::Context::default();
+    let mut app = review_app(
+        &context,
+        vec![(1, "Packed", "SNES"), (2, "Gone away", "SNES")],
+    );
+    let part = Buckets {
+        current_games: 2,
+        needs_choice: 1,
+        file_moved: 1,
+        ..Default::default()
+    };
+    let why = |why| GameCheck { why };
+    app.auto_identify.counts = Some(CollectionCounts {
+        all: part.clone(),
+        by_system: [("SNES".to_string(), part)].into(),
+        by_game: [
+            (1, why(CheckWhy::NeedsChoice)),
+            (2, why(CheckWhy::FileMoved)),
+        ]
+        .into(),
+        decisions: OpenDecisions {
+            titles: vec![OpenTitle {
+                archive_id: 1,
+                source_id: "list".into(),
+                suggested: Some("Packed (Japan)".into()),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    assert_eq!(app.system_rows("SNES").len(), 1);
+    assert_eq!(app.system_tally("SNES").games, 1);
+    for listed in [
+        Listed::Titles,
+        Listed::Folders,
+        Listed::InNoCatalogue,
+        Listed::NotConfirmed,
+    ] {
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| app.identify_list(ui, listed));
+        });
+        let strings = text(&output);
+        assert!(!shows(&strings, "Gone away"), "{listed:?}: {strings:?}");
+        assert!(!shows(&strings, "Rename"), "{listed:?}: {strings:?}");
+    }
 }
 
 /// An older library flag cannot outvote the current per-game lookup: stale or
@@ -10677,11 +10883,15 @@ fn a_fresh_exact_dat_match_is_verified_on_every_page_and_launch_says_what_it_sti
         !shows(&strings, "We need to identify this game"),
         "{strings:?}"
     );
-    // Check Games counts it
+    // Identify Games counts it, from the one count of the collection
+    app.auto_identify.counts = Some(super::dat_exact_tests::counts(&temp.db).unwrap());
     app.check_platform = Some(platform);
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
-    assert!(shows(&strings, &format!("{count} verified")), "{strings:?}");
+    assert!(
+        shows(&strings, &format!("{count} games identified")),
+        "{strings:?}"
+    );
     // Launch: unchanged policy, but never a contradictory "not confirmed"
     use super::launch_readiness_summary::{ReadinessFreshness, note_catalogue_verified, project};
     let input = crate::launch_readiness_page::LaunchReadinessInput::IdentityUnknown(
@@ -12384,9 +12594,12 @@ mod history_page {
         );
         let shown = page_text(&mut app);
         assert!(shown.contains("Undo preview - nothing has been changed"));
-        assert!(shown.contains("Original operation: Renamed 1 file"));
         assert!(shown.contains("Undo would: Put 1 file back at the original name or location."));
-        assert!(shown.contains("Journal receipt t"));
+        // The original operation and the journal receipt are under Details
+        // (ORACLE 2026-12-22), closed until the person opens it.
+        assert!(shown.contains("Details"));
+        assert!(!shown.contains("Original operation: Renamed 1 file"));
+        assert!(!shown.contains("Journal receipt t"));
         assert!(shown.contains("looked unchanged"));
         // The output changes; the next preview refuses and says so.
         std::fs::write(&destination, b"edited later, longer").unwrap();
@@ -12403,6 +12616,47 @@ mod history_page {
                 .lines()
                 .any(|line| line == "Undo" || line == "Undo this repair")
         );
+    }
+
+    /// Reviewer C B2: a batch Undo that held a game back says in History how
+    /// many games are back and why each held one stays, with Open folder and
+    /// Try Undo again, never "nothing else needs doing".
+    #[test]
+    fn history_says_why_an_undo_held_games_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("New.gba");
+        std::fs::write(&destination, b"original").unwrap();
+        let mut app = app_with(vec![tx(
+            "t",
+            TransactionState::Applied,
+            vec![item(
+                &dir.path().join("old.gba").to_string_lossy(),
+                &destination.to_string_lossy(),
+                EntryState::Applied,
+            )],
+        )]);
+        let _ = page_text(&mut app);
+        app.history_view.held.insert(
+            "t".into(),
+            crate::gui_v2::history_view::HeldAfterUndo {
+                back: 4,
+                total: 5,
+                games: vec![archivefs_core::dat::rom_organisation::game_rename::HeldGame {
+                    game: dir.path().join("Quest (USA).nes"),
+                    reason: "Not undone yet: an older save is in the way. The older save (Quest.srm, saved 2026-05-03 10:00 UTC) is in the way.".into(),
+                    in_the_way: Some(dir.path().join("Quest.srm")),
+                }],
+            },
+        );
+        let shown = page_text(&mut app);
+        assert!(
+            shown.contains("Partly undone: 4 of 5 games are back."),
+            "{shown}"
+        );
+        assert!(shown.contains("The older save (Quest.srm, saved 2026-05-03 10:00 UTC)"));
+        assert!(shown.contains("Open folder"));
+        assert!(shown.contains("Try Undo again"));
+        assert!(!shown.contains("nothing else needs doing"));
     }
 
     #[test]
@@ -12540,6 +12794,7 @@ mod installed_games_retry;
 mod organisation_outcomes;
 mod progressive_load;
 mod ready_filter_consistency;
+mod remembered_start_page;
 mod simple_shell_ui;
 mod slice2b_layout;
 mod spectrum_preservation;
@@ -13460,7 +13715,11 @@ fn gui_v2_history_undoes_an_rvz_conversion_after_a_restart() {
     let strings = text(&frame(&context, &mut app, SIZE));
     assert!(has(&strings, "Converted Game.iso to RVZ"), "{strings:?}");
     assert!(!has(&strings, "Open Organisation"), "{strings:?}");
-    let strings = text(&click_label(&context, &mut app, SIZE, "Preview undo"));
+    click_label(&context, &mut app, SIZE, "Preview undo");
+    // The safety check runs off the window thread (reviewer C M3).
+    let strings = text(&pump_until(&context, &mut app, SIZE, |app| {
+        app.history_view.previews.contains_key(&id)
+    }));
     assert!(
         has(&strings, "Only then remove the RVZ copy"),
         "{strings:?}"
@@ -13615,7 +13874,11 @@ fn set_up_for_a_missing_emulator_opens_where_its_program_is_chosen() {
             .any(|rect| rect.min.y > 60.0 && rect.max.y < 700.0)
     };
     assert!(seen("Cemu"), "its card is not in view");
-    assert!(seen("WiiU"), "the card in view is not the one to set up");
+    // The system is shown by its written name (the stored id is "WiiU").
+    assert!(
+        seen("Nintendo Wii U"),
+        "the card in view is not the one to set up"
+    );
     // And what to do next is on the card itself.
     assert!(seen("Look for it now"), "no way to look for the emulator");
     assert!(seen("Official page"), "no way to get the emulator");

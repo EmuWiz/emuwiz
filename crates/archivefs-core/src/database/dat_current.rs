@@ -877,8 +877,12 @@ impl Database {
             let state = match summary.verification_state {
                 DatVerificationState::VerifiedSingleMatch { .. } => LibraryDatState::Verified,
                 DatVerificationState::Probable => LibraryDatState::Probable,
-                DatVerificationState::AmbiguousMultipleCandidates { .. }
-                | DatVerificationState::Conflicting { .. } => LibraryDatState::Ambiguous,
+                DatVerificationState::Conflicting { detail } => {
+                    crate::database::disagreement_state(&detail)
+                }
+                DatVerificationState::AmbiguousMultipleCandidates { .. } => {
+                    LibraryDatState::Ambiguous
+                }
                 DatVerificationState::NoMatch => LibraryDatState::NoMatch,
                 _ => continue,
             };
@@ -905,9 +909,13 @@ impl Database {
             let recorded = platform
                 .as_deref()
                 .and_then(crate::canonical_platform_for_alias);
-            if state == LibraryDatState::Ambiguous
-                || (state != LibraryDatState::NoMatch
-                    && !recorded.is_some_and(|platform| names_system(&saved, platform)))
+            if matches!(
+                state,
+                LibraryDatState::Ambiguous
+                    | LibraryDatState::KnownBadDump
+                    | LibraryDatState::PartOfDisc
+            ) || (state != LibraryDatState::NoMatch
+                && !recorded.is_some_and(|platform| names_system(&saved, platform)))
             {
                 system_unsettled.insert(archive_id);
             } else if state == LibraryDatState::Verified
