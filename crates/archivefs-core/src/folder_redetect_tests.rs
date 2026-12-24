@@ -695,3 +695,75 @@ fn a_folder_named_system_without_endings_never_takes_files_that_clearly_belong_t
     assert_eq!(iigs.games, 1, "only the file no other system owns");
     assert_eq!(iigs.left_out, 2, "the .nes and the .d64 stay out");
 }
+
+#[test]
+fn the_look_writes_in_short_steps_stops_between_them_and_resumes_without_repeats() {
+    use std::cell::Cell;
+    let mut lib = Lib::new();
+    let games = crate::database::confirmed_folders::WRITE_BATCH * 2 + 30;
+    for index in 0..games {
+        lib.game(&format!("amiga/Game{index}.iso"), None);
+    }
+    lib.game("amiga/Mine.iso", Some(("Atari 2600", "manual")));
+    // Stopped after the first step (the window closing).
+    let asked = Cell::new(0);
+    let first = look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| {
+        asked.set(asked.get() + 1);
+        asked.get() > 1
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(first.set, crate::database::confirmed_folders::WRITE_BATCH);
+    // The rest follows at the next start; nothing is written twice.
+    let rest = look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.set + rest.set, games);
+    // A second start writes nothing at all.
+    assert!(
+        look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| false)
+            .unwrap()
+            .is_none()
+    );
+    // Everything is one Undo, and the person's own choice was never touched.
+    assert_eq!(
+        lib.system_of("amiga/Mine.iso"),
+        Some(("Atari 2600".to_string(), "manual".to_string()))
+    );
+    assert_eq!(undoable(&lib.db, &lib.db_path), games);
+}
+
+#[test]
+fn a_stopped_confirmation_keeps_what_it_wrote_and_the_next_start_finishes_it() {
+    let mut lib = Lib::new();
+    let games = crate::database::confirmed_folders::WRITE_BATCH * 2 + 30;
+    for index in 0..games {
+        lib.game(&format!("sega-32x/Game{index}.iso"), None);
+    }
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    assert!(
+        confirm_named_stoppable(&mut lib.db, &lib.db_path, &lib.store, &stop)
+            .unwrap()
+            .is_none()
+    );
+    stop.store(false, std::sync::atomic::Ordering::Relaxed);
+    let done = confirm_named_stoppable(&mut lib.db, &lib.db_path, &lib.store, &stop).unwrap();
+    // Every game has the folder's system, once, and the stopped run is not
+    // repeated at a third start.
+    let all = lib.db.all_folder_games().unwrap();
+    assert_eq!(
+        all.iter()
+            .filter(|game| game
+                .current
+                .as_ref()
+                .is_some_and(|(_, source)| source == "folder_name_auto"))
+            .count(),
+        games
+    );
+    assert!(done.is_some() || undoable(&lib.db, &lib.db_path) == games);
+    assert!(
+        confirm_named_stoppable(&mut lib.db, &lib.db_path, &lib.store, &stop)
+            .unwrap()
+            .is_none()
+    );
+}

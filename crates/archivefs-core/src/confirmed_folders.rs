@@ -248,6 +248,31 @@ pub fn confirm_by_name(
     apply_rules(database, &rules.rules)
 }
 
+/// [`confirm_by_name`] that stops between two write steps when `stop` is set:
+/// what was written stays, and the result has `cancelled` set.
+pub fn confirm_by_name_stoppable(
+    database: &mut Database,
+    store: &Path,
+    folders: &[(PathBuf, String)],
+    stop: &std::sync::atomic::AtomicBool,
+) -> crate::Result<Applied> {
+    let rules = save_rules_for(store, folders, true)?;
+    apply_rules_with(database, &rules.rules, Some((stop, &mut |_| {})))
+}
+
+/// [`apply`] that stops between two write steps when `stop` is set.
+pub fn apply_stoppable(
+    database: &mut Database,
+    store: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+) -> crate::Result<Applied> {
+    let rules = load(store)?;
+    if rules.rules.is_empty() {
+        return Ok(Applied::default());
+    }
+    apply_rules_with(database, &rules.rules, Some((stop, &mut |_| {})))
+}
+
 /// How far a bulk confirmation has got, for a progress bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConfirmProgress {

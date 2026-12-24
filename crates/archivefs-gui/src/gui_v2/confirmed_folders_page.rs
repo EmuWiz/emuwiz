@@ -362,7 +362,9 @@ fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
     }
     let mut database = archivefs_core::Database::open_or_create(database_path).ok()?;
     let mut parts = Vec::new();
-    match redetect::look_again_if_due(&mut database, database_path, store) {
+    match redetect::look_again_stoppable(&mut database, database_path, store, &|| {
+        redetect::CLOSING.load(std::sync::atomic::Ordering::Relaxed)
+    }) {
         Ok(Some(looked)) if looked.set > 0 => parts.push(format!(
             "{} game{} now have the system their folder name gives.",
             super::browse_play::thousands(looked.set),
@@ -373,7 +375,8 @@ fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
     }
     let mut changed = parts.len();
     let mut left_out_note = None;
-    match redetect::confirm_named_folders(&mut database, database_path, store) {
+    match redetect::confirm_named_stoppable(&mut database, database_path, store, &redetect::CLOSING)
+    {
         Ok(Some(done)) => {
             if done.folders > 0 {
                 parts.push(format!(

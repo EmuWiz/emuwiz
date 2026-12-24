@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::confirmed_folders as folders;
 use crate::database::Database;
+use crate::database::confirmed_folders::{BATCH_PAUSE, WRITE_BATCH};
 
 const FILE_NAME: &str = "folder-name-systems.json";
 
@@ -41,6 +42,10 @@ pub struct Item {
     pub before: Option<(String, String)>,
 }
 
+/// Set when the window closes: the automatic passes stop between two write
+/// steps, never inside one.
+pub static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Record {
     /// The folder-name table the last look used.
@@ -54,6 +59,10 @@ struct Record {
     /// for: when both are as now, opening the app costs one small query.
     #[serde(default)]
     confirmed_for: String,
+    /// The last automatic confirmation was stopped between two steps: the
+    /// next one finishes the folders it had begun.
+    #[serde(default)]
+    unfinished: bool,
 }
 
 fn record_path(database_path: &Path) -> PathBuf {
@@ -234,6 +243,19 @@ pub fn look_again_if_due(
     database_path: &Path,
     store: &Path,
 ) -> crate::Result<Option<Looked>> {
+    look_again_stoppable(database, database_path, store, &|| false)
+}
+
+/// [`look_again_if_due`] in short steps of [`WRITE_BATCH`] games, each complete
+/// in itself and kept in the record before the next. `stop` is asked between
+/// two steps (the window closing): the rest follows at the next start, and a
+/// game already set is not written again.
+pub fn look_again_stoppable(
+    database: &mut Database,
+    database_path: &Path,
+    store: &Path,
+    stop: &dyn Fn() -> bool,
+) -> crate::Result<Option<Looked>> {
     let path = record_path(database_path);
     let mut record = load(&path)?;
     let version = fingerprint(database)?;
@@ -242,25 +264,38 @@ pub fn look_again_if_due(
     }
     let rules = folders::load(store)?.rules;
     let names = from_folder_names(database, &rules)?;
-    let done = database.set_from_folder_names(&names)?;
-    let looked = Looked {
-        set: done.len(),
-        replaced_guess: done
+    let mut looked = Looked {
+        set: 0,
+        replaced_guess: 0,
+    };
+    for (index, step) in names.chunks(WRITE_BATCH).enumerate() {
+        if stop() {
+            // What was set is in the record; the table stays as it was, so
+            // the next start looks again and only writes what is left.
+            return Ok(Some(looked));
+        }
+        if index > 0 {
+            std::thread::sleep(BATCH_PAUSE);
+        }
+        let done = database.set_from_folder_names(step)?;
+        looked.set += done.len();
+        looked.replaced_guess += done
             .iter()
             .filter(|(_, _, before)| before.is_some())
-            .count(),
-    };
+            .count();
+        // The one Undo takes back everything set since the last Undo, so
+        // earlier runs are added to, never replaced.
+        record
+            .last
+            .items
+            .extend(done.into_iter().map(|(archive_id, platform, before)| Item {
+                archive_id,
+                platform,
+                before,
+            }));
+        save(&path, &record)?;
+    }
     record.table = version;
-    // The one Undo takes back everything set since the last Undo, so earlier
-    // runs are added to, never replaced.
-    record
-        .last
-        .items
-        .extend(done.into_iter().map(|(archive_id, platform, before)| Item {
-            archive_id,
-            platform,
-            before,
-        }));
     save(&path, &record)?;
     Ok(Some(looked))
 }
@@ -299,9 +334,35 @@ pub fn confirm_named_folders(
     database_path: &Path,
     store: &Path,
 ) -> crate::Result<Option<AutoConfirmed>> {
+    confirm_named_stoppable(
+        database,
+        database_path,
+        store,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+/// [`confirm_named_folders`] that stops between two write steps when `stop` is
+/// set. What was written stays (and stays undoable); the next call finishes
+/// the folders it had begun and writes nothing twice.
+pub fn confirm_named_stoppable(
+    database: &mut Database,
+    database_path: &Path,
+    store: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+) -> crate::Result<Option<AutoConfirmed>> {
     let path = record_path(database_path);
     let mut record = load(&path)?;
     let version = fingerprint(database)?;
+    if record.unfinished {
+        // Finish what a stopped run had begun: rows already set are skipped.
+        let rest = folders::apply_stoppable(database, store, stop)?;
+        if rest.cancelled {
+            return Ok(None);
+        }
+        record.unfinished = false;
+        save(&path, &record)?;
+    }
     if record.confirmed_for == version {
         return Ok(None);
     }
@@ -356,8 +417,17 @@ pub fn confirm_named_folders(
         return Ok(only_left_out());
     }
     // One write for all of them, in batches.
-    let applied = folders::confirm_by_name(database, store, &wanted)?;
+    let applied = folders::confirm_by_name_stoppable(database, store, &wanted, stop)?;
     if applied.cancelled {
+        // Stopped between two steps: the folders are kept as begun (Undo
+        // covers them) and the next start finishes them.
+        record
+            .auto_seen
+            .extend(wanted.iter().map(|(folder, _)| folder.clone()));
+        record.last.folders.extend(wanted);
+        record.last.folder_games += applied.confirmed;
+        record.unfinished = true;
+        save(&path, &record)?;
         return Ok(None);
     }
     // A folder that was away is not done: it is looked at again later.
