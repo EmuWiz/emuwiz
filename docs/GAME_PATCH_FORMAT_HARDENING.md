@@ -2,10 +2,10 @@
 
 Audited base: `54d0503b8fa2eaa48f3cf5a0ca71fe935a126384` (2026-09-30).
 After `git fetch origin`, HEAD, local main and origin/main were equal in
-`/home/davedap/emuwiz-main-release-fix`. Tracked main was clean; unrelated
+`/home/user/emuwiz-main-release-fix`. Tracked main was clean; unrelated
 untracked research files and Python caches were left alone. The candidate is
 on `feature/game-patch-format-hardening` in
-`/home/davedap/emuwiz-game-patch-hardening`.
+`/home/user/emuwiz-game-patch-hardening`.
 
 Active worktrees were inspected for overlap. None of Cheat Core Batches 1–6
 changes `standalone_patch.rs` relative to its own merge base, and the inspected

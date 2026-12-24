@@ -1,7 +1,7 @@
 # Novice End-to-End UX Audit
 
 Audit date: 2026-09-15  
-Audited worktree: `/home/davedap/emuwiz-main-release-fix`  
+Audited worktree: `/home/user/emuwiz-main-release-fix`  
 Starting SHA: `7921a0e0c48b98a4282af30403ca63843174a03e`
 
 ## 1. Executive Summary

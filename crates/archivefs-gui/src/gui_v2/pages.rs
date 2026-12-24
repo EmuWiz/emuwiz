@@ -1255,9 +1255,9 @@ impl App {
         let route = self.router.current.clone();
         // A compact Library has no trail: selecting a game would push the
         // search and cards down under the pointer. Its title row has Back.
-        if matches!(route, Route::BrowsePlayGame(_))
-            && super::browse_play::library_compact(ui.ctx())
-        {
+        // (At every size: the empty row once kept for it only pushed the
+        // games down.)
+        if matches!(route, Route::BrowsePlay | Route::BrowsePlayGame(_)) {
             return;
         }
         let game_title = route
@@ -1533,9 +1533,8 @@ impl App {
             // The Library's quick actions sit on the title row: no extra
             // height, and the same row whether or not a game is selected.
             let mut chosen = None;
-            let back = matches!(self.router.current, Route::BrowsePlayGame(_))
-                && super::browse_play::library_compact(ui.ctx())
-                && self.router.can_back();
+            let back =
+                matches!(self.router.current, Route::BrowsePlayGame(_)) && self.router.can_back();
             let mut go_back = false;
             ui.horizontal_wrapped(|ui| {
                 ui.heading(title);
@@ -1555,6 +1554,10 @@ impl App {
             if let Some(target) = chosen {
                 if target == super::quick_actions::QuickTarget::CleanUp {
                     super::library_cleanup_ui::open(ui.ctx());
+                } else if target == super::quick_actions::QuickTarget::VerifyGames {
+                    self.open_verify_games();
+                } else if target == super::quick_actions::QuickTarget::SurpriseMe {
+                    self.open_surprise_me();
                 } else {
                     self.quick_target(target);
                 }
@@ -1566,10 +1569,8 @@ impl App {
             self.router.current,
             Route::BrowsePlay | Route::BrowsePlayGame(_)
         ) {
-            // A compact window keeps its height for the covers.
-            if !super::browse_play::library_compact(ui.ctx()) {
-                ui.label("Find a game, check that it is ready, then play.");
-            }
+            // The Library says nothing under its title: the games, not a
+            // sentence, are what belongs in the top third of the window.
         } else if self.router.current == Route::Section(Section::Dat) {
             // The status below says it, and this height is the catalogues'.
         } else if let Route::Tool(tool) = &self.router.current {
@@ -1793,6 +1794,8 @@ impl App {
     }
 
     fn home(&mut self, ui: &mut egui::Ui) {
+        // A choice for RetroArch settings from a game, when one is open.
+        self.waiting_settings.show(ui);
         if self.simple.simple_navigation() {
             self.home_blue(ui);
             return;
@@ -2207,11 +2210,18 @@ impl App {
                 detail_on_tile,
             );
             // Small tiles have no room for words; the tooltip carries them.
-            let hover = match &label.detail {
-                Some(detail) => format!("{}\n{detail}", label.headline),
-                None => label.headline.to_string(),
+            // Where the words fit they are drawn on the tile already; a
+            // tip then adds only what is not drawn (never the same words).
+            let labelled = rect.width() > 90.0 && rect.height() > 90.0;
+            let hover = match (&label.detail, labelled) {
+                (Some(detail), false) => Some(format!("{}\n{detail}", label.headline)),
+                (None, false) => Some(label.headline.to_string()),
+                (Some(detail), true) if !detail_on_tile => Some(detail.clone()),
+                (_, true) => None,
             };
-            response.on_hover_text(hover);
+            if let Some(hover) = hover {
+                response.on_hover_text(hover);
+            }
         }
     }
 
@@ -3975,7 +3985,7 @@ impl App {
             // The kind of storage this console's saves live on, when it has a
             // recognisable one.
             if let Some(look) = super::card_picture::CardLook::for_system(&game.platform) {
-                super::card_picture::with_label(ui, look, 36.0);
+                super::card_picture::with_label(ui, look, 72.0);
             }
             ui.label("Create a local backup of your save before making changes.");
             ui.label("Save files and save states are kept as different kinds of data.");

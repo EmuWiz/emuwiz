@@ -595,3 +595,57 @@ fn a_late_answer_for_another_game_is_dropped() {
     assert!(state.discs_for(1, &library).is_none());
     assert!(state.discs_for(2, &library).is_none());
 }
+
+#[test]
+fn the_emulator_line_calls_a_settings_folder_what_it_is() {
+    for (profile, note) in [
+        (
+            "Amiberry:/a b/amiberry",
+            Some("Settings folder: /a b/amiberry"),
+        ),
+        ("/a/fs-uae", Some("Settings folder: /a/fs-uae")),
+        // An internal id: it stays in the technical details.
+        ("default", None),
+        (" ", None),
+    ] {
+        assert_eq!(super::settings_note(profile).as_deref(), note, "{profile}");
+    }
+}
+
+#[test]
+fn the_copy_and_its_settings_folder_are_one_note_under_the_emulator() {
+    use super::ShownCopy;
+    use archivefs_core::emulator_install_choice::Choice;
+    let flatpak = Choice::Flatpak {
+        app_id: "org.example.Amiberry".into(),
+    };
+    let folder = "Amiberry:/portable/amiberry";
+    for (profile, saved, shown, note) in [
+        (
+            folder,
+            None,
+            None,
+            "Chosen automatically · Settings folder: /portable/amiberry",
+        ),
+        (
+            folder,
+            Some(&flatpak),
+            Some(ShownCopy::Saved),
+            "Your choice · Settings folder: /portable/amiberry",
+        ),
+        // Not compared: nothing is said against the saved choice.
+        (
+            folder,
+            Some(&flatpak),
+            None,
+            "Settings folder: /portable/amiberry",
+        ),
+        ("pcsx2-native-1a2b", None, None, "Chosen automatically"),
+    ] {
+        assert_eq!(
+            super::copy_and_settings("Amiberry", profile, saved, shown).as_deref(),
+            Some(note),
+            "{profile} {shown:?}"
+        );
+    }
+}

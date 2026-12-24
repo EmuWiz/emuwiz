@@ -213,7 +213,7 @@ pub(super) fn artwork_label_for(
 
 const PLATFORM_ICON_SIZE: f32 = 22.0;
 /// Largest systems shown as chips; the rest live in the dropdown.
-const TOP_SYSTEMS: usize = 7;
+const TOP_SYSTEMS: usize = 4;
 const CARD_WIDTH: f32 = 220.0;
 const CARD_MAX_WIDTH: f32 = 300.0;
 const CARD_PAD: f32 = 8.0;
@@ -229,6 +229,16 @@ const BIG_PICTURE: &str = "Big Picture";
 /// Narrowest the Library search field is allowed to become before the
 /// List/Grid switch moves to its own row.
 const SEARCH_MIN_WIDTH: f32 = 140.0;
+/// Width the search leaves free in the toolbar row for what the estimate misses.
+/// Do not "tidy" this down to 12: the measured text widths run a fixed amount
+/// short of the drawn buttons (probably the frames' own padding), and the
+/// 1280x720 picture of a 12-point reserve showed the frames of "Not checked"
+/// and "Big Picture" touching. 28 gives about 14 points between them, which
+/// the frame-to-frame test `gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280`
+/// requires (at least 10).
+const TOOLBAR_RESERVE: f32 = 28.0;
+/// The search width the artwork label may not take away.
+const SEARCH_COMFORT_WIDTH: f32 = 200.0;
 /// The button at the end of the systems row that opens the Surprise Me picker.
 pub(super) const SURPRISE_ME: &str = "Surprise me";
 /// The Library's way into the existing read-only Check Games workflow.
@@ -565,6 +575,11 @@ fn status_line(
     let (status, colour) = status_text(game, blue);
     let status = match not_ready {
         Some(reason) => format!("Not ready · {reason}"),
+        // The card has room for a few words: the long form (platform known,
+        // game not yet identified) is in Game Details and the hover text.
+        None if status == "Platform recognised · Game not yet identified" => {
+            "Not verified".to_string()
+        }
         None => status.to_string(),
     };
     let colour = if not_ready.is_some() {
@@ -587,15 +602,21 @@ fn status_line(
             ..Default::default()
         },
     );
-    job.append(
-        &format!("  ·  DAT: {}", game.dat_identity_summary()),
-        0.0,
-        egui::TextFormat {
-            font_id: font,
-            color: theme::SECONDARY_TEXT,
-            ..Default::default()
-        },
-    );
+    // One status per card. The catalogue half is added only where it says
+    // something the status does not: "Verified · DAT: Not checked" and
+    // "Verified · DAT: Verified" were two statements about one question.
+    let dat = game.dat_identity_summary();
+    if super::status_words::dat_adds_something(&status, dat) {
+        job.append(
+            &format!("  ·  DAT: {dat}"),
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color: theme::SECONDARY_TEXT,
+                ..Default::default()
+            },
+        );
+    }
     job.wrap = egui::text::TextWrapping {
         max_width: width,
         max_rows: 1,
@@ -642,20 +663,12 @@ impl App {
             self.browse_play_batch_controls(ui, &library);
             self.library_filters_panel(ui, &library, sort_in_toolbar, short);
         } else {
-            self.collection_message(ui);
-            self.collection_journal_note(ui);
-            self.browse_play_scope_bar(ui, !short);
-            // A short window has no room for another row: the same choices are in a
-            // menu beside the systems.
-            if !short {
-                self.missing_games_bar(ui, &library);
-            }
-            self.edition_notices_bar(ui);
             self.batch_selection
                 .retain(|id| library.by_id.contains_key(&id));
             self.browse_play_batch_controls(ui, &library);
             ui.add_space(theme::SPACE_XS);
             self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
+            self.library_more_row(ui, &library, short);
         }
         let indices = self.browse_play_indices();
         let before_grouping = indices.len();
@@ -796,9 +809,8 @@ impl App {
         if !self.filter.platform.is_empty() {
             chosen.push(self.filter.platform.clone());
         }
-        if self.collections.scoped().is_some() {
-            chosen.push("collection".to_string());
-        }
+        // Every hidden choice is named, so a filter inside is never a surprise.
+        chosen.extend(self.library_more_marks());
         let title = if chosen.is_empty() {
             "Collections, systems and view".to_string()
         } else {
@@ -828,7 +840,8 @@ impl App {
             if header.clicked() && !working_in_collection {
                 self.browse_play.filters_open = !open;
             }
-            // Surprise me is a headline action: it keeps its place.
+            // Surprise me stays in this header; the wide layout has it (and
+            // Verify Games) in the Quick actions menu.
             self.browse_play_surprise_button(ui);
         });
         if open {
@@ -840,6 +853,92 @@ impl App {
             ui.add_space(theme::SPACE_XS);
             self.browse_play_systems(ui, library, !sort_in_toolbar, short);
         }
+    }
+
+    /// What the closed More row stands for: every choice inside it that is
+    /// not at its default, so nobody misses games because of a hidden filter.
+    fn library_more_marks(&self) -> Vec<String> {
+        let mut marks = Vec::new();
+        if let Some(view) = self.collections.scoped() {
+            marks.push(if view.favourites {
+                "Favourites".to_string()
+            } else {
+                view.name.clone()
+            });
+        }
+        if self.one_per_game.view.enabled {
+            marks.push("One per Game".into());
+        }
+        if self.filter.show_missing {
+            marks.push("missing games shown".into());
+        }
+        if self.filter.installed_only {
+            marks.push("installed only".into());
+        }
+        // Not a filter, but never to be hidden: games on storage that is not
+        // connected stay listed, and the way to check them is inside.
+        let unreachable: usize = self.library.unavailable.values().sum();
+        if unreachable > 0 && self.collections.scoped().is_none() {
+            marks.push(format!(
+                "{} on storage not connected",
+                thousands(unreachable)
+            ));
+        }
+        marks
+    }
+
+    /// The More button, at the end of the systems row: collections, views and
+    /// missing games, marked with whatever is chosen inside it.
+    fn library_more_toggle(&mut self, ui: &mut egui::Ui) {
+        let working_in_collection = self
+            .collections
+            .scoped()
+            .is_some_and(|view| !view.favourites);
+        let open = self.browse_play.filters_open || working_in_collection;
+        let marks = self.library_more_marks();
+        // The font has no down-pointing triangle: an open row says so in words.
+        let label = match (open, marks.is_empty()) {
+            (false, true) => "▶ More".to_string(),
+            (false, false) => format!("▶ More · {}", marks.join(" · ")),
+            (true, true) => "Fewer".to_string(),
+            (true, false) => format!("Fewer · {}", marks.join(" · ")),
+        };
+        let button = ui.button(label).on_hover_text(
+            "Collections, Favourites, One per Game, missing games and Library Views.",
+        );
+        if button.clicked() && !working_in_collection {
+            self.browse_play.filters_open = !open;
+        }
+    }
+
+    /// What the More button (see `library_more_toggle`) opens: collections,
+    /// views and missing games, the same controls the rows above the games
+    /// used to show.
+    fn library_more_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        library: &super::library::Library,
+        short: bool,
+    ) {
+        self.collection_message(ui);
+        self.collection_journal_note(ui);
+        // A collection being worked in keeps the row open: its sort, rename
+        // and delete controls are what the player is using.
+        let working_in_collection = self
+            .collections
+            .scoped()
+            .is_some_and(|view| !view.favourites);
+        let open = self.browse_play.filters_open || working_in_collection;
+        if open {
+            self.browse_play_scope_bar(ui, !short);
+            // A short window has no room for another row: the same choices
+            // are in a menu beside the systems.
+            if !short {
+                self.missing_games_bar(ui, library);
+            }
+        }
+        // Saved choices that do not apply, and settings that cannot be read.
+        self.edition_notices_bar(ui);
     }
 
     /// The view choices as one button, for a short window.
@@ -1352,7 +1451,13 @@ impl App {
         let measure = |text: &str| super::title_fit::text_width(ui, text, &font) + pad;
         // The artwork toggle is laid out at its narrowest labels; a longer
         // one is shown only where the row has room left for it.
-        let toggle = measure("Done selecting").max(measure(SELECT_FOR_ARTWORK_SHORT));
+        // Counted at the label it really shows: "Done selecting" only while
+        // the picker is open, otherwise the short one.
+        let toggle = if self.batch_selecting {
+            measure("Done selecting").max(measure(SELECT_FOR_ARTWORK_SHORT))
+        } else {
+            measure(SELECT_FOR_ARTWORK_SHORT)
+        };
         let full_extra = (measure(SELECT_FOR_ARTWORK) - toggle).max(0.0);
         let medium_extra = (measure(SELECT_FOR_ARTWORK_MEDIUM) - toggle).max(0.0);
         let switch = measure("List") + measure("Grid") + toggle + measure(BIG_PICTURE) + 3.0 * gap;
@@ -1377,7 +1482,15 @@ impl App {
         let stacked = search < SEARCH_MIN_WIDTH;
         // On one row a longer artwork label may take width from the search,
         // never below the search's minimum.
-        let artwork_in_row = artwork_label_for(room, full_extra, medium_extra, SEARCH_MIN_WIDTH);
+        // The label is chosen so the search keeps a comfortable width after
+        // the reserve: at 1280 wide that is the short "Artwork", not a
+        // search squeezed to a stub.
+        let artwork_in_row = artwork_label_for(
+            room - TOOLBAR_RESERVE,
+            full_extra,
+            medium_extra,
+            SEARCH_COMFORT_WIDTH,
+        );
         let search = if stacked {
             search
         } else {
@@ -1391,7 +1504,12 @@ impl App {
             let menu = measure("View") + gap;
             (available - clear - menu - gap).clamp(SEARCH_MIN_WIDTH.min(available), 300.0)
         } else {
-            search
+            // Measured text runs narrower than the drawn buttons (frames,
+            // rounding): the search gives up a reserve so "Not checked" never
+            // touches Big Picture (seen at 1280 wide: 8 points touched, none
+            // overlapped by about 8). The labels above were chosen from the
+            // unreduced room, as before.
+            (search - TOOLBAR_RESERVE).max(SEARCH_MIN_WIDTH.min(search))
         };
         let attention_filter = |this: &mut Self, ui: &mut egui::Ui| {
             if !blue {
@@ -1439,12 +1557,14 @@ impl App {
             view_toggle(ui, &mut this.filter.list, true, "List");
         };
         ui.horizontal(|ui| {
-            let field = ui.add_sized(
-                [search, 34.0],
-                egui::TextEdit::singleline(&mut self.filter.search)
-                    .hint_text("Search by title or system")
-                    .desired_width(search),
-            );
+            let field = ui
+                .add_sized(
+                    [search, 34.0],
+                    egui::TextEdit::singleline(&mut self.filter.search)
+                        .hint_text("Search games")
+                        .desired_width(search),
+                )
+                .on_hover_text("Search by title or system name.");
             super::pad_shell::mark_suggestions(&field);
             if !self.filter.search.is_empty() && ui.button("Clear").clicked() {
                 self.filter.search.clear();
@@ -1734,12 +1854,16 @@ impl App {
             if short && with_sort {
                 self.view_menu(ui);
             }
-            self.browse_play_verify_button(ui);
-            if !library_compact(ui.ctx()) {
-                self.browse_play_surprise_button(ui);
+            if library_compact(ui.ctx()) {
+                self.browse_play_verify_button(ui);
             }
             if with_sort {
                 self.browse_play_sort_control(ui);
+            }
+            // The wide layout ends the row with More (Verify Games and
+            // Surprise me are in Quick actions).
+            if !library_compact(ui.ctx()) {
+                self.library_more_toggle(ui);
             }
         });
         if let Some(platform) = chosen {
@@ -2043,10 +2167,13 @@ impl App {
             .map(|a| a.2)
             .unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+            // 28 letters fit one row in a 1280 window only with slim buttons.
+            ui.spacing_mut().button_padding.x = 3.0;
+            ui.spacing_mut().interact_size.x = 20.0;
             for (bucket, position) in first.iter().enumerate() {
                 let button = egui::Button::new(RichText::new(bucket_label(bucket)).strong())
-                    .min_size(egui::vec2(28.0, 28.0));
+                    .min_size(egui::vec2(20.0, 24.0));
                 let response = ui
                     .add_enabled(position.is_some(), button)
                     .on_hover_text(format!("Jump to {}", bucket_label(bucket)));
@@ -2063,14 +2190,24 @@ impl App {
     /// "392 games matching "005" in Arcade" with one-click removal of each part.
     fn browse_play_summary(&mut self, ui: &mut egui::Ui, count: usize) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{} {}",
+            // With One per Game the number says what it counts and how many
+            // files stand behind it, so it never reads as games gone missing.
+            let files = match self.browse_play.list_counts {
+                Some((before, after)) if self.one_per_game.view.enabled && before != after => {
+                    Some(before)
+                }
+                _ => None,
+            };
+            let noun = if count == 1 { "game" } else { "games" };
+            let text = match files {
+                Some(files) => format!(
+                    "{} {noun}, one per game ({} files)",
                     thousands(count),
-                    if count == 1 { "game" } else { "games" }
-                ))
-                .strong(),
-            );
+                    thousands(files)
+                ),
+                None => format!("{} {noun}", thousands(count)),
+            };
+            ui.label(RichText::new(text).strong());
             let search = self.filter.search.trim().to_owned();
             if !search.is_empty()
                 && ui
@@ -2216,7 +2353,10 @@ impl App {
 
     /// Title and system, and which copy this is when another shares the title:
     /// favourites belong to one copy, not to a title.
-    fn game_hover(&self, game: &Game) -> String {
+    /// The card's tip: only what the card does not already show. The title
+    /// and system are readable on it, so the tip appears only to tell two
+    /// copies of one title apart.
+    fn game_hover(&self, game: &Game) -> Option<String> {
         let copy = self
             .library
             .has_title_twin(game.archive.id)
@@ -2228,10 +2368,7 @@ impl App {
                 )
             })
             .flatten();
-        match copy {
-            Some(copy) => format!("{}\n{}\n{copy}", game.title, game.platform),
-            None => format!("{}\n{}", game.title, game.platform),
-        }
+        copy.map(|copy| format!("{}\n{}\n{copy}", game.title, game.platform))
     }
 
     /// A whole-card button: picture, two-line title, and "system · status".
@@ -2297,16 +2434,18 @@ impl App {
                 },
             );
             let blue = theme::blue_profile(&child);
-            child.add(
-                egui::Label::new(status_line(
-                    game,
-                    inner.width(),
-                    blue,
-                    self.browse_play.readiness.not_ready_reason(game),
-                ))
-                .wrap()
-                .selectable(false),
-            );
+            child
+                .add(
+                    egui::Label::new(status_line(
+                        game,
+                        inner.width(),
+                        blue,
+                        self.browse_play.readiness.not_ready_reason(game),
+                    ))
+                    .wrap()
+                    .selectable(false),
+                )
+                .on_hover_text(super::status_words::hover(game));
             // The star stays usable while games are multi-selected; it sits
             // beside the selection tick, never under it.
             if !self.batch_selecting {
@@ -2320,9 +2459,11 @@ impl App {
                 self.note_focused_star(badge, id);
             }
             Self::paint_selection_mark(ui, rect, in_set);
-            let response = response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(self.game_hover(game));
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let response = match self.game_hover(game) {
+                Some(tip) => response.on_hover_text(tip),
+                None => response,
+            };
             self.rename_game_menu(&response, id);
             if self.batch_selecting {
                 let mark = if self.batch_selection.contains(id) {
@@ -2434,7 +2575,8 @@ impl App {
                     ))
                     .wrap()
                     .selectable(false),
-                );
+                )
+                .on_hover_text(super::status_words::hover(game));
             });
             // Centred in the row, so below the selection tick in its corner.
             if !self.batch_selecting {
@@ -2444,9 +2586,11 @@ impl App {
                 self.note_focused_star(star, id);
             }
             Self::paint_selection_mark(ui, rect, in_set);
-            let response = response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(self.game_hover(game));
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let response = match self.game_hover(game) {
+                Some(tip) => response.on_hover_text(tip),
+                None => response,
+            };
             self.rename_game_menu(&response, id);
             if self.batch_selecting {
                 let mark = if self.batch_selection.contains(id) {
@@ -2523,7 +2667,7 @@ impl App {
                                             ))
                                             .wrap()
                                             .selectable(false),
-                                        );
+                                        ).on_hover_text(super::status_words::hover(game));
                                         this.game_collection_actions(ui, id, &game.title);
                                     },
                                 );
@@ -2554,7 +2698,7 @@ impl App {
                                         ))
                                         .wrap()
                                         .selectable(false),
-                                    );
+                                    ).on_hover_text(super::status_words::hover(game));
                                 } else {
                                     ui.label(
                                         RichText::new(&game.platform).color(theme::SECONDARY_TEXT),
@@ -3067,11 +3211,11 @@ pub(super) fn retired_note(library: &super::library::Library) -> Option<(String,
     };
     Some((
         format!(
-            "{} older records not listed: their library location was removed and the files are no longer there.",
+            "{} older records not listed",
             thousands(library.retired.len())
         ),
         format!(
-            "Kept in the database, not deleted. {} have a file with the same name in your library that could not be confirmed as the same game; {} were not found in your library.",
+            "Their library location was removed. Kept in the database, not deleted. {} have a file with the same name in your library that could not be confirmed as the same game; {} were not found in your library.",
             thousands(count(Retirement::UnresolvedCopies)),
             thousands(count(Retirement::NotFoundAnywhere))
         ),

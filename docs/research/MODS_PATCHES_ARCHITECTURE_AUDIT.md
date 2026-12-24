@@ -25,7 +25,7 @@ existing staged transaction machinery.
 
 ## Repository state inspected
 
-Inspection was performed in `/home/davedap/emuwiz-main-release-fix`.
+Inspection was performed in `/home/user/emuwiz-main-release-fix`.
 
 - Branch: `main`
 - Starting HEAD: `c6514ef05256c72db5ecf64e1cb64784f94a030e`
