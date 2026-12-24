@@ -1881,10 +1881,10 @@ impl App {
                 &mut self.imagery,
                 EmptyArt::Mascot,
                 "Let's find your games",
-                "No games are listed yet. Start by discovering your game folders. Next: review the folders found before choosing what to scan.",
+                "No games are listed yet. Choose the folder your games are in: EmuWiz adds it, looks through it, and then you can see which system each folder is for.",
                 Some("Add my games"),
             ) {
-                self.go(Route::Section(Section::Sources));
+                self.quick_target(super::quick_actions::QuickTarget::AddFolder);
             }
         } else if self.loaded {
             self.home_systems(ui);

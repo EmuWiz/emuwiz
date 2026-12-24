@@ -1112,7 +1112,7 @@ fn identity_unknown_summary(reason: IdentityUnknownReason) -> GameReadinessSumma
         IdentityUnknownReason::SystemNotChosen => base(
             ReadinessPresentationState::NeedsSystem,
             "Choose a system for this game",
-            "EmuWiz has no trusted system for this file, so it cannot pick an emulator. Choose system lets you set it after reviewing its confirmation. Optional catalogue (DAT) verification is separate and is not what is stopping Play.",
+            "EmuWiz does not know which system this game is for, so it cannot pick an emulator. Choose its system here, or open Detect Systems to settle a whole folder at once. Checking against a catalogue is optional and is not what is stopping Play.",
             IdentitySummary::NeedsReview,
             SourceSummary::RecheckNeeded,
             FirmwareSummary::Unknown,
