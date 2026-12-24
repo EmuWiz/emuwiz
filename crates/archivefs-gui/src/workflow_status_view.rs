@@ -30,6 +30,8 @@ pub(crate) struct Identification {
     pub(crate) waits_for_game: bool,
     /// `games` was counted before EmuWiz was started this time.
     pub(crate) last_known: bool,
+    /// The catalogues changed since `systems_without_catalogue` was counted.
+    pub(crate) lists_outdated: bool,
     pub(crate) systems_without_catalogue: Vec<SystemWithoutCatalogue>,
     /// The parts of each system in the count of this run, once made. Without
     /// the systems that a list EmuWiz keeps up to date is used for.
@@ -74,6 +76,8 @@ pub(crate) struct StatusUi {
     /// The list has changes that wait for Save: a button that saves the list
     /// itself cannot be pressed.
     pub(crate) unsaved: bool,
+    /// The catalogues are being counted: the number on a button may be old.
+    pub(crate) counting: bool,
     /// The old entries the person is asked about before they go.
     pub(crate) removing: Option<PathBuf>,
 }
@@ -372,9 +376,14 @@ fn show_need(
             } else {
                 step.label()
             };
-            let can = !(state.unsaved && matches!(step, Step::UseForNamedSystems { .. }));
+            let can = !((state.unsaved || state.counting)
+                && matches!(step, Step::UseForNamedSystems { .. }));
             let clicked = widgets::action_button(ui, label, style, can)
-                .on_disabled_hover_text("Save or discard the other changes first.")
+                .on_disabled_hover_text(if state.unsaved {
+                    "Save or discard the other changes first."
+                } else {
+                    "EmuWiz is counting your catalogues again."
+                })
                 .clicked();
             match step {
                 Step::FindFile { id, name } => {

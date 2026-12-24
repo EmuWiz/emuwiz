@@ -907,6 +907,49 @@ fn an_update_of_the_catalogues_is_followed_up_without_being_asked() {
     assert!(pass.counts_stale && pass.problem.is_none());
 }
 
+/// Undo in the catalogue page, seen from here: the catalogues change at once,
+/// the count that fits them arrives late.
+#[test]
+fn a_count_begun_before_the_catalogues_changed_does_not_settle_them() {
+    let arrives = |state: &mut State| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.counts_receiver.is_some() {
+            assert!(Instant::now() < deadline, "the count never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+            state.poll_counts();
+        }
+    };
+    let mut state = State::default();
+    assert!(state.status_part().lists_outdated, "nothing is counted yet");
+    state.note_lists(Some(1));
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    arrives(&mut state);
+    assert!(!state.status_part().lists_outdated);
+    // The same catalogues, or a page that has not counted them: no change.
+    state.note_lists(None);
+    state.note_lists(Some(1));
+    assert!(!state.status_part().lists_outdated && !state.counts_stale);
+
+    let (answer, late) = std::sync::mpsc::channel::<()>();
+    state.start_counts(move |_| {
+        let _ = late.recv();
+        Ok(CollectionCounts::default())
+    });
+    state.note_lists(Some(2));
+    assert!(state.status_part().lists_outdated);
+    assert!(state.status_part().updating);
+    answer.send(()).unwrap();
+    arrives(&mut state);
+    assert!(
+        state.status_part().lists_outdated,
+        "that count began before the change"
+    );
+    assert!(state.counts_stale, "counted again by itself");
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    arrives(&mut state);
+    assert!(!state.status_part().lists_outdated);
+}
+
 /// Counting and planning both look at every game: at a start only the count
 /// does, and the first pass follows by itself, whether the count worked or not.
 #[test]

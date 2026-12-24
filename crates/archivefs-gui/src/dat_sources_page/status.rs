@@ -142,6 +142,21 @@ impl DatSourcesPageState {
         false
     }
 
+    /// Changes when another catalogue has no system, or none has. `None`
+    /// until they are counted.
+    pub(crate) fn lists_without_system(&self) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let overview = self.status_counts.overview.as_ref()?;
+        let mut hasher = DefaultHasher::new();
+        for lists in [&overview.choices, &overview.certain] {
+            lists.len().hash(&mut hasher);
+            for one in lists {
+                (&one.id, &one.systems).hash(&mut hasher);
+            }
+        }
+        Some(hasher.finish())
+    }
+
     pub(crate) fn counting_catalogues(&self) -> bool {
         self.status_counts.job.is_some()
     }
@@ -452,6 +467,7 @@ impl DatSourcesPageState {
             games_count_at: identification.count_at,
             games_wait_for_game: identification.waits_for_game,
             games_last_known: identification.last_known,
+            lists_outdated: identification.lists_outdated,
             catalogues_unreadable: self.load_error.is_some(),
             games_unreadable: identification.unreadable,
             systems_without_catalogue: identification.systems_without_catalogue,

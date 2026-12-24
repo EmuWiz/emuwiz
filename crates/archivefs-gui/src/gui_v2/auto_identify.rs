@@ -215,6 +215,17 @@ pub(super) struct State {
     extras_applied: Vec<(String, String)>,
     /// The library or the results changed since the last count.
     counts_stale: bool,
+    /// Which catalogues are without a system, as the catalogue page last said.
+    lists_seen: Option<u64>,
+    /// How often the catalogues or the library changed.
+    lists_changed: u64,
+    /// `lists_changed` when the running count began, and when the one that is
+    /// shown did. `None` before the first count of this run.
+    counting_lists: u64,
+    lists_counted: Option<u64>,
+    /// Tests of the window set a count without making one.
+    #[cfg(test)]
+    counted_for_test: bool,
 }
 
 impl Default for State {
@@ -264,6 +275,12 @@ impl Default for State {
             extras_answer: None,
             extras_applied: Vec::new(),
             counts_stale: true,
+            lists_seen: None,
+            lists_changed: 0,
+            counting_lists: 0,
+            lists_counted: None,
+            #[cfg(test)]
+            counted_for_test: false,
         }
     }
 }
@@ -352,6 +369,7 @@ impl State {
             // A scan, a catalogue change or another page reloaded the library.
             self.counts_stale = true;
             if !std::mem::take(&mut self.own_reload) {
+                self.lists_changed += 1;
                 self.forget_plans();
                 self.ask(now + FIRST_DELAY);
             }
@@ -561,11 +579,35 @@ impl State {
                     .push((source_id.to_string(), platform.to_string()));
             }
             self.counts_stale = true;
+            self.lists_changed += 1;
             // The list belongs to another system now; what was planned with it
             // does not hold, although the lists themselves are the same.
             self.forget_plans();
         }
         self.extras_answer = Some(answer);
+    }
+
+    /// The catalogue page says which catalogues are without a system. That
+    /// changes at once, for example with Undo; how many of them the games wait
+    /// for is known only after the next count.
+    pub(super) fn note_lists(&mut self, lists: Option<u64>) {
+        let Some(lists) = lists else {
+            return;
+        };
+        let seen = self.lists_seen.replace(lists);
+        if seen.is_some_and(|seen| seen != lists) {
+            self.lists_changed += 1;
+            self.counts_stale = true;
+        }
+    }
+
+    /// The count shown was not made with the catalogues as they are now.
+    fn lists_outdated(&self) -> bool {
+        #[cfg(test)]
+        if self.counted_for_test {
+            return false;
+        }
+        !self.nothing_scanned && self.lists_counted != Some(self.lists_changed)
     }
 
     pub(super) fn counts_wanted(&self, frame: Frame) -> bool {
@@ -591,6 +633,7 @@ impl State {
         self.counts_cancel = Some(cancel.clone());
         self.counts_receiver = Some(receiver);
         self.counts_stale = false;
+        self.counting_lists = self.lists_changed;
         let progress = Arc::new(AtomicU64::new(0));
         self.counts_progress = progress.clone();
         self.counts_moved = None;
@@ -648,6 +691,7 @@ impl State {
                 self.by_system = Some(Arc::new(own_lists_only.collect()));
                 // An update of the catalogues arrived meanwhile: nobody has to ask.
                 self.counts_stale |= counts.catalogues_changed;
+                self.lists_counted = (!counts.catalogues_changed).then_some(self.counting_lists);
                 // A library that can be counted has been scanned.
                 self.nothing_scanned = false;
                 self.counts = Some(counts);
@@ -761,6 +805,7 @@ impl State {
             }),
             waits_for_game,
             last_known: self.counts.is_none() && last.is_some() && !self.nothing_scanned,
+            lists_outdated: self.lists_outdated(),
             change: last.as_ref().and_then(|last| last.change),
             systems_without_catalogue: last
                 .map(|last| last.systems_without_catalogue)
@@ -771,6 +816,13 @@ impl State {
         }
     }
 
+    /// The count set for a test is an old one from now on.
+    #[cfg(test)]
+    pub(super) fn count_is_old_for_test(&mut self) {
+        self.counted_for_test = false;
+        self.lists_counted = None;
+    }
+
     #[cfg(test)]
     pub(super) fn games_wait_for_a_catalogue_for_test(&mut self, systems: &[&str]) {
         use archivefs_core::dat::workflow_status::SystemWithoutCatalogue;
@@ -779,6 +831,7 @@ impl State {
             games: 3,
             ..Default::default()
         };
+        self.counted_for_test = true;
         self.status_counts = Some(LastCount {
             systems_without_catalogue: systems.iter().map(waits).collect(),
             ..Default::default()
@@ -886,6 +939,7 @@ impl State {
                 }
                 self.saved |= report.saved() > 0;
                 self.counts_stale |= report.saved() > 0 || report.catalogues_changed;
+                self.lists_changed += u64::from(report.catalogues_changed);
                 self.totals.read += report.read();
                 self.totals.verified += report.verified();
                 self.totals.no_match += report.no_match();

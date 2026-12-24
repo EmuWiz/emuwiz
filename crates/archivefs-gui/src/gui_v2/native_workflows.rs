@@ -3894,6 +3894,12 @@ impl NativeWorkflows {
         page.is_some_and(crate::dat_sources_page::DatSourcesPageState::has_no_catalogue)
     }
 
+    /// See [`crate::dat_sources_page::DatSourcesPageState::lists_without_system`].
+    pub(super) fn lists_without_system(&self) -> Option<u64> {
+        let page = self.app.sources_ui.dat_sources_page.as_ref()?;
+        page.lists_without_system()
+    }
+
     /// The one status, on the catalogue page and in Activity. Returns what
     /// is not done here: a step of identification, or a page to open.
     pub(super) fn show_workflow_status(
@@ -3921,6 +3927,7 @@ impl NativeWorkflows {
         }
         let ui_state = &mut self.status_ui;
         ui_state.unsaved = page.is_dirty();
+        ui_state.counting = page.counting_catalogues();
         let ask = if part == StatusPart::Details {
             crate::workflow_status_view::show_details(ui, &status, ui_state)
         } else if part == StatusPart::Offers {

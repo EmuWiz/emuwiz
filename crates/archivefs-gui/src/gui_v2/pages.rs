@@ -4823,12 +4823,15 @@ impl App {
         use crate::workflow_status_view::Ask;
         use archivefs_core::dat::workflow_status::Step;
         self.auto_identify.library_numbers = self.verified_and_all();
-        let part = self.auto_identify.status_part();
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),
             ))
         });
+        // Before the status is made: after Undo no old number is drawn once.
+        self.auto_identify
+            .note_lists(workflows.lists_without_system());
+        let part = self.auto_identify.status_part();
         let now = std::time::Instant::now();
         match workflows.show_workflow_status(ui, part, shown) {
             Some(Ask::Pause) => self.auto_identify.stop_for_session(),

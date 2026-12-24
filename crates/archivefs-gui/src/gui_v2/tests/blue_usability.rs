@@ -566,6 +566,35 @@ fn all_that_wait_for_a_system_are_used_from_the_top_of_the_page() {
     assert_eq!(said(&output, used), 0);
 }
 
+/// Until the count that fits the catalogues is there, no old number is shown
+/// and none can be pressed.
+#[test]
+fn an_old_number_of_catalogues_is_neither_shown_nor_pressed() {
+    let context = egui::Context::default();
+    let lists = [("Nintendo - Game Boy (Private)", ""); 3];
+    let (_folder, mut app) = dat_page(&context, &lists, &["Game Boy"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while seen(&frame(&context, &mut app, DAT_WINDOW), "Use all 3").is_none() {
+        assert!(std::time::Instant::now() < deadline, "no button");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    app.auto_identify.count_is_old_for_test();
+    // Already in the next picture.
+    let output = frame(&context, &mut app, DAT_WINDOW);
+    let page = text(&output);
+    let mut old = page.iter();
+    let old = old.any(|one| one.contains("Use all") || one.contains("3 catalogues for games"));
+    assert!(!old, "{page:#?}");
+    let counting = "EmuWiz is counting which ones\u{2026}";
+    assert!(page.iter().any(|one| one.contains(counting)), "{page:#?}");
+    assert!(seen(&output, "Review these lists").is_some(), "{page:#?}");
+    app.auto_identify
+        .games_wait_for_a_catalogue_for_test(&["Game Boy"]);
+    let output = settled(&context, &mut app);
+    let back = seen(&output, "Use all 3");
+    assert!(back.is_some(), "{:#?}", text(&output));
+}
+
 /// Far down in a long list: what became of a choice, and Undo, are where the
 /// button was, and the page keeps its place.
 #[test]

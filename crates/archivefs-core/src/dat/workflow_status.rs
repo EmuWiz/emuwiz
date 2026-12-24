@@ -42,6 +42,10 @@ pub struct StatusFacts {
     pub games_wait_for_game: bool,
     /// `games` was counted before EmuWiz was started this time.
     pub games_last_known: bool,
+    /// The catalogues changed after `systems_without_catalogue` was counted, or
+    /// it is from before this start: which of them the games wait for is not
+    /// known now, and a number made of both would be wrong.
+    pub lists_outdated: bool,
     /// Counting them failed, so "counting" would be wrong as well.
     pub catalogues_unreadable: bool,
     pub games_unreadable: bool,
@@ -655,6 +659,8 @@ pub struct WorkflowStatus {
     pub games_wait_for_game: bool,
     /// `games` was counted before EmuWiz was started this time.
     pub games_last_known: bool,
+    /// See [`StatusFacts::lists_outdated`].
+    pub lists_outdated: bool,
     pub catalogues_unreadable: bool,
     pub games_unreadable: bool,
     pub systems_without_catalogue: Vec<SystemWithoutCatalogue>,
@@ -730,6 +736,7 @@ impl WorkflowStatus {
             games_count_at: facts.games_count_at,
             games_wait_for_game: facts.games_wait_for_game,
             games_last_known: facts.games_last_known,
+            lists_outdated: facts.lists_outdated,
             catalogues_unreadable: facts.catalogues_unreadable,
             games_unreadable: facts.games_unreadable,
             systems_without_catalogue: facts.systems_without_catalogue,
@@ -1086,13 +1093,20 @@ impl WorkflowStatus {
         let to_set = for_waiting_games(&c.choices, waiting).len()
             + for_waiting_games(&c.certain, waiting).len();
         let to_set = to_set.min(c.without_system);
+        // Which of them the games wait for is being counted.
+        let (to_set, not_needed, no_system) = if self.lists_outdated {
+            (0, 0, c.without_system)
+        } else {
+            (to_set, c.without_system - to_set, 0)
+        };
         let is = |n: usize, one: &str, many: &str| {
             (n > 0).then(|| format!("{} {}", number(n), if n == 1 { one } else { many }))
         };
         let parts: Vec<String> = [
+            is(no_system, "has no system set", "have no system set"),
             is(to_set, "waits for its system", "wait for their system"),
             is(
-                c.without_system - to_set,
+                not_needed,
                 "is not needed for your games",
                 "are not needed for your games",
             ),
@@ -1168,6 +1182,12 @@ fn same_system(a: &str, b: &str) -> bool {
 fn needs(facts: &StatusFacts) -> Vec<Need> {
     let mut needs: Vec<Need> = Vec::new();
     let mut at_once = None;
+    // A number that is being counted again is shown as such.
+    let updating = if facts.games_updating || facts.games_last_known {
+        " (updating\u{2026})"
+    } else {
+        ""
+    };
     let mut add = |needed: bool, sentence: String, step: Step| {
         needs.push(Need {
             sentence,
@@ -1323,7 +1343,7 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             ),
         }
         let certain = for_waiting_games(&catalogues.certain, &facts.systems_without_catalogue);
-        if !certain.is_empty() {
+        if !certain.is_empty() && !facts.lists_outdated {
             add(
                 false,
                 if certain.len() == 1 {
@@ -1340,7 +1360,20 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             );
         }
         let choices = for_waiting_games(&catalogues.choices, &facts.systems_without_catalogue);
-        if !choices.is_empty() {
+        if !choices.is_empty() && facts.lists_outdated {
+            add(
+                false,
+                format!(
+                    "Some catalogues for games you have are not in use yet. {}",
+                    if facts.games_updating {
+                        "EmuWiz is counting which ones\u{2026}"
+                    } else {
+                        "It counts which ones when identification goes on."
+                    }
+                ),
+                Step::ChooseSystems,
+            );
+        } else if !choices.is_empty() {
             add(
                 false,
                 format!(
@@ -1377,7 +1410,7 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         add(
             true,
             format!(
-                "{} you to say which title is yours.",
+                "{} you to say which title is yours{updating}.",
                 counted(games.need_choice, "game needs", "games need")
             ),
             Step::ChooseMatches,
@@ -1423,6 +1456,7 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         let off = switched_off_but_wanted(catalogues, &facts.systems_without_catalogue);
         let sentence = match off.as_slice() {
             [] => None,
+            _ if facts.lists_outdated => None,
             [one] => Some(format!(
                 "\u{201c}{}\u{201d} is for {} games you have, but it is switched off.",
                 one.name, one.system
@@ -1446,7 +1480,7 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         add(
             false,
             format!(
-                "{} in {} {}.",
+                "{} in {} {}{updating}.",
                 counted(games, "game", "games"),
                 counted(facts.systems_without_catalogue.len(), "system", "systems"),
                 if games == 1 {
@@ -1464,7 +1498,7 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         let certain =
             for_waiting_games(&catalogues.certain, &facts.systems_without_catalogue).len();
         let unused = catalogues.without_system.saturating_sub(choices + certain);
-        if unused > 0 && facts.games.is_some() {
+        if unused > 0 && facts.games.is_some() && !facts.lists_outdated {
             add(
                 false,
                 format!(
@@ -1793,6 +1827,65 @@ mod tests {
         assert_eq!(status.systems_to_choose().len(), 1);
         assert!(status.needs.iter().any(|need| need.step == Step::ShowUnused
             && need.sentence.starts_with("298 catalogues are not needed")));
+    }
+
+    /// Undo gives many catalogues back at once, while the games were counted
+    /// with them in use: what both say together is no number to show.
+    #[test]
+    fn a_number_that_is_being_counted_again_is_never_shown_as_a_fact() {
+        let mut facts = counted_facts();
+        let one = |id: &str, system: &str| SystemChoice {
+            id: id.into(),
+            name: id.into(),
+            systems: vec![system.into()],
+        };
+        let catalogues = facts.catalogues.as_mut().unwrap();
+        catalogues.without_system = 4;
+        catalogues.choices = vec![
+            one("a", "GameBoy"),
+            one("b", "GameBoy"),
+            one("c", "Mega Drive"),
+        ];
+        catalogues.certain = vec![one("d", "GameBoy")];
+        facts.games.as_mut().unwrap().need_choice = 20;
+        facts.systems_without_catalogue = vec![SystemWithoutCatalogue {
+            system: "GameBoy".into(),
+            games: 5,
+            ..Default::default()
+        }];
+        let has = |status: &WorkflowStatus, words: &str| {
+            let mut needs = status.needs.iter();
+            needs.any(|need| need.sentence.contains(words))
+        };
+        facts.lists_outdated = true;
+        facts.games_updating = true;
+        let status = WorkflowStatus::new(facts.clone());
+        let mut needs = status.needs.iter();
+        let ask = needs
+            .find(|need| need.step == Step::ChooseSystems)
+            .expect("still offered");
+        assert_eq!(ask.or, None, "no button for all");
+        assert!(ask.sentence.ends_with("counting which ones\u{2026}"));
+        assert!(!ask.sentence.contains(|one: char| one.is_ascii_digit()));
+        assert!(!status.needs.iter().any(|need| matches!(
+            need.step,
+            Step::UseForNamedSystems { .. } | Step::SetSystems { .. } | Step::ShowUnused
+        )));
+        assert!(has(&status, "say which title is yours (updating\u{2026})."));
+        assert!(has(&status, "covers them yet (updating\u{2026})."));
+        assert!(!status.count_lines()[0].contains("not needed"));
+
+        // Nothing is on its way while identification is paused.
+        facts.games_updating = false;
+        let status = WorkflowStatus::new(facts.clone());
+        assert!(has(&status, "when identification goes on."));
+
+        facts.lists_outdated = false;
+        let status = WorkflowStatus::new(facts);
+        assert!(has(&status, "2 catalogues for games you have"));
+        assert!(!has(&status, "updating"));
+        let mut needs = status.needs.iter();
+        assert!(needs.any(|need| need.step.label() == "Use all 2"));
     }
 
     #[test]
