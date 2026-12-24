@@ -189,6 +189,7 @@ pub(crate) fn adapter_name(adapter_id: &str) -> &'static str {
         "cemu" => "Cemu",
         "scummvm" => "ScummVM",
         "sameboy" => "SameBoy",
+        "mame_software" => "MAME",
         "dosbox" => "DOSBox",
         "dosbox-staging" => "DOSBox Staging",
         "stella" => "Stella",
@@ -237,6 +238,28 @@ fn candidate_from_mapping(
     findings: Option<&[Finding]>,
 ) -> EmulatorSetupCandidate {
     let name = adapter_name(adapter_id);
+    if adapter_id == "mame_software" {
+        // MAME plays these systems through one of its own machines plus the
+        // game as media; the machine's BIOS zip is the player's to supply.
+        let machine = archivefs_core::launch::mame_software::SOFTWARE_MACHINES
+            .iter()
+            .find(|machine| machine.platform == mapping.platform_id);
+        let reason = match machine {
+            Some(machine) => format!(
+                "MAME plays this system through its \"{}\" machine. It needs MAME installed and the machine's BIOS zip, \"{}.zip\", which you supply in a MAME ROM folder; EmuWiz does not include it. Opening a game here shows whether anything is still missing.",
+                machine.machine, machine.bios_set
+            ),
+            None => "MAME plays this system through one of its machines. Opening a game here shows whether anything is still missing.".to_string(),
+        };
+        return EmulatorSetupCandidate {
+            platform_id: mapping.platform_id,
+            adapter_id,
+            name,
+            state: CandidateState::NotChecked,
+            reason,
+            evidence: Vec::new(),
+        };
+    }
     if adapter_id == "shadps4" {
         return EmulatorSetupCandidate {
             platform_id: mapping.platform_id,
@@ -328,6 +351,9 @@ pub(crate) fn build_candidates(
         search.is_empty()
             || candidate.name.to_ascii_lowercase().contains(&search)
             || candidate.platform_id.to_ascii_lowercase().contains(&search)
+            || archivefs_core::platform::display_name_for(candidate.platform_id)
+                .to_ascii_lowercase()
+                .contains(&search)
             || candidate.adapter_id.to_ascii_lowercase().contains(&search)
     };
     let mut candidates = Vec::new();
@@ -646,7 +672,7 @@ pub(crate) fn show(
                     "All platforms"
                 }
             } else {
-                &state.platform_filter
+                archivefs_core::platform::display_name_for(&state.platform_filter)
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(
@@ -662,7 +688,7 @@ pub(crate) fn show(
                     ui.selectable_value(
                         &mut state.platform_filter,
                         mapping.platform_id.to_string(),
-                        mapping.platform_id,
+                        archivefs_core::platform::display_name_for(mapping.platform_id),
                     );
                 }
             });
@@ -782,7 +808,12 @@ pub(crate) fn show(
                                 if simple { ui.strong(label); }
                                 else { widgets::status_badge(ui, label, candidate.state.tone()); }
                             });
-                            ui.label(egui::RichText::new(candidate.platform_id).color(theme::muted(ui)));
+                            ui.label(
+                                egui::RichText::new(archivefs_core::platform::display_name_for(
+                                    candidate.platform_id,
+                                ))
+                                .color(theme::muted(ui)),
+                            );
                             if simple { ui.label("Open Change setup to see what is configured and what to do next. Your games are unchanged."); }
                             egui::CollapsingHeader::new(if simple { "Change setup" } else { "Setup details" })
                                 .id_salt(("candidate-setup", candidate.adapter_id, candidate.platform_id))
@@ -1182,6 +1213,53 @@ mod tests {
             .expect("standalone RMG candidate for N64");
         assert_eq!(rmg.name, "RMG");
         assert_ne!(rmg.name, "Supported emulator");
+    }
+
+    #[test]
+    fn mame_software_systems_are_named_mame_and_say_what_the_player_supplies() {
+        for (platform, machine) in [
+            ("Acorn Archimedes", "aa310"),
+            ("Acorn Electron", "electron"),
+            ("CasioLoopy", "casloopy"),
+        ] {
+            let candidates =
+                build_candidates(None, RetroArchSetupStatus::NotChecked, Some(platform), "");
+            let card = candidates
+                .iter()
+                .find(|c| c.adapter_id == "mame_software")
+                .unwrap_or_else(|| panic!("{platform}: no MAME card"));
+            assert_eq!(card.name, "MAME", "{platform}");
+            assert!(
+                card.reason.contains(&format!("\"{machine}\" machine"))
+                    && card.reason.contains(&format!("{machine}.zip"))
+                    && card.reason.contains("you supply"),
+                "{platform}: {}",
+                card.reason
+            );
+        }
+        // No card of any system falls back to the generic name.
+        for candidate in build_candidates(None, RetroArchSetupStatus::NotChecked, None, "") {
+            assert_ne!(
+                candidate.name, "Supported emulator",
+                "{} / {}",
+                candidate.platform_id, candidate.adapter_id
+            );
+        }
+    }
+
+    #[test]
+    fn systems_are_shown_and_searched_by_the_name_people_write() {
+        use archivefs_core::platform::display_name_for;
+        assert_eq!(display_name_for("WiiU"), "Nintendo Wii U");
+        assert_eq!(display_name_for("CasioLoopy"), "Casio Loopy");
+        // A search for the written name finds the card whose stored id differs.
+        let found = build_candidates(None, RetroArchSetupStatus::NotChecked, None, "wii u");
+        assert!(
+            found
+                .iter()
+                .any(|c| c.platform_id == "WiiU" && c.adapter_id == "cemu"),
+            "searching the written name finds the Wii U card"
+        );
     }
 
     #[test]
