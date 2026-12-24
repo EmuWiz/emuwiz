@@ -904,3 +904,66 @@ fn steps_left_after_the_record_was_saved_count_twice_but_undo_once() {
     assert_eq!((undone.back, undone.left), (1, 0));
     assert_eq!(lib.system_of("amiga/Game.iso"), None);
 }
+
+#[test]
+fn a_line_cut_in_a_multi_byte_character_is_only_a_cut_line() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Game.iso", None);
+    let journal = steps_path(&record_path(&lib.db_path));
+    // "é" is two bytes; the line stops after the first.
+    let mut cut = b"[{\"archive_id\":1,\"platform\":\"".to_vec();
+    cut.push(0xC3);
+    std::fs::write(&journal, cut).unwrap();
+    assert!(load(&record_path(&lib.db_path)).is_ok());
+    look_again_stoppable(&mut lib.db, &lib.db_path, &lib.store, &|| false).unwrap();
+    assert_eq!(undoable(&lib.db, &lib.db_path), 1);
+}
+
+/// Measures the passes on a COPY of a library (never the live one). Run by
+/// hand: `MORPHEUS_MEASURE_DIR=<0700 scratch dir with data/library.sqlite3>`.
+#[test]
+#[ignore]
+fn measure_the_automatic_passes_on_a_library_copy() {
+    use std::time::Instant;
+    let Some(dir) = std::env::var_os("MORPHEUS_MEASURE_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let db_path = dir.join("data/library.sqlite3");
+    let store = dir.join("cfg");
+    std::fs::create_dir_all(&store).unwrap();
+    let mut db = Database::open_or_create(&db_path).unwrap();
+    for run in 1..=2 {
+        let started = Instant::now();
+        let mut last = Instant::now();
+        let mut longest = std::time::Duration::ZERO;
+        let mut steps = 0usize;
+        let looked = look_again_stoppable(&mut db, &db_path, &store, &|| {
+            longest = longest.max(last.elapsed());
+            last = Instant::now();
+            steps += 1;
+            false
+        })
+        .unwrap();
+        let look_time = started.elapsed();
+        let started = Instant::now();
+        let confirmed = confirm_named_stoppable(
+            &mut db,
+            &db_path,
+            &store,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        println!(
+            "MEASURE run {run}: look {:?} ({steps} steps, longest step incl. pause {:?}, set {:?}); confirm {:?} ({:?})",
+            look_time,
+            longest,
+            looked.map(|l| l.set),
+            started.elapsed(),
+            confirmed.map(|c| (c.folders, c.games)),
+        );
+        for name in [FILE_NAME, "folder-name-systems.steps"] {
+            let size = std::fs::metadata(db_path.with_file_name(name)).map_or(0, |m| m.len());
+            println!("MEASURE run {run}: {name} {size} bytes");
+        }
+    }
+}

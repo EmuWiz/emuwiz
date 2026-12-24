@@ -115,17 +115,30 @@ fn append_step(path: &Path, items: &[Item]) -> crate::Result<()> {
     if !created {
         // A last line cut off by a crash was only planned (the library never
         // followed): it is cut away before the next step is appended, so two
-        // steps never run together into one unreadable line.
-        let text = std::fs::read(&steps).map_err(database_error)?;
-        let keep = text
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |index| index + 1);
-        if keep < text.len() {
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&steps)
+        // steps never run together into one unreadable line. Only the file's
+        // last byte is looked at; the whole file is read only when that is
+        // not a line break (after a crash).
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&steps)
+            .map_err(database_error)?;
+        let length = file.metadata().map_err(database_error)?.len();
+        let mut last = [b'\n'];
+        if length > 0 {
+            file.seek(SeekFrom::Start(length - 1))
                 .map_err(database_error)?;
+            file.read_exact(&mut last).map_err(database_error)?;
+        }
+        if last[0] != b'\n' {
+            file.seek(SeekFrom::Start(0)).map_err(database_error)?;
+            let mut text = Vec::new();
+            file.read_to_end(&mut text).map_err(database_error)?;
+            let keep = text
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |index| index + 1);
             file.set_len(keep as u64).map_err(database_error)?;
             file.sync_data().map_err(database_error)?;
         }
@@ -153,8 +166,8 @@ fn append_step(path: &Path, items: &[Item]) -> crate::Result<()> {
 fn load(path: &Path) -> crate::Result<Record> {
     let mut record = load_file(path)?;
     let steps = steps_path(path);
-    let text = match std::fs::read_to_string(&steps) {
-        Ok(text) => text,
+    let bytes = match std::fs::read(&steps) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(record),
         Err(error) => {
             return Err(database_error(format!(
@@ -163,10 +176,15 @@ fn load(path: &Path) -> crate::Result<Record> {
             )));
         }
     };
-    let ends_cleanly = text.ends_with('\n');
-    let lines: Vec<&str> = text.lines().collect();
+    // Judged line by line as bytes: a line cut in the middle of a character
+    // is only a cut line, never a reason to call the whole file unreadable.
+    let ends_cleanly = bytes.ends_with(b"\n");
+    let mut lines: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
+    if ends_cleanly {
+        lines.pop();
+    }
     for (index, line) in lines.iter().enumerate() {
-        match serde_json::from_str::<Vec<Item>>(line) {
+        match serde_json::from_slice::<Vec<Item>>(line) {
             Ok(items) => record.last.items.extend(items),
             Err(_) if index + 1 == lines.len() && !ends_cleanly => {}
             Err(error) => {
