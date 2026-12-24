@@ -790,6 +790,20 @@ fn journal_folders(journal: &Path, ids: &[String]) -> (Vec<FolderMoveRecord>, Ve
     (folders, notes)
 }
 
+/// Whether any game of `transaction` is still moved (or half-moved) and so has
+/// something to put back.
+fn still_to_undo(transaction: &archivefs_core::dat::rename_apply::RenameTransaction) -> bool {
+    transaction.entries.iter().any(|entry| {
+        matches!(
+            entry.state,
+            EntryState::Applied
+                | EntryState::Applying
+                | EntryState::RollingBack
+                | EntryState::RollbackFailed
+        )
+    })
+}
+
 /// Each page transaction as the journal holds it now. One already put back is
 /// dropped (it must never be recorded as applied again); one the journal
 /// cannot give is named and left untouched.
@@ -807,14 +821,21 @@ fn journal_transactions(
     for transaction in held {
         let id = transaction.transaction_id;
         match journal_path(journal, &id).map(|path| read_journal(&path)) {
+            // Fully put back, or finalised: nothing left to undo.
             Some(Ok(now))
                 if matches!(
                     now.state,
-                    TransactionState::Applied | TransactionState::RollbackFailed
-                ) =>
-            {
-                fresh.push(now)
-            }
+                    TransactionState::RolledBack | TransactionState::Finalised
+                ) => {}
+            // Undo is unavailable for it: said, never dropped quietly.
+            Some(Ok(now)) if now.state == TransactionState::Finalising => notes.push(format!(
+                "organisation {id} is being finalised, so Undo is not available for it here"
+            )),
+            // A stopped or partly failed run (ApplyFailed), a rollback a dead
+            // worker left (RollingBack), a failed rollback: anything with a
+            // game still moved goes to the rollback.
+            Some(Ok(now)) if still_to_undo(&now) => fresh.push(now),
+            // Nothing was ever moved (planned, or every entry refused).
             Some(Ok(_)) => {}
             _ => notes.push(format!(
                 "organisation {id} cannot be read from the journal and was left untouched"
@@ -989,6 +1010,7 @@ fn run_undo(
     use archivefs_core::dat::rom_organisation::playlist_follow as follow;
     // `pending` keeps the original order; popping takes the newest first.
     let mut pending_folders = folders;
+    let mut kept_folders: Vec<FolderMoveRecord> = Vec::new();
     while let Some(mut record) = pending_folders.pop() {
         if progress.cancel.load(Ordering::Relaxed) {
             pending_folders.push(record);
@@ -1002,7 +1024,11 @@ fn run_undo(
                     back.insert(record.destination.clone(), record.source.clone());
                 }
             }
-            Err(why) => problems.push(format!("{}: {why}", record.destination.display())),
+            // Not put back: it keeps its place in the last run's list.
+            Err(why) => {
+                problems.push(format!("{}: {why}", record.destination.display()));
+                kept_folders.push(record);
+            }
         }
         progress.done.fetch_add(1, Ordering::Relaxed);
     }
@@ -1061,11 +1087,13 @@ fn run_undo(
                 RollbackResult::RollbackFailed { failed } => {
                     keep = true;
                     progress.done.fetch_add(1, Ordering::Relaxed);
-                    problems.extend(
-                        failed
-                            .into_iter()
-                            .map(|(p, why)| format!("{}: {why}", p.display())),
-                    );
+                    for (path, why) in failed {
+                        if why.starts_with("rollback cancelled") {
+                            not_reached_games += 1;
+                        } else {
+                            problems.push(format!("{}: {why}", path.display()));
+                        }
+                    }
                 }
             },
             Err(error) => {
@@ -1096,8 +1124,12 @@ fn run_undo(
     // order) then the partly done ones (the newest last, taken first).
     kept.reverse();
     pending.extend(kept);
-    let not_put_back = pending_folders.len() + pending.len();
-    let mut message = if problems.is_empty() {
+    kept_folders.reverse();
+    let not_put_back = pending_folders.len() + pending.len() + kept_folders.len();
+    let mut message = if problems.is_empty() && restored == 0 {
+        // Never "everything is back" when nothing was put back.
+        format!("Nothing was left to put back.{playlists}")
+    } else if problems.is_empty() {
         format!(
             "Undo reversed {restored} move(s): every game, set and game folder is back where it was, with its previous system.{playlists}"
         )
@@ -1127,7 +1159,10 @@ fn run_undo(
     }
     UndoOutcome {
         message,
-        left_folders: pending_folders,
+        left_folders: {
+            pending_folders.extend(kept_folders);
+            pending_folders
+        },
         left_transactions: pending,
     }
 }
@@ -1546,6 +1581,108 @@ mod tests {
         assert!(notes[0].contains("1766000000001-broken") && notes[0].contains("left untouched"));
         let text = std::fs::read_to_string(dir.join("1766000000001-broken.json")).unwrap();
         assert_eq!(text, "{ not a record", "never overwritten");
+    }
+
+    fn transaction_in(
+        state: archivefs_core::dat::rename_apply::model::TransactionState,
+        entry_state: EntryState,
+    ) -> archivefs_core::dat::rename_apply::RenameTransaction {
+        use archivefs_core::dat::rename_apply::model::{
+            ObjectIdentity, ObjectKind, TransactionEntry,
+        };
+        let entry = TransactionEntry {
+            source_path: PathBuf::from("/nonexistent/roms/a.nes"),
+            destination_path: PathBuf::from("/nonexistent/roms/NES/a.nes"),
+            original_basename: "a.nes".into(),
+            proposed_basename: "a.nes".into(),
+            identity: ObjectIdentity {
+                size_bytes: 1,
+                modified_unix: 1,
+                kind: ObjectKind::RegularFile,
+                ino: 1,
+                dev: 1,
+                freshness: None,
+            },
+            operation: Default::default(),
+            preflight_passed: true,
+            preflight_failures: Vec::new(),
+            state: entry_state,
+            failure_reason: None,
+            applied_at_unix: Some(1),
+            rolled_back_at_unix: None,
+            unknown: Default::default(),
+        };
+        archivefs_core::dat::rename_apply::RenameTransaction {
+            transaction_id: "1766000000002-made-up".into(),
+            plan_generation: 1,
+            classifier_version: None,
+            created_at_unix: 0,
+            source_scan_root: "/nonexistent/roms".into(),
+            state,
+            entries: vec![entry],
+            created_directories: Vec::new(),
+            recovery_resolution: None,
+            recovery_resolved_at_unix: None,
+            unknown: Default::default(),
+        }
+    }
+
+    /// A stopped or partly failed run (ApplyFailed with a game already moved)
+    /// and a rollback a dead worker left (RollingBack) still have something to
+    /// put back: they go to the rollback, never dropped without a word.
+    #[test]
+    fn a_stopped_run_and_a_half_done_rollback_are_still_undone() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        for (state, entry) in [
+            (T::ApplyFailed, EntryState::Applied),
+            (T::RollingBack, EntryState::RollingBack),
+            (T::RollbackFailed, EntryState::RollbackFailed),
+            (T::Applied, EntryState::Applied),
+        ] {
+            let journal = tempfile::tempdir().unwrap();
+            let held = transaction_in(state, entry);
+            archivefs_core::dat::rename_apply::journal::write_journal(journal.path(), &held)
+                .unwrap();
+            let (fresh, notes) = journal_transactions(journal.path(), vec![held]);
+            assert_eq!(fresh.len(), 1, "{state:?} goes to the rollback");
+            assert!(notes.is_empty(), "{notes:?}");
+        }
+    }
+
+    /// Only a rolled-back (or never-moved) transaction is dropped, and the
+    /// message never claims games are back when none was put back.
+    #[test]
+    fn only_a_fully_rolled_back_transaction_is_dropped_and_nothing_is_claimed() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        let journal = tempfile::tempdir().unwrap();
+        let done = transaction_in(T::RolledBack, EntryState::RolledBack);
+        archivefs_core::dat::rename_apply::journal::write_journal(journal.path(), &done).unwrap();
+        let (fresh, notes) = journal_transactions(journal.path(), vec![done]);
+        assert!(fresh.is_empty() && notes.is_empty());
+        let outcome = run_undo(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            journal.path(),
+            &Progress::default(),
+        );
+        assert_eq!(outcome.message, "Nothing was left to put back.");
+        assert!(!outcome.message.contains("every game"));
+    }
+
+    /// A folder that could not be put back keeps its place in the last run.
+    #[test]
+    fn a_folder_that_could_not_be_put_back_stays_in_the_list() {
+        let journal = journal_with_dev_10_5_record();
+        let record = list_committed_in(journal.path()).remove(0).record;
+        let outcome = run_undo(
+            vec![record],
+            Vec::new(),
+            Vec::new(),
+            journal.path(),
+            &Progress::default(),
+        );
+        assert_eq!(outcome.left_folders.len(), 1, "refused, so still listed");
     }
 
     /// One drive that does not answer does not silence a healthy one: the
