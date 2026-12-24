@@ -1947,3 +1947,28 @@ fn each_emulator_specific_blocker_leads_to_a_button_that_puts_it_right_or_to_non
     seen.dedup();
     assert_eq!(seen.len(), CASES.len());
 }
+
+#[test]
+fn two_blockers_of_one_cause_with_different_sentences_are_two_points_the_program_first() {
+    // Settings missing and the program missing are both "emulator setup".
+    let both = summary_for(&[
+        LaunchBlockerKind::DosBoxConfigMissing,
+        LaunchBlockerKind::MameEmulatorUnavailable,
+    ]);
+    assert_eq!(both.findings.len(), 2, "{:?}", both.findings);
+    assert_eq!(
+        both.findings[0].title,
+        "The emulator's program is missing or not chosen"
+    );
+    assert_eq!(
+        both.findings[1].title,
+        "This DOS game has no DOSBox settings EmuWiz can use"
+    );
+    // The same sentence for two blockers stays one point, with both lines under it.
+    let same = summary_for(&[
+        LaunchBlockerKind::DosBoxConfigMissing,
+        LaunchBlockerKind::DosBoxConfigMalformed,
+    ]);
+    assert_eq!(same.findings.len(), 1, "{:?}", same.findings);
+    assert_eq!(same.findings[0].technical.len(), 2);
+}

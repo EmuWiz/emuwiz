@@ -803,7 +803,19 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
     // its cause; the others stay listed under it as technical lines.
     let mut by_cause: Vec<(Cause, Option<Wording>, Vec<String>)> = Vec::new();
     let mut push = |cause: Cause, wording: Option<Wording>, line: String| {
-        if let Some((_, known, lines)) = by_cause.iter_mut().find(|(c, _, _)| *c == cause) {
+        // One point per cause, but two blockers of one cause with different
+        // sentences are two points: the person must learn both.
+        let same_point = |c: &Cause, known: &Option<Wording>| {
+            *c == cause
+                && match (known, &wording) {
+                    (Some(known), Some(wording)) => known.title == wording.title,
+                    _ => true,
+                }
+        };
+        if let Some((_, known, lines)) = by_cause
+            .iter_mut()
+            .find(|(c, known, _)| same_point(c, known))
+        {
             if known.is_none() {
                 *known = wording;
             }
@@ -814,7 +826,16 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
     };
     // Without a program, what else the emulator lacks can wait.
     let mut blockers: Vec<&LaunchBlocker> = candidate.blockers.iter().collect();
-    blockers.sort_by_key(|blocker| blocker.kind != LaunchBlockerKind::WhdloadExecutableMissing);
+    // The program first: the settings of an emulator that is not there can wait.
+    blockers.sort_by_key(|blocker| {
+        !matches!(
+            blocker.kind,
+            LaunchBlockerKind::WhdloadExecutableMissing
+                | LaunchBlockerKind::MameEmulatorUnavailable
+                | LaunchBlockerKind::FbneoEmulatorUnavailable
+                | LaunchBlockerKind::HatariEmulatorUnavailable
+        )
+    });
     let refusal = blockers
         .iter()
         .find_map(|blocker| own_refusal(blocker, adapter));
