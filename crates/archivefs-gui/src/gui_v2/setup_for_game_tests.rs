@@ -205,3 +205,14 @@ fn a_row_the_launch_check_cannot_start_is_never_called_installed() {
     let context = egui::Context::default();
     assert_eq!(launch_check_answer(&context, "PS2"), Some(true));
 }
+
+#[test]
+fn the_setting_up_panel_and_the_game_cards_name_the_same_bios_kind() {
+    use archivefs_core::bios_projection::usual_bios_file_kind_for_platform;
+    assert_eq!(
+        usual_bios_file_kind_for_platform("PS2").as_deref(),
+        Some("PS2 BIOS")
+    );
+    // A system whose emulators differ or need nothing of the kind says none.
+    assert_eq!(usual_bios_file_kind_for_platform("NES"), None);
+}

@@ -662,6 +662,24 @@ pub fn usual_bios_file_kind(adapter_id: &str) -> Option<String> {
     }
 }
 
+/// [`usual_bios_file_kind`] for a system: the one BIOS file kind when every
+/// emulator EmuWiz could suggest for it names the same one, else `None`. The
+/// game cards and the Setting-up panel both read it, so they never disagree.
+#[must_use]
+pub fn usual_bios_file_kind_for_platform(platform_id: &str) -> Option<String> {
+    let row = crate::launch::launch_compatibility_for_platform(platform_id)?;
+    let mut kinds = row
+        .standalone_adapters
+        .iter()
+        .map(|adapter| usual_bios_file_kind(adapter));
+    let Some(Some(kind)) = kinds.next() else {
+        return None;
+    };
+    kinds
+        .all(|other| other.as_deref() == Some(kind.as_str()))
+        .then_some(kind)
+}
+
 pub fn plan_projections(inventory: &BiosMasterInventory) -> BiosProjectionResult {
     let plans = SUPPORTED_ADAPTERS
         .iter()

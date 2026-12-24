@@ -961,19 +961,10 @@ fn name_what_else_the_system_needs(findings: &mut [diagnosis::Finding], plan: &L
     let Some(platform) = plan.platform_id.as_deref() else {
         return;
     };
-    let Some(row) = archivefs_core::launch::launch_compatibility_for_platform(platform) else {
+    let Some(kind) = archivefs_core::bios_projection::usual_bios_file_kind_for_platform(platform)
+    else {
         return;
     };
-    let mut kinds = row
-        .standalone_adapters
-        .iter()
-        .map(|adapter| archivefs_core::bios_projection::usual_bios_file_kind(adapter));
-    let Some(Some(kind)) = kinds.next() else {
-        return;
-    };
-    if kinds.any(|other| other.as_deref() != Some(kind.as_str())) {
-        return;
-    }
     // Only what the last BIOS Setup check remembered is read here.
     use archivefs_core::bios_last_check::{LastCheck, last_check};
     let words = match last_check(&kind) {

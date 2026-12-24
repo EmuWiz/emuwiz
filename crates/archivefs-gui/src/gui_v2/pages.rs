@@ -4327,6 +4327,7 @@ impl App {
             }
             Action::CheckAgain => self.refresh_environment(context),
             Action::Dismiss => self.clear_setup_for_game(),
+            Action::OpenFirmware => self.go(Route::Section(Section::Firmware)),
             // The same start the Download emulator button below makes: the
             // plan is shown there and nothing is installed without approval.
             Action::Download(id) => {
