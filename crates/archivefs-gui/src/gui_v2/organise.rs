@@ -916,7 +916,7 @@ fn journal_folders(journal: &Path, ids: &[String]) -> (Vec<FolderMoveRecord>, Ve
 /// (a track or disc of a set, even one with its own library row) nor a save.
 /// A picked file or a link without a library row is a game too.
 fn is_game_entry(entry: &archivefs_core::dat::rename_apply::TransactionEntry) -> bool {
-    use archivefs_core::database::organisation_paths::{COMPANION_KEY, SAVE_KEY};
+    use archivefs_core::dat::rom_organisation::{COMPANION_KEY, SAVE_KEY};
     !entry.unknown.contains_key(COMPANION_KEY) && !entry.unknown.contains_key(SAVE_KEY)
 }
 
