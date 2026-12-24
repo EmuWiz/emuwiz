@@ -1776,7 +1776,7 @@ fn a_restore_goes_ahead_only_for_a_backup_of_the_game_shown() {
     let Outcome::Prepared(result) = sfr::run_with(checked(Some(other_game)), &CLOSED) else {
         panic!("a preview outcome");
     };
-    let why = result.err().expect("refused");
+    let why = result.expect_err("refused");
     assert!(why.contains("does not belong to the game shown"), "{why}");
     // The game shown unknown: refused.
     let Outcome::Prepared(result) = sfr::run_with(checked(None), &CLOSED) else {
@@ -1895,7 +1895,7 @@ fn a_gone_save_folder_never_blocks_the_games_healthy_save() {
     let Outcome::Prepared(result) = sfr::run_with(job(&gone), &CLOSED) else {
         panic!("a preview outcome");
     };
-    let why = result.err().expect("refused");
+    let why = result.expect_err("refused");
     assert!(
         why.contains("could not be read just now") && why.contains("cannot be found"),
         "{why}"
