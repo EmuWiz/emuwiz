@@ -4,7 +4,7 @@
 
 Baseline: `4c980d184584dd5f1a22b5fbbf67e6c58ff204c1`.
 Branch: `fix/retroarch-cheat-parser-hardening`.
-Worktree: `/home/davedap/emuwiz-retroarch-parser-hardening`.
+Worktree: `/home/user/emuwiz-retroarch-parser-hardening`.
 
 ## Audit before editing
 

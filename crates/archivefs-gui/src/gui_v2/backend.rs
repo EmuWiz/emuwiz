@@ -236,6 +236,9 @@ pub(super) enum Command {
     FolderSystems {
         action: super::confirmed_folders_page::FolderAction,
     },
+    /// Once after an update, quietly: games with no system take the one their
+    /// folder's name gives, with one Undo (Detect Systems).
+    LookAtFolderNames,
     /// Read, add or rescan the game folders (Manage Folders).
     LibraryFolders {
         action: super::library_folders_page::FolderAction,
@@ -467,6 +470,7 @@ impl Command {
             Command::UndoTitleChoice { .. } => "UndoTitleChoice",
             Command::AssignSystem { .. } => "AssignSystem",
             Command::FolderSystems { .. } => "FolderSystems",
+            Command::LookAtFolderNames => "LookAtFolderNames",
             Command::LibraryFolders { .. } => "LibraryFolders",
             Command::ClearSystem { .. } => "ClearSystem",
             Command::PrepareDuplicateRepair { .. } => "PrepareDuplicateRepair",
@@ -705,6 +709,8 @@ pub(super) enum Payload {
         archive_id: i64,
     },
     FolderSystems(super::confirmed_folders_page::FolderSystems),
+    /// What the quiet look at folder names did, if anything.
+    FolderNamesLooked(Option<String>),
     LibraryFolders(super::library_folders_page::LibraryFolders),
     Library(SharedLibrary),
     Environment(crate::gui_v2::environment::EnvironmentSnapshot),
@@ -1741,6 +1747,14 @@ pub(super) fn execute(
         Command::FolderSystems { action } => {
             let path = default_database_path().map_err(|error| error.to_string())?;
             super::confirmed_folders_page::run(&path, &action).map(Payload::FolderSystems)
+        }
+        Command::LookAtFolderNames => {
+            // Never an error: the look is done quietly, and the window must
+            // learn that it ended either way.
+            let note = default_database_path()
+                .ok()
+                .and_then(|path| super::confirmed_folders_page::look_at_folder_names(&path));
+            Ok(Payload::FolderNamesLooked(note))
         }
         Command::LibraryFolders { action } => {
             super::library_folders_page::run(&action).map(Payload::LibraryFolders)

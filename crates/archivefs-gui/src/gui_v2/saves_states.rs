@@ -2431,7 +2431,17 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                     save_cover(ui, row.artwork, game.id, egui::vec2(side * 0.75, side));
                 }
                 None => {
-                    if let Some(platform) = emulator_platform_artwork(record.emulator) {
+                    // A memory card with no game to show is drawn as the card
+                    // it is (where the emulator has one kind only).
+                    if let (SaveKind::MemoryCard, Some(look)) = (
+                        kind,
+                        super::card_picture::CardLook::for_emulator(record.emulator),
+                    ) {
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
+                        super::card_picture::paint(ui.painter(), rect, look);
+                        response.on_hover_text(look.label());
+                    } else if let Some(platform) = emulator_platform_artwork(record.emulator) {
                         row.imagery.platform_icon(ui, platform, side);
                     }
                 }
