@@ -5373,3 +5373,85 @@ fn the_page_tells_retroarch_and_the_kept_disk_about_each_other() {
     frame(&mut retroarch, &mut standalone);
     assert!(!standalone.retroarch_busy && retroarch.kept_disk_moving);
 }
+
+/// Every route that turns a Play into a claim, against every way a start
+/// can end: the choice is used up only by a start that really started with
+/// this game and this program; a refused or failed start, another game and
+/// another program leave it standing.
+///
+/// Routes that share one claim rule are listed once: the Play of the Library
+/// card, Game Details, Big Picture and Gamer View all go through `use_claim`
+/// on the plan they were built from; the Launch page's own buttons go through
+/// `card_claim` on their candidate. Not reachable here (named, not left out):
+/// a disc ZIP (its process names its own game and program, tested with the
+/// xemu start) and a prepared copy / "RetroArch is still open" (a refused
+/// start of the real state, tested by the kept-disk tests).
+#[test]
+fn the_choice_is_used_up_only_by_a_started_play_on_every_route() {
+    use archivefs_core::launch::launch_choice::{LaunchOnceChoice, launch_option_id};
+    #[derive(Clone, Copy, Debug)]
+    enum Ends {
+        Started,
+        Refused,
+        Failed,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Which {
+        SameGameSameProgram,
+        OtherGame,
+        OtherProgram,
+    }
+    let candidate = ready_candidate();
+    let option = launch_option_id(&candidate.target);
+    let other_option = "standalone/other/1".to_owned();
+    let plan = plan_with(vec![candidate.clone()]);
+    let input = plan_input(plan.clone());
+    let by_play = |once: Option<&LaunchOnceChoice>| use_claim(&input, once);
+    let by_button = |once: Option<&LaunchOnceChoice>| card_claim(&plan, &candidate, once);
+    let routes: [(
+        &str,
+        &dyn Fn(Option<&LaunchOnceChoice>) -> Option<launch_choice::UseClaim>,
+    ); 2] = [
+        (
+            "Play (Library, Game Details, Big Picture, Gamer View)",
+            &by_play,
+        ),
+        ("Launch page button", &by_button),
+    ];
+    for (route, claim_of) in routes {
+        for which in [
+            Which::SameGameSameProgram,
+            Which::OtherGame,
+            Which::OtherProgram,
+        ] {
+            for ends in [Ends::Started, Ends::Refused, Ends::Failed] {
+                let once = LaunchOnceChoice {
+                    platform_id: "PSX".into(),
+                    game_key: match which {
+                        Which::OtherGame => "OTHER".into(),
+                        _ => "SLUS-00001".into(),
+                    },
+                    option_id: match which {
+                        Which::OtherProgram => other_option.clone(),
+                        _ => option.clone(),
+                    },
+                };
+                let mut choices = launch_choice::LaunchChoiceState::default();
+                choices.handle(launch_choice::LaunchChoiceAction::UseOnce(once));
+                let claim = claim_of(choices.once.as_ref());
+                if let Some(claim) = claim
+                    && matches!(ends, Ends::Started)
+                {
+                    choices.used_by_success(&claim);
+                }
+                let used_up = choices.once.is_none();
+                let expected =
+                    matches!(which, Which::SameGameSameProgram) && matches!(ends, Ends::Started);
+                assert_eq!(
+                    used_up, expected,
+                    "{route}: {which:?}, start {ends:?}: used up {used_up}"
+                );
+            }
+        }
+    }
+}
