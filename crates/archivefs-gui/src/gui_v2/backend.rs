@@ -831,6 +831,9 @@ pub(super) enum Payload {
         /// Save folders left out because their storage did not answer: the
         /// saves listed there before are kept, marked as not checked.
         silent: Vec<std::path::PathBuf>,
+        /// Emulators (by name) whose settings could not be read in time: the
+        /// saves listed for them before are kept the same way.
+        silent_emulators: Vec<String>,
         /// The console of each RetroArch memory card, read from its header by
         /// the worker, so its row can show the right card.
         card_looks: super::save_centre_rows::CardLooks,
@@ -2148,124 +2151,164 @@ pub(super) fn execute(
                 "save centre: check waited {} ms in the queue",
                 queued_at.elapsed().as_millis()
             );
-            // Where the Save Centre's wait goes, stage by stage (owner's
-            // real library: ~3 min before any save showed, 2026-12-23).
-            let started = std::time::Instant::now();
-            let mut stage_at = started;
-            let mut stage = |name: &str, count: usize| {
-                let now = std::time::Instant::now();
-                log::info!(
-                    "save centre: {name} took {} ms ({count})",
-                    now.duration_since(stage_at).as_millis()
-                );
-                stage_at = now;
-            };
-            // One gate for the whole check: a folder whose storage does not
-            // answer holds up nothing, from the first look on (real window
-            // 2026-12-24: its real path held the check 103 s).
-            let gate = archivefs_core::bounded_paths::PathGate::new();
-            roots.extend(super::saves_states::configured_roots(&gate));
-            stage("emulator save folders", roots.len());
-            let keys = snes9x_keys.len();
-            roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
-            stage("EmuWiz Snes9x folders", keys);
-            // A folder on storage that hangs is named and left out; the rest
-            // are read (shared stuck-reader management, one gate per check).
-            let (answering, silent) = super::saves_states::roots_that_answer(
-                roots,
-                &gate,
-                super::saves_states::first_look,
-            );
-            roots = answering;
-            stage("save folders answering", silent.folders.len());
-            stop_if_superseded!();
-            let (card_roots, cards_unread) = super::saves_states::memory_card_roots(&roots);
-            roots.extend(card_roots);
-            stage("memory cards found", roots.len());
-            stop_if_superseded!();
-            let state_names = archivefs_core::save_library::state_names::default_path()
-                .map(|path| archivefs_core::save_library::state_names::Associations::load(&path))
-                .unwrap_or_default();
-            #[allow(unused_mut)]
-            let mut inventory =
-                archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
-            inventory.keep_cards_as_cards();
-            inventory.warnings.extend(cards_unread);
-            inventory.warnings.extend(silent.warnings.iter().cloned());
-            stage("saves read", inventory.records.len());
-            stop_if_superseded!();
-            // States EmuWiz saw written while it ran a game are tied to it.
+            // Every look of the check goes through this one gate (owner
+            // 2026-12-24: a drive that does not answer holds up nothing; real
+            // window: a look outside the gate held the check 144 s). Reading
+            // only: restore, backup, delete and adopt look again themselves.
+            let check_gate = std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new());
+            let gate: &archivefs_core::bounded_paths::PathGate = &check_gate;
+            // Which mount each save folder was on when it last answered: a
+            // folder gone with its whole drive (pulled out) is disconnected,
+            // its saves kept. EmuWiz's own small file, beside the kept list.
             #[cfg(not(test))]
-            if let Ok(records) = archivefs_core::save_library::state_origin::default_record_root() {
-                archivefs_core::save_library::state_origin::attach_recorded_games(
-                    &records,
-                    &mut inventory,
-                );
+            let mounts_file = super::saves_states::folder_mounts::default_path();
+            #[cfg(test)]
+            let mounts_file: Option<std::path::PathBuf> = None;
+            if let Some(path) = &mounts_file {
+                gate.remember_mounts(super::saves_states::folder_mounts::read(path));
             }
-            stage("recorded games attached", inventory.records.len());
-            stop_if_superseded!();
-            // Built once for this check: each save is then a lookup, not a
-            // walk over every game in the library. Only when a save can be
-            // matched by name: with none, neither is needed (~0.3 s + ~2 s).
-            let index = if inventory
-                .records
-                .iter()
-                .any(super::saves_states::matched_by_name)
-            {
-                // Names of games inside archives, from what the library already
-                // saved (no archive is opened here); a failure just means fewer
-                // name matches, never a wrong one.
-                #[cfg(not(test))]
-                if let Some(keys) = member_keys_for(library_stamp, &games) {
-                    super::saves_states::fill_member_names(&mut games, &keys);
+            archivefs_core::bounded_paths::with_gate(&check_gate, || {
+                // Where the Save Centre's wait goes, stage by stage (owner's
+                // real library: ~3 min before any save showed, 2026-12-23).
+                let started = std::time::Instant::now();
+                let mut stage_at = started;
+                let mut stage = |name: &str, count: usize| {
+                    let now = std::time::Instant::now();
+                    log::info!(
+                        "save centre: {name} took {} ms ({count})",
+                        now.duration_since(stage_at).as_millis()
+                    );
+                    stage_at = now;
+                };
+                // One gate for the whole check: a folder whose storage does not
+                // answer holds up nothing, from the first look on (real window
+                // 2026-12-24: its real path held the check 103 s).
+                roots.extend(super::saves_states::configured_roots(gate));
+                stage("emulator save folders", roots.len());
+                let keys = snes9x_keys.len();
+                roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
+                stage("EmuWiz Snes9x folders", keys);
+                // A folder on storage that hangs is named and left out; the rest
+                // are read (shared stuck-reader management, one gate per check).
+                let (answering, mut silent) = super::saves_states::roots_that_answer(
+                    roots,
+                    gate,
+                    super::saves_states::first_look,
+                );
+                roots = answering;
+                stage("save folders answering", silent.folders.len());
+                stop_if_superseded!();
+                let (card_roots, cards_unread) = super::saves_states::memory_card_roots(&roots);
+                roots.extend(card_roots);
+                stage("memory cards found", roots.len());
+                stop_if_superseded!();
+                let state_names = archivefs_core::save_library::state_names::default_path()
+                    .map(|path| {
+                        archivefs_core::save_library::state_names::Associations::load(&path)
+                    })
+                    .unwrap_or_default();
+                #[allow(unused_mut)]
+                let mut inventory =
+                    archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
+                inventory.keep_cards_as_cards();
+                inventory.warnings.extend(cards_unread);
+                // Folders given up while being read: named and kept like the rest.
+                silent.add_noted(check_gate.not_answering());
+                silent.add_emulators(check_gate.jobs_not_answering());
+                if let Some(path) = &mounts_file
+                    && let Err(error) =
+                        super::saves_states::folder_mounts::write(path, &gate.remembered_mounts())
+                {
+                    log::debug!("save centre: folder mounts not kept: {error}");
                 }
-                #[cfg(test)]
-                let _ = library_stamp;
-                stage("member names", games.len());
-                archivefs_core::save_library::state_names::CandidateIndex::new(games.clone())
-            } else {
-                archivefs_core::save_library::state_names::CandidateIndex::default()
-            };
-            let name_matches =
-                super::saves_states::name_matches(&inventory.records, &state_names, &index);
-            stage("file-name matches", name_matches.len());
-            stop_if_superseded!();
-            let suggestions =
-                super::saves_states::name_suggestions(&inventory.records, &games, &titles);
-            stage("name suggestions", games.len());
-            let content_hints = super::save_content_hints::content_hints(&inventory.records);
-            stage("content hints", content_hints.len());
-            let modified = super::save_centre_rows::modified_times(&inventory.records);
-            stage("modified times", inventory.records.len());
-            // Newest first: the save the person played last is at the top.
-            super::save_centre_rows::newest_first(&mut inventory.records, &modified);
-            // The console of each RetroArch card, from its header (kept by
-            // file, length and time, so unchanged cards are not opened again).
-            // Stops between cards when a newer check or a save change has
-            // made this one pointless.
-            let card_looks = super::save_centre_rows::card_looks(&inventory.records, &|| {
-                cancel.load(Ordering::Relaxed)
-            });
-            stage("card kinds", card_looks.len());
-            stop_if_superseded!();
-            log::info!(
-                "save centre: whole check took {} ms",
-                started.elapsed().as_millis()
-            );
-            Ok(Payload::PersistentStateInventory {
-                state_names,
-                name_matches,
-                suggestions,
-                content_hints,
-                modified,
-                card_looks,
-                change_epoch,
-                inventory,
-                silent: silent.folders,
-                cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
-                adoption_offers: archivefs_core::sram_provenance::adoption_offers(),
-                adopted: archivefs_core::sram_provenance::adopted_saves(),
-                generation,
+                // A folder reached through a link: its saves were recorded
+                // under where it really is, so they are kept by that too.
+                let real: Vec<_> = silent
+                    .folders
+                    .iter()
+                    .map(|folder| check_gate.real_spelling(folder))
+                    .filter(|real| !silent.folders.contains(real))
+                    .collect();
+                silent.folders.extend(real);
+                inventory.warnings.extend(silent.warnings.iter().cloned());
+                stage("saves read", inventory.records.len());
+                stop_if_superseded!();
+                // States EmuWiz saw written while it ran a game are tied to it.
+                #[cfg(not(test))]
+                if let Ok(records) =
+                    archivefs_core::save_library::state_origin::default_record_root()
+                {
+                    archivefs_core::save_library::state_origin::attach_recorded_games(
+                        &records,
+                        &mut inventory,
+                    );
+                }
+                stage("recorded games attached", inventory.records.len());
+                stop_if_superseded!();
+                // Built once for this check: each save is then a lookup, not a
+                // walk over every game in the library. Only when a save can be
+                // matched by name: with none, neither is needed (~0.3 s + ~2 s).
+                let index = if inventory
+                    .records
+                    .iter()
+                    .any(super::saves_states::matched_by_name)
+                {
+                    // Names of games inside archives, from what the library already
+                    // saved (no archive is opened here); a failure just means fewer
+                    // name matches, never a wrong one.
+                    #[cfg(not(test))]
+                    if let Some(keys) = member_keys_for(library_stamp, &games) {
+                        super::saves_states::fill_member_names(&mut games, &keys);
+                    }
+                    #[cfg(test)]
+                    let _ = library_stamp;
+                    stage("member names", games.len());
+                    archivefs_core::save_library::state_names::CandidateIndex::new(games.clone())
+                } else {
+                    archivefs_core::save_library::state_names::CandidateIndex::default()
+                };
+                let name_matches =
+                    super::saves_states::name_matches(&inventory.records, &state_names, &index);
+                stage("file-name matches", name_matches.len());
+                stop_if_superseded!();
+                let suggestions =
+                    super::saves_states::name_suggestions(&inventory.records, &games, &titles);
+                stage("name suggestions", games.len());
+                let content_hints = super::save_content_hints::content_hints(&inventory.records);
+                stage("content hints", content_hints.len());
+                let modified = super::save_centre_rows::modified_times(&inventory.records);
+                stage("modified times", inventory.records.len());
+                // Newest first: the save the person played last is at the top.
+                super::save_centre_rows::newest_first(&mut inventory.records, &modified);
+                // The console of each RetroArch card, from its header (kept by
+                // file, length and time, so unchanged cards are not opened again).
+                // Stops between cards when a newer check or a save change has
+                // made this one pointless.
+                let card_looks = super::save_centre_rows::card_looks(&inventory.records, &|| {
+                    cancel.load(Ordering::Relaxed)
+                });
+                stage("card kinds", card_looks.len());
+                stop_if_superseded!();
+                log::info!(
+                    "save centre: whole check took {} ms",
+                    started.elapsed().as_millis()
+                );
+                Ok(Payload::PersistentStateInventory {
+                    state_names,
+                    name_matches,
+                    suggestions,
+                    content_hints,
+                    modified,
+                    card_looks,
+                    change_epoch,
+                    inventory,
+                    silent: silent.folders,
+                    silent_emulators: silent.emulators,
+                    cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
+                    adoption_offers: archivefs_core::sram_provenance::adoption_offers(),
+                    adopted: archivefs_core::sram_provenance::adopted_saves(),
+                    generation,
+                })
             })
         }
         Command::SaveTracking(job) => Ok(Payload::SaveTracking(super::save_tracking::run(job))),
@@ -2275,12 +2318,17 @@ pub(super) fn execute(
             game_content,
             generation,
         } => {
-            let report = super::save_snapshots::history_report(
-                &root,
-                &targets,
-                game_content.as_ref(),
-                &archivefs_core::save_snapshots::history::default_closure_observer(),
-            );
+            // Reading only, through one gate: a save on a drive that does
+            // not answer is named and holds up nothing (owner 2026-12-24).
+            let gate = std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new());
+            let report = archivefs_core::bounded_paths::with_gate(&gate, || {
+                super::save_snapshots::history_report(
+                    &root,
+                    &targets,
+                    game_content.as_ref(),
+                    &archivefs_core::save_snapshots::history::default_closure_observer(),
+                )
+            });
             Ok(Payload::SaveSnapshotHistory { report, generation })
         }
         Command::XboxSaves(job) => Ok(Payload::XboxSaves(Box::new(super::xbox_saves::run(*job)))),
@@ -2312,9 +2360,14 @@ pub(super) fn execute(
             ),
         }),
         Command::UntiedSaveCheck { saves, key } => Ok(Payload::UntiedSaveCheck {
-            checked: super::save_snapshots::untied_storage(
-                &saves,
-                &archivefs_core::save_snapshots::history::default_closure_observer(),
+            checked: archivefs_core::bounded_paths::with_gate(
+                &std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new()),
+                || {
+                    super::save_snapshots::untied_storage(
+                        &saves,
+                        &archivefs_core::save_snapshots::history::default_closure_observer(),
+                    )
+                },
             ),
             key,
         }),

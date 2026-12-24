@@ -235,6 +235,13 @@ impl Mounts {
         self.on(path).map(|mount| mount.point.clone())
     }
 
+    /// The kind of storage of the mount `path` is on by its spelling alone:
+    /// nothing is asked of any drive, so it never waits.
+    pub fn storage_as_spelt(&self, path: &Path) -> Storage {
+        self.on(path)
+            .map_or(Storage::Unknown, |mount| mount.storage)
+    }
+
     /// Whether anything but local storage is mounted somewhere inside.
     pub fn other_inside(&self, path: &Path) -> bool {
         let (_, path) = self.follow(path);

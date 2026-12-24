@@ -1492,6 +1492,22 @@ pub struct DiscoveredProfilesOverrides {
     pub xenia_executable: Option<PathBuf>,
 }
 
+/// One emulator's discovery as one bounded job of the reading check's gate
+/// (directly outside one): a look inside it that was missed and waits on a
+/// drive that does not answer holds up only this emulator, which is named
+/// (`PathGate::jobs_not_answering`), never the next one.
+fn bounded_discovery<T: Send + 'static>(
+    name: &'static str,
+    discover: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    match crate::bounded_paths::bounded_job(name, discover) {
+        crate::bounded_paths::Looked::Answered(found) => found,
+        crate::bounded_paths::Looked::NotAnswering => Err(format!(
+            "{name} profiles were not read now: a drive their settings name did not answer in time"
+        )),
+    }
+}
+
 impl DiscoveredProfiles {
     /// Discovers Dolphin, PCSX2, PPSSPP, DuckStation, xemu and RPCS3
     /// profiles from their documented paths, plus Xenia from the supplied
@@ -1513,88 +1529,159 @@ impl DiscoveredProfiles {
         explicit_xenia_roots: Vec<PathBuf>,
         overrides: &DiscoveredProfilesOverrides,
     ) -> Self {
-        let dolphin = DolphinProfileDiscoveryRoots::from_environment()
-            .map_err(|error| format!("Dolphin profiles could not be discovered: {error}"))
-            .and_then(|mut roots| {
-                if let Some(configuration_root) = &overrides.dolphin_configuration_root {
-                    roots
-                        .explicit_configuration_roots
-                        .push(configuration_root.clone());
+        let dolphin = bounded_discovery(
+            crate::persistent_state_inventory::StateEmulator::Dolphin.as_str(),
+            {
+                let overrides = overrides.clone();
+                move || {
+                    DolphinProfileDiscoveryRoots::from_environment()
+                        .map_err(|error| {
+                            format!("Dolphin profiles could not be discovered: {error}")
+                        })
+                        .and_then(|mut roots| {
+                            if let Some(configuration_root) = &overrides.dolphin_configuration_root
+                            {
+                                roots
+                                    .explicit_configuration_roots
+                                    .push(configuration_root.clone());
+                            }
+                            discover_dolphin_profiles(&roots).map_err(|error| {
+                                format!("Dolphin profiles could not be discovered: {error}")
+                            })
+                        })
                 }
-                discover_dolphin_profiles(&roots)
-                    .map_err(|error| format!("Dolphin profiles could not be discovered: {error}"))
-            });
-        let pcsx2 = Pcsx2ProfileDiscoveryRoots::from_environment()
-            .map_err(|error| format!("PCSX2 profiles could not be discovered: {error}"))
-            .and_then(|mut roots| {
-                if let Some(executable) = &overrides.pcsx2_executable {
-                    roots.explicit_executables.push(executable.clone());
+            },
+        );
+        let pcsx2 = bounded_discovery(
+            crate::persistent_state_inventory::StateEmulator::Pcsx2.as_str(),
+            {
+                let overrides = overrides.clone();
+                move || {
+                    Pcsx2ProfileDiscoveryRoots::from_environment()
+                        .map_err(|error| format!("PCSX2 profiles could not be discovered: {error}"))
+                        .and_then(|mut roots| {
+                            if let Some(executable) = &overrides.pcsx2_executable {
+                                roots.explicit_executables.push(executable.clone());
+                            }
+                            discover_pcsx2_profiles(&roots).map_err(|error| {
+                                format!("PCSX2 profiles could not be discovered: {error}")
+                            })
+                        })
                 }
-                discover_pcsx2_profiles(&roots)
-                    .map_err(|error| format!("PCSX2 profiles could not be discovered: {error}"))
-            });
+            },
+        );
         // The standard profile folder is added when Xenia has made it; with
         // no folder at all there is nothing to discover.
-        let xenia_roots = XeniaProfileDiscoveryRoots {
-            explicit_configuration_roots: explicit_xenia_roots,
-            chosen_executable: overrides.xenia_executable.clone(),
-        }
-        .with_standard_profile(crate::patch_manager::xenia_data_home_from_environment().as_deref());
-        let xenia = (!xenia_roots.explicit_configuration_roots.is_empty())
-            .then(|| discover_xenia_profiles(&xenia_roots));
-        let ppsspp = PpssppProfileDiscoveryRoots::from_environment()
-            .map_err(|error| format!("PPSSPP profiles could not be discovered: {error}"))
-            .map(|mut roots| {
-                if let Some(executable) = &overrides.ppsspp_executable {
-                    roots.explicit_executables.push(executable.clone());
+        let xenia_chosen = overrides.xenia_executable.clone();
+        let xenia = match crate::bounded_paths::bounded_job(
+            crate::persistent_state_inventory::StateEmulator::Xenia.as_str(),
+            move || {
+                // Looking for the standard folder is part of the job (review).
+                let xenia_roots = XeniaProfileDiscoveryRoots {
+                    explicit_configuration_roots: explicit_xenia_roots,
+                    chosen_executable: xenia_chosen,
                 }
-                if let Some(configuration_root) = &overrides.ppsspp_configuration_root {
-                    roots
-                        .explicit_configuration_roots
-                        .push(configuration_root.clone());
+                .with_standard_profile(
+                    crate::patch_manager::xenia_data_home_from_environment().as_deref(),
+                );
+                (!xenia_roots.explicit_configuration_roots.is_empty())
+                    .then(|| discover_xenia_profiles(&xenia_roots))
+            },
+        ) {
+            crate::bounded_paths::Looked::Answered(found) => found,
+            crate::bounded_paths::Looked::NotAnswering => None,
+        };
+        let ppsspp = bounded_discovery(
+            crate::persistent_state_inventory::StateEmulator::Ppsspp.as_str(),
+            {
+                let overrides = overrides.clone();
+                move || {
+                    PpssppProfileDiscoveryRoots::from_environment()
+                        .map_err(|error| {
+                            format!("PPSSPP profiles could not be discovered: {error}")
+                        })
+                        .map(|mut roots| {
+                            if let Some(executable) = &overrides.ppsspp_executable {
+                                roots.explicit_executables.push(executable.clone());
+                            }
+                            if let Some(configuration_root) = &overrides.ppsspp_configuration_root {
+                                roots
+                                    .explicit_configuration_roots
+                                    .push(configuration_root.clone());
+                            }
+                            discover_ppsspp_profiles(&roots)
+                        })
                 }
-                discover_ppsspp_profiles(&roots)
-            });
-        let duckstation = DuckStationProfileDiscoveryRoots::from_environment()
-            .map_err(|error| format!("DuckStation profiles could not be discovered: {error}"))
-            .map(|mut roots| {
-                if let Some(executable) = &overrides.duckstation_executable {
-                    roots.explicit_executables.push(executable.clone());
+            },
+        );
+        let duckstation = bounded_discovery(
+            crate::persistent_state_inventory::StateEmulator::DuckStation.as_str(),
+            {
+                let overrides = overrides.clone();
+                move || {
+                    DuckStationProfileDiscoveryRoots::from_environment()
+                        .map_err(|error| {
+                            format!("DuckStation profiles could not be discovered: {error}")
+                        })
+                        .map(|mut roots| {
+                            if let Some(executable) = &overrides.duckstation_executable {
+                                roots.explicit_executables.push(executable.clone());
+                            }
+                            if let Some(configuration_root) =
+                                &overrides.duckstation_configuration_root
+                            {
+                                roots
+                                    .explicit_configuration_roots
+                                    .push(configuration_root.clone());
+                            }
+                            discover_duckstation_profiles(&roots)
+                        })
                 }
-                if let Some(configuration_root) = &overrides.duckstation_configuration_root {
-                    roots
-                        .explicit_configuration_roots
-                        .push(configuration_root.clone());
+            },
+        );
+        let xemu = bounded_discovery(
+            crate::persistent_state_inventory::StateEmulator::Xemu.as_str(),
+            {
+                let overrides = overrides.clone();
+                move || {
+                    XemuProfileDiscoveryRoots::from_environment()
+                        .map_err(|error| format!("xemu profiles could not be discovered: {error}"))
+                        .map(|mut roots| {
+                            if let Some(executable) = &overrides.xemu_executable {
+                                roots.explicit_executables.push(executable.clone());
+                            }
+                            if let Some(configuration_root) = &overrides.xemu_configuration_root {
+                                roots
+                                    .explicit_configuration_roots
+                                    .push(configuration_root.clone());
+                            }
+                            discover_xemu_profiles(&roots)
+                        })
                 }
-                discover_duckstation_profiles(&roots)
-            });
-        let xemu = XemuProfileDiscoveryRoots::from_environment()
-            .map_err(|error| format!("xemu profiles could not be discovered: {error}"))
-            .map(|mut roots| {
-                if let Some(executable) = &overrides.xemu_executable {
-                    roots.explicit_executables.push(executable.clone());
+            },
+        );
+        let rpcs3 = bounded_discovery(
+            crate::persistent_state_inventory::StateEmulator::Rpcs3.as_str(),
+            {
+                let overrides = overrides.clone();
+                move || {
+                    Rpcs3ProfileDiscoveryRoots::from_environment()
+                        .map_err(|error| format!("RPCS3 profiles could not be discovered: {error}"))
+                        .map(|mut roots| {
+                            if let Some(executable) = &overrides.rpcs3_executable {
+                                roots.explicit_executables.push(executable.clone());
+                                roots.selected_executable = Some(executable.clone());
+                            }
+                            if let Some(configuration_root) = &overrides.rpcs3_configuration_root {
+                                roots
+                                    .explicit_configuration_roots
+                                    .push(configuration_root.clone());
+                            }
+                            discover_rpcs3_profiles(&roots)
+                        })
                 }
-                if let Some(configuration_root) = &overrides.xemu_configuration_root {
-                    roots
-                        .explicit_configuration_roots
-                        .push(configuration_root.clone());
-                }
-                discover_xemu_profiles(&roots)
-            });
-        let rpcs3 = Rpcs3ProfileDiscoveryRoots::from_environment()
-            .map_err(|error| format!("RPCS3 profiles could not be discovered: {error}"))
-            .map(|mut roots| {
-                if let Some(executable) = &overrides.rpcs3_executable {
-                    roots.explicit_executables.push(executable.clone());
-                    roots.selected_executable = Some(executable.clone());
-                }
-                if let Some(configuration_root) = &overrides.rpcs3_configuration_root {
-                    roots
-                        .explicit_configuration_roots
-                        .push(configuration_root.clone());
-                }
-                discover_rpcs3_profiles(&roots)
-            });
+            },
+        );
         let preferred_dolphin = dolphin.as_ref().ok().and_then(|discovery| {
             match select_dolphin_profile(discovery, None) {
                 EmulatorProfileSelection::Auto { profile_id, .. } => Some(profile_id),

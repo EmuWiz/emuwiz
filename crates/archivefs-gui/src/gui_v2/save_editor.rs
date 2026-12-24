@@ -397,6 +397,13 @@ impl State {
         let target = self.opened.as_ref().map(|open| open.path.clone());
         self.start(ctx, "Backing up and replacing the save…", move || {
             let _writing = crate::save_writes::writing();
+            // One fresh look at the save's drive first (owner 2026-12-24).
+            if let Some(Err(why)) = target
+                .as_deref()
+                .map(archivefs_core::bounded_paths::refuse_unless_answering)
+            {
+                return Outcome::Applied(Err((false, why)));
+            }
             Outcome::Applied(
                 commit::apply(&prepared, &dirs, now, &default_closure_observer())
                     .map(Box::new)
@@ -415,6 +422,11 @@ impl State {
         self.writing = self.job.is_none();
         self.start(ctx, "Putting the previous save back…", move || {
             let _writing = crate::save_writes::writing();
+            if let Err(why) = archivefs_core::bounded_paths::refuse_unless_answering(
+                &receipt.target_binding.target_path,
+            ) {
+                return Outcome::Undone(Err((false, why)));
+            }
             Outcome::Undone(
                 commit::undo(&receipt, &default_closure_observer())
                     .map_err(|error| failure_at(error, &receipt.target_binding.target_path)),
