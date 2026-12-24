@@ -13616,7 +13616,11 @@ fn set_up_for_a_missing_emulator_opens_where_its_program_is_chosen() {
             .any(|rect| rect.min.y > 60.0 && rect.max.y < 700.0)
     };
     assert!(seen("Cemu"), "its card is not in view");
-    assert!(seen("WiiU"), "the card in view is not the one to set up");
+    // The system is shown by its written name (the stored id is "WiiU").
+    assert!(
+        seen("Nintendo Wii U"),
+        "the card in view is not the one to set up"
+    );
     // And what to do next is on the card itself.
     assert!(seen("Look for it now"), "no way to look for the emulator");
     assert!(seen("Official page"), "no way to get the emulator");
