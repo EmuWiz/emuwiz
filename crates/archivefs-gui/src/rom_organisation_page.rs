@@ -5377,10 +5377,12 @@ mod tests {
     fn an_advanced_protection_change_reads_nothing_on_the_gui_thread() {
         // After an Advanced Protection change the page only forgets its
         // candidates; the next Preview walks the sources on its worker.
-        let mut state = RomOrganisationPageState::default();
-        state.source_roots = vec![PathBuf::from("/a-drive-that-would-not-answer/games")];
-        state.sources = vec![PathBuf::from("/a-drive-that-would-not-answer/games/a.zip")];
-        state.sources_scanned = true;
+        let mut state = RomOrganisationPageState {
+            source_roots: vec![PathBuf::from("/a-drive-that-would-not-answer/games")],
+            sources: vec![PathBuf::from("/a-drive-that-would-not-answer/games/a.zip")],
+            sources_scanned: true,
+            ..RomOrganisationPageState::default()
+        };
         let started = std::time::Instant::now();
         state.mark_sources_not_scanned();
         assert!(started.elapsed() < std::time::Duration::from_millis(100));
@@ -5407,8 +5409,10 @@ mod tests {
 
         let here = tempfile::tempdir().unwrap();
         std::fs::write(here.path().join("game.zip"), b"x").unwrap();
-        let mut state = RomOrganisationPageState::default();
-        state.source_roots = vec![silent.clone(), here.path().to_path_buf()];
+        let mut state = RomOrganisationPageState {
+            source_roots: vec![silent.clone(), here.path().to_path_buf()],
+            ..RomOrganisationPageState::default()
+        };
         let started = std::time::Instant::now();
         with_gate(&gate, || state.scan_sources());
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
