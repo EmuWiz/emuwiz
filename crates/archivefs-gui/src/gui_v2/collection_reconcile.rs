@@ -555,7 +555,10 @@ fn review(ui: &mut egui::Ui, state: &mut State, report: &ReconciliationReport) {
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_default();
                         let label = match &record.platform {
-                            Some(platform) => format!("{name}   ({platform})"),
+                            Some(platform) => format!(
+                                "{name}   ({})",
+                                archivefs_core::platform::display_name_for(platform)
+                            ),
                             None => name,
                         };
                         if ui

@@ -109,7 +109,7 @@ pub(super) fn reason_text(status: SavedDatEvidenceStatus) -> &'static str {
 pub(super) fn block_text(block: ReauditBlock) -> &'static str {
     match block {
         ReauditBlock::CatalogueUnavailable => {
-            "their catalogue is switched off, removed or a folder of several files (see DAT Management)"
+            "their catalogue is switched off, removed, without a system or a folder of several files (see DAT Management)"
         }
         ReauditBlock::SystemUnknown => "the game's system is not known (set it on Game Details)",
         ReauditBlock::FileUnavailable => "the file is missing or its drive is not connected",
@@ -329,7 +329,11 @@ impl State {
                         } => {
                             running.done = done;
                             running.planned = planned;
-                            running.line = format!("Reading {} {platform} games…", count(n));
+                            running.line = format!(
+                                "Reading {} {} games…",
+                                count(n),
+                                archivefs_core::platform::display_name_for(&platform)
+                            );
                         }
                         ReauditProgress::Audit(DatAuditProgress::Hashing { file_name, .. }) => {
                             running.line = format!("Reading {file_name}…");
@@ -615,9 +619,14 @@ fn show_plan(ui: &mut egui::Ui, plan: &ReauditPlan) {
         }
         for group in &plan.groups {
             ui.label(format!(
-                "  {} {} against {}",
+                "  {} {} {} against {}",
                 count(group.items.len()),
-                group.platform,
+                archivefs_core::platform::display_name_for(&group.platform),
+                if group.items.len() == 1 {
+                    "game"
+                } else {
+                    "games"
+                },
                 group.catalogue_name
             ));
         }

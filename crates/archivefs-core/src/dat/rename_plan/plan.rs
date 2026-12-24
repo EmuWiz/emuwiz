@@ -19,6 +19,7 @@ use crate::dat::audit::{AuditEntry, AuditVerdict};
 use crate::dat::classification::{
     ContentEligibility, DatContentClassification, DatOriginalMetadata,
 };
+use crate::dat::model::DatEcosystem;
 use crate::dat::rename_plan::collisions::{
     DirSiblings, detect_duplicate_sources, detect_proposal_collisions, detect_target_collision,
 };
@@ -202,6 +203,63 @@ pub fn build_rename_plan(
         &outcome.archives,
         &proposal_context,
     ));
+
+    // A MAME software list verifies a file, but its entries are short codes
+    // ("barb2"), never file names: it proposes no rename. In a run of several
+    // catalogues each file is judged by the catalogues that matched it: when
+    // only software lists gave the proposed name, nothing is proposed; when
+    // another catalogue gave it, that one names the file.
+    let mut matched_by: HashMap<std::path::PathBuf, Vec<(&str, Option<DatEcosystem>)>> =
+        HashMap::new();
+    for evidence in &outcome.evidence_sources {
+        matched_by
+            .entry(std::path::PathBuf::from(&evidence.local_path))
+            .or_default()
+            .push((evidence.game_name.as_str(), evidence.catalogue_ecosystem));
+    }
+    for archive in &outcome.archives {
+        if let Some(identity) = &archive.combined_identity {
+            for evidence in &identity.evidence_sources {
+                matched_by
+                    .entry(archive.archive_path.clone())
+                    .or_default()
+                    .push((evidence.game_name.as_str(), evidence.catalogue_ecosystem));
+            }
+        }
+    }
+    for proposal in &mut proposals {
+        if !matches!(
+            proposal.state,
+            ProposalState::Suggested | ProposalState::AlreadyCanonical
+        ) {
+            continue;
+        }
+        let list_only = match matched_by.get(&proposal.source_path) {
+            Some(sources) if !sources.is_empty() => {
+                let own: Vec<_> = sources
+                    .iter()
+                    .filter(|(game, _)| Some(*game) == proposal.game_name.as_deref())
+                    .collect();
+                let judged = if own.is_empty() {
+                    sources.iter().collect()
+                } else {
+                    own
+                };
+                judged
+                    .iter()
+                    .all(|(_, ecosystem)| crate::database::names_games_by_short_code(*ecosystem))
+            }
+            _ => crate::database::names_games_by_short_code(outcome.catalogue_ecosystem),
+        };
+        if list_only {
+            proposal.state = ProposalState::Blocked;
+            proposal.proposed_basename = None;
+            proposal.actionable = false;
+            proposal
+                .blockers
+                .push(crate::database::SOFTWARE_LIST_NAMES_NO_FILE.to_string());
+        }
+    }
 
     detect_target_collisions(&mut proposals, &siblings_by_parent);
     detect_proposal_collisions(&mut proposals);
@@ -1393,6 +1451,86 @@ mod tests {
         assert_eq!(plan.counts.suggested, 0);
         assert_eq!(plan.proposals[0].state, ProposalState::AlreadyCanonical);
         assert!(!plan.proposals[0].actionable);
+    }
+
+    /// A MAME software list verifies the file but proposes no name: not
+    /// ticked, not counted as ready. An arcade catalogue still proposes.
+    #[test]
+    fn a_mame_software_list_proposes_no_file_name_and_an_arcade_one_does() {
+        use crate::dat::model::DatEcosystem;
+        for (ecosystem, suggested) in [
+            (DatEcosystem::MAMESoftwareList, 0),
+            (DatEcosystem::MAMEArcade, 1),
+        ] {
+            let dir = temp();
+            let file = write(dir.path(), "Barbarian II (1990)(Ocean).bin");
+            let entries = vec![entry_for(
+                &file,
+                "Barbarian II (1990)(Ocean).bin",
+                exact("barb2.bin"),
+            )];
+            let mut verified = outcome(dir.path(), entries, Vec::new(), None, false);
+            verified.catalogue_ecosystem = Some(ecosystem);
+            let plan = build_rename_plan(
+                &verified,
+                &RenamePlanContext { generation: 1 },
+                &no_cancel(),
+            )
+            .unwrap();
+            assert_eq!(plan.counts.suggested, suggested, "{ecosystem:?}");
+            if suggested == 0 {
+                assert_eq!(plan.proposals[0].proposed_basename, None);
+                assert!(!plan.proposals[0].actionable);
+            }
+        }
+    }
+
+    /// A check with all catalogues (no single catalogue kind on the outcome):
+    /// each file is judged by the catalogues that matched it. Software lists
+    /// alone name nothing; another catalogue that matched it names it.
+    #[test]
+    fn in_a_combined_run_only_software_lists_never_name_a_file() {
+        let evidence = |path: &Path, game: &str, ecosystem| DatAuditEvidenceSource {
+            local_path: path.to_string_lossy().into_owned(),
+            game_name: game.to_string(),
+            catalogue_ecosystem: Some(ecosystem),
+            ..combined_evidence_source()
+        };
+        for (other_catalogue, suggested) in [(false, 0), (true, 1)] {
+            let dir = temp();
+            let file = write(dir.path(), "Barbarian II (1990)(Ocean).bin");
+            let entries = vec![entry_for(
+                &file,
+                "Barbarian II (1990)(Ocean).bin",
+                AuditVerdict::Exact {
+                    game_name: if other_catalogue {
+                        "Barbarian II"
+                    } else {
+                        "barb2"
+                    }
+                    .to_string(),
+                    rom_name: "Barbarian II.bin".to_string(),
+                    algorithm: "SHA-1",
+                },
+            )];
+            let mut combined = outcome(dir.path(), entries, Vec::new(), None, false);
+            combined.evidence_sources =
+                vec![evidence(&file, "barb2", DatEcosystem::MAMESoftwareList)];
+            if other_catalogue {
+                combined.evidence_sources.push(evidence(
+                    &file,
+                    "Barbarian II",
+                    DatEcosystem::Tosec,
+                ));
+            }
+            let plan = build_rename_plan(
+                &combined,
+                &RenamePlanContext { generation: 1 },
+                &no_cancel(),
+            )
+            .unwrap();
+            assert_eq!(plan.counts.suggested, suggested, "other={other_catalogue}");
+        }
     }
 
     #[test]

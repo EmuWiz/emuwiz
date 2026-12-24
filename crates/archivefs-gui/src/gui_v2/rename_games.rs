@@ -7,6 +7,7 @@
 //! preview/approval/apply path (`rename_by_rule`).
 use std::collections::BTreeSet;
 
+use archivefs_core::platform::display_name_for;
 use eframe::egui;
 
 use super::App;
@@ -44,7 +45,8 @@ pub(super) struct PageInput<'a> {
     pub busy: bool,
     /// A preview is on show: the setup cards are folded into one line.
     pub folded: bool,
-    pub platforms: &'a [(String, usize)],
+    /// Each with the number of its games, in words.
+    pub platforms: &'a [(String, String)],
 }
 
 /// The page's own parts: header and scope. The card with the names, the
@@ -102,6 +104,20 @@ fn show_advanced(ui: &mut egui::Ui) -> Option<RenameAction> {
     action
 }
 
+/// The system as people know it; with its stored name when another one in the
+/// list reads the same.
+fn listed_name(stored: &str, listed: &[(String, String)]) -> String {
+    let shown = display_name_for(stored);
+    let same = listed
+        .iter()
+        .filter(|(name, _)| display_name_for(name) == shown);
+    if same.count() > 1 {
+        format!("{shown} \u{b7} {stored}")
+    } else {
+        shown.to_string()
+    }
+}
+
 fn scope_card(
     ui: &mut egui::Ui,
     state: &RomOrganisationPageState,
@@ -131,14 +147,14 @@ fn scope_card(
                 .selected_text(if page.platform_choice.is_empty() {
                     "Choose a platform".to_string()
                 } else {
-                    page.platform_choice.clone()
+                    listed_name(&page.platform_choice, input.platforms)
                 })
                 .show_ui(ui, |ui| {
                     for (name, count) in input.platforms {
                         ui.selectable_value(
                             &mut page.platform_choice,
                             name.clone(),
-                            format!("{name} ({count})"),
+                            format!("{} ({count})", listed_name(name, input.platforms)),
                         );
                     }
                 });
@@ -175,13 +191,12 @@ impl App {
             );
         }
         let busy = self.canonical_organisation_job.is_some();
-        let mut platforms: Vec<(String, usize)> = self
+        let platforms: Vec<(String, String)> = self
             .library
             .platforms
-            .iter()
-            .map(|(name, count)| (name.clone(), *count))
+            .keys()
+            .map(|name| (name.clone(), self.library.all_of(name)))
             .collect();
-        platforms.sort_by(|a, b| a.0.cmp(&b.0));
         // The banner's picture already has him in it.
         let mascot = None;
         let folded = !self.rename_rule.rows.is_empty() && !super::rename_by_rule::setup_open(ui);

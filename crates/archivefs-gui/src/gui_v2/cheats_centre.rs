@@ -536,7 +536,7 @@ impl App {
                     )
                     .on_hover_text(&game.title);
                     ui.label(
-                        RichText::new(&game.platform)
+                        RichText::new(game.system_name())
                             .size(kit::BODY)
                             .color(blue::SECONDARY_TEXT),
                     );
@@ -587,7 +587,7 @@ impl App {
 
     fn cheats_continue_card(&mut self, ui: &mut egui::Ui, game: &Game, cheats: usize) -> bool {
         const COVER: egui::Vec2 = egui::vec2(72.0, 84.0);
-        let detail = format!("{} • {}", cheats_word(cheats), game.platform);
+        let detail = format!("{} • {}", cheats_word(cheats), game.system_name());
         let title = game.shown_title();
         let (rect, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), COVER.y + 16.0), Sense::click());

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use archivefs_core::dat::archive_mounts::ArchiveMounts;
 use archivefs_core::dat::rom_organisation::name_sources::{
-    CandidateName, CandidateStatus, IN_COLLECTION_ARCHIVE, KEEPS_ITS_NAME_ROW, NO_VERIFIED_NAME,
-    RuleRow, agreed_candidate,
+    CandidateName, CandidateStatus, IN_COLLECTION_ARCHIVE, KEEPS_ITS_NAME_ROW, NAME_OPEN,
+    NO_VERIFIED_NAME, RuleRow,
 };
 use archivefs_core::library_titles::{
     TitleApplied, TitleOrigin, TitleReceipt, TitleRequest, TitleState, clean_new_title,
@@ -68,11 +68,10 @@ pub(super) fn title_only_reason(path: &Path) -> &'static str {
 
 /// A game in a collection archive, or a 7z or RAR file, is never offered a
 /// file rename. A game still waiting for a catalogue check keeps saying so,
-/// so it can be checked.
+/// so it can be checked; one with several names keeps asking which it is.
 pub(super) fn hold_back_file_rename(row: &mut RuleRow) {
-    if title_only(&row.source)
-        && row.preview.as_ref().err().map(String::as_str) != Some(NO_VERIFIED_NAME)
-    {
+    let asks = |why: &String| why == NO_VERIFIED_NAME || why.starts_with(NAME_OPEN);
+    if title_only(&row.source) && !row.preview.as_ref().err().is_some_and(asks) {
         row.preview = Err(title_only_reason(&row.source).into());
     }
 }
@@ -87,7 +86,8 @@ fn verified_name(row: &RuleRow) -> Option<&CandidateName> {
     {
         return Some(rechecked);
     }
-    agreed_candidate(&row.candidates).filter(|c| c.status == CandidateStatus::Applicable)
+    let agreed = row.agreed.as_ref();
+    agreed.filter(|c| c.status == CandidateStatus::Applicable)
 }
 
 #[derive(Clone, Debug)]
@@ -125,7 +125,7 @@ pub(super) fn suggestion(row: &RuleRow) -> Option<&CandidateName> {
     if verified_name(row).is_some() {
         return None;
     }
-    agreed_candidate(&row.candidates).filter(|c| c.stem != row.title)
+    row.agreed.as_ref().filter(|c| c.stem != row.title)
 }
 
 /// What would change for one row, if anything. A typed title wins, then the

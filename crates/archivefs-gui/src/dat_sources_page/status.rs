@@ -35,6 +35,8 @@ pub(super) struct Counter {
     pub(super) not_added: Vec<String>,
     just_removed: Option<String>,
     pub(super) pack_just_used: bool,
+    /// `said` is about systems that were set in one step from the status.
+    pub(super) named_systems_just_used: bool,
     /// Looks whether the files of entries that come back are the same.
     pub(super) putting_back: Option<put_back::Looking>,
     /// Read from small files, so kept between frames.
@@ -138,6 +140,25 @@ impl DatSourcesPageState {
             self.status_counts.job = Some(receiver);
         }
         false
+    }
+
+    /// Changes when another catalogue has no system, or none has. `None`
+    /// until they are counted.
+    pub(crate) fn lists_without_system(&self) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let overview = self.status_counts.overview.as_ref()?;
+        let mut hasher = DefaultHasher::new();
+        for lists in [&overview.choices, &overview.certain] {
+            lists.len().hash(&mut hasher);
+            for one in lists {
+                (&one.id, &one.systems).hash(&mut hasher);
+            }
+        }
+        Some(hasher.finish())
+    }
+
+    pub(crate) fn counting_catalogues(&self) -> bool {
+        self.status_counts.job.is_some()
     }
 
     /// Work that ends, or an action, may have changed what is installed.
@@ -373,8 +394,14 @@ impl DatSourcesPageState {
         self.status_counts.pack_just_used && self.update_all.pack_undo_available && !self.is_busy()
     }
 
+    /// Counted, and there is none.
+    pub(crate) fn has_no_catalogue(&self) -> bool {
+        let overview = self.status_counts.overview.as_ref();
+        overview.is_some_and(|all| all.in_list == 0 && all.in_packs == 0)
+    }
+
     /// The newest imported pack, when its ticked catalogues are not in use.
-    fn ready_pack(&self) -> Option<ReadyPack> {
+    pub(super) fn ready_pack(&self) -> Option<ReadyPack> {
         if self.tosec_job.is_some() || self.tosec_managed_reading.is_some() {
             return None;
         }
@@ -388,7 +415,6 @@ impl DatSourcesPageState {
             return Some(ReadyPack {
                 pack_id: staged.snapshot.pack_id.clone(),
                 catalogues: preview.dat_count,
-                prepared: true,
                 change: self.pack_change(&staged.snapshot.pack_id)?,
             });
         }
@@ -409,23 +435,18 @@ impl DatSourcesPageState {
         }
         let is_active = active.active_pack_id.as_ref() == Some(&pack.pack_id)
             || active.active_source_path.as_ref() == Some(&pack.root_path);
-        let begun = match ended(&pack.pack_id) {
-            Some(PackUse::Unfinished) => true,
-            // No pack is in use, and nobody undid this one: also after a restart.
-            _ if !self.active_in_use() => ended(&pack.pack_id).is_none(),
-            _ if is_active
-                || active
-                    .active_since
-                    .is_some_and(|since| since >= pack.imported_unix_seconds) =>
-            {
-                return None;
-            }
-            _ => false,
-        };
+        let used_since = active
+            .active_since
+            .is_some_and(|since| since >= pack.imported_unix_seconds);
+        if ended(&pack.pack_id) != Some(PackUse::Unfinished)
+            && self.active_in_use()
+            && (is_active || used_since)
+        {
+            return None;
+        }
         Some(ReadyPack {
             pack_id: pack.pack_id.clone(),
             catalogues,
-            prepared: begun,
             change: self.pack_change(&pack.pack_id)?,
         })
     }
@@ -443,8 +464,11 @@ impl DatSourcesPageState {
             catalogues: self.status_counts.overview.clone(),
             games: identification.games,
             games_updating: identification.updating,
+            games_count_at: identification.count_at,
             games_wait_for_game: identification.waits_for_game,
             games_last_known: identification.last_known,
+            lists_outdated: identification.lists_outdated,
+            lists_last_known: identification.lists_last_known,
             catalogues_unreadable: self.load_error.is_some(),
             games_unreadable: identification.unreadable,
             systems_without_catalogue: identification.systems_without_catalogue,
@@ -565,6 +589,18 @@ impl DatSourcesPageState {
         } else {
             "The list could not be saved. Nothing changed.".into()
         });
+    }
+
+    /// Undo stands beside what was said about it.
+    pub(crate) fn named_systems_just_used(&self) -> bool {
+        self.status_counts.named_systems_just_used
+            && self.status_counts.said.is_some()
+            && self.suggested_view().undo > 0
+    }
+
+    pub(crate) fn undo_named_systems(&mut self) {
+        self.undo_suggested_systems();
+        self.status_counts.said = self.take_suggested_answer();
     }
 
     pub(crate) fn status_said(&self) -> Option<&str> {
@@ -732,7 +768,16 @@ impl DatSourcesPageState {
     pub(crate) fn take_status_step(&mut self, step: &Step) -> bool {
         self.status_counts.said = None;
         self.status_counts.pack_just_used = false;
+        self.status_counts.named_systems_just_used = false;
         let action = match step {
+            Step::UseForNamedSystems { choices, .. } => {
+                self.use_suggested_systems(choices);
+                // Undo stands there only for what this press did.
+                self.status_counts.named_systems_just_used =
+                    matches!(self.suggested.answer(), Some(Ok(_)));
+                self.status_counts.said = self.take_suggested_answer();
+                return true;
+            }
             Step::RemoveOldEntries { folder, .. } => {
                 self.remove_old_entries(folder);
                 return true;
@@ -754,10 +799,9 @@ impl DatSourcesPageState {
                 return true;
             }
             Step::UseImported { pack_id } => {
-                self.use_imported(pack_id);
-                if self.tosec_job.is_none() {
-                    self.status_counts.said = self.tosec_action_error.clone();
-                }
+                self.apply(DatSourcesPageAction::UseImportedPack {
+                    pack_id: pack_id.clone(),
+                });
                 return true;
             }
             Step::ImportPack { source, .. } => DatSourcesPageAction::TryImportAgain {

@@ -43,6 +43,8 @@ pub const EXACT_NOT_WHOLE: &str = "Every game file in it matches the catalogue e
 /// A game on network or archive-mounted storage, skipped by a check of many
 /// games. It was not read: it neither failed nor is it unmatched.
 pub const REMOTE_NOT_READ: &str = "On network or archive-mounted storage: skipped by a check of many games (check it from its own page, or include such games)";
+/// EmuWiz may not read the file. It waits until that is allowed.
+const NOT_READABLE: &str = "Unreadable file permissions";
 pub const NO_DEFINITIVE_RESULT: &str =
     "No definitive content identity; catalogue hash coverage or available evidence is insufficient";
 
@@ -196,7 +198,7 @@ fn ext(path: &Path) -> String {
 /// Whether a game file can be compared with this entry: an ordinary file with
 /// an MD5 or SHA-1. A catalogue with no such entry verifies nothing.
 pub(crate) fn has_comparable_checksum(game: &super::model::DatGameEntry) -> bool {
-    game.roms.iter().any(|r| {
+    game.all_roms().any(|r| {
         r.loadflag.is_none()
             && (r.md5.is_some() || r.sha1.is_some())
             && !ext(Path::new(&r.name)).is_empty()
@@ -480,7 +482,7 @@ fn preview_verification(
     let formats: BTreeSet<_> = parsed
         .games
         .iter()
-        .flat_map(|g| &g.roms)
+        .flat_map(|g| g.all_roms())
         .filter(|r| r.loadflag.is_none() && (r.md5.is_some() || r.sha1.is_some()))
         .map(|r| ext(Path::new(&r.name)))
         .filter(|e| !e.is_empty())
@@ -488,7 +490,7 @@ fn preview_verification(
     let weak_formats: BTreeSet<_> = parsed
         .games
         .iter()
-        .flat_map(|g| &g.roms)
+        .flat_map(|g| g.all_roms())
         .filter(|r| r.loadflag.is_some() || (r.md5.is_none() && r.sha1.is_none()))
         .map(|r| ext(Path::new(&r.name)))
         .collect();
@@ -661,7 +663,7 @@ fn preview_verification(
             use std::os::unix::fs::PermissionsExt;
             metadata.as_ref().unwrap().permissions().mode() & 0o444 == 0
         } {
-            Some("Unreadable file permissions")
+            Some(NOT_READABLE)
         } else if crate::ingestion::discovery::is_known_non_game_extension(&ext(&path)) {
             Some("Unrelated support file")
         } else if !preview.formats.contains(&ext(&path))
@@ -917,9 +919,23 @@ impl VerificationPreview {
 
     /// Nothing is left to read, and only for reasons that are no failure:
     /// formats the catalogue does not list, or games on network or
-    /// archive-mounted storage that this check skips.
+    /// archive-mounted storage that this check skips. In a re-check of given
+    /// games also files that may not be read: they are noted one by one, and
+    /// the run goes on with the others instead of ending there.
     fn reads_nothing(&self) -> bool {
         self.lists_none_of_these_formats()
+            || (self.rows_population
+                && self.scope.eligible.is_empty()
+                && !self.exclusions.is_empty()
+                && self.exclusions.iter().all(|exclusion| {
+                    matches!(
+                        exclusion.reason.as_str(),
+                        NOT_IN_CATALOGUE_FORMATS
+                            | "Unrelated support file"
+                            | REMOTE_NOT_READ
+                            | NOT_READABLE
+                    )
+                }))
             || (self.scope.eligible.is_empty()
                 && self.remote_skipped.games > 0
                 && self.exclusions.iter().all(|exclusion| {
@@ -1210,22 +1226,35 @@ impl VerificationPreview {
             .collect();
         let unhashed: BTreeSet<_> = outcome.unhashed.iter().map(|f| f.path.as_str()).collect();
         // Only a game that would get "no usable evidence" is asked for: any
-        // other verdict came from what was read.
-        let without_verdict: BTreeSet<&Path> = outcome
+        // other verdict came from what was read. A .rar has no verdict of its
+        // own here, only what is in it has: every file, or something was not
+        // read.
+        let with_verdict: BTreeSet<&Path> = outcome
             .report
             .entries
             .iter()
-            .filter(|e| {
-                matches!(e.verdict, super::audit::AuditVerdict::NoUsableEvidence)
-                    && !unhashed.contains(e.local_path.as_str())
-                    && self.scope.eligible.contains_key(Path::new(&e.local_path))
-            })
+            .filter(|e| !matches!(e.verdict, super::audit::AuditVerdict::NoUsableEvidence))
             .map(|e| Path::new(&e.local_path))
+            .chain(
+                outcome
+                    .archives
+                    .iter()
+                    .filter(|a| a.completion == super::archive::ArchivePassCompletion::Complete)
+                    .filter(|a| {
+                        !a.members.is_empty() && a.members.iter().all(|m| m.verdict.is_some())
+                    })
+                    .map(|a| a.archive_path.as_path()),
+            )
             .collect();
         let read_failed: BTreeMap<PathBuf, &'static str> = outcome
             .archives
             .iter()
-            .filter(|archive| without_verdict.contains(archive.archive_path.as_path()))
+            .filter(|archive| {
+                let path = archive.archive_path.as_path();
+                self.scope.eligible.contains_key(path)
+                    && !with_verdict.contains(path)
+                    && !path.to_str().is_some_and(|path| unhashed.contains(path))
+            })
             .filter_map(|archive| {
                 Some((archive.archive_path.clone(), read_failed(archive, cancel)?))
             })
@@ -1382,7 +1411,7 @@ impl VerificationPreview {
 // game is tried again.
 const STORAGE_FAILED: &str = "Could not read content: its drive or folder stopped answering";
 const NOT_ALLOWED: &str = "Could not read content: EmuWiz is not allowed to read this file";
-const TOOK_TOO_LONG: &str = "Could not read content: opening it took too long";
+pub(super) const TOOK_TOO_LONG: &str = "Could not read content: opening it took too long";
 const CHANGED_OR_GONE: &str =
     "Could not read content: the file changed, or its drive stopped answering, during the read";
 
@@ -1396,7 +1425,6 @@ fn read_failed(
     cancel: &AtomicBool,
 ) -> Option<&'static str> {
     use super::archive::{ArchiveMemberStatus, ArchivePassCompletion, ArchivePassStopReason};
-    use super::archive::{lha::LhaError, rar::RarError};
     let mut causes = Vec::new();
     match &archive.completion {
         ArchivePassCompletion::Incomplete {
@@ -1432,13 +1460,7 @@ fn read_failed(
         return None;
     }
     let says = |one: &dyn Fn(&str) -> bool| causes.iter().any(|detail| one(detail.as_str()));
-    let timeouts = [RarError::Timeout.to_string(), LhaError::Timeout.to_string()];
-    // As the error of a file in the archive, or of opening the archive.
-    if says(&|detail| {
-        timeouts
-            .iter()
-            .any(|out| detail == out || detail == format!("Open {{ detail: {out:?} }}"))
-    }) {
+    if says(&super::sources::archive_reads::timed_out) {
         return Some(TOOK_TOO_LONG);
     }
     // How an error of the operating system reads, shown and in debug form.
@@ -1448,9 +1470,11 @@ fn read_failed(
     if says(&|detail| detail.contains("(os error ") || detail.contains("Os { code")) {
         return Some(STORAGE_FAILED);
     }
-    super::sources::archive_reads::read_through(&archive.archive_path, || {
-        reads_through(&archive.archive_path, cancel)
-    })
+    super::sources::archive_reads::read_through(
+        &archive.archive_path,
+        archive.outer_identity.as_ref(),
+        || reads_through(&archive.archive_path, cancel),
+    )
 }
 
 /// Reads the whole file: `Ok(None)` when that works, `Ok(Some(why))` when it
