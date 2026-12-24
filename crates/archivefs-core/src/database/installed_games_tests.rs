@@ -752,7 +752,7 @@ fn upgrading_from_30_to_31_first_makes_a_verified_backup_that_the_older_build_ca
     assert_eq!(
         report.backup_path,
         dir.path()
-            .join("library.sqlite3.schema-30-before-32.backup")
+            .join("library.sqlite3.schema-30-before-33.backup")
     );
     assert!(super::super::backup_ownership::receipt_path_for(&report.backup_path).is_file());
     // The backup was made and verified before the migration ran.
@@ -910,7 +910,7 @@ fn a_library_missing_only_an_index_is_read_as_it_is_until_upgraded() {
             .any(|entry| entry
                 .file_name()
                 .to_string_lossy()
-                .contains("schema-31-before-32")),
+                .contains("schema-31-before-33")),
         "the usual backup is kept"
     );
 }
@@ -1000,7 +1000,7 @@ fn an_upgrade_that_cannot_write_makes_no_backup() {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .contains("schema-31-before-32")
+                    .contains("schema-31-before-33")
             })
             .count()
     };
@@ -1051,5 +1051,39 @@ fn the_first_page_reads_the_title_order_index_and_keeps_its_order() {
         sorted,
         ["Alpha", "bravo"],
         "case folded, the first two only"
+    );
+}
+
+#[test]
+fn a_library_from_the_version_before_the_title_index_is_read_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite3");
+    drop(open(&path));
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "DROP INDEX archives_title_order; DELETE FROM schema_migrations WHERE version=33; \
+             PRAGMA user_version=32;",
+        )
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    Database::open_read_only(&path)
+        .unwrap()
+        .library_first_page_ids(10)
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "reading changes nothing"
+    );
+    assert_eq!(crate::pending_index_only_upgrade(&path), Some(32));
+    crate::upgrade_library_database(&path).unwrap();
+    assert_eq!(crate::pending_index_only_upgrade(&path), None);
+    assert!(
+        Database::open_existing(&path)
+            .unwrap()
+            .first_page_plan()
+            .iter()
+            .any(|step| step.contains("USING INDEX archives_title_order"))
     );
 }

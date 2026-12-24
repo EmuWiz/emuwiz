@@ -666,7 +666,7 @@ fn latest_known_version(migrations: &[Migration]) -> i64 {
 /// Migrations that only add an index. A library missing nothing else holds
 /// exactly the same data in the same tables, so it is read as it is. It is
 /// upgraded (with the usual verified backup) only when the person agrees.
-const INDEX_ONLY_MIGRATIONS: [i64; 1] = [32];
+const INDEX_ONLY_MIGRATIONS: [i64; 2] = [32, 33];
 
 fn only_indexes_pending(migrations: &[Migration], current_version: i64) -> bool {
     let pending = pending_migration_versions(migrations, current_version);
