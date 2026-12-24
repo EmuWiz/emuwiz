@@ -109,7 +109,7 @@ fn systems_using(extension: &str) -> Vec<&'static str> {
 /// `beside` is any file beside the library. Reads no game file; without a game
 /// of a removed folder nothing more is read at all (a present game of a folder
 /// still in use is never an old record).
-fn old_records(
+pub(crate) fn old_records(
     database: &Database,
     beside: &Path,
     games: &[&FolderGame],
@@ -199,7 +199,15 @@ pub fn unsystemed_folders(
         let suggested = match guesses.as_slice() {
             [only] if together.contains(&only.as_str()) => Some(only.clone()),
             _ => None,
-        };
+        }
+        .or_else(|| {
+            // A name that starts with a system's name but says more
+            // (`commodore-cdtv-champion-collection`): never set by itself,
+            // but the choice is filled in so one press is enough.
+            let name = folder.file_name()?.to_string_lossy().into_owned();
+            let id = system_a_name_starts_with(&name)?;
+            together.contains(&id.as_str()).then_some(id)
+        });
         out.push(UnsystemedFolder {
             reach: (position < REACH_ASKED).then(|| folders::reach(prober, &folder)),
             folder,
@@ -213,6 +221,23 @@ pub fn unsystemed_folders(
     Ok(Unsystemed {
         folders: out,
         total_games: total,
+    })
+}
+
+/// The system whose name a folder name STARTS with at word boundaries, longest
+/// name first (`commodore-cdtv-champion-collection` is the CDTV, not
+/// Commodore 64). A name that only contains a system's name somewhere inside
+/// gives nothing.
+#[must_use]
+pub fn system_a_name_starts_with(folder_name: &str) -> Option<String> {
+    let words: Vec<String> = folder_name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    (1..=words.len()).rev().find_map(|count| {
+        crate::platform::detect::platform_for_folder_name(&words[..count].concat())
+            .map(|platform| platform.id.to_string())
     })
 }
 
@@ -424,3 +449,25 @@ pub struct Undone {
 #[cfg(test)]
 #[path = "unsystemed_folders_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::system_a_name_starts_with as starts;
+
+    #[test]
+    fn a_name_starting_with_a_system_name_suggests_it_longest_first() {
+        assert_eq!(
+            starts("commodore-cdtv-champion-collection").as_deref(),
+            Some("Commodore CDTV")
+        );
+        assert_eq!(starts("msx-turbo").as_deref(), Some("MSX"));
+    }
+
+    #[test]
+    fn a_name_that_only_contains_a_system_name_inside_suggests_nothing() {
+        assert_eq!(starts("my-snes-backup"), None);
+        assert_eq!(starts("roms"), None);
+        // Not at a word boundary: "msxy" is not "msx".
+        assert_eq!(starts("msxy-things"), None);
+    }
+}

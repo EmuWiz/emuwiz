@@ -390,7 +390,7 @@ pub(super) fn pack_check_summary(
     }
     if let Err(error) = applied {
         parts.push(format!(
-            "The TOSEC pack list has changed, but could not be updated ({error}). Use Refresh catalogues under DATs & Verification"
+            "The TOSEC pack list has changed, but could not be updated ({error}). Use \u{201c}Read my pack folders again\u{201d} in DAT Catalogues, under Details"
         ));
     }
     if adopted {
@@ -404,7 +404,7 @@ pub(super) fn pack_check_summary(
         ));
     } else if offered > 0 {
         parts.push(format!(
-            "{offered} new catalogue(s) for your library are in your TOSEC pack: open DATs & Verification and use Refresh catalogues to see what each can verify"
+            "{offered} new catalogue(s) for your library are in your TOSEC pack: open DAT Catalogues and use \u{201c}Read my pack folders again\u{201d} under Details to see what each can verify"
         ));
     }
     if !report.problems.is_empty() {

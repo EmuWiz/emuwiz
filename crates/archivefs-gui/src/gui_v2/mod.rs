@@ -71,7 +71,7 @@ mod guidance;
 mod hackhash;
 mod hasheous_check;
 mod hdf_contents;
-mod hero_panel;
+pub(crate) mod hero_panel;
 mod hex_view;
 mod hex_workshop;
 mod hex_workshop_large;
@@ -529,6 +529,9 @@ fn add_to_notice(shown: &mut Option<Notice>, found: Notice) {
     }
 }
 
+/// The activity of reading the library.
+const LOADING_LIBRARY: &str = "Loading your library";
+
 fn notice_for_background_error(title: Option<&str>, error: &str) -> Option<Notice> {
     let title = title?;
     Some(Notice {
@@ -708,6 +711,16 @@ pub(super) struct App {
     repair_confirm: bool,
     repair_job: Option<u64>,
     repair_history: Vec<DuplicateRepairRecord>,
+    /// The rename history has been read once: until then History shows
+    /// [`history_view::CHECKING_RENAME_HISTORY`] and offers no Undo.
+    repair_history_read: bool,
+    /// When History last asked again for journals a drive did not answer for.
+    history_looked_again: Option<std::time::Instant>,
+    /// That read has been asked for and not answered yet.
+    history_asked_again: bool,
+    /// Why the rename history could not be read; History says so, offers
+    /// Try again and no Undo for renames.
+    repair_history_failed: Option<String>,
     undo_confirm: Option<usize>,
     undo_job: Option<duplicate_undo::DuplicateUndoJob>,
     undo_generation: u64,
@@ -800,6 +813,10 @@ pub(super) struct App {
     romm_library: romm_library::RommBrowserState,
     romm_library_job: Option<u64>,
     reset_page_scroll: bool,
+    /// Set by Back: the next page change returns to where the page was left.
+    came_back: bool,
+    /// The game the Museum was open on when it was left (see navigation_changed).
+    parked_museum_game: Option<Box<library::Game>>,
     reset_all_tools_scroll: bool,
     /// Last window size seen, so a resize can ask for a follow-up repaint.
     last_screen_size: Option<egui::Vec2>,
@@ -932,6 +949,10 @@ impl App {
             repair_confirm: false,
             repair_job: None,
             repair_history: Vec::new(),
+            repair_history_read: false,
+            history_looked_again: None,
+            history_asked_again: false,
+            repair_history_failed: None,
             undo_confirm: None,
             undo_job: None,
             undo_generation: 0,
@@ -1001,6 +1022,8 @@ impl App {
             romm_library: romm_library::RommBrowserState::default(),
             romm_library_job: None,
             reset_page_scroll: false,
+            came_back: false,
+            parked_museum_game: None,
             reset_all_tools_scroll: false,
             last_screen_size: None,
             scrolled_organisation_view: organisation::OrganisationView::default(),
@@ -1037,8 +1060,13 @@ impl App {
         app.environment_job = Some(environment_job);
         app.send(environment_job, Command::EnvironmentCheck);
         app.send(0, Command::Restore);
-        app.send(0, Command::LoadRepairHistory);
+        // The library first: reading the rename history looks at the folders
+        // it names, and the first games never wait for that. Until it has
+        // answered, History says so and offers no Undo.
         app.load(false);
+        if !app.send(0, Command::LoadRepairHistory) {
+            app.repair_history_failed = Some("the rename history could not be asked for".into());
+        }
         app
     }
     fn send(&mut self, id: u64, command: Command) -> bool {
@@ -1378,7 +1406,16 @@ impl App {
         self.look_at_folder_names_if_due();
     }
 
+    /// The same reading went well after it had failed: its message goes by
+    /// itself. Every other message stays until it is dismissed.
+    fn reading_succeeded(&mut self, title: &str) {
+        if let Some(gone) = notice_for_background_error(Some(title), "") {
+            waiting_settings::drop_line(&mut self.notice, &gone.message);
+        }
+    }
+
     fn library_loaded(&mut self, id: u64, library: SharedLibrary) {
+        self.reading_succeeded(LOADING_LIBRARY);
         self.scan_pause
             .library_arrived(library.scan_stopped_at.as_ref());
         // One settle per job: a scan that skipped
@@ -1633,7 +1670,7 @@ impl App {
             if scan {
                 scan_history::SCAN_JOB_TITLE
             } else {
-                "Loading your library"
+                LOADING_LIBRARY
             },
             Route::Section(Section::Games),
             if scan {
@@ -1644,6 +1681,7 @@ impl App {
         );
         let cancel = self.job_cancel_flag(id);
         self.load_job = Some(id);
+        self.saves_states.library_load_started = Some(std::time::Instant::now());
         self.scan_job = scan.then_some(id);
         if scan && let Some(workflows) = &mut self.native_workflows {
             // Close the one-frame window before the next per-frame sync.
@@ -2137,11 +2175,32 @@ impl App {
         (self.loaded && !self.library.still_loading()) || self.library_failure.is_some()
     }
     fn start_saves_inventory(&mut self) {
-        if self.saves_states.loading
-            || !self.library_ready_for_saves()
-            || !self.saves_states.changing.is_empty()
-        {
+        if !self.library_ready_for_saves() {
             return;
+        }
+        if self.start_saves_check() {
+            self.saves_states.before_library = false;
+        }
+    }
+    /// "Look for saves now" while the library is still loading (a drive
+    /// that hangs, a very large library): the saves are listed at once and
+    /// matched to games again as soon as the library is there.
+    fn look_for_saves_before_library(&mut self) {
+        if self.library_ready_for_saves() {
+            self.start_saves_inventory();
+            return;
+        }
+        if self.start_saves_check() {
+            self.saves_states.before_library = true;
+        }
+    }
+    /// Starts a check with the library as it is now; false when none started.
+    fn start_saves_check(&mut self) -> bool {
+        // A PS2 Save Vault or Save Editor write since the last look (R6).
+        self.saves_states
+            .follow_outside_writes(crate::save_writes::status());
+        if self.saves_states.loading || !self.saves_states.changing.is_empty() {
+            return false;
         }
         self.saves_states.generation = self.saves_states.generation.wrapping_add(1);
         let generation = self.saves_states.generation;
@@ -2151,6 +2210,7 @@ impl App {
             false,
         );
         self.saves_states.loading = true;
+        self.saves_states.check_started = Some(std::time::Instant::now());
         self.saves_states.job = Some(id);
         self.saves_states.matched_library = Some(self.library_number);
         // Xbox drives are read again with the saves.
@@ -2185,7 +2245,9 @@ impl App {
             },
         ) {
             self.saves_states.loading = false;
+            return false;
         }
+        true
     }
     /// Any surface that shows artwork calls this. The first request after a
     /// catalogue load builds the index in the background (never on the UI
@@ -2340,9 +2402,20 @@ impl App {
     fn navigation_changed(&mut self) {
         // Choosing any location closes the All Tools browser.
         self.simple.all_tools = false;
-        // Only the tile on Game Details opens the Museum on one game.
+        // Only the tile on Game Details opens the Museum on one game. Leaving
+        // the Museum (to Cheats & Mods from its card, say) parks that game;
+        // Back brings the same game back, any other way in shows the whole
+        // Museum.
         if self.router.current != Route::Tool(routes::ToolPage::RosettaMuseum) {
-            self.cheats_centre.known.set_museum_game(None);
+            if let Some(game) = self.cheats_centre.known.take_museum_game() {
+                self.parked_museum_game = Some(game);
+            }
+        } else if self.came_back {
+            if let Some(game) = self.parked_museum_game.take() {
+                self.cheats_centre.known.set_museum_game(Some(&game));
+            }
+        } else {
+            self.parked_museum_game = None;
         }
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;
@@ -2383,7 +2456,9 @@ impl App {
             return;
         }
         self.router.back();
+        self.came_back = true;
         self.navigation_changed();
+        self.came_back = false;
     }
     /// Reads the Cheat Finder session's events (every frame) and gives a
     /// closing report to the Activity entry waiting for it, a kept folder
@@ -3713,16 +3788,17 @@ impl App {
                                     );
                                 }
                                 Payload::PersistentStateInventory {
-                                    inventory,
+                                    mut inventory,
+                                    silent,
                                     cheat_failures,
                                     adoption_offers,
                                     adopted,
                                     state_names,
-                                    name_matches,
+                                    mut name_matches,
                                     suggestions,
                                     content_hints,
-                                    modified,
-                                    card_looks,
+                                    mut modified,
+                                    mut card_looks,
                                     change_epoch,
                                     generation,
                                 } => {
@@ -3732,6 +3808,32 @@ impl App {
                                         self.saves_states.cancel = None;
                                     }
                                     if self.saves_states.accepts_check(generation, change_epoch) {
+                                        // Folders that did not answer keep the
+                                        // saves the list had there (marked).
+                                        saves_states::keep_unanswered_saves(
+                                            &mut inventory,
+                                            &mut modified,
+                                            &mut name_matches,
+                                            self.saves_states.inventory.as_ref().map(|before| {
+                                                (
+                                                    before,
+                                                    &self.saves_states.modified,
+                                                    &self.saves_states.name_matches,
+                                                )
+                                            }),
+                                            &silent,
+                                        );
+                                        // Their cards keep the picture they had: the
+                                        // worker never opened a card on a drive that
+                                        // did not answer.
+                                        for record in &inventory.records {
+                                            if saves_states::not_checked_now(record)
+                                                && let Some(look) =
+                                                    self.saves_states.card_looks.get(&record.path)
+                                            {
+                                                card_looks.insert(record.path.clone(), *look);
+                                            }
+                                        }
                                         // A fresh check replaces the kept one whole.
                                         self.saves_states.fresh_list_shown();
                                         // Kept for the next opening: only a check
@@ -3964,6 +4066,10 @@ impl App {
                                     self.duplicate_undo_done(id, *result);
                                     continue;
                                 }
+                                Payload::RepairHistoryFailed(error) => {
+                                    self.history_asked_again = false;
+                                    self.repair_history_failed = Some(error);
+                                }
                                 Payload::RepairHistory {
                                     duplicates,
                                     playing_libraries,
@@ -3974,6 +4080,9 @@ impl App {
                                 } => {
                                     self.interrupted_renames_read(interrupted_renames);
                                     self.history_view.built_for = None;
+                                    self.repair_history_read = true;
+                                    self.history_asked_again = false;
+                                    self.repair_history_failed = None;
                                     self.journal_evidence = evidence;
                                     self.repair_history = duplicates;
                                     self.playing_library_history = playing_libraries;
@@ -4355,7 +4464,14 @@ impl App {
                                     notice.message.clone(),
                                     activity::Settled::Failed(error.clone()),
                                 );
-                                if was_load_job && self.library_repair.takes_over_failure() {
+                                let reading = was_load_job
+                                    || title.as_deref()
+                                        == Some(confirmed_folders_page::READING_FOLDER_SYSTEMS);
+                                if reading && error_summary::is_empty_library(&error) {
+                                    // Home, the Library pages and Detect Systems say
+                                    // it themselves, with the way out; Retry would
+                                    // not be one.
+                                } else if was_load_job && self.library_repair.takes_over_failure() {
                                     // The repair card says it; only one message.
                                     self.library_repair.keep_load_notice(notice);
                                 } else if !self.failure_stays_on_its_page(id) {
@@ -4568,6 +4684,8 @@ impl eframe::App for App {
     /// Closing EmuWiz closes a running Cheat Finder session first.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         crate::shutdown::window_closing();
+        // The automatic folder passes stop between two write steps.
+        archivefs_core::folder_redetect::CLOSING.store(true, std::sync::atomic::Ordering::Relaxed);
         // Ask the identification passes to stop at their next chunk (about a
         // quarter of a megabyte) so they are not mid-read when the process
         // ends. Asking is all this does: nothing waits for them here, and a
@@ -4612,9 +4730,26 @@ impl eframe::App for App {
         }
         self.mods.poll();
         copy_button::deliver_pending(ui.ctx());
-        if let Some(game) = self.cheats_centre.known.take_open_cheats() {
-            self.cheats_centre.pick(game);
-            self.go(Route::Section(Section::CheatsMods));
+        // The Museum's cheat-list card: straight to this game's codes in
+        // Cheats & Mods (the route the Cheats Centre's "Find codes" card
+        // takes), or to Cheats & Mods itself where the list is downloaded.
+        if let Some((game, place)) = self.cheats_centre.known.take_open_cheats() {
+            use untested_leads_view::Destination;
+            // The catalogue list and the game's codes are seen from the top.
+            page_memory::go_to_top(ui.ctx());
+            if place == Destination::Catalogues {
+                self.mods.select_catalogues();
+            } else {
+                self.mods.select_cheats();
+            }
+            self.go(if place == Destination::GameCodes {
+                Route::Task {
+                    section: Section::Mods,
+                    game,
+                }
+            } else {
+                Route::Section(Section::Mods)
+            });
         }
         // Follow the running Flycast launch's listener (set when it starts,
         // cleared when the game closes).

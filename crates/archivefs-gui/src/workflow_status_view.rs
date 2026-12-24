@@ -79,6 +79,8 @@ pub(crate) struct StatusUi {
     pub(crate) unsaved: bool,
     /// The catalogues are being counted: the number on a button may be old.
     pub(crate) counting: bool,
+    /// The page has its own button for updates, which also installs them.
+    pub(crate) updates_on_page: bool,
     /// The old entries the person is asked about before they go.
     pub(crate) removing: Option<PathBuf>,
 }
@@ -98,6 +100,8 @@ pub(crate) enum StatusPart {
     Top,
     Offers,
     Details,
+    /// The same in Activity, away from the catalogue page.
+    ActivityDetails,
 }
 
 /// The height of a button.
@@ -227,12 +231,31 @@ pub(crate) fn show_offers(
 }
 
 /// The numbers behind the one sentence at the top.
-fn show_numbers(ui: &mut egui::Ui, status: &WorkflowStatus) {
+fn show_numbers(ui: &mut egui::Ui, status: &WorkflowStatus) -> Option<Ask> {
     let [catalogues, _] = status.count_lines();
     if let Some(parts) = status.game_parts() {
         show_parts(ui, &parts);
     }
-    ui.label(catalogues);
+    // All that check no game are counted in this line; those without a system
+    // are the ones that wait for it and the ones no game needs.
+    let mut ask = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(catalogues);
+        if status
+            .needs
+            .iter()
+            .any(|need| need.step == Step::ShowUnused)
+            && widgets::action_button(
+                ui,
+                "Show those without a system",
+                widgets::ActionStyle::Secondary,
+                true,
+            )
+            .clicked()
+        {
+            ask = Some(Ask::Step(Step::ShowUnused));
+        }
+    });
     if let Some(line) = status.change_line() {
         ui.label(line);
     }
@@ -242,6 +265,7 @@ fn show_numbers(ui: &mut egui::Ui, status: &WorkflowStatus) {
             games.checked_now, games.verified_now
         ));
     }
+    ask
 }
 
 /// All games, and next to it the parts they are made of.
@@ -314,10 +338,13 @@ pub(crate) fn show_details(
     status: &WorkflowStatus,
     state: &mut StatusUi,
 ) -> Option<Ask> {
-    let mut ask = None;
-    show_numbers(ui, status);
+    let mut ask = show_numbers(ui, status);
     for (index, need) in status.needs.iter().enumerate() {
-        if !need.in_details() {
+        if !need.in_details() || need.step == Step::ShowUnused {
+            continue;
+        }
+        if need.step == Step::CheckForUpdates && state.updates_on_page {
+            ui.label(&need.sentence);
             continue;
         }
         ui.push_id(("status-detail", index), |ui| {

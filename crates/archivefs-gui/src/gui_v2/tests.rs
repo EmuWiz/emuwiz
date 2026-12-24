@@ -186,6 +186,11 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         repair_confirm: false,
         repair_job: None,
         repair_history: Vec::new(),
+        // Tests start with the rename history read, as after the first answer.
+        repair_history_read: true,
+        history_looked_again: None,
+        history_asked_again: false,
+        repair_history_failed: None,
         undo_confirm: None,
         undo_job: None,
         undo_generation: 0,
@@ -251,6 +256,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         romm_library: super::romm_library::RommBrowserState::default(),
         romm_library_job: None,
         reset_page_scroll: false,
+        came_back: false,
+        parked_museum_game: None,
         reset_all_tools_scroll: false,
         last_screen_size: None,
         scrolled_organisation_view: organisation::OrganisationView::default(),
@@ -5280,6 +5287,14 @@ fn the_catalogue_page_has_one_way_to_add_and_one_to_update() {
     assert_eq!(times(crate::dat_sources_page::front::ADD), 1);
     assert_eq!(times("Check for updates"), 1);
     assert_eq!(times("Your catalogues"), 1);
+    // What does something else says what it does.
+    assert_eq!(times("Only look, install nothing"), 1);
+    assert_eq!(times("Read my pack folders again"), 1);
+    assert_eq!(times("Check All") + times("Refresh catalogues"), 0);
+    // Checking games: the usual way, and the one-catalogue way folded below it.
+    let place = |wanted: &str| strings.iter().position(|value| value == wanted);
+    let usual = place("Verify library games…").unwrap();
+    assert!(usual < place("Verify with one catalogue").unwrap());
     assert!(
         !strings
             .iter()
@@ -7437,6 +7452,10 @@ mod library_more_row {
             !find(&open, "View:").is_empty(),
             "opened More shows the View choices"
         );
+        assert!(
+            find(&open, "Fewer · One per Game").is_empty() && !find(&open, "Fewer").is_empty(),
+            "the open button says only Fewer: the row shows the choices"
+        );
     }
 }
 
@@ -8229,10 +8248,105 @@ fn failed_initial_load_shows_no_spinner_and_no_authoritative_zero_games() {
         assert!(!has(&strings, "No games have been added yet"), "{route:?}");
         assert!(!has(&strings, "Your games can go here"), "{route:?}");
         assert!(!has(&strings, "0 games"), "{route:?}");
+        // The reason stands there, never a count that goes on for ever.
+        assert!(
+            !has(&strings, super::browse_play::COUNTING_GAMES),
+            "{route:?}"
+        );
         assert!(!has(&strings, "no games in the catalogue"), "{route:?}");
         assert!(has(&strings, "Retry"), "{route:?}");
         assert!(has(&strings, "Technical details"), "{route:?}");
         assert!(!has(&strings, "Open upgrade tools"), "{route:?}");
+    }
+
+    // Home keeps its page; no part of it still says that it is loading.
+    let context = egui::Context::default();
+    let mut app = failed_load_app(&context, "disk I/O error");
+    app.simple.enabled = true;
+    app.router.current = Route::Home;
+    let home = |app: &mut App| {
+        frame(&context, app, [1672.0, 2600.0]);
+        text(&frame(&context, app, [1672.0, 2600.0]))
+    };
+    let strings = home(&mut app);
+    assert!(has(&strings, "Your game library could not be loaded"));
+    assert!(has(&strings, "Retry"));
+    assert!(has(&strings, "I couldn't read your library."));
+    assert!(!has(&strings, "Loading your game"), "{strings:?}");
+    let values: Vec<_> = app
+        .home_figures()
+        .into_iter()
+        .filter(|figure| figure.label != "Emulators")
+        .map(|figure| figure.value)
+        .collect();
+    assert_eq!(values, ["Not read"; 4], "neither loading nor 0");
+    // A new try is loading again.
+    app.load_job = Some(1);
+    assert!(app.home_figures().iter().all(|f| f.value != "Not read"));
+    let strings = home(&mut app);
+    assert!(has(&strings, "Loading your game list"));
+    assert!(has(&strings, "Loading your games"));
+}
+
+/// An empty library file: Home and the Library pages give the same useful
+/// advice as Detect Systems, and the button that follows it.
+#[test]
+fn an_empty_library_file_offers_search_for_games_on_home_and_in_the_library() {
+    use super::backend::{Backend, Event};
+    const EMPTY: &str =
+        "database error: the library database at /home/user/x is empty: it was never set up";
+    for route in [Route::Home, Route::BrowsePlay] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        let (requests, _seen) = std::sync::mpsc::channel();
+        let (answers, events) = std::sync::mpsc::channel();
+        app.backend = Backend::with_channels(requests, events);
+        app.loaded = false;
+        let id = app
+            .activity
+            .queue("Loading your library", Route::BrowsePlay, false);
+        app.activity.start(id);
+        app.load_job = Some(id);
+        answers
+            .send(Event::Finished {
+                id,
+                outcome: Err(EMPTY.into()),
+            })
+            .unwrap();
+        app.poll(&context);
+        assert!(app.notice.is_none(), "said once, on the page itself");
+        let strings = page_text(&context, &mut app, route.clone());
+        for words in [
+            "Your library file is empty.",
+            "restore a backup of it first",
+        ] {
+            assert!(has(&strings, words), "{route:?}: {words}: {strings:?}");
+        }
+        let button = |label: &str| strings.iter().any(|value| value == label);
+        assert!(button("Search for Games"), "{route:?}: {strings:?}");
+        assert!(!button("Retry"), "{route:?}");
+        assert!(!has(&strings, "Upgrade library"), "{route:?}");
+        assert!(!has(&strings, "does not mean you have no games"));
+
+        // Detect Systems says it in the page as well, so nothing of it is left
+        // on other pages once a scan has filled the file.
+        let id = app
+            .activity
+            .queue("Reading folder systems", Route::FolderSystems, false);
+        app.activity.start(id);
+        app.folder_systems.job = Some(id);
+        app.folder_systems.last_was_load = true;
+        answers
+            .send(Event::Finished {
+                id,
+                outcome: Err(EMPTY.into()),
+            })
+            .unwrap();
+        app.poll(&context);
+        assert!(app.notice.is_none(), "said once, on the page itself");
+        assert_eq!(app.activity.failed(), 2, "Activity keeps both");
+        let strings = page_text(&context, &mut app, Route::FolderSystems);
+        assert!(has(&strings, "Your library file is empty."), "{strings:?}");
     }
 }
 
@@ -8565,6 +8679,56 @@ fn applied_rename_history_links_a_renamed_file_to_its_new_name() {
         moved_row(2, "atari2600/A-Team, The (1984)(Atari).zip", 100, false),
     ]);
     assert_eq!(without.games.len(), 2);
+}
+
+#[test]
+fn a_rename_held_back_at_the_check_lists_its_row_again_exactly_once() {
+    // Row 1 is on a folder no longer configured (an old location), present:
+    // never "missing", so the number and the list count the same games.
+    let rows = || {
+        let mut old = moved_row(1, "atari2600/A-Team, The (USA) (Proto).zip", 100, false);
+        old.source_folder_id = 2;
+        vec![
+            old,
+            moved_row(2, "atari2600/A-Team, The (1984)(Atari).zip", 100, false),
+            moved_row(3, "atari2600/Other (USA).zip", 50, false),
+        ]
+    };
+    let configured: std::collections::HashSet<i64> = [1].into_iter().collect();
+    let recorded = [(
+        "/fixture/atari2600/A-Team, The (USA) (Proto).zip".into(),
+        "/fixture/atari2600/A-Team, The (1984)(Atari).zip".into(),
+    )];
+    // The first rows, split by what the journals record: row 1 is an older
+    // location of row 2.
+    let mut library =
+        Library::with_history_retiring(rows(), &recorded, Some(&configured), |_| false);
+    assert_eq!(library.games.len(), 2);
+    assert_eq!(library.resolve(1), 2);
+    // The check holds that journal back (its folder redirected, or its drive
+    // silent): the split is made again without it.
+    library.split_again(&[], Some(&configured), |_| false);
+    let mut listed: Vec<i64> = library.games.iter().map(|g| g.archive.id).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, vec![1, 2, 3], "row 1 listed again, exactly once");
+    assert_eq!(
+        library.total(),
+        library.games.len(),
+        "the number matches the list"
+    );
+    assert!(library.historical.is_empty() && library.retired.is_empty());
+    assert_eq!(library.by_id.len(), 3);
+    // Agreeing again hides it again: no game is lost either way.
+    library.split_again(&recorded, Some(&configured), |_| false);
+    assert_eq!(library.games.len(), 2);
+    let mut every: Vec<i64> = (library.games.iter())
+        .chain(&library.historical)
+        .chain(&library.retired)
+        .map(|g| g.archive.id)
+        .collect();
+    every.sort_unstable();
+    assert_eq!(every, vec![1, 2, 3], "none lost, none twice");
+    assert_eq!(library.total(), library.games.len());
 }
 
 #[test]
@@ -14208,5 +14372,234 @@ fn history_reads_again_once_a_journal_it_holds_was_settled() {
     assert!(
         super::history_reload_due(&mut seen, 3, || 2),
         "and after the next"
+    );
+}
+
+/// The owner's 1280 px window (2026-12-23 pictures): the small Refresh
+/// button lay on "Emulator Setup", and a past list being checked again
+/// showed two spinner lines saying the same thing.
+#[test]
+fn the_save_centre_button_row_and_check_note_fit_a_1280_window() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = true;
+    app.saves_states.inventory = Some(saves_inventory(vec![state_record(
+        PersistentStateType::NativeSave,
+        StateEmulator::RetroArch,
+    )]));
+    app.saves_states.kept_from = Some(0);
+    app.saves_states.loading = true;
+    app.router.current = Route::Section(Section::Saves);
+    for size in [[1280.0, 820.0], [1100.0, 820.0], [1920.0, 1080.0]] {
+        saves_frame(&context, &mut app, size);
+        let output = saves_frame(&context, &mut app, size);
+        let strings = text(&output);
+        assert!(
+            !strings
+                .iter()
+                .any(|value| value.contains("Checking save locations in the background")),
+            "a past list being checked again has one note, not two ({size:?})"
+        );
+        assert!(
+            strings
+                .iter()
+                .any(|value| value.contains("checking them again")),
+            "the past list says it is checked again ({size:?})"
+        );
+        let setup = text_bounds(&output, "Emulator Setup")
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("Emulator Setup is drawn at {size:?}"));
+        // Its button frame: the smallest drawn rectangle around its text.
+        let setup_frame = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if shape.rect.contains(setup.center())
+                        && shape.rect.height() >= 30.0
+                        && shape.rect.height() <= 60.0
+                        && shape.rect.width() < 400.0 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .unwrap_or(setup);
+        // The refresh button: the 40 x 40 square, the only one in the row.
+        let squares: Vec<egui::Rect> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if (shape.rect.width() - 40.0).abs() < 0.5
+                        && (shape.rect.height() - 40.0).abs() < 0.5 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !squares.is_empty(),
+            "the refresh button is drawn at {size:?}"
+        );
+        for square in squares {
+            assert!(
+                !square.intersects(setup_frame.shrink(0.5)),
+                "refresh {square:?} lies on Emulator Setup {setup_frame:?} at {size:?}"
+            );
+            assert!(
+                square.right() <= size[0],
+                "refresh is inside the window at {size:?}"
+            );
+        }
+    }
+}
+
+/// ORACLE 2026-12-23: a library that keeps loading (a drive that hangs)
+/// must not leave "Waiting for your library…" standing for ever. After 15 s
+/// "Look for saves now" lists the saves at once; they are checked again
+/// when the library is there.
+#[test]
+fn the_save_centre_offers_to_look_now_when_the_library_takes_long() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = false;
+    app.router.current = Route::Section(Section::Saves);
+    assert!(!app.library_ready_for_saves());
+    let now = std::time::Instant::now();
+    app.saves_states.library_load_started = Some(now);
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("Waiting for your library"))
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains("Look for saves now")),
+        "not offered at once"
+    );
+    app.saves_states.library_load_started = now.checked_sub(std::time::Duration::from_secs(20));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("Look for saves now")),
+        "offered after 15 s"
+    );
+    // Pressed: a check starts without the library and is marked so.
+    app.look_for_saves_before_library();
+    assert!(app.saves_states.loading);
+    assert!(app.saves_states.before_library);
+    // The library arrives: the list is checked again with it.
+    app.saves_states.loading = false;
+    app.loaded = true;
+    assert!(app.library_ready_for_saves());
+    app.start_saves_inventory();
+    assert!(app.saves_states.loading);
+    assert!(!app.saves_states.before_library);
+}
+
+/// ORACLE 2026-12-24: a save location that did not answer is named and
+/// said to be not checked; the page never says there are no saves.
+#[test]
+fn a_save_location_that_did_not_answer_is_named_never_shown_as_no_saves() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut inventory = saves_inventory(Vec::new());
+    inventory.warnings.push(format!(
+        "RetroArch: /net-share/retroarch/saves {}",
+        super::saves_states::DID_NOT_ANSWER
+    ));
+    app.saves_states.inventory = Some(inventory);
+    app.router.current = Route::Section(Section::Saves);
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("did not answer in time and were not read")),
+        "the note above the list"
+    );
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("Some save locations were not checked"))
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains("No saves found yet")),
+        "never 'no saves' for a location that was not read"
+    );
+}
+
+/// ORACLE 2026-12-24: a save kept from the last check because its location
+/// did not answer is shown, but nothing is offered on its old entry.
+#[test]
+fn a_save_not_checked_this_time_offers_no_restore_or_change() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut record = state_record(PersistentStateType::NativeSave, StateEmulator::RetroArch);
+    record
+        .warnings
+        .push(super::saves_states::KEPT_FROM_LAST_CHECK.into());
+    app.saves_states.inventory = Some(saves_inventory(vec![record]));
+    app.router.current = Route::Section(Section::Saves);
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::NOT_CHECKED_NO_ACTIONS)),
+        "says why nothing is offered"
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::RESTORE_FROM_GAME)),
+        "no restore route from the old entry"
+    );
+    // The same save checked now gets its usual row.
+    let checked = state_record(PersistentStateType::NativeSave, StateEmulator::RetroArch);
+    app.saves_states.inventory = Some(saves_inventory(vec![checked]));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::NOT_CHECKED_NO_ACTIONS))
+    );
+}
+
+/// ORACLE 2026-12-24: a save check that runs long says so in plain words,
+/// from the window's clock only; a short one does not.
+#[test]
+fn a_save_check_that_runs_long_says_a_drive_may_not_be_answering() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = true;
+    app.saves_states.inventory = Some(saves_inventory(vec![state_record(
+        PersistentStateType::NativeSave,
+        StateEmulator::RetroArch,
+    )]));
+    app.saves_states.loading = true;
+    app.router.current = Route::Section(Section::Saves);
+    app.saves_states.check_started = Some(std::time::Instant::now());
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::LONG_CHECK))
+    );
+    app.saves_states.check_started = std::time::Instant::now()
+        .checked_sub(super::saves_states::LONG_CHECK_AFTER + std::time::Duration::from_secs(1));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::LONG_CHECK)),
+        "after the time, the page says why it may take long"
     );
 }

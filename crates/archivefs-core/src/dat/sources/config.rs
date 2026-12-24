@@ -419,12 +419,12 @@ impl std::fmt::Display for DatSourcesSaveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ChangedElsewhere => f.write_str(
-                "your DAT setup was changed somewhere else after this page read it \
-                 (for example in another EmuWiz window). Nothing was saved. Reload the \
-                 setup to see the latest version, then try again",
+                "your catalogue list was changed somewhere else after this page read it \
+                 (for example in another EmuWiz window). Nothing was saved. Read the list \
+                 again, then make your changes once more",
             ),
             Self::Busy => f.write_str(
-                "another save of your DAT setup is still in progress. Nothing was saved. \
+                "another save of your catalogue list is still in progress. Nothing was saved. \
                  Try again in a moment",
             ),
             Self::Failed(error) => write!(f, "{error}"),

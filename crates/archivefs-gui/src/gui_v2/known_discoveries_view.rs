@@ -67,6 +67,8 @@ pub(super) struct KnownView {
     museum_game: Option<Box<Game>>,
     /// Whether the installed public cheat list has codes for the shown game.
     leads: super::untested_leads_view::UntestedLeads,
+    /// Set while the Museum page draws one game, so the leads card shows there only.
+    leads_here: bool,
     /// Where the loaded list lives; its `evidence` folder holds screenshots.
     list_folder: Option<PathBuf>,
     thumbs: Thumbs,
@@ -92,6 +94,7 @@ impl Default for KnownView {
             in_library: Default::default(),
             museum_game: None,
             leads: Default::default(),
+            leads_here: false,
             list_folder: None,
             thumbs: Thumbs::default(),
             explore: Explore::default(),
@@ -378,8 +381,9 @@ impl KnownView {
             whole = kit::secondary_button(ui, "Show the whole Museum").clicked();
         });
         self.code.say_gone(ui, &game.archive.absolute_path);
+        self.leads_here = true;
         self.show_with(ui, Some(&game), false);
-        self.leads.show(ui, &game);
+        self.leads_here = false;
         if !whole {
             self.museum_game = Some(game);
         }
@@ -522,13 +526,20 @@ impl KnownView {
     }
 
     /// Opens the Museum page on this game's exhibits, or on all (`None`).
+    /// Takes the game the Museum is open on, leaving the whole Museum.
+    pub(super) fn take_museum_game(&mut self) -> Option<Box<Game>> {
+        self.museum_game.take()
+    }
+
     pub(super) fn set_museum_game(&mut self, game: Option<&Game>) {
         self.museum_game = game.map(|game| Box::new(game.clone()));
         self.leads.forget();
     }
 
     /// The game whose "Open in Cheats" was pressed on the Museum page, once.
-    pub(super) fn take_open_cheats(&mut self) -> Option<i64> {
+    pub(super) fn take_open_cheats(
+        &mut self,
+    ) -> Option<(i64, super::untested_leads_view::Destination)> {
         self.leads.take_open_cheats()
     }
 
@@ -587,6 +598,11 @@ impl KnownView {
                         .start(ui.ctx(), &entry, rom, self.list_folder.clone());
                 }
             }
+        }
+        if self.leads_here
+            && let Some(game) = game
+        {
+            self.leads.show(ui, game);
         }
         kit::section_title(ui, "Search all discoveries");
         let counts = list.kind_counts();

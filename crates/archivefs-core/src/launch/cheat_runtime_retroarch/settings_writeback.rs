@@ -116,6 +116,56 @@ pub enum Writeback {
     },
     /// Not written, and why (in words).
     NotSaved(String),
+    /// `done` as usual, and some settings were not kept (names only):
+    /// settings a file with `#include` does not list itself were not added,
+    /// and a newer value of an account setting stayed (its value is never
+    /// kept aside).
+    Partly {
+        done: Box<Writeback>,
+        include_held_back: bool,
+        newer_account: Vec<String>,
+    },
+}
+
+/// What was left out, in words: names only, never a value.
+pub(super) fn left_out_words(include_held_back: bool, newer_account: &[String]) -> String {
+    let mut said = Vec::new();
+    if include_held_back {
+        said.push(
+            "Your RetroArch settings file reads another file (#include), so settings it does \
+             not list itself were not added to it."
+                .to_string(),
+        );
+    }
+    if !newer_account.is_empty() {
+        said.push(format!(
+            "Your RetroArch settings had a different value for {}, so that value stayed.",
+            newer_account.join(", ")
+        ));
+    }
+    said.join(" ")
+}
+
+/// What a pass leaves out, besides what it saved or kept.
+#[derive(Default)]
+struct LeftOut {
+    include_held_back: bool,
+    newer_account: Vec<String>,
+}
+
+impl LeftOut {
+    fn wrap(self, done: Writeback) -> Writeback {
+        if (!self.include_held_back && self.newer_account.is_empty())
+            || matches!(done, Writeback::NotSaved(_))
+        {
+            return done;
+        }
+        Writeback::Partly {
+            done: Box::new(done),
+            include_held_back: self.include_held_back,
+            newer_account: self.newer_account,
+        }
+    }
 }
 
 impl Writeback {
@@ -124,17 +174,16 @@ impl Writeback {
         match self {
             Self::NothingChanged => "No RetroArch settings were changed during play.".into(),
             Self::Saved { keys, backup } => format!(
-                "Settings changed during play were saved to your RetroArch settings ({}); the \
-                 file as it was is kept at {}.",
-                keys.join(", "),
+                "Your RetroArch settings were saved ({}); the file as it was is kept at {}.",
+                named(keys),
                 backup.display()
             ),
             Self::KeptAside { saved, kept, .. } => {
                 let mut said = String::new();
                 if !saved.is_empty() {
                     said.push_str(&format!(
-                        "Settings changed during play were saved to your RetroArch settings ({}). ",
-                        saved.join(", ")
+                        "Your RetroArch settings were saved ({}). ",
+                        named(saved)
                     ));
                 }
                 said.push_str(&format!(
@@ -145,7 +194,40 @@ impl Writeback {
                 said
             }
             Self::NotSaved(why) => format!("Settings changed during play were not saved: {why}."),
+            Self::Partly {
+                done,
+                include_held_back,
+                newer_account,
+            } => {
+                // "Nothing changed" is not said next to a setting that was
+                // left out.
+                let said = match **done {
+                    Self::NothingChanged => String::new(),
+                    _ => format!("{} ", done.words()),
+                };
+                format!(
+                    "{said}{}",
+                    left_out_words(*include_held_back, newer_account)
+                )
+                .trim()
+                .to_string()
+            }
         }
+    }
+}
+
+/// Setting names for a sentence: all of them when few, else the first few
+/// and the number of the rest. Names only, never a value.
+fn named(keys: &[String]) -> String {
+    const SHOWN: usize = 6;
+    if keys.len() <= SHOWN {
+        keys.join(", ")
+    } else {
+        format!(
+            "{}, and {} more",
+            keys[..SHOWN].join(", "),
+            keys.len() - SHOWN
+        )
     }
 }
 
@@ -203,17 +285,31 @@ fn values(text: &str) -> Vec<(String, String)> {
 /// by the launch, not naming the launch's folder, writable as a quoted value:
 /// (key, value after play).
 fn played(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String, String)> {
+    scan(w, copy_now, real).0
+}
+
+/// [`played`], and whether settings were held back only because the file
+/// reads another one (`#include`): the setting may be set there, so it is not
+/// added, and the person is told.
+///
+/// Two kinds are taken. Changed during play, in the person's file. Or added:
+/// a setting the person's file did not have at launch (a short or
+/// hand-written file) and RetroArch saved into the copy with a value; the
+/// program saves every setting into the file it is given, as it does by
+/// itself in an ordinary play, so the value from the copy is what it would
+/// have written. "At launch" is the launch text, not the file now: a setting
+/// the file got meanwhile is still found, and [`decide`] says what to do.
+/// A setting with no value is nothing to add.
+fn scan(w: &SettingsWriteback, copy_now: &str, real: &str) -> (Vec<(String, String)>, bool) {
     let before = values(&w.launched);
     let real_keys = values(real);
+    let includes = uses_include(real);
     let root = w.launch_root.to_string_lossy();
-    values(copy_now)
+    let mut held_back = false;
+    let taken = values(copy_now)
         .into_iter()
         .filter(|(k, v)| {
-            before
-                .iter()
-                .any(|(bk, bv)| bk == k && !same(w, bv, v))
-                && real_keys.iter().any(|(rk, _)| rk == k)
-                && !w.owned.iter().any(|o| o == k)
+            let writable = !w.owned.iter().any(|o| o == k)
                 && !RETROARCH_MANDATORY_KEYS.contains(&k.as_str())
                 && !NEVER_WRITTEN.contains(&k.as_str())
                 && !v.contains(root.as_ref())
@@ -222,9 +318,59 @@ fn played(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String, Str
                 // own included: never written.
                 && (w.home.is_some() || !v.starts_with('~'))
                 && !v.contains('"')
-                && !v.contains('\n')
+                && !v.contains('\n');
+            if !writable {
+                return false;
+            }
+            let changed = before.iter().any(|(bk, bv)| bk == k && !same(w, bv, v))
+                && real_keys.iter().any(|(rk, _)| rk == k);
+            if changed {
+                return true;
+            }
+            let added = !v.is_empty() && !before.iter().any(|(bk, _)| bk == k);
+            if added && includes {
+                held_back = true;
+                return false;
+            }
+            added
         })
-        .collect()
+        .collect();
+    (taken, held_back)
+}
+
+/// Whether the file reads another one (`#include "…"`), where a setting it
+/// does not list itself may be set.
+fn uses_include(text: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.trim_start();
+        l.starts_with("#include") || l.starts_with("#reference")
+    })
+}
+
+/// Settings that hold, or may hold, an account, a password, a key or an
+/// address with one in it. Saved like any other
+/// (a sign-in typed during play must not be lost), but a newer value in the
+/// person's file is never put in a kept-aside file: only the name is said.
+/// Their value is never shown or logged.
+fn account_like(key: &str) -> bool {
+    [
+        "password",
+        "token",
+        "secret",
+        "username",
+        "stream_key",
+        "api_key",
+        "apikey",
+        "access_key",
+        "login",
+        "credential",
+        // Addresses that can carry a key or an account (a streaming or
+        // service address, the cloud sync settings).
+        "_url",
+        "cloud_sync",
+    ]
+    .iter()
+    .any(|word| key.contains(word))
 }
 
 fn same(w: &SettingsWriteback, a: &str, b: &str) -> bool {
@@ -237,7 +383,10 @@ pub fn changed(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String
     let now = values(real);
     played(w, copy_now, real)
         .into_iter()
-        .filter(|(k, v)| now.iter().any(|(rk, rv)| rk == k && !same(w, rv, v)))
+        .filter(|(k, v)| {
+            let found = now.iter().find(|(rk, _)| rk == k);
+            found.is_none_or(|(_, rv)| !same(w, rv, v))
+        })
         .collect()
 }
 
@@ -254,15 +403,15 @@ fn decide(w: &SettingsWriteback, key: &str, after_play: &str, real: &str) -> Dec
             .into_iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v)
-            .unwrap_or_default()
     };
     let (at_launch, now) = (last(&w.launched), last(real));
-    if same(w, &now, after_play) {
-        Decision::AlreadyThere
-    } else if same(w, &now, &at_launch) {
-        Decision::Write
-    } else {
-        Decision::Newer { at_launch }
+    match (&at_launch, &now) {
+        (_, Some(now)) if same(w, now, after_play) => Decision::AlreadyThere,
+        (None, None) => Decision::Write,
+        (Some(at), Some(now)) if same(w, now, at) => Decision::Write,
+        _ => Decision::Newer {
+            at_launch: at_launch.unwrap_or_default(),
+        },
     }
 }
 
@@ -370,6 +519,44 @@ pub fn write_back_checked(
 }
 
 fn write_back_locked(w: &SettingsWriteback) -> Writeback {
+    let mut left = LeftOut::default();
+    let done = write_back_core(w, &mut left);
+    // Said once per settings file: the same sentence after every play would
+    // be noise, and nothing the person can do about it changes the next one.
+    if left.include_held_back && !matches!(done, Writeback::NotSaved(_)) && !first_time_told(w) {
+        left.include_held_back = false;
+    }
+    left.wrap(done)
+}
+
+/// Whether the person has not yet been told that this settings file reads
+/// another one (a private marker in EmuWiz's data folder, one per file).
+/// Any trouble with the marker counts as "not told yet".
+fn first_time_told(w: &SettingsWriteback) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(data_dir) = w.kept_dir.parent() else {
+        return true;
+    };
+    let dir = data_dir.join("settings-told");
+    if fs::create_dir_all(&dir).is_err() {
+        return true;
+    }
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    let digest = Sha256::digest(w.real.as_os_str().as_bytes());
+    let name: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(format!("{name}.include")))
+    {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::AlreadyExists,
+    }
+}
+
+fn write_back_core(w: &SettingsWriteback, left: &mut LeftOut) -> Writeback {
     let copy_now = match read_regular(&w.copy) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(why) => {
@@ -393,10 +580,15 @@ fn write_back_locked(w: &SettingsWriteback) -> Writeback {
         };
         let mut write = Vec::new();
         let mut kept = Vec::new();
-        for (key, after_play) in played(w, &copy_now, &real) {
+        left.newer_account.clear();
+        let (taken, held_back) = scan(w, &copy_now, &real);
+        left.include_held_back = held_back;
+        for (key, after_play) in taken {
             match decide(w, &key, &after_play, &real) {
                 Decision::Write => write.push((key, after_play)),
                 Decision::AlreadyThere => {}
+                // An account value is never put in a kept-aside file.
+                Decision::Newer { .. } if account_like(&key) => left.newer_account.push(key),
                 Decision::Newer { at_launch } => kept.push(KeptValue {
                     key,
                     value_from_game: after_play,
@@ -480,11 +672,23 @@ fn write_back_locked(w: &SettingsWriteback) -> Writeback {
 /// comments, as they were).
 fn with_values(real: &str, keys: &[(String, String)]) -> String {
     let mut text = String::with_capacity(real.len());
+    let mut done: Vec<&str> = Vec::new();
     for line in real.split_inclusive('\n') {
         let replaced = key_of(line)
             .and_then(|k| keys.iter().find(|(ck, _)| ck == k))
-            .map(|(k, v)| format!("{k} = \"{v}\"\n"));
+            .map(|(k, v)| {
+                done.push(k);
+                format!("{k} = \"{v}\"\n")
+            });
         text.push_str(replaced.as_deref().unwrap_or(line));
+    }
+    // Settings the file did not have go at the end, after its own lines and
+    // comments.
+    for (k, v) in keys.iter().filter(|(k, _)| !done.contains(&k.as_str())) {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!("{k} = \"{v}\"\n"));
     }
     text
 }
