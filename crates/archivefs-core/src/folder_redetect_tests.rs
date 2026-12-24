@@ -934,13 +934,13 @@ fn measure_the_automatic_passes_on_a_library_copy() {
     let mut db = Database::open_or_create(&db_path).unwrap();
     for run in 1..=2 {
         let started = Instant::now();
-        let mut last = Instant::now();
-        let mut longest = std::time::Duration::ZERO;
-        let mut steps = 0usize;
+        let last = std::cell::Cell::new(Instant::now());
+        let longest = std::cell::Cell::new(std::time::Duration::ZERO);
+        let steps = std::cell::Cell::new(0usize);
         let looked = look_again_stoppable(&mut db, &db_path, &store, &|| {
-            longest = longest.max(last.elapsed());
-            last = Instant::now();
-            steps += 1;
+            longest.set(longest.get().max(last.get().elapsed()));
+            last.set(Instant::now());
+            steps.set(steps.get() + 1);
             false
         })
         .unwrap();
@@ -954,9 +954,10 @@ fn measure_the_automatic_passes_on_a_library_copy() {
         )
         .unwrap();
         println!(
-            "MEASURE run {run}: look {:?} ({steps} steps, longest step incl. pause {:?}, set {:?}); confirm {:?} ({:?})",
+            "MEASURE run {run}: look {:?} ({} steps, longest step incl. pause {:?}, set {:?}); confirm {:?} ({:?})",
             look_time,
-            longest,
+            steps.get(),
+            longest.get(),
             looked.map(|l| l.set),
             started.elapsed(),
             confirmed.map(|c| (c.folders, c.games)),
