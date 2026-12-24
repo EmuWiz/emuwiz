@@ -72,6 +72,31 @@ pub(super) fn hero_panel(
     ui.add_space(14.0);
 }
 
+/// The pages that take their picture from `scripts/art/hero_pages.py`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageHero {
+    Museum,
+    Emulators,
+    Catalogues,
+}
+
+const MUSEUM_ART: &[u8] = include_bytes!("../../assets/hero_page_museum.jpg");
+const EMULATORS_ART: &[u8] = include_bytes!("../../assets/hero_page_emulators.jpg");
+const CATALOGUES_ART: &[u8] = include_bytes!("../../assets/hero_page_catalogues.jpg");
+
+/// The hero of a page that has no counters: the picture, the title and one
+/// line. The picture loads off the window thread and the height is fixed, so
+/// nothing moves when it arrives. A figure, if a page wants one, stays in the
+/// page's own sentences.
+pub(crate) fn page_hero(ui: &mut egui::Ui, which: PageHero, title: &str, subtitle: &str) {
+    let (name, bytes, icon) = match which {
+        PageHero::Museum => ("museum-hero", MUSEUM_ART, NavIcon::Picture),
+        PageHero::Emulators => ("emulators-hero", EMULATORS_ART, NavIcon::Controller),
+        PageHero::Catalogues => ("catalogues-hero", CATALOGUES_ART, NavIcon::Stack),
+    };
+    hero_panel(ui, name, bytes, icon, title, subtitle, |_| {});
+}
+
 /// A counter inside a hero: the number large in the accent colour, its name
 /// beside it, on a dark pill so it reads over any picture.
 pub(super) fn stat_pill(ui: &mut egui::Ui, count: &str, what: &str, accent: Color32) {

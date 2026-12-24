@@ -1529,6 +1529,17 @@ impl App {
         {
             return;
         }
+        // DAT Catalogues: the heading is the hero's title, with no sentence
+        // under it (the status card below says it).
+        if self.simple.simple_navigation() && self.router.current == Route::Section(Section::Dat) {
+            super::hero_panel::page_hero(
+                ui,
+                super::hero_panel::PageHero::Catalogues,
+                "DAT Catalogues",
+                "",
+            );
+            return;
+        }
         // Cheats Centre draws its own page-kit header; the old "Cheats & Mods"
         // family title stays for the jump-to list and search.
         if self.router.current == Route::Section(Section::CheatsMods) {
