@@ -8,7 +8,7 @@
 //! rather than guessing. Known backend evidence gaps are listed in
 //! `docs/GUI_V2_LAUNCH_DIAGNOSIS.md`.
 
-use super::ReadinessAction;
+use super::{ReadinessAction, ended_words};
 use archivefs_core::emulator_install_choice as choice;
 use archivefs_core::launch::{
     FirmwareReadiness, LaunchBlocker, LaunchBlockerKind, LaunchCandidate, LaunchReadiness,
@@ -866,6 +866,8 @@ fn emulator_stopped_text(technical: &str) -> bool {
     let lower = technical.to_ascii_lowercase();
     [
         "after it started",
+        "failed: exit status",
+        "failed: signal",
         "exited with",
         "terminated by signal",
         "stop code",
@@ -883,12 +885,28 @@ fn emulator_stopped_text(technical: &str) -> bool {
 pub(crate) struct LaunchFailure {
     pub reason: String,
     pub technical: String,
+    /// Set when the launch state already knows what kind of end this was;
+    /// otherwise it is read from `technical`.
+    pub cause: Option<StartFailure>,
 }
 
 impl LaunchFailure {
     /// `technical` is what the launch state keeps: a sentence, or a rendered
     /// error with the sentence in it. `message` says it in general.
     pub(crate) fn new(message: Option<&str>, technical: String) -> Self {
+        // An emulator that ran and stopped with an error: its own words (a
+        // path, a name, a message) are for Technical details only. The
+        // sentence says that it stopped, and a cause only when it is certain.
+        if emulator_stopped_text(&technical) {
+            let reason = ended_words::stopped_for_known_cause(&technical)
+                .or_else(|| message.map(str::to_string))
+                .unwrap_or_else(|| ended_words::stopped(&technical));
+            return Self {
+                reason,
+                technical,
+                cause: None,
+            };
+        }
         let said = said_in(&technical);
         let reason = match (message, said) {
             (Some(message), Some(said)) if !message.contains(said.as_str()) => {
@@ -897,7 +915,21 @@ impl LaunchFailure {
             (Some(message), _) => message.to_string(),
             (None, said) => said.unwrap_or_default(),
         };
-        Self { reason, technical }
+        Self {
+            reason,
+            technical,
+            cause: None,
+        }
+    }
+
+    /// An emulator that ended with an error its own notice already put in
+    /// words (RetroArch's, the one the Launch page shows).
+    pub(crate) fn stopped_with_notice(words: String, technical: String) -> Self {
+        Self {
+            reason: words,
+            technical,
+            cause: Some(StartFailure::EmulatorStopped),
+        }
     }
 }
 
@@ -1183,7 +1215,9 @@ impl AttemptTracker {
             (Some(failure), _) => Some((
                 game,
                 Attempt::CouldNotStart {
-                    cause: classify_start_failure(&failure.technical),
+                    cause: failure
+                        .cause
+                        .unwrap_or_else(|| classify_start_failure(&failure.technical)),
                     reason: failure.reason,
                     technical: failure.technical,
                 },

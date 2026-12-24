@@ -39,6 +39,15 @@ impl FailureNotice {
         })
     }
 
+    /// The notice in one run of plain words, for Game Details: the headline,
+    /// what Daedalus says under it, and the next step if there is one.
+    pub(crate) fn in_words(&self) -> String {
+        let mut words = vec![self.headline.clone()];
+        words.extend(self.lines.iter().cloned());
+        words.extend(self.next_step.clone());
+        words.join(" ")
+    }
+
     /// Draws the notice. It owns no button and changes nothing.
     pub(super) fn show(&self, ui: &mut egui::Ui, tone: widgets::StatusTone) {
         widgets::banner(ui, &self.headline, &self.lines.join("\n"), tone);

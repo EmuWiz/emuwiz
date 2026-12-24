@@ -1376,3 +1376,88 @@ fn a_chosen_flatpak_that_cannot_start_offers_one_button_to_the_other_copy() {
         );
     }
 }
+
+#[test]
+fn an_emulator_that_stopped_with_an_error_never_puts_its_own_words_in_the_sentence() {
+    // An unknown message, with a folder in it: general sentence only.
+    for technical in [
+        "mGBA failed: exit status: 1 · cannot open /home/someone/Games/Secret Game.gba: weird failure",
+        "Stella closed 2 second(s) after it started (exit status: 1). It last said: boom at /home/someone/x | more",
+    ] {
+        let failure = LaunchFailure::new(None, technical.into());
+        assert!(
+            failure
+                .reason
+                .ends_with("started, then stopped with an error."),
+            "{}",
+            failure.reason
+        );
+        for private in ["/home", "someone", "Secret", "boom", "weird"] {
+            assert!(!failure.reason.contains(private), "{}", failure.reason);
+        }
+        // Its own words stay in Technical details.
+        assert_eq!(failure.technical, technical);
+        assert_eq!(
+            classify_start_failure(technical),
+            StartFailure::EmulatorStopped
+        );
+    }
+    assert!(
+        LaunchFailure::new(None, "mGBA failed: exit status: 1 · x".into())
+            .reason
+            .starts_with("mGBA started")
+    );
+}
+
+#[test]
+fn the_three_host_messages_are_named_and_nothing_else_is() {
+    let run = |output: &str| {
+        LaunchFailure::new(
+            None,
+            format!("Dolphin closed 1 second(s) after it started (exit status: 127). It last said: {output}"),
+        )
+        .reason
+    };
+    assert_eq!(
+        run(
+            "./needs_lib: error while loading shared libraries: libx.so.1: cannot open shared object file: No such file or directory"
+        ),
+        "Dolphin could not run because a system library it needs is missing on this computer."
+    );
+    assert_eq!(
+        run("error: app/org.example.App/x86_64/master not installed"),
+        "Dolphin is set to run as a Flatpak app, and that app is not installed."
+    );
+    assert_eq!(
+        run("bwrap: Can't find source path /x: No such file or directory"),
+        "The sandbox Dolphin runs in could not be set up."
+    );
+    // Another message, even one that looks alike, gets the general sentence.
+    assert_eq!(
+        run("error: something else not installed | warning: nothing"),
+        "Dolphin started, then stopped with an error."
+    );
+    // The library's name and the path are not in the sentence.
+    assert!(!run("./needs_lib: error while loading shared libraries: libx.so.1: cannot open shared object file: No such file or directory").contains("libx"));
+}
+
+#[test]
+fn a_retroarch_notice_is_the_sentence_and_the_start_is_called_stopped_with_an_error() {
+    let words = "RetroArch could not load the game. The core refused it. Choose another core.";
+    let failure = LaunchFailure::stopped_with_notice(words.into(), "notice\nlast lines".into());
+    let mut tracker = AttemptTracker::default();
+    tracker.started();
+    tracker.finished(Some(7), Some(failure));
+    let attempt = tracker.for_game(7).cloned().unwrap();
+    assert_eq!(
+        attempt.title(),
+        "The emulator started, then stopped with an error."
+    );
+    assert_eq!(attempt.why(), words);
+    assert!(!attempt.never_started());
+    // A refusal or a normal end is not touched.
+    assert_eq!(
+        LaunchFailure::new(None, "Atari800 was not started: bad disk".into()).reason,
+        "Atari800 was not started: bad disk"
+    );
+}

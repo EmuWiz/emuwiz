@@ -1082,7 +1082,8 @@ impl NativeWorkflows {
             let error = self.launch_failure();
             let failure = error
                 .clone()
-                .map(|error| self.launch_failure_in_words(error));
+                .map(|error| self.launch_failure_in_words(error))
+                .or_else(|| self.ended_with_error_in_words());
             let marks = match self.launch_kind {
                 Some(LaunchKind::RetroArch) => self.app.launch_retroarch.session_marks(),
                 _ => None,
@@ -6321,6 +6322,16 @@ impl NativeWorkflows {
             Some(LaunchKind::AmigaWhdLoad) => self.app.launch_amiga_whdload.failure_detail(),
             None => None,
         }
+    }
+
+    /// RetroArch ended with an error that is not a crash and not a refusal:
+    /// Game Details says it in the Launch page's own words.
+    fn ended_with_error_in_words(&self) -> Option<launch_readiness_summary::LaunchFailure> {
+        if !matches!(self.launch_kind, Some(LaunchKind::RetroArch)) {
+            return None;
+        }
+        let (words, technical) = self.app.launch_retroarch.ended_failure_words()?;
+        Some(launch_readiness_summary::LaunchFailure::stopped_with_notice(words, technical))
     }
 
     fn launch_failure_in_words(

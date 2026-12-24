@@ -11,6 +11,7 @@ use archivefs_core::launch::{
 use eframe::egui;
 
 mod diagnosis;
+mod ended_words;
 pub(crate) mod file_was_found;
 mod flatpak_graphics;
 pub(crate) mod known_unplayable;

@@ -3633,6 +3633,31 @@ impl RetroArchLaunchState {
         let status = report.status.as_ref().ok()?;
         archivefs_core::launch::process_spawn::crash_words(status)
     }
+
+    /// A launch that ended with an error Daedalus put in words: the same
+    /// words the Launch page shows (one notice, no second set of sentences),
+    /// and the technical text, which is the notice with the end of what
+    /// RetroArch printed. `None` when nothing ended with an error.
+    pub(crate) fn ended_failure_words(&self) -> Option<(String, String)> {
+        let (failure, report) = match self.tracked.as_ref().map(|(_, stage)| stage)? {
+            RetroArchLaunchStage::Exited {
+                failure, process, ..
+            } => (failure.as_ref()?, process.exit_report()),
+            RetroArchLaunchStage::ExitedCheats {
+                failure, session, ..
+            } => (
+                failure.as_ref()?,
+                session.process().and_then(|process| process.exit_report()),
+            ),
+            _ => return None,
+        };
+        let words = failure.in_words();
+        let technical = match report {
+            Some(report) => format!("{words}\n{}", shown_output_tail(&report.stderr)),
+            None => words.clone(),
+        };
+        Some((words, technical))
+    }
 }
 
 #[cfg(test)]
