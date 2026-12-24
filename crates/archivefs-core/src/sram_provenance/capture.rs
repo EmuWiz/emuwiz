@@ -1085,6 +1085,69 @@ pub(super) fn game_source(selection: &crate::launch::RetroArchCommandSelection) 
 /// Whether save observation exists for this launch at all (owner scope):
 /// see [`observation_applies`]. Everything else is unsupported, not failed.
 #[must_use]
+/// The observer folder's name starts with this.
+const OBSERVER_DIR_PREFIX: &str = "emuwiz-sram-observer-";
+
+/// Observer folders an EmuWiz that was closed mid-play left in `tmp`. Only
+/// this user's own real folders, older than `min_age`, that no running
+/// process has mapped (the observer is loaded into the emulator); anything
+/// uncertain stays. Off the window thread only. Returns how many went.
+pub fn sweep_stale_observer_folders(tmp: &Path, min_age: std::time::Duration) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = fs::read_dir(tmp) else {
+        return 0;
+    };
+    let candidates: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(OBSERVER_DIR_PREFIX))
+        })
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                return false;
+            };
+            meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && meta.uid() == unsafe { libc::geteuid() }
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|at| at.elapsed().ok())
+                    .is_some_and(|age| age >= min_age)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return 0;
+    }
+    // A mapped observer means a running emulator uses it; an unreadable
+    // process list means nobody can tell, so nothing goes.
+    let Ok(procs) = fs::read_dir("/proc") else {
+        return 0;
+    };
+    let mut maps = String::new();
+    for proc in procs.filter_map(Result::ok) {
+        let numeric = proc
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+        if numeric && let Ok(text) = fs::read_to_string(proc.path().join("maps")) {
+            maps.push_str(&text);
+        }
+    }
+    let mut removed = 0;
+    for path in candidates {
+        let in_use = maps.contains(path.to_string_lossy().as_ref());
+        if !in_use && fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub(crate) fn observation_supported(command: &RetroArchCommand) -> bool {
     !OBSERVER.is_empty()
         && observation_applies(
