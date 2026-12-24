@@ -8342,7 +8342,18 @@ fn show_candidate(
             Some(Ok(request)) => {
                 ui.add_space(6.0);
                 let playlist = retroarch_playlist(candidate, retroarch);
+                // RetroArch keeps a saved disk for these systems too (C64/128,
+                // Amstrad CPC, X68000, PC-88): its Reset and "Use this one
+                // again" belong beside its Play, as for a standalone emulator.
+                let kept_row = archivefs_core::launch::game_working_copy::applies(
+                    &request.expected_platform_id,
+                    &request.selected_content_path,
+                )
+                .then(|| request.selected_content_path.clone());
                 show_launch_action(ui, retroarch_launch_state, request, playlist);
+                if let Some(row) = kept_row {
+                    kept_disk::show(ui, standalone_launch_state, &row, None);
+                }
             }
             // Say why Play is withheld instead of leaving a Ready card with no
             // action. Refusals for a candidate that never reached Ready are
