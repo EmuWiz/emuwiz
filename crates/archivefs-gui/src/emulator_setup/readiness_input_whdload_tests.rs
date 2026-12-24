@@ -357,11 +357,22 @@ fn a_gone_fs_uae_holds_the_game_and_one_that_is_there_still_names_its_helper_set
         explicit_executables: Vec::new(),
         known_version_outputs: Default::default(),
     });
-    let _search = archivefs_core::patch_manager::search_path_for_test(Vec::new());
-    launch_readiness_page::amiga_boot::look_again();
-    // Nothing chosen: FS-UAE has no WHDLoad start-up set and says so.
+    // Nothing chosen: a made-up FS-UAE of its own (never what the computer
+    // has installed) is there but has no WHDLoad start-up set, and says so.
+    let programs = game.root.path().join("made-up-programs");
+    std::fs::create_dir_all(&programs).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let program = programs.join("fs-uae");
+        std::fs::write(&program, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     set_in_memory_for_test("FS-UAE", None);
-    let plain = game.input();
+    let plain = {
+        let _search = archivefs_core::patch_manager::search_path_for_test(vec![programs]);
+        launch_readiness_page::amiga_boot::look_again();
+        game.input()
+    };
     let candidate = candidate_of("fsuae", &plain).expect("FS-UAE is named");
     assert!(
         candidate
@@ -371,7 +382,11 @@ fn a_gone_fs_uae_holds_the_game_and_one_that_is_there_still_names_its_helper_set
         "{:?}",
         candidate.blockers
     );
-    // The chosen FS-UAE has gone: the game is held with that program's sentence.
+    // The chosen FS-UAE has gone and no other copy is found (the worker that
+    // looks cannot see a test's in-memory choice, so none is offered here).
+    let _search = archivefs_core::patch_manager::search_path_for_test(Vec::new());
+    launch_readiness_page::amiga_boot::look_again();
+    // The game is held with that program's sentence.
     let gone = game.root.path().join("FS-UAE-gone.AppImage");
     set_in_memory_for_test("FS-UAE", Some(Choice::Path { path: gone.clone() }));
     let input = game.input();
