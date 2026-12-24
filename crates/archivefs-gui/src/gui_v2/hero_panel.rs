@@ -72,6 +72,28 @@ pub(super) fn hero_panel(
     ui.add_space(14.0);
 }
 
+/// The pages that take their picture from `scripts/art/hero_pages.py`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageHero {
+    Museum,
+    Emulators,
+}
+
+const MUSEUM_ART: &[u8] = include_bytes!("../../assets/hero_page_museum.jpg");
+const EMULATORS_ART: &[u8] = include_bytes!("../../assets/hero_page_emulators.jpg");
+
+/// The hero of a page that has no counters: the picture, the title and one
+/// line. The picture loads off the window thread and the height is fixed, so
+/// nothing moves when it arrives. A figure, if a page wants one, stays in the
+/// page's own sentences.
+pub(crate) fn page_hero(ui: &mut egui::Ui, which: PageHero, title: &str, subtitle: &str) {
+    let (name, bytes, icon) = match which {
+        PageHero::Museum => ("museum-hero", MUSEUM_ART, NavIcon::Picture),
+        PageHero::Emulators => ("emulators-hero", EMULATORS_ART, NavIcon::Controller),
+    };
+    hero_panel(ui, name, bytes, icon, title, subtitle, |_| {});
+}
+
 /// A counter inside a hero: the number large in the accent colour, its name
 /// beside it, on a dark pill so it reads over any picture.
 pub(super) fn stat_pill(ui: &mut egui::Ui, count: &str, what: &str, accent: Color32) {
@@ -130,5 +152,42 @@ mod tests {
         }
         assert!(drawn, "the stats slot is called");
         assert!(used >= HEIGHT.min(COMPACT_HEIGHT));
+    }
+
+    /// A page hero keeps its title as real text (not part of the picture) and
+    /// takes the same height with or without the picture.
+    #[test]
+    fn a_page_hero_keeps_its_title_as_text_at_a_fixed_height() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut used = [0.0_f32; 2];
+        let mut texts = String::new();
+        for slot in &mut used {
+            texts.clear();
+            let output = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let before = ui.cursor().top();
+                    page_hero(ui, PageHero::Emulators, "Emulators", "Check them.");
+                    *slot = ui.cursor().top() - before;
+                });
+            });
+            for clipped in &output.shapes {
+                if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                    texts.push_str(&text.galley.job.text);
+                    texts.push('\n');
+                }
+            }
+        }
+        assert!(texts.contains("Emulators") && texts.contains("Check them."));
+        // The first pass starts the picture loading; the second may have it.
+        // Nothing may move between them.
+        assert_eq!(used[0], used[1], "the hero must not change height");
+        assert!(used[1] >= HEIGHT.min(COMPACT_HEIGHT));
     }
 }
