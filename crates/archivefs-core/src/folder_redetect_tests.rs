@@ -575,13 +575,71 @@ fn a_moved_system_is_corrected_with_undo_but_stronger_sources_stay() {
         lib.system_of("apple-iigs/Old.iso"),
         folder_alias("Apple II")
     );
+    // Exactly the earlier state: what the person set by hand is still theirs.
+    assert_eq!(
+        lib.system_of("apple-iigs/Chosen.iso"),
+        Some(("Apple II".to_string(), "manual".to_string()))
+    );
+    assert_eq!(
+        lib.system_of("apple-iigs/Verified.iso"),
+        Some(("Apple II".to_string(), "verified_dat".to_string()))
+    );
+}
+
+#[test]
+fn an_apple_ii_game_in_an_apple_ii_folder_stays_apple_ii() {
+    let mut lib = Lib::new();
+    lib.game("apple-ii/Old.iso", Some(("Apple II", "folder_alias")));
+    let looked = look_again_if_due(&mut lib.db, &lib.db_path, &lib.store).unwrap();
+    assert!(looked.is_none_or(|looked| looked.set == 0));
+    assert_eq!(lib.system_of("apple-ii/Old.iso"), folder_alias("Apple II"));
+}
+
+#[test]
+fn a_filled_in_choice_saves_nothing_until_the_person_presses_the_button() {
+    let mut lib = Lib::new();
+    lib.game("msx-turbo/Disk.dsk", None);
+    lib.game("msxy-things/Other.dsk", None);
+    let before: Vec<_> = lib
+        .db
+        .all_folder_games()
+        .unwrap()
+        .into_iter()
+        .map(|g| g.current)
+        .collect();
+    let found = crate::unsystemed_folders::unsystemed_folders(
+        &lib.db,
+        &lib.store,
+        &crate::source_availability::SourceProber::live(),
+    )
+    .unwrap();
+    let suggested = |name: &str| {
+        found
+            .folders
+            .iter()
+            .find(|folder| folder.folder.ends_with(name))
+            .and_then(|folder| folder.suggested.clone())
+    };
+    assert_eq!(suggested("msx-turbo").as_deref(), Some("MSX"));
+    // A short system name at the start of an ordinary word fills in nothing.
+    assert_eq!(suggested("msxy-things"), None);
+    // Nothing was saved by showing the choice.
+    let after: Vec<_> = lib
+        .db
+        .all_folder_games()
+        .unwrap()
+        .into_iter()
+        .map(|g| g.current)
+        .collect();
+    assert_eq!(before, after);
+    assert!(after.iter().all(Option::is_none));
 }
 
 #[test]
 fn a_file_ending_alone_never_sets_the_iigs_and_a_folder_name_does() {
     let root = std::path::Path::new("/lib");
     assert_eq!(
-        system_from_folder_name(&root.join("misc/Game.2mg"), root),
+        system_from_folder_name(&root.join("stuff/Game.2mg"), root),
         FolderNameSays::Ask {
             reason: "No system in the list goes by this folder's name.".into()
         }
@@ -594,4 +652,31 @@ fn a_file_ending_alone_never_sets_the_iigs_and_a_folder_name_does() {
         system_from_folder_name(&root.join("roms/Game.2mg"), root),
         FolderNameSays::Ask { reason } if reason == "This name does not say a system."
     ));
+}
+
+#[test]
+fn the_daphne_name_takes_no_game_from_a_system_that_has_it_and_sets_nothing_by_ending() {
+    // Folder name only: the system claims no file ending at all.
+    let daphne = crate::platform::PLATFORMS
+        .iter()
+        .find(|platform| platform.id == "Daphne")
+        .unwrap();
+    assert!(daphne.strong_extensions.is_empty() && daphne.weak_extensions.is_empty());
+    let mut lib = Lib::new();
+    lib.game("daphne/Verified.iso", Some(("Arcade", "verified_dat")));
+    lib.game("daphne/Chosen.iso", Some(("Arcade", "manual")));
+    lib.game("daphne/Plain.iso", None);
+    // An ordinary Arcade game elsewhere is not touched by the name.
+    lib.game("arcade/Other.iso", Some(("Arcade", "folder_alias")));
+    look_again_if_due(&mut lib.db, &lib.db_path, &lib.store).unwrap();
+    assert_eq!(
+        lib.system_of("daphne/Verified.iso"),
+        Some(("Arcade".to_string(), "verified_dat".to_string()))
+    );
+    assert_eq!(
+        lib.system_of("daphne/Chosen.iso"),
+        Some(("Arcade".to_string(), "manual".to_string()))
+    );
+    assert_eq!(lib.system_of("daphne/Plain.iso"), folder_alias("Daphne"));
+    assert_eq!(lib.system_of("arcade/Other.iso"), folder_alias("Arcade"));
 }

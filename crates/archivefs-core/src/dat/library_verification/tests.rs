@@ -2909,11 +2909,11 @@ fn several_disks_are_saved_under_the_games_name() {
 #[test]
 fn an_iigs_list_verifies_only_apple_iigs_and_survives_the_move_and_its_undo() {
     let mut f = Fixture::new();
-    f.write_dat("Apple IIGS - Games - [2MG] (TOSEC-v2024-07-03_CM)");
+    f.write_dat("Apple IIGS - Games - [2MG]");
     std::fs::create_dir(f.root.join("apple-iigs")).unwrap();
     f.add(
         1,
-        "apple-iigs/a.2mg",
+        "apple-iigs/a.tap",
         Some(b"matching synthetic tape"),
         Some("Apple II"),
     );

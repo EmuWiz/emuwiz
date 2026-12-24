@@ -459,6 +459,11 @@ pub(crate) fn format_fits(direct: bool, path: &Path, platform: &str) -> bool {
         return false;
     };
     match crate::platform::platform_by_id(platform) {
+        // A system known only by its folder (no file ending of its own) takes
+        // whatever the folder holds: the folder is the only evidence there is.
+        Some(known) if known.strong_extensions.is_empty() && known.weak_extensions.is_empty() => {
+            true
+        }
         Some(known) => known.accepts_extension(&extension.to_ascii_lowercase()),
         None => true,
     }
