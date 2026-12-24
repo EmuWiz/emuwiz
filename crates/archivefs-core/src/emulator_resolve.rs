@@ -388,7 +388,7 @@ pub fn enrich_with(
         if inventory
             .installations
             .iter()
-            .any(|i| i.executable_path == *path)
+            .any(|i| i.emulator == emulator && same_real_file(&i.executable_path, path))
         {
             continue;
         }
@@ -483,7 +483,16 @@ pub fn enrich_with(
             if i.update_capability == UpdateCapability::ManualUnknown {
                 i.update_capability = UpdateCapability::UpstreamRelease;
             }
-            if i.version.is_none() {
+            // What EmuWiz installed here is the best witness of the version: a
+            // name (the file's or a link to it) keeps saying the old one.
+            if let Some(v) = crate::emulator_update::recorded_version(&real) {
+                set_version(
+                    &mut i,
+                    v,
+                    VersionSource::PackageMetadata,
+                    VersionConfidence::PackageMetadata,
+                );
+            } else if i.version.is_none() {
                 let named = crate::emulator_inventory::version_from_file_name(&name);
                 if let Some(v) = named {
                     set_version(
@@ -568,7 +577,7 @@ pub fn enrich_with(
 pub fn enrich_inventory(inventory: &mut EmulatorInventory) {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let flatpaks = discover_flatpak().unwrap_or_default();
-    let appimages: Vec<(String, PathBuf, bool)> =
+    let mut appimages: Vec<(String, PathBuf, bool)> =
         crate::launch::installation_known::KnownInstallRoots::from_environment()
             .map(|known| crate::launch::installation_support::discover_known_programs(&known))
             .unwrap_or_default()
@@ -581,6 +590,7 @@ pub fn enrich_inventory(inventory: &mut EmulatorInventory) {
                 )
             })
             .collect();
+    add_chosen_programs(&mut appimages, &crate::emulator_install_choice::all());
     enrich_with(
         inventory,
         home.as_deref(),
@@ -589,6 +599,41 @@ pub fn enrich_inventory(inventory: &mut EmulatorInventory) {
         &appimages,
         &cached_appimage_version,
     );
+}
+
+/// Whether two paths are one file (callers compare only within one emulator:
+/// several programs may be links to one launcher): a link and the file it leads to are one
+/// program. A path that cannot be resolved compares as text.
+fn same_real_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The program the player chose in Emulator Setup is an installation too,
+/// wherever it lies: Setup lists it, so the update check lists it as well
+/// (a place outside the usual folders is no reason to leave it out). Only a
+/// file that exists; a Flatpak choice is found through Flatpak.
+fn add_chosen_programs(
+    programs: &mut Vec<(String, PathBuf, bool)>,
+    choices: &std::collections::BTreeMap<String, crate::emulator_install_choice::Choice>,
+) {
+    for (id, choice) in choices {
+        let Some(path) = choice.path() else {
+            continue;
+        };
+        if path.is_file()
+            && !programs
+                .iter()
+                .any(|(known_id, known, _)| known_id == id && same_real_file(known, path))
+        {
+            programs.push((id.clone(), path.to_path_buf(), false));
+        }
+    }
 }
 
 const VERSION_CACHE_FILE: &str = "emulator_version_cache.json";
@@ -1234,5 +1279,87 @@ mod tests {
         assert_eq!(sibling_name_version(&real), None);
         std::os::unix::fs::symlink(&real, real.with_file_name("Cemu-2.6-x86_64.AppImage")).unwrap();
         assert_eq!(sibling_name_version(&real).as_deref(), Some("2.6"));
+    }
+
+    #[test]
+    fn a_program_chosen_outside_the_usual_folders_is_an_installation_too() {
+        use crate::emulator_install_choice::Choice;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("Cemu-2.5-x86_64.AppImage");
+        fs::write(&program, b"x").unwrap();
+        let mut choices = std::collections::BTreeMap::new();
+        choices.insert(
+            "cemu".to_string(),
+            Choice::Path {
+                path: program.clone(),
+            },
+        );
+        choices.insert(
+            "dolphin".to_string(),
+            Choice::Path {
+                path: dir.path().join("gone"),
+            },
+        );
+        choices.insert(
+            "rpcs3".to_string(),
+            Choice::Flatpak {
+                app_id: "net.rpcs3.RPCS3".into(),
+            },
+        );
+        let mut programs = Vec::new();
+        add_chosen_programs(&mut programs, &choices);
+        assert_eq!(programs, vec![("cemu".to_string(), program.clone(), false)]);
+        // Already known: not added twice.
+        add_chosen_programs(&mut programs, &choices);
+        assert_eq!(programs.len(), 1);
+    }
+
+    #[test]
+    fn a_chosen_link_and_the_real_file_are_one_program_either_way_round() {
+        use crate::emulator_install_choice::Choice;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("Cemu-2.5-x86_64.AppImage");
+        fs::write(&real, b"x").unwrap();
+        let link = dir.path().join("Cemu.AppImage");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let choose = |path: &Path| {
+            let mut choices = std::collections::BTreeMap::new();
+            choices.insert(
+                "cemu".to_string(),
+                Choice::Path {
+                    path: path.to_path_buf(),
+                },
+            );
+            choices
+        };
+        // A known real file, a chosen link to it.
+        let mut programs = vec![("cemu".to_string(), real.clone(), false)];
+        add_chosen_programs(&mut programs, &choose(&link));
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs[0].1, real, "the entry already there is kept");
+        // A known link, the real file chosen.
+        let mut programs = vec![("cemu".to_string(), link.clone(), false)];
+        add_chosen_programs(&mut programs, &choose(&real));
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs[0].1, link, "the entry already there is kept");
+    }
+
+    #[test]
+    fn two_emulators_that_are_links_to_one_program_stay_two_entries() {
+        use crate::emulator_install_choice::Choice;
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join("launcher");
+        fs::write(&launcher, b"x").unwrap();
+        let link = dir.path().join("cemu-link");
+        std::os::unix::fs::symlink(&launcher, &link).unwrap();
+        let mut choices = std::collections::BTreeMap::new();
+        choices.insert("cemu".to_string(), Choice::Path { path: link });
+        let mut programs = vec![("dolphin".to_string(), launcher, false)];
+        add_chosen_programs(&mut programs, &choices);
+        assert_eq!(
+            programs.len(),
+            2,
+            "another emulator's launcher is not this one"
+        );
     }
 }
