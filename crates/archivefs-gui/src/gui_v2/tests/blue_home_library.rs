@@ -1273,6 +1273,17 @@ fn home_tiles_explain_games_on_a_drive_that_is_not_connected() {
     let (value, note) = tile(&app, "Verified");
     assert_eq!(value, "0");
     assert!(note.is_some_and(|text| text.contains("waiting for a drive")));
+    // Checked and found no match: never verified, so still the true 0.
+    {
+        let library = Arc::make_mut(&mut app.library);
+        for game in &mut library.games {
+            game.dat_state = Some(archivefs_core::LibraryDatState::NoMatch);
+        }
+        library.recount_away();
+    }
+    let (value, note) = tile(&app, "Verified");
+    assert_eq!(value, "0");
+    assert!(note.is_some_and(|text| text.contains("waiting for a drive")));
     // Every drive away and the games had saved matches: "Waiting", not 0.
     {
         let library = Arc::make_mut(&mut app.library);

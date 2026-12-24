@@ -547,10 +547,13 @@ impl Game {
                 None | Some(FolderState::FolderGone | FolderState::FolderEmpty)
             )
     }
-    /// The saved results hold a catalogue match for it (exact, or another
-    /// saved state), whether or not its files can be proven now.
+    /// The saved results say it was VERIFIED (exact proof, or the saved state
+    /// Verified), whether or not its files can be proven now. A game checked
+    /// and found NoMatch, Ambiguous, a known bad dump or only Probable was
+    /// never verified, so it does not count.
     pub fn has_saved_match(&self) -> bool {
-        self.dat_exact.is_some() || self.dat_state.is_some()
+        self.dat_exact.is_some()
+            || self.dat_state == Some(archivefs_core::LibraryDatState::Verified)
     }
     /// Its storage is not connected or not answering.
     pub fn storage_away(&self) -> bool {
