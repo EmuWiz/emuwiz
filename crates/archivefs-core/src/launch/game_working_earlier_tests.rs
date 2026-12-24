@@ -378,6 +378,11 @@ fn an_earlier_disk_that_is_not_what_was_recorded_is_not_used() {
     let refused = use_again(&game.root, &aside.entry, &NoEmulator).unwrap_err();
 
     assert!(refused.contains("Nothing was changed"), "{refused}");
+    // The player is told where it is.
+    assert!(
+        refused.contains(&aside.copy.display().to_string()),
+        "{refused}"
+    );
     assert_eq!(fs::read(&current.disk).unwrap(), b"newer progress");
     assert_eq!(earlier(&game.root, &aside.record.key).len(), 1);
     // Something that is not an earlier saved disk at all is refused too.
@@ -876,4 +881,56 @@ fn a_file_added_while_waiting_stops_the_move_and_nothing_is_changed() {
             .iter()
             .any(|file| file.path == Path::new("added.sav"))
     );
+}
+
+/// A game that is just being started has neither a process nor an open file
+/// yet; its disk is not moved all the same.
+#[test]
+fn nothing_is_moved_while_a_game_of_ours_is_being_started() {
+    let _serial = staging_serial();
+    let game = game(&[0x75; 4096]);
+    let kept = game.played(b"first playthrough");
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    let current = game.played(b"second playthrough");
+    let before = everything(&game.data);
+
+    let starting = Turn::start(&game.root).unwrap();
+    let refused = reset(&game.root, &current.folder, Reason::Reset, &NoEmulator).unwrap_err();
+    assert!(refused.contains("being started"), "{refused}");
+    let refused = use_again(&game.root, &aside.entry, &NoEmulator).unwrap_err();
+    assert!(refused.contains("being started"), "{refused}");
+    assert_eq!(everything(&game.data), before);
+
+    drop(starting);
+    use_again(&game.root, &aside.entry, &NoEmulator).unwrap();
+}
+
+/// The moment itself: a start asked for just before the disk is moved, or
+/// while the earlier one is being copied back, is refused.
+#[test]
+fn no_game_starts_in_the_middle_of_a_move() {
+    let _serial = staging_serial();
+    let game = game(&[0x76; 4096]);
+    let kept = game.played(b"first playthrough");
+    let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (root, seen) = (game.root.clone(), asked.clone());
+    SECOND_LOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_: &Path| {
+            assert!(Turn::start(&root).is_err());
+            seen.set(seen.get() + 1);
+        }));
+    });
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    assert_eq!(asked.get(), 1);
+    assert!(Turn::start(&game.root).is_ok());
+
+    game.played(b"second playthrough");
+    use_again_copying(&game.root, &aside.entry, &NoEmulator, &|from, to| {
+        assert!(Turn::start(&game.root).is_err());
+        asked.set(asked.get() + 1);
+        fs::copy(from, to)
+    })
+    .unwrap();
+    assert!(asked.get() > 1);
+    assert!(Turn::start(&game.root).is_ok());
 }

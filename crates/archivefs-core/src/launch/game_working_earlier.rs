@@ -50,6 +50,7 @@ use serde::{Deserialize, Serialize};
 
 use super::amiga_hdf_working_copy::ensure_private_dir;
 use super::game_working_copy::{self, digest_of};
+use super::kept_disk_turns::Turn;
 use crate::memory_card_inventory::restore_guard::{
     CardLeaseAttempt, CardWriteLease, LeasePatience,
 };
@@ -624,6 +625,7 @@ pub fn reset(
     reason: Reason,
     observer: &dyn QuiescenceProvider,
 ) -> Result<Earlier, String> {
+    let _turn = Turn::action(root)?;
     move_aside(root, folder, reason, observer)
 }
 
@@ -683,6 +685,9 @@ fn use_again_copying(
                     .is_ok_and(|all| entry.parent() == Some(all.join(&chosen.record.key).as_path()))
         })
         .ok_or("this is not an earlier saved disk; nothing was changed")?;
+    // Until the chosen disk is in its place: a game started in between would
+    // make a new copy of the original there.
+    let _turn = Turn::action(root)?;
     let listing = files_of(&chosen.copy)?;
     let recorded: Vec<ListedFile> = chosen
         .record
@@ -698,11 +703,11 @@ fn use_again_copying(
         unchanged = unchanged && digest_of(&chosen.copy.join(&file.path))? == file.sha256;
     }
     if !unchanged {
-        return Err(
+        return Err(format!(
             "This earlier saved disk is no longer what was recorded when it was set aside, so \
-             it was not used. Nothing was changed"
-                .into(),
-        );
+             it was not used. Nothing was changed. It is still in {}",
+            chosen.copy.display()
+        ));
     }
     ensure_private_dir(root)?;
     // Copied to one side first, so the kept folder appears whole or not at all.

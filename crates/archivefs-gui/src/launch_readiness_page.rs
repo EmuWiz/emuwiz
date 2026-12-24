@@ -2115,6 +2115,9 @@ pub(crate) struct StandaloneLaunchState {
     dosbox: dosbox::Panel,
     /// The kept working disk of the disk game on screen.
     kept_disk: kept_disk::Panel,
+    /// RetroArch is starting, running or putting its files away, as of this
+    /// frame: it plays the same kept disks, so none is moved.
+    retroarch_busy: bool,
     tsugaru: tsugaru::Panel,
     amiberry_cd: amiberry_cd::Panel,
     vice_trainers: vice::trainers::Chooser,
@@ -3371,6 +3374,8 @@ pub(crate) struct RetroArchLaunchState {
     /// out and why, for that launch only (Codex P2, #626: never silently).
     cheats_left_out: Option<(RetroArchLaunchKey, CheatsLeftOut)>,
     cheats_message: Option<String>,
+    /// An action is moving a kept disk (see [`kept_disk`]), as of this frame.
+    kept_disk_moving: bool,
     /// Asked for and waiting for RetroArch to close normally.
     restart: Option<(RetroArchLaunchRequest, library_cheats::RestartWithout)>,
     /// The read-only lookup of cheat sets already on this computer.
@@ -5610,7 +5615,13 @@ fn launch_error_message(error: &LaunchExecutionError) -> (&'static str, String) 
             )
         }
         LaunchExecutionError::Spawn(LaunchSpawnError::Spawn(io_error)) => {
-            ("RetroArch failed to launch.", io_error.to_string())
+            use archivefs_core::launch::kept_disk_turns::START_WAITS;
+            let detail = io_error.to_string();
+            if detail == START_WAITS {
+                (START_WAITS, detail)
+            } else {
+                ("RetroArch failed to launch.", detail)
+            }
         }
     }
 }
@@ -5646,6 +5657,9 @@ pub(crate) fn show_launch_readiness_panel(
     launch_choices: &launch_choice::LaunchChoiceState,
 ) -> Option<LaunchReadinessPageAction> {
     let mut action = None;
+    standalone_launch_state.retroarch_busy =
+        retroarch_launch_state.is_active() || retroarch_launch_state.waiting_for_close().is_some();
+    retroarch_launch_state.kept_disk_moving = standalone_launch_state.kept_disk.is_acting();
     standalone_launch_state.vice_trainers.reconcile(input);
     if ui.is_enabled() {
         standalone_launch_state.show_cemu_lifecycle(ui);
@@ -9149,6 +9163,16 @@ fn show_launch_action(
     playlist: Option<crate::multidisc_launch_view::PlaylistHandoff>,
 ) {
     let busy = launch_state.is_active() || launch_state.waiting_for_close().is_some();
+    if launch_state.kept_disk_moving
+        && !busy
+        && archivefs_core::launch::game_working_copy::applies(
+            &request.expected_platform_id,
+            &request.selected_content_path,
+        )
+    {
+        ui.label(kept_disk::PLAY_WAITS);
+        return;
+    }
     let zipped = is_zipped_cartridge_request(&request);
     if !zipped && let Some(selected) = launch_state.classic_pokes.show(ui, &request, busy) {
         launch_state.start_with_pokes(request.clone(), selected);
