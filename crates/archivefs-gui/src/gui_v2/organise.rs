@@ -7,6 +7,7 @@
 
 use archivefs_core::dat::rename_apply::EntryState;
 use archivefs_core::folder_platform_check::Finding;
+pub(super) use archivefs_core::folder_platform_check::organise::RETROARCH_UNSURE;
 use archivefs_core::folder_platform_check::organise::folder_move::{
     self, FolderMoveRecord, FolderPreview,
 };
@@ -71,6 +72,10 @@ pub(super) struct Report {
     pub folders_moved: usize,
     /// Set members (tracks, discs) that moved with their set.
     pub set_members_moved: usize,
+    /// Saves beside games that moved with them (never counted as games).
+    pub saves_moved: usize,
+    /// RetroArch was open during Apply and EmuWiz could not tell which game.
+    pub retroarch_notice: Option<&'static str>,
     /// Interrupted earlier folder moves settled before this run.
     pub recovered: Vec<String>,
 }
@@ -96,6 +101,28 @@ impl Report {
                 self.folders_moved,
                 if self.folders_moved == 1 { "is a" } else { "are" },
                 if self.folders_moved == 1 { "" } else { "s" }
+            ));
+        }
+        if let Some(notice) = self.retroarch_notice {
+            lines.push(notice.to_string());
+        }
+        if self.saves_moved > 0 {
+            lines.push(format!(
+                "{} save{} beside {} moved with {}, keeping {} name{}.",
+                self.saves_moved,
+                if self.saves_moved == 1 { "" } else { "s" },
+                if self.saves_moved == 1 {
+                    "its game"
+                } else {
+                    "their games"
+                },
+                if self.saves_moved == 1 { "it" } else { "them" },
+                if self.saves_moved == 1 {
+                    "its"
+                } else {
+                    "their"
+                },
+                if self.saves_moved == 1 { "" } else { "s" },
             ));
         }
         if self.set_members_moved > 0 {
@@ -1455,6 +1482,9 @@ fn apply_plans(
             })
             .collect();
         let applied = org::apply(plan, &approved, &database, &journal, &progress.cancel);
+        if let Some(notice) = org::take_apply_notice() {
+            report.retroarch_notice = Some(notice);
+        }
         progress.done.fetch_add(approved.len(), Ordering::Relaxed);
         let transaction = match applied {
             Ok(outcome) => outcome.transaction,
@@ -1473,6 +1503,14 @@ fn apply_plans(
             .extend(transaction.created_directories.iter().cloned());
         for entry in &transaction.entries {
             if entry.state == EntryState::Applied
+                && entry
+                    .unknown
+                    .contains_key(archivefs_core::dat::rom_organisation::SAVE_KEY)
+            {
+                // A save went along with its game: not a game, and nothing
+                // (playlists, gamelists, RomM) follows it.
+                report.saves_moved += 1;
+            } else if entry.state == EntryState::Applied
                 && entry.unknown.contains_key("organisation_companion_v1")
             {
                 report.set_members_moved += 1;
@@ -2185,6 +2223,23 @@ mod tests {
         )
         .unwrap();
         assert!(load_preferences(Some(&path)).auto_organise_confirmed);
+    }
+
+    #[test]
+    fn report_counts_saves_apart_from_games_and_says_retroarch_once() {
+        let report = Report {
+            organised: 1,
+            saves_moved: 2,
+            retroarch_notice: Some(RETROARCH_UNSURE),
+            ..Default::default()
+        };
+        let text = report.lines().join("\n");
+        assert!(text.contains("Organised 1 game into"), "{text}");
+        assert!(
+            text.contains("2 saves beside their games moved with them"),
+            "{text}"
+        );
+        assert_eq!(text.matches("cannot tell which game").count(), 1, "{text}");
     }
 
     #[test]

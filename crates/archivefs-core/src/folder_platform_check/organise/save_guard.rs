@@ -39,6 +39,35 @@ pub(crate) enum Verdict {
     Moves(Vec<(PathBuf, PathBuf)>),
 }
 
+/// Said once per preview (and in the result when RetroArch was opened during
+/// Apply): the rename's notice for when EmuWiz cannot tell which game
+/// RetroArch has open. The games still move.
+pub const RETROARCH_UNSURE: &str = "RetroArch is open and EmuWiz cannot tell which game it has. If you were playing one of these games, quit it in RetroArch before organising, then check that its save is beside the game in its new folder. The games still move.";
+
+/// Whether a game that moves (with `saves_along` saves, or none) is one
+/// RetroArch may have open without EmuWiz being able to tell: the rename's
+/// CannotTell. A game without saves counts only where a first save would
+/// land beside it.
+pub(crate) fn cannot_tell(
+    source: &Path,
+    others: &[&Path],
+    saves_along: bool,
+    locations: &RetroArchSaveLocations,
+) -> bool {
+    if !locations.retroarch_running {
+        return false;
+    }
+    let games: Vec<&Path> = std::iter::once(source)
+        .chain(others.iter().copied())
+        .collect();
+    let has = if saves_along {
+        locations.retroarch_has(&games)
+    } else {
+        crate::transform::plan::first_save_risk(&games, locations)
+    };
+    has == crate::retroarch_playlist_relink::RetroArchHas::CannotTell
+}
+
 /// Held: RetroArch has this game open, with saves beside it.
 pub(crate) const OPEN_WITH_SAVES: &str = "RetroArch has this game open: it could still write a save in the old folder after its saves moved, so the game stays where it is. Quit the game in RetroArch, then organise again.";
 

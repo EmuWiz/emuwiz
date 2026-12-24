@@ -26,6 +26,7 @@ use std::sync::atomic::AtomicBool;
 
 pub mod folder_move;
 mod save_guard;
+pub use save_guard::RETROARCH_UNSURE;
 
 /// Literal destination for checked games with no identifiable platform.
 pub const UNKNOWN_FOLDER: &str = "Unnamed/Unknown";
@@ -73,6 +74,9 @@ pub struct RootPlan {
     /// [`hold_for_saves`]. Apply journals them with the game and holds the
     /// game when they changed since.
     pub saves: BTreeMap<PathBuf, Vec<SaveAlong>>,
+    /// RetroArch was open and EmuWiz could not tell whether it has one of
+    /// the games that move ([`save_guard::RETROARCH_UNSURE`]).
+    pub retroarch_unsure: bool,
 }
 
 /// A save beside a game that moves with it, keeping its name.
@@ -366,6 +370,7 @@ pub fn plan_organisation_with_exclusions(
                 sets,
                 uncatalogued,
                 saves: BTreeMap::new(),
+                retroarch_unsure: false,
             }
         })
         .collect();
@@ -665,6 +670,7 @@ pub fn apply(
     // And a game whose saves the move would now leave behind (played since
     // the preview, RetroArch opened it, a save drive went away) is held with
     // the reason too.
+    APPLY_UNSURE.with(|u| u.set(false));
     let saves = saves_gate(
         root_plan,
         Box::new(crate::transform::plan::save_locations),
@@ -682,7 +688,7 @@ pub fn apply(
         crate::safe_read::TrustedRoots::from_paths([
             std::fs::canonicalize(&root_plan.root).unwrap_or_else(|_| root_plan.root.clone())
         ]);
-    crate::dat::rom_organisation::apply_organisation_transaction(
+    let applied = crate::dat::rom_organisation::apply_organisation_transaction(
         &mut transaction,
         approved,
         plan.generation,
@@ -692,20 +698,106 @@ pub fn apply(
         plan.mode,
         &plan.master_root,
         database,
-    )
-    .map_err(|error| {
-        // A set moves whole or not at all: a failure part-way puts back what
-        // this run already moved.
-        if has_sets && transaction.applied_count() > 0 {
-            let _ = crate::dat::rom_organisation::rollback_organisation_transaction(
-                &mut transaction,
-                journal_dir,
-                &AtomicBool::new(false),
-                &plan.master_root,
-            );
+    );
+    match applied {
+        // A save that did not move with its game (not writable, or changed
+        // between the check and its move): the executor stops there and
+        // reports the run, so the game would be in its new folder and the
+        // save in the old one. Everything this run moved is put back.
+        Ok(outcome) => match separated_from_saves(&transaction) {
+            None => Ok(outcome),
+            Some(why) => {
+                let said = put_back(&mut transaction, journal_dir, &plan.master_root);
+                Err((
+                    ApplyError::Journal(format!("{why} {said}")),
+                    Some(Box::new(transaction)),
+                ))
+            }
+        },
+        // A set (or a game with its saves) moves whole or not at all: a
+        // failure part-way puts back what this run already moved, and says
+        // whether that worked.
+        Err(error) if has_sets && transaction.applied_count() > 0 => {
+            let said = put_back(&mut transaction, journal_dir, &plan.master_root);
+            Err((
+                ApplyError::Journal(format!("{error} {said}")),
+                Some(Box::new(transaction)),
+            ))
         }
-        (error, Some(Box::new(transaction)))
-    })
+        Err(error) => Err((error, Some(Box::new(transaction)))),
+    }
+}
+
+/// A save entry and its game that did not end on the same side: the first
+/// such save, with why it did not move.
+fn separated_from_saves(
+    transaction: &crate::dat::rename_apply::RenameTransaction,
+) -> Option<String> {
+    use crate::dat::rename_apply::model::EntryState;
+    for save in &transaction.entries {
+        let Some(game) = save
+            .unknown
+            .get(crate::database::organisation_paths::SAVE_KEY)
+            .and_then(|v| v.get("game"))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let Some(game) = transaction
+            .entries
+            .iter()
+            .find(|e| e.source_path.as_os_str() == std::ffi::OsStr::new(game))
+        else {
+            continue;
+        };
+        if (game.state == EntryState::Applied) != (save.state == EntryState::Applied) {
+            return Some(format!(
+                "The save {} did not move with its game {} ({}).",
+                save.source_path.display(),
+                game.source_path.display(),
+                save.failure_reason
+                    .as_deref()
+                    .or(game.failure_reason.as_deref())
+                    .unwrap_or("it was not moved")
+            ));
+        }
+    }
+    None
+}
+
+/// Puts back everything this run moved; says what happened, never silently.
+fn put_back(
+    transaction: &mut crate::dat::rename_apply::RenameTransaction,
+    journal_dir: &Path,
+    master_root: &Path,
+) -> String {
+    use crate::dat::rename_apply::RollbackResult;
+    match crate::dat::rom_organisation::rollback_organisation_transaction(
+        transaction,
+        journal_dir,
+        &AtomicBool::new(false),
+        master_root,
+    ) {
+        Ok(undo) => match undo.rollback.result {
+            RollbackResult::FullyRolledBack => {
+                "Everything this run had moved in this folder was put back where it was.".into()
+            }
+            RollbackResult::PartiallyRolledBack { failed, .. }
+            | RollbackResult::RollbackFailed { failed } => {
+                let first = failed
+                    .first()
+                    .map(|(path, why)| format!(": {} ({why})", path.display()))
+                    .unwrap_or_default();
+                format!(
+                    "Putting this run back did not finish for {} file(s){first}. Nothing was deleted; History lists this run with Undo to finish it.",
+                    failed.len()
+                )
+            }
+        },
+        Err(e) => format!(
+            "Putting this run back failed ({e}). Nothing was deleted; History lists this run with Undo to finish it."
+        ),
+    }
 }
 
 /// A game folder offered for a move: found by its layout (a PS3 disc
@@ -797,6 +889,7 @@ fn hold_for_saves_with(
     let mut taken: BTreeSet<PathBuf> = BTreeSet::new();
     for root_plan in plans {
         root_plan.saves.clear();
+        root_plan.retroarch_unsure = false;
         let sets = &root_plan.sets;
         for entry in &mut root_plan.plan.entries {
             if entry.status != OrganisationStatus::Suggested {
@@ -814,7 +907,17 @@ fn hold_for_saves_with(
                 database,
             ) {
                 save_guard::Verdict::Held(why) => Err(why),
-                save_guard::Verdict::Moves(along) => seal_saves(along, &mut taken),
+                save_guard::Verdict::Moves(along) => {
+                    if save_guard::cannot_tell(
+                        &entry.source_path,
+                        &members,
+                        !along.is_empty(),
+                        locations,
+                    ) {
+                        root_plan.retroarch_unsure = true;
+                    }
+                    seal_saves(along, &mut taken)
+                }
             };
             match along {
                 Err(why) => {
@@ -868,6 +971,20 @@ pub(crate) const SAVES_CHANGED: &str = "This game's saves beside it changed sinc
 /// has open, a save drive away) before reading it again. Each game's own
 /// folder is looked at fresh every time (no run cache is open in Organise).
 const SAVE_STATE_FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+
+thread_local! {
+    /// Set by [`apply`]'s save check when RetroArch was open and EmuWiz could
+    /// not tell which game it has; read with [`take_apply_notice`].
+    static APPLY_UNSURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The notice the last [`apply`] on this thread has for the result screen
+/// (RetroArch open, which game unknown), once.
+pub fn take_apply_notice() -> Option<&'static str> {
+    APPLY_UNSURE
+        .with(|u| u.replace(false))
+        .then_some(save_guard::RETROARCH_UNSURE)
+}
 
 /// What RetroArch's save settings and state say now.
 type ReadSaveState =
@@ -951,6 +1068,9 @@ fn saves_gate(
                     there.display()
                 ));
             }
+            if save_guard::cannot_tell(&lead, &members, !along.is_empty(), &locations) {
+                APPLY_UNSURE.with(|u| u.set(true));
+            }
             claimed.extend(along.into_iter().map(|(_, there)| there));
             None
         });
@@ -992,6 +1112,8 @@ pub struct Summary {
     pub left_alone: usize,
     /// Saves beside games that move with them.
     pub saves_along: usize,
+    /// Say [`save_guard::RETROARCH_UNSURE`] once.
+    pub retroarch_unsure: bool,
 }
 
 pub fn summarise(plans: &[RootPlan]) -> Summary {
@@ -1000,6 +1122,7 @@ pub fn summarise(plans: &[RootPlan]) -> Summary {
     for p in plans {
         s.left_alone += p.left_alone.len();
         s.saves_along += p.saves.values().map(Vec::len).sum::<usize>();
+        s.retroarch_unsure |= p.retroarch_unsure;
         for e in &p.plan.entries {
             match e.status {
                 S::Suggested if e.platform.is_none() => s.to_unknown += 1,

@@ -3329,6 +3329,13 @@ mod saves {
         TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = Default::default());
     }
 
+    fn with_result<T>(locations: RetroArchSaveLocations, test: impl FnOnce() -> T) -> T {
+        TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = locations);
+        let out = test();
+        TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = Default::default());
+        out
+    }
+
     fn held(scene: &Scene, why: &str, contains: &str) {
         let (_, held) = scene.preview();
         assert!(held.as_deref().unwrap_or("").contains(contains), "{held:?}");
@@ -3526,6 +3533,106 @@ mod saves {
                     state
                 );
             }
+        });
+    }
+
+    /// ORACLE: the rename's CannotTell, said once in the preview, and in the
+    /// result when RetroArch was opened only during Apply. Games still move.
+    #[test]
+    fn retroarch_open_with_an_unknown_game_is_said_once_and_games_still_move() {
+        let scene = scene();
+        std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
+        let unsure = RetroArchSaveLocations {
+            retroarch_running: true,
+            ..Default::default()
+        };
+        with(unsure.clone(), || {
+            let (plans, why) = scene.preview();
+            assert_eq!(why, None, "it moves");
+            let summary = summarise(&plans);
+            assert!(summary.retroarch_unsure);
+            assert_eq!(summary.saves_along, 1);
+        });
+        with(RetroArchSaveLocations::default(), || {
+            let (plans, _) = scene.preview();
+            assert!(!summarise(&plans).retroarch_unsure, "RetroArch closed");
+        });
+        // Closed at the preview, opened during Apply: said in the result.
+        let scene = scene();
+        std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
+        let (mut plans, _) = with_result(RetroArchSaveLocations::default(), || scene.preview());
+        prepare(&mut plans[0], &scene.lib.db).unwrap();
+        let approved = approve_all(&plans[0]);
+        with(unsure, || {
+            apply(
+                &plans[0],
+                &approved,
+                &scene.lib.db,
+                &scene.lib.journal,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(take_apply_notice(), Some(RETROARCH_UNSURE));
+            assert_eq!(take_apply_notice(), None, "once");
+            assert!(scene.place("Dat Game.srm").exists(), "still moved");
+        });
+    }
+
+    fn take_the_saves_place(source: &Path) {
+        if source.extension().is_some_and(|e| e == "srm") {
+            let there = source
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join(crate::platform::canonical_layout_folder("NES").unwrap())
+                .join(source.file_name().unwrap());
+            std::fs::write(there, b"appeared just before the save moved").unwrap();
+            return;
+        }
+        crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(take_the_saves_place));
+    }
+
+    /// ORACLE: a save that fails to move after its game moved (no crash):
+    /// the run is put back, the window is told, bytes are unchanged.
+    #[test]
+    fn a_save_that_cannot_move_after_its_game_did_puts_the_run_back_and_says_so() {
+        let scene = scene();
+        std::fs::write(scene.s("snes/Dat Game.srm"), b"made-up save").unwrap();
+        with(RetroArchSaveLocations::default(), || {
+            let (mut plans, _) = scene.preview();
+            prepare(&mut plans[0], &scene.lib.db).unwrap();
+            let approved = approve_all(&plans[0]);
+            crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(
+                take_the_saves_place,
+            ));
+            let applied = apply(
+                &plans[0],
+                &approved,
+                &scene.lib.db,
+                &scene.lib.journal,
+                &AtomicBool::new(false),
+            );
+            crate::dat::rename_apply::executor::set_test_before_rename_hook(None);
+            let Err((error, Some(transaction))) = applied else {
+                panic!("expected the run to be refused and put back");
+            };
+            let said = error.to_string();
+            assert!(said.contains("did not move with its game"), "{said}");
+            assert!(said.contains("was put back where it was"), "{said}");
+            assert_eq!(transaction.applied_count(), 0, "nothing left moved");
+            assert_eq!(
+                scene.read(&scene.s("snes/Dat Game.srm")).as_deref(),
+                Some(&b"made-up save"[..])
+            );
+            assert!(scene.s("snes/Dat Game.zip").exists());
+            assert!(scene.s("snes/Homebrew.zip").exists());
+            assert!(!scene.place("Dat Game.zip").exists());
+            assert_eq!(
+                scene.read(&scene.place("Dat Game.srm")).as_deref(),
+                Some(&b"appeared just before the save moved"[..]),
+                "what appeared there is left alone"
+            );
         });
     }
 
