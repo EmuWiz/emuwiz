@@ -2,6 +2,7 @@
 //! process table and no installed emulator is touched: every executable lives in
 //! a temporary directory and the backend is a fixture.
 
+use super::super::{InventorySource, source_for};
 use super::*;
 use archivefs_core::emulator_inventory::{
     BuildChannel, EmulatorInventory, InstallationType, InventoryEmulator, SaveStateRisk,
@@ -83,7 +84,7 @@ fn install(root: &Path) -> EmulatorInstallation {
     std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(root.join("synthetic-emulator"), b"old emulator").unwrap();
     EmulatorInstallation {
-        emulator: InventoryEmulator::Dolphin,
+        emulator: InventoryEmulator::Cemu,
         executable_path: root.join("synthetic-emulator"),
         installation_root: root.into(),
         version: Some("1.0".into()),
@@ -189,22 +190,22 @@ fn full_flow_check_preview_confirm_update_and_undo_on_a_fixture() {
     let review = page.review.as_ref().expect("preview opened");
     assert_eq!(review.plan.eligibility, UpdateExecutionEligibility::Ready);
     let shown = render(&mut page);
-    assert!(shown.contains("Review Dolphin update"), "{shown}");
+    assert!(shown.contains("Review Cemu update"), "{shown}");
     assert!(shown.contains(NEW_SHA), "{shown}");
-    assert!(shown.contains("UPDATE DOLPHIN"), "{shown}");
+    assert!(shown.contains("UPDATE CEMU"), "{shown}");
     assert_eq!(exe(dir.path()), b"old emulator", "preview changes nothing");
 
     let ctx = egui::Context::default();
     // Missing or wrong confirmation: nothing runs.
     page.start_apply(&ctx);
     assert!(!page.blue_busy());
-    page.confirmation = "update dolphin".into();
+    page.confirmation = "update cemu".into();
     page.start_apply(&ctx);
     assert!(!page.blue_busy());
-    assert!(page.error.as_deref().unwrap().contains("UPDATE DOLPHIN"));
+    assert!(page.error.as_deref().unwrap().contains("UPDATE CEMU"));
     assert_eq!(exe(dir.path()), b"old emulator");
 
-    page.confirmation = "UPDATE DOLPHIN".into();
+    page.confirmation = "UPDATE CEMU".into();
     page.start_apply(&ctx);
     assert!(
         page.blue_busy(),
@@ -219,7 +220,7 @@ fn full_flow_check_preview_confirm_update_and_undo_on_a_fixture() {
         page.feedback
             .as_deref()
             .unwrap()
-            .contains("Updated Dolphin from 1.0 to 2.0")
+            .contains("Updated Cemu from 1.0 to 2.0")
     );
     let journal = page
         .review_journal
@@ -230,13 +231,13 @@ fn full_flow_check_preview_confirm_update_and_undo_on_a_fixture() {
         std::fs::read(&journal.rollback_path).unwrap(),
         b"old emulator"
     );
-    assert!(render(&mut page).contains("Undo Dolphin update"));
+    assert!(render(&mut page).contains("Undo Cemu update"));
 
     // Undo needs its own typed phrase.
     page.start_undo(&ctx);
     assert!(!page.blue_busy());
     assert_eq!(exe(dir.path()), NEW_BYTES);
-    page.rollback_confirmation = "ROLL BACK DOLPHIN".into();
+    page.rollback_confirmation = "ROLL BACK CEMU".into();
     page.start_undo(&ctx);
     settle(&mut page);
     assert_eq!(exe(dir.path()), b"old emulator");
@@ -244,7 +245,7 @@ fn full_flow_check_preview_confirm_update_and_undo_on_a_fixture() {
         page.feedback
             .as_deref()
             .unwrap()
-            .contains("Restored Dolphin 1.0")
+            .contains("Restored Cemu 1.0")
     );
     assert!(page.review_journal.is_none());
     // Nothing was deleted: the newer program is kept where Undo reported it.
@@ -275,7 +276,7 @@ fn unknown_or_running_emulator_blocks_update_and_changes_nothing() {
         assert!(shown.contains("cannot be applied safely"), "{shown}");
         assert!(!shown.contains("to confirm"), "{shown}");
         assert!(!shown.contains("press Update now"), "{shown}");
-        page.confirmation = "UPDATE DOLPHIN".into();
+        page.confirmation = "UPDATE CEMU".into();
         page.start_apply(&egui::Context::default());
         assert!(!page.blue_busy());
         assert_eq!(exe(dir.path()), b"old emulator");
@@ -331,7 +332,7 @@ fn corrupt_download_is_rejected_and_the_original_survives() {
         },
     );
     review(&mut page, &installation);
-    page.confirmation = "UPDATE DOLPHIN".into();
+    page.confirmation = "UPDATE CEMU".into();
     page.start_apply(&egui::Context::default());
     settle(&mut page);
     assert_eq!(exe(dir.path()), b"old emulator");
@@ -346,7 +347,7 @@ fn interrupted_update_is_recovered_through_the_worker() {
     let dir = tempfile::tempdir().unwrap();
     let (mut page, installation) = fixture_page(dir.path(), Fixture::ok());
     review(&mut page, &installation);
-    page.confirmation = "UPDATE DOLPHIN".into();
+    page.confirmation = "UPDATE CEMU".into();
     let ctx = egui::Context::default();
     page.start_apply(&ctx);
     settle(&mut page);
@@ -401,7 +402,12 @@ fn progress_is_shown_while_a_worker_runs_and_controls_pause() {
         "Looking up the official download and its published checksum…",
         move |_| {
             let _ = hold.recv();
-            JobDone::Checked(UpdateReport::default(), Box::default(), Vec::new())
+            JobDone::Checked(
+                UpdateReport::default(),
+                Box::default(),
+                Vec::new(),
+                Vec::new(),
+            )
         },
     );
     let shown = render(&mut page);
@@ -445,7 +451,7 @@ fn an_emuwiz_tracked_running_emulator_blocks_update_and_undo() {
         page.review.as_ref().unwrap().plan.eligibility,
         UpdateExecutionEligibility::RunningBlocked
     );
-    page.confirmation = "UPDATE DOLPHIN".into();
+    page.confirmation = "UPDATE CEMU".into();
     page.start_apply(&egui::Context::default());
     assert!(!page.blue_busy());
     assert_eq!(exe(dir.path()), b"old emulator");
@@ -454,12 +460,12 @@ fn an_emuwiz_tracked_running_emulator_blocks_update_and_undo() {
     // refused by the worker if the emulator is running when Apply is pressed.
     page.set_tracked(false);
     review(&mut page, &installation);
-    page.confirmation = "UPDATE DOLPHIN".into();
+    page.confirmation = "UPDATE CEMU".into();
     page.start_apply(&egui::Context::default());
     settle(&mut page);
     assert_eq!(exe(dir.path()), NEW_BYTES);
     page.set_tracked(true);
-    page.rollback_confirmation = "ROLL BACK DOLPHIN".into();
+    page.rollback_confirmation = "ROLL BACK CEMU".into();
     page.start_undo(&egui::Context::default());
     settle(&mut page);
     assert_eq!(exe(dir.path()), NEW_BYTES, "Undo refused while running");
@@ -471,7 +477,7 @@ fn a_new_check_discards_the_old_preview_and_confirmation() {
     let dir = tempfile::tempdir().unwrap();
     let (mut page, installation) = fixture_page(dir.path(), Fixture::ok());
     review(&mut page, &installation);
-    page.confirmation = "UPDATE DOLPHIN".into();
+    page.confirmation = "UPDATE CEMU".into();
     let ctx = egui::Context::default();
     page.start_check(&ctx);
     settle(&mut page);
@@ -525,7 +531,7 @@ fn a_launch_during_the_download_is_seen_by_the_final_check() {
     let (mut page, installation) = fixture_page(dir.path(), Fixture::ok());
     page.blue.backend = Some(Arc::new(Racing(Fixture::ok(), page.blue.tracked.clone())));
     review(&mut page, &installation);
-    page.confirmation = "UPDATE DOLPHIN".into();
+    page.confirmation = "UPDATE CEMU".into();
     page.start_apply(&egui::Context::default());
     settle(&mut page);
     assert_eq!(
@@ -540,9 +546,9 @@ fn a_launch_during_the_download_is_seen_by_the_final_check() {
 fn a_typed_undo_phrase_does_not_survive_a_new_update() {
     let dir = tempfile::tempdir().unwrap();
     let (mut page, installation) = fixture_page(dir.path(), Fixture::ok());
-    page.rollback_confirmation = "ROLL BACK DOLPHIN".into();
+    page.rollback_confirmation = "ROLL BACK CEMU".into();
     review(&mut page, &installation);
-    page.confirmation = "UPDATE DOLPHIN".into();
+    page.confirmation = "UPDATE CEMU".into();
     page.start_apply(&egui::Context::default());
     settle(&mut page);
     assert!(page.review_journal.is_some());
@@ -575,7 +581,7 @@ fn nw2_b01_interrupted_update_shows_recovery_on_first_open_without_check() {
     let dir = tempfile::tempdir().unwrap();
     let (mut page, installation) = fixture_page(dir.path(), Fixture::ok());
     review(&mut page, &installation);
-    page.confirmation = "UPDATE DOLPHIN".into();
+    page.confirmation = "UPDATE CEMU".into();
     page.start_apply(&egui::Context::default());
     settle(&mut page);
     let mut journal = page.review_journal.clone().unwrap();
@@ -606,4 +612,165 @@ fn nw2_b01_interrupted_update_shows_recovery_on_first_open_without_check() {
     );
     assert!(!fresh.blue_busy());
     assert!(fresh.error.is_none(), "{:?}", fresh.error);
+}
+
+fn result_with(status: UpdateStatus) -> UpdateResult {
+    let dir = tempfile::tempdir().unwrap();
+    let mut result = update_for(&install(dir.path()));
+    result.status = status;
+    result
+}
+
+#[test]
+fn a_check_that_could_not_reach_the_internet_never_says_up_to_date() {
+    let results = vec![
+        result_with(UpdateStatus::UpToDate),
+        result_with(UpdateStatus::Offline),
+    ];
+    let said = check_summary(&results);
+    assert!(!said.contains("up to date"), "{said}");
+    assert!(
+        said.contains("1 could not be checked") && said.contains("no internet connection"),
+        "{said}"
+    );
+}
+
+#[test]
+fn up_to_date_is_said_only_when_everything_was_checked() {
+    assert_eq!(
+        check_summary(&[result_with(UpdateStatus::UpToDate)]),
+        "Everything checked is up to date."
+    );
+    let said = check_summary(&[
+        result_with(UpdateStatus::UpdateAvailable),
+        result_with(UpdateStatus::LatestUnknown),
+    ]);
+    assert!(said.starts_with("1 emulator has an update."), "{said}");
+    assert!(said.contains("1 could not be checked"), "{said}");
+}
+
+#[test]
+fn an_empty_check_says_no_sentence_of_its_own() {
+    assert_eq!(check_summary(&[]), "");
+}
+
+fn read_answer(number: u64, found: Option<&Path>) -> RecordsRead {
+    RecordsRead {
+        number,
+        records: Vec::new(),
+        assessment: Default::default(),
+        silent: Vec::new(),
+        inventory: found.map(|root| EmulatorInventory {
+            installations: vec![install(root)],
+            ..Default::default()
+        }),
+    }
+}
+
+#[test]
+fn while_the_search_is_out_the_last_known_list_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut page, _) = fixture_page(dir.path(), Fixture::ok());
+    assert_eq!(page.inventory.as_ref().unwrap().installations.len(), 1);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_job = Some(rx);
+    page.poll_records();
+    assert!(page.records_checking());
+    assert_eq!(
+        page.inventory.as_ref().unwrap().installations.len(),
+        1,
+        "never replaced by an empty list while the search runs"
+    );
+}
+
+#[test]
+fn a_late_answer_of_an_older_search_does_not_replace_a_newer_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let mut page = EmulatorInventoryPageState::default();
+    page.blue.records_seq = 2;
+    let (tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_job = Some(rx);
+    tx.send(read_answer(2, Some(dir.path()))).unwrap();
+    page.poll_records();
+    let newer = page.inventory.clone().unwrap().installations[0]
+        .executable_path
+        .clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_job = Some(rx);
+    tx.send(read_answer(1, Some(other.path()))).unwrap();
+    page.poll_records();
+    assert_eq!(
+        page.inventory.unwrap().installations[0].executable_path,
+        newer
+    );
+}
+
+#[test]
+fn a_chosen_emulator_stays_chosen_while_the_search_is_out() {
+    use archivefs_core::emulator_install_choice::{Choice, get, set_in_memory_for_test};
+    let dir = tempfile::tempdir().unwrap();
+    let chosen = dir.path().join("Cemu.AppImage");
+    set_in_memory_for_test(
+        "cemu",
+        Some(Choice::Path {
+            path: chosen.clone(),
+        }),
+    );
+    let (mut page, _) = fixture_page(dir.path(), Fixture::ok());
+    let (_tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_job = Some(rx);
+    page.poll_records();
+    let kept = get("cemu");
+    set_in_memory_for_test("cemu", None);
+    assert_eq!(kept, Some(Choice::Path { path: chosen }));
+}
+
+#[test]
+fn a_read_started_while_a_search_is_out_searches_too() {
+    // No search owed: the read-only read stays read-only, nothing is owed.
+    let (source, owed) = source_for(InventorySource::ReadOnly, false, true);
+    assert!(matches!(source, InventorySource::ReadOnly) && !owed);
+    // A search is out: the later read searches as well, and the list is
+    // still owed until an answer brings it.
+    let (source, owed) = source_for(InventorySource::ReadOnly, true, true);
+    assert!(matches!(source, InventorySource::Discover) && owed);
+    let (source, owed) = source_for(InventorySource::Discover, false, true);
+    assert!(matches!(source, InventorySource::Discover) && owed);
+    // Right after a recovery no program is run to read a version.
+    let (source, owed) = source_for(InventorySource::ReadOnly, true, false);
+    assert!(matches!(source, InventorySource::SearchReadOnly) && owed);
+    let (source, _) = source_for(InventorySource::Discover, false, false);
+    assert!(matches!(source, InventorySource::SearchReadOnly));
+    // A list handed in is only the known one: the search is still owed.
+    let (source, owed) = source_for(InventorySource::Given(Default::default()), true, true);
+    assert!(matches!(source, InventorySource::Given(_)) && owed);
+    let (_, owed) = source_for(InventorySource::Given(Default::default()), false, true);
+    assert!(!owed);
+}
+
+#[test]
+fn a_failed_operation_without_a_known_list_never_says_none_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut page = EmulatorInventoryPageState::default();
+    assert!(page.inventory.is_none());
+    page.reload_after_failed_operation(dir.path());
+    assert!(
+        page.inventory.is_none(),
+        "no empty list is made the known one"
+    );
+}
+
+#[test]
+fn a_read_answering_while_a_search_is_owed_starts_the_search() {
+    let mut page = EmulatorInventoryPageState::default();
+    page.blue.search_out = true;
+    page.blue.search_may_probe = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_job = Some(rx);
+    tx.send(read_answer(page.blue.records_seq, None)).unwrap();
+    page.poll_records();
+    // The search follows as a new read (read-only here: no program runs).
+    assert!(page.records_checking());
+    assert!(page.blue.search_out);
 }

@@ -8,10 +8,12 @@ use archivefs_core::emulator_download::{
 use archivefs_core::emulator_inventory::{
     self, EmulatorInstallation, EmulatorInventory, InstallationType, InventoryEmulator,
 };
+#[cfg(test)]
+use archivefs_core::emulator_update::actionable_undo;
 use archivefs_core::emulator_update::{
     self, HttpsUpdateDownloader, OfficialMetadataProvider, QuiescenceEvidence, UpdateArtifact,
     UpdateExecutionEligibility, UpdateExecutionError, UpdateExecutionPlan, UpdateJournal,
-    UpdateRecordEntry, UpdateReport, UpdateResult, UpdateStatus, actionable_undo,
+    UpdateRecordEntry, UpdateReport, UpdateResult, UpdateStatus, assessed_undo,
     discover_update_records, execute_staged_update, plan_staged_update,
     probe_executable_quiescence, probe_update_quiescence, recover_update,
     remembered_installation_roots, rollback_staged_update,
@@ -36,8 +38,52 @@ pub(crate) struct EmulatorInventoryPageState {
     tracked_running: bool,
     /// Durable update records found on disk (survive a restart).
     records: Vec<UpdateRecordEntry>,
+    /// Worked out ONCE when `records` is read (they hash whole programs): the
+    /// targets whose latest update can be undone, and which records need
+    /// attention. Never recomputed per frame.
+    undo_targets: std::collections::BTreeSet<std::path::PathBuf>,
+    attention: Vec<bool>,
     /// Blue's single background operation and its (test-only) backend override.
     blue: blue::BlueUpdateState,
+}
+
+/// The source a new read really uses, and whether a search is still owed
+/// afterwards. A read that would not search does so when an earlier search
+/// has not delivered its list. A handed-in list is only the list already
+/// known: it never pays the debt, and the search is started again after that
+/// read has answered.
+///
+/// `may_probe` is false right after a recovery: the search then never runs a
+/// program to read a version on the bytes just recovered. (A full search that
+/// is already running when it is dropped keeps running in the background and
+/// may still probe; that cannot be undone.)
+fn source_for(
+    source: InventorySource,
+    search_out: bool,
+    may_probe: bool,
+) -> (InventorySource, bool) {
+    match source {
+        InventorySource::ReadOnly if search_out && !may_probe => {
+            (InventorySource::SearchReadOnly, true)
+        }
+        InventorySource::ReadOnly if search_out => (InventorySource::Discover, true),
+        InventorySource::Discover if !may_probe => (InventorySource::SearchReadOnly, true),
+        InventorySource::Discover => (InventorySource::Discover, true),
+        InventorySource::SearchReadOnly => (InventorySource::SearchReadOnly, true),
+        other => (other, search_out),
+    }
+}
+
+/// Where a records read gets the emulators it looks beside: handed in, or
+/// searched for on the worker (the whole search, or the one that runs and
+/// probes nothing).
+enum InventorySource {
+    Given(EmulatorInventory),
+    Discover,
+    /// The same search without running any program to read a version.
+    SearchReadOnly,
+    /// Looks beside the emulators for records only; the list is not kept.
+    ReadOnly,
 }
 
 #[derive(Clone)]
@@ -52,7 +98,6 @@ const ROLLBACK_CONFIRMATION_PREFIX: &str = "ROLL BACK ";
 
 impl EmulatorInventoryPageState {
     pub(crate) fn refresh(&mut self) {
-        let inventory = emulator_inventory::discover_installed_emulators();
         let remembered = match discovery_roots() {
             Ok(roots) => roots,
             Err(e) => {
@@ -60,7 +105,147 @@ impl EmulatorInventoryPageState {
                 return;
             }
         };
-        self.refresh_with_inventory(inventory, remembered);
+        // The search of the usual places runs on the worker with the read of
+        // the records; until it answers the last known list stays.
+        self.blue.search_may_probe = true;
+        self.review_journal = None;
+        self.error = None;
+        self.start_records_read(InventorySource::Discover, remembered);
+        #[cfg(test)]
+        self.wait_for_records();
+    }
+
+    /// Reads the records and works out what the page draws from them, on a
+    /// worker (it hashes whole programs). Each read has a number; an older
+    /// answer never replaces a newer one. Until the answer is in the page says
+    /// "Checking earlier updates…" and offers neither Undo nor Recover.
+    fn start_records_read(&mut self, source: InventorySource, roots: Vec<std::path::PathBuf>) {
+        // Starting a read drops the one still running, and with it a search
+        // whose list has not arrived: this one searches as well.
+        self.blue.last_roots.clone_from(&roots);
+        let (source, search_out) =
+            source_for(source, self.blue.search_out, self.blue.search_may_probe);
+        self.blue.search_out = search_out;
+        self.blue.records_seq += 1;
+        self.blue.records_failed = false;
+        let number = self.blue.records_seq;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (inventory, discovered) = match source {
+                InventorySource::Given(inventory) => (inventory, None),
+                InventorySource::Discover => {
+                    let found = emulator_inventory::discover_installed_emulators();
+                    (found.clone(), Some(found))
+                }
+                InventorySource::SearchReadOnly => {
+                    let found = emulator_inventory::discover_installed_emulators_read_only();
+                    (found.clone(), Some(found))
+                }
+                InventorySource::ReadOnly => (
+                    emulator_inventory::discover_installed_emulators_read_only(),
+                    None,
+                ),
+            };
+            let folders = record_folders(&inventory, &roots);
+            let (records, assessment, silent) = read_folders(
+                folders,
+                RECORD_FOLDER_DEADLINE,
+                std::sync::Arc::new(read_one_folder),
+            );
+            let _ = tx.send(blue::RecordsRead {
+                number,
+                records,
+                assessment,
+                silent,
+                inventory: discovered,
+            });
+        });
+        self.blue.records_job = Some(rx);
+    }
+
+    /// Takes a finished read, if it is the newest one asked for.
+    pub(crate) fn poll_records(&mut self) {
+        let Some(rx) = &self.blue.records_job else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(read) => {
+                self.blue.records_job = None;
+                if read.number == self.blue.records_seq {
+                    self.undo_targets = read.assessment.undo_targets;
+                    self.attention = read.assessment.attention;
+                    self.records = read.records;
+                    self.blue.silent_folders = read.silent;
+                    // A search that found the installed emulators replaces
+                    // the last known list, only when it is the newest.
+                    if let Some(found) = read.inventory {
+                        self.inventory = Some(found);
+                        self.blue.search_out = false;
+                    } else if self.blue.search_out {
+                        // A read that carried only the known list answered
+                        // while a search was owed: the search starts now.
+                        let source = if self.blue.search_may_probe {
+                            InventorySource::Discover
+                        } else {
+                            InventorySource::SearchReadOnly
+                        };
+                        let roots = self.blue.last_roots.clone();
+                        self.start_records_read(source, roots);
+                    }
+                    // The Undo review of an update just finished is taken
+                    // from the answer that now includes it.
+                    if let Some(target) = self.blue.undo_review_wanted.take() {
+                        self.review_journal =
+                            assessed_undo(&self.records, &self.undo_targets, &target);
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.blue.records_job = None;
+                // Tried again by itself once; after that only on "Try again".
+                if self.blue.records_retries == 0 {
+                    self.blue.records_retries = 1;
+                    self.blue.records_loaded = false;
+                } else {
+                    self.blue.records_failed = true;
+                }
+                self.error = Some("Reading the earlier updates stopped unexpectedly.".into());
+            }
+        }
+    }
+
+    /// Whether the earlier updates are still being read.
+    pub(crate) fn records_checking(&self) -> bool {
+        self.blue.records_job.is_some()
+    }
+
+    /// Tests wait for the read; the page never does.
+    #[cfg(test)]
+    fn wait_for_records(&mut self) {
+        while self.records_checking() {
+            self.poll_records();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Reads the records again beside the list already known. The list is
+    /// never replaced and never invented: without one the page keeps saying
+    /// it is looking. `probe`: whether a search still owed may run programs
+    /// to read versions (not on bytes just recovered).
+    fn reread_records(&mut self, roots: Vec<std::path::PathBuf>, probe: bool) {
+        if !probe {
+            self.blue.search_may_probe = false;
+        }
+        let source = match self.inventory.clone() {
+            Some(list) => InventorySource::Given(list),
+            None => InventorySource::ReadOnly,
+        };
+        self.review_journal = None;
+        self.error = None;
+        self.start_records_read(source, roots);
+        #[cfg(test)]
+        self.wait_for_records();
     }
 
     fn refresh_with_inventory(
@@ -68,12 +253,16 @@ impl EmulatorInventoryPageState {
         inventory: EmulatorInventory,
         roots: Vec<std::path::PathBuf>,
     ) {
-        self.records = discover_records(&inventory, &roots);
         // Undo is selected explicitly for an installation, never globally by
-        // whichever random transaction filename happens to sort last.
+        // whichever random transaction filename happens to sort last. Cleared
+        // BEFORE the read: its answer may bring the review of an update just
+        // finished (`undo_review_wanted`), which must not be wiped after it.
         self.review_journal = None;
-        self.inventory = Some(inventory);
         self.error = None;
+        self.start_records_read(InventorySource::Given(inventory.clone()), roots);
+        #[cfg(test)]
+        self.wait_for_records();
+        self.inventory = Some(inventory);
     }
 
     /// Fresh evidence: EmuWiz's own launch tracking AND a process scan for the
@@ -170,9 +359,11 @@ impl EmulatorInventoryPageState {
                 self.confirmation.clear();
                 // A phrase typed for an earlier Undo must not arm the new one.
                 self.rollback_confirmation.clear();
+                // Asked for before the read starts, so the answer that
+                // includes this update is the one it is taken from.
+                self.blue.undo_review_wanted = Some(journal.target_path.clone());
                 self.refresh();
                 self.update_report = None;
-                self.review_journal = actionable_undo(&self.records, &journal.target_path);
             }
             Err(error) => {
                 // A failure may have followed a real change on disk: reload the
@@ -202,8 +393,7 @@ impl EmulatorInventoryPageState {
         roots.push(root.to_path_buf());
         roots.sort();
         roots.dedup();
-        let inventory = self.inventory.clone().unwrap_or_default();
-        self.refresh_with_inventory(inventory, roots);
+        self.reread_records(roots, true);
         self.review = None;
         self.review_journal = None;
         self.confirmation.clear();
@@ -414,7 +604,7 @@ impl EmulatorInventoryPageState {
     }
 
     fn review_undo_for(&mut self, target: &std::path::Path) {
-        self.review_journal = actionable_undo(&self.records, target);
+        self.review_journal = assessed_undo(&self.records, &self.undo_targets, target);
         self.rollback_confirmation.clear();
     }
 
@@ -428,7 +618,7 @@ impl EmulatorInventoryPageState {
         targets.sort();
         targets.dedup();
         for target in targets {
-            if actionable_undo(&self.records, &target).is_some() {
+            if self.undo_targets.contains(&target) {
                 ui.horizontal(|ui| {
                     ui.label(format!("Undo for {}", target.display()));
                     if ui.button("Review Undo").clicked() {
@@ -456,8 +646,9 @@ impl EmulatorInventoryPageState {
         let attention: Vec<UpdateRecordEntry> = self
             .records
             .iter()
-            .filter(|entry| entry.needs_attention())
-            .cloned()
+            .zip(self.attention.iter())
+            .filter(|(_, needs)| **needs)
+            .map(|(entry, _)| entry.clone())
             .collect();
         if attention.is_empty() {
             return;
@@ -515,19 +706,17 @@ impl EmulatorInventoryPageState {
                 ));
                 // Refresh only saved evidence here; discovery must not execute
                 // version probes on bytes that were just recovered.
-                if let Some(inventory) = self.inventory.clone() {
-                    let roots = self
-                        .records
-                        .iter()
-                        .filter_map(|e| {
-                            e.path
-                                .parent()
-                                .and_then(std::path::Path::parent)
-                                .map(std::path::Path::to_path_buf)
-                        })
-                        .collect();
-                    self.refresh_with_inventory(inventory, roots);
-                }
+                let roots = self
+                    .records
+                    .iter()
+                    .filter_map(|e| {
+                        e.path
+                            .parent()
+                            .and_then(std::path::Path::parent)
+                            .map(std::path::Path::to_path_buf)
+                    })
+                    .collect();
+                self.reread_records(roots, false);
             }
             Err(e) => self.error = Some(update_error_message(&e)),
         }
@@ -670,7 +859,12 @@ fn update_artifact(
     let Some(version) = update.available_version.clone() else {
         return Err("Available version is unknown; update was not prepared.".into());
     };
-    if resolved.release_tag.trim_start_matches('v') != version || resolved.expected_sha256.is_none()
+    // The same reading of tag and title the row used (`build-<sha>` is its title's version).
+    if archivefs_core::emulator_update::release_version(
+        &resolved.release_tag,
+        resolved.release_name.as_deref(),
+    ) != version
+        || resolved.expected_sha256.is_none()
     {
         return Err("The reviewed update artifact is stale or lacks a published checksum.".into());
     }
@@ -687,7 +881,7 @@ fn update_artifact(
 fn update_error_message(error: &UpdateExecutionError) -> String {
     let state = match error {
         UpdateExecutionError::NeedsReconciliation(_) | UpdateExecutionError::Record(_) => {
-            "RECOVERY REQUIRED: the operation may be partly applied. Use \"Recover (conservative)\" in the interrupted-update records below; no executable was deleted."
+            "RECOVERY REQUIRED: the operation may be partly applied. Use Recover in the interrupted-update records below; no executable was deleted."
         }
         _ => "No executable was replaced or removed by this attempt.",
     };
@@ -870,10 +1064,14 @@ fn discovery_roots() -> Result<Vec<std::path::PathBuf>, String> {
     Ok(remembered)
 }
 
-fn discover_records(
+/// How long one remembered folder gets to answer when its records are read.
+const RECORD_FOLDER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// The folders whose saved update records are looked at.
+fn record_folders(
     inventory: &EmulatorInventory,
     remembered: &[std::path::PathBuf],
-) -> Vec<UpdateRecordEntry> {
+) -> Vec<std::path::PathBuf> {
     let mut roots: Vec<std::path::PathBuf> = inventory
         .installations
         .iter()
@@ -889,7 +1087,96 @@ fn discover_records(
     roots.sort();
     roots.dedup();
     roots
-        .iter()
-        .flat_map(|p| discover_update_records(p))
-        .collect()
+}
+
+/// Why a folder's records were not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Held {
+    /// The storage did not answer in time (or was not asked: earlier
+    /// questions of it have not ended).
+    NoAnswer,
+    /// The storage answered with an error, or the read stopped.
+    CannotRead,
+}
+
+/// One folder's read.
+enum FolderRead {
+    Found(
+        Vec<UpdateRecordEntry>,
+        archivefs_core::emulator_update::RecordAssessment,
+    ),
+    /// The folder is not there (a deleted one, a PATH entry that does not
+    /// exist, a drive that is not mounted): no records, nothing to update.
+    Nothing,
+    Held(Held),
+}
+
+/// One folder's records and what the page draws from them. A folder that does
+/// not answer a bounded question is not read at all.
+fn read_one_folder(folder: &std::path::Path) -> FolderRead {
+    use archivefs_core::source_availability::{Bounded, SourceProber};
+    match SourceProber::live().stat_bounded(folder, true) {
+        Bounded::Answered(_) => {}
+        Bounded::Absent => return FolderRead::Nothing,
+        Bounded::Unreadable(_) => return FolderRead::Held(Held::CannotRead),
+        Bounded::Stalled | Bounded::BudgetSpent | Bounded::NotStarted => {
+            return FolderRead::Held(Held::NoAnswer);
+        }
+    }
+    let records = discover_update_records(folder);
+    let assessment = archivefs_core::emulator_update::assess_records(&records);
+    FolderRead::Found(records, assessment)
+}
+
+type FolderReader = std::sync::Arc<dyn Fn(&std::path::Path) -> FolderRead + Send + Sync>;
+
+/// Reads every folder on a thread of its own, all at once, and gives each the
+/// same `deadline`. A folder that does not answer in time (or whose bounded
+/// question is refused) is named in `silent` and its records are left out;
+/// every other folder is used as usual.
+fn read_folders(
+    folders: Vec<std::path::PathBuf>,
+    deadline: std::time::Duration,
+    reader: FolderReader,
+) -> (
+    Vec<UpdateRecordEntry>,
+    archivefs_core::emulator_update::RecordAssessment,
+    Vec<(std::path::PathBuf, Held)>,
+) {
+    let started = std::time::Instant::now();
+    let jobs: Vec<_> = folders
+        .into_iter()
+        .map(|folder| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reader = reader.clone();
+            let worker_folder = folder.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(reader(&worker_folder));
+            });
+            (folder, rx)
+        })
+        .collect();
+    let mut records = Vec::new();
+    let mut assessment = archivefs_core::emulator_update::RecordAssessment::default();
+    let mut silent = Vec::new();
+    for (folder, rx) in jobs {
+        let left = deadline.saturating_sub(started.elapsed());
+        match rx.recv_timeout(left) {
+            Ok(FolderRead::Found(found, part)) => {
+                records.extend(found);
+                assessment.undo_targets.extend(part.undo_targets);
+                assessment.attention.extend(part.attention);
+            }
+            Ok(FolderRead::Nothing) => {}
+            Ok(FolderRead::Held(why)) => silent.push((folder, why)),
+            // The read stopped (a panic): held back like an unreadable folder.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                silent.push((folder, Held::CannotRead));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                silent.push((folder, Held::NoAnswer));
+            }
+        }
+    }
+    (records, assessment, silent)
 }

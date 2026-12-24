@@ -271,6 +271,15 @@ pub(crate) fn xemu_still_decided(
     )
 }
 
+/// What is wrong with the xemu chosen in Emulator Setup (a saved choice, or
+/// else nothing here: the older program setting is judged by the card).
+fn xemu_chosen_problem() -> Option<archivefs_core::emulator_install_choice::ChosenCopyProblem> {
+    (archivefs_core::emulator_install_choice::get("xemu").is_some()
+        || archivefs_core::emulator_install_choice::choices_unreadable().is_some())
+    .then(|| archivefs_core::emulator_install_choice::chosen_copy_problem("xemu"))
+    .flatten()
+}
+
 /// What a worker works out about xemu for one Xbox game: the one decision,
 /// the settings folders it allows and, for every other xemu that can be
 /// chosen, what starting exactly it would need. Reads the disk; never on the
@@ -331,6 +340,7 @@ pub(crate) fn xemu_look(
         roots: decided,
         discovery,
         alternatives,
+        chosen_problem: xemu_chosen_problem(),
     }
 }
 
@@ -668,10 +678,21 @@ impl ReadinessSources<'_> {
         )
         .then(|| {
             focused.and_then(|path| {
-                crate::emulator_setup::amiga_adf::launch_inputs(
-                    path,
-                    focused_record.and_then(|r| r.mount_plan.archive.identity.platform.as_deref()),
-                )
+                use crate::emulator_setup::amiga_adf;
+                match focused_record {
+                    Some(record) => amiga_adf::launch_inputs(
+                        path,
+                        record.mount_plan.archive.identity.platform.as_deref(),
+                    ),
+                    // Blue has no live record, only the library row's system.
+                    // Where that gives FS-UAE nothing to start, "Try anyway"
+                    // below stays as it is.
+                    None => amiga_adf::launch_inputs(path, (self.platform_hint)(path).as_deref())
+                        .filter(|inputs| {
+                            !inputs.requests.is_empty()
+                                || !amiga_adf::is_local_media(&inputs.identity)
+                        }),
+                }
             })
         })
         .flatten();
@@ -2057,6 +2078,9 @@ impl ReadinessSources<'_> {
             archivefs_core::patch_manager::XemuProfileDiscovery,
             Vec<program_facts::XemuAlternative>,
         )> = None;
+        let mut xemu_chosen_problem: Option<
+            archivefs_core::emulator_install_choice::ChosenCopyProblem,
+        > = None;
         let mut xemu_asks: Option<String> = None;
         let mut xemu_cannot: Option<String> = None;
         let mut xemu_others: Vec<archivefs_core::patch_manager::XemuOnce> = Vec::new();
@@ -2169,6 +2193,7 @@ impl ReadinessSources<'_> {
                 None => return not_checked("the xemu installations could not be looked at"),
             };
             xemu_decided = Some((look.roots, look.discovery, look.alternatives));
+            xemu_chosen_problem = look.chosen_problem;
             let decision = look.decision;
             let (mut inputs, default_profile) = (look.inputs, look.default_profile);
             xemu_default_profile = default_profile;
@@ -2636,6 +2661,28 @@ impl ReadinessSources<'_> {
             })
         };
         let xemu_older_setting = xemu_play_program(chosen_xemu);
+        // Whether the chosen copy is still there, and the other copies, are
+        // read from the disk by a worker; the window is handed what is known.
+        let platform_id = chosen_platform.clone().unwrap_or_default();
+        let still_looking = std::cell::RefCell::new(Vec::<(
+            String,
+            crate::emulator_setup::chosen_copy::Wait,
+        )>::new());
+        let known = |choice_id: &str| {
+            use crate::emulator_setup::chosen_copy::Wait;
+            use crate::emulator_setup::program_facts::Facts;
+            let wait =
+                match crate::emulator_setup::chosen_copy::copies_known(choice_id, &platform_id) {
+                    Facts::Known(found) => return Some(found),
+                    Facts::Checking => Wait::Checking,
+                    Facts::NotAnswering => Wait::NotAnswering,
+                    Facts::BrokeOff => Wait::BrokeOff,
+                };
+            still_looking
+                .borrow_mut()
+                .push((choice_id.to_owned(), wait));
+            None
+        };
         let mut chosen_unusable = crate::emulator_setup::chosen_copy::unusable(
             &standalone_profiles,
             |choice_id| {
@@ -2661,7 +2708,17 @@ impl ReadinessSources<'_> {
                 {
                     return Some(archivefs_core::emulator_install_choice::ChosenCopyProblem::Gone);
                 }
-                archivefs_core::emulator_install_choice::chosen_copy_problem(choice_id)
+                // xemu's one decision (worked out with the xemu look) names
+                // what is wrong; it never waits on a second look.
+                if choice_id == "xemu" {
+                    return xemu_chosen_problem.clone();
+                }
+                match known(choice_id)?.as_ref() {
+                    crate::emulator_setup::program_facts::ProgramFacts::Copies {
+                        problem, ..
+                    } => problem.clone(),
+                    crate::emulator_setup::program_facts::ProgramFacts::Xemu(_) => None,
+                }
             },
             |choice_id| {
                 if choice_id == "xemu"
@@ -2680,13 +2737,26 @@ impl ReadinessSources<'_> {
                 crate::emulator_setup::chosen_copy::chosen_copy_named(choice_id)
             },
             |choice_id| {
-                if offered_here(choice_id) {
-                    crate::emulator_setup::chosen_copy::other_copies(choice_id)
-                } else {
-                    Vec::new()
+                if !offered_here(choice_id) || choice_id == "xemu" {
+                    return Vec::new();
+                }
+                match known(choice_id).as_deref() {
+                    Some(crate::emulator_setup::program_facts::ProgramFacts::Copies {
+                        others,
+                        ..
+                    }) => others.clone(),
+                    Some(crate::emulator_setup::program_facts::ProgramFacts::Xemu(_)) | None => {
+                        Vec::new()
+                    }
                 }
             },
         );
+        let waiting = still_looking.into_inner();
+        chosen_unusable.extend(crate::emulator_setup::chosen_copy::still_checking(
+            &standalone_profiles,
+            &waiting,
+            crate::emulator_setup::chosen_copy::chosen_copy_named,
+        ));
         // xemu: the question when more than one is there and none is chosen;
         // else, when the chosen/remembered one cannot start, the one other
         // xemu that can be played once (with its drive named).

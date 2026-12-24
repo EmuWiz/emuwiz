@@ -378,6 +378,22 @@ pub(crate) fn flatpak_not_startable(detail: &str) -> Option<(&'static str, Optio
 const UNUSABLE_ENTRY: &str = ":chosen-copy-unusable";
 const NOT_USED_START: &str = "Your chosen ";
 const NOT_USED_MIDDLE: &str = " isn't used for these games yet; ";
+const NOT_USED_END: &str = " plays them.";
+
+/// Whether a blocker's text is [`not_used_sentence`].
+fn is_not_used_text(detail: &str) -> bool {
+    detail.starts_with(NOT_USED_START) && detail.contains(NOT_USED_MIDDLE)
+}
+
+/// Adds the emulator's own reason to [`not_used_sentence`], so the card can
+/// say what to do. Every other text stays as it is.
+#[cfg(target_os = "linux")]
+pub(crate) fn say_why_not_used(detail: &mut String, reason: &str) {
+    if is_not_used_text(detail) && detail.ends_with(NOT_USED_END) {
+        detail.push(' ');
+        detail.push_str(reason);
+    }
+}
 
 /// Whether a blocker's text is one this module set for a chosen copy: a
 /// refusal, the "choices can't be read" sentence, or "isn't used for these
@@ -386,7 +402,7 @@ const NOT_USED_MIDDLE: &str = " isn't used for these games yet; ";
 pub(crate) fn is_chosen_copy_text(detail: &str) -> bool {
     is_refusal(detail)
         || detail == MGBA_APPIMAGE_NOT_STARTABLE
-        || (detail.starts_with(NOT_USED_START) && detail.contains(NOT_USED_MIDDLE))
+        || is_not_used_text(detail)
         || is_choices_unreadable_text(detail)
 }
 
@@ -448,11 +464,17 @@ pub(crate) fn display_name_of(adapter_id: &str) -> Option<&'static str> {
 /// emulator's entry.
 #[must_use]
 pub(crate) fn plays_instead_sentence(route: &str, display_name: &str, detail: &str) -> String {
-    if detail.starts_with(NOT_USED_START) && detail.contains(NOT_USED_MIDDLE) {
-        // A chosen copy that is there but that Play doesn't use for these
-        // games is not "not ready": nothing is wrong with it.
+    if is_not_used_text(detail) {
+        // Picking a copy in Emulator Setup is not choosing that emulator for
+        // a game or system. This copy has no set-up that starts this game, so
+        // it can't be chosen for it either: never send the player there.
+        let reason = detail
+            .split_once(NOT_USED_END)
+            .map(|(_, reason)| reason.trim())
+            .filter(|reason| !reason.is_empty())
+            .map_or_else(|| ".".to_owned(), |reason| format!(": {reason}"));
         return format!(
-            "{route} plays this game; EmuWiz doesn't use your chosen {display_name} for it yet."
+            "{route} plays this game. The {display_name} you picked in Emulator Setup can't start it yet{reason}"
         );
     }
     let reason = detail.trim().trim_end_matches('.');
@@ -462,8 +484,8 @@ pub(crate) fn plays_instead_sentence(route: &str, display_name: &str, detail: &s
 /// Owner rule (2026-12-22): an installation choice alone, for an emulator
 /// that is never this game's automatic route (the mGBA AppImage on GB, GBC
 /// and GBA games RetroArch plays, opt-in Mesen on NES), holds nothing: those
-/// games keep playing, and the card says "EmuWiz doesn't use your chosen
-/// mGBA for it yet" ([`plays_instead_sentence`]). Set this to `true` to hold
+/// games keep playing, and the card says "The mGBA you picked in Emulator
+/// Setup can't start it yet" ([`plays_instead_sentence`]). Set this to `true` to hold
 /// every game a chosen emulator is offered for instead.
 pub(crate) const INSTALLATION_CHOICE_ALONE_HOLDS: bool = false;
 
@@ -604,6 +626,80 @@ pub(crate) fn unusable<Others: IntoIterator<Item = PathBuf>>(
                 display_name: entry.display_name,
                 problem: Some(problem),
                 chosen,
+            })
+        })
+        .collect()
+}
+
+/// What the window is told about the copy chosen for `choice_id` without
+/// reading the disk: the facts a worker found ([`super::program_facts`]), or
+/// `Checking` while it looks. The disk is read on the worker only.
+pub(crate) fn copies_known(choice_id: &str, platform: &str) -> super::program_facts::Facts {
+    use super::program_facts::{FactKind, ProgramFacts, Subject, facts, shared};
+    use archivefs_core::emulator_install_choice as choices;
+    let id = choice_id.to_owned();
+    facts(
+        shared(),
+        &Subject::now(FactKind::Copies, choice_id, platform, 0, 0),
+        move || ProgramFacts::Copies {
+            chosen: choices::chosen_program(&id),
+            problem: choices::chosen_copy_problem(&id),
+            others: other_copies(&id),
+        },
+    )
+}
+
+/// Why a copy's facts are not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wait {
+    Checking,
+    NotAnswering,
+    BrokeOff,
+}
+
+/// The entries for emulators whose chosen copy has not been looked at yet:
+/// "still checking", which holds Play exactly where an unusable copy would,
+/// so nothing starts on a guess. `ids` are the choice ids still being looked
+/// at; one that already has a usable settings folder is left out.
+#[must_use]
+pub(crate) fn still_checking(
+    profiles: &[StandaloneProfileInput],
+    ids: &[(String, Wait)],
+    chosen: impl Fn(&str) -> Option<String>,
+) -> Vec<Unusable> {
+    CHOOSABLE
+        .iter()
+        .filter(|entry| ids.iter().any(|(id, _)| id == entry.choice_id))
+        .filter(|entry| {
+            !profiles
+                .iter()
+                .any(|profile| profile.adapter_id == entry.adapter_id && profile.eligible)
+        })
+        .filter_map(|entry| {
+            let chosen = chosen(entry.choice_id)?;
+            let wait = ids
+                .iter()
+                .find(|(id, _)| id == entry.choice_id)
+                .map_or(Wait::Checking, |(_, wait)| *wait);
+            let name = entry.display_name;
+            let sentence = match wait {
+                Wait::Checking => format!(
+                    "EmuWiz is still checking the {name} you chose ({chosen}). Play waits until it has."
+                ),
+                Wait::NotAnswering => format!(
+                    "The drive with the {name} you chose ({chosen}) is not answering. Nothing starts by itself; you can fix it, play once with another emulator, or choose another."
+                ),
+                Wait::BrokeOff => format!(
+                    "EmuWiz could not look at the {name} you chose ({chosen}) just now. Nothing starts by itself; you can look again, play once with another emulator, or choose another."
+                ),
+            };
+            Some(Unusable {
+                adapter_id: entry.adapter_id,
+                sentence,
+                choice_id: entry.choice_id,
+                display_name: entry.display_name,
+                problem: None,
+                chosen: Some(chosen),
             })
         })
         .collect()
@@ -889,7 +985,7 @@ fn say_not_used(plan: &mut LaunchPlan, found: &[Unusable]) {
 /// RetroArch plays them."
 #[must_use]
 pub(crate) fn not_used_sentence(display_name: &str, what: &str, route: &str) -> String {
-    format!("{NOT_USED_START}{display_name} ({what}){NOT_USED_MIDDLE}{route} plays them.")
+    format!("{NOT_USED_START}{display_name} ({what}){NOT_USED_MIDDLE}{route}{NOT_USED_END}")
 }
 
 /// Emulator Setup's line for a chosen copy that is there but that Play
@@ -969,6 +1065,27 @@ mod tests {
         assert_eq!(chosen_not_used_in_setup("mGBA", &native, on_path), None);
         assert_eq!(chosen_not_used_in_setup("PCSX2", &appimage, on_path), None);
         assert_eq!(chosen_not_used_in_setup("Mesen", &appimage, on_path), None);
+    }
+
+    #[test]
+    fn a_copy_not_yet_looked_at_holds_play_and_says_it_is_still_checking() {
+        let ids = vec![("cemu".to_owned(), Wait::Checking)];
+        let chosen = |_: &str| Some("/apps/Cemu.AppImage".to_owned());
+        let held = still_checking(&[input("cemu", false)], &ids, chosen);
+        assert_eq!(held.len(), 1);
+        assert!(held[0].sentence.contains("still checking the Cemu"));
+        assert_eq!(held[0].problem, None);
+        // A usable settings folder of it needs no wait; nothing chosen, none.
+        assert!(still_checking(&[input("cemu", true)], &ids, chosen).is_empty());
+        assert!(still_checking(&[input("cemu", false)], &ids, |_| None).is_empty());
+        let stuck = vec![("cemu".to_owned(), Wait::NotAnswering)];
+        let said = still_checking(&[input("cemu", false)], &stuck, chosen);
+        assert!(said[0].sentence.contains("is not answering"));
+        assert!(!said[0].sentence.contains("still checking"));
+        let broke = vec![("cemu".to_owned(), Wait::BrokeOff)];
+        let said = still_checking(&[input("cemu", false)], &broke, chosen);
+        assert!(said[0].sentence.contains("could not look"));
+        assert!(still_checking(&[input("cemu", false)], &[], chosen).is_empty());
     }
 
     fn input(adapter_id: &'static str, eligible: bool) -> StandaloneProfileInput {
@@ -1431,7 +1548,7 @@ mod tests {
                 crate::gui_v2::launch_readiness_summary::chosen_copy_aside(&plan)
                     .map(|aside| aside.line),
                 Some(
-                    "RetroArch plays this game; EmuWiz doesn't use your chosen mGBA for it yet."
+                    "RetroArch plays this game. The mGBA you picked in Emulator Setup can't start it yet."
                         .to_owned()
                 )
             );

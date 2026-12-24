@@ -665,7 +665,7 @@ pub(crate) fn project_gated(
         if !held.saved_default && (!held.fixes.is_empty() || held.unfixable.is_some()) {
             summary.status = ReadinessPresentationState::NeedsEmulator;
             summary.headline = HELD_HEADLINE.into();
-            summary.explanation = HELD_EXPLANATION.into();
+            summary.explanation = held_explanation(&held).into();
             // The held card below says why, with the fixes; nothing else
             // offers a way that leads nowhere.
             summary.findings.clear();
@@ -1813,7 +1813,19 @@ fn base(
 /// The headline of a game held for the player's chosen emulator.
 pub(crate) const HELD_HEADLINE: &str = "Your chosen emulator can't start this game";
 /// What a held game's card says before its reason and its three ways on.
-pub(crate) const HELD_EXPLANATION: &str = "EmuWiz never switches to another emulator by itself. Fix it, play once with another emulator (nothing is saved), or choose another emulator.";
+pub(crate) const HELD_EXPLANATION: &str = "EmuWiz never switches to another emulator by itself. Fix it, play once with another emulator (your choice stays the same), or choose another emulator.";
+/// The same, for a card with no "Play once" button: it never mentions one.
+pub(crate) const HELD_EXPLANATION_NO_ONCE: &str =
+    "EmuWiz never switches to another emulator by itself. Fix it, or choose another emulator.";
+
+/// The held card's explanation: Play once is named only when its button is there.
+pub(crate) fn held_explanation(held: &HeldChoice) -> &'static str {
+    if held.play_once.is_some() {
+        HELD_EXPLANATION
+    } else {
+        HELD_EXPLANATION_NO_ONCE
+    }
+}
 
 fn with_details(mut summary: GameReadinessSummary, details: Vec<String>) -> GameReadinessSummary {
     summary.details = details;
@@ -2102,7 +2114,8 @@ fn primary_label(summary: &GameReadinessSummary, primary: ReadinessAction) -> &'
 /// The held card's button to the Launch page's per-emulator choice
 /// controls (which may save the player's explicit choice).
 pub(crate) const CHOOSE_ANOTHER_EMULATOR: &str = "Choose another emulator";
-const PLAY_ONCE_HINT: &str = "Starts this game once with that emulator. Your chosen emulator stays your choice; nothing is saved.";
+const PLAY_ONCE_HINT: &str =
+    "Starts this game once with that emulator. Your chosen emulator stays your choice.";
 
 const NOT_CHANGED: &str =
     "Your game was not changed. Checking launch readiness does not change your game files.";
@@ -2396,7 +2409,12 @@ fn short_words(summary: &GameReadinessSummary) -> Option<&'static str> {
         return None;
     }
     if summary.headline == HELD_HEADLINE {
-        return Some(HELD_EXPLANATION);
+        return Some(
+            summary
+                .held_choice
+                .as_ref()
+                .map_or(HELD_EXPLANATION_NO_ONCE, held_explanation),
+        );
     }
     match (summary.status, summary.primary_action) {
         (ReadinessPresentationState::Ready, Some(ReadinessAction::Play)) => Some(""),

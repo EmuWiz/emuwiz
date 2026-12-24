@@ -28,7 +28,7 @@
 //!
 //! **Display only.** These facts are for drawing. Directly before anything is
 //! started, the worker that starts it checks the chosen program afresh
-//! ([`must_still_hold`]); on any difference in what decides it, it holds with the reason and
+//! (`play_installation`); on any difference it holds with the reason and
 //! never starts another program.
 //!
 //! A new kind of fact (xemu's, say) adds a [`FactKind`], a variant of
@@ -82,6 +82,9 @@ pub(crate) struct XemuLook {
     /// Every other xemu that could be chosen for this game, with what
     /// starting exactly it needs.
     pub(crate) alternatives: Vec<XemuAlternative>,
+    /// What is wrong with the installation chosen in Emulator Setup (or the
+    /// older program setting), read where the disk is read.
+    pub(crate) chosen_problem: Option<ChosenCopyProblem>,
 }
 
 /// What starting one particular xemu, other than the decided one, needs.
@@ -90,42 +93,6 @@ pub(crate) struct XemuAlternative {
     pub(crate) profile_id: String,
     pub(crate) discovery: archivefs_core::patch_manager::XemuProfileDiscovery,
     pub(crate) roots: archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
-}
-
-impl ProgramFacts {
-    /// Whether `other` says the same about what decides a start. Each kind
-    /// names that part itself: for the copies it is the chosen program and
-    /// its problem. A second copy that turned up meanwhile (`others`) does
-    /// not change what a start does, so it never holds one.
-    #[must_use]
-    pub(crate) fn same_decision(&self, other: &Self) -> bool {
-        match (self, other) {
-            (
-                Self::Copies {
-                    chosen: a,
-                    problem: x,
-                    ..
-                },
-                Self::Copies {
-                    chosen: b,
-                    problem: y,
-                    ..
-                },
-            ) => a == b && x == y,
-            (Self::Xemu(a), Self::Xemu(b)) => {
-                use archivefs_core::launch::XemuDecision as D;
-                match (&a.decision, &b.decision) {
-                    // The same program with the same settings; nothing else
-                    // that turned up meanwhile changes what a start does.
-                    (D::Start { .. }, D::Start { .. }) => a.decision == b.decision,
-                    (D::Ask(_), D::Ask(_)) => true,
-                    (D::CannotStart { reason: x, .. }, D::CannotStart { reason: y, .. }) => x == y,
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
 }
 
 /// What an answer depends on. Built from values already in memory.
@@ -255,26 +222,6 @@ pub(crate) fn facts(
 /// "Check again": every answer stands only until its next look has ended.
 pub(crate) fn look_again(stores: &'static Stores, emulator: &str) {
     stores.of(emulator).look_again();
-}
-
-/// The check directly before a start, run by the worker that starts: the
-/// facts the person was shown against what is found afresh now. Any
-/// difference in what decides the start ([`ProgramFacts::same_decision`])
-/// means the start is held with the reason and nothing else is
-/// started in its place.
-///
-/// # Errors
-/// `Err(shown)` carrying the facts that were drawn, when they are no longer
-/// what is found.
-pub(crate) fn must_still_hold(
-    shown: &ProgramFacts,
-    now: impl FnOnce() -> ProgramFacts,
-) -> Result<(), Box<ProgramFacts>> {
-    if shown.same_decision(&now()) {
-        Ok(())
-    } else {
-        Err(Box::new(shown.clone()))
-    }
 }
 
 #[cfg(test)]
@@ -433,29 +380,5 @@ mod tests {
             Subject::now(FactKind::Copies, "cemu", "Wii U", 3, 9).key(),
             "the caller's own number is part of the key"
         );
-    }
-
-    #[test]
-    fn a_start_is_held_when_the_chosen_program_is_not_what_was_shown() {
-        assert!(must_still_hold(&copies(&["a"]), || copies(&["a"])).is_ok());
-        let gone = ProgramFacts::Copies {
-            chosen: Some("/apps/Cemu.AppImage".into()),
-            problem: Some(ChosenCopyProblem::NotReady),
-            others: vec![],
-        };
-        assert!(must_still_hold(&copies(&[]), || gone.clone()).is_err());
-        let moved = ProgramFacts::Copies {
-            chosen: Some("/elsewhere/Cemu.AppImage".into()),
-            problem: None,
-            others: vec![],
-        };
-        assert!(must_still_hold(&copies(&[]), || moved.clone()).is_err());
-    }
-
-    /// A second copy that turned up meanwhile has nothing to do with this start.
-    #[test]
-    fn another_copy_turning_up_does_not_hold_a_start() {
-        assert!(must_still_hold(&copies(&[]), || copies(&["/other/Cemu"])).is_ok());
-        assert!(must_still_hold(&copies(&["/a", "/b"]), || copies(&[])).is_ok());
     }
 }

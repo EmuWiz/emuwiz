@@ -10,7 +10,7 @@ fn gui_fixture_update(
     use archivefs_core::emulator_update::{UpdateDownloader, UpdateMetadataSource};
     std::fs::write(root.join("synthetic-emulator"), b"old emulator").unwrap();
     let install = EmulatorInstallation {
-        emulator: InventoryEmulator::Dolphin,
+        emulator: InventoryEmulator::Cemu,
         executable_path: root.join("synthetic-emulator"),
         installation_root: root.into(),
         version: Some("1.0".into()),
@@ -138,7 +138,7 @@ fn restart_undo_is_explicit_and_associated_with_the_correct_installation() {
     );
     assert!(page.review_journal.is_none());
     page.records.reverse();
-    page.rollback_confirmation = "ROLL BACK DOLPHIN".into();
+    page.rollback_confirmation = "ROLL BACK CEMU".into();
     page.review_undo_for(&i1.executable_path);
     assert_eq!(page.review_journal, Some(j1));
     assert!(page.rollback_confirmation.is_empty());
@@ -237,7 +237,7 @@ fn undo_that_stops_after_the_executable_moved_requires_recovery_and_drops_the_st
     page.refresh_with_inventory(inventory.clone(), vec![]);
     page.review_undo_for(&install.executable_path);
     assert_eq!(page.review_journal.as_ref(), Some(&journal));
-    page.rollback_confirmation = "ROLL BACK DOLPHIN".into();
+    page.rollback_confirmation = "ROLL BACK CEMU".into();
     // The emulator becomes unverifiable AFTER the published executable moved.
     let calls = std::cell::Cell::new(0);
     page.rollback_review_with(|| {
@@ -361,4 +361,102 @@ fn unknown_process_visibility_is_labelled_differently_from_a_running_emulator() 
         label(QuiescenceEvidence::Unknown),
         label(QuiescenceEvidence::Running)
     );
+}
+
+#[test]
+fn the_records_are_read_on_a_worker_not_by_the_drawing_thread() {
+    let root = tempfile::tempdir().unwrap();
+    let mut page = EmulatorInventoryPageState::default();
+    // Production path: the read is started, and nothing is read yet.
+    page.start_records_read(
+        InventorySource::Given(EmulatorInventory::default()),
+        vec![root.path().into()],
+    );
+    assert!(page.records_checking());
+    assert!(page.records.is_empty() && page.undo_targets.is_empty());
+    // Undo and Recover are not offered while it runs, and the answer is
+    // taken once it is in.
+    page.wait_for_records();
+    assert!(!page.records_checking());
+    // An older read never replaces a newer one.
+    let (tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_seq = 5;
+    tx.send(blue::RecordsRead {
+        number: 4,
+        records: Vec::new(),
+        assessment: archivefs_core::emulator_update::RecordAssessment {
+            attention: vec![true],
+            ..Default::default()
+        },
+        silent: Vec::new(),
+        inventory: None,
+    })
+    .unwrap();
+    page.blue.records_job = Some(rx);
+    page.poll_records();
+    assert!(!page.records_checking());
+    assert!(page.attention.is_empty(), "the older answer was taken");
+}
+
+#[test]
+fn folders_are_told_apart_missing_silent_and_unreadable() {
+    use std::sync::Arc;
+    let fast = tempfile::tempdir().unwrap();
+    let missing = std::path::PathBuf::from("/nonexistent-drive-for-test/gone");
+    let silent = std::path::PathBuf::from("/nonexistent-drive-for-test/silent");
+    let broken = std::path::PathBuf::from("/nonexistent-drive-for-test/broken");
+    let panicking = std::path::PathBuf::from("/nonexistent-drive-for-test/panics");
+    let folders = vec![
+        fast.path().to_path_buf(),
+        missing.clone(),
+        silent.clone(),
+        broken.clone(),
+        panicking.clone(),
+    ];
+    let (s, b, p, m) = (silent.clone(), broken.clone(), panicking.clone(), missing);
+    let reader: super::FolderReader = Arc::new(move |folder| {
+        if folder == s {
+            // A reader the drive never lets go of.
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            super::FolderRead::Nothing
+        } else if folder == b {
+            super::FolderRead::Held(super::Held::CannotRead)
+        } else if folder == p {
+            panic!("a reader that stops");
+        } else if folder == m {
+            super::FolderRead::Nothing
+        } else {
+            super::FolderRead::Found(Vec::new(), Default::default())
+        }
+    });
+    let started = std::time::Instant::now();
+    let (_, _, held) = super::read_folders(folders, std::time::Duration::from_millis(300), reader);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    // A missing folder is no message; the others are named, each its own way.
+    assert_eq!(
+        held,
+        vec![
+            (silent, super::Held::NoAnswer),
+            (broken, super::Held::CannotRead),
+            (panicking, super::Held::CannotRead),
+        ]
+    );
+}
+
+#[test]
+fn a_stopped_read_is_tried_again_once_by_itself_then_offered_as_a_button() {
+    let mut page = EmulatorInventoryPageState::default();
+    for round in 1..=2 {
+        let (tx, rx) = std::sync::mpsc::channel::<blue::RecordsRead>();
+        drop(tx);
+        page.blue.records_job = Some(rx);
+        page.blue.records_loaded = true;
+        page.poll_records();
+        if round == 1 {
+            assert!(!page.blue.records_loaded, "nothing would read again");
+        } else {
+            // The page's own start-up read stays done: no third read by itself.
+            assert!(page.blue.records_loaded && page.blue.records_failed);
+        }
+    }
 }

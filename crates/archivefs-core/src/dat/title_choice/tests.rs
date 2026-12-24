@@ -269,3 +269,59 @@ fn the_same_title_more_than_once_is_said_only_for_exactly_one_distinct_title() {
     let bad = conflicting("sizes differ");
     assert!(!is_one_title_listed_again(&bad));
 }
+
+#[test]
+fn a_known_bad_dump_has_one_word_and_one_sentence_and_only_for_that_state() {
+    let bad = conflicting(&format!(
+        "matched only records {} (baddump)",
+        crate::dat::audit::UNVERIFIABLE_MARK
+    ));
+    let DatVerificationState::Conflicting { detail } = &bad.verification_state else {
+        panic!("a disagreement");
+    };
+    assert!(is_known_bad_dump(detail));
+    assert_eq!(
+        no_choice_sentence(&bad).as_deref(),
+        Some(KNOWN_BAD_DUMP_SENTENCE)
+    );
+    assert_eq!(KNOWN_BAD_DUMP, "Known bad dump");
+    // A placeholder-only, part-of-disc and other disagreement are not it.
+    let no = format!(
+        "matched only records {} (nodump)",
+        crate::dat::audit::UNVERIFIABLE_MARK
+    );
+    assert!(!is_known_bad_dump(&no));
+    assert!(!is_known_bad_dump(
+        crate::dat::chd_track_audit::FIRST_TRACK_ONLY
+    ));
+    assert!(!is_known_bad_dump("sizes differ"));
+}
+
+#[test]
+fn a_disc_where_only_part_matched_has_its_own_phrase_and_a_bad_track_is_a_known_bad_dump() {
+    let detail = crate::dat::chd_track_audit::FIRST_TRACK_ONLY;
+    assert!(is_part_of_disc(detail));
+    assert!(!is_known_bad_dump(detail));
+    assert_eq!(
+        no_choice_sentence(&conflicting(detail)).as_deref(),
+        Some(PART_OF_DISC_SENTENCE)
+    );
+    assert_eq!(PART_OF_DISC, "Only part of the disc matched");
+    // The disc DOES match here; one track is marked bad, so it is not "part of the disc".
+    let track = crate::dat::chd_track_audit::TRACK_BAD_DUMP;
+    assert!(is_known_bad_dump(track));
+    assert!(!is_part_of_disc(track));
+    assert_eq!(
+        known_bad_dump_sentence(track),
+        KNOWN_BAD_DUMP_TRACK_SENTENCE
+    );
+    assert_eq!(
+        no_choice_sentence(&conflicting(track)).as_deref(),
+        Some(KNOWN_BAD_DUMP_TRACK_SENTENCE)
+    );
+    assert_eq!(
+        known_bad_dump_sentence("matched only records (baddump)"),
+        KNOWN_BAD_DUMP_SENTENCE
+    );
+    assert!(!is_part_of_disc("sizes differ"));
+}

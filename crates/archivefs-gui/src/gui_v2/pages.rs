@@ -89,6 +89,10 @@ pub(super) fn short_window(context: &egui::Context) -> bool {
     context.content_rect().height() < SHORT_GAME_WINDOW
 }
 
+/// Game details opened before the game list is read.
+const DETAILS_AFTER_LOADING: &str =
+    "Loading your game list. This game's details open as soon as it is ready.";
+
 impl App {
     fn romm_library_page(&mut self, ui: &mut egui::Ui) {
         ui.label("Read-only provider browsing. Local EmuWiz evidence is never replaced by RomM metadata.");
@@ -385,14 +389,24 @@ impl App {
                 let running = self.activity.running();
                 let queued = self.activity.queued();
                 if running == 0 && queued == 0 {
-                    ui.label("Ready · browsing does not change your game files");
+                    let note = self
+                        .native_workflows
+                        .as_ref()
+                        .and_then(|workflows| workflows.cancelled_note());
+                    if let Some(note) = note {
+                        ui.label(note);
+                        context.request_repaint_after(std::time::Duration::from_secs(31));
+                    } else {
+                        ui.label("Ready · browsing does not change your game files");
+                    }
                 } else {
                     if running > 0 {
                         super::busy_symbol::show(ui);
                     }
+                    let active = running + queued;
                     ui.label(format!(
-                        "{} active jobs · {running} running · {queued} waiting",
-                        running + queued
+                        "{active} active {} · {running} running · {queued} waiting",
+                        if active == 1 { "job" } else { "jobs" }
                     ));
                 }
                 // The running job's own title, progress and Cancel only fit
@@ -1013,9 +1027,36 @@ impl App {
 
     fn saves_states(&mut self, ui: &mut egui::Ui, game_id: Option<i64>) {
         self.vmu_entry(ui);
-        let library = std::sync::Arc::as_ptr(&self.library) as usize;
-        if !self.saves_states.loading
-            && (self.saves_states.inventory.is_none()
+        let library = self.library_number;
+        self.saves_states.take_kept_check(&self.library.games);
+        // The kept list's game names, once for each library (it may arrive
+        // before the library has loaded; then it had no games to name).
+        if self.saves_states.kept_from.is_some()
+            && self.library_ready_for_saves()
+            && self.saves_states.kept_rows_for != Some(library)
+            && let Some(inventory) = &self.saves_states.inventory
+        {
+            self.saves_states.row_games =
+                super::save_centre_rows::confirmed_games(&inventory.records, &self.library.games);
+            self.saves_states.kept_rows_for = Some(library);
+        }
+        // Another library arrived while a check runs: that check stops early
+        // and the next frame starts one for the new library.
+        if self.saves_states.loading
+            && self
+                .saves_states
+                .matched_library
+                .is_some_and(|seen| seen != library)
+        {
+            self.saves_states.supersede_running_check();
+        }
+        // Names need the game list: a check before it has loaded matched
+        // nothing and was done again at once (cold start, 2026-12-23).
+        if self.library_ready_for_saves()
+            && !self.saves_states.loading
+            && ((self.saves_states.inventory.is_none() && self.saves_states.error.is_none())
+                || (self.saves_states.kept_from.is_some() && self.saves_states.error.is_none())
+                || self.saves_states.wants_recheck()
                 || self
                     .saves_states
                     .matched_library
@@ -3005,6 +3046,16 @@ impl App {
 
     fn game_detail(&mut self, ui: &mut egui::Ui, id: i64) {
         let library = self.library.clone();
+        if !self.loaded && library.game(id).is_none() {
+            // Opened from a remembered card: its details open with the list.
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(DETAILS_AFTER_LOADING);
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        }
         let Some(game) = library.game(id) else {
             ui.label("This game is not in the current game list. It may have moved or its folder may be disconnected.");
             if primary(ui, "Return to games") {
@@ -3592,7 +3643,16 @@ impl App {
         // Identification confidence only; requirements and Play stay on the card.
         if let Some(identity) = self.detail_identity_wording(game) {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(format!("Identity: {}", identity.label));
+                // One status line. The catalogue (DAT) half is added only where
+                // it says something else; both facts are in the hover text.
+                let dat = game.dat_identity_summary();
+                ui.strong(format!("Identity: {}", identity.label))
+                    .on_hover_text(super::status_words::hover(game));
+                if dat != identity.label
+                    && super::status_words::dat_adds_something(identity.label, dat)
+                {
+                    ui.small(format!("· Catalogue (DAT): {dat}"));
+                }
                 let label = if identity.is_verified() {
                     "View evidence"
                 } else {
@@ -3980,7 +4040,7 @@ impl App {
             // The kind of storage this console's saves live on, when it has a
             // recognisable one.
             if let Some(look) = super::card_picture::CardLook::for_system(&game.platform) {
-                super::card_picture::with_label(ui, look, 36.0);
+                super::card_picture::with_label(ui, look, 72.0);
             }
             ui.label("Create a local backup of your save before making changes.");
             ui.label("Save files and save states are kept as different kinds of data.");
