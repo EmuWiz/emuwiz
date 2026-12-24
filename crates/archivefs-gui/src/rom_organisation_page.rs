@@ -1374,6 +1374,9 @@ impl RomOrganisationPageState {
             return;
         }
         transaction.entries.extend(saves.entries);
+        // Each save right after its game: a Stop finishes only the saves of
+        // the game already renamed, and nothing new starts.
+        bulk_guard::saves_after_their_games(&mut transaction.entries);
         // Read fresh, directly before the writes: a game (with its saves)
         // that would take a name an unfinished Undo still needs is held back
         // with the reason; the rest go on.

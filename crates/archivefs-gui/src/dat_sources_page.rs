@@ -1924,6 +1924,15 @@ fn journal_dir_stamp(dir: &Path) -> u64 {
         Ok(read) => read
             .flatten()
             .filter_map(|entry| {
+                // A running change's lock file is not a journal: making or
+                // locking it must not make the page read the folder again.
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(archivefs_core::dat::rename_apply::journal::LIVE_LOCK_SUFFIX)
+                {
+                    return None;
+                }
                 let meta = entry.metadata().ok()?;
                 #[cfg(unix)]
                 let (ino, ctime, ctime_ns) = {

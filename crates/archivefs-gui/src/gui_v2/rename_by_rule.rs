@@ -1130,7 +1130,10 @@ impl App {
         }
         self.track_rename_activity();
         if let Some(renamed) = finished {
-            if !renamed.is_empty() {
+            // An Undo started from the interrupted-rename card reads History
+            // (and so the card) again however it ended.
+            let from_card = std::mem::take(&mut self.interrupted_rename_undoing);
+            if !renamed.is_empty() || from_card {
                 self.game_rename.reload_pending = true;
                 self.send(0, super::Command::LoadRepairHistory);
             }
@@ -1201,6 +1204,7 @@ impl App {
             || self.canonical_organisation_job.is_some()
             // The Organise Library page is moving games or putting them back.
             || self.folder_check.organise.changing();
+        self.interrupted_rename_card(ui, busy);
         if !self.rename_rule.permissions.checked {
             self.rename_rule.permissions.checked = true;
             if let Ok((_, journal, _)) = self.rename_rule.locations() {
@@ -1252,6 +1256,61 @@ impl App {
         }
         if actions.check_games {
             self.rename_rule.start_check_games();
+        }
+    }
+}
+
+impl super::App {
+    /// History was read: keep the renames EmuWiz ended in the middle of, and
+    /// say so once per start (never while a rename runs here).
+    pub(super) fn interrupted_renames_read(
+        &mut self,
+        found: Vec<super::organise::InterruptedRename>,
+    ) {
+        if let Some(first) = found.first()
+            && !self.interrupted_rename_told
+            && !self.rename_rule.busy()
+            && self.notice.is_none()
+        {
+            self.interrupted_rename_told = true;
+            self.notice = Some(super::Notice {
+                message: format!(
+                    "{} Open Rename Games to undo it, or look at it in History.",
+                    first.line
+                ),
+                done: false,
+                technical: format!("Transaction {}", first.transaction_id),
+            });
+        }
+        self.interrupted_renames = found;
+    }
+
+    /// The card at the top of Rename Games for a rename EmuWiz ended in the
+    /// middle of: what the journal says, Undo, and History.
+    fn interrupted_rename_card(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let Some(first) = self.interrupted_renames.first().cloned() else {
+            return;
+        };
+        if busy {
+            return;
+        }
+        let mut undo = false;
+        let mut history = false;
+        ui.group(|ui| {
+            ui.label(&first.line);
+            ui.horizontal_wrapped(|ui| {
+                undo = ui.button("Undo it").clicked();
+                history = ui.button("Look at it in History").clicked();
+            });
+        });
+        if undo {
+            self.rename_rule.last_transaction = vec![first.transaction_id.clone()];
+            self.interrupted_renames.clear();
+            self.interrupted_rename_undoing = true;
+            self.rename_rule.start_undo();
+        }
+        if history {
+            self.go(super::Route::Section(super::Section::History));
         }
     }
 }

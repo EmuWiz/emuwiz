@@ -1122,7 +1122,8 @@ pub(crate) fn apply_filesystem_organisation_transaction(
     let _live = crate::dat::rename_apply::journal::mark_transaction_live(
         journal_dir,
         &transaction.transaction_id,
-    );
+    )
+    .map_err(crate::dat::rename_apply::ApplyError::Journal)?;
     crate::dat::rename_apply::executor::validate_classifier_version(
         transaction.classifier_version.as_deref(),
     )?;
@@ -1292,11 +1293,44 @@ pub fn rollback_organisation_transaction(
     let _live = crate::dat::rename_apply::journal::mark_transaction_live(
         journal_dir,
         &transaction.transaction_id,
-    );
+    )?;
+    // Judged from the journal as it is now that this Undo holds the lock. The
+    // sealed journal is authoritative and the caller's copy only a cache (as
+    // the journal fence treats it): a differing copy (History's, read before;
+    // a step that failed before its journal write; another Undo that finished
+    // first) is replaced by the journal once its seal is verified. A journal
+    // the seal does not vouch for is refused with the seal's own reason.
+    if let Some(path) =
+        crate::dat::rename_apply::journal::journal_path(journal_dir, &transaction.transaction_id)
+        && let Ok(current) = crate::dat::rename_apply::journal::read_journal(&path)
+        && current != *transaction
+    {
+        let check =
+            crate::dat::rename_apply::seal::verify(journal_dir, &transaction.transaction_id);
+        if !check.trusted() {
+            return Err(check.refusal().unwrap_or_else(|| {
+                crate::dat::rename_apply::rollback::integrity_lost("unverifiable")
+            }));
+        }
+        *transaction = current;
+    }
     // First of all, or every file on a drive that got another number would look
     // changed to the save checks below.
     #[cfg(unix)]
     crate::dat::rename_apply::rollback::put_drive_numbers_on_record(transaction, journal_dir)?;
+    // Anything EmuWiz ended in the middle of is settled from the disk before
+    // the save checks: a save that moved and was played since is then
+    // Applied, and the checks below take the newest save back with its game
+    // (or hold it) like any save played after a rename.
+    if transaction.entries.iter().any(|entry| {
+        matches!(
+            entry.state,
+            crate::dat::rename_apply::model::EntryState::Applying
+                | crate::dat::rename_apply::model::EntryState::RollingBack
+        )
+    }) {
+        crate::dat::rename_apply::reconcile::reconcile_owned(transaction, journal_dir)?;
+    }
     // O8: never while RetroArch may write saves this Undo takes back; a game
     // it has loaded, or with progress made since, stays as it is. Saves made
     // since and saves changed by playing are recorded first, so every later
@@ -1533,11 +1567,16 @@ fn carry_newer_saves_into_journal(
     // A save changed by playing goes back under its identity as it is now,
     // recorded before anything moves.
     for (save, identity, _) in std::mem::take(&mut first_save.refresh) {
-        if let Some(entry) = transaction
-            .entries
-            .iter_mut()
-            .find(|entry| entry.destination_path == save)
-        {
+        if let Some(entry) = transaction.entries.iter_mut().find(|entry| {
+            // Only the entry that moved this save there: a failed entry
+            // with the same destination never takes its identity.
+            entry.destination_path == save
+                && matches!(
+                    entry.state,
+                    crate::dat::rename_apply::model::EntryState::Applied
+                        | crate::dat::rename_apply::model::EntryState::RollbackFailed
+                )
+        }) {
             entry.identity = identity;
         }
     }

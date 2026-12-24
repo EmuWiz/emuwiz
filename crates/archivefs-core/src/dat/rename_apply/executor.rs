@@ -536,7 +536,8 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
     let _live = super::journal::mark_transaction_live(
         &execution.journal_dir,
         &execution.transaction.transaction_id,
-    );
+    )
+    .map_err(ApplyError::Journal)?;
     validate_classifier_version(execution.transaction.classifier_version.as_deref())?;
     if cancelled(execution.cancel) {
         return Err(ApplyError::Cancelled);
@@ -673,6 +674,9 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
     // After Cancel, only disc sets already started are finished (a set is
     // never left split by a cancel); nothing new is started.
     let mut finishing: Option<std::collections::BTreeSet<String>> = None;
+    // And the saves of a game that already moved (a save entry names its
+    // game): a game is never left without its saves by a cancel.
+    let mut owed_saves: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     // Entries before this index were journalled `Applying` together with an
     // earlier one (one write for the window) and are already checked.
     let mut window_end = 0usize;
@@ -689,13 +693,15 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
                 .filter(|entry| entry.state == EntryState::Applied)
                 .filter_map(crate::database::organisation_paths::disc_set_of)
                 .collect();
-            if !started.is_empty() {
+            owed_saves = saves_of_moved_games(transaction, index);
+            if !started.is_empty() || !owed_saves.is_empty() {
                 finishing = Some(started);
             }
         }
         if let Some(started) = &finishing {
             if !crate::database::organisation_paths::disc_set_of(&transaction.entries[index])
                 .is_some_and(|lead| started.contains(&lead))
+                && !owed_saves.contains(&index)
             {
                 continue;
             }
@@ -1408,6 +1414,38 @@ fn restore_failed_rename(
 #[cfg(test)]
 thread_local! {
     static TEST_BEFORE_RENAME: std::cell::Cell<Option<fn(&std::path::Path)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Indexes of the save entries (organisation_paths SAVE_KEY, naming their
+/// game) not yet moved whose game has moved: finished after a cancel. Not
+/// yet moved = from `from` (the entry the loop is at) on, `Planned`, or
+/// `Applying` because an open window marked it ahead (Bulk Rename).
+fn saves_of_moved_games(
+    transaction: &RenameTransaction,
+    from: usize,
+) -> std::collections::BTreeSet<usize> {
+    let moved: std::collections::BTreeSet<&std::path::Path> = transaction
+        .entries
+        .iter()
+        .filter(|entry| entry.state == EntryState::Applied)
+        .map(|entry| entry.source_path.as_path())
+        .collect();
+    transaction
+        .entries
+        .iter()
+        .enumerate()
+        .skip(from)
+        .filter(|(_, entry)| matches!(entry.state, EntryState::Planned | EntryState::Applying))
+        .filter(|(_, entry)| {
+            entry
+                .unknown
+                .get(crate::database::organisation_paths::SAVE_KEY)
+                .and_then(|value| value.get("game"))
+                .and_then(|value| value.as_str())
+                .is_some_and(|game| moved.contains(std::path::Path::new(game)))
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 #[cfg(test)]

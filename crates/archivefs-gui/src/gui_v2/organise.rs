@@ -7,6 +7,7 @@
 
 use archivefs_core::dat::rename_apply::EntryState;
 use archivefs_core::folder_platform_check::Finding;
+pub(super) use archivefs_core::folder_platform_check::organise::RETROARCH_UNSURE;
 use archivefs_core::folder_platform_check::organise::folder_move::{
     self, FolderMoveRecord, FolderPreview,
 };
@@ -71,6 +72,10 @@ pub(super) struct Report {
     pub folders_moved: usize,
     /// Set members (tracks, discs) that moved with their set.
     pub set_members_moved: usize,
+    /// Saves beside games that moved with them (never counted as games).
+    pub saves_moved: usize,
+    /// RetroArch was open during Apply and EmuWiz could not tell which game.
+    pub retroarch_notice: Option<&'static str>,
     /// Interrupted earlier folder moves settled before this run.
     pub recovered: Vec<String>,
 }
@@ -96,6 +101,28 @@ impl Report {
                 self.folders_moved,
                 if self.folders_moved == 1 { "is a" } else { "are" },
                 if self.folders_moved == 1 { "" } else { "s" }
+            ));
+        }
+        if let Some(notice) = self.retroarch_notice {
+            lines.push(notice.to_string());
+        }
+        if self.saves_moved > 0 {
+            lines.push(format!(
+                "{} save{} beside {} moved with {}, keeping {} name{}.",
+                self.saves_moved,
+                if self.saves_moved == 1 { "" } else { "s" },
+                if self.saves_moved == 1 {
+                    "its game"
+                } else {
+                    "their games"
+                },
+                if self.saves_moved == 1 { "it" } else { "them" },
+                if self.saves_moved == 1 {
+                    "its"
+                } else {
+                    "their"
+                },
+                if self.saves_moved == 1 { "" } else { "s" },
             ));
         }
         if self.set_members_moved > 0 {
@@ -569,6 +596,9 @@ impl State {
                     archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
                         .map_err(|e| e.to_string())?;
                 org::hold_reserved_names(&mut plans, &mut folder_previews, &journal)?;
+                // A game whose saves the move would leave behind stays put,
+                // with the reason (PANTHEON-SAVES); Apply asks again.
+                org::hold_for_saves(&mut plans, &database);
                 // Ask the disk once, here: drawing the preview never does.
                 let mut watch = DriveWatch::new();
                 let mut looks = FolderLooks::default();
@@ -1124,6 +1154,114 @@ fn list_stopped_in(journal: &Path, skip: &[String]) -> Vec<StoppedRun> {
     found
 }
 
+/// A rename EmuWiz ended in the middle of (closed, crashed, power cut), with
+/// names still changed: told once after start and offered on Rename Games.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InterruptedRename {
+    pub transaction_id: String,
+    /// The sentence for the person, from what the journal can say.
+    pub line: String,
+}
+
+/// The general sentence when the journal cannot say which games or saves.
+pub(crate) const INTERRUPTED_RENAME_GENERAL: &str =
+    "A rename was interrupted. Undo puts the names back.";
+
+/// Renames (in place, or a step of a bulk rename) EmuWiz ended during, with
+/// names still changed, newest first, from the journals History has just
+/// read (bounded): no journal is read again here. Never one running now, in
+/// this window or another (it holds the lock beside its journal in
+/// `journal`, EmuWiz's own data folder). Call it off the window thread.
+pub(crate) fn interrupted_renames(
+    journal: &Path,
+    read: &[archivefs_core::dat::rename_apply::RenameTransaction],
+) -> Vec<InterruptedRename> {
+    use archivefs_core::dat::rename_apply::journal as j;
+    use archivefs_core::dat::rename_apply::model::TransactionState as T;
+    use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
+    let mut transactions: Vec<&archivefs_core::dat::rename_apply::RenameTransaction> =
+        read.iter().collect();
+    transactions.sort_by_key(|t| std::cmp::Reverse(t.created_at_unix));
+    let group_key = |t: &archivefs_core::dat::rename_apply::RenameTransaction| {
+        rename_group_of(t).map(|group| group.id)
+    };
+    transactions
+        .iter()
+        .filter(|t| {
+            t.state == T::Applying
+                && still_to_undo(t)
+                && t.recovery_resolution.is_none()
+                && archivefs_core::dat::rom_organisation::is_organisation_transaction(t)
+                && (archivefs_core::dat::rom_organisation::game_rename::rename_group_of(t)
+                    .is_some()
+                    || t.entries
+                        .iter()
+                        .all(|e| e.source_path.parent() == e.destination_path.parent()))
+                && !j::is_transaction_live(journal, &t.transaction_id)
+                && !j::running_elsewhere(journal, &t.transaction_id)
+        })
+        .map(|t| {
+            // A bulk rename is batches in one group: say what the whole
+            // group did (Undo puts back the whole group).
+            let key = group_key(t);
+            let batches: Vec<_> = match &key {
+                Some(_) => transactions
+                    .iter()
+                    .copied()
+                    .filter(|o| group_key(o) == key)
+                    .collect(),
+                None => vec![*t],
+            };
+            InterruptedRename {
+                line: interrupted_rename_line(&batches),
+                transaction_id: t.transaction_id.clone(),
+            }
+        })
+        .collect()
+}
+
+/// What the journal can say about an interrupted rename. Counts only what it
+/// records as done; anything still in flight means it cannot say, and the
+/// general sentence is used. Never promises that every save comes back: a
+/// save made since keeps its game where it is (Undo then says so).
+pub(crate) fn interrupted_rename_line(
+    batches: &[&archivefs_core::dat::rename_apply::RenameTransaction],
+) -> String {
+    use archivefs_core::dat::rom_organisation::SAVE_KEY;
+    let entries = || batches.iter().flat_map(|t| t.entries.iter());
+    if entries().any(|e| matches!(e.state, EntryState::Applying | EntryState::RollingBack)) {
+        return INTERRUPTED_RENAME_GENERAL.into();
+    }
+    let renamed: Vec<_> = entries()
+        .filter(|e| is_game_entry(e) && e.state == EntryState::Applied)
+        .collect();
+    let save_of = |e: &archivefs_core::dat::rename_apply::TransactionEntry| {
+        e.unknown
+            .get(SAVE_KEY)
+            .and_then(|value| value.get("game"))
+            .and_then(|value| value.as_str())
+            .map(std::path::PathBuf::from)
+    };
+    let pending = entries()
+        .filter(|e| e.state != EntryState::Applied)
+        .filter_map(save_of)
+        .filter(|game| {
+            renamed
+                .iter()
+                .any(|r| &r.source_path == game || &r.destination_path == game)
+        })
+        .count();
+    match (renamed.len(), pending) {
+        (0, _) => INTERRUPTED_RENAME_GENERAL.into(),
+        (games, 0) => format!(
+            "A rename was interrupted. {games} game(s) were renamed before it stopped. Undo puts the names back."
+        ),
+        (games, saves) => format!(
+            "A rename was interrupted. {games} game(s) were renamed, {saves} of their saves were not yet. Undo puts the names back."
+        ),
+    }
+}
+
 /// One line saying what a stopped organisation is. Pure so it can be tested.
 pub(super) fn stopped_run_line(run: &StoppedRun) -> String {
     format!(
@@ -1458,6 +1596,9 @@ fn apply_plans(
             })
             .collect();
         let applied = org::apply(plan, &approved, &database, &journal, &progress.cancel);
+        if let Some(notice) = org::take_apply_notice() {
+            report.retroarch_notice = Some(notice);
+        }
         progress.done.fetch_add(approved.len(), Ordering::Relaxed);
         let transaction = match applied {
             Ok(outcome) => outcome.transaction,
@@ -1476,6 +1617,14 @@ fn apply_plans(
             .extend(transaction.created_directories.iter().cloned());
         for entry in &transaction.entries {
             if entry.state == EntryState::Applied
+                && entry
+                    .unknown
+                    .contains_key(archivefs_core::dat::rom_organisation::SAVE_KEY)
+            {
+                // A save went along with its game: not a game, and nothing
+                // (playlists, gamelists, RomM) follows it.
+                report.saves_moved += 1;
+            } else if entry.state == EntryState::Applied
                 && entry.unknown.contains_key("organisation_companion_v1")
             {
                 report.set_members_moved += 1;
@@ -1897,6 +2046,208 @@ mod tests {
         archivefs_core::dat::rename_apply::journal::write_journal(journal, t).unwrap();
     }
 
+    /// The finder as History calls it, on the journals of `journal`.
+    fn interrupted_renames_in(journal: &Path) -> Vec<InterruptedRename> {
+        let (read, _) = archivefs_core::dat::rename_apply::journal::list_journals(journal);
+        interrupted_renames(journal, &read)
+    }
+
+    /// A rename in place EmuWiz ended during: one game renamed, its save not
+    /// yet (or, with `in_flight`, a step the journal cannot say ended).
+    fn interrupted_rename_in(
+        id: &str,
+        in_flight: bool,
+    ) -> archivefs_core::dat::rename_apply::RenameTransaction {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        use archivefs_core::dat::rom_organisation::SAVE_KEY;
+        let mut t = organisation_in(id, T::Applying, EntryState::Applied);
+        t.entries[0].destination_path = PathBuf::from("/nonexistent/roms/A (USA).nes");
+        let mut save = t.entries[0].clone();
+        save.source_path = PathBuf::from("/nonexistent/roms/a.srm");
+        save.destination_path = PathBuf::from("/nonexistent/roms/A (USA).srm");
+        save.state = if in_flight {
+            EntryState::Applying
+        } else {
+            EntryState::Planned
+        };
+        save.unknown.clear();
+        save.unknown.insert(
+            SAVE_KEY.into(),
+            serde_json::json!({"game": "/nonexistent/roms/a.nes"}),
+        );
+        t.entries.push(save);
+        t
+    }
+
+    /// Review B4 (2026-12-24): the card's list comes from the journals
+    /// History has just read (bounded), never from a second read of the
+    /// folder: given no journals it lists none, whatever the folder holds.
+    #[test]
+    fn interrupted_renames_read_no_journal_themselves() {
+        let journal = tempfile::tempdir().unwrap();
+        write(
+            journal.path(),
+            &interrupted_rename_in("1766000000040-renamed", false),
+        );
+        assert!(interrupted_renames(journal.path(), &[]).is_empty());
+        assert_eq!(interrupted_renames_in(journal.path()).len(), 1);
+    }
+
+    /// Review B4: the drive of an interrupted rename's games does not
+    /// answer. History still comes back at once (the journal unavailable,
+    /// not damaged) and no card is offered for what could not be read.
+    #[test]
+    fn history_with_a_silent_drive_comes_back_without_offering_its_rename() {
+        use archivefs_core::dat::rename_apply::journal::display_read::DisplayRead;
+        let journal = tempfile::tempdir().unwrap();
+        write(
+            journal.path(),
+            &interrupted_rename_in("1766000000041-renamed", false),
+        );
+        let table = "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /nonexistent/roms rw - nfs4 server:/x rw\n";
+        let gate = || {
+            archivefs_core::bounded_paths::PathGate::with(
+                archivefs_core::repair::duplicate_storage::StorageMap::from_mountinfo(table),
+                std::time::Duration::from_millis(100),
+                std::time::Duration::from_secs(5),
+            )
+        };
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert_eq!(
+            gate().ask(Path::new("/nonexistent/roms/a"), move || held
+                .recv()
+                .is_ok()),
+            None,
+            "the drive does not answer"
+        );
+        let started = std::time::Instant::now();
+        let payload = {
+            let _read = DisplayRead::begin_with(gate());
+            crate::gui_v2::backend::load_repair_history(journal.path(), &[])
+        };
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let crate::gui_v2::backend::Payload::RepairHistory {
+            organisations,
+            evidence,
+            interrupted_renames,
+            ..
+        } = payload
+        else {
+            unreachable!("the history payload")
+        };
+        assert!(organisations.is_empty(), "not read while silent");
+        assert_eq!(evidence.len(), 1, "shown as not available now");
+        assert!(interrupted_renames.is_empty(), "{interrupted_renames:?}");
+        release.send(()).unwrap();
+    }
+
+    /// ORACLE (2026-12-24): after a crash mid-rename EmuWiz says, from the
+    /// journal, what was renamed and that its saves were not yet; never for a
+    /// rename running now (here or in another window), never for an
+    /// organisation (that has its own list), and the general sentence when the
+    /// journal cannot say.
+    #[test]
+    fn a_rename_ended_mid_run_is_told_from_its_journal_unless_it_is_running() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        let journal = tempfile::tempdir().unwrap();
+        write(
+            journal.path(),
+            &interrupted_rename_in("1766000000020-renamed", false),
+        );
+        write(
+            journal.path(),
+            &organisation_in("1766000000021-moved", T::Applying, EntryState::Applied),
+        );
+        let found = interrupted_renames_in(journal.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].transaction_id, "1766000000020-renamed");
+        assert_eq!(
+            found[0].line,
+            "A rename was interrupted. 1 game(s) were renamed, 1 of their saves were not yet. Undo puts the names back."
+        );
+        assert!(
+            !found[0].line.contains("every"),
+            "never promises everything comes back"
+        );
+        assert_eq!(
+            listed_ids(journal.path()),
+            vec!["1766000000021-moved"],
+            "and the reverse"
+        );
+
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(journal.path().join(format!(
+                "1766000000020-renamed{}",
+                archivefs_core::dat::rename_apply::journal::LIVE_LOCK_SUFFIX
+            )))
+            .unwrap();
+        other.try_lock().unwrap();
+        assert!(
+            interrupted_renames_in(journal.path()).is_empty(),
+            "running in another window"
+        );
+        drop(other);
+        let guard = archivefs_core::dat::rename_apply::journal::mark_transaction_live(
+            journal.path(),
+            "1766000000020-renamed",
+        )
+        .unwrap();
+        assert!(
+            interrupted_renames_in(journal.path()).is_empty(),
+            "running here"
+        );
+        drop(guard);
+        assert_eq!(interrupted_renames_in(journal.path()).len(), 1);
+
+        assert_eq!(
+            interrupted_rename_line(&[&interrupted_rename_in("x", true)]),
+            INTERRUPTED_RENAME_GENERAL
+        );
+        // A bulk rename: batch 1 finished (game and save), batch 2 was
+        // interrupted. The sentence counts the whole group; one card.
+        use archivefs_core::dat::rom_organisation::game_rename::RENAME_GROUP_KEY;
+        let group = |t: &mut archivefs_core::dat::rename_apply::RenameTransaction, step: usize| {
+            for e in &mut t.entries {
+                e.unknown.insert(
+                    RENAME_GROUP_KEY.into(),
+                    serde_json::json!({"id": "g1", "step": step, "of": 2, "games": 2}),
+                );
+            }
+        };
+        let bulk = tempfile::tempdir().unwrap();
+        let mut first = interrupted_rename_in("1766000000030-step1", false);
+        first.state = T::Applied;
+        first.entries[1].state = EntryState::Applied;
+        group(&mut first, 1);
+        let mut second = interrupted_rename_in("1766000000031-step2", false);
+        second.created_at_unix = 1;
+        for e in &mut second.entries {
+            e.source_path = e.source_path.with_file_name(format!(
+                "b{}",
+                e.source_path.file_name().unwrap().to_string_lossy()
+            ));
+        }
+        let b_game = second.entries[0].source_path.clone();
+        second.entries[1].unknown.insert(
+            archivefs_core::dat::rom_organisation::SAVE_KEY.into(),
+            serde_json::json!({"game": b_game}),
+        );
+        group(&mut second, 2);
+        write(bulk.path(), &first);
+        write(bulk.path(), &second);
+        let found = interrupted_renames_in(bulk.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].transaction_id, "1766000000031-step2");
+        assert_eq!(
+            found[0].line,
+            "A rename was interrupted. 2 game(s) were renamed, 1 of their saves were not yet. Undo puts the names back."
+        );
+    }
+
     /// B2: EmuWiz closed during a move leaves `Applying`; it is offered, but
     /// not while a run in this process is working on that very transaction.
     #[test]
@@ -1909,7 +2260,8 @@ mod tests {
         let guard = archivefs_core::dat::rename_apply::journal::mark_transaction_live(
             journal.path(),
             "1766000000010-closed",
-        );
+        )
+        .unwrap();
         assert!(listed_ids(journal.path()).is_empty(), "live: not offered");
         drop(guard);
         assert_eq!(listed_ids(journal.path()).len(), 1);
@@ -2196,6 +2548,23 @@ mod tests {
         )
         .unwrap();
         assert!(load_preferences(Some(&path)).auto_organise_confirmed);
+    }
+
+    #[test]
+    fn report_counts_saves_apart_from_games_and_says_retroarch_once() {
+        let report = Report {
+            organised: 1,
+            saves_moved: 2,
+            retroarch_notice: Some(RETROARCH_UNSURE),
+            ..Default::default()
+        };
+        let text = report.lines().join("\n");
+        assert!(text.contains("Organised 1 game into"), "{text}");
+        assert!(
+            text.contains("2 saves beside their games moved with them"),
+            "{text}"
+        );
+        assert_eq!(text.matches("cannot tell which game").count(), 1, "{text}");
     }
 
     #[test]

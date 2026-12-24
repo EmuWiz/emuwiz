@@ -256,6 +256,23 @@ mod storage_review;
 mod surprise_me;
 #[cfg(test)]
 mod tape_tests;
+/// Whether History must be read again because recovery review settled a
+/// journal in EmuWiz's own journal folder since History was read. `anywhere`
+/// is cheap and looked at every frame; the folder's own count only when it
+/// moved. `seen` is (anywhere, this folder) as last read.
+fn history_reload_due(seen: &mut (u64, u64), anywhere: u64, here: impl FnOnce() -> u64) -> bool {
+    if anywhere == seen.0 {
+        return false;
+    }
+    seen.0 = anywhere;
+    let here = here();
+    if here == seen.1 {
+        return false;
+    }
+    seen.1 = here;
+    true
+}
+
 #[cfg(test)]
 mod tests;
 mod text_guide_viewer;
@@ -763,6 +780,15 @@ pub(super) struct App {
     canonical_organisation_generation: u64,
     canonical_organisation_history:
         Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
+    /// Settled-journal counts (any folder, this folder) History was read after (see
+    /// [`archivefs_core::dat::rename_apply::settled_generation`]).
+    history_settled_seen: (u64, u64),
+    /// Renames EmuWiz ended in the middle of, from the last History read.
+    interrupted_renames: Vec<organise::InterruptedRename>,
+    /// The once-per-start notice about them was shown.
+    interrupted_rename_told: bool,
+    /// An Undo started from the interrupted-rename card is running.
+    interrupted_rename_undoing: bool,
     mods: ModsPageState,
     /// Where the person wanted to go while a Cheat Finder game runs: asked
     /// first ("Close the game window?").
@@ -981,6 +1007,10 @@ impl App {
             disc_play: Default::default(),
             canonical_organisation_generation: 0,
             canonical_organisation_history: Vec::new(),
+            history_settled_seen: (0, 0),
+            interrupted_renames: Vec::new(),
+            interrupted_rename_told: false,
+            interrupted_rename_undoing: false,
             mods: ModsPageState::default(),
             finder_leave: None,
             native_workflows: None,
@@ -3635,6 +3665,21 @@ impl App {
         if self.pbp_export.take_history_refresh() {
             self.send(0, Command::LoadRepairHistory);
         }
+        // Recovery review settled an interrupted journal after History read
+        // it (EmuWiz ended mid-run): read History again, or its Undo would be
+        // refused as "no longer matches" until EmuWiz was started twice.
+        if history_reload_due(
+            &mut self.history_settled_seen,
+            archivefs_core::dat::rename_apply::settled_anywhere(),
+            || {
+                archivefs_core::dat::rename_apply::default_rename_transaction_dir()
+                    .map_or(0, |dir| {
+                        archivefs_core::dat::rename_apply::settled_generation(&dir)
+                    })
+            },
+        ) {
+            self.send(0, Command::LoadRepairHistory);
+        }
         if self.discovery_import_history.poll_background() {
             self.load(false);
             if let Some(native) = &mut self.native_workflows {
@@ -4061,7 +4106,9 @@ impl App {
                                     organisations,
                                     mame_reconstructions,
                                     evidence,
+                                    interrupted_renames,
                                 } => {
+                                    self.interrupted_renames_read(interrupted_renames);
                                     self.history_view.built_for = None;
                                     self.repair_history_read = true;
                                     self.history_asked_again = false;
