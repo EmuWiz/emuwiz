@@ -381,9 +381,13 @@ pub(crate) fn held_choice_gated(
             matches!(&candidate.target, LaunchTarget::Standalone { adapter_id, .. } if *adapter_id == "xemu")
                 && candidate.warnings.iter().any(|w| std::ptr::eq(w, warning))
         });
-        if from_xemu
-            && !crate::emulator_setup::chosen_copy::is_choices_unreadable_text(&warning.detail)
-        {
+        // A saved-choices file that cannot be read is not xemu's to fix: its
+        // own line and Play once stay (no "Fix xemu" that cannot repair it).
+        let file_unreadable = warning
+            .detail
+            .starts_with("Saved emulator choices cannot be read")
+            || crate::emulator_setup::chosen_copy::is_choices_unreadable_text(&warning.detail);
+        if from_xemu && !file_unreadable {
             return Some(HeldChoice {
                 line: warning.detail.clone(),
                 fixes: vec![(ReadinessAction::SetUpEmulator, "Fix xemu".to_owned())],

@@ -215,7 +215,7 @@ pub(crate) fn xemu_still_decided_with(
     if let Err(why) = saved {
         return Err(format!(
             "EmuWiz could not read your saved emulator choices ({why}), so it will not guess \
-             which xemu to start. Nothing was started"
+             which xemu to start. Nothing was started."
         ));
     }
     let own = xemu_choice_for(
@@ -245,7 +245,7 @@ pub(crate) fn xemu_still_decided_with(
         }
         _ => Err(
             "Your xemu choice or the xemus installed changed while the game was \
-             being started. Nothing was started; press Play again"
+             being started. Nothing was started; press Play again."
                 .into(),
         ),
     }

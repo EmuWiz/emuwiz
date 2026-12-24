@@ -67,14 +67,14 @@ pub fn xemu_choice_from_saved(
         None => {
             return Err(
                 "EmuWiz has not loaded your saved emulator choices yet, so it cannot \
-                        tell which xemu you chose. Nothing was started; try again in a moment"
+                        tell which xemu you chose. Nothing was started; try again in a moment."
                     .into(),
             );
         }
         Some(Err(why)) => {
             return Err(format!(
                 "EmuWiz could not read your saved emulator choices ({why}), so it will not \
-                 guess which xemu to start. Nothing was started"
+                 guess which xemu to start. Nothing was started."
             ));
         }
         Some(Ok(all)) => all,

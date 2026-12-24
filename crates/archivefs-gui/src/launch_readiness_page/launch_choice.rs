@@ -99,9 +99,16 @@ impl LaunchChoiceState {
     /// so far. A start used the one-time choice made before it: it is used
     /// up by the press itself, even when the start is then refused or fails
     /// (never left behind unseen for the next Play).
-    pub(crate) fn observe_starts(&mut self, starts: u64) {
+    pub(crate) fn observe_starts(&mut self, starts: u64, started_game: Option<&str>) {
         if starts != self.starts_seen {
-            self.once = None;
+            // A start of ANOTHER game (when its request names the game) does
+            // not use up this game's one-time choice.
+            let other_game = started_game
+                .zip(self.once.as_ref())
+                .is_some_and(|(game, once)| once.game_key != game);
+            if !other_game {
+                self.once = None;
+            }
             self.starts_seen = starts;
         }
     }

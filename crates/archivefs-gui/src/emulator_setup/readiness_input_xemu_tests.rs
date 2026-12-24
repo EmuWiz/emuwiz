@@ -237,7 +237,7 @@ impl Fixture {
             &self.disc,
             &roots,
             remembered.as_deref(),
-            &|key| choices.for_game(Some(key)),
+            &|key| choices.try_for_game(key),
         )?;
         let discovery = archivefs_core::patch_manager::discover_xemu_profiles(&decided);
         let profile = discovery
@@ -517,7 +517,7 @@ fn an_iso_and_a_zip_follow_the_same_choice_and_a_games_own_choice_applies_after_
         archivefs_core::launch::xemu_for_unpacked_disc(
             &roots,
             remembered.as_deref(),
-            &|key| choices.for_game(game.map(|_| key)),
+            &|key| Ok(choices.for_game(game.map(|_| key))),
             "4D530002",
         )
     };
@@ -546,7 +546,7 @@ fn an_iso_and_a_zip_follow_the_same_choice_and_a_games_own_choice_applies_after_
     let (profile, program) = archivefs_core::launch::xemu_for_unpacked_disc(
         &roots,
         remembered.as_deref(),
-        &|key| choices.for_game(Some(key)),
+        &|key| choices.try_for_game(key),
         "4D530002",
     )
     .expect("the game's own choice starts");
@@ -569,7 +569,7 @@ fn an_iso_and_a_zip_follow_the_same_choice_and_a_games_own_choice_applies_after_
     let held = archivefs_core::launch::xemu_for_unpacked_disc(
         &roots,
         remembered.as_deref(),
-        &|key| choices.for_game(Some(key)),
+        &|key| choices.try_for_game(key),
         "4D530002",
     );
     assert!(held.is_err(), "held, never another xemu: {held:?}");
@@ -1147,6 +1147,10 @@ fn a_gone_system_choice_gives_true_words_fix_and_a_named_play_once() {
     assert!(!held.fixes.is_empty(), "Fix: {held:?}");
     let (label, _) = held.play_once.clone().expect("Play once");
     assert!(label.contains(&kvm.display().to_string()), "{label}");
+    // The reason belongs to the choice that failed: the Flatpak, not the
+    // installation chosen in Emulator Setup.
+    assert!(held.line.contains("Flatpak"), "{}", held.line);
+    assert!(!held.line.contains("isn't ready"), "{}", held.line);
     let saved = format!("{:?}", fixture.readiness.launch_choices.preferences);
     let (once, _) = crate::gui_v2::launch_readiness_summary::xemu_once_offer(&fixture.plan())
         .expect("the offer");
@@ -1305,4 +1309,64 @@ fn execute_checks_the_stored_choice_directly_before_the_start() {
         panic!("a changed choice must not start");
     };
     assert!(why.contains("Nothing was started"), "{why}");
+}
+
+/// G6: a saved-choices file that cannot be read keeps its own line and no
+/// "Fix xemu" (nothing in Emulator Setup repairs that file).
+#[test]
+fn an_unreadable_choices_file_keeps_its_line_and_no_fix_xemu() {
+    let mut fixture = Fixture::new();
+    set_in_memory_for_test(
+        "xemu",
+        Some(archivefs_core::emulator_install_choice::Choice::Path {
+            path: fixture.home.join("Applications/xemu-kvm"),
+        }),
+    );
+    fixture.readiness.launch_choices.preferences = Err("not valid".into());
+    let (_, held) = the_card(&fixture);
+    let held = held.expect("held");
+    assert!(held.fixes.is_empty(), "{held:?}");
+    assert!(held.unfixable.is_some(), "{held:?}");
+    assert!(held.line.contains("cannot be read"), "{}", held.line);
+}
+
+/// G2: unreadable choices stop a ZIP's start, and a one-time choice made for
+/// ANOTHER game does not stand in for them.
+#[test]
+fn a_one_time_choice_of_another_game_does_not_stand_in_for_unreadable_choices() {
+    use crate::launch_readiness_page::disc_zip::XemuZipChoices;
+    let choices = XemuZipChoices {
+        once: Some(archivefs_core::launch::launch_choice::LaunchOnceChoice {
+            platform_id: "Xbox".into(),
+            game_key: "this".into(),
+            option_id: "standalone/xemu/xemu:/c".into(),
+        }),
+        preferences: Err("bad".into()),
+    };
+    assert_eq!(choices.try_for_game("this"), Ok(Some("xemu:/c".into())));
+    let why = choices.try_for_game("another").expect_err("nothing starts");
+    assert!(why.ends_with("Nothing was started."), "{why}");
+}
+
+/// G3 and G4: a start of another game does not use up this game's one-time
+/// choice; a refusal says the choice is over.
+#[test]
+fn another_games_start_keeps_the_choice_and_a_refusal_says_it_is_over() {
+    let mut state = crate::launch_readiness_page::launch_choice::LaunchChoiceState::default();
+    let once = archivefs_core::launch::launch_choice::LaunchOnceChoice {
+        platform_id: "Xbox".into(),
+        game_key: "this".into(),
+        option_id: "standalone/xemu/xemu:/c".into(),
+    };
+    state.once = Some(once);
+    state.observe_starts(1, Some("another"));
+    assert!(state.once.is_some(), "another game's start");
+    state.observe_starts(2, Some("this"));
+    assert!(state.once.is_none(), "this game's start");
+    let said = crate::launch_readiness_page::said_once_is_over("It did not start".into(), true);
+    assert!(said.contains("one-time choice you made is over"), "{said}");
+    assert_eq!(
+        crate::launch_readiness_page::said_once_is_over("Plain.".into(), false),
+        "Plain."
+    );
 }

@@ -1065,38 +1065,58 @@ pub fn decide_xemu_from(facts: &XemuFacts) -> XemuDecision {
         // and xemu-kvm in one folder): the program chosen in Emulator Setup
         // is the one that starts; with none chosen the programs' own
         // settings folders decide, else nothing is guessed.
-        let by_chosen_program = facts.chosen_program.as_ref().and_then(|chosen| {
-            let mut same = fits
-                .iter()
-                .filter(|one| crate::emulator_install_choice::same_program(chosen, &one.program));
-            match (same.next(), same.next()) {
-                (Some(one), None) => Some(one.clone()),
-                _ => None,
-            }
-        });
         // A program chosen in Emulator Setup (saved or the older setting) is
-        // the only program that starts on native settings: when it is gone,
-        // no other program takes its place on the same folder; its own
-        // problem is said. A choice that names the Flatpak is independent.
-        if by_chosen_program.is_none() && facts.chosen_program.is_some() && !facts.chosen_flatpak {
-            fits.retain(|one| is_flatpak_launcher(&one.program));
-            if fits.is_empty() {
-                return cannot(chosen_problem_words(facts.chosen_problem.as_ref()));
+        // the only program that starts on SHARED native settings (xemu's data
+        // folder): its own fits are used; when it is gone, no other program
+        // takes its place on that folder and its own problem is said. A
+        // folder of another program's own (a portable xemu) and the Flatpak
+        // are as independent of it as the game's own choice is meant to be.
+        // The same program found by a link and by its real path is one
+        // program, not two.
+        let mut unique: Vec<XemuSetupFact> = Vec::new();
+        for one in fits.drain(..) {
+            if !unique.iter().any(|seen| {
+                seen.profile_id == one.profile_id
+                    && crate::emulator_install_choice::same_program(&seen.program, &one.program)
+            }) {
+                unique.push(one);
+            }
+        }
+        fits = unique;
+        if let Some(chosen) = facts.chosen_program.as_ref()
+            && !facts.chosen_flatpak
+        {
+            let of_chosen: Vec<XemuSetupFact> = fits
+                .iter()
+                .filter(|one| crate::emulator_install_choice::same_program(chosen, &one.program))
+                .cloned()
+                .collect();
+            if !of_chosen.is_empty() {
+                fits = of_chosen;
+            } else {
+                let had_shared = fits.iter().any(|one| one.in_data_home);
+                fits.retain(|one| is_flatpak_launcher(&one.program) || !one.in_data_home);
+                if fits.is_empty() && had_shared {
+                    return cannot(chosen_problem_words(facts.chosen_problem.as_ref()));
+                }
             }
         }
         let one_program = fits
             .windows(2)
             .all(|pair| pair[0].program == pair[1].program);
-        return match (by_chosen_program, fits.as_slice()) {
-            (Some(one), _) => start(&one),
-            (None, []) => cannot("the xemu you chose for this game can't be started".into()),
-            (None, [one]) => start(one),
-            (None, _) if one_program => match pick_setup(&fits) {
+        return match fits.as_slice() {
+            [] if id.contains("app.xemu.xemu") => cannot(
+                "the Flatpak xemu you chose for this game or for Xbox isn't installed any more"
+                    .into(),
+            ),
+            [] => cannot("the xemu you chose for this game can't be started".into()),
+            [one] => start(one),
+            _ if one_program => match pick_setup(&fits) {
                 Ok(Some(one)) => start(one),
                 Ok(None) => cannot("the xemu you chose for this game can't be started".into()),
                 Err(reason) => cannot(reason),
             },
-            (None, _) => cannot(
+            _ => cannot(
                 "more than one xemu program uses the settings you chose for this game; choose \
                  which program in Emulator Setup"
                     .into(),
@@ -1577,6 +1597,71 @@ mod decision_table_tests {
             folder: format!("/home/p/.local/share/xemu/{id}").into(),
             in_data_home: true,
         }
+    }
+
+    /// A game's choice and the program chosen in Emulator Setup: the chosen
+    /// program decides only on SHARED native settings.
+    #[test]
+    fn the_chosen_program_decides_only_on_shared_native_settings() {
+        use crate::emulator_install_choice::ChosenCopyProblem;
+        let kvm_path = std::path::PathBuf::from("/home/p/Applications/xemu-kvm");
+        let shared_kvm = setup("native", "/home/p/Applications/xemu-kvm");
+        let shared_xemu = setup("native", "/usr/bin/xemu");
+        // (1) The chosen program found twice (a link and its real path): it
+        // still starts; nothing is refused.
+        let twice = XemuFacts {
+            game_choice: Some("native".into()),
+            saved_choice: true,
+            chosen_program: Some(kvm_path.clone()),
+            chosen_setups: vec![shared_kvm.clone()],
+            setups: vec![shared_kvm.clone(), shared_kvm.clone(), shared_xemu.clone()],
+            ..XemuFacts::default()
+        };
+        assert_eq!(
+            decide_xemu_from(&twice),
+            XemuDecision::Start {
+                profile_id: "native".into(),
+                program: kvm_path.clone()
+            }
+        );
+        // (2) A portable xemu's own settings folder beside it: the game's own
+        // choice stands above Emulator Setup, whatever is chosen there.
+        let portable = XemuSetupFact {
+            profile_id: "portable".into(),
+            program: "/mnt/usb/xemu".into(),
+            folder: "/mnt/usb/xemu-data".into(),
+            in_data_home: false,
+        };
+        let own = XemuFacts {
+            game_choice: Some("portable".into()),
+            saved_choice: true,
+            chosen_program: Some(kvm_path.clone()),
+            chosen_setups: vec![shared_kvm.clone()],
+            setups: vec![shared_kvm.clone(), portable.clone()],
+            ..XemuFacts::default()
+        };
+        assert_eq!(
+            decide_xemu_from(&own),
+            XemuDecision::Start {
+                profile_id: "portable".into(),
+                program: "/mnt/usb/xemu".into()
+            }
+        );
+        // (3) Shared native settings, the chosen program gone: no other
+        // program takes its place; its own problem is said.
+        let gone = XemuFacts {
+            game_choice: Some("native".into()),
+            saved_choice: true,
+            chosen_program: Some(kvm_path),
+            chosen_problem: Some(ChosenCopyProblem::Gone),
+            chosen_setups: Vec::new(),
+            setups: vec![shared_xemu],
+            ..XemuFacts::default()
+        };
+        let XemuDecision::CannotStart { reason, .. } = decide_xemu_from(&gone) else {
+            panic!("the chosen program is gone");
+        };
+        assert!(reason.contains("you chose"), "{reason}");
     }
 
     /// Order rules over facts alone (no disk): a chosen copy whose drive does
@@ -2189,10 +2274,12 @@ pub fn xemu_choice_with(
 pub fn xemu_for_unpacked_disc(
     roots: &XemuProfileDiscoveryRoots,
     remembered: Option<&str>,
-    choice_for: &dyn Fn(&str) -> Option<String>,
+    choice_for: &dyn Fn(&str) -> Result<Option<String>, String>,
     game_key: &str,
 ) -> Result<(String, PathBuf), String> {
-    let choice = choice_for(game_key);
+    // Choices that cannot be read are an error, never "no choice": nothing
+    // starts and the xemu found is not taken as the only one.
+    let choice = choice_for(game_key)?;
     xemu_for_disc_with(
         roots,
         XemuDecisionInputs {
@@ -2209,7 +2296,7 @@ pub fn launch_xemu_from_zip(
     staged: crate::zip_cartridge_stage::StagedCartridge,
     roots: &XemuProfileDiscoveryRoots,
     remembered: Option<&str>,
-    choice_for: &dyn Fn(&str) -> Option<String>,
+    choice_for: &dyn Fn(&str) -> Result<Option<String>, String>,
 ) -> Result<LaunchedXemuProcess, String> {
     let (request, decided) = xemu_zip_request(staged.path(), roots, remembered, choice_for)?;
     let mut process =
@@ -2225,7 +2312,7 @@ pub fn xemu_zip_request(
     path: &std::path::Path,
     roots: &XemuProfileDiscoveryRoots,
     remembered: Option<&str>,
-    choice_for: &dyn Fn(&str) -> Option<String>,
+    choice_for: &dyn Fn(&str) -> Result<Option<String>, String>,
 ) -> Result<(XemuLaunchRequest, XemuProfileDiscoveryRoots), String> {
     let path = path.to_path_buf();
     let report = crate::launch::linked_content::inspect_row_identity(

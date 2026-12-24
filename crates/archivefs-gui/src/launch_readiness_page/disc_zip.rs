@@ -63,7 +63,7 @@ impl XemuZipChoices {
         if let (Err(why), None) = (&fresh, &self.once) {
             return Err(format!(
                 "EmuWiz could not read your saved emulator choices ({why}), so it will not \
-                 guess which xemu to start. Nothing was started"
+                 guess which xemu to start. Nothing was started."
             ));
         }
         Ok(Self {
@@ -76,6 +76,28 @@ impl XemuZipChoices {
     /// holds before it is unpacked, as an .iso does.
     pub(crate) fn unreadable(&self) -> Option<&str> {
         self.preferences.as_ref().err().map(String::as_str)
+    }
+
+    /// [`Self::for_game`] for the disc that was unpacked, where saved choices
+    /// that cannot be read are an error (a one-time choice for another game
+    /// does not stand in for them), never "nothing chosen".
+    pub(crate) fn try_for_game(&self, game_key: &str) -> Result<Option<String>, String> {
+        let chosen = archivefs_core::launch::launch_choice::effective_choice(
+            archivefs_core::launch::XEMU_SUPPORTED_PLATFORM_ID,
+            Some(game_key),
+            archivefs_core::launch::launch_choice::LaunchChoiceInputs {
+                once: self.once.as_ref(),
+                preferences: self.preferences.as_deref().map_err(String::as_str),
+            },
+        )
+        .map_err(|why| {
+            format!(
+                "EmuWiz could not read your saved emulator choices ({why}), so it will not \
+                 guess which xemu to start. Nothing was started."
+            )
+        })?;
+        Ok(chosen
+            .and_then(|(_, option)| option.strip_prefix("standalone/xemu/").map(str::to_owned)))
     }
 
     /// The xemu setup chosen for `game_key` (or for the whole system when
@@ -100,7 +122,7 @@ impl DiscZipRoots {
                 if let Some(why) = choice.unreadable() {
                     return Err(format!(
                         "EmuWiz could not read your saved emulator choices ({why}), so it will \
-                         not guess which xemu to start. Nothing was unpacked or started"
+                         not guess which xemu to start. Nothing was unpacked or started."
                     ));
                 }
                 archivefs_core::launch::xemu_for_disc_with(
@@ -177,7 +199,7 @@ impl DiscZipRequest {
                     staged,
                     &roots,
                     remembered.as_deref(),
-                    &|game_key| choice.for_game(Some(game_key)),
+                    &|game_key| choice.try_for_game(game_key),
                 )
                 .map(StandaloneProcess::Xemu)
             }

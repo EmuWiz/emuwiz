@@ -2073,6 +2073,19 @@ enum StandaloneLaunchStage {
     Failed(String),
 }
 
+/// A refused start's reason, with the one-time choice said to be over when
+/// the start used one up.
+pub(crate) fn said_once_is_over(reason: String, once_over: bool) -> String {
+    if once_over {
+        format!(
+            "{}. The one-time choice you made is over; press Play to use your saved choice.",
+            reason.trim_end().trim_end_matches('.')
+        )
+    } else {
+        reason
+    }
+}
+
 /// The longest a start waits for the held-answer check (it reads the set, its
 /// parent and BIOS sets and the program, which may be on a drive that hangs).
 const HELD_ANSWER_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -2112,6 +2125,10 @@ pub(crate) struct StandaloneLaunchState {
     tracked: Option<(PathBuf, String, StandaloneLaunchStage)>,
     /// How many starts have been pressed (a refused or failed one counts).
     starts: u64,
+    /// The game the last start was for, when its request says (xemu).
+    last_start_game: Option<String>,
+    /// The game the one-time choice in force belongs to (set each frame).
+    once_game: Option<String>,
     disc_progress: Option<std::sync::Arc<disc_zip::DiscProgress>>,
     /// The user's optional melonDS cheat choice for the game on screen.
     melonds_cheats: Option<melonds_cheats::Choice>,
@@ -2562,8 +2579,30 @@ impl StandaloneLaunchState {
         self.starts
     }
 
+    /// The game the one-time choice in force belongs to; set each frame so a
+    /// refused start can say the choice is over.
+    pub(crate) fn set_once_game(&mut self, game: Option<String>) {
+        self.once_game = game;
+    }
+
+    /// The game the last start was for, when its request names it.
+    pub(crate) fn last_start_game(&self) -> Option<&str> {
+        self.last_start_game.as_deref()
+    }
+
     pub(crate) fn start(&mut self, request: StandaloneLaunchRequest) {
         self.starts += 1;
+        self.last_start_game = match &request {
+            StandaloneLaunchRequest::Xemu(xemu, ..) => Some(xemu.expected_game_key.clone()),
+            _ => None,
+        };
+        // A one-time choice for this game is used up by this start, however
+        // it ends: a refusal says so.
+        let once_over = self.once_game.as_ref().is_some_and(|game| {
+            self.last_start_game
+                .as_ref()
+                .is_none_or(|start| start == game)
+        });
         self.vice_trainers.cancel_approval();
         let (path, adapter) = request.key();
         let promise = media_checks::promise(&path);
@@ -2588,7 +2627,7 @@ impl StandaloneLaunchState {
                     .and_then(|()| {
                         melonds_cheats::launch(&melonds, &roots, &choice, &runtime_roots)
                     });
-                let _ = sender.send(result);
+                let _ = sender.send(result.map_err(|reason| said_once_is_over(reason, once_over)));
             });
             self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
             return;
@@ -2618,7 +2657,7 @@ impl StandaloneLaunchState {
                     _ => Ok(()),
                 })
                 .and_then(|()| request.execute());
-            let _ = sender.send(result);
+            let _ = sender.send(result.map_err(|reason| said_once_is_over(reason, once_over)));
         });
         self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
     }
