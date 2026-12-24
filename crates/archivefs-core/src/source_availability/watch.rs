@@ -298,7 +298,7 @@ impl StorageWatch {
             facts_refresh: FACTS_REFRESH,
             job_overdue: JOB_OVERDUE,
             waited: Mutex::new((Instant::now(), Duration::ZERO)),
-            own_stat: Arc::new(|path, follow| SourceProber::stat_here(path, follow)),
+            own_stat: Arc::new(SourceProber::stat_here),
         }))
     }
 

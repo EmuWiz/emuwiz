@@ -588,7 +588,7 @@ fn a_second_disk_that_answers_at_once_never_shows_checking() {
     let file = dir.path().join("game.bin");
     fs::write(&file, b"fine").unwrap();
     let watch = second_disk_watch(dir.path(), Duration::from_secs(5))
-        .with_second_disk_stat(|path, follow| SourceProber::stat_here(path, follow));
+        .with_second_disk_stat(SourceProber::stat_here);
     let first = watch.stat(&file, true);
     assert!(
         matches!(first, Held::Known(Bounded::Answered(_))),
