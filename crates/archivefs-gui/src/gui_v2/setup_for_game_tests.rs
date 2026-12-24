@@ -1,4 +1,7 @@
-use super::{Action, How, SetupGame, emulator_panel, firmware_key, firmware_panel, rows};
+use super::{
+    Action, How, SetupGame, emulator_panel, firmware_key, firmware_panel, how_text,
+    launch_check_answer, rows,
+};
 use crate::gui_v2::tests::lifecycle_fixture;
 use archivefs_core::emulator_candidates::RetroArchCores;
 use archivefs_core::emulator_lifecycle::LifecycleState::InstalledCurrent;
@@ -181,4 +184,14 @@ fn a_core_only_in_the_other_retroarch_is_named_instead_of_sent_to_download() {
             name: "the Flatpak RetroArch"
         }
     );
+}
+
+#[test]
+fn a_row_the_launch_check_cannot_start_is_never_called_installed() {
+    let text = how_text(&How::FoundNotStartable);
+    assert!(!text.starts_with("Installed"), "{text}");
+    assert!(text.contains("can't start it for this game"), "{text}");
+    // A system with no launch check of its own is never held back by it.
+    let context = egui::Context::default();
+    assert_eq!(launch_check_answer(&context, "PS2"), Some(true));
 }

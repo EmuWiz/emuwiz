@@ -267,7 +267,7 @@ fn tile_positions(scene: &mut Scene, width: f32) -> (Vec<(String, egui::Pos2)>, 
     }
     let all = found
         .iter()
-        .map(|(text, _)| text.as_str())
+        .map(|(text, _)| text.replace('\u{a0}', " "))
         .collect::<Vec<_>>()
         .join("\n");
     (found, all)
