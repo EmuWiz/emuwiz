@@ -306,7 +306,7 @@ impl std::fmt::Display for SaveRestoreRefusal {
             Self::DamagedRestoreRecord(path) => {
                 return write!(
                     f,
-                    "the restore record {} is damaged and may belong to this save, so EmuWiz cannot tell whether a later restore of this save stands. EmuWiz never removes it; it can be set aside from the game's Saves page (History > Save restores can put it back)",
+                    "the restore record {} is damaged and may belong to this save, so EmuWiz cannot tell whether a later restore of this save stands. EmuWiz never removes or changes it. A game's Saves page offers to set such a record aside; elsewhere, moving it out of that folder lets this Undo be judged without it",
                     path.display()
                 );
             }
@@ -1433,9 +1433,10 @@ pub fn list_single_file_restore_receipts(
 /// Stale Undo (owner 2026-12-24): read afresh from the receipts beside this
 /// one, a later restore of the same save that has not been undone means this
 /// restore is no longer the last one, so its Undo would skip that one.
-/// "Later" is the restore that published over this one: it started from the
-/// bytes this one wrote, at or after its time. Fails closed when the records
-/// cannot be read.
+/// "Later" is a restore applied strictly later, not undone, whose written
+/// bytes are the ones in the save now (`current`). A damaged record that may
+/// be this save's refuses (owner 2026-12-24); another save's is skipped by
+/// its name. Fails closed when the records cannot be read.
 fn refuse_unless_last_restore(
     receipt: &SaveRestoreReceipt,
     current: &str,

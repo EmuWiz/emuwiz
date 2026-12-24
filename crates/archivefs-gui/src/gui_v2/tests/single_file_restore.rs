@@ -707,6 +707,7 @@ fn nw2_b03_restore_or_undo_opened_during_the_write_is_recorded_as_needing_attent
                 receipt: receipt.clone(),
                 target: target.clone(),
                 result: Ok(true),
+                damaged: None,
             }
         } else {
             Outcome::Applied {

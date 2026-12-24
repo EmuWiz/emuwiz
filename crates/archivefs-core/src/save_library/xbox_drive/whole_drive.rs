@@ -814,14 +814,26 @@ pub fn drive_restores(
             .as_deref()
             == Some(sha256)
     };
-    list_swaps(receipt_root, backup_root)
+    let undone = crate::save_snapshots::single_file_restore_undone;
+    let mut restores: Vec<SaveRestoreReceipt> = list_swaps(receipt_root, backup_root)
         .into_iter()
         .filter(|receipt| receipt.target_binding.target_path == drive)
-        .filter(|receipt| {
-            !crate::save_snapshots::single_file_restore_undone(receipt)
-                || drive_holds(&receipt.post_restore_actual_sha256)
+        .filter(|receipt| !undone(receipt) || drive_holds(&receipt.post_restore_actual_sha256))
+        .collect();
+    // Review B1 (2026-12-24): a finished restore listed first (kept because
+    // the drive holds its bytes again) must not hide the newest unfinished
+    // one that wrote the bytes on the drive now, or restores of A, B, A
+    // undone in turn swap A and B for ever. Only such a one goes in front
+    // (the drive is already hashed); the finished one stays as fallback.
+    if restores.first().is_some_and(undone)
+        && let Some(index) = restores.iter().position(|receipt| {
+            !undone(receipt) && drive_holds(&receipt.post_restore_actual_sha256)
         })
-        .collect()
+    {
+        let newest = restores.remove(index);
+        restores.insert(0, newest);
+    }
+    restores
 }
 
 /// The whole-drive backups of `drive` under `snapshot_root`, newest first.
