@@ -754,6 +754,9 @@ pub struct LaunchedDuckStationProcess {
     /// A linked multi-file game's staged layout, held while the emulator
     /// runs and retired when its exit is seen.
     linked_layout: crate::launch::linked_content::StagedForLaunch,
+    /// A disc unpacked from a ZIP for this play: held while DuckStation runs
+    /// and removed when its exit is seen (or this value is dropped).
+    staged: Option<crate::zip_cartridge_stage::StagedCartridge>,
 }
 
 impl LaunchedDuckStationProcess {
@@ -763,6 +766,7 @@ impl LaunchedDuckStationProcess {
     pub fn poll(&mut self) -> Option<&ProcessExitReport> {
         if self.watched.poll().is_some() {
             self.linked_layout.retire_in_background();
+            self.staged = None;
         }
         self.watched.poll()
     }
@@ -799,6 +803,63 @@ pub fn spawn_duckstation(
         command_facts: facts,
         watched,
         linked_layout,
+        staged: None,
+    })
+}
+
+/// Starts DuckStation on a disc (CUE sheet and tracks) unpacked from a ZIP, see
+/// [`crate::zip_disc_set`]. The sheet goes through exactly the checks of a
+/// loose `.cue`: identity and PS1 serial are read from the unpacked files here
+/// (a ZIP cannot give them), the sheet's companions are fingerprinted as the
+/// reviewed receipt, and the profile is the one the caller's resolver chose.
+/// The copy is held by the returned process and removed when it exits.
+pub fn launch_duckstation_from_zip(
+    staged: crate::zip_cartridge_stage::StagedCartridge,
+    profile: &crate::patch_manager::DuckStationProfile,
+    roots: &DuckStationProfileDiscoveryRoots,
+    firmware_evidence: &[FirmwareIdentityRecord],
+) -> Result<LaunchedDuckStationProcess, String> {
+    let request = duckstation_zip_request(staged.path(), profile, roots)?;
+    let mut process = preflight_and_launch_duckstation(&request, roots, firmware_evidence)
+        .map_err(|error| format!("{error:?}"))?;
+    process.staged = Some(staged);
+    Ok(process)
+}
+
+/// The launch request for the disc unpacked from a ZIP. Starts nothing.
+pub fn duckstation_zip_request(
+    cue: &Path,
+    profile: &crate::patch_manager::DuckStationProfile,
+    roots: &DuckStationProfileDiscoveryRoots,
+) -> Result<DuckStationLaunchRequest, String> {
+    let report = crate::launch::linked_content::inspect_row_identity(
+        cue,
+        Some(DUCKSTATION_SUPPORTED_PLATFORM_ID),
+    );
+    let (status, facts) = canonical_identity_from_game_report(&report);
+    let CanonicalIdentityStatus::Resolved(identity) = status else {
+        return Err("the disc in this ZIP could not be identified as a PlayStation game".into());
+    };
+    let serial = facts
+        .iter()
+        .find_map(|fact| match fact {
+            VerifiedIdentityFact::Ps1Serial(value) => Some(value.clone()),
+            _ => None,
+        })
+        .ok_or("the disc in this ZIP has no readable PlayStation serial")?;
+    let binding = crate::patch_manager::resolve_duckstation_native_launch_binding(profile, roots)
+        .map_err(|error| format!("{error:?}"))?;
+    let members = capture_duckstation_cue_release(cue).map_err(|error| error.detail)?;
+    Ok(DuckStationLaunchRequest {
+        expected_cue_members: Some(members),
+        selected_content_path: cue.to_path_buf(),
+        expected_platform_id: identity.platform_id.clone(),
+        expected_game_key: identity.game_key.clone(),
+        expected_ps1_serial: serial,
+        profile_id: profile.profile_id.clone(),
+        expected_executable: binding.executable,
+        expected_user_directory_mode: binding.user_directory_mode,
+        expected_installation: binding.installation,
     })
 }
 

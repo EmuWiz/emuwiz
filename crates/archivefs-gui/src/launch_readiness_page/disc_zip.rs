@@ -1,4 +1,5 @@
-//! Play an Xbox or Xbox 360 disc that is inside a ZIP. The disc is mounted or
+//! Play an Xbox or Xbox 360 disc, or a PlayStation disc kept as a CUE sheet and its
+//! tracks, that is inside a ZIP. The disc is mounted or
 //! unpacked on the launch's own worker thread, with progress and a Cancel.
 
 use std::path::PathBuf;
@@ -28,6 +29,18 @@ pub(crate) enum DiscZipRoots {
         Box<XemuZipChoices>,
     ),
     Xbox360(XeniaProfileDiscoveryRoots),
+    /// A PlayStation disc (CUE sheet and tracks): the DuckStation the shared
+    /// resolver authorised, chosen when Play was pressed.
+    Ps1(Box<Ps1ZipSetup>),
+}
+
+/// What starts DuckStation on a disc unpacked from a ZIP.
+#[derive(Clone, Debug)]
+pub(crate) struct Ps1ZipSetup {
+    pub(crate) roots: archivefs_core::patch_manager::DuckStationProfileDiscoveryRoots,
+    pub(crate) profile: archivefs_core::patch_manager::DuckStationProfile,
+    pub(crate) firmware_evidence:
+        Vec<archivefs_core::dat::firmware_evidence::FirmwareIdentityRecord>,
 }
 
 /// The saved xemu choices as they were when Play was pressed. A ZIP's game is
@@ -135,6 +148,8 @@ impl DiscZipRoots {
                 .map(drop)
             }
             DiscZipRoots::Xbox360(roots) => archivefs_core::launch::xenia_for_disc(roots).map(drop),
+            // The profile was resolved when Play was pressed; the start checks it again.
+            DiscZipRoots::Ps1(_) => Ok(()),
         }
     }
 }
@@ -159,6 +174,7 @@ impl DiscZipRequest {
         match self.roots {
             DiscZipRoots::Xbox(..) => "xemu",
             DiscZipRoots::Xbox360(_) => "xenia",
+            DiscZipRoots::Ps1(_) => "duckstation",
         }
     }
 
@@ -168,9 +184,13 @@ impl DiscZipRequest {
 
     pub(super) fn execute(self) -> Result<StandaloneProcess, String> {
         self.roots.hold_before_unpacking()?;
+        if let DiscZipRoots::Ps1(setup) = &self.roots {
+            return self.execute_ps1(setup);
+        }
         let platform = match self.roots {
             DiscZipRoots::Xbox(..) => "Xbox",
             DiscZipRoots::Xbox360(_) => "Xbox360",
+            DiscZipRoots::Ps1(_) => unreachable!("a PlayStation disc is started by execute_ps1"),
         };
         let folder = disc_zip_stage::disc_play_folder()?;
         let settings = archivefs_core::disc_keep::DiscPlaySettings::load();
@@ -211,7 +231,40 @@ impl DiscZipRequest {
                 archivefs_core::launch::launch_xenia_from_zip(staged, &roots)
                     .map(StandaloneProcess::Xenia)
             }
+            DiscZipRoots::Ps1(_) => unreachable!("a PlayStation disc is started by execute_ps1"),
         }
+    }
+
+    /// A PlayStation disc: the CUE sheet and every track it names are checked
+    /// in the ZIP first (a missing or differently capitalised name is refused
+    /// by name, nothing is unpacked), then only the disc is unpacked and
+    /// DuckStation is started on it through its ordinary launch checks.
+    fn execute_ps1(&self, setup: &Ps1ZipSetup) -> Result<StandaloneProcess, String> {
+        let set = archivefs_core::zip_disc_set::disc_set_in_zip(&self.zip)?;
+        let folder = disc_zip_stage::disc_play_folder()?;
+        let progress = &self.progress;
+        progress.total.store(set.copy_bytes(), Ordering::Relaxed);
+        let staged = archivefs_core::zip_disc_set::stage_set_for_play(
+            &self.zip,
+            &set,
+            &folder,
+            &progress.cancel,
+            &mut |done, total| {
+                progress.total.store(total, Ordering::Relaxed);
+                progress.done.store(done, Ordering::Relaxed);
+            },
+        )?;
+        // Cancel pressed as the disc became ready: start nothing.
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        archivefs_core::launch::launch_duckstation_from_zip(
+            staged,
+            &setup.profile,
+            &setup.roots,
+            &setup.firmware_evidence,
+        )
+        .map(StandaloneProcess::DuckStation)
     }
 }
 

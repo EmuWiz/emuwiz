@@ -394,7 +394,8 @@ pub use duckstation_command::{
 pub use duckstation_execution::{
     DuckStationLaunchCommandFacts, DuckStationLaunchExecutionError, DuckStationLaunchExitReport,
     DuckStationLaunchPreflightError, DuckStationLaunchPreflightErrorKind, DuckStationLaunchRequest,
-    DuckStationLaunchSpawnError, LaunchedDuckStationProcess, preflight_and_launch_duckstation,
+    DuckStationLaunchSpawnError, LaunchedDuckStationProcess, duckstation_zip_request,
+    launch_duckstation_from_zip, preflight_and_launch_duckstation,
     preflight_and_launch_duckstation_with_playlist, preflight_duckstation_launch,
     preflight_duckstation_launch_with_playlist, spawn_duckstation,
 };

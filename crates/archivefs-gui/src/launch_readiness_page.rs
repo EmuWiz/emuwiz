@@ -2964,6 +2964,7 @@ impl StandaloneLaunchRequest {
             Self::Xenia(_, _) => "Xenia",
             Self::DiscZip(request) => match request.adapter() {
                 "xemu" => "xemu",
+                "duckstation" => "DuckStation",
                 _ => "Xenia",
             },
             Self::FsUaeAdf(_) | Self::FsUaeIpfZip(_) => "FS-UAE",

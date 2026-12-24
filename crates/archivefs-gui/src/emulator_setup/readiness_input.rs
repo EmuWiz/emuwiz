@@ -65,8 +65,53 @@ pub(crate) struct ReadinessSources<'a> {
     pub(crate) firmware_use: super::firmware_answers::FirmwareUse,
 }
 
+/// The DuckStation a zipped PlayStation disc is started with: the one the
+/// shared resolver authorises (the same answer Play and every page use), and
+/// only when exactly one of its profiles can be started. Never a guess between
+/// two; `None` then, and the Launch page says what to choose.
+fn ps1_zip_setup(
+    readiness: &crate::emulator_readiness_state::EmulatorReadinessState,
+) -> Option<launch_readiness_page::disc_zip::Ps1ZipSetup> {
+    let managed = managed_appimage_explicit_executables(
+        &discover_managed_appimage_installations(),
+        "DuckStation",
+    );
+    let inputs = DuckStationResolutionInputs::from_environment(
+        &readiness.emulator_setup_overrides,
+        &managed,
+    )
+    .ok()?;
+    let selection = select_for_launch(&inputs);
+    if matches!(
+        selection.authority,
+        DuckStationLaunchAuthority::Refused { .. }
+    ) {
+        return None;
+    }
+    let mut startable = selection.discovery.profiles.iter().filter(|profile| {
+        archivefs_core::patch_manager::resolve_duckstation_native_launch_binding(
+            profile,
+            &selection.roots,
+        )
+        .is_ok()
+    });
+    let profile = startable.next()?.clone();
+    if startable.next().is_some() {
+        return None;
+    }
+    let firmware_evidence = match &readiness.pcsx2_firmware_evidence {
+        Pcsx2FirmwareEvidenceState::Ready(evidence) => evidence.clone(),
+        _ => Vec::new(),
+    };
+    Some(launch_readiness_page::disc_zip::Ps1ZipSetup {
+        roots: selection.roots,
+        profile,
+        firmware_evidence,
+    })
+}
+
 /// Where to look for the emulator that plays a zipped disc, for `system`
-/// ("Xbox" or "Xbox360"). The same places the Launch page looks.
+/// ("Xbox", "Xbox360" or "PSX"). The same places the Launch page looks.
 pub(crate) fn disc_zip_roots(
     readiness: &crate::emulator_readiness_state::EmulatorReadinessState,
     system: &str,
@@ -106,6 +151,9 @@ pub(crate) fn disc_zip_roots(
             );
             DiscZipRoots::Xbox(Box::new(roots), remembered, Box::new(choice))
         });
+    }
+    if system.eq_ignore_ascii_case(archivefs_core::launch::DUCKSTATION_SUPPORTED_PLATFORM_ID) {
+        return ps1_zip_setup(readiness).map(|setup| DiscZipRoots::Ps1(Box::new(setup)));
     }
     None
 }

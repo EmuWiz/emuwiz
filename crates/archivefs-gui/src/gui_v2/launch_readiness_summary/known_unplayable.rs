@@ -33,6 +33,9 @@ pub(crate) enum KnownUnplayable {
     Xbox360DiscInZip,
     /// The same disc once the game is filed as Xbox 360.
     Xbox360DiscInZipFiled,
+    /// A ZIP holding a disc as a CUE sheet and its tracks. Only a PlayStation
+    /// game is played from it (the game must be filed as PlayStation).
+    DiscSetInZip,
     /// A PlayStation 3 install package.
     Ps3Package,
     /// A PSP or PS Vita install package.
@@ -159,6 +162,12 @@ pub(crate) fn inspect(path: &Path) -> Option<KnownUnplayable> {
             .collect();
         match discs.as_slice() {
             [bytes] => disc_kind(*bytes),
+            [] if zip_index(path)?
+                .iter()
+                .any(|(name, _)| has_extension(Path::new(name), "cue")) =>
+            {
+                Some(KnownUnplayable::DiscSetInZip)
+            }
             _ => None,
         }
     } else if has_extension(path, "pkg") {
@@ -194,6 +203,11 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
             "Play this disc from its ZIP",
             "Xenia cannot open a ZIP, so EmuWiz makes the disc inside it openable first. A compressed disc is unpacked to a temporary copy (about 8 GB, about two minutes from a local drive), played, and removed when you close Xenia. Settings can keep the copy instead. An uncompressed one is played in place and can take several minutes to appear. Your file is fine and nothing was changed.",
         ),
+        KnownUnplayable::DiscSetInZip => (
+            Cause::FormatUnsupported,
+            "Play this disc from its ZIP",
+            "DuckStation cannot open a ZIP, so EmuWiz unpacks the disc (its .cue sheet and track files) to a temporary copy, plays it, and removes the copy when you close DuckStation. Your file is fine and nothing was changed.",
+        ),
         KnownUnplayable::Ps3Package => (
             Cause::FormatUnsupported,
             "RPCS3 can't start an install package (.pkg) directly",
@@ -221,9 +235,9 @@ pub(crate) fn apply(summary: &mut GameReadinessSummary, kind: KnownUnplayable) {
     // Review identity page that holds "Change system permanently".
     summary.primary_action = match kind {
         KnownUnplayable::Xbox360DiscInZip => Some(super::ReadinessAction::ChooseSystem),
-        KnownUnplayable::XboxDiscInZip | KnownUnplayable::Xbox360DiscInZipFiled => {
-            Some(super::ReadinessAction::PlayFromZip)
-        }
+        KnownUnplayable::XboxDiscInZip
+        | KnownUnplayable::Xbox360DiscInZipFiled
+        | KnownUnplayable::DiscSetInZip => Some(super::ReadinessAction::PlayFromZip),
         _ => None,
     };
     summary.warnings.clear();
@@ -253,7 +267,12 @@ pub(crate) fn note_known_unplayable(
         return;
     }
     let filed_360 = filed_system.is_some_and(|system| system.eq_ignore_ascii_case("Xbox360"));
+    let filed_ps1 = filed_system.is_some_and(|system| {
+        system.eq_ignore_ascii_case(archivefs_core::launch::DUCKSTATION_SUPPORTED_PLATFORM_ID)
+    });
     let answer = match media_checks::unplayable(path) {
+        // A CUE-and-tracks ZIP is a PlayStation game only when it is filed as one.
+        Checked::Known(Some(KnownUnplayable::DiscSetInZip)) if !filed_ps1 => Checked::Known(None),
         Checked::Known(Some(KnownUnplayable::Xbox360DiscInZip)) if filed_360 => {
             Checked::Known(Some(KnownUnplayable::Xbox360DiscInZipFiled))
         }
@@ -536,5 +555,35 @@ mod by_hand {
         let path = std::path::Path::new(&path);
         println!("{:?}", super::inspect(path));
         println!("{:?}", super::zip_index(path));
+    }
+
+    #[test]
+    fn a_zip_with_a_cue_sheet_is_played_from_its_zip_only_when_filed_as_playstation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Made Up.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+        for (name, bytes) in [
+            ("Made Up.cue", &b"FILE \"Made Up.bin\" BINARY\n"[..]),
+            ("Made Up.bin", &[1_u8; 64][..]),
+        ] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+        assert_eq!(inspect(&path), Some(KnownUnplayable::DiscSetInZip));
+        let mut summary = super::super::not_started_summary();
+        note_known_unplayable(&mut summary, &path, Some("PSX"));
+        assert_eq!(
+            summary.primary_action,
+            Some(super::super::ReadinessAction::PlayFromZip)
+        );
+        assert_eq!(summary.headline, "Play this disc from its ZIP");
+        // Another system's CUE-and-tracks ZIP is not claimed.
+        let mut other = super::super::not_started_summary();
+        let before = other.clone();
+        note_known_unplayable(&mut other, &path, Some("Sega Saturn"));
+        assert_eq!(other, before);
     }
 }
