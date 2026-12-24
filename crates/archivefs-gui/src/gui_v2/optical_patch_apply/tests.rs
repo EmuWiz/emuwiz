@@ -519,6 +519,22 @@ fn workflow_panel_needs_a_preview_and_an_explicit_confirmation() {
     assert!(preview.contains("Create patched copy"));
     assert!(!shared.lock().unwrap().confirmed);
     assert!(!library.join("Game (Japan) - patched").exists());
+    // What decides is in sight; full paths and checksums wait under Details.
+    for shown in [
+        "New folder: Game (Japan) - patched",
+        "this is disc 1 by its own header",
+        "cannot prove it was made for this exact disc",
+        "Details",
+    ] {
+        assert!(preview.contains(shown), "{shown}");
+    }
+    assert!(!preview.contains("SHA-256"));
+    assert!(!preview.contains(f.temp.path().to_str().unwrap()));
+    let state = shared.lock().unwrap();
+    let details = state.reviewed.as_ref().unwrap().details.join("\n");
+    drop(state);
+    assert!(details.contains(f.patch.to_str().unwrap()));
+    assert_eq!(details.matches("SHA-256").count(), 2);
     // Changing an input throws the Preview away.
     shared.lock().unwrap().clear_review();
     assert!(!render(&shared).contains("Create patched copy"));
@@ -896,12 +912,31 @@ fn a_copy_inside_a_game_folder_is_listed_without_adding_the_folder_again() {
     archivefs_core::scan_source_folder_at(&config, &database, &games, "test").unwrap();
     assert_eq!(listed(&database), now);
 
-    // Undo: the row stays until that search, and the page says so.
-    fs::rename(&copy, root.join("kept")).unwrap();
+    // Undo takes the copy off the list at once, and only the copy.
+    let present = || -> Vec<PathBuf> {
+        archivefs_core::Database::open_read_only(&database)
+            .unwrap()
+            .load_archives()
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.last_verified_missing_at.is_none())
+            .map(|row| row.absolute_path)
+            .collect()
+    };
+    let kept = root.join("kept");
+    fs::rename(&copy, &kept).unwrap();
     assert_eq!(
         place::update_library_at(&config, &database, &copy),
-        LibraryUpdate::Later
+        LibraryUpdate::Read
     );
+    assert_eq!(present(), before);
+    // Put back, it is listed again, once.
+    fs::rename(&kept, &copy).unwrap();
+    assert_eq!(
+        place::update_library_at(&config, &database, &copy),
+        LibraryUpdate::Read
+    );
+    assert_eq!(present(), now);
     assert_eq!(game_folders(&config), [games]);
 }
 
