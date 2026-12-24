@@ -3980,7 +3980,7 @@ impl App {
             // The kind of storage this console's saves live on, when it has a
             // recognisable one.
             if let Some(look) = super::card_picture::CardLook::for_system(&game.platform) {
-                super::card_picture::with_label(ui, look, 36.0);
+                super::card_picture::with_label(ui, look, 72.0);
             }
             ui.label("Create a local backup of your save before making changes.");
             ui.label("Save files and save states are kept as different kinds of data.");

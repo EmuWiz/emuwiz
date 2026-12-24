@@ -851,9 +851,14 @@ pub(super) fn show(
                             ui.label(save.product_code.as_deref().unwrap_or("-"));
                             ui.label(save.region.unwrap_or("-"));
                             ui.label(match (save.blocks, save.file_count) {
-                                (Some(blocks), _) => format!("{blocks} block(s)"),
+                                (Some(1), _) => "1 block".to_string(),
+                                (Some(blocks), _) => format!("{blocks} blocks"),
                                 (None, Some(files)) => {
-                                    format!("{} · {files} file(s)", size_text(save.size_bytes))
+                                    format!(
+                                        "{} · {files} {}",
+                                        size_text(save.size_bytes),
+                                        if files == 1 { "file" } else { "files" }
+                                    )
                                 }
                                 (None, None) => size_text(save.size_bytes),
                             });
@@ -1307,7 +1312,7 @@ fn seen_tile(
             egui::RichText::new(format!(
                 "{} · {saves} · {}",
                 console_name(look),
-                size_text(card.size_bytes)
+                size_text(card.size_bytes).replace(' ', "\u{a0}")
             ))
             .small()
             .weak(),
@@ -1385,7 +1390,7 @@ fn card_tile(
         let line = format!(
             "{} · {saves} · {}",
             console_name(look),
-            size_text(found.size_bytes)
+            size_text(found.size_bytes).replace(' ', "\u{a0}")
         );
         let mut hover = format!(
             "{file}\n{}\n{}",
