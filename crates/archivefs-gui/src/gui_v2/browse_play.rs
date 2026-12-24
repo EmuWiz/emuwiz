@@ -752,6 +752,9 @@ impl App {
                 let height = (page.systems)
                     .filter(|(width, _)| (width - page_width).abs() < 1.0)
                     .map_or(one_row, |(_, height)| height);
+                // Read from a file: a damaged value never pushes the cards
+                // off the page.
+                let height = reserved_systems_height(height, one_row);
                 ui.add_space(height);
             }
         } else if library_compact(ui.ctx()) {
@@ -3809,6 +3812,16 @@ fn start_page_letters_place(ui: &mut egui::Ui) {
         .truncate(),
     )
     .on_hover_text(START_PAGE_NOTE);
+}
+
+/// The place kept for the wide layout's systems rows: the remembered
+/// height when it is a sensible one (finite, 0 to 400 px), else one row.
+pub(super) fn reserved_systems_height(remembered: f32, one_row: f32) -> f32 {
+    if remembered.is_finite() && (0.0..=400.0).contains(&remembered) {
+        remembered
+    } else {
+        one_row
+    }
 }
 
 /// "Counting your games…" in the same row as the count that follows, button

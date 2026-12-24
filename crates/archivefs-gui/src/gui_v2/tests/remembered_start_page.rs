@@ -908,3 +908,15 @@ fn note_rows(output: &egui::FullOutput) -> Option<usize> {
     }
     output.shapes.iter().find_map(|s| visit(&s.shape))
 }
+
+#[test]
+fn a_damaged_remembered_systems_height_never_pushes_the_cards_off_the_page() {
+    use crate::gui_v2::browse_play::reserved_systems_height as kept;
+    let one_row = 40.0;
+    assert_eq!(kept(120.0, one_row), 120.0, "a sensible height is kept");
+    assert_eq!(kept(0.0, one_row), 0.0);
+    assert_eq!(kept(400.0, one_row), 400.0);
+    for damaged in [f32::NAN, f32::INFINITY, -f32::INFINITY, -5.0, 401.0, 1.0e9] {
+        assert_eq!(kept(damaged, one_row), one_row, "{damaged}");
+    }
+}

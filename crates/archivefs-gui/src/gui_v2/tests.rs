@@ -8191,6 +8191,11 @@ fn failed_initial_load_shows_no_spinner_and_no_authoritative_zero_games() {
         assert!(!has(&strings, "No games have been added yet"), "{route:?}");
         assert!(!has(&strings, "Your games can go here"), "{route:?}");
         assert!(!has(&strings, "0 games"), "{route:?}");
+        // The reason stands there, never a count that goes on for ever.
+        assert!(
+            !has(&strings, super::browse_play::COUNTING_GAMES),
+            "{route:?}"
+        );
         assert!(!has(&strings, "no games in the catalogue"), "{route:?}");
         assert!(has(&strings, "Retry"), "{route:?}");
         assert!(has(&strings, "Technical details"), "{route:?}");
