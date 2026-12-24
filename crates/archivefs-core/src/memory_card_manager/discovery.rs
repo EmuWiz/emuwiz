@@ -77,23 +77,41 @@ pub fn card_state_roots(
 /// What kind of card `path` is, from its size and header. Reads at most a
 /// few kilobytes; the full structure is checked when the card is opened.
 pub fn sniff_format(path: &Path) -> CardFormat {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return CardFormat::NotACard;
-    };
+    sniff_format_checked(path).unwrap_or(CardFormat::NotACard)
+}
+
+/// Fills `buffer`: `Ok(false)` when the file ends first (too short to be that
+/// kind of card), an error for any other failure to read.
+fn fill(file: &mut fs::File, buffer: &mut [u8]) -> std::io::Result<bool> {
+    match file.read_exact(buffer) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Like [`sniff_format`], but a file that cannot be read (a drive that went
+/// away between looking and reading, a permission error) is an error, not
+/// "not a card": the caller must not remember that as an answer. A file that
+/// is simply too short or has no card header is `Ok(NotACard)`.
+pub fn sniff_format_checked(path: &Path) -> std::io::Result<CardFormat> {
+    let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
-        return CardFormat::NotACard;
+        return Ok(CardFormat::NotACard);
     }
     if metadata.is_dir() {
         let marker = path.join("_pcsx2_superblock");
-        return if fs::symlink_metadata(marker).is_ok_and(|marker| marker.is_file()) {
-            CardFormat::Pcsx2Folder
-        } else {
-            CardFormat::NotACard
-        };
+        return Ok(
+            if fs::symlink_metadata(marker).is_ok_and(|marker| marker.is_file()) {
+                CardFormat::Pcsx2Folder
+            } else {
+                CardFormat::NotACard
+            },
+        );
     }
     let length = metadata.len();
     if !metadata.is_file() || length > MAX_CARD_BYTES {
-        return CardFormat::NotACard;
+        return Ok(CardFormat::NotACard);
     }
     let ps1 = match length.checked_sub(PS1_CARD) {
         Some(0) => Some((0, CardFormat::Ps1Raw, &b""[..])),
@@ -102,36 +120,33 @@ pub fn sniff_format(path: &Path) -> CardFormat {
         Some(128) => Some((128, CardFormat::Ps1Vmp, &b"\0PMV"[..])),
         _ => None,
     };
-    let Ok(mut file) = fs::File::open(path) else {
-        return CardFormat::NotACard;
-    };
+    let mut file = fs::File::open(path)?;
     let mut head = [0u8; 32];
-    if file.read_exact(&mut head).is_err() {
-        return CardFormat::NotACard;
+    if !fill(&mut file, &mut head)? {
+        return Ok(CardFormat::NotACard);
     }
     // A VMU is the same size as a plain PS1 card; its last block tells.
     if length == vmu::VMU_BYTES as u64 && !head.starts_with(b"MC") {
         let mut mark = [0u8; 16];
-        let marked = file
-            .seek(SeekFrom::Start(vmu::VMU_ROOT_OFFSET as u64))
-            .is_ok()
-            && file.read_exact(&mut mark).is_ok()
-            && mark == vmu::VMU_ROOT_MARK;
-        return if marked {
+        file.seek(SeekFrom::Start(vmu::VMU_ROOT_OFFSET as u64))?;
+        let marked = fill(&mut file, &mut mark)? && mark == vmu::VMU_ROOT_MARK;
+        return Ok(if marked {
             CardFormat::DreamcastVmu
         } else {
             CardFormat::NotACard
-        };
+        });
     }
     if let Some((offset, format, magic)) = ps1 {
         let mut card_magic = [0u8; 2];
-        let positioned =
-            file.seek(SeekFrom::Start(offset)).is_ok() && file.read_exact(&mut card_magic).is_ok();
-        return if positioned && head.starts_with(magic) && &card_magic == b"MC" {
-            format
-        } else {
-            CardFormat::NotACard
-        };
+        file.seek(SeekFrom::Start(offset))?;
+        let positioned = fill(&mut file, &mut card_magic)?;
+        return Ok(
+            if positioned && head.starts_with(magic) && &card_magic == b"MC" {
+                format
+            } else {
+                CardFormat::NotACard
+            },
+        );
     }
     if head.starts_with(PS2_MAGIC) {
         // 528-byte pages when the size only divides that way, or when it
@@ -139,13 +154,13 @@ pub fn sniff_format(path: &Path) -> CardFormat {
         let raw_pages = length / 528;
         let with_ecc = length.is_multiple_of(528)
             && (!length.is_multiple_of(512) || raw_pages.is_power_of_two());
-        return if with_ecc {
+        return Ok(if with_ecc {
             CardFormat::Ps2WithEcc
         } else {
             CardFormat::Ps2DataOnly
-        };
+        });
     }
-    CardFormat::NotACard
+    Ok(CardFormat::NotACard)
 }
 
 /// The cards directly inside `folder` (not its sub-folders, except that a

@@ -50,7 +50,9 @@ struct CardStamp {
 }
 
 fn card_stamp(path: &std::path::Path) -> Option<CardStamp> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
+    // Followed: a card kept behind a link is the file that is changed, and
+    // the stamp must be that file's.
+    let metadata = std::fs::metadata(path).ok()?;
     let modified_ns = match metadata.modified().ok()?.duration_since(UNIX_EPOCH) {
         Ok(after) => i128::try_from(after.as_nanos()).ok()?,
         Err(before) => -i128::try_from(before.duration().as_nanos()).ok()?,
@@ -70,13 +72,12 @@ type CardLookCache = std::sync::Mutex<
     std::collections::HashMap<PathBuf, (CardStamp, Option<super::card_picture::CardLook>)>,
 >;
 
-/// Reads a card's header: `None` when the file could not be read at all
-/// (a drive that is away), which is never remembered as "unknown".
+/// Reads a card's header: `None` when the file could not be read (a drive
+/// that is away), which is never remembered as "unknown".
 fn read_card_header(
     path: &std::path::Path,
 ) -> Option<archivefs_core::memory_card_manager::CardFormat> {
-    std::fs::File::open(path).ok()?;
-    Some(archivefs_core::memory_card_manager::discovery::sniff_format(path))
+    archivefs_core::memory_card_manager::discovery::sniff_format_checked(path).ok()
 }
 
 /// Names the console of each RetroArch memory card from the card's own
@@ -126,7 +127,10 @@ fn card_looks_with(
                 };
                 let look = (format != CardFormat::NotACard)
                     .then(|| super::card_picture::CardLook::of(format));
-                if let Ok(mut kept) = kept.lock() {
+                // Remembered only if the file is still the one that was read.
+                if card_stamp(&record.path) == Some(stamp)
+                    && let Ok(mut kept) = kept.lock()
+                {
                     kept.insert(record.path.clone(), (stamp, look));
                 }
                 look
@@ -451,6 +455,59 @@ mod tests {
             Some(&CardLook::Vmu)
         );
         assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn a_card_kept_behind_a_link_is_looked_at_again_when_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.srm");
+        let link = dir.path().join("linked.srm");
+        std::fs::write(&target, vec![0u8; 131_072]).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let records = vec![record(&link, PersistentStateType::MemoryCard)];
+        let kept = CardLookCache::default();
+        let reads = std::cell::Cell::new(0);
+        let counting = |path: &std::path::Path| {
+            reads.set(reads.get() + 1);
+            read_card_header(path)
+        };
+        card_looks_with(&records, &kept, &counting);
+        card_looks_with(&records, &kept, &counting);
+        assert_eq!(reads.get(), 1);
+        // The file behind the link changes; the link itself does not.
+        std::fs::write(&target, vec![1u8; 131_072]).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        card_looks_with(&records, &kept, &counting);
+        assert_eq!(reads.get(), 2, "the change behind the link was noticed");
+    }
+
+    #[test]
+    fn a_card_that_changed_while_it_was_read_is_not_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("card.srm");
+        std::fs::write(&path, vec![0u8; 131_072]).unwrap();
+        let records = vec![record(&path, PersistentStateType::MemoryCard)];
+        let kept = CardLookCache::default();
+        let touching = |path: &std::path::Path| {
+            let format = read_card_header(path);
+            // Another program writes the card while it is being read.
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(120);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(later)
+                .unwrap();
+            format
+        };
+        card_looks_with(&records, &kept, &touching);
+        assert!(kept.lock().unwrap().is_empty());
     }
 
     #[test]
