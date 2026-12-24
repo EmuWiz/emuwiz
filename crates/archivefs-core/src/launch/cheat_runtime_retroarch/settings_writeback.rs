@@ -86,6 +86,78 @@ pub struct SettingsWriteback {
     pub kept_dir: PathBuf,
     /// The game, in the words the person knows it by.
     pub game: String,
+    /// The override files RetroArch applies to THIS start (core, content
+    /// folder and game `.cfg`, and the matching remaps), also those that do not
+    /// exist yet: one the player saves during play lands on one of them. `None`
+    /// (a journal from an earlier build, a core not known): every override
+    /// under the configuration folder is looked at instead, which never writes
+    /// a wrong value but also keeps a setting out of the main file that only
+    /// another game overrides.
+    pub override_paths: Option<Vec<PathBuf>>,
+}
+
+/// The override files RetroArch applies to a start with this core (its
+/// library name) and content, from the settings the launch was given
+/// (`launched`): `<config folder>/<core>/<name>.cfg` and
+/// `<remap folder>/<core>/<name>.rmp` for each of the names RetroArch builds
+/// them from (the core's, the content folder's, the game's:
+/// `retroarch_overrides::override_names`). A kind the launch's own settings
+/// switch off (`auto_overrides_enable`, `auto_remaps_enable`) is not applied,
+/// so it is not listed. Only a missing, empty or `default` folder setting
+/// means the standard folder; one that is set but cannot be resolved (`:/…`,
+/// `~user`, a relative path) gives `None`, and the careful rule over every
+/// override applies: it is never guessed. `None` too when the core is not
+/// known.
+#[must_use]
+pub fn override_paths_for(
+    real: &Path,
+    launched: &str,
+    core: &str,
+    content: &Path,
+    home: Option<&Path>,
+) -> Option<Vec<PathBuf>> {
+    use crate::launch::retroarch_overrides::{expand_directory, override_names};
+    if core.is_empty() {
+        return None;
+    }
+    let all = values(launched);
+    let get = |key: &str| {
+        all.iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.trim().to_string())
+    };
+    let folder_of = |key: &str, fallback: Option<PathBuf>| match get(key) {
+        None => fallback,
+        Some(v) if v.is_empty() || v == "default" => fallback,
+        Some(v) => expand_directory(&v, home).ok(),
+    };
+    let config_dir = folder_of(
+        "rgui_config_directory",
+        real.parent().map(|p| p.join("config")),
+    )?;
+    let remap_dir = folder_of("input_remapping_directory", Some(config_dir.join("remaps")))?;
+    let off = |key: &str| get(key).is_some_and(|v| v == "false");
+    let names: Vec<String> = override_names(core, content)
+        .into_iter()
+        .filter(|n| !n.is_empty() && !n.contains(['/', '\0']) && n != "." && n != "..")
+        .collect();
+    // The core's own folder is named like the core; a core name that cannot
+    // be a folder's is not guessed at.
+    if core.contains(['/', '\0']) || core == "." || core == ".." {
+        return None;
+    }
+    let mut paths = Vec::new();
+    if !off("auto_overrides_enable") {
+        for name in &names {
+            paths.push(config_dir.join(core).join(format!("{name}.cfg")));
+        }
+    }
+    if !off("auto_remaps_enable") {
+        for name in &names {
+            paths.push(remap_dir.join(core).join(format!("{name}.rmp")));
+        }
+    }
+    Some(paths)
 }
 
 /// A value with a leading `~/` (or a bare `~`) spelled out against `home`.
@@ -116,54 +188,89 @@ pub enum Writeback {
     },
     /// Not written, and why (in words).
     NotSaved(String),
-    /// `done` as usual, and some settings were not kept (names only):
-    /// settings a file with `#include` does not list itself were not added,
-    /// and a newer value of an account setting stayed (its value is never
-    /// kept aside).
-    Partly {
-        done: Box<Writeback>,
-        include_held_back: bool,
-        newer_account: Vec<String>,
-    },
+    /// `done` as usual, and some settings were left out (names only, see
+    /// [`LeftOut`]).
+    Partly { done: Box<Writeback>, left: LeftOut },
 }
 
-/// What was left out, in words: names only, never a value.
-pub(super) fn left_out_words(include_held_back: bool, newer_account: &[String]) -> String {
-    let mut said = Vec::new();
-    if include_held_back {
-        said.push(
-            "Your RetroArch settings file reads another file (#include), so settings it does \
-             not list itself were not added to it."
-                .to_string(),
-        );
-    }
-    if !newer_account.is_empty() {
-        said.push(format!(
-            "Your RetroArch settings had a different value for {}, so that value stayed.",
-            newer_account.join(", ")
-        ));
-    }
-    said.join(" ")
-}
-
-/// What a pass leaves out, besides what it saved or kept.
-#[derive(Default)]
-struct LeftOut {
-    include_held_back: bool,
-    newer_account: Vec<String>,
+/// What a pass leaves out, besides what it saved or kept: names only, never a
+/// value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// Settings a file with `#include` does not list itself were not added:
+    /// they may be set there.
+    pub include_held_back: bool,
+    /// An account setting whose value in the file is another one than at
+    /// launch: that value stayed, the one from play is never kept aside.
+    pub newer_account: Vec<String>,
+    /// Settings an override (core, content folder, game, remap) lists whose
+    /// value from play is not the override's: not guessed, the main file is
+    /// left as it is.
+    pub overridden: Vec<String>,
+    /// An override could not be read, so nothing it might cover was added.
+    pub override_unreadable: bool,
 }
 
 impl LeftOut {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.include_held_back
+            && self.newer_account.is_empty()
+            && self.overridden.is_empty()
+            && !self.override_unreadable
+    }
+
+    /// What was left out, in words: names only, never a value.
+    #[must_use]
+    pub fn words(&self) -> String {
+        let mut said = Vec::new();
+        if self.include_held_back {
+            said.push(
+                "Your RetroArch settings file reads another file (#include), so settings it \
+                 does not list itself were not added to it."
+                    .to_string(),
+            );
+        }
+        if !self.newer_account.is_empty() {
+            said.push(format!(
+                "Your RetroArch settings had a different value for {}, so that value stayed.",
+                self.newer_account.join(", ")
+            ));
+        }
+        if !self.overridden.is_empty() {
+            said.push(format!(
+                "{} {} set for this game, core or folder in a RetroArch override, so your own \
+                 settings were not changed for {}.",
+                named(&self.overridden),
+                if self.overridden.len() == 1 {
+                    "is"
+                } else {
+                    "are"
+                },
+                if self.overridden.len() == 1 {
+                    "it"
+                } else {
+                    "them"
+                },
+            ));
+        }
+        if self.override_unreadable {
+            said.push(
+                "A RetroArch override file could not be read, so settings it might cover were \
+                 not added."
+                    .to_string(),
+            );
+        }
+        said.join(" ")
+    }
+
     fn wrap(self, done: Writeback) -> Writeback {
-        if (!self.include_held_back && self.newer_account.is_empty())
-            || matches!(done, Writeback::NotSaved(_))
-        {
+        if self.is_empty() || matches!(done, Writeback::NotSaved(_)) {
             return done;
         }
         Writeback::Partly {
             done: Box::new(done),
-            include_held_back: self.include_held_back,
-            newer_account: self.newer_account,
+            left: self,
         }
     }
 }
@@ -194,23 +301,14 @@ impl Writeback {
                 said
             }
             Self::NotSaved(why) => format!("Settings changed during play were not saved: {why}."),
-            Self::Partly {
-                done,
-                include_held_back,
-                newer_account,
-            } => {
+            Self::Partly { done, left } => {
                 // "Nothing changed" is not said next to a setting that was
                 // left out.
                 let said = match **done {
                     Self::NothingChanged => String::new(),
                     _ => format!("{} ", done.words()),
                 };
-                format!(
-                    "{said}{}",
-                    left_out_words(*include_held_back, newer_account)
-                )
-                .trim()
-                .to_string()
+                format!("{said}{}", left.words()).trim().to_string()
             }
         }
     }
@@ -288,9 +386,8 @@ fn played(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String, Str
     scan(w, copy_now, real).0
 }
 
-/// [`played`], and whether settings were held back only because the file
-/// reads another one (`#include`): the setting may be set there, so it is not
-/// added, and the person is told.
+/// [`played`], and what was left out on the way (see [`LeftOut`]; the
+/// `newer_account` part is filled in later, by [`decide`]).
 ///
 /// Two kinds are taken. Changed during play, in the person's file. Or added:
 /// a setting the person's file did not have at launch (a short or
@@ -300,12 +397,20 @@ fn played(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String, Str
 /// have written. "At launch" is the launch text, not the file now: a setting
 /// the file got meanwhile is still found, and [`decide`] says what to do.
 /// A setting with no value is nothing to add.
-fn scan(w: &SettingsWriteback, copy_now: &str, real: &str) -> (Vec<(String, String)>, bool) {
+///
+/// A setting an override lists (core, content folder, game, remap) is never
+/// taken: RetroArch loads the override over the main file, and a value
+/// written on exit can be the override's, not the player's. The same value
+/// as the override's: left alone, nothing said. Another value: not guessed,
+/// the main file stays as it is and the name is said. An override that cannot
+/// be read: nothing is added (nothing it might cover can be told apart).
+fn scan(w: &SettingsWriteback, copy_now: &str, real: &str) -> (Vec<(String, String)>, LeftOut) {
     let before = values(&w.launched);
     let real_keys = values(real);
     let includes = uses_include(real);
+    let overrides = Overrides::read(w, copy_now);
     let root = w.launch_root.to_string_lossy();
-    let mut held_back = false;
+    let mut left = LeftOut::default();
     let taken = values(copy_now)
         .into_iter()
         .filter(|(k, v)| {
@@ -324,18 +429,183 @@ fn scan(w: &SettingsWriteback, copy_now: &str, real: &str) -> (Vec<(String, Stri
             }
             let changed = before.iter().any(|(bk, bv)| bk == k && !same(w, bv, v))
                 && real_keys.iter().any(|(rk, _)| rk == k);
+            let added = !v.is_empty() && !before.iter().any(|(bk, _)| bk == k);
+            if !changed && !added {
+                return false;
+            }
+            if let Some(from_overrides) = overrides.values_of(k) {
+                if !from_overrides.iter().any(|o| same(w, o, v)) && !left.overridden.contains(k) {
+                    left.overridden.push(k.clone());
+                }
+                return false;
+            }
             if changed {
                 return true;
             }
-            let added = !v.is_empty() && !before.iter().any(|(bk, _)| bk == k);
-            if added && includes {
-                held_back = true;
+            if overrides.unreadable {
+                left.override_unreadable = true;
                 return false;
             }
-            added
+            if includes {
+                left.include_held_back = true;
+                return false;
+            }
+            true
         })
         .collect();
-    (taken, held_back)
+    (taken, left)
+}
+
+/// The settings the overrides list. With this start's own files known
+/// (`override_paths`) only those are read, also ones that do not exist yet.
+/// Otherwise (an older journal, a core or folder that cannot be resolved) the
+/// careful fallback reads every `.cfg` and `.rmp` under the configuration
+/// folder, every core's and every game's: a setting any of them lists is
+/// never added by this play. Read-only, bounded.
+struct Overrides {
+    keys: Vec<(String, Vec<String>)>,
+    /// A file or folder that exists could not be read (or is too big).
+    unreadable: bool,
+    /// The player's own settings file: never an override, also when the
+    /// configuration folder RetroArch was pinned to is the folder it is in.
+    own_file: Option<PathBuf>,
+    /// EmuWiz's own folders (this launch's, the backups, the kept-aside
+    /// values): full copies of the settings live there, and they are no
+    /// overrides, also when the configuration folder RetroArch was pinned to
+    /// is a folder above them.
+    skip_dirs: Vec<PathBuf>,
+}
+
+impl Overrides {
+    const MAX_FILES: usize = 3000;
+    const MAX_DEPTH: usize = 3;
+    const MAX_FILE: u64 = 1024 * 1024;
+
+    fn read(w: &SettingsWriteback, copy_now: &str) -> Self {
+        let mut me = Self {
+            keys: Vec::new(),
+            unreadable: false,
+            own_file: Some(w.real.clone()),
+            skip_dirs: vec![
+                w.launch_root.clone(),
+                w.backup_dir.clone(),
+                w.kept_dir.clone(),
+            ],
+        };
+        // This start's own files, when they are known.
+        if let Some(paths) = &w.override_paths {
+            for path in paths {
+                me.read_file(path);
+            }
+            return me;
+        }
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(parent) = w.real.parent() {
+            dirs.push(parent.join("config"));
+        }
+        // Where the copy says the configuration folder is (RetroArch writes
+        // the folder it used).
+        if let Some((_, folder)) = values(copy_now)
+            .into_iter()
+            .find(|(k, _)| k == "rgui_config_directory")
+        {
+            let folder = PathBuf::from(expanded(&folder, w.home.as_deref()));
+            if folder.is_absolute()
+                && !folder.starts_with(&w.launch_root)
+                && !dirs.contains(&folder)
+            {
+                dirs.push(folder);
+            }
+        }
+        let mut seen = 0usize;
+        for dir in dirs {
+            me.walk(&dir, 0, &mut seen);
+        }
+        me
+    }
+
+    fn walk(&mut self, dir: &Path, depth: usize, seen: &mut usize) {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                self.unreadable = true;
+                return;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                self.unreadable = true;
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                self.unreadable = true;
+                continue;
+            };
+            if meta.file_type().is_dir() {
+                if self.skip_dirs.iter().any(|skip| path.starts_with(skip)) {
+                    continue;
+                }
+                if depth < Self::MAX_DEPTH {
+                    self.walk(&path, depth + 1, seen);
+                } else {
+                    self.unreadable = true;
+                }
+                continue;
+            }
+            let is_override = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cfg") || e.eq_ignore_ascii_case("rmp"));
+            // RetroArch's overrides are in a folder named after the core
+            // (`<config>/<core>/<name>.cfg`), never loose in the configuration
+            // folder itself: a copy of the settings file lying beside the
+            // original is not one. The player's own file is skipped too, also
+            // when it is reached another way.
+            if !is_override || depth == 0 || self.own_file.as_deref() == Some(path.as_path()) {
+                continue;
+            }
+            *seen += 1;
+            if *seen > Self::MAX_FILES {
+                self.unreadable = true;
+                continue;
+            }
+            self.read_file(&path);
+        }
+    }
+
+    /// One override file: absent is fine (it may not exist), present but not
+    /// readable as a small plain file is "unreadable".
+    fn read_file(&mut self, path: &Path) {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                self.unreadable = true;
+                return;
+            }
+        };
+        if !meta.file_type().is_file() || meta.len() > Self::MAX_FILE {
+            self.unreadable = true;
+            return;
+        }
+        match fs::read(path) {
+            Ok(bytes) => {
+                for (k, v) in values(&String::from_utf8_lossy(&bytes)) {
+                    match self.keys.iter_mut().find(|(ok, _)| *ok == k) {
+                        Some(slot) => slot.1.push(v),
+                        None => self.keys.push((k, vec![v])),
+                    }
+                }
+            }
+            Err(_) => self.unreadable = true,
+        }
+    }
+
+    fn values_of(&self, key: &str) -> Option<&Vec<String>> {
+        self.keys.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
 }
 
 /// Whether the file reads another one (`#include "…"`), where a setting it
@@ -580,9 +850,8 @@ fn write_back_core(w: &SettingsWriteback, left: &mut LeftOut) -> Writeback {
         };
         let mut write = Vec::new();
         let mut kept = Vec::new();
-        left.newer_account.clear();
-        let (taken, held_back) = scan(w, &copy_now, &real);
-        left.include_held_back = held_back;
+        let (taken, found) = scan(w, &copy_now, &real);
+        *left = found;
         for (key, after_play) in taken {
             match decide(w, &key, &after_play, &real) {
                 Decision::Write => write.push((key, after_play)),
