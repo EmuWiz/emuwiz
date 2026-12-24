@@ -4816,9 +4816,18 @@ impl eframe::App for App {
         }
         reload_library |= self.take_later_catalogue_verdicts();
         reload_library |= self.take_folder_names_reload();
-        reload_library |=
-            self.storage_return
-                .take_reload(ui.ctx(), &self.library, self.load_job.is_some());
+        // Storage that comes back reads the library again quietly, and never
+        // while a review a fresh library would throw away is open.
+        let reviewing = self.reviewing_library_results();
+        if self.storage_return.reload_due(
+            ui.ctx(),
+            &self.library,
+            self.load_job.is_some(),
+            reviewing,
+        ) {
+            self.quiet_reload = true;
+            reload_library = true;
+        }
         let reload_library = optical_patch_apply::take_reload_request(ui.ctx()) || reload_library;
         if self.library_reload_due(reload_library) {
             self.load(false);

@@ -30,6 +30,9 @@ pub(super) struct StorageReturn {
     /// The library was read again because storage answered; if storage is
     /// away again after that read, the wait grows.
     reloaded: bool,
+    /// Storage answered, and the library is to be read again once no review
+    /// a fresh library would throw away is open.
+    wanted: bool,
 }
 
 impl Default for StorageReturn {
@@ -39,6 +42,7 @@ impl Default for StorageReturn {
             next: None,
             wait: FIRST_WAIT,
             reloaded: false,
+            wanted: false,
         }
     }
 }
@@ -51,6 +55,27 @@ fn is_away(finding: &FolderFinding) -> bool {
 }
 
 impl StorageReturn {
+    /// True when the library should be read again now: storage that was away
+    /// answers, nothing is loading, and no review a fresh library would throw
+    /// away (missing games, duplicate results, a duplicate move) is open; the
+    /// request is kept until it is closed.
+    pub(super) fn reload_due(
+        &mut self,
+        context: &egui::Context,
+        library: &Library,
+        loading: bool,
+        reviewing: bool,
+    ) -> bool {
+        if !self.wanted {
+            self.wanted = self.take_reload(context, library, loading);
+        }
+        if self.wanted && !loading && !reviewing {
+            self.wanted = false;
+            return true;
+        }
+        false
+    }
+
     /// True when storage the library holds as away now answers: the library
     /// should be read again. Asks only while nothing else is loading.
     pub(super) fn take_reload(
@@ -169,6 +194,26 @@ mod tests {
             &away,
             Some(vec![finding("/drive/games", FolderState::NotConfirmed)])
         ));
+    }
+
+    #[test]
+    fn a_return_waits_while_a_review_is_open_and_then_reads_the_library() {
+        let context = egui::Context::default();
+        let mut library = Library::default();
+        library.storage_findings = vec![(finding("/drive/games", FolderState::NotResponding), 3)];
+        let mut back = StorageReturn {
+            wanted: true,
+            ..StorageReturn::default()
+        };
+        // Duplicate results (or a missing-games review) are open: kept.
+        assert!(!back.reload_due(&context, &library, false, true));
+        assert!(back.wanted);
+        assert!(!back.reload_due(&context, &library, true, false));
+        assert!(back.wanted);
+        // Closed, nothing loading: read now, once.
+        assert!(back.reload_due(&context, &library, false, false));
+        assert!(!back.wanted);
+        assert!(!back.reload_due(&context, &library, false, false));
     }
 
     #[test]
