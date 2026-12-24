@@ -12,6 +12,7 @@ fn remember(db: &std::path::Path, ids: Vec<i64>, total: usize) {
         view: start_page::view_of(&Filter::default(), false, false).unwrap(),
         total,
         ids,
+        systems: None,
     })
     .unwrap();
 }
@@ -380,6 +381,7 @@ fn a_removed_folder_is_never_on_the_live_page_and_an_unknown_card_never_empties_
         indices: Arc::new(indices),
         total: None,
         view: page.view.clone(),
+        systems: None,
     };
     let (sender, id) = show_start_page(&context, &mut app, page);
     let (first, _rest) = crate::gui_v2::backend::library_first_rows(&temp.db).unwrap();
@@ -451,6 +453,7 @@ fn a_search_typed_before_the_first_answer_never_keeps_the_early_cards_in_a_large
         library: Arc::new(page_library),
         total: None,
         view: start_page::view_of(&Filter::default(), false, false).unwrap(),
+        systems: None,
     };
     let (sender, id) = show_start_page(&context, &mut app, page);
     let mut first = whole.clone();
@@ -666,6 +669,7 @@ fn the_whole_list_replacing_the_early_cards_keeps_the_first_visible_game_not_the
         library: Arc::new(page_library),
         total: None,
         view: start_page::view_of(&Filter::default(), false, false).unwrap(),
+        systems: None,
     };
     let (sender, id) = show_start_page(&context, &mut app, page);
     let mut first = Library::new(archives);
@@ -715,4 +719,30 @@ fn the_whole_list_replacing_the_early_cards_keeps_the_first_visible_game_not_the
         "top row starts at {top_position}, the game is at {position}"
     );
     assert!(!app.browse_play.at_top, "never back to the top");
+}
+
+#[test]
+fn the_wide_layout_measures_its_systems_rows_and_an_older_file_still_reads() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let temp = dat_fixture(&names(3));
+    app.library = Arc::new(load_library(&temp.db).unwrap());
+    app.loaded = true;
+    app.router.current = Route::BrowsePlay;
+    frame(&context, &mut app, [1920.0, 1080.0]);
+    frame(&context, &mut app, [1920.0, 1080.0]);
+    let (width, height) = app
+        .browse_play
+        .systems_measured
+        .expect("the wide layout drew its systems rows");
+    assert!(width > 1000.0 && height > 0.0, "{width} {height}");
+    // A file written before the height was kept: still used, one row reserved.
+    let old = serde_json::json!({
+        "stamp": {"program": "p", "database": "d", "counter": 1, "renames": "none", "installed": "i"},
+        "view": start_page::view_of(&Filter::default(), false, false).unwrap(),
+        "total": 3,
+        "ids": [1, 2, 3],
+    });
+    let remembered: Remembered = serde_json::from_value(old).unwrap();
+    assert_eq!(remembered.systems, None);
 }

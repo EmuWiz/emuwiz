@@ -50,6 +50,10 @@ pub(super) struct Remembered {
     pub view: View,
     pub total: usize,
     pub ids: Vec<i64>,
+    /// The wide layout's systems rows: (page width, height) when the list was
+    /// complete, so the early cards leave that space and do not move down.
+    #[serde(default)]
+    pub systems: Option<(f32, f32)>,
 }
 
 /// The remembered cards, read for this start: shown by the Library shelf
@@ -61,6 +65,8 @@ pub(super) struct StartPage {
     /// The number of games the shelf will list; a live page does not know it.
     pub total: Option<usize>,
     pub view: View,
+    /// See [`Remembered::systems`]; a live page does not know it.
+    pub systems: Option<(f32, f32)>,
 }
 
 impl StartPage {
@@ -216,6 +222,7 @@ pub(super) fn for_start(path: &Path) -> Option<StartPage> {
         indices: Arc::new(indices),
         total: Some(remembered.total),
         view: remembered.view,
+        systems: remembered.systems,
     })
 }
 
@@ -261,5 +268,6 @@ pub(super) fn live(path: &Path) -> Option<StartPage> {
             sort: SortOrder::TitleAsc,
             one_per_game: false,
         },
+        systems: None,
     })
 }

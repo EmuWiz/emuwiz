@@ -363,6 +363,8 @@ pub(super) struct BrowsePlayState {
     /// The remembered total, shown while the list drawn is still the
     /// remembered cards (until the first filter answer).
     pub(super) start_shown: Option<StartShown>,
+    /// The wide layout's systems rows as last drawn: (page width, height).
+    pub(super) systems_measured: Option<(f32, f32)>,
     /// The whole list did not hold the card that had focus on the first
     /// cards: said under the count instead of jumping elsewhere.
     pub(super) focused_not_listed: bool,
@@ -742,6 +744,15 @@ impl App {
                         let _ = ui.button(SURPRISE_ME);
                     });
                 });
+            } else if let Some(page) = &preview {
+                // The wide layout's systems rows: the height they had at this
+                // width when the list was last complete, else one row. Taller
+                // after all: the place is kept by game.
+                let one_row = theme::SPACE_XS + 2.0 * ui.spacing().interact_size.y;
+                let height = (page.systems)
+                    .filter(|(width, _)| (width - page_width).abs() < 1.0)
+                    .map_or(one_row, |(_, height)| height);
+                ui.add_space(height);
             }
         } else if library_compact(ui.ctx()) {
             self.batch_selection
@@ -752,9 +763,11 @@ impl App {
             self.batch_selection
                 .retain(|id| library.by_id.contains_key(&id));
             self.browse_play_batch_controls(ui, &library);
+            let top = ui.cursor().top();
             ui.add_space(theme::SPACE_XS);
             self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
             self.library_more_row(ui, &library, short);
+            self.browse_play.systems_measured = Some((page_width, ui.cursor().top() - top));
         }
         let indices = if let Some(page) = &preview {
             self.browse_play.start_shown = Some(StartShown {
@@ -3156,6 +3169,7 @@ impl App {
                 .filter_map(|&index| library.games.get(index))
                 .map(|game| game.archive.id)
                 .collect(),
+            systems: self.browse_play.systems_measured,
         };
         let _ = std::thread::Builder::new()
             .name("start-page".into())
