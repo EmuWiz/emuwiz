@@ -9192,7 +9192,7 @@ fn gui_v2_duplicate_scan_survives_navigation_and_revisiting_never_enqueues_a_sec
     assert!(
         strings
             .iter()
-            .any(|s| s.contains("active jobs · 1 running")),
+            .any(|s| s.contains("active job") && s.contains("· 1 running")),
         "{strings:?}"
     );
 }

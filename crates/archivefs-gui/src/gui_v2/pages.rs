@@ -394,9 +394,10 @@ impl App {
                     if running > 0 {
                         super::busy_symbol::show(ui);
                     }
+                    let active = running + queued;
                     ui.label(format!(
-                        "{} active jobs · {running} running · {queued} waiting",
-                        running + queued
+                        "{active} active {} · {running} running · {queued} waiting",
+                        if active == 1 { "job" } else { "jobs" }
                     ));
                 }
                 // The running job's own title, progress and Cancel only fit
