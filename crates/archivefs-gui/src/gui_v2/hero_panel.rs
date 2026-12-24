@@ -77,12 +77,10 @@ pub(super) fn hero_panel(
 pub(crate) enum PageHero {
     Museum,
     Emulators,
-    Catalogues,
 }
 
 const MUSEUM_ART: &[u8] = include_bytes!("../../assets/hero_page_museum.jpg");
 const EMULATORS_ART: &[u8] = include_bytes!("../../assets/hero_page_emulators.jpg");
-const CATALOGUES_ART: &[u8] = include_bytes!("../../assets/hero_page_catalogues.jpg");
 
 /// The hero of a page that has no counters: the picture, the title and one
 /// line. The picture loads off the window thread and the height is fixed, so
@@ -92,7 +90,6 @@ pub(crate) fn page_hero(ui: &mut egui::Ui, which: PageHero, title: &str, subtitl
     let (name, bytes, icon) = match which {
         PageHero::Museum => ("museum-hero", MUSEUM_ART, NavIcon::Picture),
         PageHero::Emulators => ("emulators-hero", EMULATORS_ART, NavIcon::Controller),
-        PageHero::Catalogues => ("catalogues-hero", CATALOGUES_ART, NavIcon::Stack),
     };
     hero_panel(ui, name, bytes, icon, title, subtitle, |_| {});
 }
@@ -154,6 +151,40 @@ mod tests {
             });
         }
         assert!(drawn, "the stats slot is called");
+        assert!(used >= HEIGHT.min(COMPACT_HEIGHT));
+    }
+
+    /// A page hero keeps its title as real text (not part of the picture) and
+    /// takes the same height with or without the picture.
+    #[test]
+    fn a_page_hero_keeps_its_title_as_text_at_a_fixed_height() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut used = 0.0;
+        let mut texts = String::new();
+        for _ in 0..2 {
+            texts.clear();
+            let output = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let before = ui.cursor().top();
+                    page_hero(ui, PageHero::Emulators, "Emulators", "Check them.");
+                    used = ui.cursor().top() - before;
+                });
+            });
+            for clipped in &output.shapes {
+                if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                    texts.push_str(&text.galley.job.text);
+                    texts.push('\n');
+                }
+            }
+        }
+        assert!(texts.contains("Emulators") && texts.contains("Check them."));
         assert!(used >= HEIGHT.min(COMPACT_HEIGHT));
     }
 }
