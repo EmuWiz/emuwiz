@@ -63,7 +63,7 @@ pub(super) struct WaitingSettings {
 const SETTLED_STAYS: u64 = 24 * 60 * 60;
 
 /// Takes a line out of the page notice; the notice goes when nothing is left.
-fn drop_line(notice: &mut Option<Notice>, line: &str) {
+pub(super) fn drop_line(notice: &mut Option<Notice>, line: &str) {
     let Some(shown) = notice.as_mut() else {
         return;
     };

@@ -8198,6 +8198,48 @@ fn failed_initial_load_shows_no_spinner_and_no_authoritative_zero_games() {
     }
 }
 
+/// An empty library file: Home and the Library pages give the same useful
+/// advice as Detect Systems, and the button that follows it.
+#[test]
+fn an_empty_library_file_offers_search_for_games_on_home_and_in_the_library() {
+    use super::backend::{Backend, Event};
+    const EMPTY: &str =
+        "database error: the library database at /home/user/x is empty: it was never set up";
+    for route in [Route::Home, Route::BrowsePlay] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        let (requests, _seen) = std::sync::mpsc::channel();
+        let (answers, events) = std::sync::mpsc::channel();
+        app.backend = Backend::with_channels(requests, events);
+        app.loaded = false;
+        let id = app
+            .activity
+            .queue("Loading your library", Route::BrowsePlay, false);
+        app.activity.start(id);
+        app.load_job = Some(id);
+        answers
+            .send(Event::Finished {
+                id,
+                outcome: Err(EMPTY.into()),
+            })
+            .unwrap();
+        app.poll(&context);
+        assert!(app.notice.is_none(), "said once, on the page itself");
+        let strings = page_text(&context, &mut app, route.clone());
+        for words in [
+            "Your library file is empty.",
+            "restore a backup of it first",
+        ] {
+            assert!(has(&strings, words), "{route:?}: {words}: {strings:?}");
+        }
+        let button = |label: &str| strings.iter().any(|value| value == label);
+        assert!(button("Search for Games"), "{route:?}: {strings:?}");
+        assert!(!button("Retry"), "{route:?}");
+        assert!(!has(&strings, "Upgrade library"), "{route:?}");
+        assert!(!has(&strings, "does not mean you have no games"));
+    }
+}
+
 #[test]
 fn schema_mismatch_says_the_library_needs_an_upgrade_and_offers_the_tools() {
     for route in [
