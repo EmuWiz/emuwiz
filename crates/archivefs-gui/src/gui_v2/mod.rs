@@ -11,7 +11,6 @@ mod archive_unsupported;
 mod artwork;
 mod artwork_fallback;
 mod ask_wizzy;
-mod ratarmount_install;
 mod ask_wizzy_state;
 mod auto_identify;
 pub(crate) mod backend;

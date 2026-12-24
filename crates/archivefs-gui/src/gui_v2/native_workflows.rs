@@ -75,8 +75,6 @@ pub(super) struct NativeWorkflows {
     pub(super) app: ArchiveFsApp,
     /// Set by the readiness card's Hasheous shortcut; Game Details takes it.
     lookup_online_requested: bool,
-    /// "Install Ratarmount": the question, the install and Undo.
-    ratarmount: super::ratarmount_install::Flow,
     /// Set by an explicit "Check again": the library is read again too.
     library_reload_requested: bool,
     /// The last scan run seen here (None: not looked yet), so a scan started
@@ -877,7 +875,6 @@ impl NativeWorkflows {
         Self {
             app,
             lookup_online_requested: false,
-            ratarmount: super::ratarmount_install::Flow::default(),
             library_reload_requested: false,
             scan_run_seen: None,
             folder_confirm_requested: None,
@@ -989,8 +986,8 @@ impl NativeWorkflows {
     pub(super) fn poll(&mut self, context: &egui::Context, activity: &mut Activity) {
         self.show_save_choice(context);
         self.show_disc_choice(context);
-        self.ratarmount.show(context);
-        if self.ratarmount.take_installed() {
+        crate::ratarmount_install::show(context);
+        if crate::ratarmount_install::take_installed() {
             self.recheck_readiness_in_place(context);
         }
         self.scummvm_trainer.poll();
@@ -2164,7 +2161,7 @@ impl NativeWorkflows {
         }
         if action == ReadinessAction::InstallRatarmount {
             // Asks first; nothing is downloaded until the person says yes.
-            self.ratarmount.start(context);
+            crate::ratarmount_install::start(context);
             return None;
         }
         if action == ReadinessAction::RecheckReadiness {

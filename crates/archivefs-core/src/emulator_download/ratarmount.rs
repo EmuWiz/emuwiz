@@ -594,6 +594,7 @@ mod tests {
         let receipt = installed(&root);
         assert!(receipt.digest_verified);
         assert_eq!(managed_program(&root).unwrap(), receipt.installed_path);
+        assert_eq!(installed_version(&root).as_deref(), Some("v1.3.0"));
         // Not in the managed emulator tree, so no emulator list can show it.
         assert!(!data.path().join("emulators").exists());
         let found = crate::managed_emulator_install::enumerate_managed_installations(data.path());
