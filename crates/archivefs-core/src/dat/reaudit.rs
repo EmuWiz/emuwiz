@@ -2011,7 +2011,59 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
     best.filter(|_| !tied).map(|(_, index, _)| index)
 }
 
+/// A MAME software list only supports. When a catalogue that is no software
+/// list verified (or probably matched) the file, the list's own answer - its
+/// short code, "several entries", "maybe not the whole game" - neither names
+/// the file nor blocks the match; the list stays only in the same-read check
+/// and among the saved rows. Alone, a list decides as it always did. One
+/// helper for the one place the answers are judged.
 fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
+    let is_list = |index: usize| ranks.get(index) == Some(&u8::MAX);
+    let another_names_it = seen.iter().enumerate().any(|(index, answer)| {
+        !is_list(index) && matches!(answer, Seen::Verified(_) | Seen::Probable(_))
+    });
+    if !another_names_it || !(0..seen.len()).any(is_list) {
+        return settle_among(seen, names, ranks);
+    }
+    let masked: Vec<Seen> = seen
+        .iter()
+        .enumerate()
+        .map(|(index, answer)| {
+            if is_list(index) {
+                Seen::NoEntry
+            } else {
+                answer.clone()
+            }
+        })
+        .collect();
+    match settle_among(&masked, names, ranks) {
+        Settled::Match(mut verified) => {
+            // The lists that verified the same bytes are saved too, but only
+            // when they read the same content from the same file.
+            let first = verified.iter().find_map(|index| match &seen[*index] {
+                Seen::Verified(identity) => Some(identity),
+                _ => None,
+            });
+            for (index, answer) in seen.iter().enumerate() {
+                if let (true, Seen::Verified(identity), Some(first)) =
+                    (is_list(index), answer, first)
+                {
+                    if !same_read(identity, first) {
+                        return Settled::Unsettled(
+                            "The file changed while it was being checked".into(),
+                        );
+                    }
+                    verified.push(index);
+                }
+            }
+            verified.sort_unstable();
+            Settled::Match(verified)
+        }
+        other => other,
+    }
+}
+
+fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     if let Some((index, Seen::Unsettled(why))) = seen
         .iter()
         .enumerate()
@@ -2029,20 +2081,9 @@ fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     if seen.iter().any(|s| matches!(s, Seen::NotWhole)) {
         return Settled::Ambiguous(super::library_verification::EXACT_NOT_WHOLE.into());
     }
-    // A MAME software list only supports: when another catalogue verified the
-    // file, the list's short code neither names it nor makes them disagree.
-    // The list's own answer is still kept (it stays among `verified` below).
-    let is_list = |s: &Seen| {
-        matches!(s, Seen::Verified(identity)
-            if crate::database::names_games_by_short_code(identity.source.ecosystem))
-    };
-    let another_names_it = seen
-        .iter()
-        .any(|s| matches!(s, Seen::Verified(_) | Seen::Probable(_)) && !is_list(s));
     let named: Vec<(usize, &Option<String>)> = seen
         .iter()
         .enumerate()
-        .filter(|(_, s)| !(another_names_it && is_list(s)))
         .filter_map(|(index, s)| match s {
             Seen::Verified(identity) => Some((index, &identity.canonical.canonical_dat_name)),
             Seen::Probable(name) => Some((index, name)),

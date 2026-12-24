@@ -2158,6 +2158,7 @@ fn merge_combined_evidence_over(
 ) -> CombinedEvidenceResult {
     let mut exact = Vec::new();
     let mut source_ambiguities = Vec::new();
+    let mut list_ambiguities: Vec<String> = Vec::new();
     let mut non_exact = Vec::new();
     let per_catalogue: Vec<AuditVerdict> = catalogues
         .iter()
@@ -2171,13 +2172,27 @@ fn merge_combined_evidence_over(
                 algorithm,
             } => exact.push((catalogue, game_name.clone(), rom_name.clone(), *algorithm)),
             AuditVerdict::ExactMultipleCandidates { count, .. } => {
-                source_ambiguities.push(format!(
+                let text = format!(
                     "{} has {count} exact candidates",
                     catalogue.source.source_display_name
-                ))
+                );
+                if crate::database::names_games_by_short_code(Some(catalogue.ecosystem)) {
+                    list_ambiguities.push(text);
+                } else {
+                    source_ambiguities.push(text);
+                }
             }
             verdict => non_exact.push(verdict.clone()),
         }
+    }
+    // A software list only supports: when a catalogue that is no software list
+    // matched exactly, the list's own doubts (several entries for the same
+    // bytes, a bad dump mark) never block that match. Alone, they still do.
+    let another_names_it = exact
+        .iter()
+        .any(|(source, ..)| !crate::database::names_games_by_short_code(Some(source.ecosystem)));
+    if !another_names_it {
+        source_ambiguities.append(&mut list_ambiguities);
     }
     if !source_ambiguities.is_empty() {
         let evidence = exact
@@ -2202,6 +2217,10 @@ fn merge_combined_evidence_over(
         .iter()
         .zip(per_catalogue.iter())
         .filter(|(_, verdict)| matches!(verdict, AuditVerdict::Ambiguous { .. }))
+        .filter(|(catalogue, _)| {
+            !(another_names_it
+                && crate::database::names_games_by_short_code(Some(catalogue.ecosystem)))
+        })
         .filter_map(|(catalogue, _)| {
             let collected = crate::dat::audit::collect_crypto_candidates(known, &catalogue.index);
             (collected.consistent.is_empty() && !collected.unverifiable.is_empty()).then(|| {
@@ -4217,6 +4236,52 @@ game (
             matches!(verdict_of(&disagree), AuditVerdict::Ambiguous { .. }),
             "{:?}",
             verdict_of(&disagree)
+        );
+    }
+
+    /// A list that is itself unsure (the same bytes under two entries) never
+    /// blocks a match another catalogue verified; alone it still does.
+    #[test]
+    fn a_lists_own_doubt_never_blocks_a_match_another_catalogue_verified() {
+        let tree = tempfile::tempdir().unwrap();
+        let games = tree.path().join("games");
+        std::fs::create_dir(&games).unwrap();
+        let bytes = b"barbarian two";
+        std::fs::write(games.join("Barbarian II (1990)(Ocean).bin"), bytes).unwrap();
+        let named = tree.path().join("named.dat");
+        std::fs::write(
+            &named,
+            dat_entries(&[("Barbarian II", "Barbarian II.bin", bytes)]),
+        )
+        .unwrap();
+        let one = software_list_dat("barb2", "Barbarian II", "barb2.bin", bytes);
+        // The same list says the same bytes twice, under another short name.
+        let two = one.replace(
+            "</softwarelist>",
+            &software_list_dat("barb2a", "Barbarian II (alt)", "barb2a.bin", bytes)
+                .split("<software ")
+                .nth(1)
+                .map(|entry| format!("<software {}", entry.replace("</softwarelist>", "")))
+                .unwrap(),
+        ) + "</softwarelist>";
+        let list = tree.path().join("gx4000.xml");
+        std::fs::write(&list, two).unwrap();
+        let verdict_of = |outcome: &DatAuditOutcome| outcome.report.entries[0].verdict.clone();
+
+        let both = run(
+            vec![source(list.clone(), "list"), source(named, "named")],
+            games.clone(),
+        );
+        assert!(
+            matches!(verdict_of(&both), AuditVerdict::Exact { .. }),
+            "{:?}",
+            verdict_of(&both)
+        );
+        let alone = run(vec![source(list, "list")], games);
+        assert!(
+            !matches!(verdict_of(&alone), AuditVerdict::Exact { .. }),
+            "{:?}",
+            verdict_of(&alone)
         );
     }
 

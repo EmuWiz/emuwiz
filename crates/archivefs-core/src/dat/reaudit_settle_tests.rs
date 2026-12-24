@@ -59,26 +59,32 @@ fn verified(ecosystem: DatEcosystem, name: &str) -> Seen {
     }))
 }
 
-fn settle_of(seen: &[Seen]) -> Settled {
+/// Each answer with the kind of catalogue that gave it (software lists rank last).
+fn settle_of(seen: &[(Seen, DatEcosystem)]) -> Settled {
+    let answers: Vec<Seen> = seen.iter().map(|(answer, _)| answer.clone()).collect();
     let names: Vec<String> = (0..seen.len()).map(|n| format!("catalogue {n}")).collect();
     let ranks: Vec<u8> = seen
         .iter()
-        .map(|answer| match answer {
+        .map(|(answer, ecosystem)| match answer {
             Seen::Verified(identity) => naming_rank(
-                identity.source.ecosystem.unwrap(),
+                *ecosystem,
                 identity.canonical.canonical_dat_name.as_deref().unwrap(),
             ),
-            _ => 0,
+            _ => naming_rank(*ecosystem, ""),
         })
         .collect();
-    settle(seen, &names, &ranks)
+    settle(&answers, &names, &ranks)
+}
+
+fn v(ecosystem: DatEcosystem, name: &str) -> (Seen, DatEcosystem) {
+    (verified(ecosystem, name), ecosystem)
 }
 
 #[test]
 fn a_software_list_next_to_a_named_catalogue_neither_names_nor_disagrees() {
     let seen = [
-        verified(DatEcosystem::MAMESoftwareList, "barb2"),
-        verified(DatEcosystem::NoIntro, "Barbarian II"),
+        v(DatEcosystem::MAMESoftwareList, "barb2"),
+        v(DatEcosystem::NoIntro, "Barbarian II"),
     ];
     match settle_of(&seen) {
         Settled::Match(indexes) => assert_eq!(indexes, vec![0, 1]),
@@ -88,18 +94,56 @@ fn a_software_list_next_to_a_named_catalogue_neither_names_nor_disagrees() {
 
 #[test]
 fn a_software_list_alone_still_verifies() {
-    let seen = [verified(DatEcosystem::MAMESoftwareList, "barb2")];
+    let seen = [v(DatEcosystem::MAMESoftwareList, "barb2")];
     assert!(matches!(settle_of(&seen), Settled::Match(_)));
 }
 
 #[test]
 fn two_ordinary_catalogues_that_really_disagree_still_disagree() {
     let seen = [
-        verified(DatEcosystem::NoIntro, "Barbarian II"),
-        verified(DatEcosystem::Redump, "Something Else Entirely"),
-        verified(DatEcosystem::MAMESoftwareList, "barb2"),
+        v(DatEcosystem::NoIntro, "Barbarian II"),
+        v(DatEcosystem::Redump, "Something Else Entirely"),
+        v(DatEcosystem::MAMESoftwareList, "barb2"),
     ];
     assert!(matches!(settle_of(&seen), Settled::Ambiguous(_)));
+}
+
+/// A list that is itself unsure (the same bytes under two entries, or maybe
+/// not the whole game) never blocks a match another catalogue verified; alone
+/// it still does.
+#[test]
+fn a_lists_own_doubts_never_block_a_match_another_catalogue_verified() {
+    for doubt in [Seen::Ambiguous, Seen::NotWhole] {
+        let named = [
+            v(DatEcosystem::NoIntro, "Barbarian II"),
+            (doubt.clone(), DatEcosystem::MAMESoftwareList),
+        ];
+        match settle_of(&named) {
+            Settled::Match(indexes) => assert_eq!(indexes, vec![0]),
+            other => panic!(
+                "the doubt of a list blocked the match: {}",
+                describe(&other)
+            ),
+        }
+        let alone = [(doubt, DatEcosystem::MAMESoftwareList)];
+        assert!(matches!(settle_of(&alone), Settled::Ambiguous(_)));
+    }
+}
+
+/// Release numbers in front of a name do not make catalogues disagree, and a
+/// software list's short code does not either.
+#[test]
+fn a_list_code_does_not_spoil_the_one_release_of_two_catalogues() {
+    let seen = [
+        v(DatEcosystem::NoIntro, "MySims (World)"),
+        v(DatEcosystem::Redump, "z017 - MySims (World)"),
+        v(DatEcosystem::MAMESoftwareList, "mysims"),
+    ];
+    assert!(
+        matches!(settle_of(&seen), Settled::Match(_)),
+        "{}",
+        describe(&settle_of(&seen))
+    );
 }
 
 fn describe(settled: &Settled) -> String {
