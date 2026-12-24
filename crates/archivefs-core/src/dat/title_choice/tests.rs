@@ -298,19 +298,30 @@ fn a_known_bad_dump_has_one_word_and_one_sentence_and_only_for_that_state() {
 }
 
 #[test]
-fn a_disc_where_only_part_matched_has_its_own_phrase_and_is_not_a_bad_dump() {
-    for detail in [
-        crate::dat::chd_track_audit::FIRST_TRACK_ONLY,
-        crate::dat::chd_track_audit::TRACK_BAD_DUMP,
-    ] {
-        assert!(is_part_of_disc(detail), "{detail}");
-        assert!(!is_known_bad_dump(detail), "{detail}");
-        let identity = conflicting(detail);
-        assert_eq!(
-            no_choice_sentence(&identity).as_deref(),
-            Some(PART_OF_DISC_SENTENCE)
-        );
-    }
+fn a_disc_where_only_part_matched_has_its_own_phrase_and_a_bad_track_is_a_known_bad_dump() {
+    let detail = crate::dat::chd_track_audit::FIRST_TRACK_ONLY;
+    assert!(is_part_of_disc(detail));
+    assert!(!is_known_bad_dump(detail));
+    assert_eq!(
+        no_choice_sentence(&conflicting(detail)).as_deref(),
+        Some(PART_OF_DISC_SENTENCE)
+    );
     assert_eq!(PART_OF_DISC, "Only part of the disc matched");
+    // The disc DOES match here; one track is marked bad, so it is not "part of the disc".
+    let track = crate::dat::chd_track_audit::TRACK_BAD_DUMP;
+    assert!(is_known_bad_dump(track));
+    assert!(!is_part_of_disc(track));
+    assert_eq!(
+        known_bad_dump_sentence(track),
+        KNOWN_BAD_DUMP_TRACK_SENTENCE
+    );
+    assert_eq!(
+        no_choice_sentence(&conflicting(track)).as_deref(),
+        Some(KNOWN_BAD_DUMP_TRACK_SENTENCE)
+    );
+    assert_eq!(
+        known_bad_dump_sentence("matched only records (baddump)"),
+        KNOWN_BAD_DUMP_SENTENCE
+    );
     assert!(!is_part_of_disc("sizes differ"));
 }

@@ -228,8 +228,11 @@ pub enum NoChoiceKind {
     /// content to compare with.
     NoDump,
     /// A disc whose first track matches a catalogue disc but whose other
-    /// tracks do not, or whose catalogue entry marks a track as a bad dump.
+    /// tracks do not.
     PartOfDisc,
+    /// A disc that matches a catalogue entry which marks one of its tracks as
+    /// a bad dump or not dumped.
+    TrackBadDump,
     /// Any other disagreement: the saved detail is shown as it is.
     Other,
 }
@@ -266,7 +269,28 @@ pub fn is_part_of_disc(detail: &str) -> bool {
 /// Whether a saved disagreement (its detail text) is that state.
 #[must_use]
 pub fn is_known_bad_dump(detail: &str) -> bool {
-    no_choice_kind_of_detail(detail) == NoChoiceKind::BadDump
+    matches!(
+        no_choice_kind_of_detail(detail),
+        NoChoiceKind::BadDump | NoChoiceKind::TrackBadDump
+    )
+}
+
+/// The sentence for [`KNOWN_BAD_DUMP`] when only the state is known (no saved
+/// detail at hand): true for a file and for a disc track alike.
+pub const KNOWN_BAD_DUMP_ANY_SENTENCE: &str = "The catalogue lists this game, or one of its tracks, as a bad dump, so EmuWiz does not mark it as verified. You can still play it.";
+
+/// The sentence for a disc that matches a catalogue entry which marks one of
+/// its tracks as a bad dump or not dumped.
+pub const KNOWN_BAD_DUMP_TRACK_SENTENCE: &str = "This disc matches a catalogue entry, but the catalogue marks one of its tracks as a bad dump or not dumped, so EmuWiz does not mark it as verified. You can still play it.";
+
+/// The one sentence that goes with [`KNOWN_BAD_DUMP`] for this saved detail.
+#[must_use]
+pub fn known_bad_dump_sentence(detail: &str) -> &'static str {
+    if no_choice_kind_of_detail(detail) == NoChoiceKind::TrackBadDump {
+        KNOWN_BAD_DUMP_TRACK_SENTENCE
+    } else {
+        KNOWN_BAD_DUMP_SENTENCE
+    }
 }
 
 /// [`no_choice_kind`] from the saved detail alone, for views that hold only
@@ -283,9 +307,9 @@ pub fn no_choice_kind_of_detail(detail: &str) -> NoChoiceKind {
         } else {
             NoChoiceKind::BadDump
         }
-    } else if detail == super::chd_track_audit::FIRST_TRACK_ONLY
-        || detail == super::chd_track_audit::TRACK_BAD_DUMP
-    {
+    } else if detail == super::chd_track_audit::TRACK_BAD_DUMP {
+        NoChoiceKind::TrackBadDump
+    } else if detail == super::chd_track_audit::FIRST_TRACK_ONLY {
         NoChoiceKind::PartOfDisc
     } else {
         NoChoiceKind::Other
@@ -300,6 +324,7 @@ pub fn no_choice_sentence(identity: &PersistedLibraryDatIdentity) -> Option<Stri
         NoChoiceKind::BadDump => KNOWN_BAD_DUMP_SENTENCE.to_string(),
         NoChoiceKind::NoDump => "The catalogue lists this file only as a placeholder: it has no good dump to compare with, so EmuWiz does not mark it as verified. You can still play it.".to_string(),
         NoChoiceKind::PartOfDisc => PART_OF_DISC_SENTENCE.to_string(),
+        NoChoiceKind::TrackBadDump => KNOWN_BAD_DUMP_TRACK_SENTENCE.to_string(),
         NoChoiceKind::Other => match &identity.verification_state {
             DatVerificationState::Conflicting { detail } => {
                 format!("The evidence disagrees: {detail}.")

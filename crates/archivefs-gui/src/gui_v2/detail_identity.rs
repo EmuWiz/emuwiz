@@ -495,7 +495,7 @@ pub(super) fn identity_wording(
                 wording(
                     Confidence::Ambiguous,
                     archivefs_core::dat::title_choice::KNOWN_BAD_DUMP,
-                    archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE,
+                    archivefs_core::dat::title_choice::known_bad_dump_sentence(detail),
                 )
             }
             ReviewState::Conflict { detail }

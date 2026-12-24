@@ -98,7 +98,7 @@ pub(super) fn identity_diagnosis(
                     "The saved evidence matches more than one game.".into()
                 }
                 Some(ReviewState::Conflict { detail }) if archivefs_core::dat::title_choice::is_known_bad_dump(detail) => {
-                    archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE.into()
+                    archivefs_core::dat::title_choice::known_bad_dump_sentence(detail).into()
                 }
                 Some(ReviewState::Conflict { detail }) if archivefs_core::dat::title_choice::is_part_of_disc(detail) => {
                     archivefs_core::dat::title_choice::PART_OF_DISC_SENTENCE.into()
@@ -125,7 +125,7 @@ pub(super) fn identity_diagnosis(
                 if super::identity_review::partly(detail) {
                     "Only part of this game was matched.".into()
                 } else if archivefs_core::dat::title_choice::is_known_bad_dump(detail) {
-                    archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE.into()
+                    archivefs_core::dat::title_choice::known_bad_dump_sentence(detail).into()
                 } else if archivefs_core::dat::title_choice::is_part_of_disc(detail) {
                     archivefs_core::dat::title_choice::PART_OF_DISC_SENTENCE.into()
                 } else {

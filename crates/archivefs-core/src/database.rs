@@ -26388,6 +26388,7 @@ echo "$out"
             let bad = seed_archive(&database, "Bad.gba");
             let other = seed_archive(&database, "Other.gba");
             let disc = seed_archive(&database, "Disc.chd");
+            let track_disc = seed_archive(&database, "Track.chd");
             for (id, detail) in [
                 (
                     bad,
@@ -26400,6 +26401,10 @@ echo "$out"
                 (
                     disc,
                     crate::dat::chd_track_audit::FIRST_TRACK_ONLY.to_string(),
+                ),
+                (
+                    track_disc,
+                    crate::dat::chd_track_audit::TRACK_BAD_DUMP.to_string(),
                 ),
             ] {
                 let mut row = verified(
@@ -26417,6 +26422,10 @@ echo "$out"
             assert_eq!(states.get(&bad), Some(&LibraryDatState::KnownBadDump));
             assert_eq!(states.get(&other), Some(&LibraryDatState::Ambiguous));
             assert_eq!(states.get(&disc), Some(&LibraryDatState::PartOfDisc));
+            assert_eq!(
+                states.get(&track_disc),
+                Some(&LibraryDatState::KnownBadDump)
+            );
             assert_eq!(
                 LibraryDatState::PartOfDisc.short_label(),
                 Some("Only part of the disc matched")
