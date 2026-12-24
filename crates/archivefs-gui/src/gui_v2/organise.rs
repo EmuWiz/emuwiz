@@ -1529,7 +1529,26 @@ fn apply_plans(
                 .push(format!("{}: {why}", candidate.path.display())),
         }
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && !moves.is_empty()
+    {
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        // The person's lists are asked through the storage gate first, as a
+        // rename does: on a drive that does not answer none is read or
+        // written now. Every moved game is noted so the catch-up (next start,
+        // or Finish pending updates) follows it; a folder move cannot be
+        // caught up, so then the person is told the lists keep old places.
+        let moved: Vec<&str> = transactions
+            .iter()
+            .map(|transaction| transaction.transaction_id.as_str())
+            .collect();
+        let roots = match lists_wait(&home, &journal, &moved, !records.is_empty()) {
+            Ok(roots) => roots,
+            Err(sentence) => {
+                report.es_de = Some(sentence.to_string());
+                return (report, transactions, records);
+            }
+        };
         report.retroarch = relink::relink_playlists(&relink::playlist_dirs(&home), &moves);
         // Recorded for History under every transaction and folder move of
         // this run; never blocks the moves.
@@ -1538,7 +1557,6 @@ fn apply_plans(
             .map(|transaction| transaction.transaction_id.as_str())
             .chain(records.iter().map(|record| record.id.as_str()))
             .collect();
-        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
         if let Some(problem) = follow::record_event(
             &journal,
             &ids,
@@ -1552,7 +1570,6 @@ fn apply_plans(
         if !cfg!(test) {
             use archivefs_core::es_de_gamelist_relink as es_de;
             let es_de_root = es_de::es_de_root(&home);
-            let roots = es_de::rom_roots(&home);
             let running = es_de::es_de_may_be_running();
             let gamelists = follow::follow_gamelists_and_record(
                 &es_de_root,
@@ -1587,6 +1604,31 @@ fn apply_plans(
         }
     }
     (report, transactions, records)
+}
+
+/// Whether the person's lists can follow now: `Ok` with ES-DE's ROM folder,
+/// or `Err` with the sentence for the person when a drive with those lists
+/// does not answer. Then every moved game in `moved` is marked pending (the
+/// catch-up follows it later); a folder move cannot be caught up.
+fn lists_wait(
+    home: &std::path::Path,
+    journal: &std::path::Path,
+    moved: &[&str],
+    folder_moves: bool,
+) -> Result<Vec<PathBuf>, &'static str> {
+    use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+    let roots = archivefs_core::es_de_gamelist_relink::rom_roots_answering(home);
+    match roots {
+        Some(roots) if !follow::home_lists_not_answering(home) => Ok(roots),
+        _ => {
+            let noted = follow::mark_follows_pending(journal, moved) && !folder_moves;
+            Err(if noted {
+                follow::ORGANISE_LISTS_WAIT
+            } else {
+                follow::ORGANISE_LISTS_NOT_NOTED
+            })
+        }
+    }
 }
 
 /// Games the person assigned to a system that sit outside that system's
@@ -2235,5 +2277,62 @@ mod tests {
         assert!(lines[0].starts_with("52 picked games are"));
         assert_eq!(lines.len(), 1 + 50 + 1);
         assert_eq!(lines.last().unwrap(), "...and 2 more.");
+    }
+
+    #[test]
+    fn with_es_de_on_a_silent_drive_moved_games_are_noted_and_no_list_is_read() {
+        use archivefs_core::bounded_paths::{PathGate, with_gate};
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        let mounted = "/organise-lists-silent-test";
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        ));
+        let rom_folder = std::path::Path::new(mounted).join("ROMs");
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert_eq!(gate.ask(&rom_folder, move || held.recv().is_ok()), None);
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let settings = home.join("ES-DE/settings");
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::write(
+            settings.join("es_settings.xml"),
+            format!(
+                "<?xml version=\"1.0\"?>\n<string name=\"ROMDirectory\" value=\"{}\" />\n",
+                rom_folder.display()
+            ),
+        )
+        .unwrap();
+        let journal = temp.path().join("journal");
+        std::fs::create_dir_all(&journal).unwrap();
+
+        let started = std::time::Instant::now();
+        let said = with_gate(&gate, || {
+            lists_wait(&home, &journal, &["org-a", "org-b"], false)
+        });
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(said, Err(follow::ORGANISE_LISTS_WAIT));
+        assert_eq!(follow::pending_follow_count(&journal), 2, "both noted");
+
+        // A folder move cannot be caught up: the person is told so.
+        let said = with_gate(&gate, || lists_wait(&home, &journal, &["org-c"], true));
+        assert_eq!(said, Err(follow::ORGANISE_LISTS_NOT_NOTED));
+
+        // ES-DE's folder on an answering drive: the lists follow now.
+        std::fs::write(
+            settings.join("es_settings.xml"),
+            format!(
+                "<?xml version=\"1.0\"?>\n<string name=\"ROMDirectory\" value=\"{}\" />\n",
+                home.join("ROMs").display()
+            ),
+        )
+        .unwrap();
+        let said = with_gate(&gate, || lists_wait(&home, &journal, &["org-d"], false));
+        assert!(said.is_ok(), "{said:?}");
+        release.send(()).unwrap();
     }
 }

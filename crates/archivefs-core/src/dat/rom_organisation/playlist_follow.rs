@@ -1028,6 +1028,13 @@ fn marked_follow_pending(journal_dir: &Path, history_id: &str) -> bool {
     })
 }
 
+/// Marks every one of `history_ids` pending; whether all the marks are there.
+pub fn mark_follows_pending(journal_dir: &Path, history_ids: &[&str]) -> bool {
+    history_ids
+        .iter()
+        .all(|id| marked_follow_pending(journal_dir, id))
+}
+
 fn clear_follow_pending(journal_dir: &Path, history_id: &str) {
     if let Some(path) = record_path(&record_folder(journal_dir), history_id) {
         let _ = std::fs::remove_file(path.with_extension("pending"));
@@ -1570,6 +1577,13 @@ fn follow_in_home_locked(
     }
     (!lines.is_empty()).then(|| lines.join(" "))
 }
+
+/// "Organise my games" moved games while a drive with the person's lists did
+/// not answer: every moved game is noted, and the lists follow later.
+pub const ORGANISE_LISTS_WAIT: &str = "The games were moved. RetroArch, ES-DE or RomM lists on a drive that did not answer were not updated yet; EmuWiz updates them the next time it starts once that drive answers, or when you choose Finish pending artwork and game list updates.";
+/// The same, when not every move could be noted (a folder move, or a mark
+/// that could not be written).
+pub const ORGANISE_LISTS_NOT_NOTED: &str = "The games were moved. RetroArch, ES-DE or RomM lists on a drive that did not answer were not updated, and EmuWiz could not note every move for later: some of those lists still name the old places.";
 
 /// Said when the person's own lists were left for later: what is promised is
 /// exactly when [`finish_follows`] runs (the next start, or "Finish pending
