@@ -463,7 +463,7 @@ fn a_saved_flatpak_choice_that_is_gone_holds_and_kvm_does_not_start() {
 /// the player chose, the game is held and the Flatpak does not start.
 #[test]
 fn a_program_that_cannot_run_is_not_an_xemu_beside_the_flatpak() {
-    let mut fixture = Fixture::new();
+    let fixture = Fixture::new();
     std::fs::remove_file(fixture.home.join(".local/bin/xemu")).unwrap();
     let (_profile, launcher) = fixture.add_flatpak();
     let kvm = fixture.home.join("Applications/xemu-kvm");
@@ -716,4 +716,47 @@ fn a_gone_choice_and_a_file_that_cannot_run_hold_a_zip_too() {
     std::fs::set_permissions(&kvm, std::fs::Permissions::from_mode(0o644)).unwrap();
     set_in_memory_for_test("xemu", Some(Choice::Path { path: kvm }));
     assert!(fixture.zip_start().is_err(), "the chosen file cannot run");
+}
+
+/// Play once while the saved choices cannot be read: the xemu picked for this
+/// start starts, and nothing saved is touched.
+#[test]
+fn play_once_still_starts_the_picked_xemu_when_saved_choices_cannot_be_read() {
+    let mut fixture = Fixture::new();
+    let other = fixture.home.join(".local/bin/xemu");
+    fixture.readiness.launch_choices.preferences = Err("not valid".into());
+    fixture.readiness.xemu_once = Some(XemuOnce::Program(other.clone()));
+    assert_eq!(fixture.started_program().as_deref(), Some(other.as_path()));
+    assert_eq!(
+        format!("{:?}", fixture.readiness.launch_choices.preferences),
+        r#"Err("not valid")"#
+    );
+}
+
+/// The games' own xemu choices are read from the saved preferences: only
+/// Xbox games' own choices, never the system's.
+#[test]
+fn a_games_own_xemu_choices_are_read_from_the_saved_preferences() {
+    use archivefs_core::launch::launch_choice::{LaunchChoiceInputs, LaunchPreference};
+    let preferences = vec![
+        LaunchPreference::system("Xbox", "standalone/xemu/xemu:/flatpak"),
+        LaunchPreference::game("Xbox", "4D530002", "standalone/xemu/xemu:/native"),
+        LaunchPreference::game("GameCube", "GALE01", "standalone/dolphin/x"),
+    ];
+    let own = xemu_game_choices(LaunchChoiceInputs {
+        once: None,
+        preferences: Ok(&preferences),
+    });
+    assert_eq!(
+        own,
+        vec![("4D530002".to_string(), "xemu:/native".to_string())]
+    );
+    assert_eq!(
+        xemu_system_choice(LaunchChoiceInputs {
+            once: None,
+            preferences: Ok(&preferences),
+        })
+        .as_deref(),
+        Some("xemu:/flatpak")
+    );
 }

@@ -227,6 +227,15 @@ impl App {
                     workflows.app.emulator_readiness.launch_choices.inputs(),
                 )
             });
+            options.game_choices = self
+                .native_workflows
+                .as_ref()
+                .map(|workflows| {
+                    crate::emulator_setup::readiness_input::xemu_game_choices(
+                        workflows.app.emulator_readiness.launch_choices.inputs(),
+                    )
+                })
+                .unwrap_or_default();
             options.remembered = self.native_workflows.as_ref().and_then(|workflows| {
                 workflows
                     .app

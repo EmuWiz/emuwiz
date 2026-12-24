@@ -328,6 +328,7 @@ impl XemuStandalone {
             managed: Vec::new(),
             remembered: None,
             choice_profile: None,
+            game_choices: Vec::new(),
         }
     }
 }

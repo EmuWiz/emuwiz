@@ -118,6 +118,32 @@ pub(crate) fn xemu_system_choice(
     xemu_choice_for(inputs, None)
 }
 
+/// Every xemu setup the player chose for a single Xbox game: (the game's key
+/// as saved, the setup).
+pub(crate) fn xemu_game_choices(
+    inputs: archivefs_core::launch::launch_choice::LaunchChoiceInputs<'_>,
+) -> Vec<(String, String)> {
+    use archivefs_core::launch::launch_choice::LaunchPreferenceScope;
+    inputs
+        .preferences
+        .unwrap_or(&[])
+        .iter()
+        .filter(|preference| {
+            preference.scope == LaunchPreferenceScope::Game
+                && preference.platform_id == archivefs_core::launch::XEMU_SUPPORTED_PLATFORM_ID
+        })
+        .filter_map(|preference| {
+            Some((
+                preference.game_key.clone()?,
+                preference
+                    .option_id
+                    .strip_prefix("standalone/xemu/")?
+                    .to_owned(),
+            ))
+        })
+        .collect()
+}
+
 /// The xemu setup chosen for one game (`Some(key)`) or for the system.
 pub(crate) fn xemu_choice_for(
     inputs: archivefs_core::launch::launch_choice::LaunchChoiceInputs<'_>,

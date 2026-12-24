@@ -46,6 +46,23 @@ pub struct XemuStart {
     pub remembered: Option<String>,
     /// The xemu setup the player's saved choice for the system names.
     pub choice_profile: Option<String>,
+    /// The xemu setups the player chose for single games: (the game's key as
+    /// saved, the setup). A game's own choice stands above the system's.
+    pub game_choices: Vec<(String, String)>,
+}
+
+impl XemuStart {
+    /// The setup chosen for the game with this Xbox title ID: its own choice,
+    /// else the system's.
+    #[must_use]
+    pub fn choice_for(&self, title_id: &str) -> Option<&str> {
+        let key = crate::launch::launch_choice::preference_game_key(title_id);
+        self.game_choices
+            .iter()
+            .find(|(game, _)| *game == key || game.eq_ignore_ascii_case(title_id))
+            .map(|(_, profile)| profile.as_str())
+            .or(self.choice_profile.as_deref())
+    }
 }
 
 fn refusal(reason: impl Into<String>) -> StartFailure {
@@ -211,7 +228,8 @@ pub fn start_for_player(
     let (play_profile, play_program) = match crate::launch::decide_xemu(
         &roots,
         crate::launch::XemuDecisionInputs {
-            choice_profile: options.choice_profile.as_deref(),
+            choice_profile: options
+                .choice_for(identity.verified_xbox_title_id().unwrap_or_default()),
             remembered: options.remembered.as_deref(),
         },
     ) {
@@ -338,6 +356,28 @@ pub fn start_for_player(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A game's own choice stands above the system's; a game without one
+    /// takes the system's; with neither, nothing is chosen.
+    #[test]
+    fn a_games_own_xemu_choice_beats_the_systems() {
+        let start = |system: Option<&str>, own: &[(&str, &str)]| XemuStart {
+            choice_profile: system.map(str::to_owned),
+            game_choices: own
+                .iter()
+                .map(|(game, profile)| ((*game).to_owned(), (*profile).to_owned()))
+                .collect(),
+            ..XemuStart::default()
+        };
+        let both = start(Some("xemu:/flatpak"), &[("4D530002", "xemu:/native")]);
+        assert_eq!(both.choice_for("4D530002"), Some("xemu:/native"));
+        assert_eq!(both.choice_for("4D530003"), Some("xemu:/flatpak"));
+        assert_eq!(start(None, &[]).choice_for("4D530002"), None);
+        assert_eq!(
+            start(None, &[("4D530002", "xemu:/native")]).choice_for("4D530003"),
+            None
+        );
+    }
 
     /// The owner's rule (2026-12-22): the Flatpak is an alternative, never a
     /// fallback, and an unclear or missing choice starts nothing.

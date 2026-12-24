@@ -537,7 +537,18 @@ fn emulator_for(
                                 ..
                             }
                         ) {
-                            let inputs = crate::emulator_setup::play_copy::XemuPlayInputs::load();
+                            let mut inputs =
+                                crate::emulator_setup::play_copy::XemuPlayInputs::load();
+                            // The game's card already decided (its own choice
+                            // above the system's): Mr Wizzy says the same.
+                            if let archivefs_core::launch::LaunchTarget::Standalone {
+                                profile_id,
+                                ..
+                            } = &key.candidate.target
+                                && profile_id.starts_with("xemu:")
+                            {
+                                inputs.choice = Some(profile_id.clone());
+                            }
                             if let Some(roots) = inputs.roots() {
                                 return inputs.play_uses(&roots);
                             }
