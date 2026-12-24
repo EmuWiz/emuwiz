@@ -301,10 +301,48 @@ fn forget_check(rom: &Path) {
         .remove(rom);
 }
 
+/// A date as people read it, in local time: "14 November 2023, 22:13". The
+/// zone's offset is that of the moment itself, so a July save reads right in
+/// December. If this computer's time zone cannot be read, UTC is used and says so.
 fn when(seconds: Option<i64>) -> String {
-    seconds
-        .map(archivefs_core::format_unix_timestamp_utc)
-        .unwrap_or_else(|| "an unknown time".into())
+    match seconds {
+        Some(seconds) => readable_date(seconds, &|at| time::UtcOffset::local_offset_at(at).ok()),
+        None => "an unknown date".into(),
+    }
+}
+
+pub(crate) fn readable_date(
+    seconds: i64,
+    offset_at: &dyn Fn(time::OffsetDateTime) -> Option<time::UtcOffset>,
+) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let Ok(utc) = time::OffsetDateTime::from_unix_timestamp(seconds) else {
+        return "an unknown date".into();
+    };
+    let offset = offset_at(utc);
+    let at = utc.to_offset(offset.unwrap_or(time::UtcOffset::UTC));
+    format!(
+        "{} {} {}, {:02}:{:02}{}",
+        at.day(),
+        MONTHS[usize::from(u8::from(at.month())) - 1],
+        at.year(),
+        at.hour(),
+        at.minute(),
+        if offset.is_some() { "" } else { " (UTC)" }
+    )
 }
 
 /// The saves part of the Snes9x offer: the choice when the save beside the
@@ -387,6 +425,41 @@ pub(crate) enum BesideAnswer {
     Keep(BesideItem),
 }
 
+/// The two lines about the dates of the saves, and which is the newer when
+/// that is certain. The date of a save is the date of the progress: a copy
+/// EmuWiz made shows the date of the save it came from, never the moment of
+/// copying; when that is not known there is no "newest" at all.
+pub(crate) fn save_lines(item: &BesideItem) -> (String, String) {
+    let outside_newer = match (item.outside_modified_unix, item.inside_progress_unix) {
+        (Some(outside), Some(inside)) if outside != inside => Some(outside > inside),
+        _ => None,
+    };
+    let newest = |newer: bool| if newer { "  (newest)" } else { "" };
+    let yours = format!(
+        "Yours, in {}: saved {}{}",
+        item.outside
+            .parent()
+            .map_or_else(String::new, |folder| folder.display().to_string()),
+        when(item.outside_modified_unix),
+        newest(outside_newer == Some(true))
+    );
+    let theirs = match (item.inside_is_copy, item.inside_progress_unix) {
+        (true, Some(from)) => format!(
+            "EmuWiz's: a copy of your save from {}{}",
+            when(Some(from)),
+            newest(outside_newer == Some(false))
+        ),
+        (true, None) => "EmuWiz's: a copy of one of your saves (its date was not recorded)".into(),
+        (false, Some(own)) => format!(
+            "EmuWiz's: saved {}{}",
+            when(Some(own)),
+            newest(outside_newer == Some(false))
+        ),
+        (false, None) => "EmuWiz's: a save whose date is not certain".into(),
+    };
+    (yours, theirs)
+}
+
 fn kind_label(item: &BesideItem) -> String {
     match item.kind {
         BesideKind::BatterySave => "Battery save (the game's own save)".into(),
@@ -406,25 +479,10 @@ pub(crate) fn show_beside_items(
     for item in items {
         ui.add_space(4.0);
         ui.label(egui::RichText::new(kind_label(item)).strong());
-        let outside_newer = match (item.outside_modified_unix, item.inside_modified_unix) {
-            (Some(outside), Some(inside)) => Some(outside > inside),
-            _ => None,
-        };
-        let newest = |newer: bool| if newer { "  (newest)" } else { "" };
-        ui.small(format!(
-            "Yours, in {}: changed {}{}",
-            item.outside
-                .parent()
-                .map_or_else(String::new, |folder| folder.display().to_string()),
-            when(item.outside_modified_unix),
-            newest(outside_newer == Some(true))
-        ));
+        let (yours, theirs) = save_lines(item);
+        ui.small(yours);
         if item.replaces {
-            ui.small(format!(
-                "EmuWiz's: changed {}{}",
-                when(item.inside_modified_unix),
-                newest(outside_newer == Some(false))
-            ));
+            ui.small(theirs);
         } else {
             ui.small("EmuWiz has no save here yet.");
         }
@@ -1281,5 +1339,92 @@ mod tests {
             candidate.content.resolved_path = Some(path);
             assert_eq!(Request::offer(&plan, &candidate).is_ok(), offered, "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod save_date_tests {
+    use super::*;
+    use archivefs_core::launch::snes9x_saves::BesideKind;
+    use std::path::PathBuf;
+
+    const NOV_2023: i64 = 1_700_000_000; // 14 November 2023, 22:13 UTC
+    const DEC_2025: i64 = 1_766_000_000; // 17 December 2025
+
+    fn item(inside_progress: Option<i64>, is_copy: bool) -> BesideItem {
+        BesideItem {
+            name: "Game.srm".into(),
+            kind: BesideKind::BatterySave,
+            outside: PathBuf::from("/their/snes9x/Game.srm"),
+            inside: PathBuf::from("/emuwiz/Game.srm"),
+            replaces: true,
+            incompatible: None,
+            outside_modified_unix: Some(DEC_2025),
+            // The moment EmuWiz copied: later than both, and never the progress.
+            inside_modified_unix: Some(DEC_2025 + 86_400 * 7),
+            inside_progress_unix: inside_progress,
+            inside_is_copy: is_copy,
+            outside_sha: "o".into(),
+            inside_sha: Some("i".into()),
+            outside_clock: None,
+            inside_clock: None,
+        }
+    }
+
+    #[test]
+    fn an_old_save_imported_and_a_newer_one_still_open_marks_the_newer_one() {
+        let (yours, theirs) = save_lines(&item(Some(NOV_2023), true));
+        assert!(yours.ends_with("(newest)"), "{yours}");
+        assert!(
+            theirs.contains("a copy of your save from 14 November 2023"),
+            "{theirs}"
+        );
+        assert!(!theirs.contains("newest"), "{theirs}");
+    }
+
+    #[test]
+    fn a_game_played_since_makes_emuwizs_save_the_newest_by_its_own_date() {
+        let (yours, theirs) = save_lines(&item(Some(DEC_2025 + 86_400), false));
+        assert!(theirs.ends_with("(newest)"), "{theirs}");
+        assert!(!yours.contains("newest"), "{yours}");
+        assert!(!theirs.contains("a copy"), "{theirs}");
+    }
+
+    #[test]
+    fn an_unknown_date_shows_no_newest_mark_at_all() {
+        let (yours, theirs) = save_lines(&item(None, true));
+        assert!(!yours.contains("newest") && !theirs.contains("newest"));
+        assert!(theirs.contains("date was not recorded"), "{theirs}");
+    }
+
+    #[test]
+    fn dates_read_like_people_write_them_in_local_time() {
+        let plus_two = time::UtcOffset::from_hms(2, 0, 0).ok();
+        let fixed = |_| plus_two;
+        assert_eq!(readable_date(NOV_2023, &fixed), "15 November 2023, 00:13");
+        assert_eq!(
+            readable_date(NOV_2023, &|_| None),
+            "14 November 2023, 22:13 (UTC)"
+        );
+        assert!(!readable_date(NOV_2023, &fixed).contains('T'));
+    }
+
+    #[test]
+    fn each_date_uses_the_offset_of_its_own_moment_so_summer_and_winter_both_read_right() {
+        // Central Europe: +1 in winter, +2 in summer. A July save read in December.
+        let europe = |at: time::OffsetDateTime| {
+            let summer = (4..=9).contains(&u8::from(at.month()));
+            time::UtcOffset::from_hms(if summer { 2 } else { 1 }, 0, 0).ok()
+        };
+        let july_2025 = 1_752_000_000; // 8 July 2025, 18:40 UTC
+        assert_eq!(readable_date(july_2025, &europe), "8 July 2025, 20:40");
+        assert_eq!(readable_date(NOV_2023, &europe), "14 November 2023, 23:13");
+    }
+
+    #[test]
+    fn a_save_a_restore_wrote_has_no_date_and_no_mark() {
+        let (yours, theirs) = save_lines(&item(None, false));
+        assert!(theirs.contains("date is not certain"), "{theirs}");
+        assert!(!yours.contains("newest") && !theirs.contains("newest"));
     }
 }
