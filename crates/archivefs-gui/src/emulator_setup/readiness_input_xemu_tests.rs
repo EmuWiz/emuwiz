@@ -1392,14 +1392,12 @@ fn a_refusal_says_the_one_time_choice_still_stands() {
         "Plain."
     );
     // xemu: another game's success, another program's success, then its own.
-    let mut state = crate::launch_readiness_page::launch_choice::LaunchChoiceState {
-        once: Some(archivefs_core::launch::launch_choice::LaunchOnceChoice {
-            platform_id: "Xbox".into(),
-            game_key: "this".into(),
-            option_id: "standalone/xemu/xemu:/c".into(),
-        }),
-        ..Default::default()
-    };
+    let mut state = crate::launch_readiness_page::launch_choice::LaunchChoiceState::default();
+    state.once = Some(archivefs_core::launch::launch_choice::LaunchOnceChoice {
+        platform_id: "Xbox".into(),
+        game_key: "this".into(),
+        option_id: "standalone/xemu/xemu:/c".into(),
+    });
     state.xemu_started("another", "xemu:/c");
     assert!(state.once.is_some(), "another game's start");
     state.xemu_started("this", "xemu:/other");

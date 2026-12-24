@@ -144,6 +144,8 @@ fn the_real_states_report_starting_and_a_vanished_worker_as_failed() {
     macro_rules! check {
         ($state:expr, $stage:expr, $tuple:expr) => {{
             let (sender, receiver) = mpsc::channel();
+            // The states hold private fields; the script sets them directly.
+            #[allow(clippy::field_reassign_with_default)]
             let mut state = $state;
             state.tracked = Some($tuple($stage(receiver)));
             state.claim = one.clone();
