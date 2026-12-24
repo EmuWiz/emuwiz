@@ -229,7 +229,8 @@ pub fn start_for_player(
             )));
         }
     };
-    let play_copy = discover_xemu_profiles(&roots)
+    let decided = crate::launch::roots_for_start(&roots, &play_profile, &play_program);
+    let play_copy = discover_xemu_profiles(&decided)
         .profiles
         .into_iter()
         .find(|profile| profile.profile_id == play_profile)

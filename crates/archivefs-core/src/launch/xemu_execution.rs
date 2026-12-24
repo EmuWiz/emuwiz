@@ -1018,10 +1018,16 @@ pub fn decide_xemu_from(facts: &XemuFacts) -> XemuDecision {
     };
     // 1. Play once.
     if facts.once {
-        return match facts.setups.as_slice() {
-            [one] => start(one),
-            _ => XemuDecision::CannotStart {
+        // The one-time program's setups: one, or the one in xemu's own data
+        // folder when it has two (never a guess between two drives).
+        return match pick_setup(&facts.setups) {
+            Ok(Some(one)) => start(one),
+            Ok(None) => XemuDecision::CannotStart {
                 reason: "the xemu you picked for this start can't be started".into(),
+                others: Vec::new(),
+            },
+            Err(reason) => XemuDecision::CannotStart {
+                reason,
                 others: Vec::new(),
             },
         };
@@ -1110,6 +1116,63 @@ pub fn xemu_for_disc(
             remembered,
         },
     )
+}
+
+/// The roots for starting exactly the xemu that was decided (as a one-time
+/// choice is): discovery, binding and preflight then follow the decision and
+/// not the installation choice, which would refuse a game's or the system's
+/// own choice of another xemu. A one-time choice already in `roots` stands.
+#[must_use]
+pub fn roots_for_decided(
+    roots: &XemuProfileDiscoveryRoots,
+    decision: &XemuDecision,
+) -> XemuProfileDiscoveryRoots {
+    let mut decided = roots.clone();
+    if let XemuDecision::Start {
+        profile_id,
+        program,
+    } = decision
+        && decided.once.is_none()
+    {
+        decided.once = Some(once_for_start(roots, profile_id, program));
+    }
+    decided
+}
+
+/// [`roots_for_decided`] for a start given as profile and program.
+#[must_use]
+pub fn roots_for_start(
+    roots: &XemuProfileDiscoveryRoots,
+    profile_id: &str,
+    program: &std::path::Path,
+) -> XemuProfileDiscoveryRoots {
+    roots_for_decided(
+        roots,
+        &XemuDecision::Start {
+            profile_id: profile_id.to_owned(),
+            program: program.to_path_buf(),
+        },
+    )
+}
+
+fn once_for_start(
+    roots: &XemuProfileDiscoveryRoots,
+    profile_id: &str,
+    program: &std::path::Path,
+) -> crate::patch_manager::XemuOnce {
+    let flatpak = discover_xemu_profiles(roots)
+        .profiles
+        .iter()
+        .any(|profile| {
+            profile.profile_id == profile_id
+                && profile.installation_type
+                    == crate::patch_manager::XemuInstallationType::FlatpakUser
+        });
+    if flatpak {
+        crate::patch_manager::XemuOnce::Flatpak
+    } else {
+        crate::patch_manager::XemuOnce::Program(program.to_path_buf())
+    }
 }
 
 /// [`xemu_for_disc`] with the choice for the system, so a ZIP starts the
@@ -2084,7 +2147,23 @@ pub fn launch_xemu_from_zip(
     remembered: Option<&str>,
     choice_for: &dyn Fn(&str) -> Option<String>,
 ) -> Result<LaunchedXemuProcess, String> {
-    let path = staged.path().to_path_buf();
+    let (request, decided) = xemu_zip_request(staged.path(), roots, remembered, choice_for)?;
+    let mut process =
+        preflight_and_launch_xemu(&request, &decided).map_err(|error| format!("{error:?}"))?;
+    process.staged = Some(staged);
+    Ok(process)
+}
+
+/// The launch request for a disc image unpacked from a ZIP, and the roots
+/// that start exactly the xemu decided for it (see [`roots_for_decided`]).
+/// Starts nothing.
+pub fn xemu_zip_request(
+    path: &std::path::Path,
+    roots: &XemuProfileDiscoveryRoots,
+    remembered: Option<&str>,
+    choice_for: &dyn Fn(&str) -> Option<String>,
+) -> Result<(XemuLaunchRequest, XemuProfileDiscoveryRoots), String> {
+    let path = path.to_path_buf();
     let report = crate::launch::linked_content::inspect_row_identity(
         &path,
         Some(XEMU_SUPPORTED_PLATFORM_ID),
@@ -2099,6 +2178,7 @@ pub fn launch_xemu_from_zip(
         .ok_or("the disc in this ZIP has no readable Xbox title ID")?;
     let (profile_id, expected_executable) =
         xemu_for_unpacked_disc(roots, remembered, choice_for, &identity.game_key)?;
+    let decided = roots_for_start(roots, &profile_id, &expected_executable);
     let request = XemuLaunchRequest {
         selected_content_path: path,
         expected_platform_id: identity.platform_id.clone(),
@@ -2107,10 +2187,7 @@ pub fn launch_xemu_from_zip(
         profile_id,
         expected_executable,
     };
-    let mut process =
-        preflight_and_launch_xemu(&request, roots).map_err(|error| format!("{error:?}"))?;
-    process.staged = Some(staged);
-    Ok(process)
+    Ok((request, decided))
 }
 
 #[cfg(test)]

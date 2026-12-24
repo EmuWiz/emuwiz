@@ -180,6 +180,19 @@ fn xemu_profile_inputs(
     )
 }
 
+/// A decision's reason as a sentence of the card ("The xemu you chose can't
+/// be found." ...), the form the held card recognises as its own.
+fn xemu_card_words(reason: &str) -> String {
+    let mut words = reason.trim().to_owned();
+    if let Some(first) = words.get(..1) {
+        words.replace_range(..1, &first.to_uppercase());
+    }
+    if !words.ends_with(['.', '?', '!']) {
+        words.push('.');
+    }
+    words
+}
+
 /// What a worker works out about xemu for one Xbox game: the one decision
 /// and the settings folders it allows. Reads the disk; never on the window.
 pub(crate) fn xemu_look(
@@ -195,11 +208,15 @@ pub(crate) fn xemu_look(
             remembered,
         },
     );
-    let (inputs, default_profile) = xemu_profile_inputs_for(roots, program, &decision);
+    // The decided xemu is carried into discovery as a one-time choice is, so
+    // the installation choice cannot refuse a game's or the system's own.
+    let decided = archivefs_core::launch::roots_for_decided(roots, &decision);
+    let (inputs, default_profile) = xemu_profile_inputs_for(&decided, program, &decision);
     program_facts::XemuLook {
         decision,
         inputs,
         default_profile,
+        roots: decided,
     }
 }
 
@@ -226,7 +243,17 @@ fn xemu_profile_inputs_for(
             adapter_id: "xemu",
             profile_id: profile.profile_id.clone(),
             profile_path: Some(profile.configuration_path.clone()),
-            eligible: profile.eligible && allowed.as_deref() == Some(profile.profile_id.as_str()),
+            // A decision that starts one xemu allows only that one. With a
+            // question or a refusal every xemu that can start stays a choice
+            // the person can make (Play once, a default for this game), but
+            // none starts by itself: the plan is held (`hold_for_new_choice`).
+            eligible: profile.eligible
+                && match decision {
+                    archivefs_core::launch::XemuDecision::Start { .. } => {
+                        allowed.as_deref() == Some(profile.profile_id.as_str())
+                    }
+                    _ => true,
+                },
             // xemu's command planner performs its own MCPX/BIOS/EEPROM/HDD
             // health validation during preflight.
             firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
@@ -1918,6 +1945,9 @@ impl ReadinessSources<'_> {
         // Flatpak). Nothing is written to any configuration.
         let mut xemu_default_profile: Option<String> = None;
         let mut xemu_remembered_gone: Option<String> = None;
+        let mut xemu_decided_roots: Option<
+            archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+        > = None;
         let mut xemu_asks: Option<String> = None;
         let mut xemu_cannot: Option<String> = None;
         let mut xemu_others: Vec<archivefs_core::patch_manager::XemuOnce> = Vec::new();
@@ -2026,6 +2056,7 @@ impl ReadinessSources<'_> {
                 }
                 None => return not_checked("the xemu installations could not be looked at"),
             };
+            xemu_decided_roots = Some(look.roots);
             let decision = look.decision;
             let (mut inputs, default_profile) = (look.inputs, look.default_profile);
             xemu_default_profile = default_profile;
@@ -2039,9 +2070,6 @@ impl ReadinessSources<'_> {
             );
             match &decision {
                 archivefs_core::launch::XemuDecision::Ask(question) if roots.once.is_none() => {
-                    for input in inputs.iter_mut() {
-                        input.eligible = false;
-                    }
                     xemu_default_profile = None;
                     xemu_asks = Some(question.clone());
                 }
@@ -2328,8 +2356,13 @@ impl ReadinessSources<'_> {
         )
         .map(|mut roots| {
             // The one-time xemu is in the roots the request and the preflight
-            // use too (reviewer A): without it the button starts nothing.
+            // use too (reviewer A): without it the button starts nothing. So
+            // is the decided xemu, which the installation choice never
+            // overrules.
             roots.once = self.readiness.xemu_once.clone();
+            if let Some(decided) = xemu_decided_roots.take() {
+                roots = decided;
+            }
             launch_readiness_page::XemuLaunchContext {
                 discovery: archivefs_core::patch_manager::discover_xemu_profiles(&roots),
                 roots,
@@ -2788,6 +2821,16 @@ impl ReadinessSources<'_> {
         // After the unverified lane's own warning step: an Amiberry try on
         // the library-platform local route gets its "game not identified"
         // warning here, and a refused Amiberry shows its own reason.
+        // xemu asked or refused: every xemu that could start waits for the
+        // person (Fix, Play once or Choose another); none starts by itself.
+        if self.readiness.xemu_once.is_none()
+            && let Some(words) = xemu_asks.as_deref().or(xemu_cannot.as_deref())
+        {
+            archivefs_core::launch::launch_choice::hold_for_new_choice(
+                &mut plan,
+                &xemu_card_words(words),
+            );
+        }
         #[cfg(target_os = "linux")]
         crate::emulator_setup::amiga_adf::warn_unidentified_tries(
             &mut plan,
@@ -4098,7 +4141,10 @@ mod xemu_choice_tests {
         let mut gone_roots = roots.clone();
         gone_roots.explicit_executables = vec![gone.clone()];
         let (offered, default) = eligible(&gone_roots, Some(gone.as_path()));
-        assert!(offered.is_empty(), "{offered:?}");
+        // A gone choice: nothing is the default and nothing starts by itself;
+        // the xemus that can start stay choosable (Play once, a choice for this
+        // game) while the card is held.
+        assert_eq!(offered.len(), 2, "{offered:?}");
         assert_eq!(default, None);
 
         set_in_memory_for_test("xemu", Some(Choice::Path { path: kvm.clone() }));
@@ -4126,7 +4172,10 @@ mod xemu_choice_tests {
         let mut gone_roots = roots.clone();
         gone_roots.explicit_executables = vec![gone.clone()];
         let (inputs, default) = xemu_profile_inputs(&gone_roots, Some(gone.as_path()));
-        assert!(inputs.iter().all(|input| !input.eligible), "{inputs:?}");
+        // Nothing is the default (nothing starts by itself: the card is held
+        // with the reason); the xemus that can start stay choosable for
+        // Play once and for a choice for this game.
+        assert!(inputs.iter().all(|input| input.eligible), "{inputs:?}");
         assert_eq!(default, None);
     }
 
@@ -4150,7 +4199,7 @@ mod xemu_choice_tests {
         let (inputs, default) = xemu_profile_inputs(&roots, None);
         let eligible = inputs.iter().filter(|input| input.eligible).count();
         archivefs_core::patch_manager::set_xemu_flatpak_launcher_for_test(None);
-        assert_eq!(eligible, 0, "two xemus and none chosen: asked, {inputs:?}");
+        assert_eq!(eligible, 2, "two xemus stay choosable, {inputs:?}");
         assert_eq!(default, None, "no default between two xemus");
         // A program that is set is the default, and it is the program's own
         // settings folder (this check always runs).
@@ -4312,10 +4361,11 @@ mod xemu_choice_tests {
         // Both, different, the choice cannot start: a refusal in every route,
         // never the older setting and never the other xemu.
         let (default, zip, copy, eligible) = answers(&roots, Some(kvm), Some(&gone));
-        assert_eq!((default, zip, copy, eligible), (None, None, None, 0));
+        // (The xemus that can start stay choosable but none starts by itself.)
+        assert_eq!((default, zip, copy, eligible), (None, None, None, 2));
         // Only an older setting that cannot start: a refusal too.
         let (default, zip, copy, eligible) = answers(&roots, Some(&gone), None);
-        assert_eq!((default, zip, copy, eligible), (None, None, None, 0));
+        assert_eq!((default, zip, copy, eligible), (None, None, None, 2));
         // Nothing at all: no choice is invented; the routes agree.
         let (default, zip, copy, _) = answers(&roots, None, None);
         assert_eq!(default, zip, "{default:?} {zip:?}");

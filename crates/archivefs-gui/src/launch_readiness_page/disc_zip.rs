@@ -51,6 +51,12 @@ impl XemuZipChoices {
         }
     }
 
+    /// Why the saved choices cannot be read, when they cannot: a ZIP then
+    /// holds before it is unpacked, as an .iso does.
+    pub(crate) fn unreadable(&self) -> Option<&str> {
+        self.preferences.as_ref().err().map(String::as_str)
+    }
+
     /// The xemu setup chosen for `game_key` (or for the whole system when
     /// `None`), by the same precedence the game's card uses.
     pub(crate) fn for_game(&self, game_key: Option<&str>) -> Option<String> {
@@ -61,6 +67,32 @@ impl XemuZipChoices {
             },
             game_key,
         )
+    }
+}
+
+impl DiscZipRoots {
+    /// The check made before anything is unpacked: the emulator that would
+    /// start must exist and the saved choices must be readable.
+    pub(crate) fn hold_before_unpacking(&self) -> Result<(), String> {
+        match self {
+            DiscZipRoots::Xbox(roots, remembered, choice) => {
+                if let Some(why) = choice.unreadable() {
+                    return Err(format!(
+                        "EmuWiz could not read your saved emulator choices ({why}), so it will \
+                         not guess which xemu to start. Nothing was unpacked or started"
+                    ));
+                }
+                archivefs_core::launch::xemu_for_disc_with(
+                    roots,
+                    archivefs_core::launch::XemuDecisionInputs {
+                        choice_profile: choice.for_game(None).as_deref(),
+                        remembered: remembered.as_deref(),
+                    },
+                )
+                .map(drop)
+            }
+            DiscZipRoots::Xbox360(roots) => archivefs_core::launch::xenia_for_disc(roots).map(drop),
+        }
     }
 }
 
@@ -88,23 +120,11 @@ impl DiscZipRequest {
     }
 
     pub(super) fn execute(self) -> Result<StandaloneProcess, String> {
+        self.roots.hold_before_unpacking()?;
         let platform = match self.roots {
             DiscZipRoots::Xbox(..) => "Xbox",
             DiscZipRoots::Xbox360(_) => "Xbox360",
         };
-        match &self.roots {
-            DiscZipRoots::Xbox(roots, remembered, choice) => {
-                archivefs_core::launch::xemu_for_disc_with(
-                    roots,
-                    archivefs_core::launch::XemuDecisionInputs {
-                        choice_profile: choice.for_game(None).as_deref(),
-                        remembered: remembered.as_deref(),
-                    },
-                )
-                .map(drop)
-            }
-            DiscZipRoots::Xbox360(roots) => archivefs_core::launch::xenia_for_disc(roots).map(drop),
-        }?;
         let folder = disc_zip_stage::disc_play_folder()?;
         let settings = archivefs_core::disc_keep::DiscPlaySettings::load();
         let progress = &self.progress;

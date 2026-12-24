@@ -75,6 +75,8 @@ pub(crate) struct XemuLook {
     pub(crate) decision: archivefs_core::launch::XemuDecision,
     pub(crate) inputs: Vec<archivefs_core::launch::StandaloneProfileInput>,
     pub(crate) default_profile: Option<String>,
+    /// The roots that start exactly the decided xemu (see `roots_for_decided`).
+    pub(crate) roots: archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
 }
 
 impl ProgramFacts {
