@@ -451,6 +451,17 @@ fn path_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<PathBu
 /// Whether a file stored as it is uses a format the system's registry entry
 /// lists; games inside archives and systems the registry does not know are
 /// never second-guessed. The same rule as a source folder's default.
+/// Whether a system other than `platform` names `extension` as its own strong
+/// ending. The Apple IIGS shares its disk endings with the Apple II, so those
+/// do not count against it.
+fn another_system_owns_the_ending(platform: &str, extension: &str) -> bool {
+    crate::platform::PLATFORMS.iter().any(|other| {
+        other.id != platform
+            && !(platform == "Apple IIGS" && other.id == "Apple II")
+            && other.strong_extensions.contains(&extension)
+    })
+}
+
 pub(crate) fn format_fits(direct: bool, path: &Path, platform: &str) -> bool {
     if !direct {
         return true;
@@ -461,8 +472,10 @@ pub(crate) fn format_fits(direct: bool, path: &Path, platform: &str) -> bool {
     match crate::platform::platform_by_id(platform) {
         // A system known only by its folder (no file ending of its own) takes
         // whatever the folder holds: the folder is the only evidence there is.
+        // Files that clearly belong to another system (a `.nes`, a `.d64`)
+        // still do not: they stay out of this folder's system.
         Some(known) if known.strong_extensions.is_empty() && known.weak_extensions.is_empty() => {
-            true
+            !another_system_owns_the_ending(platform, &extension.to_ascii_lowercase())
         }
         Some(known) => known.accepts_extension(&extension.to_ascii_lowercase()),
         None => true,

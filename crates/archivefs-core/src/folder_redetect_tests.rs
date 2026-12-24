@@ -680,3 +680,18 @@ fn the_daphne_name_takes_no_game_from_a_system_that_has_it_and_sets_nothing_by_e
     assert_eq!(lib.system_of("daphne/Plain.iso"), folder_alias("Daphne"));
     assert_eq!(lib.system_of("arcade/Other.iso"), folder_alias("Arcade"));
 }
+
+#[test]
+fn a_folder_named_system_without_endings_never_takes_files_that_clearly_belong_to_another() {
+    let mut lib = Lib::new();
+    lib.game("apple-iigs/Game.iso", Some(("Apple IIGS", "folder_alias")));
+    lib.game("apple-iigs/Other.nes", Some(("Apple IIGS", "folder_alias")));
+    lib.game("apple-iigs/Disk.d64", Some(("Apple IIGS", "folder_alias")));
+    let candidates = folders::preview(&lib.db, &lib.store).unwrap();
+    let iigs = candidates
+        .iter()
+        .find(|candidate| candidate.folder.ends_with("apple-iigs"))
+        .unwrap();
+    assert_eq!(iigs.games, 1, "only the file no other system owns");
+    assert_eq!(iigs.left_out, 2, "the .nes and the .d64 stay out");
+}
