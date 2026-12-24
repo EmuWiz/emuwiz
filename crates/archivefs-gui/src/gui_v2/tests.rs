@@ -13818,3 +13818,86 @@ fn gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280() {
         "the search hint is shown whole"
     );
 }
+
+/// The owner's 1280 px window (2026-12-23 pictures): the small Refresh
+/// button lay on "Emulator Setup", and a past list being checked again
+/// showed two spinner lines saying the same thing.
+#[test]
+fn the_save_centre_button_row_and_check_note_fit_a_1280_window() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = true;
+    app.saves_states.inventory = Some(saves_inventory(vec![state_record(
+        PersistentStateType::NativeSave,
+        StateEmulator::RetroArch,
+    )]));
+    app.saves_states.kept_from = Some(0);
+    app.saves_states.loading = true;
+    app.router.current = Route::Section(Section::Saves);
+    for size in [[1280.0, 820.0], [1100.0, 820.0], [1920.0, 1080.0]] {
+        saves_frame(&context, &mut app, size);
+        let output = saves_frame(&context, &mut app, size);
+        let strings = text(&output);
+        assert!(
+            !strings
+                .iter()
+                .any(|value| value.contains("Checking save locations in the background")),
+            "a past list being checked again has one note, not two ({size:?})"
+        );
+        assert!(
+            strings
+                .iter()
+                .any(|value| value.contains("checking them again")),
+            "the past list says it is checked again ({size:?})"
+        );
+        let setup = text_bounds(&output, "Emulator Setup")
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("Emulator Setup is drawn at {size:?}"));
+        // Its button frame: the smallest drawn rectangle around its text.
+        let setup_frame = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if shape.rect.contains(setup.center())
+                        && shape.rect.height() >= 30.0
+                        && shape.rect.height() <= 60.0
+                        && shape.rect.width() < 400.0 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .unwrap_or(setup);
+        // The refresh button: the 40 x 40 square, the only one in the row.
+        let squares: Vec<egui::Rect> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if (shape.rect.width() - 40.0).abs() < 0.5
+                        && (shape.rect.height() - 40.0).abs() < 0.5 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !squares.is_empty(),
+            "the refresh button is drawn at {size:?}"
+        );
+        for square in squares {
+            assert!(
+                !square.intersects(setup_frame.shrink(0.5)),
+                "refresh {square:?} lies on Emulator Setup {setup_frame:?} at {size:?}"
+            );
+            assert!(
+                square.right() <= size[0],
+                "refresh is inside the window at {size:?}"
+            );
+        }
+    }
+}
