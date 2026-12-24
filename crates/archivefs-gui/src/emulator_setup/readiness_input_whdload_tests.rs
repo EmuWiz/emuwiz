@@ -292,6 +292,7 @@ fn a_chosen_program_that_has_gone_is_all_that_is_said_of_its_emulator() {
 struct Floppy {
     game: Game,
     roots: AmigaProfileDiscoveryRoots,
+    fs_uae: PathBuf,
     amiberry: PathBuf,
 }
 
@@ -301,8 +302,14 @@ impl Floppy {
     fn new(amiberry_set_up: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let place = |name: &str| root.path().join(name);
-        for folder in ["Amiga", "fs-uae", "amiberry", "amiberry/configs", "bin"] {
-            std::fs::create_dir(place(folder)).unwrap();
+        // The ordinary places for settings and programs, nothing set by hand.
+        for folder in [
+            "Amiga",
+            "config/fs-uae",
+            "config/amiberry/configs",
+            "home/Applications",
+        ] {
+            std::fs::create_dir_all(place(folder)).unwrap();
         }
         let path = place("Amiga/SunnyQuest.adf");
         let mut floppy = vec![0_u8; 901_120];
@@ -311,14 +318,14 @@ impl Floppy {
         let rom = place("made-up.rom");
         std::fs::write(&rom, b"not a real ROM").unwrap();
         std::fs::write(
-            place("fs-uae/fs-uae.conf"),
+            place("config/fs-uae/fs-uae.conf"),
             format!("amiga_model = A500\nkickstart_file = {}\n", rom.display()),
         )
         .unwrap();
-        std::fs::write(place("amiberry/amiberry.conf"), "").unwrap();
+        std::fs::write(place("config/amiberry/amiberry.conf"), "").unwrap();
         if amiberry_set_up {
             std::fs::write(
-                place("amiberry/configs/A500.uae"),
+                place("config/amiberry/configs/A500.uae"),
                 format!(
                     "config_description=A500\nchipset_compatible=A500\nkickstart_rom_file={}\njoyport1=joy0\n",
                     rom.display()
@@ -326,7 +333,10 @@ impl Floppy {
             )
             .unwrap();
         }
-        let (fs_uae, amiberry) = (place("bin/fs-uae"), place("bin/amiberry"));
+        let (fs_uae, amiberry) = (
+            place("home/Applications/fs-uae"),
+            place("home/Applications/Amiberry.AppImage"),
+        );
         for program in [&fs_uae, &amiberry] {
             crate::arcade_mame_probe::tests::write_script(program, "#!/bin/sh\nexit 0\n");
         }
@@ -334,15 +344,9 @@ impl Floppy {
             home: place("home"),
             xdg_config_home: place("config"),
             xdg_data_home: place("data"),
-            explicit_configuration_roots: vec![
-                (AmigaEmulatorKind::FsUae, place("fs-uae")),
-                (AmigaEmulatorKind::Amiberry, place("amiberry")),
-            ],
+            explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
-            explicit_executables: vec![
-                (AmigaEmulatorKind::FsUae, fs_uae),
-                (AmigaEmulatorKind::Amiberry, amiberry.clone()),
-            ],
+            explicit_executables: Vec::new(),
             known_version_outputs: Default::default(),
         };
         let report =
@@ -359,6 +363,7 @@ impl Floppy {
                 readiness: EmulatorReadinessState::default(),
             },
             roots,
+            fs_uae,
             amiberry,
         }
     }
@@ -385,11 +390,19 @@ impl Floppy {
         let _worker = crate::storage_gate::as_worker();
         let computer = &crate::emulator_setup::amiga_adf::TEST_COMPUTER;
         let database = self.game.root.path().join("no-library.sqlite3");
-        computer.set(Some((self.roots.clone(), database, identity)));
+        let mut roots = self.roots.clone();
         if let Some((emulator, program)) = copy {
             let path = program.to_path_buf();
+            // A picked program is looked at wherever it is.
+            let kind = if emulator == "Amiberry" {
+                AmigaEmulatorKind::Amiberry
+            } else {
+                AmigaEmulatorKind::FsUae
+            };
+            roots.explicit_executables.push((kind, path.clone()));
             set_in_memory_for_test(emulator, Some(Choice::Path { path }));
         }
+        computer.set(Some((roots, database, identity)));
         let input = self.game.input();
         if let Some((emulator, _)) = copy {
             set_in_memory_for_test(emulator, None);
@@ -470,8 +483,7 @@ fn a_picked_copy_alone_does_not_change_what_plays_a_floppy() {
         assert_eq!(plays(&input), Some("fsuae"), "known: {known}");
         assert_eq!(card(&input).held_choice, None);
 
-        let fs_uae = floppy.game.root.path().join("bin/fs-uae");
-        let input = floppy.input(known, Some(("FS-UAE", &fs_uae)));
+        let input = floppy.input(known, Some(("FS-UAE", &floppy.fs_uae)));
         assert_eq!(plays(&input), Some("fsuae"), "known: {known}");
         assert_eq!(card(&input).held_choice, None);
 
