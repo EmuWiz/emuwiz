@@ -143,7 +143,7 @@ impl BiosProjectionPageState {
         }
         let Some(result) = &self.result else {
             ui.separator();
-            ui.label("Choose a master BIOS root to begin a bounded read-only inspection.");
+            ui.label("Pick your BIOS folder above to see what is in it. EmuWiz only reads it.");
             return;
         };
         ui.separator();

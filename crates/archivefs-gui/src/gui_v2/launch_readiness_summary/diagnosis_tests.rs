@@ -1376,3 +1376,27 @@ fn a_chosen_flatpak_that_cannot_start_offers_one_button_to_the_other_copy() {
         );
     }
 }
+
+#[test]
+fn a_whdload_refusal_with_its_own_sentence_says_it_instead_of_a_safety_check() {
+    for kind in [
+        LaunchBlockerKind::WhdloadTargetMissing,
+        LaunchBlockerKind::WhdloadSlaveMissing,
+        LaunchBlockerKind::WhdloadProfileAmbiguous,
+        LaunchBlockerKind::WhdloadTargetUnsupported,
+        LaunchBlockerKind::WhdloadSlaveNotBound,
+    ] {
+        let summary = blocked_on("fsuae", &[kind]);
+        assert_eq!(summary.findings.len(), 1, "{kind:?}");
+        assert_eq!(
+            summary.findings[0].title, "EmuWiz will not start this Amiga game as it is",
+            "{kind:?}"
+        );
+        let text = text_of(&summary);
+        assert!(
+            !text.contains("can't safely prepare this launch"),
+            "{kind:?}"
+        );
+        assert!(text.contains("technical detail for"), "{kind:?}: {text}");
+    }
+}

@@ -344,6 +344,7 @@ pub(super) fn look(start: &Start<'_>) -> Kickstarts {
     let hands_over = version.is_some_and(|version| version >= HANDED_OVER_SINCE);
     let searched = hands_over.then(|| search_places(start.places, &open));
     let waiting = in_rom_folder(start.roms, &open);
+    let mut absent: Vec<(bool, &str)> = Vec::new();
     for (index, need) in open.iter().enumerate() {
         // One in Amiberry's own folder that it has not listed goes the same way.
         let listed_late = waiting.found[index]
@@ -391,7 +392,18 @@ pub(super) fn look(start: &Start<'_>) -> Kickstarts {
                 need.name
             )));
         } else {
-            out.say(need.probably, what_to_do(start, &need.name, version));
+            absent.push((need.probably, &need.name));
+        }
+    }
+    // One sentence for all of them: what to do is the same.
+    for probably in [false, true] {
+        let names: Vec<&str> = absent
+            .iter()
+            .filter(|(it, _)| *it == probably)
+            .map(|(_, name)| *name)
+            .collect();
+        if !names.is_empty() {
+            out.say(probably, what_to_do(start, &names.join(" and "), version));
         }
     }
     out
@@ -437,19 +449,20 @@ fn what_to_do(start: &Start<'_>, name: &str, version: Option<(u32, u32, u32)>) -
         return format!("Amiberry does not have {name}. {problem}");
     }
     match &places.remembered {
+        // What to do comes first: the Library card has room for two lines, and
+        // a folder's name can fill both.
         Some(folder) if !folder.is_dir() => format!(
-            "Amiberry does not have {name}, and your BIOS folder {} is not connected. Connect its \
-             drive.",
+            "Connect the drive with your BIOS folder. Amiberry does not have {name}, and {} is not \
+             connected.",
             folder.display()
         ),
         Some(folder) => format!(
-            "Neither Amiberry nor your BIOS folder {} has {name}. Put your own copy into your BIOS \
-             folder; any file name will do.",
+            "Put your own copy into your BIOS folder: {name}. Any file name will do. EmuWiz looked \
+             in {} and in Amiberry.",
             folder.display()
         ),
         None => format!(
-            "Amiberry does not have {name}. Pick your BIOS folder on the Firmware page if it is in \
-             there, or {by_hand}"
+            "Pick your BIOS folder on the Firmware page, or {by_hand} Amiberry does not have {name}."
         ),
     }
 }

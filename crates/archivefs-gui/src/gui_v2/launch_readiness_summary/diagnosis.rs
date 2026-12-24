@@ -443,10 +443,20 @@ const AMIBERRY_OWN_REASON: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+/// A WHDLoad refusal that has its own plain sentence (no start-up file, an
+/// unpacked folder, two sets of settings, ...): that sentence is the reason, not
+/// "a safety check declined".
+const WHDLOAD_OWN_REASON: Wording = Wording {
+    cause: Cause::SafetyRefusal,
+    title: "EmuWiz will not start this Amiga game as it is",
+    why: "That is the exact reason from EmuWiz's check of this game and your Amiga emulator's settings. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::ReviewProblem),
+};
+
 const WHDLOAD_HELPER_MISSING: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "An Amiga file this game needs is missing",
-    why: "WHDLoad games need a small Amiga program and an Amiga Kickstart that the emulator has to have. Your game file was found and is unchanged.",
+    why: "WHDLoad games need a small Amiga program called WHDLoad and a Kickstart, the system software that was built into the Amiga. The emulator has to have both. Your game file was found and is unchanged.",
     fix: Some(ReadinessAction::RecheckReadiness),
 };
 
@@ -582,6 +592,11 @@ fn own_refusal(blocker: &LaunchBlocker, adapter: Option<&str>) -> Option<(Wordin
         LaunchBlockerKind::MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
         LaunchBlockerKind::WhdloadExecutableMissing => WHDLOAD_PROGRAM_MISSING,
         LaunchBlockerKind::WhdloadHelperMissing => WHDLOAD_HELPER_MISSING,
+        LaunchBlockerKind::WhdloadTargetMissing
+        | LaunchBlockerKind::WhdloadSlaveMissing
+        | LaunchBlockerKind::WhdloadProfileAmbiguous
+        | LaunchBlockerKind::WhdloadTargetUnsupported
+        | LaunchBlockerKind::WhdloadSlaveNotBound => WHDLOAD_OWN_REASON,
         LaunchBlockerKind::AmiberryContentFormatUnsupported if adapter == Some("amiberry") => {
             AMIBERRY_REFUSES_FILE
         }
