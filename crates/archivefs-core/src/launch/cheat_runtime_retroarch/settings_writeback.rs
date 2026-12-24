@@ -499,7 +499,39 @@ pub fn write_back_checked(
 fn write_back_locked(w: &SettingsWriteback) -> Writeback {
     let mut left = LeftOut::default();
     let done = write_back_core(w, &mut left);
+    // Said once per settings file: the same sentence after every play would
+    // be noise, and nothing the person can do about it changes the next one.
+    if left.include_held_back && !matches!(done, Writeback::NotSaved(_)) && !first_time_told(w) {
+        left.include_held_back = false;
+    }
     left.wrap(done)
+}
+
+/// Whether the person has not yet been told that this settings file reads
+/// another one (a private marker in EmuWiz's data folder, one per file).
+/// Any trouble with the marker counts as "not told yet".
+fn first_time_told(w: &SettingsWriteback) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(data_dir) = w.kept_dir.parent() else {
+        return true;
+    };
+    let dir = data_dir.join("settings-told");
+    if fs::create_dir_all(&dir).is_err() {
+        return true;
+    }
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    let digest = Sha256::digest(w.real.as_os_str().as_bytes());
+    let name: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(format!("{name}.include")))
+    {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::AlreadyExists,
+    }
 }
 
 fn write_back_core(w: &SettingsWriteback, left: &mut LeftOut) -> Writeback {

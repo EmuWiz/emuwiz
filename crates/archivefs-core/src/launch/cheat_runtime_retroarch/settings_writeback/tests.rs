@@ -452,15 +452,32 @@ fn a_file_with_an_include_gets_no_added_settings() {
     assert!(matches!(&**done, Writeback::Saved { keys, .. } if keys == &["video_fullscreen"]));
     assert!(!fs::read_to_string(&w.real).unwrap().contains("fps_show"));
     assert!(r.words().contains("#include"), "{}", r.words());
-    // Nothing else changed: not "nothing changed" either.
+    // Said once per file: the next play with nothing else to save is plain
+    // "nothing changed", not the same sentence again.
     played(&c, &[("fps_show", "true")]);
     fs::write(&w.real, &real).unwrap();
+    assert_eq!(write_back(&w), Writeback::NothingChanged);
+}
+
+/// The first time nothing else changed, the sentence is the whole answer, not
+/// "nothing changed".
+#[test]
+fn an_include_file_with_nothing_else_to_save_is_told_once() {
+    let c = case();
+    let real = format!("#include \"more.cfg\"\n{REAL}");
+    fs::write(&c.w.real, &real).unwrap();
+    let w = SettingsWriteback {
+        real_sha256: sha256(real.as_bytes()),
+        ..c.w.clone()
+    };
+    played(&c, &[("fps_show", "true")]);
     let r = write_back(&w);
     assert!(
         matches!(&r, Writeback::Partly { done, .. } if **done == Writeback::NothingChanged),
         "{r:?}"
     );
     assert!(!r.words().contains("No RetroArch settings were changed"));
+    assert_eq!(write_back(&w), Writeback::NothingChanged);
 }
 
 /// A setting the file got meanwhile (by hand or from RetroArch elsewhere)
