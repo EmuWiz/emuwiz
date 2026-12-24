@@ -1008,12 +1008,20 @@ pub(crate) fn explain_candidates(
                 explained = true;
             }
         }
-        // The chosen program is what has to be put right first; a helper or
-        // set-up of the same emulator is not said on top of it.
-        if explained {
-            candidate
+        // A chosen program that is known to be gone stands in place of the
+        // emulator's own helper blocker (FS-UAE's WHDLoad start-up set): the
+        // helper cannot be set up for a program that is not there, and saying
+        // both confuses. Any other check's blocker is left as it is.
+        if !explained && entry.problem == Some(ChosenCopyProblem::Gone) {
+            if let Some(helper) = candidate
                 .blockers
-                .retain(|blocker| blocker.kind == LaunchBlockerKind::ProfileIneligible);
+                .iter_mut()
+                .find(|blocker| blocker.kind == LaunchBlockerKind::WhdloadHelperMissing)
+            {
+                helper.kind = LaunchBlockerKind::ProfileIneligible;
+                helper.detail.clone_from(&entry.sentence);
+                used = Some(entry.sentence.clone());
+            }
         }
     }
     used
