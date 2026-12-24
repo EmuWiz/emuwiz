@@ -6444,3 +6444,99 @@ fn an_undo_while_es_de_is_silent_never_leaves_a_list_naming_the_new_file() {
     );
     assert_eq!(pending_follow_count(&lib.journal()), 0);
 }
+
+/// Organise (and its Undo) reaches the follow without marking it pending
+/// first: the silent branch marks it itself, so the catch-up still finds it.
+#[test]
+fn an_unmarked_apply_and_undo_with_es_de_silent_are_marked_and_put_right_later() {
+    use super::playlist_follow::{
+        FollowKind, HOME_LISTS_WAIT, HOME_LISTS_WAIT_UNDO, applied_moves, finish_follows,
+        follow_in_home, pending_follow_count, undone_moves,
+    };
+    crate::test_environment::isolate_test_data();
+    let mounted = "/es-de-roms-silent-unmarked-test";
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let (home, list) = home_with_silent_es_de(&lib, &Path::new(mounted).join("ROMs"), &[&lib.game]);
+    let gate = gate_with_silent(mounted);
+    let silence = |gate: &std::sync::Arc<crate::bounded_paths::PathGate>| {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert_eq!(
+            gate.ask(&Path::new(mounted).join("ROMs"), move || held
+                .recv()
+                .is_ok()),
+            None
+        );
+        release
+    };
+    let answer_again = |release: std::sync::mpsc::Sender<()>| {
+        release.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    };
+
+    // Apply, never marked beforehand.
+    let release = silence(&gate);
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let id = outcome.transaction.transaction_id.clone();
+    // As Organise: no mark beforehand (this rename's own one is taken away).
+    let unmark = || {
+        let folder = super::playlist_follow::record_folder(&lib.journal());
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            if entry.path().extension().is_some_and(|x| x == "pending") {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        assert_eq!(pending_follow_count(&lib.journal()), 0);
+    };
+    unmark();
+    let said = crate::bounded_paths::with_gate(&gate, || {
+        follow_in_home(
+            Some(&home),
+            &lib.journal(),
+            &[id.as_str()],
+            FollowKind::Follow,
+            &applied_moves(&outcome.transaction),
+        )
+    });
+    assert_eq!(said.as_deref(), Some(HOME_LISTS_WAIT));
+    assert_eq!(
+        pending_follow_count(&lib.journal()),
+        1,
+        "marked by the follow"
+    );
+    assert_eq!(listed(&list), [lib.game.to_string_lossy()]);
+    answer_again(release);
+    crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
+    assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+
+    // Its Undo, never marked beforehand either.
+    let release = silence(&gate);
+    let before = outcome.transaction.clone();
+    let mut transaction = outcome.transaction;
+    rollback_organisation_transaction(
+        &mut transaction,
+        &lib.journal(),
+        &no_cancel(),
+        &preview.source_root,
+    )
+    .unwrap();
+    unmark();
+    let said = crate::bounded_paths::with_gate(&gate, || {
+        follow_in_home(
+            Some(&home),
+            &lib.journal(),
+            &[id.as_str()],
+            FollowKind::Undo,
+            &undone_moves(&before, &transaction),
+        )
+    });
+    assert_eq!(said.as_deref(), Some(HOME_LISTS_WAIT_UNDO));
+    assert_eq!(pending_follow_count(&lib.journal()), 1);
+    assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
+    answer_again(release);
+    crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
+    assert_eq!(listed(&list), [lib.game.to_string_lossy()], "put back");
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}

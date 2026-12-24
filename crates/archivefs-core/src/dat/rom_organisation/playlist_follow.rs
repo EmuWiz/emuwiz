@@ -1014,12 +1014,18 @@ pub fn bulk_transactions(journal_dir: &Path, ids: &[String]) -> Vec<RenameTransa
 /// once they have, so whatever stops that (the app closing, ES-DE being open,
 /// a failed write) is picked up by [`finish_follows`].
 pub fn mark_follow_pending(journal_dir: &Path, history_id: &str) {
+    // Best effort: without it only the retry is lost.
+    let _ = marked_follow_pending(journal_dir, history_id);
+}
+
+/// [`mark_follow_pending`], saying whether the mark is there now.
+fn marked_follow_pending(journal_dir: &Path, history_id: &str) -> bool {
     let folder = record_folder(journal_dir);
-    if let Some(path) = record_path(&folder, history_id) {
-        // Best effort: without it only the retry is lost.
-        let _ = std::fs::create_dir_all(&folder)
-            .and_then(|()| std::fs::write(path.with_extension("pending"), b""));
-    }
+    record_path(&folder, history_id).is_some_and(|path| {
+        std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(path.with_extension("pending"), b""))
+            .is_ok()
+    })
 }
 
 fn clear_follow_pending(journal_dir: &Path, history_id: &str) {
@@ -1453,10 +1459,18 @@ fn follow_in_home_locked(
     if let Some(home) = home
         && home_lists_not_answering(home)
     {
+        // Marked here, whoever called (Organise and its Undo set no mark
+        // beforehand): the catch-up finds it. Only a mark really written is
+        // promised.
+        let marked = history_ids
+            .iter()
+            .all(|id| marked_follow_pending(journal_dir, id));
         return Some(
-            match kind {
-                FollowKind::Undo => HOME_LISTS_WAIT_UNDO,
-                FollowKind::Follow => HOME_LISTS_WAIT,
+            match (kind, marked) {
+                (FollowKind::Undo, true) => HOME_LISTS_WAIT_UNDO,
+                (FollowKind::Follow, true) => HOME_LISTS_WAIT,
+                (FollowKind::Undo, false) => HOME_LISTS_NOT_NOTED_UNDO,
+                (FollowKind::Follow, false) => HOME_LISTS_NOT_NOTED,
             }
             .to_string(),
         );
@@ -1542,6 +1556,11 @@ fn follow_in_home_locked(
 pub const HOME_LISTS_WAIT: &str = "The games were renamed. RetroArch, ES-DE or RomM lists on a drive that did not answer were not updated yet; EmuWiz updates them the next time it starts once that drive answers, or when you choose Finish pending artwork and game list updates.";
 /// The same after an Undo.
 pub const HOME_LISTS_WAIT_UNDO: &str = "The games were put back. RetroArch, ES-DE or RomM lists on a drive that did not answer were not updated yet; EmuWiz updates them the next time it starts once that drive answers, or when you choose Finish pending artwork and game list updates.";
+
+/// Said when the lists were left and the note for later could not be written.
+pub const HOME_LISTS_NOT_NOTED: &str = "The games were renamed. RetroArch, ES-DE or RomM lists on a drive that did not answer were not updated, and EmuWiz could not note this for later: those lists still name the old files.";
+/// The same after an Undo.
+pub const HOME_LISTS_NOT_NOTED_UNDO: &str = "The games were put back. RetroArch, ES-DE or RomM lists on a drive that did not answer were not updated, and EmuWiz could not note this for later: those lists may still name the new files.";
 
 /// Whether a folder the person's own lists live in does not answer (or its
 /// drive is disconnected): `home`'s RetroArch playlist folders, ES-DE's
