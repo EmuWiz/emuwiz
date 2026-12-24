@@ -3399,15 +3399,16 @@ impl App {
                                     );
                                 }
                                 Payload::PersistentStateInventory {
-                                    inventory,
+                                    mut inventory,
+                                    silent,
                                     cheat_failures,
                                     adoption_offers,
                                     adopted,
                                     state_names,
-                                    name_matches,
+                                    mut name_matches,
                                     suggestions,
                                     content_hints,
-                                    modified,
+                                    mut modified,
                                     change_epoch,
                                     generation,
                                 } => {
@@ -3417,6 +3418,21 @@ impl App {
                                         self.saves_states.cancel = None;
                                     }
                                     if self.saves_states.accepts_check(generation, change_epoch) {
+                                        // Folders that did not answer keep the
+                                        // saves the list had there (marked).
+                                        saves_states::keep_unanswered_saves(
+                                            &mut inventory,
+                                            &mut modified,
+                                            &mut name_matches,
+                                            self.saves_states.inventory.as_ref().map(|before| {
+                                                (
+                                                    before,
+                                                    &self.saves_states.modified,
+                                                    &self.saves_states.name_matches,
+                                                )
+                                            }),
+                                            &silent,
+                                        );
                                         // A fresh check replaces the kept one whole.
                                         self.saves_states.fresh_list_shown();
                                         // Kept for the next opening: only a check

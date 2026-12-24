@@ -799,6 +799,9 @@ pub(super) enum Payload {
         /// by the worker: the Save Centre shows dates, and the page thread
         /// never touches a file.
         modified: super::save_centre_rows::Modified,
+        /// Save folders left out because their storage did not answer: the
+        /// saves listed there before are kept, marked as not checked.
+        silent: Vec<std::path::PathBuf>,
         change_epoch: u64,
         generation: u64,
     },
@@ -2079,7 +2082,7 @@ pub(super) fn execute(
                 super::saves_states::first_look,
             );
             roots = answering;
-            stage("save folders answering", silent.len());
+            stage("save folders answering", silent.folders.len());
             stop_if_superseded!();
             let (card_roots, cards_unread) = super::saves_states::memory_card_roots(&roots);
             roots.extend(card_roots);
@@ -2093,7 +2096,7 @@ pub(super) fn execute(
                 archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
             inventory.keep_cards_as_cards();
             inventory.warnings.extend(cards_unread);
-            inventory.warnings.extend(silent);
+            inventory.warnings.extend(silent.warnings.iter().cloned());
             stage("saves read", inventory.records.len());
             stop_if_superseded!();
             // States EmuWiz saw written while it ran a game are tied to it.
@@ -2153,6 +2156,7 @@ pub(super) fn execute(
                 modified,
                 change_epoch,
                 inventory,
+                silent: silent.folders,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
                 adoption_offers: archivefs_core::sram_provenance::adoption_offers(),
                 adopted: archivefs_core::sram_provenance::adopted_saves(),

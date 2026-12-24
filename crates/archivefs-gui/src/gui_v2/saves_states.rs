@@ -425,8 +425,8 @@ pub(super) fn roots_that_answer(
     roots: Vec<PersistentStateRoot>,
     gate: &archivefs_core::bounded_paths::PathGate,
     look: impl Fn(std::path::PathBuf) + Clone + Send + 'static,
-) -> (Vec<PersistentStateRoot>, Vec<String>) {
-    let mut silent = Vec::new();
+) -> (Vec<PersistentStateRoot>, Silent) {
+    let mut silent = Silent::default();
     let answering = roots
         .into_iter()
         .filter(|root| {
@@ -434,16 +434,86 @@ pub(super) fn roots_that_answer(
             let look = look.clone();
             let answered = gate.ask(&root.path, move || look(path)).is_some();
             if !answered {
-                silent.push(format!(
+                silent.warnings.push(format!(
                     "{}: {} {DID_NOT_ANSWER}",
                     root.emulator.as_str(),
                     root.path.display()
                 ));
+                silent.folders.push(root.path.clone());
             }
             answered
         })
         .collect();
     (answering, silent)
+}
+
+/// The save folders a check left out because their storage did not answer.
+#[derive(Debug, Default, Clone)]
+pub(super) struct Silent {
+    pub(super) folders: Vec<std::path::PathBuf>,
+    /// One warning per folder, ending in [`DID_NOT_ANSWER`].
+    pub(super) warnings: Vec<String>,
+}
+
+/// The note on a save kept from the last check because its folder did not
+/// answer this time.
+pub(super) const KEPT_FROM_LAST_CHECK: &str =
+    "Not checked this time: its save location did not answer. Shown as it was at the last check.";
+
+/// A fresh check that left folders out (they did not answer) keeps the saves
+/// the list before it had there, marked as not checked this time, with
+/// their dates and name matches: a folder that hangs never makes its saves
+/// look gone, on the page or in the kept list for the next start. Saves of
+/// folders that did answer are exactly as the fresh check found them.
+pub(super) fn keep_unanswered_saves(
+    fresh: &mut archivefs_core::persistent_state_inventory::PersistentStateInventory,
+    modified: &mut super::save_centre_rows::Modified,
+    name_matches: &mut NameMatches,
+    before: Option<(
+        &archivefs_core::persistent_state_inventory::PersistentStateInventory,
+        &super::save_centre_rows::Modified,
+        &NameMatches,
+    )>,
+    silent: &[std::path::PathBuf],
+) {
+    let Some((before, before_modified, before_matches)) = before else {
+        return;
+    };
+    if silent.is_empty() {
+        return;
+    }
+    let listed: std::collections::BTreeSet<std::path::PathBuf> = fresh
+        .records
+        .iter()
+        .map(|record| record.path.clone())
+        .collect();
+    let mut kept = false;
+    for record in &before.records {
+        if listed.contains(&record.path)
+            || !silent.iter().any(|folder| record.path.starts_with(folder))
+        {
+            continue;
+        }
+        let mut record = record.clone();
+        if !record
+            .warnings
+            .iter()
+            .any(|warning| warning == KEPT_FROM_LAST_CHECK)
+        {
+            record.warnings.push(KEPT_FROM_LAST_CHECK.into());
+        }
+        if let Some(when) = before_modified.get(&record.path) {
+            modified.insert(record.path.clone(), *when);
+        }
+        if let Some(found) = before_matches.get(&record.path) {
+            name_matches.insert(record.path.clone(), found.clone());
+        }
+        fresh.records.push(record);
+        kept = true;
+    }
+    if kept {
+        super::save_centre_rows::newest_first(&mut fresh.records, modified);
+    }
 }
 
 /// The first look at a save folder: its own entry and, for a folder, its
@@ -1373,6 +1443,15 @@ fn show_records(
             (
                 "No saves found for this game",
                 "No save or state record has explicit identity evidence for the selected game. Review unassigned records from the full inventory if needed.",
+            )
+        } else if inventory
+            .warnings
+            .iter()
+            .any(|warning| warning.ends_with(DID_NOT_ANSWER))
+        {
+            (
+                "Some save locations were not checked",
+                "A save location did not answer in time, so it was not read; it is named above. Any saves there are not listed here, which does not mean they are gone. Refresh tries again.",
             )
         } else if inventory.roots_inspected == 0 {
             (
@@ -4184,9 +4263,87 @@ mod tests {
                 .collect::<Vec<_>>(),
             [local]
         );
-        assert_eq!(silent.len(), 1);
-        assert!(silent[0].contains(&hanging.display().to_string()));
-        assert!(silent[0].ends_with(DID_NOT_ANSWER));
+        assert_eq!(silent.folders, [hanging.clone()]);
+        assert_eq!(silent.warnings.len(), 1);
+        assert!(silent.warnings[0].contains(&hanging.display().to_string()));
+        assert!(silent.warnings[0].ends_with(DID_NOT_ANSWER));
+    }
+
+    /// ORACLE: a folder that did not answer never makes its saves look gone.
+    /// The fresh check keeps what the list before had there, marked as not
+    /// checked this time (so the kept list for the next start keeps them
+    /// too); saves of folders that answered are as the fresh check found.
+    #[test]
+    fn saves_in_a_folder_that_did_not_answer_are_kept_marked_not_dropped() {
+        use archivefs_core::persistent_state_inventory::PersistentStateInventory;
+        let record = |path: &str| {
+            let mut record = record_at(path);
+            record.warnings.clear();
+            record
+        };
+        let share = std::path::PathBuf::from("/net/share/saves");
+        let before = PersistentStateInventory {
+            records: vec![
+                record("/net/share/saves/zelda.srm"),
+                record("/home/me/saves/mario.srm"),
+                record("/home/me/saves/deleted.srm"),
+            ],
+            warnings: vec![],
+            roots_inspected: 2,
+            read_only: true,
+        };
+        let before_modified: super::super::save_centre_rows::Modified = [
+            (std::path::PathBuf::from("/net/share/saves/zelda.srm"), 100),
+            (std::path::PathBuf::from("/home/me/saves/mario.srm"), 50),
+        ]
+        .into();
+        let mut fresh = PersistentStateInventory {
+            records: vec![record("/home/me/saves/mario.srm")],
+            warnings: vec![format!("RetroArch: {} {DID_NOT_ANSWER}", share.display())],
+            roots_inspected: 1,
+            read_only: true,
+        };
+        let mut modified: super::super::save_centre_rows::Modified =
+            [(std::path::PathBuf::from("/home/me/saves/mario.srm"), 60)].into();
+        let mut matches = NameMatches::default();
+        keep_unanswered_saves(
+            &mut fresh,
+            &mut modified,
+            &mut matches,
+            Some((&before, &before_modified, &NameMatches::default())),
+            std::slice::from_ref(&share),
+        );
+        let paths: Vec<_> = fresh.records.iter().map(|r| r.path.clone()).collect();
+        assert_eq!(
+            paths,
+            [
+                std::path::PathBuf::from("/net/share/saves/zelda.srm"),
+                std::path::PathBuf::from("/home/me/saves/mario.srm"),
+            ],
+            "kept from the share (newest first); a save gone from a folder that answered is gone"
+        );
+        assert!(
+            fresh.records[0]
+                .warnings
+                .iter()
+                .any(|w| w == KEPT_FROM_LAST_CHECK)
+        );
+        assert!(
+            fresh.records[1].warnings.is_empty(),
+            "checked now: as found"
+        );
+        assert_eq!(modified.get(&paths[0]), Some(&100));
+        // Nothing left out: the fresh check stands as it is.
+        let mut alone = fresh.clone();
+        let count = alone.records.len();
+        keep_unanswered_saves(
+            &mut alone,
+            &mut modified,
+            &mut matches,
+            Some((&before, &before_modified, &NameMatches::default())),
+            &[],
+        );
+        assert_eq!(alone.records.len(), count);
     }
 
     /// R6 (review C): a PS2 Save Vault restore or a Save Editor Apply/Undo

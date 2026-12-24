@@ -13947,3 +13947,36 @@ fn the_save_centre_offers_to_look_now_when_the_library_takes_long() {
     assert!(app.saves_states.loading);
     assert!(!app.saves_states.before_library);
 }
+
+/// ORACLE 2026-12-24: a save location that did not answer is named and
+/// said to be not checked; the page never says there are no saves.
+#[test]
+fn a_save_location_that_did_not_answer_is_named_never_shown_as_no_saves() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut inventory = saves_inventory(Vec::new());
+    inventory.warnings.push(format!(
+        "RetroArch: /net-share/retroarch/saves {}",
+        super::saves_states::DID_NOT_ANSWER
+    ));
+    app.saves_states.inventory = Some(inventory);
+    app.router.current = Route::Section(Section::Saves);
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("did not answer in time and were not read")),
+        "the note above the list"
+    );
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("Some save locations were not checked"))
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains("No saves found yet")),
+        "never 'no saves' for a location that was not read"
+    );
+}
