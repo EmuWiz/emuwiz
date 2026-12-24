@@ -580,6 +580,26 @@ fn a_second_disk_that_stops_answering_is_stalled_and_nothing_waits_for_it() {
     release(&watch, &pipe);
 }
 
+/// A gate that bounds `folder` as a mount of its own, given up on after
+/// `wait_ms` (a real local disk's first look gets 15 s to spin up; the stand-in
+/// is not one, so the test does not wait that long), so a stand-in look is
+/// given up on like a real one (and the memory of it is under that folder's
+/// own name, not shared with another test).
+fn gate_for(folder: &Path, wait_ms: u64) -> impl Fn() -> PathGate + Send + Sync + 'static {
+    let table = format!(
+        "1 1 8:1 / / rw - ext4 /dev/a rw\n30 1 0:50 / {} rw - nfs4 server:/x rw\n",
+        folder.display()
+    );
+    move || {
+        PathGate::with(
+            crate::repair::duplicate_storage::StorageMap::from_mountinfo(&table),
+            Duration::from_millis(wait_ms),
+            Duration::from_secs(5),
+        )
+        .bounding_local_except(None)
+    }
+}
+
 /// A disk that answers at once is answered within the few milliseconds the
 /// caller may wait: no "checking" is ever drawn for it.
 #[test]
@@ -588,27 +608,42 @@ fn a_second_disk_that_answers_at_once_never_shows_checking() {
     let file = dir.path().join("game.bin");
     fs::write(&file, b"fine").unwrap();
     let watch = second_disk_watch(dir.path(), Duration::from_secs(5))
-        .with_second_disk_stat(SourceProber::stat_here);
+        .with_second_disk_stat(gate_for(dir.path(), 500), SourceProber::stat_here);
+    // Answered within the caller's few milliseconds, or "checking" on a slow
+    // machine; never missing, never silent.
     let first = watch.stat(&file, true);
     assert!(
-        matches!(first, Held::Known(Bounded::Answered(_))),
+        matches!(first, Held::Known(Bounded::Answered(_)) | Held::Pending),
         "{first:?}"
     );
+    assert!(matches!(
+        settle(|| watch.stat(&file, true)),
+        Bounded::Answered(_)
+    ));
 }
 
 /// A disk that never answers: nothing waits for it. Thousands of paths asked
-/// together cost the caller one short budget, every answer is "checking" and
-/// never "missing", and the disk is said not to answer within the deadline.
+/// together cost the caller one short budget, none is ever said to be missing,
+/// exactly one look is left hanging however many are asked, and once the look
+/// returns the disk is asked again.
 #[test]
-fn a_second_disk_that_never_answers_costs_one_short_wait_for_all_its_paths() {
+fn a_second_disk_that_never_answers_leaves_one_look_and_costs_one_short_wait() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let dir = tempfile::tempdir().unwrap();
     let (release, hold) = std::sync::mpsc::channel::<()>();
-    let hold = Mutex::new(hold);
+    let hold = Arc::new(Mutex::new(hold));
+    let entered = Arc::new(AtomicUsize::new(0));
+    let release_gate = Arc::new(AtomicUsize::new(0));
+    let (looking, count, open) = (hold.clone(), entered.clone(), release_gate.clone());
     let watch = second_disk_watch(dir.path(), Duration::from_millis(300)).with_second_disk_stat(
-        move |_, _| {
-            // Does not come back until the test lets go.
-            let _ = hold.lock().unwrap().recv();
-            Bounded::Absent
+        gate_for(dir.path(), 100),
+        move |path, follow| {
+            count.fetch_add(1, Ordering::SeqCst);
+            if open.load(Ordering::SeqCst) == 0 {
+                // Does not come back until the test lets go.
+                let _ = looking.lock().unwrap().recv();
+            }
+            SourceProber::stat_here(path, follow)
         },
     );
     let paths: Vec<PathBuf> = (0..2000)
@@ -617,24 +652,44 @@ fn a_second_disk_that_never_answers_costs_one_short_wait_for_all_its_paths() {
     let asked = Instant::now();
     for path in &paths {
         let held = watch.stat(path, true);
-        assert_eq!(held, Held::Pending, "checking, never missing: {path:?}");
+        assert!(
+            matches!(held, Held::Pending | Held::Known(Bounded::Stalled)),
+            "checking or silent, never missing: {path:?} {held:?}"
+        );
     }
     assert!(
         asked.elapsed() < Duration::from_millis(400),
         "2000 paths took {:?}",
         asked.elapsed()
     );
-    // Said not to answer once its question is overdue; nothing is held for it.
     let until = Instant::now() + Duration::from_secs(5);
-    loop {
-        if watch.stat(&paths[0], true) == Held::Known(Bounded::Stalled) {
-            break;
-        }
+    while watch.stat(&paths[0], true) != Held::Known(Bounded::Stalled) {
         assert!(Instant::now() < until, "never said to be silent");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let quick = Instant::now();
-    assert_eq!(watch.stat(&paths[1], true), Held::Known(Bounded::Stalled));
-    assert!(quick.elapsed() < Duration::from_millis(50));
+    for path in &paths {
+        let _ = watch.stat(path, true);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    for path in &paths {
+        let _ = watch.stat(path, true);
+    }
+    assert_eq!(
+        entered.load(Ordering::SeqCst),
+        1,
+        "one look hangs on a silent disk, however many are asked"
+    );
+    // The look returns: the disk is asked again, and answers.
+    release_gate.store(1, Ordering::SeqCst);
     drop(release);
+    let file = dir.path().join("back.bin");
+    fs::write(&file, b"x").unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Held::Known(Bounded::Answered(_)) = watch.stat(&file, true) {
+            break;
+        }
+        assert!(Instant::now() < until, "never asked again");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

@@ -21,6 +21,7 @@ use super::{
     Availability, Bounded, ChangeEvidence, FileFacts, Ledger, MountState, ProbeResult, Slot,
     SourceProber,
 };
+use crate::bounded_paths::PathGate;
 use crate::save_library::storage::{FolderMemo, Mounts, OwnDisks, Place, Storage};
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -204,8 +205,8 @@ struct State {
 #[derive(Default)]
 struct OwnDisk {
     waiting: VecDeque<(PathBuf, bool)>,
-    /// When the question being asked now was started; `None` when idle.
-    running_since: Option<Instant>,
+    /// Whether this disk's thread is running.
+    serving: bool,
 }
 
 struct Shared {
@@ -223,6 +224,8 @@ struct Shared {
     waited: Mutex<(Instant, Duration)>,
     /// How a second disk's file is looked at, by that disk's own thread.
     own_stat: OwnStat,
+    /// A fresh gate for each run of a disk's thread.
+    own_gate: Arc<dyn Fn() -> PathGate + Send + Sync>,
 }
 
 /// See the module text. Cheap to clone; every clone is the same watch.
@@ -299,6 +302,7 @@ impl StorageWatch {
             job_overdue: JOB_OVERDUE,
             waited: Mutex::new((Instant::now(), Duration::ZERO)),
             own_stat: Arc::new(SourceProber::stat_here),
+            own_gate: Arc::new(PathGate::new),
         }))
     }
 
@@ -320,9 +324,11 @@ impl StorageWatch {
     /// thread (a stand-in that does not answer, or answers late).
     pub fn with_second_disk_stat(
         self,
+        gate: impl Fn() -> PathGate + Send + Sync + 'static,
         stat: impl Fn(&Path, bool) -> Bounded<FileFacts> + Send + Sync + 'static,
     ) -> Self {
         let mut shared = Arc::into_inner(self.0).expect("just made");
+        shared.own_gate = Arc::new(gate);
         shared.own_stat = Arc::new(stat);
         Self(Arc::new(shared))
     }
@@ -642,24 +648,16 @@ impl StorageWatch {
         }
     }
 
-    /// Puts one question about a second disk in line for the disk's own
-    /// thread, starting the thread when it is idle. A question that has been
-    /// running longer than `job_overdue` marks the disk as not answering, which
-    /// everything after it sees at once; more waiting than [`OWN_WAITING`] says
-    /// the same.
+    /// Puts one question about a second disk in line for the disk's thread,
+    /// starting that thread when none runs. The thread asks through
+    /// [`bounded_paths::PathGate`], whose process-wide memory of a look that
+    /// has not come back is shared with every other part of the program: a
+    /// disk with a look hanging gets no second thread from here, and none
+    /// from there while this one hangs. More than [`OWN_WAITING`] waiting is
+    /// said to be not answering. Returns whether the disk is said so.
     fn ask_second_disk(&self, mount: u64, key: (PathBuf, bool)) -> bool {
         let mut state = self.state();
-        let disk = state.own.entry(mount).or_default();
-        let overdue = disk
-            .running_since
-            .is_some_and(|since| since.elapsed() > self.0.job_overdue);
-        if overdue || disk.waiting.len() >= OWN_WAITING {
-            drop(state);
-            self.0.prober.ledger.record(
-                Some(mount),
-                false,
-                "A look at this disk has not finished.",
-            );
+        if state.own.entry(mount).or_default().waiting.len() >= OWN_WAITING {
             return true;
         }
         if !state.asking.insert(key.clone()) {
@@ -667,10 +665,10 @@ impl StorageWatch {
         }
         let disk = state.own.entry(mount).or_default();
         disk.waiting.push_back(key);
-        if disk.running_since.is_some() {
+        if disk.serving {
             return false;
         }
-        disk.running_since = Some(Instant::now());
+        disk.serving = true;
         drop(state);
         let watch = self.clone();
         let started = std::thread::Builder::new()
@@ -679,7 +677,7 @@ impl StorageWatch {
         if started.is_err() {
             let mut state = self.state();
             if let Some(disk) = state.own.get_mut(&mount) {
-                disk.running_since = None;
+                disk.serving = false;
                 let dropped: Vec<_> = disk.waiting.drain(..).collect();
                 for key in dropped {
                     state.asking.remove(&key);
@@ -690,30 +688,42 @@ impl StorageWatch {
     }
 
     /// The thread of one second disk: answers what waits for it, one question
-    /// at a time, and ends when nothing waits.
+    /// at a time, through a fresh gate (a gate never asks a mount again after
+    /// giving it up), and ends when nothing waits. A question the gate gives
+    /// up on is answered "not answering", as are the ones behind it while the
+    /// look hangs; the hanging look itself is the one thread left behind.
     fn serve_second_disk(&self, mount: u64) {
+        let gate = (self.0.own_gate)();
         loop {
             let next = {
                 let mut state = self.state();
                 let Some(disk) = state.own.get_mut(&mount) else {
                     return;
                 };
-                match disk.waiting.pop_front() {
-                    Some(key) => {
-                        disk.running_since = Some(Instant::now());
-                        Some(key)
-                    }
-                    None => {
-                        disk.running_since = None;
-                        None
-                    }
-                }
+                let next = disk.waiting.pop_front();
+                disk.serving = next.is_some();
+                next
             };
             let Some(key) = next else {
                 return;
             };
-            let answer = (self.0.own_stat)(&key.0, key.1);
-            self.0.prober.ledger.record(Some(mount), true, "");
+            let look = self.0.own_stat.clone();
+            let (path, follow) = key.clone();
+            let found = gate.ask(&key.0, move || look(&path, follow));
+            let answer = match found {
+                Some(answer) => {
+                    self.0.prober.ledger.record(Some(mount), true, "");
+                    answer
+                }
+                None => {
+                    self.0.prober.ledger.record(
+                        Some(mount),
+                        false,
+                        "A look at this disk has not finished.",
+                    );
+                    Bounded::Stalled
+                }
+            };
             let mut state = self.state();
             state.asking.remove(&key);
             if state.facts.len() >= REMEMBERED {
