@@ -327,6 +327,7 @@ impl XemuStandalone {
             program_setting: None,
             managed: Vec::new(),
             remembered: None,
+            choice_profile: None,
         }
     }
 }

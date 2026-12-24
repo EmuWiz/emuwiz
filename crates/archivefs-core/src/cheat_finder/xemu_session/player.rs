@@ -44,6 +44,8 @@ pub struct XemuStart {
     pub managed: Vec<PathBuf>,
     /// The xemu setup Play remembers.
     pub remembered: Option<String>,
+    /// The xemu setup the player's saved choice for the system names.
+    pub choice_profile: Option<String>,
 }
 
 fn refusal(reason: impl Into<String>) -> StartFailure {
@@ -209,7 +211,7 @@ pub fn start_for_player(
     let (play_profile, play_program) = match crate::launch::decide_xemu(
         &roots,
         crate::launch::XemuDecisionInputs {
-            choice_profile: None,
+            choice_profile: options.choice_profile.as_deref(),
             remembered: options.remembered.as_deref(),
         },
     ) {

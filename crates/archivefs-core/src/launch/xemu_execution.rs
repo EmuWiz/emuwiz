@@ -717,6 +717,37 @@ pub struct XemuDecisionInputs<'a> {
 pub struct XemuSetupFact {
     pub profile_id: String,
     pub program: PathBuf,
+    /// The folder with its settings file.
+    pub folder: PathBuf,
+    /// The folder is under the user's data folder, where xemu itself keeps
+    /// its settings and drive (its SDL preference path, read in xemu's and
+    /// SDL's documentation, not in xemu's source).
+    pub in_data_home: bool,
+}
+
+/// The one setup to start from `setups` (all of one program): the only one,
+/// else the only one in the data folder xemu itself uses; with two folders
+/// and no certainty nothing is guessed (never the wrong drive or EEPROM).
+fn pick_setup(setups: &[XemuSetupFact]) -> Result<Option<&XemuSetupFact>, String> {
+    match setups {
+        [] => Ok(None),
+        [one] => Ok(Some(one)),
+        many => {
+            let mut home = many.iter().filter(|one| one.in_data_home);
+            match (home.next(), home.next()) {
+                (Some(one), None) => Ok(Some(one)),
+                _ => Err(format!(
+                    "this xemu has settings in more than one folder ({}), each with its own \
+                     virtual hard drive and saves, and EmuWiz cannot tell which one it uses. \
+                     Nothing was started; choose one in Emulator Setup",
+                    many.iter()
+                        .map(|one| one.folder.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" and ")
+                )),
+            }
+        }
+    }
 }
 
 /// Everything [`decide_xemu_from`] needs, looked up beforehand (off the
@@ -865,7 +896,7 @@ pub fn xemu_other_startables(
 /// Looks everything up on disk. Blocking: never on the window thread.
 #[must_use]
 pub fn xemu_facts(roots: &XemuProfileDiscoveryRoots, inputs: XemuDecisionInputs<'_>) -> XemuFacts {
-    use crate::emulator_install_choice::{Choice, chosen_copy_problem, get};
+    use crate::emulator_install_choice::{Choice, chosen_copy_problem, get_in_force as get};
     let startable = |roots: &XemuProfileDiscoveryRoots| -> Vec<XemuSetupFact> {
         discover_xemu_profiles(roots)
             .profiles
@@ -876,6 +907,12 @@ pub fn xemu_facts(roots: &XemuProfileDiscoveryRoots, inputs: XemuDecisionInputs<
                 Some(XemuSetupFact {
                     profile_id: profile.profile_id.clone(),
                     program: binding.executable,
+                    folder: profile
+                        .configuration_path
+                        .parent()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| profile.configuration_path.clone()),
+                    in_data_home: profile.configuration_path.starts_with(&roots.xdg_data_home),
                 })
             })
             .collect()
@@ -901,7 +938,7 @@ pub fn xemu_facts(roots: &XemuProfileDiscoveryRoots, inputs: XemuDecisionInputs<
         _ => roots.explicit_executables.first().cloned(),
     };
     let saved_choice =
-        saved.is_some() || crate::emulator_install_choice::choices_unreadable().is_some();
+        saved.is_some() || crate::emulator_install_choice::choices_unreadable_in_force().is_some();
     let older_setting = !saved_choice && chosen_program.is_some();
     let chosen_setups: Vec<XemuSetupFact> = as_given
         .into_iter()
@@ -916,14 +953,15 @@ pub fn xemu_facts(roots: &XemuProfileDiscoveryRoots, inputs: XemuDecisionInputs<
             }
         })
         .collect();
-    let chosen_problem =
-        if saved.is_some() || crate::emulator_install_choice::choices_unreadable().is_some() {
-            chosen_copy_problem("xemu")
-        } else {
-            chosen_program
-                .as_deref()
-                .map(crate::emulator_install_choice::program_problem)
-        };
+    let chosen_problem = if saved.is_some()
+        || crate::emulator_install_choice::choices_unreadable_in_force().is_some()
+    {
+        chosen_copy_problem("xemu")
+    } else {
+        chosen_program
+            .as_deref()
+            .map(crate::emulator_install_choice::program_problem)
+    };
     let (programs, flatpak) = xemu_everything_found(roots);
     XemuFacts {
         once: roots.once.is_some(),
@@ -998,22 +1036,27 @@ pub fn decide_xemu_from(facts: &XemuFacts) -> XemuDecision {
     // 3. The installation chosen in Emulator Setup: only that program (or
     // the chosen Flatpak); the remembered setup counts among them.
     if facts.saved_choice {
-        let here = facts
+        let remembered_here = facts
             .remembered
             .as_ref()
-            .and_then(|id| facts.chosen_setups.iter().find(|one| &one.profile_id == id))
-            .or_else(|| facts.chosen_setups.first());
-        return match here {
-            Some(one) => start(one),
-            None => cannot(chosen_problem_words(facts.chosen_problem.as_ref())),
+            .and_then(|id| facts.chosen_setups.iter().find(|one| &one.profile_id == id));
+        return match remembered_here
+            .map(Some)
+            .map(Ok)
+            .unwrap_or_else(|| pick_setup(&facts.chosen_setups))
+        {
+            Ok(Some(one)) => start(one),
+            Ok(None) => cannot(chosen_problem_words(facts.chosen_problem.as_ref())),
+            Err(reason) => cannot(reason),
         };
     }
     // 4. The older program setting: only that program, even beside a
     // remembered setup of another drive (the owner's xemu-kvm).
     if facts.older_setting {
-        return match facts.chosen_setups.first() {
-            Some(one) => start(one),
-            None => cannot(chosen_problem_words(facts.chosen_problem.as_ref())),
+        return match pick_setup(&facts.chosen_setups) {
+            Ok(Some(one)) => start(one),
+            Ok(None) => cannot(chosen_problem_words(facts.chosen_problem.as_ref())),
+            Err(reason) => cannot(reason),
         };
     }
     // 5. The remembered setup (below the older program setting).
@@ -1034,9 +1077,10 @@ pub fn decide_xemu_from(facts: &XemuFacts) -> XemuDecision {
     // 6. Nothing chosen: the only xemu there is, else ask.
     match facts.programs.len() + usize::from(facts.flatpak) {
         0 => cannot("no xemu that can be started was found; set it up in Emulator Setup".into()),
-        1 => match facts.setups.first() {
-            Some(one) => start(one),
-            None => cannot("the only xemu found isn't ready to play yet".into()),
+        1 => match pick_setup(&facts.setups) {
+            Ok(Some(one)) => start(one),
+            Ok(None) => cannot("the only xemu found isn't ready to play yet".into()),
+            Err(reason) => cannot(reason),
         },
         _ => XemuDecision::Ask(which_xemu_question_for(&facts.programs, facts.flatpak)),
     }
@@ -1403,6 +1447,8 @@ mod decision_table_tests {
         XemuSetupFact {
             profile_id: id.into(),
             program: program.into(),
+            folder: format!("/home/p/.local/share/xemu/{id}").into(),
+            in_data_home: true,
         }
     }
 
@@ -1522,6 +1568,37 @@ mod decision_table_tests {
             ..XemuFacts::default()
         };
         assert!(matches!(decide_xemu_from(&two), XemuDecision::Ask(_)));
+        // Two settings folders for one program: the one in the data folder xemu
+        // itself uses starts; with no certainty nothing is guessed and both
+        // folders are named.
+        let mut config = setup("config", "/home/p/Applications/xemu-kvm");
+        config.folder = "/home/p/.config/xemu".into();
+        config.in_data_home = false;
+        let data = setup("data", "/home/p/Applications/xemu-kvm");
+        let two = XemuFacts {
+            programs: vec![data.program.clone()],
+            setups: vec![config.clone(), data.clone()],
+            ..XemuFacts::default()
+        };
+        assert_eq!(
+            decide_xemu_from(&two),
+            XemuDecision::Start {
+                profile_id: "data".into(),
+                program: data.program.clone()
+            }
+        );
+        let mut other_config = config.clone();
+        other_config.profile_id = "config2".into();
+        other_config.folder = "/home/p/portable".into();
+        let unclear = XemuFacts {
+            programs: vec![data.program.clone()],
+            setups: vec![config, other_config],
+            ..XemuFacts::default()
+        };
+        let XemuDecision::CannotStart { reason, .. } = decide_xemu_from(&unclear) else {
+            panic!("two folders and no certainty must hold");
+        };
+        assert!(reason.contains("/home/p/.config/xemu") && reason.contains("/home/p/portable"));
         // Unreadable choices: their own sentence.
         let unreadable = XemuFacts {
             saved_choice: true,
@@ -1941,7 +2018,21 @@ pub fn xemu_choice(
     roots: &XemuProfileDiscoveryRoots,
     remembered: Option<&str>,
 ) -> Result<XemuChoice, String> {
-    let (profile_id, program) = xemu_for_disc(roots, remembered)?;
+    xemu_choice_with(
+        roots,
+        XemuDecisionInputs {
+            choice_profile: None,
+            remembered,
+        },
+    )
+}
+
+/// [`xemu_choice`] with the player's choice for the system (or the game).
+pub fn xemu_choice_with(
+    roots: &XemuProfileDiscoveryRoots,
+    inputs: XemuDecisionInputs<'_>,
+) -> Result<XemuChoice, String> {
+    let (profile_id, program) = xemu_for_disc_with(roots, inputs)?;
     let drive = discover_xemu_profiles(roots)
         .profiles
         .iter()

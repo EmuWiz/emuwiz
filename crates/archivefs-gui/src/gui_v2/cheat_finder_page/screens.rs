@@ -222,6 +222,11 @@ impl App {
                 &archivefs_core::diagnostics::profiles::discover_managed_appimage_installations(),
                 "xemu",
             );
+            options.choice_profile = self.native_workflows.as_ref().and_then(|workflows| {
+                crate::emulator_setup::readiness_input::xemu_system_choice(
+                    workflows.app.emulator_readiness.launch_choices.inputs(),
+                )
+            });
             options.remembered = self.native_workflows.as_ref().and_then(|workflows| {
                 workflows
                     .app

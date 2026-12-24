@@ -375,7 +375,23 @@ pub fn xemu_play_uses(
     roots: &XemuProfileDiscoveryRoots,
     remembered: Option<&str>,
 ) -> PlayInstallation {
-    match crate::launch::xemu_choice(roots, remembered) {
+    xemu_play_uses_with(
+        roots,
+        crate::launch::XemuDecisionInputs {
+            choice_profile: None,
+            remembered,
+        },
+    )
+}
+
+/// [`xemu_play_uses`] with the player's choice for the system.
+#[must_use]
+pub fn xemu_play_uses_with(
+    roots: &XemuProfileDiscoveryRoots,
+    inputs: crate::launch::XemuDecisionInputs<'_>,
+) -> PlayInstallation {
+    let remembered = inputs.remembered;
+    match crate::launch::xemu_choice_with(roots, inputs) {
         Ok(choice) => xemu(&choice.profile_id, roots),
         Err(reason) => {
             let startable = discover_xemu_profiles(roots)

@@ -100,18 +100,26 @@ pub(crate) fn disc_zip_roots(
                 .map(|profile| profile.profile_id.clone());
             // The player's choice for the system (a ZIP's game is not known
             // before it is unpacked), so a ZIP starts what the .iso would.
-            let choice = archivefs_core::launch::launch_choice::effective_choice(
-                archivefs_core::launch::XEMU_SUPPORTED_PLATFORM_ID,
-                None,
-                readiness.launch_choices.inputs(),
-            )
-            .ok()
-            .flatten()
-            .and_then(|(_, option)| option.strip_prefix("standalone/xemu/").map(str::to_owned));
+            let choice = xemu_system_choice(readiness.launch_choices.inputs());
             DiscZipRoots::Xbox(Box::new(roots), remembered, choice)
         });
     }
     None
+}
+
+/// The xemu setup the player's saved choice for the Xbox system names (a
+/// game's own choice is only known where its key is: the card).
+pub(crate) fn xemu_system_choice(
+    inputs: archivefs_core::launch::launch_choice::LaunchChoiceInputs<'_>,
+) -> Option<String> {
+    archivefs_core::launch::launch_choice::effective_choice(
+        archivefs_core::launch::XEMU_SUPPORTED_PLATFORM_ID,
+        None,
+        inputs,
+    )
+    .ok()
+    .flatten()
+    .and_then(|(_, option)| option.strip_prefix("standalone/xemu/").map(str::to_owned))
 }
 
 /// With a remembered xemu setup that is no longer there, no other one is
@@ -4001,7 +4009,8 @@ mod xemu_choice_tests {
         let mut setting_roots = roots.clone();
         setting_roots.explicit_executables = vec![kvm.clone()];
         let (inputs, default) = xemu_profile_inputs(&setting_roots, program.as_deref());
-        assert!(inputs.iter().all(|input| input.eligible), "{inputs:?}");
+        // The one decision allows only the program's own settings folder.
+        assert_eq!(inputs.iter().filter(|input| input.eligible).count(), 1);
         assert_eq!(inputs.len(), 2);
         let default = default.expect("the program's settings folder");
         assert!(default.ends_with(".local/share/xemu/xemu"), "{default}");
@@ -4030,7 +4039,8 @@ mod xemu_choice_tests {
         };
         set_in_memory_for_test("xemu", None);
         let (unchosen, _) = eligible(&roots, None);
-        assert_eq!(unchosen.len(), 2, "{unchosen:?}");
+        // Nothing chosen and one xemu program: it is the only one there is.
+        assert_eq!(unchosen.len(), 1, "{unchosen:?}");
 
         let gone = PathBuf::from("/nonexistent/emuwiz-test/xemu-kvm");
         set_in_memory_for_test("xemu", Some(Choice::Path { path: gone.clone() }));
@@ -4089,7 +4099,7 @@ mod xemu_choice_tests {
         let (inputs, default) = xemu_profile_inputs(&roots, None);
         let eligible = inputs.iter().filter(|input| input.eligible).count();
         archivefs_core::patch_manager::set_xemu_flatpak_launcher_for_test(None);
-        assert!(eligible >= 2, "{inputs:?}");
+        assert_eq!(eligible, 0, "two xemus and none chosen: asked, {inputs:?}");
         assert_eq!(default, None, "no default between two xemus");
         // A program that is set is the default, and it is the program's own
         // settings folder (this check always runs).

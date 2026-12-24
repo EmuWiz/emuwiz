@@ -572,6 +572,7 @@ pub fn run(args: Vec<String>) -> Outcome {
                 program_setting: None,
                 managed: Vec::new(),
                 remembered: None,
+                choice_profile: None,
             },
         );
         return match run {

@@ -136,9 +136,18 @@ impl EmulatorReadinessState {
             .iter()
             .find(|profile| profile.adapter == "xemu")
             .map(|profile| profile.profile_id.as_str());
-        archivefs_core::launch::xemu_choice(&roots, remembered)
-            .ok()
-            .map(|choice| choice.profile_id)
+        archivefs_core::launch::xemu_choice_with(
+            &roots,
+            archivefs_core::launch::XemuDecisionInputs {
+                choice_profile: super::readiness_input::xemu_system_choice(
+                    self.launch_choices.inputs(),
+                )
+                .as_deref(),
+                remembered,
+            },
+        )
+        .ok()
+        .map(|choice| choice.profile_id)
     }
 
     fn read_xemu(&self) -> Result<(PathBuf, Option<PathBuf>), String> {
@@ -150,8 +159,17 @@ impl EmulatorReadinessState {
             .iter()
             .find(|profile| profile.adapter == "xemu")
             .map(|profile| profile.profile_id.as_str());
-        archivefs_core::launch::xemu_choice(&roots, remembered)
-            .map(|choice| (choice.program, choice.drive))
+        archivefs_core::launch::xemu_choice_with(
+            &roots,
+            archivefs_core::launch::XemuDecisionInputs {
+                choice_profile: super::readiness_input::xemu_system_choice(
+                    self.launch_choices.inputs(),
+                )
+                .as_deref(),
+                remembered,
+            },
+        )
+        .map(|choice| (choice.program, choice.drive))
     }
 
     /// Call before an xemu installation choice is saved or forgotten: the
@@ -179,7 +197,16 @@ impl EmulatorReadinessState {
             .find(|profile| profile.adapter == "xemu")
             .map(|profile| profile.profile_id.as_str());
         archivefs_core::emulator_install_choice::without_choice(|| {
-            archivefs_core::launch::xemu_choice(&roots, remembered)
+            archivefs_core::launch::xemu_choice_with(
+                &roots,
+                archivefs_core::launch::XemuDecisionInputs {
+                    choice_profile: super::readiness_input::xemu_system_choice(
+                        self.launch_choices.inputs(),
+                    )
+                    .as_deref(),
+                    remembered,
+                },
+            )
         })
         .ok()
         .and_then(|choice| choice.drive)

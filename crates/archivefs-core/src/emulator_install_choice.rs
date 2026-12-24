@@ -603,6 +603,27 @@ fn ignoring_choices() -> bool {
     IGNORE_CHOICES.with(std::cell::Cell::get)
 }
 
+/// [`get`], but nothing inside [`without_choice`]: the choice in force for
+/// the decision being made now.
+#[must_use]
+pub fn get_in_force(emulator_id: &str) -> Option<Choice> {
+    if ignoring_choices() {
+        None
+    } else {
+        get(emulator_id)
+    }
+}
+
+/// [`choices_unreadable`], but nothing inside [`without_choice`].
+#[must_use]
+pub fn choices_unreadable_in_force() -> Option<PathBuf> {
+    if ignoring_choices() {
+        None
+    } else {
+        choices_unreadable()
+    }
+}
+
 /// Runs `work` with every finder on this thread reporting all the
 /// installations it finds, whatever the player chose. Emulator Setup checks
 /// each copy this way, so a copy that is not the chosen one can still be

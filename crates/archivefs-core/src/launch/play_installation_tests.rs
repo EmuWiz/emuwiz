@@ -415,6 +415,15 @@ fn a_panel_without_a_game_gets_play_s_own_xemu_pick() {
         kind: SaveFolderKind::DriveImage,
         path: xbox.kvm_drive.clone(),
     }));
+    // The program chosen in Setup stands above a remembered setup (the
+    // owner's xemu-kvm beside a remembered Flatpak): the remembered one is
+    // not taken, and a gone one does not hold the game.
+    assert_eq!(
+        exact(super::xemu_play_uses(&xbox.roots, Some("not-there"))).program,
+        xbox.kvm
+    );
+    // With no program chosen, a remembered copy that cannot start is refused.
+    xbox.roots.explicit_executables.clear();
     match super::xemu_play_uses(&xbox.roots, Some("not-there")) {
         PlayInstallation::Gone { emulator, what } => {
             assert_eq!(emulator, "xemu");
