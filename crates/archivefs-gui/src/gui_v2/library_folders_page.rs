@@ -167,6 +167,13 @@ fn rescan_each(
     Ok(report)
 }
 
+/// After a scan, "Detect Systems" is the main step only while some game still
+/// has no system (or the list is not read yet); with every game placed the
+/// Game Library is, so a newcomer with well-named folders takes no detour.
+fn detect_systems_is_main_step(library_loaded: bool, games_without_system: usize) -> bool {
+    !library_loaded || games_without_system > 0
+}
+
 impl App {
     /// Scans these game folders with the ordinary folder scan and shows the
     /// page that reports it. Does nothing while a scan is running.
@@ -361,6 +368,13 @@ impl App {
         // What comes next after a scan that found games; the buttons are here
         // so the person is never left on a result with nowhere to go.
         let mut next_step = None;
+        let without_system = self
+            .library
+            .games
+            .iter()
+            .filter(|game| game.platform == super::library::UNKNOWN_PLATFORM)
+            .count();
+        let detect_first = detect_systems_is_main_step(self.loaded, without_system);
         if let Some((folder, report)) = &self.library_folders.report {
             page_kit::card_frame(ui, |ui| {
                 ui.label(
@@ -379,13 +393,25 @@ impl App {
                         "Next: see which system each folder is for, then check what was found.",
                     );
                     ui.horizontal_wrapped(|ui| {
-                        if page_kit::primary_button(ui, "Detect Systems").clicked() {
-                            next_step = Some(Route::FolderSystems);
+                        // One main step; the others are smaller. Detect Systems
+                        // leads only when games are still without a system.
+                        let (detect, library) = (Route::FolderSystems, Route::BrowsePlay);
+                        if detect_first {
+                            if page_kit::primary_button(ui, "Detect Systems").clicked() {
+                                next_step = Some(detect);
+                            }
+                            if ui.small_button("Open Game Library").clicked() {
+                                next_step = Some(library);
+                            }
+                        } else {
+                            if page_kit::primary_button(ui, "Open Game Library").clicked() {
+                                next_step = Some(library);
+                            }
+                            if ui.small_button("Detect Systems").clicked() {
+                                next_step = Some(detect);
+                            }
                         }
-                        if page_kit::secondary_button(ui, "Open Game Library").clicked() {
-                            next_step = Some(Route::BrowsePlay);
-                        }
-                        if page_kit::secondary_button(ui, "Identify Games").clicked() {
+                        if ui.small_button("Identify Games").clicked() {
                             next_step = Some(Route::Section(Section::Check));
                         }
                     });
@@ -733,5 +759,22 @@ mod friendly_time_tests {
             "2026-12-22 04:57 (UTC)"
         );
         assert_eq!(friendly_time("yesterday"), "yesterday");
+    }
+}
+
+#[cfg(test)]
+mod next_step_tests {
+    use super::detect_systems_is_main_step;
+
+    #[test]
+    fn detect_systems_leads_when_games_have_no_system() {
+        assert!(detect_systems_is_main_step(true, 3));
+        // Not read yet: do not claim everything is placed.
+        assert!(detect_systems_is_main_step(false, 0));
+    }
+
+    #[test]
+    fn the_game_library_leads_when_every_game_has_a_system() {
+        assert!(!detect_systems_is_main_step(true, 0));
     }
 }
