@@ -691,6 +691,9 @@ pub struct LaunchedPcsx2Process {
     pub pid: u32,
     pub command_facts: Pcsx2LaunchCommandFacts,
     watched: WatchedProcess,
+    started: std::time::Instant,
+    /// How long it ran, once it has ended.
+    ran: Option<std::time::Duration>,
 }
 
 impl LaunchedPcsx2Process {
@@ -698,11 +701,23 @@ impl LaunchedPcsx2Process {
     /// thread has observed the process exit, `None` while it is still
     /// running. Safe to call every GUI frame.
     pub fn poll(&mut self) -> Option<&ProcessExitReport> {
+        if self.watched.poll().is_some() {
+            self.ran.get_or_insert_with(|| self.started.elapsed());
+        }
         self.watched.poll()
     }
 
     pub fn is_running(&self) -> bool {
         self.watched.is_running()
+    }
+
+    /// The exit report, when it ended almost at once (see
+    /// [`process_spawn::early_exit_explanation`]: a normal long session, and a
+    /// stop asked for, are not early). The caller words it itself.
+    pub fn stopped_early_report(&self) -> Option<&ProcessExitReport> {
+        let report = self.watched.exit_report()?;
+        process_spawn::early_exit_explanation("PCSX2", self.ran?, report)?;
+        Some(report)
     }
 }
 
@@ -721,6 +736,8 @@ pub fn spawn_pcsx2(command: Pcsx2Command) -> Result<LaunchedPcsx2Process, Pcsx2L
         pid: watched.pid,
         command_facts: facts,
         watched,
+        started: std::time::Instant::now(),
+        ran: None,
     })
 }
 
