@@ -469,6 +469,11 @@ struct Overrides {
     /// The player's own settings file: never an override, also when the
     /// configuration folder RetroArch was pinned to is the folder it is in.
     own_file: Option<PathBuf>,
+    /// EmuWiz's own folders (this launch's, the backups, the kept-aside
+    /// values): full copies of the settings live there, and they are no
+    /// overrides, also when the configuration folder RetroArch was pinned to
+    /// is a folder above them.
+    skip_dirs: Vec<PathBuf>,
 }
 
 impl Overrides {
@@ -481,6 +486,11 @@ impl Overrides {
             keys: Vec::new(),
             unreadable: false,
             own_file: Some(w.real.clone()),
+            skip_dirs: vec![
+                w.launch_root.clone(),
+                w.backup_dir.clone(),
+                w.kept_dir.clone(),
+            ],
         };
         // This start's own files, when they are known.
         if let Some(paths) = &w.override_paths {
@@ -534,6 +544,9 @@ impl Overrides {
                 continue;
             };
             if meta.file_type().is_dir() {
+                if self.skip_dirs.iter().any(|skip| path.starts_with(skip)) {
+                    continue;
+                }
                 if depth < Self::MAX_DEPTH {
                     self.walk(&path, depth + 1, seen);
                 } else {

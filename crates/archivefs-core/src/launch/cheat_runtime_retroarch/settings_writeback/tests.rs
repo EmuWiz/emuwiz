@@ -885,3 +885,41 @@ fn the_players_own_file_is_not_an_override_of_itself() {
         "{r:?}"
     );
 }
+
+/// The configuration folder a picture-style start pins can be a folder above
+/// EmuWiz's own (the launch's copy, the backups): their full copies of the
+/// settings are not overrides.
+#[test]
+fn emuwizs_own_folders_below_the_pinned_folder_are_not_overrides() {
+    let c = case();
+    let root = c.w.real.parent().unwrap().to_path_buf();
+    let launched = format!(
+        "{}rgui_config_directory = \"{}\"\n",
+        c.w.launched,
+        root.display()
+    );
+    let w = SettingsWriteback {
+        launched,
+        ..c.w.clone()
+    };
+    // Where they are: the launch folder, the backups, the kept-aside values.
+    for dir in [&w.backup_dir, &w.kept_dir] {
+        fs::create_dir_all(dir.join("old")).unwrap();
+        fs::copy(&w.real, dir.join("old/retroarch.cfg")).unwrap();
+    }
+    played(&c, &[("audio_volume", "-3.000000")]);
+    fs::write(
+        &w.copy,
+        format!(
+            "{}rgui_config_directory = \"{}\"\n",
+            fs::read_to_string(&w.copy).unwrap(),
+            root.display()
+        ),
+    )
+    .unwrap();
+    let r = write_back(&w);
+    assert!(
+        matches!(&r, Writeback::Saved { keys, .. } if keys == &["audio_volume"]),
+        "{r:?}"
+    );
+}
