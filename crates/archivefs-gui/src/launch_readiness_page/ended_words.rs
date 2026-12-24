@@ -296,4 +296,10 @@ mod tests {
             "The launch failed, and the evidence does not show why. Exited with status 1 (as reported)."
         );
     }
+
+    #[test]
+    fn a_message_that_only_looks_like_a_host_message_keeps_the_general_sentence() {
+        let said = words("error: something else not installed\nwarning: nothing\n");
+        assert_eq!(said.sentence, "mGBA started, then stopped with an error.");
+    }
 }
