@@ -184,6 +184,7 @@ pub(super) fn read() -> Option<Remembered> {
 }
 
 /// Writes `remembered` whole: a temporary file beside it, then a rename.
+#[cfg(test)]
 pub(super) fn write(remembered: &Remembered) -> Result<(), String> {
     write_to(&file().ok_or("no data folder is known")?, remembered)
 }
