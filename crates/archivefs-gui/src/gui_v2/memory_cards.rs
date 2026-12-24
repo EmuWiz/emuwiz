@@ -545,12 +545,7 @@ fn backup_job(card: &Path, folders: &Folders) -> Outcome {
     Outcome::Backup(result, backup::list_backups(&folders.backups))
 }
 
-fn export_job(
-    card: &Path,
-    folders: &Folders,
-    save_name: &str,
-    extension: &str,
-) -> Outcome {
+fn export_job(card: &Path, folders: &Folders, save_name: &str, extension: &str) -> Outcome {
     let result = places_answer(&[card, &folders.exports])
         .and_then(|()| std::fs::create_dir_all(&folders.exports).map_err(|error| error.to_string()))
         .and_then(|()| {
