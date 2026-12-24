@@ -179,19 +179,15 @@ pub fn discover_retroarch_overrides(
                 .then(|| value.trim().trim_matches('"').to_string())
         })
         .last();
-    let root = match configured.as_deref() {
-        None | Some("") | Some("default") => real_config_path
-            .parent()
-            .map(|parent| parent.join("config")),
-        Some(value) => match expand_directory(value, home) {
-            Ok(path) => Some(path),
-            Err(reason) => {
-                discovery.configuration_problem = Some(format!(
-                    "RetroArch's settings set rgui_config_directory to {value:?}, which EmuWiz cannot use ({reason}), so cheats are unavailable. The game still launches normally."
-                ));
-                return discovery;
-            }
-        },
+    let root = match override_root(real_config_path, configured.as_deref(), home) {
+        Ok(root) => root,
+        Err(reason) => {
+            discovery.configuration_problem = Some(format!(
+                "RetroArch's settings set rgui_config_directory to {:?}, which EmuWiz cannot use ({reason}), so cheats are unavailable. The game still launches normally.",
+                configured.unwrap_or_default()
+            ));
+            return discovery;
+        }
     };
     let Some(root) = root else {
         discovery.configuration_problem =
@@ -315,6 +311,123 @@ pub(crate) fn override_layers(
         layers.push((path, text));
     }
     Ok(layers)
+}
+
+/// The folder RetroArch keeps its override files in: `configured` (its
+/// `rgui_config_directory`), or `config/` beside the settings file when that
+/// is not set. A value that cannot be resolved is an error, never guessed.
+pub(crate) fn override_root(
+    settings_file: &Path,
+    configured: Option<&str>,
+    home: Option<&Path>,
+) -> Result<Option<PathBuf>, &'static str> {
+    match configured {
+        None | Some("") | Some("default") => {
+            Ok(settings_file.parent().map(|parent| parent.join("config")))
+        }
+        Some(value) => expand_directory(value, home).map(Some),
+    }
+}
+
+/// A settings value without quotes or a trailing `#` comment.
+fn setting_value(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix('"')
+        && let Some(end) = rest.find('"')
+    {
+        return rest[..end].to_string();
+    }
+    raw.split('#').next().unwrap_or("").trim().to_string()
+}
+
+/// One RetroArch settings file's text, read into its settings.
+struct SettingsLayer {
+    from: PathBuf,
+    values: std::collections::HashMap<String, String>,
+    /// Settings it gives two different values.
+    contradicted: Vec<String>,
+    /// It takes in other files, which are not read.
+    includes: bool,
+}
+
+impl SettingsLayer {
+    fn read(from: &Path, text: &str) -> Self {
+        let mut layer = Self {
+            from: from.to_path_buf(),
+            values: Default::default(),
+            contradicted: Vec::new(),
+            includes: false,
+        };
+        // A leading UTF-8 byte-order mark must not hide the first line's key.
+        for line in text.strip_prefix('\u{feff}').unwrap_or(text).lines() {
+            let line = line.trim();
+            if line.starts_with("#include") || line.starts_with("#reference") {
+                layer.includes = true;
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let (key, value) = (key.trim().to_string(), setting_value(value));
+            if let Some(previous) = layer.values.insert(key.clone(), value.clone())
+                && previous != value
+                && !layer.contradicted.contains(&key)
+            {
+                layer.contradicted.push(key);
+            }
+        }
+        layer
+    }
+}
+
+/// The settings RetroArch uses for one start: its settings file with the
+/// override files of that start over it, in the order [`override_layers`]
+/// gives them. The last file that sets something wins.
+pub(crate) struct EffectiveSettings(Vec<SettingsLayer>);
+
+impl EffectiveSettings {
+    pub(crate) fn new(
+        settings_file: &Path,
+        text: &str,
+        overrides: &[(PathBuf, Option<String>)],
+    ) -> Self {
+        let mut layers = vec![SettingsLayer::read(settings_file, text)];
+        layers.extend(
+            overrides
+                .iter()
+                .filter_map(|(path, text)| Some(SettingsLayer::read(path, text.as_deref()?))),
+        );
+        Self(layers)
+    }
+
+    /// The value in use and the file it comes from; `None` when no file sets it.
+    pub(crate) fn get(&self, key: &str) -> Option<(&str, &Path)> {
+        self.0.iter().rev().find_map(|layer| {
+            let value = layer.values.get(key)?;
+            Some((value.as_str(), layer.from.as_path()))
+        })
+    }
+
+    /// The files that take in others that are not read: what they set is unknown.
+    pub(crate) fn with_includes(&self) -> impl Iterator<Item = &Path> {
+        let with = self.0.iter().filter(|layer| layer.includes);
+        with.map(|layer| layer.from.as_path())
+    }
+
+    /// The settings one file gives two different values, with that file.
+    pub(crate) fn contradicted(&self) -> impl Iterator<Item = (&str, &Path)> {
+        self.0.iter().flat_map(|layer| {
+            let keys = layer.contradicted.iter();
+            keys.map(move |key| (key.as_str(), layer.from.as_path()))
+        })
+    }
+
+    /// Whether an override file has a say in one of `keys` (sets it, or takes
+    /// in files that could).
+    pub(crate) fn overridden(&self, keys: &[&str]) -> bool {
+        let mut overrides = self.0.iter().skip(1);
+        overrides.any(|l| l.includes || keys.iter().any(|key| l.values.contains_key(*key)))
+    }
 }
 
 /// Expands RetroArch's `~` for a directory value. Other shortcuts (`:` is the

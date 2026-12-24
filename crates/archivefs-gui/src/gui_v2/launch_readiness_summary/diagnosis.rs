@@ -362,7 +362,7 @@ const SATELLAVIEW_BIOS: Wording = Wording {
 const ZIPPED_SAVES: Wording = Wording {
     cause: Cause::SafetyRefusal,
     title: "RetroArch would lose this zipped game's saves",
-    why: "The game is inside a ZIP, and RetroArch's current save settings would keep its saves where they are thrown away when you quit. EmuWiz will not start it like that. Change RetroArch's save settings (the reason is shown above), or play an unzipped copy, then check again.",
+    why: "The game is inside an archive, and with RetroArch's current save settings its saves could be thrown away when you quit. EmuWiz will not start it like that. The technical details name the setting, and the file it is in when it is one RetroArch keeps for a core or a game. Change it, or play an unpacked copy, then check again.",
     fix: Some(ReadinessAction::RecheckReadiness),
 };
 
