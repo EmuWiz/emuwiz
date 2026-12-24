@@ -1239,3 +1239,60 @@ fn mr_wizzy_does_not_claim_an_empty_library_while_it_is_still_loading() {
     );
     assert!(line.action.is_none());
 }
+
+/// Games on a drive that is not connected: the tiles say so instead of a bare
+/// 0 or an unexplained total; nothing away is as before; while storage is
+/// still being looked at nothing is claimed.
+#[test]
+fn home_tiles_explain_games_on_a_drive_that_is_not_connected() {
+    use archivefs_core::catalogue_health::FolderState;
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, games());
+    app.environment = None;
+    app.problem_summary = None;
+    let tile = |app: &App, label: &str| {
+        let figure = app
+            .home_figures()
+            .into_iter()
+            .find(|figure| figure.label == label)
+            .unwrap();
+        (figure.value, figure.note)
+    };
+    // Nothing away: as today.
+    assert_eq!(tile(&app, "Verified"), ("0".to_string(), None));
+    assert_eq!(tile(&app, "Total Games").1, None);
+    // Every drive away: not a bare 0.
+    {
+        let library = Arc::make_mut(&mut app.library);
+        for game in &mut library.games {
+            game.storage = Some(FolderState::Away);
+        }
+    }
+    let (value, note) = tile(&app, "Verified");
+    assert_eq!(value, "Waiting");
+    assert!(note.is_some_and(|text| text.contains("for your drive")));
+    assert!(
+        tile(&app, "Total Games")
+            .1
+            .is_some_and(|text| text.contains("waiting for a drive"))
+    );
+    // One of two away, with a real verified figure: the figure stays, the
+    // sub-line explains a drop.
+    {
+        let library = Arc::make_mut(&mut app.library);
+        let away = library.games.len() - 1;
+        for game in library.games.iter_mut().take(away) {
+            game.storage = None;
+        }
+        library.verification.verified = 5;
+    }
+    let (value, note) = tile(&app, "Verified");
+    assert_eq!(value, "5");
+    assert_eq!(note.as_deref(), Some("1 waiting for a drive"));
+    // Still looking after the start: neither "0" nor "Waiting".
+    Arc::make_mut(&mut app.library).mark_checks_pending();
+    let (value, note) = tile(&app, "Verified");
+    assert_eq!(value, "Checking…");
+    assert_eq!(note, None);
+    assert_eq!(tile(&app, "Total Games").1, None);
+}

@@ -195,7 +195,34 @@ pub(in crate::gui_v2) fn paint_hero(
 pub(in crate::gui_v2) struct Figure {
     pub label: &'static str,
     pub value: String,
+    /// A quiet line under the tile that explains the figure (games on a drive
+    /// that is not connected), never a different number.
+    pub note: Option<String>,
     pub route: Route,
+}
+
+/// What the Total and Verified tiles say about games on a drive that is not
+/// connected. `away` = such games; `checking` = storage is still being looked
+/// at after the start (then nothing is claimed either way).
+/// Returns (value to show instead of the figure, note under the tile).
+pub(super) fn drive_wording(
+    away: usize,
+    verified: usize,
+    checking: bool,
+) -> (Option<&'static str>, Option<String>) {
+    if checking || away == 0 {
+        return (None, None);
+    }
+    let note = format!("{} waiting for a drive", grouped(away));
+    if verified == 0 {
+        // Nothing can be proven while the drive is away: said, never a bare 0.
+        (
+            Some("Waiting"),
+            Some(format!("for your drive ({})", grouped(away))),
+        )
+    } else {
+        (None, Some(note))
+    }
 }
 
 /// 13829 as "13,829".
@@ -462,15 +489,28 @@ impl App {
             .keys()
             .filter(|name| name.as_str() != UNKNOWN_PLATFORM)
             .count();
+        let away = self
+            .library
+            .games
+            .iter()
+            .filter(|game| game.storage_away())
+            .count();
+        let checking = !self.loaded || self.library.checks_pending();
+        let (verified_text, verified_note) =
+            drive_wording(away, self.library.verification.verified, checking);
+        let total_note =
+            (!checking && away > 0).then(|| format!("{} waiting for a drive", grouped(away)));
         vec![
             Figure {
                 label: "Total Games",
                 value: library(self.library.total()),
+                note: total_note,
                 route: Route::BrowsePlay,
             },
             Figure {
                 label: "Systems",
                 value: library(systems),
+                note: None,
                 route: Route::Section(Section::Platforms),
             },
             Figure {
@@ -478,9 +518,12 @@ impl App {
                 // Catalogue results still being read: no figure yet.
                 value: if self.loaded && self.library.checks_pending() {
                     CHECKING.to_owned()
+                } else if let Some(text) = verified_text {
+                    text.to_owned()
                 } else {
                     library(self.library.verification.verified)
                 },
+                note: verified_note,
                 route: Route::Section(Section::Check),
             },
             Figure {
@@ -490,6 +533,7 @@ impl App {
                         .as_ref()
                         .map(|environment| environment.installed_emulator_count()),
                 ),
+                note: None,
                 route: Route::Section(Section::Emulators),
             },
             Figure {
@@ -499,6 +543,7 @@ impl App {
                     Some(summary) if summary.checks_pending => CHECKING.to_owned(),
                     summary => known(summary.as_ref().map(|summary| summary.attention_count())),
                 },
+                note: None,
                 route: Route::Section(Section::Problems),
             },
         ]
@@ -521,13 +566,24 @@ impl App {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_width(tile);
-                                neon::stat_tile(
+                                let tile_response = neon::stat_tile(
                                     ui,
                                     &|p, r, c| paint_icon(p, icon, r, c),
                                     &figure.value,
                                     figure.label,
                                     accent,
-                                )
+                                );
+                                if let Some(note) = &figure.note {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(note)
+                                                .size(page_kit::SMALL)
+                                                .color(blue::SECONDARY_TEXT),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                tile_response
                             },
                         )
                         .inner;
