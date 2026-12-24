@@ -966,7 +966,10 @@ fn an_unfinished_copy_is_listed_with_its_size_and_removed_only_when_asked() {
     // Checking again lists it with its size and removes nothing.
     let check = check_without_layering(&f, &row);
     let linked = linked_of(&check);
-    assert_eq!(linked.unfinished, vec![(abandoned.clone(), 1234)]);
+    assert_eq!(
+        linked.unfinished,
+        vec![(abandoned.clone(), Counted::exact(1234))]
+    );
     assert!(abandoned.exists());
     // A copy another live process is making is neither listed nor removable.
     assert!(overlay.remove_unfinished(&running).is_err());
@@ -991,7 +994,7 @@ fn the_removal_questions_name_the_game_what_goes_and_what_stays() {
         unix_seconds: 0,
         why: "set aside by Reset",
         kept_by_player: false,
-        bytes: Some(1_200_000_000),
+        bytes: Some(Counted::exact(1_200_000_000)),
         locked: None,
     };
     let (title, body) = super::super::kept_disk::remove_earlier_question("Keen", &row, false);
@@ -1010,7 +1013,18 @@ fn the_removal_questions_name_the_game_what_goes_and_what_stays() {
         body.ends_with("The original game and your current saved disk are not affected."),
         "{body}"
     );
-    let (title, body) = super::super::kept_disk::remove_unfinished_question("Keen", 2_720);
+    // What could not be counted whole is not given as the exact size.
+    let partly = super::super::kept_disk::EarlierRow {
+        bytes: Some(Counted {
+            bytes: 1_200_000_000,
+            whole: false,
+        }),
+        ..row
+    };
+    let (_, body) = super::super::kept_disk::remove_earlier_question("Keen", &partly, false);
+    assert!(body.contains("(at least 1.2 GB)"), "{body}");
+    let (title, body) =
+        super::super::kept_disk::remove_unfinished_question("Keen", Counted::exact(2_720));
     assert_eq!(title, "Remove the unfinished copy of Keen?");
     assert!(
         body.starts_with("An unfinished copy of this game (2.7 KB)"),

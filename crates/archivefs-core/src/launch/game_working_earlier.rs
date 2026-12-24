@@ -657,10 +657,24 @@ pub struct UsedAgain {
 ///
 /// Refuses, changing nothing, when the earlier copy is no longer exactly
 /// what its record says.
+///
+/// The copy is read back and compared with the record before anything is
+/// moved, so a disk that did not arrive whole never becomes the one played.
 pub fn use_again(
     root: &Path,
     entry: &Path,
     observer: &dyn QuiescenceProvider,
+) -> Result<UsedAgain, String> {
+    use_again_copying(root, entry, observer, &|from, to| std::fs::copy(from, to))
+}
+
+/// [`use_again`] with the way one file is copied, so that a test can have a
+/// copy go wrong.
+fn use_again_copying(
+    root: &Path,
+    entry: &Path,
+    observer: &dyn QuiescenceProvider,
+    copy: &dyn Fn(&Path, &Path) -> std::io::Result<u64>,
 ) -> Result<UsedAgain, String> {
     let chosen = earlier_at(entry.to_path_buf())
         .filter(|chosen| {
@@ -711,7 +725,7 @@ pub fn use_again(
         let copied = to
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::copy(chosen.copy.join(&file.path), &to));
+            .and_then(|()| copy(&chosen.copy.join(&file.path), &to));
         if let Err(e) = copied {
             let why = if e.raw_os_error() == Some(libc::ENOSPC) {
                 format!(
@@ -723,6 +737,13 @@ pub fn use_again(
                 format!("cannot bring the saved disk back: {e}. Nothing was changed")
             };
             return Err(give_up(why));
+        }
+        if digest_of(&to).map_err(&give_up)? != file.sha256 {
+            return Err(give_up(
+                "The copy of this saved disk did not come out as it was recorded, so it was not \
+                 used. Nothing was changed"
+                    .into(),
+            ));
         }
     }
     let folder = root.join(&chosen.record.key);

@@ -707,6 +707,7 @@ fn nw2_b03_restore_or_undo_opened_during_the_write_is_recorded_as_needing_attent
                 receipt: receipt.clone(),
                 target: target.clone(),
                 result: Ok(true),
+                damaged: None,
             }
         } else {
             Outcome::Applied {
@@ -1955,4 +1956,257 @@ fn a_new_step_waits_while_the_games_own_list_is_read_again() {
         app.saves_states.single_file.job.is_some(),
         "the restore starts once the list is in"
     );
+}
+
+/// Stale Undo (owner 2026-12-24, "Game B can never restore Game A's
+/// backups"; ORACLE's list): the worker itself refuses, directly before
+/// anything is written, an Undo of game A's restore asked for game B's save
+/// or for another game at the same place. Both saves stay byte-for-byte as
+/// they were. A silent save folder refuses the Undo too, with the reason.
+#[test]
+fn an_undo_of_another_games_restore_or_on_a_silent_folder_changes_nothing() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    std::fs::write(&world.save, b"CHECKPOINT-TWO-LATER").unwrap();
+    let mut app = world.app(&context);
+    prepare(&world, &mut app, &CLOSED);
+    let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
+        panic!("preview expected")
+    };
+    let outcome = checked(
+        &app,
+        &world,
+        Job::Apply {
+            preview,
+            dirs: world.dirs(),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-ONE");
+    world.reload_history(&mut app);
+    let receipt = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save]
+        .undoable
+        .clone()
+        .expect("game A's restore can be undone");
+
+    // Game B's save, beside A's.
+    let other = world.dir.path().join("saves/Other game.srm");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, b"GAME-B-PROGRESS").unwrap();
+    let mut game_b = target.clone();
+    game_b.location.path = other.clone();
+    game_b.game_identity = format!("LooseRomSha256:{}", "b".repeat(64));
+    // The same place, recorded for another game.
+    let mut same_place_other_game = target.clone();
+    same_place_other_game.game_identity = format!("LooseRomSha256:{}", "c".repeat(64));
+    for wrong in [game_b, same_place_other_game] {
+        let Outcome::Undone { result, .. } = sfr::run_with(
+            Job::Undo {
+                receipt: receipt.clone(),
+                target: Box::new(wrong),
+            },
+            &CLOSED,
+        ) else {
+            panic!("an Undo outcome")
+        };
+        let why = result.expect_err("refused");
+        assert!(
+            why.contains("another save or another game") && why.contains("Nothing was changed"),
+            "{why}"
+        );
+        assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-ONE");
+        assert_eq!(std::fs::read(&other).unwrap(), b"GAME-B-PROGRESS");
+    }
+
+    // A's own save folder stops answering: its Undo is refused with why.
+    save_snapshots::tests_folder_not_answering(world.save.parent().unwrap());
+    let outcome = checked(
+        &app,
+        &world,
+        Job::Undo {
+            receipt: receipt.clone(),
+            target: Box::new(target.clone()),
+        },
+        &CLOSED,
+    );
+    let Outcome::Undone { result, .. } = outcome else {
+        panic!("an Undo outcome")
+    };
+    let why = result.expect_err("refused while the folder is silent");
+    assert!(why.contains("not answering"), "{why}");
+    assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-ONE");
+    assert_eq!(std::fs::read(&other).unwrap(), b"GAME-B-PROGRESS");
+}
+
+/// Backups taken before cheats (PANTHEON / ORACLE: covered by name): game
+/// A's pre-cheat backup asked for on game B's page is refused by the worker
+/// from B's own fresh read, and nothing is written. (The worker's per-game
+/// check already refused this before the stale-Undo change; this test keeps
+/// it so. Their Undo goes through the same check as every Undo above.)
+#[test]
+fn game_bs_page_never_restores_game_as_backup_taken_before_cheats() {
+    use archivefs_core::save_snapshots::{
+        SaveLocation, SaveProvenance, SaveSnapshotRequest, create_snapshot,
+    };
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    std::fs::write(&world.save, b"GAME-A-BEFORE-CHEATS").unwrap();
+    let pre_cheat = create_snapshot(&SaveSnapshotRequest {
+        location: SaveLocation {
+            path: world.save.clone(),
+            emulator: Some("RetroArch".into()),
+            profile: None,
+            artifact_type: target.location.artifact_type,
+            provenance: SaveProvenance::EmulatorProfile,
+        },
+        game_identity: Some(target.game_identity.clone()),
+        platform: None,
+        storage_root: world.root(),
+        available_space_bytes: None,
+        snapshot_id: Some("pre-cheat-1-0".into()),
+        now_unix_seconds: Some(1),
+        emulator_use: archivefs_core::save_snapshots::EmulatorUseStatus::NotDetected,
+    })
+    .unwrap();
+    std::fs::write(&world.save, b"GAME-A-PLAYED-WITH-CHEATS").unwrap();
+    let other = world.dir.path().join("saves/Other game.srm");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, b"GAME-B-PROGRESS").unwrap();
+    let mut game_b = target.clone();
+    game_b.location.path = other.clone();
+    game_b.game_identity = format!("LooseRomSha256:{}", "b".repeat(64));
+    let shown_b = sfr::ShownGame {
+        root: world.root(),
+        targets: vec![game_b],
+        game_content: None,
+        dirs: Some(world.dirs()),
+    };
+    let Outcome::Prepared(result) = sfr::run_with(
+        Job::Checked {
+            shown: Some(Box::new(shown_b)),
+            job: Box::new(Job::Prepare {
+                snapshot: Box::new(pre_cheat.clone()),
+                target: Box::new(save_snapshots::backup_target(&pre_cheat)),
+                records: world.dirs().record_root,
+                working_copy: None,
+            }),
+        },
+        &CLOSED,
+    ) else {
+        panic!("a preview outcome")
+    };
+    let why = result.expect_err("refused");
+    assert!(why.contains("does not belong to the game shown"), "{why}");
+    assert_eq!(
+        std::fs::read(&world.save).unwrap(),
+        b"GAME-A-PLAYED-WITH-CHEATS"
+    );
+    assert_eq!(std::fs::read(&other).unwrap(), b"GAME-B-PROGRESS");
+}
+
+/// Owner 2026-12-24: a damaged restore record of this save refuses its Undo
+/// with the record named; the page offers to set it aside, which (after
+/// confirmation) moves it beside, deletes nothing, and lets Undo be judged
+/// afresh. History lists it with Put it back.
+#[test]
+fn a_damaged_record_of_this_save_is_named_and_can_be_set_aside_from_the_page() {
+    use sha2::{Digest, Sha256};
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    std::fs::write(&world.save, b"CHECKPOINT-TWO-LATER").unwrap();
+    let mut app = world.app(&context);
+    prepare(&world, &mut app, &CLOSED);
+    let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
+        panic!("preview expected")
+    };
+    let outcome = checked(
+        &app,
+        &world,
+        Job::Apply {
+            preview,
+            dirs: world.dirs(),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    world.reload_history(&mut app);
+    let receipt = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save]
+        .undoable
+        .clone()
+        .expect("undoable");
+    // A record named for this save, later than this restore, cut off.
+    let token: String = Sha256::digest(world.save.to_string_lossy().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()[..12]
+        .to_string();
+    let damaged = world.dirs().receipt_root.join(format!(
+        "save-restore-{}-{token}.json",
+        receipt.applied_unix_seconds + 1
+    ));
+    std::fs::write(&damaged, b"{\"transaction_id\":").unwrap();
+    let outcome = checked(
+        &app,
+        &world,
+        Job::Undo {
+            receipt: receipt.clone(),
+            target: Box::new(target.clone()),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    assert_eq!(
+        std::fs::read(&world.save).unwrap(),
+        b"CHECKPOINT-ONE",
+        "nothing changed"
+    );
+    let strings = shown(&context, &mut app);
+    let name = damaged.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        has(&strings, &name) && has(&strings, "is damaged"),
+        "{strings:?}"
+    );
+    click(&context, &mut app, sfr::SET_ASIDE_OFFER);
+    let strings = shown(&context, &mut app);
+    assert!(
+        has(&strings, "no longer tell"),
+        "the confirmation says what is lost: {strings:?}"
+    );
+    assert!(damaged.exists(), "nothing moved before the confirmation");
+    click(&context, &mut app, "Set it aside");
+    assert!(!damaged.exists());
+    let kept = world
+        .dirs()
+        .receipt_root
+        .join(archivefs_core::save_snapshots::SET_ASIDE_FOLDER)
+        .join(&name);
+    assert_eq!(
+        std::fs::read(&kept).unwrap(),
+        b"{\"transaction_id\":",
+        "kept, not deleted"
+    );
+    assert_eq!(
+        archivefs_core::save_snapshots::set_aside_restore_records(&world.dirs().receipt_root),
+        vec![kept]
+    );
+    // Undo is judged afresh: it goes ahead now.
+    let outcome = checked(
+        &app,
+        &world,
+        Job::Undo {
+            receipt,
+            target: Box::new(target),
+        },
+        &CLOSED,
+    );
+    let Outcome::Undone { result, .. } = outcome else {
+        panic!("an Undo outcome")
+    };
+    result.expect("undone once the record is set aside");
+    assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-TWO-LATER");
 }

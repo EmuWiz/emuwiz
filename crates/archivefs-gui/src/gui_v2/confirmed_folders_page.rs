@@ -47,6 +47,8 @@ pub(super) struct State {
     pub last_was_load: bool,
     /// The error shown came from something the person asked for.
     pub error_from_action: bool,
+    /// The last read of the page failed: what it lists is not the answer.
+    pub read_failed: bool,
     pub result: Option<String>,
     pub error: Option<String>,
     /// Why a folder cannot be reached, in plain words, by folder.
@@ -541,6 +543,18 @@ pub(super) fn state_text(state: RuleState) -> &'static str {
     }
 }
 
+/// Said where no confirmed folder is listed: "None yet." is an answer, so it
+/// waits for one.
+fn no_confirmed_folder(state: &State) -> &'static str {
+    if !state.loaded {
+        "Looking at your folders…"
+    } else if state.read_failed {
+        "Your folders could not be read. The reason is at the top of this page."
+    } else {
+        "None yet."
+    }
+}
+
 impl App {
     /// Opens the page, asking it to tick `folder` for `platform`.
     pub(super) fn open_folder_systems(&mut self, wanted: Option<(PathBuf, String)>) {
@@ -614,6 +628,7 @@ impl App {
         }
         match result {
             Ok(found) => {
+                state.read_failed = false;
                 if !state.error_from_action {
                     state.error = None;
                 }
@@ -694,6 +709,7 @@ impl App {
                 // A failed count is asked again only when the person says so.
                 state.effect_failed = true;
                 state.error_from_action = !state.last_was_load;
+                state.read_failed |= state.last_was_load;
                 state.error = Some(error.trim_start_matches("database error: ").to_string())
             }
         }
@@ -1011,7 +1027,7 @@ impl App {
                 }
                 page_kit::section_title(ui, "Folders you confirmed and folders recognised by their name");
                 if state.rules.is_empty() {
-                    ui.label("None yet.");
+                    ui.label(no_confirmed_folder(state));
                 }
                 let rules = state.rules.clone();
                 page_kit::card_grid(ui, "detect-confirmed", 340.0, rules.len(), |ui, index| {
@@ -1785,6 +1801,40 @@ mod tests {
         away.reach = folders::Reach::NotAnswering;
         assert!(!offerable(&away));
         assert!(offerable(&candidate(3, 0, 0, 0)));
+    }
+
+    #[test]
+    fn no_confirmed_folder_is_only_said_when_the_read_has_answered() {
+        let context = egui::Context::default();
+        let mut app = crate::gui_v2::tests::fixture(&context);
+        app.router.current = Route::FolderSystems;
+        let shown = |app: &mut App| {
+            let output = context.run(egui::RawInput::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| app.folder_systems_page(ui));
+            });
+            let text = crate::gui_v2::tests::text(&output).join("\n");
+            [
+                "Looking at your folders…",
+                "None yet.",
+                "could not be read.",
+            ]
+            .map(|words| text.contains(words))
+        };
+        let empty = || {
+            let nowhere = tempfile::tempdir().unwrap();
+            run(&nowhere.path().join("library.sqlite3"), &FolderAction::Load)
+        };
+        app.start_folder_action(FolderAction::Load);
+        assert_eq!(shown(&mut app), [true, false, false], "still reading");
+        app.finish_folder_systems(Err("the disk is busy".into()));
+        assert_eq!(shown(&mut app), [false, false, true], "the read failed");
+        app.start_folder_action(FolderAction::Load);
+        app.finish_folder_systems(empty());
+        assert_eq!(shown(&mut app), [false, true, false], "the answer is none");
+        // Something the person asked for failed: the answer stays.
+        app.start_folder_action(FolderAction::Undo(Vec::new()));
+        app.finish_folder_systems(Err("not now".into()));
+        assert_eq!(shown(&mut app), [false, true, false]);
     }
 
     #[test]
