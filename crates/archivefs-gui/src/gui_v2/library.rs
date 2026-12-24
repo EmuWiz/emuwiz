@@ -450,7 +450,7 @@ impl VerificationCounts {
             counts.pending |= game.checks_pending;
             if game.storage_away() {
                 counts.away += 1;
-                counts.away_matched += usize::from(game.has_saved_match());
+                counts.away_matched += usize::from(game.waits_for_its_drive());
             }
             match game.dat_identity_summary() {
                 "Verified" => counts.verified += 1,
@@ -582,6 +582,12 @@ impl Game {
     pub fn may_be_missing(&self) -> bool {
         self.known_missing()
             || (self.storage_pending && self.archive.last_verified_missing_at.is_some())
+    }
+    /// Was verified, cannot be proven now because its drive is away, and is
+    /// NOT already counted as verified: so "verified" and "waiting" never
+    /// count the same game twice.
+    pub fn waits_for_its_drive(&self) -> bool {
+        self.storage_away() && self.has_saved_match() && self.dat_identity_summary() != "Verified"
     }
     /// Its storage is not connected or not answering.
     pub fn storage_away(&self) -> bool {
@@ -1191,7 +1197,7 @@ impl Library {
         for game in &self.games {
             if game.storage_away() {
                 away += 1;
-                matched += usize::from(game.has_saved_match());
+                matched += usize::from(game.waits_for_its_drive());
             }
         }
         self.verification.away = away;

@@ -346,4 +346,28 @@ fn verified_games_on_a_drive_that_is_away_are_said_never_counted_as_none() {
     let figures = app.home_figures();
     let verified = figures.iter().find(|f| f.label == "Verified").unwrap();
     assert_eq!(verified.value, "Waiting");
+    // Mr Wizzy is not told "0 are confirmed" while the drive is away.
+    let summary = super::ask_wizzy_state::collection_summary(&app.library);
+    assert_eq!(summary.verified_games, None);
+    let says = archivefs_core::facts::about_collection(&summary);
+    assert!(
+        !says.iter().any(|fact| fact.statement.contains("confirmed")),
+        "{says:?}"
+    );
+}
+
+/// A game on the away drive that is already counted as verified is not also
+/// counted as waiting ("300 more" would be wrong).
+#[test]
+fn a_game_is_never_counted_as_verified_and_as_waiting() {
+    use archivefs_core::catalogue_health::FolderState;
+    let mut library =
+        super::library::Library::new(vec![super::tests::archive(1, "Alpha", Some("SNES"))]);
+    library.games[0].storage = Some(FolderState::Away);
+    library.games[0].dat_exact = Some(None);
+    library.verification = super::library::VerificationCounts::of(&library.games);
+    assert_eq!(library.verification.verified, 1);
+    assert_eq!(library.verification.away_matched, 0, "not counted twice");
+    library.recount_away();
+    assert_eq!(library.verification.away_matched, 0);
 }

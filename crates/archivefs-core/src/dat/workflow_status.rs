@@ -362,7 +362,10 @@ impl VerifiedNow {
     /// The number, where there is one: never 0 for "not known".
     pub fn number(self) -> Option<usize> {
         match self {
-            Self::Known { verified, .. } | Self::Waiting { verified, .. } => Some(verified),
+            Self::Known { verified, .. } => Some(verified),
+            // None are proven now but some wait for a drive: not "0".
+            Self::Waiting { verified: 0, .. } => None,
+            Self::Waiting { verified, .. } => Some(verified),
             Self::NoGames => Some(0),
             Self::Reading | Self::NotRead => None,
         }
@@ -2304,7 +2307,7 @@ mod tests {
         };
         assert_eq!(
             status.verified_line(some_away),
-            "1,200 of 2,000 verified. 300 more were verified and wait for their drive."
+            "1,200 of 2,000 games verified. 300 more were verified and wait for their drive."
         );
         // The library that is loaded is newer than the last count.
         let loaded = VerifiedNow::Known {

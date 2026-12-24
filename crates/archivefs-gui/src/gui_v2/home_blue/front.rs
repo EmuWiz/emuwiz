@@ -525,10 +525,10 @@ impl App {
                     VerifiedNow::NotRead => NOT_READ.to_owned(),
                     // Games that were verified and wait for their drive: said,
                     // never a bare 0.
-                    read => match (verified_text, read.number()) {
-                        (Some(text), Some(0)) => text.to_owned(),
-                        (_, number) => known(number),
-                    },
+                    VerifiedNow::Waiting { verified: 0, .. } => {
+                        verified_text.unwrap_or("Waiting").to_owned()
+                    }
+                    read => known(read.number()),
                 },
                 note: verified_note,
                 route: Route::Section(Section::Check),
