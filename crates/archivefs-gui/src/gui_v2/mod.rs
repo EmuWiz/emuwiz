@@ -4459,6 +4459,8 @@ impl eframe::App for App {
     /// Closing EmuWiz closes a running Cheat Finder session first.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         crate::shutdown::window_closing();
+        // The automatic folder passes stop between two write steps.
+        archivefs_core::folder_redetect::CLOSING.store(true, std::sync::atomic::Ordering::Relaxed);
         // Ask the identification passes to stop at their next chunk (about a
         // quarter of a megabyte) so they are not mid-read when the process
         // ends. Asking is all this does: nothing waits for them here, and a
