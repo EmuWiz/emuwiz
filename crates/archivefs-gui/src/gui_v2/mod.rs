@@ -774,6 +774,10 @@ pub(super) struct App {
     romm_library: romm_library::RommBrowserState,
     romm_library_job: Option<u64>,
     reset_page_scroll: bool,
+    /// Set by Back: the next page change returns to where the page was left.
+    came_back: bool,
+    /// The game the Museum was open on when it was left (see navigation_changed).
+    parked_museum_game: Option<Box<library::Game>>,
     reset_all_tools_scroll: bool,
     /// Last window size seen, so a resize can ask for a follow-up repaint.
     last_screen_size: Option<egui::Vec2>,
@@ -971,6 +975,8 @@ impl App {
             romm_library: romm_library::RommBrowserState::default(),
             romm_library_job: None,
             reset_page_scroll: false,
+            came_back: false,
+            parked_museum_game: None,
             reset_all_tools_scroll: false,
             last_screen_size: None,
             scrolled_organisation_view: organisation::OrganisationView::default(),
@@ -2190,9 +2196,20 @@ impl App {
     fn navigation_changed(&mut self) {
         // Choosing any location closes the All Tools browser.
         self.simple.all_tools = false;
-        // Only the tile on Game Details opens the Museum on one game.
+        // Only the tile on Game Details opens the Museum on one game. Leaving
+        // the Museum (to Cheats & Mods from its card, say) parks that game;
+        // Back brings the same game back, any other way in shows the whole
+        // Museum.
         if self.router.current != Route::Tool(routes::ToolPage::RosettaMuseum) {
-            self.cheats_centre.known.set_museum_game(None);
+            if let Some(game) = self.cheats_centre.known.take_museum_game() {
+                self.parked_museum_game = Some(game);
+            }
+        } else if self.came_back {
+            if let Some(game) = self.parked_museum_game.take() {
+                self.cheats_centre.known.set_museum_game(Some(&game));
+            }
+        } else {
+            self.parked_museum_game = None;
         }
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;
@@ -2233,7 +2250,9 @@ impl App {
             return;
         }
         self.router.back();
+        self.came_back = true;
         self.navigation_changed();
+        self.came_back = false;
     }
     /// Reads the Cheat Finder session's events (every frame) and gives a
     /// closing report to the Activity entry waiting for it, a kept folder
@@ -4442,9 +4461,26 @@ impl eframe::App for App {
         }
         self.mods.poll();
         copy_button::deliver_pending(ui.ctx());
-        if let Some(game) = self.cheats_centre.known.take_open_cheats() {
-            self.cheats_centre.pick(game);
-            self.go(Route::Section(Section::CheatsMods));
+        // The Museum's cheat-list card: straight to this game's codes in
+        // Cheats & Mods (the route the Cheats Centre's "Find codes" card
+        // takes), or to Cheats & Mods itself where the list is downloaded.
+        if let Some((game, place)) = self.cheats_centre.known.take_open_cheats() {
+            use untested_leads_view::Destination;
+            // The catalogue list and the game's codes are seen from the top.
+            page_memory::go_to_top(ui.ctx());
+            if place == Destination::Catalogues {
+                self.mods.select_catalogues();
+            } else {
+                self.mods.select_cheats();
+            }
+            self.go(if place == Destination::GameCodes {
+                Route::Task {
+                    section: Section::Mods,
+                    game,
+                }
+            } else {
+                Route::Section(Section::Mods)
+            });
         }
         // Follow the running Flycast launch's listener (set when it starts,
         // cleared when the game closes).
