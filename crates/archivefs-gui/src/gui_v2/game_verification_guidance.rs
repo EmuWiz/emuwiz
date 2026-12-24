@@ -119,7 +119,7 @@ impl Outcome {
             Self::VerifiedThisSession => super::library::VERIFIED_THIS_SESSION,
             Self::PreviouslyMatched => super::library::PREVIOUSLY_MATCHED,
             Self::NotRecognised => "Not recognised",
-            Self::NeedsSetup => "Needs setup",
+            Self::NeedsSetup => "No game list for this system yet",
             Self::NotCheckedYet => "Not checked yet",
             Self::CheckedWithoutMatch => CHECKED_NO_CERTAIN_MATCH,
             Self::CheckNotFinished => "The last check could not finish",
@@ -701,6 +701,11 @@ impl super::App {
             return;
         };
         let one_game = Action::one_game_check(game, Some(&guidance));
+        // A game the page already calls verified (by a saved or earlier proof)
+        // is never asked to set up a catalogue.
+        let identity_verified = self
+            .detail_identity_wording(game)
+            .is_some_and(|identity| identity.is_verified());
         use archivefs_core::dat::game_check::CheckFix;
         let other = (!dat_verified_now(game, Some(&guidance)))
             .then(|| self.review.verification_guidance.other_version.clone())
@@ -740,6 +745,10 @@ impl super::App {
                             super::routes::Route::ReviewIdentity(game.archive.id),
                         )),
                     ),
+                    // Verified by other proof: no list is needed, none is asked for.
+                    _ if verified_needs_no_catalogue(&check.why, identity_verified) => {
+                        (NOT_NEEDED, NOT_NEEDED_SENTENCE.to_string(), None)
+                    }
                     _ => (
                         card_headline(&check.why),
                         check.sentence(),
@@ -759,11 +768,11 @@ impl super::App {
                 }
                 show_other_version(ui, other.as_ref());
                 ui.collapsing("More for this game", |ui| {
-                    more = show(ui, &guidance, one_game, None);
+                    more = show(ui, &guidance, one_game, None, identity_verified);
                 });
             }
             None => {
-                more = show(ui, &guidance, one_game, other.as_ref());
+                more = show(ui, &guidance, one_game, other.as_ref(), identity_verified);
                 let check = self
                     .auto_identify
                     .counts
@@ -864,6 +873,17 @@ fn card_headline(why: &archivefs_core::dat::game_check::CheckWhy) -> &'static st
     }
 }
 
+/// A game the page already calls verified whose only problem is that no
+/// catalogue is in use: nothing to set up, so the card must not ask.
+fn verified_needs_no_catalogue(
+    why: &archivefs_core::dat::game_check::CheckWhy,
+    identity_verified: bool,
+) -> bool {
+    use archivefs_core::dat::collection_counts::WaitingFor;
+    use archivefs_core::dat::game_check::CheckWhy;
+    identity_verified && matches!(why, CheckWhy::Waiting(WaitingFor::Catalogue))
+}
+
 /// What the card offers for a game that fits several entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ChoiceCard {
@@ -921,6 +941,14 @@ fn nothing_to_choose_sentence(file_name: &str) -> &'static str {
     }
 }
 
+/// The card's heading: it is about the catalogue check, so it never reads as a
+/// second answer to "is this game verified?".
+pub(super) const CARD_NAME: &str = "Catalogue check";
+/// Said for a game that is already verified when no catalogue is in use now.
+pub(super) const NOT_NEEDED: &str = "not needed";
+pub(super) const NOT_NEEDED_SENTENCE: &str =
+    "This game is already verified, so no catalogue has to be set up for it.";
+
 /// The card for one problem: its heading, the one sentence and the one button
 /// (if any). Returns where the button leads when it was pressed.
 fn show_one_problem(
@@ -930,7 +958,7 @@ fn show_one_problem(
     button: Option<(&'static str, super::routes::Route)>,
 ) -> Option<super::routes::Route> {
     let mut route = None;
-    ui.strong(format!("Verification: {headline}"));
+    ui.strong(format!("{CARD_NAME}: {headline}"));
     ui.add(eframe::egui::Label::new(sentence).wrap());
     if let Some((label, to)) = button
         && ui.button(label).clicked()
@@ -1000,9 +1028,16 @@ fn show(
     guidance: &Guidance,
     one_game: Action,
     other_version: Option<&OtherVersion>,
+    identity_verified: bool,
 ) -> bool {
     let outcome = Outcome::of(guidance.reason);
-    ui.strong(format!("Verification: {}", outcome.headline()));
+    if outcome == Outcome::NeedsSetup && identity_verified {
+        // Verified by other proof: nothing to set up, nothing to press.
+        ui.strong(format!("{CARD_NAME}: {NOT_NEEDED}"));
+        ui.add(eframe::egui::Label::new(NOT_NEEDED_SENTENCE).wrap());
+        return false;
+    }
+    ui.strong(format!("{CARD_NAME}: {}", outcome.headline()));
     if let Some(checked) = &guidance.checked {
         ui.add(eframe::egui::Label::new(checked).wrap());
     }
