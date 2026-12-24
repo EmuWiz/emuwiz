@@ -860,19 +860,25 @@ impl App {
                 pictured: true,
             });
         }
-        let unsorted = self
-            .library
-            .platforms
-            .get(UNKNOWN_PLATFORM)
-            .copied()
-            .unwrap_or(0);
-        if self.loaded && unsorted > 0 {
+        // The one count of the collection, the same as on Identify Games:
+        // folders that wait for a system, without records whose file is gone.
+        // No number is said before the games were counted.
+        let (folders, unsorted) = self.auto_identify.counts.as_ref().map_or((0, 0), |counts| {
+            let decisions = &counts.decisions;
+            (decisions.folders_to_ask().count(), decisions.games_to_ask())
+        });
+        if unsorted > 0 {
             let words = if unsorted == 1 {
                 "One game has no system yet. Detect Systems can help sort it.".to_owned()
             } else {
                 format!(
-                    "{} games have no system yet. Detect Systems can help sort them.",
-                    grouped(unsorted)
+                    "{} games in {} have no system yet. Detect Systems can help sort them.",
+                    grouped(unsorted),
+                    if folders == 1 {
+                        "one folder".to_owned()
+                    } else {
+                        format!("{} folders", grouped(folders))
+                    }
                 )
             };
             let action = nav_groups::entry("detect-systems")

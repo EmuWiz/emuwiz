@@ -254,6 +254,11 @@ pub(super) enum Command {
         archive_id: i64,
         source_id: String,
     },
+    /// Several suggested titles at once, or their Undo.
+    TitleChoices {
+        choices: Vec<super::identify_games_page::TitleToSave>,
+        undo: bool,
+    },
     /// Remove the person's own system choice for one game.
     ClearSystem {
         archive_id: i64,
@@ -409,6 +414,14 @@ pub(super) enum Command {
         game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
         generation: u64,
     },
+    /// What an Undo of a rename or move would do with saves made since
+    /// (read-only, for its preview). Off the queue: it reads RetroArch's
+    /// settings, the process list and the library.
+    UndoCheck {
+        id: String,
+        number: u64,
+        entry: Box<super::history_view::HistoryEntry>,
+    },
     /// The drive check of battery saves listed only by their file name. Runs
     /// on its own thread: a drive that never answers holds up nothing else.
     UntiedSaveCheck {
@@ -473,6 +486,7 @@ impl Command {
             Command::LookAtFolderNames => "LookAtFolderNames",
             Command::LibraryFolders { .. } => "LibraryFolders",
             Command::ClearSystem { .. } => "ClearSystem",
+            Command::TitleChoices { .. } => "TitleChoices",
             Command::PrepareDuplicateRepair { .. } => "PrepareDuplicateRepair",
             Command::ApplyDuplicateRepair { .. } => "ApplyDuplicateRepair",
             Command::UndoDuplicateRepair { .. } => "UndoDuplicateRepair",
@@ -513,6 +527,7 @@ impl Command {
             Command::XboxSaves(..) => "XboxSaves",
             Command::SaveLocalCopy { .. } => "SaveLocalCopy",
             Command::UntiedSaveCheck { .. } => "UntiedSaveCheck",
+            Command::UndoCheck { .. } => "UndoCheck",
             #[cfg(test)]
             Command::Block(..) => "Block",
             #[cfg(test)]
@@ -636,6 +651,8 @@ impl Command {
                 | Command::LooseChecksums { .. }
                 | Command::SaveLocalCopy { .. }
                 | Command::UntiedSaveCheck { .. }
+                // History's Undo check reads files and RetroArch's settings.
+                | Command::UndoCheck { .. }
                 | Command::CreateSaveSnapshot {
                     off_queue: true,
                     ..
@@ -708,6 +725,7 @@ pub(super) enum Payload {
     TitleChoiceUndone {
         archive_id: i64,
     },
+    TitlesSaved(super::identify_games_page::TitlesSaved),
     FolderSystems(super::confirmed_folders_page::FolderSystems),
     /// What the quiet look at folder names did, if anything.
     FolderNamesLooked(Option<String>),
@@ -799,6 +817,9 @@ pub(super) enum Payload {
         /// by the worker: the Save Centre shows dates, and the page thread
         /// never touches a file.
         modified: super::save_centre_rows::Modified,
+        /// The console of each RetroArch memory card, read from its header by
+        /// the worker, so its row can show the right card.
+        card_looks: super::save_centre_rows::CardLooks,
         change_epoch: u64,
         generation: u64,
     },
@@ -821,6 +842,14 @@ pub(super) enum Payload {
         result: Result<
             archivefs_core::save_storage_guard::LocalCopy,
             archivefs_core::save_storage_guard::CopyStopped,
+        >,
+    },
+    UndoCheck {
+        id: String,
+        number: u64,
+        preview: Box<super::history_view::UndoPreview>,
+        outlook: Option<
+            Result<archivefs_core::dat::rom_organisation::game_rename::UndoSaveOutlook, String>,
         >,
     },
     UntiedSaveCheck {
@@ -859,6 +888,12 @@ pub(super) enum Event {
     Finished {
         id: u64,
         outcome: Result<Payload, String>,
+    },
+    /// Before a load's first part: the cards remembered from the last
+    /// complete list, for the Library shelf only (see `start_page`).
+    StartPage {
+        id: u64,
+        page: Box<super::start_page::StartPage>,
     },
     /// A library load's first part: every game, its catalogue results still
     /// to come. The same load then finishes with the whole library.
@@ -1569,9 +1604,44 @@ pub(super) fn execute(
                 safety_copies.as_millis(),
                 (before.elapsed() - safety_copies).as_millis(),
             );
+            // The cards remembered from the last complete list, when it was
+            // written for the library exactly as it is now.
+            let looked = Instant::now();
+            let stamp = Database::open_read_only(&path)
+                .ok()
+                .and_then(|database| super::start_page::stamp(&path, &database));
+            // Otherwise the first cards of the title view, read straight
+            // from the database. Either way the whole list follows.
+            let remembered = stamp
+                .is_some()
+                .then(|| super::start_page::for_start(&path))
+                .flatten();
+            let kind = if remembered.is_some() {
+                "remembered"
+            } else {
+                "live"
+            };
+            if let Some(page) = remembered.or_else(|| super::start_page::live(&path)) {
+                log::debug!(
+                    "gui_v2 library: {kind} start page, {} cards (total {:?}), {} ms",
+                    page.indices.len(),
+                    page.total,
+                    looked.elapsed().as_millis()
+                );
+                let _ = answers.send(Event::StartPage {
+                    id,
+                    page: Box::new(page),
+                });
+            } else {
+                log::debug!(
+                    "gui_v2 library: no start page for this library ({} ms)",
+                    looked.elapsed().as_millis()
+                );
+            }
             // The games first: the window can show them while their saved
             // catalogue results are read.
-            let (first, rest) = library_first_rows(&path)?;
+            let (mut first, rest) = library_first_rows(&path)?;
+            first.start_stamp = stamp.clone();
             // What RPCS3 has installed now: looked at after the rows are on
             // screen (off this thread, a few seconds at most). A look that
             // changed what is listed has the rows read again, so the complete
@@ -1743,6 +1813,12 @@ pub(super) fn execute(
             let path = default_database_path().map_err(|error| error.to_string())?;
             super::identity_review_page::undo_title_at(&path, archive_id, &source_id)?;
             Ok(Payload::TitleChoiceUndone { archive_id })
+        }
+        Command::TitleChoices { choices, undo } => {
+            let path = default_database_path().map_err(|error| error.to_string())?;
+            Ok(Payload::TitlesSaved(
+                super::identify_games_page::save_titles_at(&path, choices, undo),
+            ))
         }
         Command::FolderSystems { action } => {
             let path = default_database_path().map_err(|error| error.to_string())?;
@@ -2129,6 +2205,15 @@ pub(super) fn execute(
             stage("modified times", inventory.records.len());
             // Newest first: the save the person played last is at the top.
             super::save_centre_rows::newest_first(&mut inventory.records, &modified);
+            // The console of each RetroArch card, from its header (kept by
+            // file, length and time, so unchanged cards are not opened again).
+            // Stops between cards when a newer check or a save change has
+            // made this one pointless.
+            let card_looks = super::save_centre_rows::card_looks(&inventory.records, &|| {
+                cancel.load(Ordering::Relaxed)
+            });
+            stage("card kinds", card_looks.len());
+            stop_if_superseded!();
             log::info!(
                 "save centre: whole check took {} ms",
                 started.elapsed().as_millis()
@@ -2139,6 +2224,7 @@ pub(super) fn execute(
                 suggestions,
                 content_hints,
                 modified,
+                card_looks,
                 change_epoch,
                 inventory,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
@@ -2189,6 +2275,18 @@ pub(super) fn execute(
             }
             Ok(Payload::SaveLocalCopy { result, original })
         }
+        Command::UndoCheck { id, number, entry } => Ok(Payload::UndoCheck {
+            id,
+            number,
+            preview: Box::new(super::history_view::check_undo_safety(&entry)),
+            outlook: (entry.source == super::history_view::Source::CanonicalOrganisation).then(
+                || {
+                    archivefs_core::dat::rom_organisation::game_rename::undo_save_outlook(
+                        &entry.transaction,
+                    )
+                },
+            ),
+        }),
         Command::UntiedSaveCheck { saves, key } => Ok(Payload::UntiedSaveCheck {
             checked: super::save_snapshots::untied_storage(
                 &saves,
@@ -2575,7 +2673,6 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
     if !path.exists() {
         return Ok((Library::default(), None));
     }
-    use archivefs_core::catalogue_health::{FolderFinding, FolderState};
     // A library from the version before is read as it is; the app asks
     // before upgrading it.
     parts.begin("upgrade check and open");
@@ -2648,18 +2745,10 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
         });
     // Unknown is never treated as missing: every mark then counts as unconfirmed.
     parts.mark("rows built and sorted");
-    parts.begin("storage");
-    library.set_storage(
-        &archivefs_core::catalogue_health::storage_findings(&database, &gate).unwrap_or_else(
-            |_| {
-                vec![FolderFinding {
-                    folder: "/".into(),
-                    state: FolderState::NotConfirmed,
-                }]
-            },
-        ),
-    );
-    parts.mark("storage");
+    // Storage is looked at in the second part: a drive or mount that is slow
+    // to answer never holds back the rows. Until then every row says
+    // "Checking storage…" and nothing about its file is decided.
+    library.mark_storage_pending();
     parts.begin("reference inventory");
     for game in &mut library.games {
         game.installed_unchecked = installed
@@ -2709,6 +2798,22 @@ pub(super) fn library_add_the_rest(
         gate,
         start,
     } = rest;
+    // First, and whatever follows: a later failure still knows its storage.
+    let looked = Instant::now();
+    library.set_storage(
+        &archivefs_core::catalogue_health::storage_findings(&database, &gate).unwrap_or_else(
+            |_| {
+                vec![archivefs_core::catalogue_health::FolderFinding {
+                    folder: "/".into(),
+                    state: archivefs_core::catalogue_health::FolderState::NotConfirmed,
+                }]
+            },
+        ),
+    );
+    log::debug!(
+        "gui_v2 library: storage looked at after the first rows, {} ms",
+        looked.elapsed().as_millis()
+    );
     // Every row the first part read (shown, older location, retired).
     let archives: Vec<archivefs_core::PersistedArchive> = library
         .games

@@ -656,7 +656,12 @@ pub(super) fn explain(
         // evidence, never sent to check again.
         Some(LibraryDatState::KnownBadDump) => guidance(
             archivefs_core::dat::title_choice::KNOWN_BAD_DUMP,
-            archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE,
+            archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_ANY_SENTENCE,
+            Action::Review,
+        ),
+        Some(LibraryDatState::PartOfDisc) => guidance(
+            archivefs_core::dat::title_choice::PART_OF_DISC,
+            archivefs_core::dat::title_choice::PART_OF_DISC_SENTENCE,
             Action::Review,
         ),
         Some(
