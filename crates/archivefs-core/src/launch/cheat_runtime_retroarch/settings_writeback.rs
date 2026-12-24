@@ -428,7 +428,10 @@ fn scan(w: &SettingsWriteback, copy_now: &str, real: &str) -> (Vec<(String, Stri
                 // own included: never written.
                 && (w.home.is_some() || !v.starts_with('~'))
                 && !v.contains('"')
-                && !v.contains('\n');
+                && !v.contains('\n')
+                // A value that was not valid text (read with a replacement
+                // character) would be written garbled: skipped.
+                && !v.contains('\u{fffd}');
             if !writable {
                 return false;
             }

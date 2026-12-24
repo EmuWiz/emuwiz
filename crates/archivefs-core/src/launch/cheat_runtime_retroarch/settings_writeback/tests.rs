@@ -999,3 +999,41 @@ fn create_new_never_replaces_a_file() {
     // No half-made file is left beside it.
     assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
 }
+
+/// A value the player cleared in the menu is saved as empty (it is a change
+/// of a setting the file has); a setting with no value that the file lacks is
+/// still nothing to add.
+#[test]
+fn a_value_the_player_cleared_is_saved_as_empty() {
+    let c = case();
+    played(
+        &c,
+        &[("audio_volume", ""), ("a_new_setting_with_no_value", "")],
+    );
+    let r = write_back(&c.w);
+    assert!(
+        matches!(&r, Writeback::Saved { keys, .. } if keys == &["audio_volume"]),
+        "{r:?}"
+    );
+    let now = fs::read_to_string(&c.w.real).unwrap();
+    assert!(now.contains("audio_volume = \"\""), "{now}");
+    assert!(!now.contains("a_new_setting_with_no_value"), "{now}");
+}
+
+/// A value that was not valid text is skipped, never written garbled; the
+/// valid ones beside it are saved.
+#[test]
+fn a_value_that_was_not_text_is_skipped_and_the_rest_is_saved() {
+    let c = case();
+    played(&c, &[("video_fullscreen", "true")]);
+    let mut bytes = fs::read(&c.w.copy).unwrap();
+    bytes.extend_from_slice(b"video_font_path = \"/fonts/\xff\xfe.ttf\"\n");
+    fs::write(&c.w.copy, bytes).unwrap();
+    let r = write_back(&c.w);
+    assert!(
+        matches!(&r, Writeback::Saved { keys, .. } if keys == &["video_fullscreen"]),
+        "{r:?}"
+    );
+    let now = fs::read_to_string(&c.w.real).unwrap();
+    assert!(!now.contains("video_font_path"), "{now}");
+}
