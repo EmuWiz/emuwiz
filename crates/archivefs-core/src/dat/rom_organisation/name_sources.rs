@@ -272,12 +272,14 @@ fn agreed_candidate(
     let (name, status) = match decision {
         D::Proved(name) => (name, CandidateStatus::Applicable),
         D::Recheck(name) => (name, CandidateStatus::RecheckRequired),
-        D::Open(why) => return Err(format!("{NAME_OPEN} ({why})")),
+        D::Open(why) if !candidates.is_empty() => {
+            return Err(format!("{NAME_OPEN} ({why})"));
+        }
         // Checking the game again cannot give this one a name.
         D::NotUsable(why) if why == crate::database::SOFTWARE_LIST_NAMES_NO_FILE => {
             return Err(why);
         }
-        D::None | D::NotUsable(_) => return Err(NO_VERIFIED_NAME.into()),
+        D::None | D::Open(_) | D::NotUsable(_) => return Err(NO_VERIFIED_NAME.into()),
     };
     let found = candidates.iter();
     let mut found = found.filter(|one| one.stem == name.stem && one.status == status);
@@ -601,7 +603,10 @@ fn preview_by_rule_streaming_inner(
         let candidates = id
             .map(|id| catalogue_candidates(database, id, &game.path, catalogues))
             .unwrap_or_default();
-        let agreed = match id.filter(|_| !candidates.is_empty()) {
+        // Asked without a candidate too, for the reason: only a software list
+        // may have verified the game, and checking it again changes nothing.
+        let asked = !candidates.is_empty() || matches!(source, NameSource::Catalogue);
+        let agreed = match id.filter(|_| asked) {
             None => Err(NO_VERIFIED_NAME.to_string()),
             Some(id) => match database.dat_name_decision(id, catalogues) {
                 Ok(decision) => agreed_candidate(decision, &candidates),

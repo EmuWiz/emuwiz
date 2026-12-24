@@ -997,3 +997,45 @@ fn a_title_the_person_chose_names_the_file_in_every_rename() {
     assert!(single.is_err(), "{single:?}");
     assert!(by_rule.unwrap_err().starts_with(NAME_OPEN));
 }
+
+/// A MAME software list verifies a file but never names it (its short code is
+/// not a file name); another list that verified it still can. An arcade set
+/// keeps its short name, which there is the file name.
+#[test]
+fn a_mame_software_list_verifies_but_never_names_the_file() {
+    use crate::dat::model::DatEcosystem;
+    let list = |ecosystem| SavedDatNameRow {
+        ecosystem: Some(ecosystem),
+        ..row(
+            "list",
+            Status::Current,
+            "verified_single_match",
+            Some("barb2.gba"),
+        )
+    };
+    match decide_verified_dat_name(&[list(DatEcosystem::MAMESoftwareList)]) {
+        VerifiedDatName::NotUsable(reason) => {
+            assert!(reason.contains("file name is kept"), "{reason}")
+        }
+        other => panic!("a software list must not name the file: {other:?}"),
+    }
+    assert!(matches!(
+        decide_verified_dat_name(&[list(DatEcosystem::MAMEArcade)]),
+        VerifiedDatName::Usable { .. }
+    ));
+    let named = SavedDatNameRow {
+        ecosystem: Some(DatEcosystem::NoIntro),
+        ..row(
+            "other",
+            Status::Current,
+            "verified_single_match",
+            Some("Barbarian II (1990)(Ocean).gba"),
+        )
+    };
+    match decide_verified_dat_name(&[list(DatEcosystem::MAMESoftwareList), named]) {
+        VerifiedDatName::Usable { rom_name, .. } => {
+            assert_eq!(rom_name, "Barbarian II (1990)(Ocean).gba")
+        }
+        other => panic!("another catalogue may still name it: {other:?}"),
+    }
+}

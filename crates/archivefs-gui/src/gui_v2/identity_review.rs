@@ -286,7 +286,7 @@ impl DatKnowledge {
             state: summary.verification_state.clone(),
             trusted_source: summary.source.ecosystem.is_some(),
             stale: summary.provenance_freshness == DatProvenanceFreshness::Stale,
-            title: summary.canonical.canonical_dat_name.clone(),
+            title: summary.title_name().map(str::to_string),
             region: summary.canonical.region.clone(),
             revision: summary.canonical.revision.clone(),
             source_name: summary.source.source_name.clone(),

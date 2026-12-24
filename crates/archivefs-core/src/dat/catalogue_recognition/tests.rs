@@ -851,3 +851,21 @@ fn a_main_list_split_by_region_or_storage_is_no_special_list() {
         assert!(is_special_list(Some(name), Some(from)), "{name}");
     }
 }
+
+#[test]
+fn a_checked_mame_software_list_is_its_systems_list_and_others_stay_unassigned() {
+    let list = |name| recognise_catalogue(Some(name), Some(DatEcosystem::MAMESoftwareList));
+    assert_eq!(list("gx4000").safe_platform(), Some("AmstradGX4000"));
+    // Systems with a No-Intro list keep the MAME list out of the way.
+    assert_eq!(list("vboy"), SeveralSystems);
+    assert_eq!(list("pce"), SeveralSystems);
+    // Lists that were not checked stay unassigned.
+    assert_eq!(list("nes"), SeveralSystems);
+    // A TOSEC catalogue that is called just "gx4000" never reaches the MAME
+    // branch: by the ordinary rule a name that is only a system's alias is
+    // that system's list, so it is the GX4000's, whoever published it.
+    assert_eq!(
+        recognise_catalogue(Some("gx4000"), Some(DatEcosystem::Tosec)),
+        games("AmstradGX4000")
+    );
+}

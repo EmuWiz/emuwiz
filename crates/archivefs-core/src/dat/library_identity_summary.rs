@@ -419,6 +419,27 @@ pub struct LibraryDatIdentitySummary {
 }
 
 impl LibraryDatIdentitySummary {
+    /// The catalogue's game name as a TITLE for the game: `None` when the
+    /// catalogue is a MAME software list, whose entry is a short code
+    /// ("panzakb"), not a title. Use [`Self::short_code`] to show that code,
+    /// labelled as such, on the verification page.
+    #[must_use]
+    pub fn title_name(&self) -> Option<&str> {
+        if crate::database::names_games_by_short_code(self.source.ecosystem) {
+            return None;
+        }
+        self.canonical.canonical_dat_name.as_deref()
+    }
+
+    /// The MAME short name when the catalogue is a software list.
+    #[must_use]
+    pub fn short_code(&self) -> Option<&str> {
+        if crate::database::names_games_by_short_code(self.source.ecosystem) {
+            return self.canonical.canonical_dat_name.as_deref();
+        }
+        None
+    }
+
     /// `true` only for a single cryptographic-hash match. A CRC32 probable
     /// match, a filename-only match, and every ambiguous / conflicting /
     /// no-match state are all `false`.

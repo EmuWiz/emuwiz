@@ -2466,6 +2466,7 @@ mod tests {
 
         fn index_by_filename(filename: &str, refs: Vec<DatRomRef>) -> DatIndex {
             DatIndex {
+                parts_of_a_set: Default::default(),
                 by_crc32: HashMap::new(),
                 by_md5: HashMap::new(),
                 by_sha1: HashMap::new(),
@@ -2691,6 +2692,7 @@ mod tests {
                 );
             }
             let index = DatIndex {
+                parts_of_a_set: Default::default(),
                 by_crc32: HashMap::new(),
                 by_md5: HashMap::new(),
                 by_sha1: HashMap::new(),
@@ -2784,6 +2786,7 @@ mod tests {
         fn envelope_refusals_surface_as_archive_member_source_errors_never_a_source() {
             let backend = provider();
             let empty_index = DatIndex {
+                parts_of_a_set: Default::default(),
                 by_crc32: HashMap::new(),
                 by_md5: HashMap::new(),
                 by_sha1: HashMap::new(),

@@ -260,7 +260,7 @@ pub(crate) fn present_summary(summary: &LibraryDatIdentitySummary) -> DatIdentit
         summary.verification_state,
         DatVerificationState::VerifiedSingleMatch { .. } | DatVerificationState::Probable
     ) {
-        summary.canonical.canonical_dat_name.clone()
+        summary.title_name().map(str::to_string)
     } else {
         None
     };
@@ -419,7 +419,8 @@ pub(crate) fn catalogue_name_check(
     current_basename: Option<&str>,
     summary: &LibraryDatIdentitySummary,
 ) -> CatalogueNameCheck {
-    if summary.is_no_match() || summary.is_ambiguous() {
+    // A MAME software list's entry is a short code, never a file name.
+    if summary.is_no_match() || summary.is_ambiguous() || summary.short_code().is_some() {
         return CatalogueNameCheck::Unknown;
     }
     let Some(catalogue_name) = summary
@@ -615,11 +616,20 @@ fn show_summary(
             if let Some(value) = &summary.source.source_revision {
                 rows.push(("Catalogue revision", value.clone()));
             }
-            if let Some(value) = &summary.canonical.canonical_dat_name {
+            if let Some(code) = summary.short_code() {
+                rows.push(("MAME short name", code.to_string()));
+            } else if let Some(value) = &summary.canonical.canonical_dat_name {
                 rows.push(("Canonical DAT name", value.clone()));
             }
             if let Some(value) = &summary.canonical.canonical_rom_name {
-                rows.push(("Canonical member", value.clone()));
+                rows.push((
+                    if summary.short_code().is_some() {
+                        "MAME short name (file)"
+                    } else {
+                        "Canonical member"
+                    },
+                    value.clone(),
+                ));
             }
             if let Some(value) = &summary.canonical.region {
                 rows.push(("Region", value.clone()));
@@ -746,7 +756,7 @@ pub(crate) fn show_dat_identity_section(
     if summaries.len() > 1 {
         let names = summaries
             .iter()
-            .filter_map(|summary| summary.canonical.canonical_dat_name.as_deref())
+            .filter_map(|summary| summary.title_name())
             .collect::<std::collections::BTreeSet<_>>();
         // Each of them verified the file by its exact content, and their names
         // are those of one release.
@@ -771,8 +781,7 @@ pub(crate) fn show_dat_identity_section(
         } else if names.len() > 1
             && !(compatible
                 && summaries.iter().all(|summary| {
-                    summary.canonical.canonical_dat_name.is_none()
-                        || summary.verification_state.exact_match()
+                    summary.title_name().is_none() || summary.verification_state.exact_match()
                 }))
         {
             widgets::status_badge(
@@ -1410,6 +1419,24 @@ mod tests {
         let (text, _) = render(Some("Mystery Game.zip"), &[]);
         assert!(text.contains("Not checked yet"));
         assert!(!text.to_lowercase().contains("verified match"));
+    }
+
+    /// A MAME software list's entry is a short code: it never becomes "the
+    /// catalogue's name for this entry" nor a rename hint.
+    #[test]
+    fn a_software_list_entry_is_never_offered_as_the_catalogue_name() {
+        let mut s = summary(DatVerificationState::VerifiedSingleMatch {
+            algorithm: "SHA-1".into(),
+        });
+        s.source.ecosystem = Some(archivefs_core::dat::model::DatEcosystem::MAMESoftwareList);
+        s.canonical.canonical_rom_name = Some("panzakb.bin".into());
+        s.canonical.canonical_dat_name = Some("panzakb".into());
+        assert_eq!(
+            catalogue_name_check(Some("Panza Kick Boxing.bin"), &s),
+            CatalogueNameCheck::Unknown
+        );
+        assert_eq!(s.title_name(), None);
+        assert_eq!(s.short_code(), Some("panzakb"));
     }
 
     #[test]

@@ -291,6 +291,18 @@ pub fn recognise_catalogue(
     if ecosystem == Some(DatEcosystem::MAMEArcade) {
         return CatalogueRecognition::Games { platform: "Arcade" };
     }
+    // A MAME software list is one system's list: its root element names it
+    // (`<softwarelist name="gx4000">`) and a managed one is checked against
+    // that name when it is downloaded. Only the lists EmuWiz has checked
+    // against real files ([`super::managed_sources::MAME_LISTS_BY_SYSTEM`])
+    // are taken for their system; any other stays unassigned.
+    if ecosystem == Some(DatEcosystem::MAMESoftwareList)
+        && let Some(system) = header_name
+            .map(str::trim)
+            .and_then(super::managed_sources::mame_list_system)
+    {
+        return CatalogueRecognition::Games { platform: system };
+    }
     if matches!(
         ecosystem,
         Some(DatEcosystem::MAMESoftwareList | DatEcosystem::FBNeo)

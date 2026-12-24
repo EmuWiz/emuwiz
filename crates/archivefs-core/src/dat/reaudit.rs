@@ -2093,7 +2093,7 @@ fn rom_kinds(resolved: &ResolvedCatalogue, platform: &str) -> BTreeSet<String> {
         .parsed
         .games
         .iter()
-        .flat_map(|game| &game.roms)
+        .flat_map(|game| game.all_roms())
         .filter_map(|rom| {
             Path::new(&rom.name)
                 .extension()
@@ -2183,7 +2183,71 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
     best.filter(|_| !tied).map(|(_, index, _)| index)
 }
 
+/// A MAME software list only supports. When a catalogue that is no software
+/// list verified the file (a CRC-only "probable" answer does not count: it
+/// neither names nor contradicts, so a list that verified by SHA-1 decides), the list's own answer - its
+/// short code, "several entries", "maybe not the whole game" - neither names
+/// the file nor blocks the match; the list stays only in the same-read check
+/// and among the saved rows. Alone, a list decides as it always did. One
+/// helper for the one place the answers are judged.
 fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
+    let is_list = |index: usize| ranks.get(index) == Some(&u8::MAX);
+    if !(0..seen.len()).any(is_list) {
+        return settle_among(seen, names, ranks);
+    }
+    let another_names_it = seen
+        .iter()
+        .enumerate()
+        .any(|(index, answer)| !is_list(index) && matches!(answer, Seen::Verified(_)));
+    let list_verified = seen
+        .iter()
+        .enumerate()
+        .any(|(index, answer)| is_list(index) && matches!(answer, Seen::Verified(_)));
+    // Another catalogue verified: the lists' answers are set aside. Only a
+    // list verified (by SHA-1) while the others are CRC-only "probable": those
+    // neither name nor contradict, the list decides as if it were alone.
+    let masked: Vec<Seen> = seen
+        .iter()
+        .enumerate()
+        .map(|(index, answer)| match answer {
+            _ if another_names_it && is_list(index) => Seen::NoEntry,
+            Seen::Probable(_) if !another_names_it && list_verified && !is_list(index) => {
+                Seen::NoEntry
+            }
+            _ => answer.clone(),
+        })
+        .collect();
+    if !another_names_it && !list_verified {
+        return settle_among(seen, names, ranks);
+    }
+    match settle_among(&masked, names, ranks) {
+        Settled::Match(mut verified) if another_names_it => {
+            // The lists that verified the same bytes are saved too, but only
+            // when they read the same content from the same file.
+            let first = verified.iter().find_map(|index| match &seen[*index] {
+                Seen::Verified(identity) => Some(identity),
+                _ => None,
+            });
+            for (index, answer) in seen.iter().enumerate() {
+                if let (true, Seen::Verified(identity), Some(first)) =
+                    (is_list(index), answer, first)
+                {
+                    if !same_read(identity, first) {
+                        return Settled::Unsettled(
+                            "The file changed while it was being checked".into(),
+                        );
+                    }
+                    verified.push(index);
+                }
+            }
+            verified.sort_unstable();
+            Settled::Match(verified)
+        }
+        other => other,
+    }
+}
+
+fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     if let Some((index, Seen::Unsettled(why))) = seen
         .iter()
         .enumerate()
@@ -3202,3 +3266,7 @@ pub fn recheck_game(
     };
     Ok(GameRecheck { plan, report })
 }
+
+#[cfg(test)]
+#[path = "reaudit_settle_tests.rs"]
+mod settle_tests;

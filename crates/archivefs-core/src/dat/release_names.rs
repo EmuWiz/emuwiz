@@ -73,9 +73,13 @@ pub fn plain_name(names: &[&str]) -> Option<usize> {
 
 /// How authoritative a list's names are: 0 for the primary providers
 /// (No-Intro, Redump), 1 for the others, 2 added when the list is a variant
-/// (Flux, Bitstream, ...). The lower one names the game.
+/// (Flux, Bitstream, ...). The lower one names the game. A MAME software list
+/// only supports: it never goes before a catalogue that names games.
 pub fn naming_rank(ecosystem: super::model::DatEcosystem, list: &str) -> u8 {
     use super::model::DatEcosystem as E;
+    if ecosystem == E::MAMESoftwareList {
+        return u8::MAX;
+    }
     let base = u8::from(!matches!(ecosystem, E::NoIntro | E::Redump));
     base + 2 * u8::from(list.contains('('))
 }
