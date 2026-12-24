@@ -348,13 +348,21 @@ pub enum VerifiedNow {
         verified: usize,
         games: usize,
     },
+    /// Read, and some games that were verified wait for a drive that is not
+    /// connected: they cannot be proven now, so they are said and never
+    /// counted as "0".
+    Waiting {
+        verified: usize,
+        games: usize,
+        waiting: usize,
+    },
 }
 
 impl VerifiedNow {
     /// The number, where there is one: never 0 for "not known".
     pub fn number(self) -> Option<usize> {
         match self {
-            Self::Known { verified, .. } => Some(verified),
+            Self::Known { verified, .. } | Self::Waiting { verified, .. } => Some(verified),
             Self::NoGames => Some(0),
             Self::Reading | Self::NotRead => None,
         }
@@ -367,6 +375,29 @@ impl VerifiedNow {
         let last = last.map(|(verified, games)| verified_of(verified, games));
         Some(match (self, last) {
             (Self::Known { verified, games }, _) => verified_of(verified, games),
+            (
+                Self::Waiting {
+                    verified,
+                    games,
+                    waiting,
+                },
+                _,
+            ) => {
+                if verified == 0 {
+                    // Never a bare "0 of N" while verified games are away.
+                    format!(
+                        "{} of {} were verified and wait for their drive.",
+                        number(waiting),
+                        counted(games, "game", "games")
+                    )
+                } else {
+                    format!(
+                        "{} {} more were verified and wait for their drive.",
+                        verified_of(verified, games),
+                        number(waiting)
+                    )
+                }
+            }
             (Self::NoGames, _) => return None,
             (Self::Reading, Some(last)) => {
                 format!("{last} Last known: the saved results are still being read.")
@@ -2256,6 +2287,25 @@ mod tests {
             games: 20,
         };
         assert_eq!(status.verified_line(none), "0 of 20 games verified.");
+        // Verified games on a drive that is away: said, never "0 of N".
+        let away = VerifiedNow::Waiting {
+            verified: 0,
+            games: 20,
+            waiting: 12,
+        };
+        assert_eq!(
+            status.verified_line(away),
+            "12 of 20 games were verified and wait for their drive."
+        );
+        let some_away = VerifiedNow::Waiting {
+            verified: 1_200,
+            games: 2_000,
+            waiting: 300,
+        };
+        assert_eq!(
+            status.verified_line(some_away),
+            "1,200 of 2,000 verified. 300 more were verified and wait for their drive."
+        );
         // The library that is loaded is newer than the last count.
         let loaded = VerifiedNow::Known {
             verified: 1_200,

@@ -935,6 +935,13 @@ impl Library {
             VerifiedNow::Reading
         } else if self.total() == 0 {
             VerifiedNow::NoGames
+        } else if self.verification.away_matched > 0 {
+            // Verified games on a drive that is away cannot be proven now.
+            VerifiedNow::Waiting {
+                verified: self.verification.verified,
+                games: self.total(),
+                waiting: self.verification.away_matched,
+            }
         } else {
             VerifiedNow::Known {
                 verified: self.verification.verified,

@@ -315,3 +315,35 @@ fn no_page_says_none_is_verified_before_that_is_known() {
     app.loaded = false;
     assert_eq!(app.verified_now(), VerifiedNow::Reading, "a first start");
 }
+
+/// The fifth state: games that were verified wait for a drive that is not
+/// connected. Every page that takes the shared state says so, never "0 of N".
+#[test]
+fn verified_games_on_a_drive_that_is_away_are_said_never_counted_as_none() {
+    use archivefs_core::catalogue_health::FolderState;
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let game = super::tests::archive(1, "Alpha", Some("SNES"));
+    let mut library = super::library::Library::new(vec![game]);
+    library.games[0].storage = Some(FolderState::Away);
+    library.games[0].dat_state = Some(archivefs_core::LibraryDatState::Verified);
+    library.recount_away();
+    let games = library.total();
+    app.library = Arc::new(library);
+    app.loaded = true;
+    let now = app.verified_now();
+    assert_eq!(
+        now,
+        VerifiedNow::Waiting {
+            verified: 0,
+            games,
+            waiting: 1
+        }
+    );
+    let page = WorkflowStatus::new(StatusFacts::default()).verified_line(now);
+    assert!(page.contains("wait for their drive"), "{page}");
+    assert!(!page.starts_with("0 of"), "{page}");
+    let figures = app.home_figures();
+    let verified = figures.iter().find(|f| f.label == "Verified").unwrap();
+    assert_eq!(verified.value, "Waiting");
+}
