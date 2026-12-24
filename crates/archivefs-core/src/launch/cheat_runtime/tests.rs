@@ -908,15 +908,10 @@ fn orphan(
     workspace.root().to_path_buf()
 }
 
+/// A number no process has. Linux never gives one out above 4,194,304; that of
+/// a process that ended could be given to another one during the test.
 fn dead_pid() -> u32 {
-    let mut child = std::process::Command::new("sh")
-        .arg("-c")
-        .arg("exit 0")
-        .spawn()
-        .unwrap();
-    let pid = child.id();
-    child.wait().unwrap();
-    pid
+    i32::MAX as u32
 }
 
 #[test]
@@ -2527,6 +2522,13 @@ fn when_it_cannot_be_told_nothing_is_written_until_closed_is_proven() {
     assert_eq!(said(&session).len(), 1, "said once");
 }
 
+/// For this test the only program running is a shell.
+fn no_retroarch_runs(env: &Env) {
+    let list = env.base.join("processes");
+    fake_proc(&list, &[("900100", "bash", "/bin/bash")]);
+    crate::cheat_finder::running_guard::TEST_PROCESS_LIST.set(Some(list));
+}
+
 /// A RetroArch launch EmuWiz stopped waiting for: at the next start, once
 /// no RetroArch using its folder runs, the game's files are kept and copied
 /// like any kept folder; one whose EmuWiz still runs is left alone (B2).
@@ -2534,6 +2536,7 @@ fn when_it_cannot_be_told_nothing_is_written_until_closed_is_proven() {
 fn the_next_start_keeps_the_files_of_an_abandoned_retroarch_launch() {
     let env = Env::new("abandoned");
     let data = env.base.join("data");
+    no_retroarch_runs(&env);
     let dead = dead_pid();
     let mark = |root: &Path, owner: u32| {
         let marker_path = root.to_path_buf();
@@ -2581,6 +2584,7 @@ fn the_next_start_keeps_the_files_of_an_abandoned_retroarch_launch() {
 fn the_next_start_after_a_restart_still_keeps_an_abandoned_launchs_files() {
     let env = Env::new("rebooted");
     let data = env.base.join("data");
+    no_retroarch_runs(&env);
     let dead = dead_pid();
     let abandoned = orphan(&env, "before-restart", 3600, dead, Some(dead));
     let mut marker = verify_owned(&env.roots.approved_root, &abandoned).unwrap();

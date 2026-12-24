@@ -137,7 +137,19 @@ pub fn launch_retroarch_running_now(
     program: Option<&Path>,
     launched_at: Option<LaunchMoment>,
 ) -> crate::memory_card_inventory::restore_guard::RunningCheck {
+    #[cfg(test)]
+    if let Some(list) = TEST_PROCESS_LIST.with_borrow(Clone::clone) {
+        return launch_retroarch_running_in(&list, workspace, program, launched_at);
+    }
     launch_retroarch_running_in(Path::new("/proc"), workspace, program, launched_at)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The process list [`launch_retroarch_running_now`] reads for this test:
+    /// the real one answers "cannot tell" while another test is reading it.
+    pub(crate) static TEST_PROCESS_LIST: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// [`launch_retroarch_running_now`] against a process list (tests use a
