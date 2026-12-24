@@ -65,6 +65,134 @@ fn checking_moves_games_out_of_ready_and_the_parts_still_add_up() {
     assert_eq!(c.unchecked(), 2, "the NES game and the unknown system wait");
 }
 
+/// A list of applications says nothing about a system's games: the one it
+/// does not name still waits for a normal list, also once it was compared.
+#[test]
+fn a_special_list_is_no_normal_list_for_its_system() {
+    let f = library();
+    let waits = |c: &CollectionCounts| {
+        let systems = crate::dat::workflow_status::systems_without_catalogue(c);
+        let one = systems.iter().find(|one| one.system == "ZX Spectrum");
+        one.map(|one| (one.games, one.has_normal_list))
+    };
+    let c = counts(&f);
+    let normal = |c: &CollectionCounts, system| c.lists_for(system).map(|lists| lists.normal);
+    assert_eq!(normal(&c, "ZX Spectrum"), Some(true));
+    assert_eq!(normal(&c, "NES"), None);
+    assert_eq!(waits(&c), None);
+
+    let text = std::fs::read_to_string(&f.dat).unwrap();
+    std::fs::write(&f.dat, text.replace(" - Games - ", " - Applications - ")).unwrap();
+    let c = counts(&f);
+    assert_eq!(normal(&c, "ZX Spectrum"), Some(false));
+    assert_eq!((waits(&c), c.ready_to_check), (None, 3), "still to check");
+    let registry = f.registry();
+    verify_games(
+        &f.db,
+        &BTreeSet::from([1, 2, 3]),
+        inputs_for(&registry, &f),
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+    .unwrap();
+    let c = counts(&f);
+    assert_eq!(c.verified, 2, "what it does name is verified");
+    assert_eq!(waits(&c), Some((1, false)));
+}
+
+/// Such games were "verified" on Home and "checked without a match" on the
+/// catalogue page: an audit by sets of an ordinary list had them as well.
+#[test]
+fn a_verified_game_stays_verified_when_its_set_was_audited_too() {
+    let f = library();
+    f.sized();
+    let registry = f.registry();
+    verify_games(
+        &f.db,
+        &BTreeSet::from([1, 2]),
+        inputs_for(&registry, &f),
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(&f.db).unwrap();
+    // Game 1 is in both kinds of list; game 2 was audited by sets of an
+    // ordinary one; 3 and 4 are arcade files.
+    for (game, list, state) in [
+        (1, "m_a_m_e_arcade", "incomplete"),
+        (2, "no_intro", "complete"),
+        (3, "m_a_m_e_arcade", "complete"),
+        (4, "m_a_m_e_arcade", "incomplete"),
+        (5, "no_intro", "complete"),
+    ] {
+        db.execute(
+            "INSERT INTO dat_set_audit_results(archive_id,archive_path,source_id,game_name,ecosystem,set_state_json,dependency_state_json,audited_at) \
+             VALUES(?1,CAST(?1 AS BLOB),'arcade','A',?2,?3,'\"not_applicable\"','now')",
+            rusqlite::params![game, format!("\"{list}\""), format!("\"{state}\"")],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!((c.verified, c.arcade_sets_checked), (2, 2));
+    assert_eq!(c.arcade_sets_complete, 1);
+    assert_eq!(c.waiting.get(&WaitingFor::SystemKnown), Some(&1), "game 5");
+    let shown = crate::dat::workflow_status::GameCounts::from_collection(&c);
+    assert_eq!((shown.verified, shown.arcade_sets), (2, 2));
+    assert_eq!(shown.checked_without_match, 0, "a set in an arcade list");
+}
+
+/// Such games were "still to check" for ever: nothing can check a game
+/// again before its system is known.
+#[test]
+fn an_outdated_result_of_a_game_without_a_system_waits_for_the_system() {
+    let f = library();
+    f.sized();
+    let registry = f.registry();
+    verify_games(
+        &f.db,
+        &BTreeSet::from([3]),
+        inputs_for(&registry, &f),
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(&f.db).unwrap();
+    db.execute_batch("UPDATE library_dat_identities SET revision_marked_stale = 1")
+        .unwrap();
+    assert_eq!(counts(&f).needs_checking_again, 1, "with a system");
+    db.execute_batch("UPDATE platform_assignments SET is_current = 0 WHERE archive_id = 3")
+        .unwrap();
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!(c.needs_checking_again, 0);
+    assert_eq!(c.waiting.get(&WaitingFor::SystemKnown), Some(&2));
+    let fix = c.by_game[&3].fix();
+    assert_eq!(fix, Some(crate::dat::game_check::CheckFix::SetSystem));
+}
+
+/// Tried today and not readable: not "ready to be checked", which would promise
+/// a check that waits for a day.
+#[test]
+fn a_game_that_could_not_be_read_today_has_a_place_of_its_own() {
+    use crate::dat::game_check::CheckWhy;
+    let f = library();
+    let before = counts(&f);
+    let reason = "Could not read content: opening it took too long";
+    f.tried_before_because(3, &f.spectrum_sha(), reason);
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!((c.ready_to_check, c.tried_again_later), (2, 1));
+    assert_eq!(c.unchecked(), before.unchecked(), "it still needs a check");
+    assert_eq!(c.by_game[&3].why, CheckWhy::TriedAgainLater);
+    let status = crate::dat::workflow_status::GameCounts::from_collection(&c);
+    assert_eq!((status.to_check, status.tried_again), (3, 1));
+}
+
 #[test]
 fn a_game_whose_file_left_its_place_is_an_old_location_not_an_unchecked_game() {
     // Game 3 was marked missing by a scan (its file moved on): it has no
@@ -91,6 +219,8 @@ fn a_game_whose_file_left_its_place_is_an_old_location_not_an_unchecked_game() {
     assert_eq!(
         shown.games,
         shown.verified
+            + shown.matched_before
+            + shown.arcade_sets
             + shown.checked_without_match
             + shown.need_choice
             + shown.to_check
@@ -255,6 +385,33 @@ fn a_missing_file_is_never_a_decision() {
     assert!(c.is_consistent(), "{c:?}");
     assert_eq!((c.needs_choice, c.decisions.answers()), (0, 0), "{c:?}");
     assert_eq!(c.by_game[&1].why, CheckWhy::FileMoved);
+}
+
+/// Marked as gone, but the library never recorded which storage the folder is
+/// on, so nothing shows that the file is really gone. Nobody is asked for the
+/// system of a game that is not here, and Detect Systems leaves it out too.
+#[test]
+fn a_game_marked_gone_on_storage_never_recorded_is_no_decision() {
+    use crate::dat::game_check::CheckWhy;
+    let f = one_file_two_titles();
+    f.mark_missing_on_unknown_storage(1);
+    f.mark_missing_on_unknown_storage(5);
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!((c.file_moved, c.needs_choice), (0, 0), "{c:?}");
+    assert_eq!(c.waiting.get(&WaitingFor::SystemKnown), None);
+    assert_eq!((c.decisions.answers(), c.decisions.games_to_ask()), (0, 0));
+    for id in [1, 5] {
+        let why = &c.by_game[&id].why;
+        assert_eq!(*why, CheckWhy::Waiting(WaitingFor::FileAccess));
+    }
+    let games = Database::open_read_only(&f.db).unwrap().all_folder_games();
+    assert!(
+        games
+            .unwrap()
+            .iter()
+            .all(|game| ![1, 5].contains(&game.archive_id))
+    );
 }
 
 /// The catalogue lists the same title twice: there is one title, so nothing to

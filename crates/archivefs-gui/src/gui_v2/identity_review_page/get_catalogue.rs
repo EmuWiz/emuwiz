@@ -64,10 +64,12 @@ pub(in crate::gui_v2) enum InList {
 }
 
 pub(in crate::gui_v2) fn get_label(platform: &str) -> String {
+    let platform = archivefs_core::platform::display_name_for(platform);
     format!("Get the {platform} catalogue and check this game")
 }
 
 pub(in crate::gui_v2) fn import_label(platform: &str) -> String {
+    let platform = archivefs_core::platform::display_name_for(platform);
     format!("Import a {platform} catalogue")
 }
 
@@ -191,7 +193,10 @@ impl App {
         if self.review.get_catalogue.works_for(id) {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(format!("Getting the {platform} catalogue…"));
+                ui.label(format!(
+                    "Getting the {} catalogue…",
+                    archivefs_core::platform::display_name_for(platform)
+                ));
             });
             if self.review.get_catalogue.entering.is_some() && !self.catalogue_page_is_free() {
                 ui.label(WAITS_FOR_PAGE);

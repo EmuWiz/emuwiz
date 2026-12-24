@@ -414,3 +414,62 @@ fn an_action_that_breaks_off_says_so_and_does_not_hold_play_for_good() {
     assert!(texts.contains("stopped unexpectedly"), "{texts}");
     assert!(!state.kept_disk.is_acting());
 }
+
+/// RetroArch plays the same kept disks: while it starts or runs, nothing here
+/// can be pressed, and the page says why.
+#[test]
+fn the_choices_wait_while_retroarch_is_starting_or_running() {
+    let s = scratch();
+    let (first, _) = two_games(&s);
+    let ctx = egui::Context::default();
+    let mut state = StandaloneLaunchState::default();
+    state.kept_disk.row = Some(first.clone());
+    state.kept_disk.shown = Some(Shown {
+        removals: vec![(s.root.join("left"), 7)],
+        ..Shown::unavailable("made up")
+    });
+    // Pressing where the button is does something only when it may.
+    let press = |state: &mut StandaloneLaunchState| {
+        let mut at = None;
+        for clicked in [false, true] {
+            let mut input = egui::RawInput::default();
+            if clicked {
+                let pos: egui::Pos2 = at.expect("the button is shown");
+                input.events = vec![egui::Event::PointerMoved(pos)];
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    });
+                }
+            }
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| show(ui, state, &first, None));
+            });
+            at = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Finish removing…" => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                });
+        }
+        state.kept_disk.confirm_finish.take().is_some()
+    };
+    state.retroarch_busy = true;
+    assert!(!press(&mut state));
+    state.retroarch_busy = false;
+    assert!(press(&mut state));
+
+    state.retroarch_busy = true;
+    let texts = panel_texts(
+        &ctx,
+        &mut state,
+        &s.original.with_file_name("First game.adf"),
+    );
+    assert!(texts.contains(RETROARCH_HOLDS), "{texts}");
+}

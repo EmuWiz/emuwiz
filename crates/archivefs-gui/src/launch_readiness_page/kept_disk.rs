@@ -496,6 +496,9 @@ struct Acting {
     done: Receiver<Found>,
 }
 
+/// Beside the choices while RetroArch may use the disk.
+pub(crate) const RETROARCH_HOLDS: &str = "RetroArch is starting or running. Your saved disk can \
+     be changed here again when it is closed.";
 /// Beside the emulator while an action holds Play.
 pub(crate) const PLAY_WAITS: &str =
     "Play is offered again when EmuWiz has finished with the saved disk.";
@@ -759,7 +762,8 @@ pub(crate) fn show(
     row: &Path,
     manual_save: Option<&str>,
 ) {
-    let active = state.is_active();
+    let retroarch = state.retroarch_busy;
+    let active = state.is_active() || retroarch;
     let panel = &mut state.kept_disk;
     if panel.row.as_deref() != Some(row) {
         // An action for the game that was on screen goes on, and what it
@@ -801,6 +805,9 @@ pub(crate) fn show(
         panel.note = Some(outcome);
     }
     let idle = !active && panel.job.is_none();
+    if retroarch {
+        ui.small(RETROARCH_HOLDS);
+    }
     let status = panel.shown.as_ref().map(|shown| shown.status.clone());
     let earlier: Vec<EarlierRow> = panel
         .shown

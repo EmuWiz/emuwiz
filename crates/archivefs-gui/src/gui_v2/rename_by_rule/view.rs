@@ -5,12 +5,13 @@
 use archivefs_core::dat::rom_organisation::name_sources::{
     CandidateName, CandidateStatus, NameSource, RuleRow,
 };
+use archivefs_core::platform::display_name_for;
 use eframe::egui;
 
 use super::permissions;
 use super::{
     APPLY_CHUNK, CardActions, CoverPainter, LIST_MIN_HEIGHT, RowFilter, RuleKind, RuleState,
-    from_catalogue, list_height, needs_review, preview_details, unchanged,
+    from_catalogue, keeps_name, list_height, needs_review, preview_details, unchanged,
 };
 use crate::ui::neon;
 use crate::ui::page_kit::{self, Chip};
@@ -311,6 +312,7 @@ fn count(state: &RuleState, filter: RowFilter) -> usize {
                 RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
                 RowFilter::Suggested => !row.candidates.is_empty(),
                 RowFilter::Unchanged => unchanged(row),
+                RowFilter::KeepsName => keeps_name(row),
             }
         })
         .count()
@@ -385,15 +387,14 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
                 set_filter(state, filter);
             }
         }
-        let same = count(state, RowFilter::Unchanged);
-        if same > 0
-            && pill(
-                ui,
-                format!("No change needed ({same})"),
-                state.filter == RowFilter::Unchanged,
-            )
-        {
-            set_filter(state, RowFilter::Unchanged);
+        for (filter, word) in [
+            (RowFilter::KeepsName, "Keeps its name"),
+            (RowFilter::Unchanged, "No change needed"),
+        ] {
+            let some = count(state, filter);
+            if some > 0 && pill(ui, format!("{word} ({some})"), state.filter == filter) {
+                set_filter(state, filter);
+            }
         }
         let systems = systems(state);
         if !wide && systems.len() > 1 {
@@ -403,12 +404,12 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
                 .selected_text(if picked.is_empty() {
                     "All systems"
                 } else {
-                    picked.as_str()
+                    display_name_for(&picked)
                 })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut picked, String::new(), "All systems");
                     for (name, _) in &systems {
-                        ui.selectable_value(&mut picked, name.clone(), name.as_str());
+                        ui.selectable_value(&mut picked, name.clone(), display_name_for(name));
                     }
                 });
             if picked != state.system {
@@ -482,7 +483,7 @@ fn side_panel(ui: &mut egui::Ui, state: &mut RuleState) {
             .max_height(220.0)
             .show(ui, |ui| {
                 for (name, number) in &systems {
-                    if side_entry(ui, name, *number, picked == *name) {
+                    if side_entry(ui, display_name_for(name), *number, picked == *name) {
                         picked.clone_from(name);
                     }
                 }
@@ -553,6 +554,47 @@ fn preview_blocked_reason(busy: bool, has_games: bool) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// What is said once for the games that keep their file names, instead of in
+/// every row, and why. `None` when there is none.
+fn kept_names(state: &RuleState) -> Option<[String; 2]> {
+    use archivefs_core::dat::rom_organisation::name_sources as names;
+    let mut why = std::collections::BTreeMap::new();
+    for row in state.rows.iter().filter(|row| keeps_name(row)) {
+        let reason = row.preview.as_ref().err().map_or("", String::as_str);
+        *why.entry(reason).or_insert(0_usize) += 1;
+    }
+    let kept: usize = why.values().sum();
+    if kept == 0 {
+        return None;
+    }
+    let verified = why.contains_key(archivefs_core::SOFTWARE_LIST_NAMES_NO_FILE) && why.len() == 1;
+    let keep = match (kept, verified) {
+        (1, true) => "1 game is verified and keeps its file name.".to_owned(),
+        (1, false) => "1 game keeps its file name.".to_owned(),
+        (_, true) => format!(
+            "{} are verified and keep their file names.",
+            games_word(kept)
+        ),
+        (_, false) => format!("{} keep their file names.", games_word(kept)),
+    };
+    let nothing_else = state.ready_count() == 0 && count(state, RowFilter::Review) == 0;
+    let line = match (nothing_else, kept) {
+        (true, 1) => format!("Nothing to rename: {keep}"),
+        (true, _) => format!("Nothing to rename: these {keep}"),
+        (false, _) => keep,
+    };
+    let reasons = why.keys().map(|why| match *why {
+        names::IN_COLLECTION_ARCHIVE => {
+            "A game inside a collection archive that EmuWiz keeps read-only can\u{2019}t get another file name; its library title can."
+        }
+        names::KEEPS_ITS_NAME_ROW => "7z and RAR files keep the file name they have; their library title can change.",
+        _ => {
+            "The catalogue that verified them (a MAME software list) names games by short codes, not by file names. You can still type a name yourself behind \u{201c}\u{2026}\u{201d}."
+        }
+    });
+    Some([line, reasons.collect::<Vec<_>>().join(" ")])
 }
 
 /// Why the Rename button cannot be pressed, and what to do, or `None`.
@@ -701,7 +743,18 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             .color(blue::SECONDARY_TEXT),
         );
     } else {
-        rename_reason(ui, state.ready_count(), busy);
+        let kept = kept_names(state);
+        let nothing_waits = kept.is_some() && count(state, RowFilter::Review) == 0;
+        if busy || !nothing_waits {
+            rename_reason(ui, state.ready_count(), busy);
+        }
+        for line in kept.into_iter().flatten() {
+            ui.label(
+                egui::RichText::new(line)
+                    .size(page_kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+        }
     }
     if let Some(summary) = &state.check_games.summary {
         ui.label(
@@ -875,6 +928,8 @@ fn wrap_before(ui: &mut egui::Ui, width: f32) {
 fn row_chip(row: &RuleRow, left_out: bool) -> (&'static str, Chip) {
     if unchanged(row) {
         ("No change needed", Chip::Neutral)
+    } else if keeps_name(row) {
+        ("Keeps its name", Chip::Neutral)
     } else if row.preview.is_err() {
         ("Needs review", Chip::Attention)
     } else if left_out {
@@ -1059,7 +1114,7 @@ fn row(
     ui.push_id(&row.source, |ui| {
         let edge = if needs_review(row) {
             blue::WARN
-        } else if left_out || unchanged(row) {
+        } else if left_out || unchanged(row) || keeps_name(row) {
             blue::BORDER_STRONG
         } else {
             blue::VIOLET
@@ -1089,7 +1144,7 @@ fn row(
                         }
                         middle(ui, SYSTEM, |ui| {
                             if !platform.is_empty() {
-                                pill_label(ui, &platform);
+                                pill_label(ui, display_name_for(&platform));
                             }
                         });
                         middle(ui, STATUS, |ui| {
@@ -1106,16 +1161,18 @@ fn row(
                                 let (word, tone) = row_chip(row, left_out);
                                 page_kit::status_chip(ui, word, tone);
                                 if !platform.is_empty() {
-                                    pill_label(ui, &platform);
+                                    pill_label(ui, display_name_for(&platform));
                                 }
                                 toggle = more_button(ui, &row_facts(row, keep_title));
                             });
                         });
                     }
                 });
-                // A game that needs review shows its offered names at once;
-                // the typed name and the full facts open with the row's button.
-                if !row.candidates.is_empty() && (open || needs_review(row)) {
+                // A game that needs review shows its offered names at once, and
+                // so does one whose title alone can change; the typed name and
+                // the full facts open with the row's button.
+                let titled = collection && keeps_name(row);
+                if !row.candidates.is_empty() && (open || needs_review(row) || titled) {
                     ui.horizontal_wrapped(|ui| {
                         for candidate in &row.candidates {
                             offer(ui, row, candidate, asks);
@@ -1223,7 +1280,7 @@ fn row_facts(row: &RuleRow, keep_title: bool) -> Vec<String> {
 fn one_line(row: &RuleRow, keep_title: bool) -> bool {
     match &row.preview {
         Ok(preview) => preview_details(preview, keep_title).len() <= 1,
-        Err(_) => unchanged(row),
+        Err(_) => unchanged(row) || keeps_name(row),
     }
 }
 
@@ -1252,6 +1309,15 @@ fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool, checked: Op
                     .size(page_kit::SMALL)
                     .color(blue::DIM_TEXT),
             );
+        }
+        // Why is said once above the list.
+        Err(why) if keeps_name(row) => {
+            ui.label(
+                egui::RichText::new("Keeps its file name")
+                    .size(page_kit::SMALL)
+                    .color(blue::DIM_TEXT),
+            )
+            .on_hover_text(why);
         }
         Err(why) => {
             // The same long explanation on every row buries the list: say it
@@ -1311,7 +1377,10 @@ fn advice(ui: &mut egui::Ui, state: &RuleState, actions: &mut CardActions) {
     let ready = state.ready_count();
     let review = count(state, RowFilter::Review);
     let words = match (ready, review) {
-        (0, 0) => "Nothing is waiting to be renamed.".to_owned(),
+        (0, 0) => kept_names(state).map_or_else(
+            || "Nothing is waiting to be renamed.".to_owned(),
+            |[line, _]| line,
+        ),
         (0, review) => {
             format!(
                 "{} need your attention before anything can be renamed.",
@@ -1340,6 +1409,7 @@ fn advice(ui: &mut egui::Ui, state: &RuleState, actions: &mut CardActions) {
         let platform = (systems.len() == 1)
             .then(|| systems.into_iter().next())
             .flatten();
+        let platform = platform.map(display_name_for);
         let line = super::check_games::wizzy_line(unchecked.len(), platform);
         if ready > 0 {
             format!("I have new names for {}. {line}", games_word(ready))

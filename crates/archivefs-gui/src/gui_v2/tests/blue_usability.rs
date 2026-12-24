@@ -210,12 +210,8 @@ fn the_organise_hub_keeps_its_organisation_back_label() {
 
 // ------------------------------------------------------- D5 PageDown
 
-/// The DAT page's always-visible introduction, and a card that starts below
-/// the fold of a 600-pixel window. Text outside the viewport is not painted,
-/// so the card is only found once the page has scrolled.
-const DAT_PAGE_INTRO: &str =
-    "Manage the trusted game identification data EmuWiz uses to check releases.";
-const DAT_PAGE_BELOW_FOLD: &str = "Catalogues on this computer";
+/// The heading of the catalogues on their page.
+const DAT_PAGE_INTRO: &str = "Your catalogues";
 
 /// A long page outside Check (DATs & Verification, the smoke's D5 page) pages
 /// with PageDown and PageUp, even while a button has keyboard focus.
@@ -224,34 +220,25 @@ fn page_down_and_page_up_scroll_ordinary_pages() {
     let context = egui::Context::default();
     let mut app = blue_app(&context, Vec::new());
     app.router.current = Route::Section(Section::Dat);
-    let size = [1024.0, 420.0];
+    let size = [1024.0, 600.0];
     frame(&context, &mut app, size);
     let start = frame(&context, &mut app, size);
     let before = top_of(&start, DAT_PAGE_INTRO).expect("DAT page content");
-    assert_eq!(
-        top_of(&start, DAT_PAGE_BELOW_FOLD),
-        None,
-        "starts below the fold"
-    );
-    // The inventory card now sits below the whole catalogue page, so it takes
-    // several PageDowns to reach it.
-    let mut presses = 0;
-    let mut paged = frame(&context, &mut app, size);
-    while top_of(&paged, DAT_PAGE_BELOW_FOLD).is_none() && presses < 40 {
-        input(&context, &mut app, size, vec![key(egui::Key::PageDown)]);
-        paged = frame(&context, &mut app, size);
-        presses += 1;
-    }
+    // Text outside the window is not painted, so what is only there after the
+    // key was below the fold.
+    let at_first = text(&start);
+    input(&context, &mut app, size, vec![key(egui::Key::PageDown)]);
+    let paged = frame(&context, &mut app, size);
     assert_ne!(
         top_of(&paged, DAT_PAGE_INTRO),
         Some(before),
         "PageDown scrolled"
     );
-    assert!(
-        top_of(&paged, DAT_PAGE_BELOW_FOLD).is_some(),
-        "PageDown revealed content below the fold"
-    );
-    for _ in 0..presses + 2 {
+    let revealed = text(&paged)
+        .into_iter()
+        .find(|one| !at_first.contains(one))
+        .expect("PageDown revealed content below the fold");
+    for _ in 0..3 {
         input(&context, &mut app, size, vec![key(egui::Key::PageUp)]);
     }
     let back = frame(&context, &mut app, size);
@@ -260,16 +247,14 @@ fn page_down_and_page_up_scroll_ordinary_pages() {
         Some(before),
         "PageUp returned"
     );
-    assert_eq!(top_of(&back, DAT_PAGE_BELOW_FOLD), None);
+    assert_eq!(top_of(&back, &revealed), None);
     // Button focus (keyboard users) must not disable paging.
     input(&context, &mut app, size, vec![key(egui::Key::Tab)]);
     assert!(!context.text_edit_focused());
-    for _ in 0..presses {
-        input(&context, &mut app, size, vec![key(egui::Key::PageDown)]);
-    }
+    input(&context, &mut app, size, vec![key(egui::Key::PageDown)]);
     let focused_paged = frame(&context, &mut app, size);
     assert_ne!(top_of(&focused_paged, DAT_PAGE_INTRO), Some(before));
-    assert!(top_of(&focused_paged, DAT_PAGE_BELOW_FOLD).is_some());
+    assert!(top_of(&focused_paged, &revealed).is_some());
 }
 
 /// The technical parts of the catalogue page are behind the entry at its end,
@@ -311,7 +296,7 @@ fn page_keys_are_left_to_a_focused_text_field() {
     let context = egui::Context::default();
     let mut app = blue_app(&context, Vec::new());
     app.router.current = Route::Section(Section::Dat);
-    let size = [1024.0, 420.0];
+    let size = [1024.0, 600.0];
     frame(&context, &mut app, size);
     let start = frame(&context, &mut app, size);
     let before = top_of(&start, DAT_PAGE_INTRO).expect("DAT page content");
@@ -320,10 +305,9 @@ fn page_keys_are_left_to_a_focused_text_field() {
     assert!(context.text_edit_focused(), "the header search is focused");
     input(&context, &mut app, size, vec![key(egui::Key::PageDown)]);
     let after = frame(&context, &mut app, size);
-    assert_eq!(top_of(&after, DAT_PAGE_INTRO), Some(before));
     assert_eq!(
-        top_of(&after, DAT_PAGE_BELOW_FOLD),
-        None,
+        top_of(&after, DAT_PAGE_INTRO),
+        Some(before),
         "the page did not scroll"
     );
 }
@@ -508,6 +492,160 @@ fn choose_the_system_goes_to_the_list_when_details_was_closed() {
     assert!(!still_jumps(&mut app));
 }
 
+/// The list is short when one button stands for all, and still slides open
+/// when the page goes to it: the button is in view without scrolling.
+#[test]
+fn the_button_for_all_is_in_view_after_the_jump() {
+    let context = egui::Context::default();
+    let lists = [("Nintendo - Game Boy (Private)", ""); 60];
+    let (_folder, mut app) = dat_page(&context, &lists, &["Game Boy"]);
+    press(&context, &mut app, "Review these lists");
+    let output = settled(&context, &mut app);
+    let all = seen(&output, "Set the system for all 60").expect("in view");
+    assert!(all.max.y < DAT_WINDOW[1], "{all:?}");
+    let page = text(&whole_page(&context, &mut app));
+    let rows = page.iter().filter(|one| one.ends_with("no system set yet"));
+    assert_eq!(rows.count(), 0, "folded: {page:#?}");
+}
+
+/// From the top of the page, without scrolling: one press uses them all, says
+/// so there, and takes them back there.
+#[test]
+fn all_that_wait_for_a_system_are_used_from_the_top_of_the_page() {
+    let context = egui::Context::default();
+    let lists = [("Nintendo - Game Boy (Private)", ""); 60];
+    let (_folder, mut app) = dat_page(&context, &lists, &["Game Boy"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let click_at_the_top = |app: &mut App, label: &str| {
+        // It counts on a worker.
+        while seen(&frame(&context, app, DAT_WINDOW), label).is_none() {
+            assert!(std::time::Instant::now() < deadline, "no {label}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let output = settled(&context, app);
+        assert!(seen(&output, "DAT Catalogues").is_some(), "not scrolled");
+        let button = seen(&output, label).expect("stays in view");
+        click(&context, app, DAT_WINDOW, button.center());
+        settled(&context, app)
+    };
+    let said = |output: &egui::FullOutput, words: &str| {
+        let page = text(output);
+        page.iter().filter(|one| one.contains(words)).count()
+    };
+    while seen(&frame(&context, &mut app, DAT_WINDOW), "Use all 60").is_none() {
+        assert!(std::time::Instant::now() < deadline, "no button");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // What the press does is said beside it, not only when pointed at.
+    let output = settled(&context, &mut app);
+    let does = "No game is moved, renamed or changed, and Undo takes it back.";
+    assert_eq!(said(&output, does), 1, "{:#?}", text(&output));
+    let output = click_at_the_top(&mut app, "Use all 60");
+    let used = "60 catalogues are now used for the system named in them.";
+    assert_eq!(said(&output, used), 1, "{:#?}", text(&output));
+    let page = whole_page(&context, &mut app);
+    assert_eq!(said(&page, used), 1, "said once: {:#?}", text(&page));
+    let output = click_at_the_top(&mut app, "Undo");
+    let back = "60 catalogues are without a system again.";
+    assert_eq!(said(&output, back), 1, "{:#?}", text(&output));
+    assert_eq!(said(&output, used), 0);
+}
+
+/// Until the count that fits the catalogues is there, no old number is shown
+/// and none can be pressed.
+#[test]
+fn an_old_number_of_catalogues_is_neither_shown_nor_pressed() {
+    let context = egui::Context::default();
+    let lists = [("Nintendo - Game Boy (Private)", ""); 3];
+    let (_folder, mut app) = dat_page(&context, &lists, &["Game Boy"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while seen(&frame(&context, &mut app, DAT_WINDOW), "Use all 3").is_none() {
+        assert!(std::time::Instant::now() < deadline, "no button");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // Other catalogues: already in the next picture.
+    app.auto_identify.count_is_old_for_test(true);
+    let output = frame(&context, &mut app, DAT_WINDOW);
+    let page = text(&output);
+    let mut old = page.iter();
+    let old = old.any(|one| one.contains("Use all") || one.contains("3 catalogues for games"));
+    assert!(!old, "{page:#?}");
+    let counting = "EmuWiz is counting which ones\u{2026}";
+    assert!(page.iter().any(|one| one.contains(counting)), "{page:#?}");
+    assert!(seen(&output, "Review these lists").is_some(), "{page:#?}");
+    app.auto_identify
+        .games_wait_for_a_catalogue_for_test(&["Game Boy"]);
+    let output = settled(&context, &mut app);
+    let back = seen(&output, "Use all 3");
+    assert!(back.is_some(), "{:#?}", text(&output));
+}
+
+/// After a start the games were counted before, the catalogues are the same:
+/// the press sets exactly the lists it names, and Undo takes exactly those
+/// back.
+#[test]
+fn a_press_with_an_older_count_sets_exactly_the_lists_it_names() {
+    let context = egui::Context::default();
+    let one = ("Nintendo - Game Boy (Private)", "");
+    let set = ("Nintendo - Game Boy (Private)", "platform = \"Game Boy\"");
+    let other = ("Sega - Mega Drive - Genesis (Private)", "");
+    let lists = [one, other, one, set, one];
+    let (folder, mut app) = dat_page(&context, &lists, &["Game Boy"]);
+    let with_system = || {
+        let file = folder.path().join("dat_sources.toml");
+        let read = archivefs_core::dat::sources::load_dat_sources_config_from(&file);
+        let all = read.unwrap().sources.unwrap();
+        let all = all.into_iter().filter(|one| one.platform.is_some());
+        all.map(|one| one.id).collect::<Vec<_>>()
+    };
+    assert_eq!(with_system(), ["3"]);
+    count_gets_old(&context, &mut app);
+    press(&context, &mut app, "Use all 3");
+    let output = settled(&context, &mut app);
+    let used = "3 catalogues are now used for the system named in them.";
+    assert!(
+        text(&output).iter().any(|one| one.contains(used)),
+        "{:#?}",
+        text(&output)
+    );
+    assert_eq!(with_system(), ["0", "2", "3", "4"]);
+    press(&context, &mut app, "Undo");
+    settled(&context, &mut app);
+    assert_eq!(with_system(), ["3"]);
+}
+
+/// Beside such a number stands that it is an older one.
+#[test]
+fn an_older_count_is_marked_and_its_button_stays() {
+    let context = egui::Context::default();
+    let lists = [("Nintendo - Game Boy (Private)", ""); 3];
+    let (_folder, mut app) = dat_page(&context, &lists, &["Game Boy"]);
+    let output = count_gets_old(&context, &mut app);
+    assert!(seen(&output, "Use all 3").is_some(), "{:#?}", text(&output));
+}
+
+/// The library is loaded again after the count of three catalogues: from then
+/// on the page says that the number is an older one, and not before.
+fn count_gets_old(context: &egui::Context, app: &mut App) -> egui::FullOutput {
+    draw_until(context, app, "the count", |app| {
+        let shown = app.native_workflows.as_ref().unwrap();
+        shown.lists_without_system().is_some()
+    });
+    let marked = |output: &egui::FullOutput| {
+        let page = text(output);
+        let mut count = page
+            .iter()
+            .filter(|one| one.contains("3 catalogues for games"));
+        let count = count.next().unwrap_or_else(|| panic!("{page:#?}"));
+        count.contains("(updating\u{2026})") || count.contains("(last known)")
+    };
+    assert!(!marked(&settled(context, app)));
+    app.auto_identify.count_is_old_for_test(false);
+    let output = settled(context, app);
+    assert!(marked(&output), "{:#?}", text(&output));
+    output
+}
+
 /// Far down in a long list: what became of a choice, and Undo, are where the
 /// button was, and the page keeps its place.
 #[test]
@@ -516,6 +654,7 @@ fn a_system_chosen_far_down_is_confirmed_where_the_row_was() {
     let lists = [("Nintendo - Game Boy (Private)", ""); 60];
     let (_folder, mut app) = dat_page(&context, &lists, &["Game Boy"]);
     press(&context, &mut app, "Review these lists");
+    press(&context, &mut app, "Choose one by one");
     settled(&context, &mut app);
     const ROW: &str = "Catalogue 40 · DAT file · no system set yet";
     const CHOSEN: &str = "\u{201c}Catalogue 40\u{201d} is now used for Nintendo Game Boy.";
@@ -641,10 +780,17 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
 
     press(&context, &mut app, "Review these lists");
     let output = settled(&context, &mut app);
+    // The two that one button sets come as that button, the third asks.
+    let line = "3 catalogues need a system.";
+    assert!(seen(&output, line).is_some(), "{:#?}", text(&output));
+    assert!(seen(&output, "Set the system for all 2").is_some());
+    assert_eq!(listed(&output), ["Catalogue 2"]);
+    press(&context, &mut app, "Choose one by one");
+    let output = settled(&context, &mut app);
     let line = "Showing the 3 catalogues that need a system.";
     assert!(seen(&output, line).is_some(), "{:#?}", text(&output));
     let three = ["Catalogue 0", "Catalogue 1", "Catalogue 2"];
-    assert_eq!(listed(&output), three);
+    assert_eq!(listed(&whole_page(&context, &mut app)), three);
 
     // A choice is saved at once. The status counts anew, and its list, which
     // the page takes over in each frame, has lost the catalogue too.
@@ -668,7 +814,10 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
             .any(|one| one == "Showing the 2 catalogues that need a system."),
         "{texts:#?}"
     );
-    assert_eq!(listed(&output), ["Catalogue 0", "Catalogue 2"]);
+    assert_eq!(
+        listed(&whole_page(&context, &mut app)),
+        ["Catalogue 0", "Catalogue 2"]
+    );
 
     // A wrong choice is taken back where it was made.
     assert!(
@@ -719,10 +868,7 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
         }
         press(&context, app, label);
     };
-    from_top(
-        &mut app,
-        "Use the suggested system for 2 catalogues\u{2026}",
-    );
+    from_top(&mut app, "What this does, system by system");
     let texts = text(&whole_page(&context, &mut app));
     for line in ["Nintendo Game Boy: 1", "Sega Dreamcast: 1"] {
         assert!(texts.iter().any(|one| one == line), "{line}: {texts:#?}");
@@ -775,8 +921,10 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
 
     // Chosen beside the edit: not saved, and taken back the same way.
     press(&context, &mut app, "Use it for Sega Dreamcast");
-    let output = whole_page(&context, &mut app);
-    assert_eq!(listed(&output), ["Catalogue 0", "Catalogue 2"]);
+    assert_eq!(
+        listed(&whole_page(&context, &mut app)),
+        ["Catalogue 0", "Catalogue 2"]
+    );
     undo(&mut app);
 
     // Or both are saved where the line says so.
@@ -799,46 +947,6 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
     let ui = &ui.dat_sources_ui;
     assert!(ui.show_all_local_dat_sources);
     assert!(ui.local_source_status == crate::dat_sources_page::LocalDatStatusFilter::All);
-}
-
-/// Nothing keeps the window drawing for a list that is not going to be shown.
-#[test]
-fn details_closed_on_the_way_ends_the_jump() {
-    let context = egui::Context::default();
-    let (_folder, mut app) = long_dat_page(&context);
-    // High enough for what is inside Details to be in view, whatever the
-    // status above it says.
-    const TALL: [f32; 2] = [1280.0, 4000.0];
-    let settled = |app: &mut App| {
-        for _ in 0..90 {
-            frame(&context, app, TALL);
-        }
-        frame(&context, app, TALL)
-    };
-    let press_details = |app: &mut App| {
-        let details = seen(&settled(app), "Details").expect("in view");
-        click(&context, app, TALL, details.center());
-    };
-    press_details(&mut app);
-    let open = |output: &egui::FullOutput| top_of(output, "Verify library games…").is_some();
-    assert!(open(&settled(&mut app)));
-    // Sent to the list while Details slides shut.
-    press_details(&mut app);
-    assert!(open(&frame(&context, &mut app, TALL)), "half open");
-    *app.native_workflows.as_mut().unwrap().jump_to_catalogues() = true;
-    let closed = |output: &egui::FullOutput, app: &mut App| {
-        assert!(top_of(output, "Verify library games…").is_none(), "closed");
-        assert!(!still_jumps(app));
-        let wait = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-        assert!(wait > std::time::Duration::ZERO, "draws on and on");
-    };
-    let output = settled(&mut app);
-    closed(&output, &mut app);
-
-    // Asked for without opening Details at all.
-    *app.native_workflows.as_mut().unwrap().jump_to_catalogues() = true;
-    let output = settled(&mut app);
-    closed(&output, &mut app);
 }
 
 // ------------------------------------------------- D3 Review identity

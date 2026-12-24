@@ -12,11 +12,12 @@ pub(super) fn collection_summary(library: &Library) -> CollectionSummary {
     if library.games.is_empty() && library.sources == 0 {
         return CollectionSummary::default();
     }
-    let v = &library.verification;
     CollectionSummary {
         games: Some(library.total()),
-        verified_games: Some(v.verified + v.this_session + v.previously_matched),
-        unavailable_games: Some(library.unavailable.values().sum()),
+        verified_games: library.verified_now().number(),
+        // Not known before storage has been looked at.
+        unavailable_games: (!library.games.iter().any(|game| game.storage_pending))
+            .then(|| library.unavailable.values().sum()),
         systems_without_catalogue: systems_without_catalogue(library),
         // Emulators and unlinked saves live elsewhere in the app: left unset
         // until their owners pass them in.

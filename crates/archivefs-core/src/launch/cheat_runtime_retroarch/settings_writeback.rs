@@ -328,6 +328,20 @@ pub(crate) fn lock_settings_file(data_dir: &Path, real: &Path) -> Result<Setting
     Err("another save of these settings is in progress".into())
 }
 
+/// Whether the launch's copy holds no setting a write-back could save,
+/// whatever the person's file says: that file only ever narrows what
+/// [`played`] finds, so the launch's own start stands in for it. RetroArch
+/// writing its settings anew (more keys, another order, `~/`) is no change.
+/// `false` when the copy cannot be read safely (a link, too large, gone, not
+/// text): then nothing is known. Asked only once this launch's RetroArch is
+/// proven closed.
+pub(super) fn unchanged_since_launch(w: &SettingsWriteback) -> bool {
+    read_regular(&w.copy)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|now| played(w, &now, &w.launched).is_empty())
+}
+
 /// Runs the write-back once (after this launch's RetroArch is proven
 /// closed, and no RetroArch is open on the person's own settings). Running
 /// it again after it finished changes nothing.
