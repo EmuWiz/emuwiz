@@ -440,3 +440,38 @@ fn a_shown_local_file_is_looked_at_each_time_and_its_drive_is_not() {
     watch.stat(&file, true);
     assert_eq!(asked.load(Ordering::SeqCst), 2);
 }
+
+/// A place is worked out without the table locked: the same answer as the
+/// direct walk, from many threads at once, and the lock is free afterwards.
+#[test]
+fn a_place_is_worked_out_without_holding_the_table_and_agrees_with_the_direct_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let file = real.join("g.bin");
+    fs::write(&file, b"x").unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let through_link = link.join("g.bin");
+    let missing = dir.path().join("missing");
+    let paths = [file, through_link, missing];
+    let table: Mutex<Option<LiveTable>> = Mutex::new(None);
+    let live = Mounts::live();
+    for path in &paths {
+        assert_eq!(
+            classify_with(&table, Mounts::live, path),
+            live.place(path),
+            "{path:?}"
+        );
+    }
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for path in &paths {
+                    assert_eq!(classify_with(&table, Mounts::live, path), live.place(path));
+                }
+            });
+        }
+    });
+    assert!(table.try_lock().is_ok(), "the table is not left locked");
+}
