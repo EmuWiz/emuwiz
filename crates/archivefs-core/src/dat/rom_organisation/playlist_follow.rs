@@ -1134,13 +1134,19 @@ pub fn finish_follows(
     let staged = ids.len() > 1;
     // (history id, moves) of the batches whose lists are still to follow.
     let mut later: [Vec<(&str, BTreeMap<PathBuf, PathBuf>)>; 2] = [Vec::new(), Vec::new()];
+    let mut games_away = false;
     for id in &ids {
         let Some(transaction) = journals.iter().find(|j| &j.transaction_id == id) else {
             clear_follow_pending(journal_dir, id);
             continue;
         };
-        let forward = applied_moves(transaction);
-        let back = moves_now_back(transaction);
+        // Where the games are now is asked through the storage gate: on a
+        // drive that is away (silent, disconnected, or not there at all)
+        // nothing can be told, so the mark stays for a later catch-up.
+        let Some((forward, back)) = moves_where_games_answer(transaction) else {
+            games_away = true;
+            continue;
+        };
         if forward.is_empty() && back.is_empty() {
             clear_follow_pending(journal_dir, id);
         }
@@ -1189,6 +1195,9 @@ pub fn finish_follows(
             &moves,
         ));
     }
+    if games_away {
+        lines.push(GAMES_AWAY.to_string());
+    }
     // A line said by every batch (lists left for later) is said once.
     let mut said = std::collections::BTreeSet::new();
     lines.retain(|line| said.insert(line.clone()));
@@ -1202,6 +1211,56 @@ pub fn finish_follows(
         return summarise(&new, &lines);
     }
     (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// Said by [`finish_follows`] when some renamed games' drive is away.
+pub const GAMES_AWAY: &str = "Some renamed games are on a drive that is not there or did not answer, so their lists were not updated yet; EmuWiz keeps them noted and updates them once that drive answers.";
+
+/// [`applied_moves`] and [`moves_now_back`] of `transaction`, looked at
+/// through the storage gate. `None` when a renamed game's drive does not
+/// answer, is disconnected, or neither its old nor its new folder is there:
+/// then where the files are cannot be told (never taken as "nothing moved").
+fn moves_where_games_answer(
+    transaction: &RenameTransaction,
+) -> Option<(BTreeMap<PathBuf, PathBuf>, BTreeMap<PathBuf, PathBuf>)> {
+    use crate::bounded_paths::{PathGate, Storage, current_gate, storage_of, with_gate};
+    let moved: Vec<(&Path, &Path)> = transaction
+        .entries
+        .iter()
+        .filter(|entry| entry.source_path != entry.destination_path)
+        .filter_map(|entry| {
+            Some((
+                entry.source_path.parent()?,
+                entry.destination_path.parent()?,
+            ))
+        })
+        .collect();
+    let first = moved.first().map(|(old, _)| old.to_path_buf());
+    let gate = current_gate().unwrap_or_else(|| std::sync::Arc::new(PathGate::new()));
+    with_gate(&gate, || {
+        let mut judged: BTreeMap<&Path, Storage> = BTreeMap::new();
+        for (old, new) in &moved {
+            let mut there = false;
+            for folder in [*old, *new] {
+                let storage = *judged.entry(folder).or_insert_with(|| storage_of(folder));
+                match storage {
+                    Storage::NotAnswering | Storage::Disconnected => return None,
+                    Storage::Present => there = true,
+                    Storage::Missing | Storage::NoPermission | Storage::Unreadable => {}
+                }
+            }
+            if !there {
+                return None;
+            }
+        }
+        let Some(first) = first else {
+            return Some((applied_moves(transaction), moves_now_back(transaction)));
+        };
+        let owned = transaction.clone();
+        crate::look_through_a_gate(&first, move || {
+            (applied_moves(&owned), moves_now_back(&owned))
+        })
+    })
 }
 
 /// Every follow event recorded for one History id, oldest first.
