@@ -69,6 +69,105 @@ pub fn retroarch_is_running() -> bool {
         })
 }
 
+/// Whether a running RetroArch has one of `games` loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetroArchHas {
+    /// No RetroArch is running.
+    NotRunning,
+    /// A RetroArch names one of the games on its command line (or a
+    /// `#member` of it), or holds it open.
+    Loaded,
+    /// RetroArch is running, but neither shows one of the games: it may have
+    /// been loaded from RetroArch's own menu and closed after loading.
+    CannotTell,
+}
+
+/// [`RetroArchHas`] for `games`, read from `/proc` (read-only).
+pub fn retroarch_has_open(games: &[&std::path::Path]) -> RetroArchHas {
+    retroarch_has_open_in(std::path::Path::new("/proc"), games)
+}
+
+/// [`retroarch_has_open`] with the process table at `proc_root` (tests).
+pub fn retroarch_has_open_in(
+    proc_root: &std::path::Path,
+    games: &[&std::path::Path],
+) -> RetroArchHas {
+    let (running, open) = retroarch_open_paths_in(proc_root);
+    retroarch_has_among(running, &open, games)
+}
+
+/// What every running RetroArch names on its command line or holds open,
+/// read once from `/proc` (read-only); `false` when none runs. A batch reads
+/// this once and asks [`retroarch_has_among`] for each game.
+pub fn retroarch_open_paths() -> (bool, Vec<std::path::PathBuf>) {
+    retroarch_open_paths_in(std::path::Path::new("/proc"))
+}
+
+/// [`retroarch_open_paths`] with the process table at `proc_root` (tests).
+pub fn retroarch_open_paths_in(proc_root: &std::path::Path) -> (bool, Vec<std::path::PathBuf>) {
+    use std::os::unix::ffi::OsStrExt;
+    let mut running = false;
+    let mut open = Vec::new();
+    for entry in std::fs::read_dir(proc_root).into_iter().flatten().flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let process = entry.path();
+        if !std::fs::read_to_string(process.join("comm"))
+            .is_ok_and(|comm| comm.trim().eq_ignore_ascii_case("retroarch"))
+        {
+            continue;
+        }
+        running = true;
+        let command_line = std::fs::read(process.join("cmdline")).unwrap_or_default();
+        open.extend(
+            command_line
+                .split(|byte| *byte == 0)
+                .filter(|argument| !argument.is_empty())
+                .map(|argument| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(argument))),
+        );
+        open.extend(
+            std::fs::read_dir(process.join("fd"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|fd| std::fs::read_link(fd.path()).ok()),
+        );
+    }
+    (running, open)
+}
+
+/// [`RetroArchHas`] for `games` from what [`retroarch_open_paths`] read: a
+/// path equal to a game, or a `#member` of it, means it is loaded.
+pub fn retroarch_has_among(
+    running: bool,
+    open: &[std::path::PathBuf],
+    games: &[&std::path::Path],
+) -> RetroArchHas {
+    use std::os::unix::ffi::OsStrExt;
+    if !running {
+        return RetroArchHas::NotRunning;
+    }
+    let names = |path: &std::path::Path| {
+        games.iter().any(|game| {
+            let game = game.as_os_str().as_bytes();
+            let path = path.as_os_str().as_bytes();
+            path == game
+                || (path.len() > game.len() && path.starts_with(game) && path[game.len()] == b'#')
+        })
+    };
+    if open.iter().any(|path| names(path)) {
+        RetroArchHas::Loaded
+    } else {
+        RetroArchHas::CannotTell
+    }
+}
+
 /// An item's game file and its `#member` suffix, if any.
 fn item_file(path: &str) -> (&str, Option<&str>) {
     match path.split_once('#') {
@@ -581,5 +680,51 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&favourites).unwrap(), text);
         assert!(playlists_listing(&[dir.path().to_path_buf()], &Default::default()).is_empty());
+    }
+
+    /// O8: only the game RetroArch names on its command line (or a member of
+    /// it) or holds open counts as loaded; RetroArch running with neither is
+    /// "cannot tell"; another program naming the game is ignored.
+    #[test]
+    fn retroarch_has_a_game_loaded_only_when_it_names_or_holds_it() {
+        let proc_root = tempfile::tempdir().unwrap();
+        let games = tempfile::tempdir().unwrap();
+        let game = games.path().join("Quest.cue");
+        let other = games.path().join("Other.cue");
+        std::fs::write(&game, b"x").unwrap();
+        std::fs::write(&other, b"x").unwrap();
+        let process = |pid: &str, comm: &str, args: &[&str], open: &[&std::path::Path]| {
+            let dir = proc_root.path().join(pid);
+            std::fs::create_dir_all(dir.join("fd")).unwrap();
+            std::fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+            std::fs::write(dir.join("cmdline"), args.join("\0")).unwrap();
+            for (n, path) in open.iter().enumerate() {
+                std::os::unix::fs::symlink(path, dir.join("fd").join(n.to_string())).unwrap();
+            }
+        };
+        let has = |paths: &[&std::path::Path]| retroarch_has_open_in(proc_root.path(), paths);
+        assert_eq!(has(&[&game]), RetroArchHas::NotRunning);
+        process("10", "mpv", &["mpv", &game.display().to_string()], &[]);
+        assert_eq!(has(&[&game]), RetroArchHas::NotRunning, "not RetroArch");
+        process(
+            "11",
+            "retroarch",
+            &["retroarch", "-L", "core.so", &other.display().to_string()],
+            &[],
+        );
+        assert_eq!(has(&[&game]), RetroArchHas::CannotTell, "another game");
+        assert_eq!(has(&[&other]), RetroArchHas::Loaded);
+        process(
+            "12",
+            "retroarch",
+            &["retroarch", &format!("{}#Quest.bin", game.display())],
+            &[],
+        );
+        assert_eq!(has(&[&game]), RetroArchHas::Loaded, "a member of the game");
+        let held = tempfile::tempdir().unwrap();
+        let only_open = held.path().join("Held.sfc");
+        std::fs::write(&only_open, b"x").unwrap();
+        process("13", "retroarch", &["retroarch"], &[&only_open]);
+        assert_eq!(has(&[&only_open]), RetroArchHas::Loaded, "held open");
     }
 }

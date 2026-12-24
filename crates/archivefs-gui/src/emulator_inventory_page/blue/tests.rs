@@ -2,6 +2,7 @@
 //! process table and no installed emulator is touched: every executable lives in
 //! a temporary directory and the backend is a fixture.
 
+use super::super::{InventorySource, source_for};
 use super::*;
 use archivefs_core::emulator_inventory::{
     BuildChannel, EmulatorInventory, InstallationType, InventoryEmulator, SaveStateRisk,

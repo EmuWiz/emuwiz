@@ -716,9 +716,17 @@ mod tests {
 
     #[test]
     fn a_row_without_a_feed_offers_the_exact_download_when_known() {
+        // A real file in a folder of its own: the row also looks at the file.
+        let dir = tempfile::tempdir().unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let file = dir.path().join("shadps4.AppImage");
+        std::fs::write(&file, b"x").unwrap();
         let shad = install(
             InventoryEmulator::ShadPs4,
-            "/home/u/Applications/shadPS4/shadps4.AppImage",
+            file.to_str().unwrap(),
             InstallationType::AppImage,
         );
         let row = row_for(
