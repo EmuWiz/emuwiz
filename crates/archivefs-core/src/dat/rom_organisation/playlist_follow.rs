@@ -1137,13 +1137,7 @@ pub fn finish_follows(
     let mut games_away = false;
     // Every applied rename, old path to new: a game renamed again before its
     // lists followed (A to B, then B to C) is followed from A to C.
-    let next: BTreeMap<PathBuf, PathBuf> = journals
-        .iter()
-        .flat_map(|transaction| transaction.entries.iter())
-        .filter(|entry| entry.state == EntryState::Applied)
-        .filter(|entry| entry.source_path != entry.destination_path)
-        .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
-        .collect();
+    let next = applied_renames(&journals);
     for id in &ids {
         let Some(transaction) = journals.iter().find(|j| &j.transaction_id == id) else {
             clear_follow_pending(journal_dir, id);
@@ -1234,6 +1228,41 @@ fn catch_up_finds<'a>(
         .copied()
         .filter(|id| journals.iter().any(|j| j.transaction_id == *id))
         .collect()
+}
+
+/// Every applied rename in `journals`, old path to new.
+fn applied_renames(journals: &[RenameTransaction]) -> BTreeMap<PathBuf, PathBuf> {
+    journals
+        .iter()
+        .flat_map(|transaction| transaction.entries.iter())
+        .filter(|entry| entry.state == EntryState::Applied)
+        .filter(|entry| entry.source_path != entry.destination_path)
+        .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
+        .collect()
+}
+
+/// "Forget this pending update": removes EmuWiz's own pending mark for each
+/// waiting rename whose games' drive is away (the case [`GAMES_AWAY`] names),
+/// and nothing else: no list, game, journal or record is touched, and a
+/// rename whose games answer keeps its mark. How many marks were removed.
+pub fn forget_games_away(journal_dir: &Path) -> usize {
+    let _one_at_a_time = match follow_turn(journal_dir) {
+        Some(turn) => turn,
+        None => return 0,
+    };
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    let next = applied_renames(&journals);
+    let mut forgotten = 0;
+    for id in pending_follows(journal_dir) {
+        let Some(transaction) = journals.iter().find(|j| j.transaction_id == id) else {
+            continue;
+        };
+        if moves_where_games_answer(transaction, &next).is_none() {
+            clear_follow_pending(journal_dir, &id);
+            forgotten += 1;
+        }
+    }
+    forgotten
 }
 
 /// [`applied_moves`], where a game renamed again later (`next`: old path to

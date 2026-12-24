@@ -21,6 +21,11 @@ pub(super) struct PermissionCheck {
     running: Option<Receiver<PreflightReport>>,
     pub report: Option<PreflightReport>,
     finishing: Option<Receiver<Option<String>>>,
+    /// "Forget the waiting updates for games that are not there" running.
+    forgetting: Option<Receiver<usize>>,
+    /// The last catch-up left updates waiting because the games' drive was
+    /// away: the way out (forgetting EmuWiz's own marks) is offered.
+    pub games_away: bool,
     /// Renames whose artwork or game list updates are still waiting.
     pub pending: usize,
     /// The waiting count was read once for this page.
@@ -52,7 +57,7 @@ impl PermissionCheck {
     }
 
     pub fn busy(&self) -> bool {
-        self.finishing.is_some()
+        self.finishing.is_some() || self.forgetting.is_some()
     }
 
     pub fn refresh_pending(&mut self, journal: &std::path::Path) {
@@ -91,6 +96,21 @@ impl RuleState {
                 Err(TryRecvError::Disconnected) => self.permissions.running = None,
             }
         }
+        if let Some(receiver) = &self.permissions.forgetting {
+            let forgotten = match receiver.try_recv() {
+                Ok(forgotten) => Some(forgotten),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(0),
+            };
+            if let Some(forgotten) = forgotten {
+                self.permissions.forgetting = None;
+                self.permissions.games_away = false;
+                if let Ok((_, journal, _)) = self.locations() {
+                    self.permissions.refresh_pending(&journal);
+                }
+                return Some(forgotten_line(forgotten));
+            }
+        }
         let receiver = self.permissions.finishing.as_ref()?;
         let result = match receiver.try_recv() {
             Ok(line) => line,
@@ -98,6 +118,9 @@ impl RuleState {
             Err(TryRecvError::Disconnected) => None,
         };
         self.permissions.finishing = None;
+        self.permissions.games_away = result
+            .as_deref()
+            .is_some_and(|line| line.contains(follow::GAMES_AWAY));
         if let Ok((_, journal, _)) = self.locations() {
             self.permissions.refresh_pending(&journal);
         }
@@ -122,6 +145,28 @@ impl RuleState {
             let _ = sender.send(follow::finish_follows(home.as_deref(), &journal, None));
         });
         self.permissions.finishing = Some(receiver);
+    }
+
+    /// "Forget the waiting updates for games that are not there": removes
+    /// only EmuWiz's own marks for renames whose games' drive is away.
+    pub(super) fn start_forget_games_away(&mut self) {
+        let Ok((_, journal, _)) = self.locations() else {
+            return;
+        };
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(follow::forget_games_away(&journal));
+        });
+        self.permissions.forgetting = Some(receiver);
+    }
+}
+
+/// What forgetting did, in plain words.
+fn forgotten_line(forgotten: usize) -> String {
+    match forgotten {
+        0 => "Nothing was forgotten: the games' drive answered, so their updates stay waiting until they are finished.".into(),
+        1 => "EmuWiz no longer waits to update the lists for 1 rename whose games are not there. No list or game was changed.".into(),
+        n => format!("EmuWiz no longer waits to update the lists for {n} renames whose games are not there. No list or game was changed."),
     }
 }
 
@@ -207,5 +252,24 @@ pub(super) fn show_pending(ui: &mut egui::Ui, state: &mut RuleState, busy: bool)
             pressed = true;
         }
     });
+    // The games' drive was away: if those games are gone for good, the
+    // person can stop EmuWiz waiting for them (only EmuWiz's own note).
+    if state.permissions.games_away {
+        let forget = ui
+            .add_enabled_ui(!busy, |ui| {
+                page_kit::secondary_button(
+                    ui,
+                    "Forget the waiting updates for games that are not there",
+                )
+                .on_hover_text(
+                    "Only EmuWiz's own note is removed. No list, game or backup is changed.",
+                )
+                .clicked()
+            })
+            .inner;
+        if forget {
+            state.start_forget_games_away();
+        }
+    }
     pressed
 }

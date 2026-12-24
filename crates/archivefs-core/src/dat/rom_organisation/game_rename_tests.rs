@@ -6690,3 +6690,51 @@ fn a_game_renamed_twice_before_its_lists_followed_is_listed_under_its_last_name(
     assert_eq!(listed(&list), [second.destination.to_string_lossy()]);
     assert_eq!(pending_follow_count(&lib.journal()), 0);
 }
+
+#[test]
+fn forgetting_removes_only_the_marks_of_games_that_are_not_there() {
+    use super::playlist_follow::{forget_games_away, mark_follow_pending, pending_follow_count};
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let home = lib.temp.path().join("home");
+    let list = playlist(
+        &home.join(".config/retroarch/playlists"),
+        "Nintendo - NES.lpl",
+        &[&lib.game],
+    );
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    mark_follow_pending(&lib.journal(), &outcome.transaction.transaction_id);
+    let plain = std::sync::Arc::new(crate::bounded_paths::PathGate::new());
+
+    // The games answer: nothing is forgotten.
+    let forgotten = crate::bounded_paths::with_gate(&plain, || forget_games_away(&lib.journal()));
+    assert_eq!(forgotten, 0);
+    assert_eq!(pending_follow_count(&lib.journal()), 1);
+
+    // The games' folder is gone: only EmuWiz's mark goes; the list and the
+    // journal stay as they were.
+    let away = lib.root.with_file_name("games-away");
+    std::fs::rename(&lib.root, &away).unwrap();
+    let journals_before = std::fs::read_dir(lib.journal()).unwrap().count();
+    let forgotten = crate::bounded_paths::with_gate(&plain, || forget_games_away(&lib.journal()));
+    assert_eq!(forgotten, 1);
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+    assert_eq!(
+        listed(&list),
+        [lib.game.to_string_lossy()],
+        "list untouched"
+    );
+    assert_eq!(
+        std::fs::read_dir(lib.journal()).unwrap().count(),
+        journals_before,
+        "journal untouched"
+    );
+    assert!(
+        away.join("nes")
+            .join(preview.destination.file_name().unwrap())
+            .is_file(),
+        "game untouched"
+    );
+}
