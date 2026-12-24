@@ -7,6 +7,7 @@
 //! runs on the window's thread except drawing.
 use archivefs_core::emulator_download::ratarmount as tool;
 use archivefs_core::emulator_download::{EmulatorDownloadOptions, HttpsEmulatorDownloadTransport};
+use eframe::egui;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
