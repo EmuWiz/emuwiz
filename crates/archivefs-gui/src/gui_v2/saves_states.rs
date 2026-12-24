@@ -444,9 +444,7 @@ impl GatedFilesystem<'_> {
 
 impl archivefs_core::emulator_environment::ReadOnlyHostFilesystem for GatedFilesystem<'_> {
     fn probe(&self, path: &std::path::Path) -> archivefs_core::emulator_environment::FsProbe {
-        use archivefs_core::emulator_environment::{
-            FsProbe, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
+        use archivefs_core::emulator_environment::{FsProbe, HostReadOnlyFilesystem};
         self.ask(
             path,
             |path| HostReadOnlyFilesystem.probe(path),
@@ -454,9 +452,7 @@ impl archivefs_core::emulator_environment::ReadOnlyHostFilesystem for GatedFiles
         )
     }
     fn directory_writable(&self, path: &std::path::Path) -> Option<bool> {
-        use archivefs_core::emulator_environment::{
-            HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
+        use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
         self.ask(
             path,
             |path| HostReadOnlyFilesystem.directory_writable(path),
@@ -464,9 +460,7 @@ impl archivefs_core::emulator_environment::ReadOnlyHostFilesystem for GatedFiles
         )
     }
     fn size_no_follow(&self, path: &std::path::Path) -> Option<u64> {
-        use archivefs_core::emulator_environment::{
-            HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
+        use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
         self.ask(
             path,
             |path| HostReadOnlyFilesystem.size_no_follow(path),
@@ -477,9 +471,7 @@ impl archivefs_core::emulator_environment::ReadOnlyHostFilesystem for GatedFiles
         &self,
         path: &std::path::Path,
     ) -> archivefs_core::emulator_environment::ExecutableProbe {
-        use archivefs_core::emulator_environment::{
-            ExecutableProbe, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
+        use archivefs_core::emulator_environment::{ExecutableProbe, HostReadOnlyFilesystem};
         self.ask(
             path,
             |path| HostReadOnlyFilesystem.probe_executable(path),
@@ -487,9 +479,7 @@ impl archivefs_core::emulator_environment::ReadOnlyHostFilesystem for GatedFiles
         )
     }
     fn resolve_executable(&self, path: &std::path::Path) -> Option<std::path::PathBuf> {
-        use archivefs_core::emulator_environment::{
-            HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
+        use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
         self.ask(
             path,
             |path| HostReadOnlyFilesystem.resolve_executable(path),
@@ -500,9 +490,7 @@ impl archivefs_core::emulator_environment::ReadOnlyHostFilesystem for GatedFiles
         &self,
         path: &std::path::Path,
     ) -> archivefs_core::emulator_environment::FsProbe {
-        use archivefs_core::emulator_environment::{
-            FsProbe, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
+        use archivefs_core::emulator_environment::{FsProbe, HostReadOnlyFilesystem};
         self.ask(
             path,
             |path| HostReadOnlyFilesystem.probe_firmware_candidate(path),
@@ -514,9 +502,7 @@ impl archivefs_core::emulator_environment::ReadOnlyHostFilesystem for GatedFiles
         path: &std::path::Path,
         max_bytes: usize,
     ) -> archivefs_core::emulator_environment::BoundedReadResult {
-        use archivefs_core::emulator_environment::{
-            BoundedReadResult, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
+        use archivefs_core::emulator_environment::{BoundedReadResult, HostReadOnlyFilesystem};
         self.ask(
             path,
             move |path| HostReadOnlyFilesystem.read_bounded(path, max_bytes),
@@ -527,9 +513,7 @@ impl archivefs_core::emulator_environment::ReadOnlyHostFilesystem for GatedFiles
         &self,
         path: &std::path::Path,
     ) -> archivefs_core::emulator_environment::BoundedReadResult {
-        use archivefs_core::emulator_environment::{
-            BoundedReadResult, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
+        use archivefs_core::emulator_environment::{BoundedReadResult, HostReadOnlyFilesystem};
         self.ask(
             path,
             |path| HostReadOnlyFilesystem.executable_header(path),
@@ -537,9 +521,7 @@ impl archivefs_core::emulator_environment::ReadOnlyHostFilesystem for GatedFiles
         )
     }
     fn probe_regular_file_executable_bit(&self, path: &std::path::Path) -> Option<bool> {
-        use archivefs_core::emulator_environment::{
-            HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
+        use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
         self.ask(
             path,
             |path| HostReadOnlyFilesystem.probe_regular_file_executable_bit(path),
@@ -551,9 +533,7 @@ impl archivefs_core::emulator_environment::ReadOnlyHostFilesystem for GatedFiles
         path: &std::path::Path,
         max_entries: usize,
     ) -> archivefs_core::emulator_environment::BoundedListResult {
-        use archivefs_core::emulator_environment::{
-            BoundedListResult, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
+        use archivefs_core::emulator_environment::{BoundedListResult, HostReadOnlyFilesystem};
         self.ask(
             path,
             move |path| HostReadOnlyFilesystem.list_dir_bounded(path, max_entries),
