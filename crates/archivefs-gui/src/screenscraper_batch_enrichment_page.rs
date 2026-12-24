@@ -92,6 +92,51 @@ struct BatchSession {
     undo_message: Option<String>,
     /// What each game's batch Apply returned: Undo is checked against these.
     applied_receipts: std::collections::HashMap<i64, ScreenScraperEnrichmentReceipt>,
+    /// Games whose Undo was refused for good (a newer change, the metadata
+    /// changed since, an Apply from before Undo existed): offering the button
+    /// again could only refuse again.
+    cannot_undo: std::collections::HashSet<i64>,
+}
+
+impl BatchSession {
+    /// Applied games whose Undo has not been refused for good.
+    fn undoable(&self) -> Vec<(i64, ScreenScraperEnrichmentReceipt)> {
+        self.items
+            .iter()
+            .zip(&self.states)
+            .filter(|(_, state)| **state == BatchItemState::Applied)
+            .filter(|(item, _)| !self.cannot_undo.contains(&item.archive_id))
+            .filter_map(|(item, _)| {
+                self.applied_receipts
+                    .get(&item.archive_id)
+                    .map(|receipt| (item.archive_id, receipt.clone()))
+            })
+            .collect()
+    }
+
+    /// A game's name for a sentence: its title, and its file name too when
+    /// another game of the batch has the same title.
+    fn label(&self, index: usize) -> String {
+        let item = &self.items[index];
+        let same = self.items.iter().filter(|o| o.title == item.title).count();
+        match item.path.file_name().and_then(|name| name.to_str()) {
+            Some(file) if same > 1 => format!("{} [{file}]", item.title),
+            _ => item.title.clone(),
+        }
+    }
+}
+
+/// Whether an Undo refusal is final (nothing a retry could change), as the
+/// database words it; any other failure may be temporary and keeps the button.
+fn refusal_is_final(reason: &str) -> bool {
+    [
+        "no earlier step",
+        "no longer the change",
+        "before Undo existed",
+        "has changed since that Apply",
+    ]
+    .iter()
+    .any(|phrase| reason.contains(phrase))
 }
 
 const QUOTA_PREFLIGHT_MAX_AGE: Duration = Duration::from_secs(60);
@@ -127,23 +172,12 @@ pub(crate) struct ScreenScraperBatchState {
 }
 
 impl ScreenScraperBatchState {
-    /// The games of this batch whose change is still applied, each with the
-    /// receipt its Apply returned.
+    /// The games of this batch whose change is still applied and can still be
+    /// undone, each with the receipt its Apply returned.
     fn applied_items(&self) -> Vec<(i64, ScreenScraperEnrichmentReceipt)> {
-        self.session.as_ref().map_or_else(Vec::new, |session| {
-            session
-                .items
-                .iter()
-                .zip(&session.states)
-                .filter(|(_, state)| **state == BatchItemState::Applied)
-                .filter_map(|(item, _)| {
-                    session
-                        .applied_receipts
-                        .get(&item.archive_id)
-                        .map(|receipt| (item.archive_id, receipt.clone()))
-                })
-                .collect()
-        })
+        self.session
+            .as_ref()
+            .map_or_else(Vec::new, |session| session.undoable())
     }
 
     /// Adds a sentence to what the last Undo said.
@@ -170,7 +204,12 @@ impl ScreenScraperBatchState {
             };
             match result {
                 Ok(()) => session.states[index] = BatchItemState::Undone,
-                Err(reason) => refused.push(format!("{} ({reason})", session.items[index].title)),
+                Err(reason) => {
+                    if refusal_is_final(reason) {
+                        session.cannot_undo.insert(*id);
+                    }
+                    refused.push(format!("{} ({reason})", session.label(index)));
+                }
             }
         }
         session.undo_message = Some(undo_summary(results.len(), &refused));
@@ -258,6 +297,7 @@ impl ScreenScraperBatchState {
             message: None,
             undo_message: None,
             applied_receipts: Default::default(),
+            cannot_undo: Default::default(),
         }));
         Ok(())
     }
@@ -313,6 +353,7 @@ impl ScreenScraperBatchState {
             message: None,
             undo_message: None,
             applied_receipts: Default::default(),
+            cannot_undo: Default::default(),
         }));
         Ok(())
     }
@@ -689,9 +730,10 @@ pub(crate) fn show(
         if let Some(note) = &session.undo_message {
             ui.label(note);
         }
-        if applied > 0 && session.reply.is_none() {
+        let undoable = session.undoable().len();
+        if undoable > 0 && session.reply.is_none() {
             ui.horizontal(|ui| {
-                if ui.button(format!("Undo this batch ({applied})")).clicked() {
+                if ui.button(format!("Undo this batch ({undoable})")).clicked() {
                     undo_batch = true;
                 }
                 ui.weak("Puts back what this batch applied. A game changed since is left as it is and named. After closing the batch, each game has its own \"Undo the last change\".");
@@ -883,7 +925,7 @@ pub(crate) fn show(
 /// "Undone for 7 of 9 games. Left as they are: A (reason); B (reason)."
 fn undo_summary(total: usize, refused: &[String]) -> String {
     if refused.is_empty() {
-        return format!("Undone for all {total} games: each game's last change was put back.");
+        return format!("Undone for all {total} games. What this batch applied was put back.");
     }
     format!(
         "Undone for {} of {total} games. {} left as they are: {}.",
@@ -977,6 +1019,7 @@ mod tests {
             message: None,
             undo_message: None,
             applied_receipts: Default::default(),
+            cannot_undo: Default::default(),
         }
     }
 
@@ -1200,7 +1243,7 @@ mod tests {
     fn a_partly_undone_batch_says_how_many_and_which() {
         assert_eq!(
             undo_summary(3, &[]),
-            "Undone for all 3 games: each game's last change was put back."
+            "Undone for all 3 games. What this batch applied was put back."
         );
         let text = undo_summary(
             9,
@@ -1263,9 +1306,87 @@ mod tests {
             "{note}"
         );
         assert!(note.contains("no longer the change"), "{note}");
-        // Only the refused game is still offered for Undo.
+        // That refusal is final: the button is not offered for it again.
+        assert!(state.applied_items().is_empty());
+        assert_eq!(session.states[1], BatchItemState::Applied);
+    }
+
+    fn receipt_for_test(id: &str) -> ScreenScraperEnrichmentReceipt {
+        ScreenScraperEnrichmentReceipt {
+            undo: None,
+            provider: "ScreenScraper".into(),
+            provider_record_id: id.into(),
+            retrieved_at_unix_seconds: 0,
+            match_basis: "test".into(),
+            before: Default::default(),
+            accepted: Default::default(),
+            media_reference_count: 0,
+            field_sources: Default::default(),
+        }
+    }
+
+    /// Two games with the same title are told apart in the sentence by their
+    /// file name; a title that is alone stays as the title.
+    #[test]
+    fn games_with_the_same_title_are_named_by_file_too() {
+        let mut state = ScreenScraperBatchState {
+            session: Some(Box::new(two_game_session())),
+        };
+        {
+            let session = state.session.as_mut().unwrap();
+            session.items[1].title = session.items[0].title.clone();
+            session.states = vec![BatchItemState::Pending, BatchItemState::Pending];
+        }
+        assert!(state.mark_applied(1, receipt_for_test("a")));
+        assert!(state.mark_applied(2, receipt_for_test("b")));
+        let refusal = "This is no longer the change you are undoing.".to_string();
+        state.finish_undo(&[(1, Err(refusal.clone())), (2, Err(refusal))]);
+        let note = state
+            .session
+            .as_ref()
+            .unwrap()
+            .undo_message
+            .clone()
+            .unwrap();
+        assert!(note.contains("Game 1 [1.zip]"), "{note}");
+        assert!(note.contains("Game 1 [2.zip]"), "{note}");
+    }
+
+    /// The batch's Undo button is offered only where an Undo can still work:
+    /// a final refusal takes the game out of its count; a failure that may be
+    /// temporary keeps it.
+    #[test]
+    fn the_undo_button_is_not_offered_again_for_a_final_refusal() {
+        let mut state = ScreenScraperBatchState {
+            session: Some(Box::new(two_game_session())),
+        };
+        state.session.as_mut().unwrap().states = vec![BatchItemState::Pending; 2];
+        assert!(state.mark_applied(1, receipt_for_test("a")));
+        assert!(state.mark_applied(2, receipt_for_test("b")));
+        assert_eq!(state.applied_items().len(), 2);
+        state.finish_undo(&[
+            (
+                1,
+                Err("The metadata has changed since that Apply, so nothing was undone.".into()),
+            ),
+            (
+                2,
+                Err("The database could not be written (disk busy).".into()),
+            ),
+        ]);
         let left = state.applied_items();
-        assert_eq!(left.len(), 1);
+        assert_eq!(left.len(), 1, "only the temporary failure is offered again");
         assert_eq!(left[0].0, 2);
+        for reason in [
+            "There is no earlier step to go back to for this game.",
+            "This is no longer the change you are undoing (it was undone, or a newer change was made), so nothing was undone.",
+            "This metadata was applied before Undo existed, so it cannot be undone here.",
+            "The metadata has changed since that Apply, so nothing was undone.",
+        ] {
+            assert!(refusal_is_final(reason), "{reason}");
+        }
+        assert!(!refusal_is_final(
+            "The database could not be written (disk busy)."
+        ));
     }
 }
