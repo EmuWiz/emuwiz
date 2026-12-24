@@ -13901,3 +13901,49 @@ fn the_save_centre_button_row_and_check_note_fit_a_1280_window() {
         }
     }
 }
+
+/// ORACLE 2026-12-23: a library that keeps loading (a drive that hangs)
+/// must not leave "Waiting for your library…" standing for ever. After 15 s
+/// "Look for saves now" lists the saves at once; they are checked again
+/// when the library is there.
+#[test]
+fn the_save_centre_offers_to_look_now_when_the_library_takes_long() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = false;
+    app.router.current = Route::Section(Section::Saves);
+    assert!(!app.library_ready_for_saves());
+    let now = std::time::Instant::now();
+    app.saves_states.library_load_started = Some(now);
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("Waiting for your library"))
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains("Look for saves now")),
+        "not offered at once"
+    );
+    app.saves_states.library_load_started = now.checked_sub(std::time::Duration::from_secs(20));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("Look for saves now")),
+        "offered after 15 s"
+    );
+    // Pressed: a check starts without the library and is marked so.
+    app.look_for_saves_before_library();
+    assert!(app.saves_states.loading);
+    assert!(app.saves_states.before_library);
+    // The library arrives: the list is checked again with it.
+    app.saves_states.loading = false;
+    app.loaded = true;
+    assert!(app.library_ready_for_saves());
+    app.start_saves_inventory();
+    assert!(app.saves_states.loading);
+    assert!(!app.saves_states.before_library);
+}

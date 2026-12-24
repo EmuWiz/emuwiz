@@ -1566,6 +1566,7 @@ impl App {
         );
         let cancel = self.job_cancel_flag(id);
         self.load_job = Some(id);
+        self.saves_states.library_load_started = Some(std::time::Instant::now());
         self.scan_job = scan.then_some(id);
         if scan && let Some(workflows) = &mut self.native_workflows {
             // Close the one-frame window before the next per-frame sync.
@@ -1902,14 +1903,32 @@ impl App {
         (self.loaded && !self.library.still_loading()) || self.library_failure.is_some()
     }
     fn start_saves_inventory(&mut self) {
+        if !self.library_ready_for_saves() {
+            return;
+        }
+        if self.start_saves_check() {
+            self.saves_states.before_library = false;
+        }
+    }
+    /// "Look for saves now" while the library is still loading (a drive
+    /// that hangs, a very large library): the saves are listed at once and
+    /// matched to games again as soon as the library is there.
+    fn look_for_saves_before_library(&mut self) {
+        if self.library_ready_for_saves() {
+            self.start_saves_inventory();
+            return;
+        }
+        if self.start_saves_check() {
+            self.saves_states.before_library = true;
+        }
+    }
+    /// Starts a check with the library as it is now; false when none started.
+    fn start_saves_check(&mut self) -> bool {
         // A PS2 Save Vault or Save Editor write since the last look (R6).
         self.saves_states
             .follow_outside_writes(crate::save_writes::status());
-        if self.saves_states.loading
-            || !self.library_ready_for_saves()
-            || !self.saves_states.changing.is_empty()
-        {
-            return;
+        if self.saves_states.loading || !self.saves_states.changing.is_empty() {
+            return false;
         }
         self.saves_states.generation = self.saves_states.generation.wrapping_add(1);
         let generation = self.saves_states.generation;
@@ -1953,7 +1972,9 @@ impl App {
             },
         ) {
             self.saves_states.loading = false;
+            return false;
         }
+        true
     }
     /// Any surface that shows artwork calls this. The first request after a
     /// catalogue load builds the index in the background (never on the UI

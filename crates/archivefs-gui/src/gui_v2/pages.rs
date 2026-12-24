@@ -1047,6 +1047,8 @@ impl App {
             && ((self.saves_states.inventory.is_none() && self.saves_states.error.is_none())
                 || (self.saves_states.kept_from.is_some() && self.saves_states.error.is_none())
                 || self.saves_states.wants_recheck()
+                // Listed before the library was there: matched again now.
+                || self.saves_states.before_library
                 || self
                     .saves_states
                     .matched_library

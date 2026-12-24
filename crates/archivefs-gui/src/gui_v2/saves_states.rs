@@ -73,6 +73,11 @@ pub(super) struct SavesStatesState {
     /// Outside save writes finished when the page last looked
     /// ([`SavesStatesState::follow_outside_writes`]).
     pub(super) outside_finished: u64,
+    /// When the library load the page may be waiting for began.
+    pub(super) library_load_started: Option<std::time::Instant>,
+    /// The list was checked before the library was there ("Look for saves
+    /// now"): checked again as soon as it is.
+    pub(super) before_library: bool,
     /// The games each listed save could belong to by name (likely matches
     /// and same-file-name games), worked out once by the inventory worker.
     pub(super) suggestions: NameSuggestions,
@@ -874,6 +879,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     ui.spinner();
                     ui.label("Waiting for the library…");
                 });
+                offer_look_now(ui, app);
             }
             // What this page does to your files, at the top where it is
             // seen: it only looks until you confirm an action.
@@ -1037,6 +1043,9 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 app.library_ready_for_saves(),
             ));
         });
+        if !app.library_ready_for_saves() {
+            offer_look_now(ui, app);
+        }
         ui.add_enabled_ui(false, |ui| {
             show_records(app, ui, &selected_game, &state_target);
         });
@@ -1062,6 +1071,33 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         return;
     }
     show_records(app, ui, &selected_game, &state_target);
+}
+
+/// How long the library may load before the page offers to look for saves
+/// without it (ORACLE 2026-12-23: a drive that hangs is a real case).
+pub(super) const LOOK_NOW_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// After [`LOOK_NOW_AFTER`] of waiting for the library: "Look for saves
+/// now", which lists the saves at once; they are matched to games again
+/// when the library is there.
+fn offer_look_now(ui: &mut egui::Ui, app: &mut App) {
+    if app.saves_states.loading {
+        return;
+    }
+    let Some(started) = app.saves_states.library_load_started else {
+        return;
+    };
+    let waited = started.elapsed();
+    if waited < LOOK_NOW_AFTER {
+        ui.ctx().request_repaint_after(LOOK_NOW_AFTER - waited);
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if crate::ui::page_kit::primary_button(ui, "Look for saves now").clicked() {
+            app.look_for_saves_before_library();
+        }
+        ui.weak("Your library is still loading. Your saves can be listed now and are matched to your games once it is ready.");
+    });
 }
 
 /// What the note above a past list says: still checking, or why not.
@@ -1102,6 +1138,7 @@ fn show_records(
                 ui.spinner();
                 ui.label("Waiting for your library…");
             });
+            offer_look_now(ui, app);
             return;
         }
         if app.saves_states.loading {
