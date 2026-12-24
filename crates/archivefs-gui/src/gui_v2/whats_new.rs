@@ -122,14 +122,14 @@ pub(super) fn entries() -> Vec<Entry> {
         },
         Entry {
             card: Card {
-                title: "Choose which save to use",
-                icon: NavIcon::Undo,
-                line: "When a Super Nintendo game has several saves, EmuWiz shows the date of each one's progress and marks the newest only when that is certain. Nothing starts until you choose.",
-                button: "Open Saves & States",
-                route: Route::Section(Section::Saves),
-                limit: "A copy made before this build has no date, so it is never marked newest.",
+                title: "RetroArch settings you change are kept",
+                icon: NavIcon::Wrench,
+                line: "Settings you change in RetroArch's own menu while playing a game started from EmuWiz are kept after you close it, even when your settings file is short.",
+                button: "Open your games",
+                route: Route::Section(Section::Games),
+                limit: "With no settings file yet, nothing is kept. Settings from a file for one game or core may land in the main file.",
             },
-            find: "Game Library, open a Super Nintendo game and press Play.",
+            find: "Game Library, open a RetroArch game and press Play.",
             picture: None,
         },
     ]
@@ -148,6 +148,7 @@ pub(super) fn smaller_improvements() -> &'static [&'static str] {
         "Controller pages for PlayStation 1 and 2, and a PCSX2 BIOS that says which folder it uses.",
         "Pressing Reset or Remove on a DOS game no longer makes EmuWiz stop responding.",
         "When a game waits or cannot start, EmuWiz says why and shows the button that fixes it.",
+        "When a Super Nintendo game has several saves, EmuWiz shows the date of each and marks the newest only when that is certain.",
         "Snes9x cheat files can be imported, including older ones.",
         "A game whose file is missing is no longer counted as ready to play.",
     ]
