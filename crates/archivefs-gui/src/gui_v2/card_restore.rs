@@ -718,7 +718,8 @@ pub(super) fn run(job: Job) -> Outcome {
             generation,
         },
         Job::Create { root, location, .. } => Outcome::Created {
-            result: create_card_snapshot(&root, &location, &observer),
+            result: archivefs_core::bounded_paths::refuse_unless_answering(&location.path)
+                .and_then(|()| create_card_snapshot(&root, &location, &observer)),
             card: location.path,
         },
         Job::Inspect { snapshot, location } => Outcome::Folders {
@@ -740,8 +741,12 @@ pub(super) fn run(job: Job) -> Outcome {
             location,
             journal_dir,
         } => {
-            let result = fs::create_dir_all(&journal_dir)
-                .map_err(|error| format!("EmuWiz could not prepare its restore records: {error}"))
+            let result = archivefs_core::bounded_paths::refuse_unless_answering(&location.path)
+                .and_then(|()| {
+                    fs::create_dir_all(&journal_dir).map_err(|error| {
+                        format!("EmuWiz could not prepare its restore records: {error}")
+                    })
+                })
                 .and_then(|()| {
                     apply_restore(
                         &preview.plan,
@@ -756,7 +761,8 @@ pub(super) fn run(job: Job) -> Outcome {
             Outcome::Applied { location, result }
         }
         Job::Undo { restore, location } => Outcome::Undone {
-            result: undo_restore(&restore.journal_path, &observer, now()),
+            result: archivefs_core::bounded_paths::refuse_unless_answering(&location.path)
+                .and_then(|()| undo_restore(&restore.journal_path, &observer, now())),
             restore,
             location,
         },

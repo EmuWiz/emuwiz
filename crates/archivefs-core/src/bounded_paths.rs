@@ -221,6 +221,28 @@ pub fn list_folder(folder: &Path) -> Looked<std::io::Result<Vec<(PathBuf, bool)>
     listed
 }
 
+/// Before a save is written (restore, backup, delete, adopt): one fresh look
+/// at `save`'s storage with a time limit, on a gate of its own. Refuses,
+/// with what to say, when the storage does not answer or is disconnected;
+/// the writer's own checks follow when it answers.
+pub fn refuse_unless_answering(save: &Path) -> Result<(), String> {
+    refuse_unless_answering_on(&Arc::new(PathGate::new()), save)
+}
+
+fn refuse_unless_answering_on(gate: &Arc<PathGate>, save: &Path) -> Result<(), String> {
+    match with_gate(gate, || storage_of(save)) {
+        Storage::NotAnswering => Err(format!(
+            "The drive with {} is not answering, so nothing was changed. Try again once it answers.",
+            save.display()
+        )),
+        Storage::Disconnected => Err(format!(
+            "The drive with {} is disconnected, so nothing was changed. Connect it and try again.",
+            save.display()
+        )),
+        Storage::Present | Storage::Missing | Storage::NoPermission => Ok(()),
+    }
+}
+
 /// The storage state of `path` (one look, links not followed), through this
 /// thread's gate when a check is running.
 pub fn storage_of(path: &Path) -> Storage {
@@ -681,15 +703,15 @@ mod tests {
     #[test]
     fn later_gates_start_no_new_thread_for_a_share_still_out() {
         let (release, held) = channel::<()>();
-        let first = two_shares(100);
+        let first = gate("/net-later-test", 100);
         assert_eq!(
-            first.ask(Path::new("/net-quiet-a/x"), move || held.recv().is_ok()),
+            first.ask(Path::new("/net-later-test/x"), move || held.recv().is_ok()),
             None
         );
         for _ in 0..10 {
-            let again = two_shares(100);
+            let again = gate("/net-later-test", 100);
             let started = Instant::now();
-            assert_eq!(again.ask(Path::new("/net-quiet-a/x"), || true), None);
+            assert_eq!(again.ask(Path::new("/net-later-test/x"), || true), None);
             assert!(started.elapsed() < Duration::from_millis(50));
             assert!(
                 again.state.lock().unwrap().workers.is_empty(),
@@ -726,6 +748,36 @@ mod tests {
         assert_eq!(
             gate.not_answering(),
             [(PathBuf::from("/net-quiet-a/saves"), Storage::NotAnswering)]
+        );
+    }
+
+    /// A write looks afresh before writing and is refused, at once, while
+    /// the save's drive does not answer; it goes on once the drive is back.
+    #[test]
+    fn a_write_to_a_save_on_a_silent_drive_is_refused_at_once() {
+        let (release, held) = channel::<()>();
+        let first = Arc::new(gate("/net-write-test", 100));
+        let save = Path::new("/net-write-test/game.srm");
+        assert_eq!(first.ask(save, move || held.recv().is_ok()), None);
+        let started = Instant::now();
+        let refused = refuse_unless_answering_on(&Arc::new(gate("/net-write-test", 100)), save);
+        assert!(started.elapsed() < Duration::from_millis(50));
+        let why = refused.expect_err("refused while the drive does not answer");
+        assert!(
+            why.contains("not answering, so nothing was changed"),
+            "{why}"
+        );
+        let _ = release.send(());
+        let until = Instant::now() + Duration::from_secs(5);
+        while stuck(|mounts| mounts.contains(Path::new("/net-write-test"))) {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        // Back: the fresh look answers (the file is not there on this test
+        // machine, which is an answer) and the writer's own checks follow.
+        assert_eq!(
+            refuse_unless_answering_on(&Arc::new(gate("/net-write-test", 100)), save),
+            Ok(())
         );
     }
 }

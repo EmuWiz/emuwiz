@@ -2281,12 +2281,17 @@ pub(super) fn execute(
             game_content,
             generation,
         } => {
-            let report = super::save_snapshots::history_report(
-                &root,
-                &targets,
-                game_content.as_ref(),
-                &archivefs_core::save_snapshots::history::default_closure_observer(),
-            );
+            // Reading only, through one gate: a save on a drive that does
+            // not answer is named and holds up nothing (owner 2026-12-24).
+            let gate = std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new());
+            let report = archivefs_core::bounded_paths::with_gate(&gate, || {
+                super::save_snapshots::history_report(
+                    &root,
+                    &targets,
+                    game_content.as_ref(),
+                    &archivefs_core::save_snapshots::history::default_closure_observer(),
+                )
+            });
             Ok(Payload::SaveSnapshotHistory { report, generation })
         }
         Command::XboxSaves(job) => Ok(Payload::XboxSaves(Box::new(super::xbox_saves::run(*job)))),
@@ -2318,9 +2323,14 @@ pub(super) fn execute(
             ),
         }),
         Command::UntiedSaveCheck { saves, key } => Ok(Payload::UntiedSaveCheck {
-            checked: super::save_snapshots::untied_storage(
-                &saves,
-                &archivefs_core::save_snapshots::history::default_closure_observer(),
+            checked: archivefs_core::bounded_paths::with_gate(
+                &std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new()),
+                || {
+                    super::save_snapshots::untied_storage(
+                        &saves,
+                        &archivefs_core::save_snapshots::history::default_closure_observer(),
+                    )
+                },
             ),
             key,
         }),

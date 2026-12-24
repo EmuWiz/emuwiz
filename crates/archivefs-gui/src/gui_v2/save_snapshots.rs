@@ -377,6 +377,37 @@ pub(super) fn history_report_in(
             ..SnapshotReport::default()
         };
     }
+    let mut unreadable_saves = unreadable_saves;
+    // Each save's own storage, through the history's gate: a drive that
+    // stopped answering after its folder's look is named for that save and
+    // holds up nothing (the looks below then run only where it answered).
+    for target in targets {
+        let path = &target.location.path;
+        if unreadable_saves.contains_key(path) {
+            continue;
+        }
+        match archivefs_core::bounded_paths::storage_of(path) {
+            archivefs_core::bounded_paths::Storage::NotAnswering => {
+                unreadable_saves.insert(
+                    path.clone(),
+                    format!(
+                        "the drive with {} is not answering. If it is disconnected, connect it",
+                        path.display()
+                    ),
+                );
+            }
+            archivefs_core::bounded_paths::Storage::Disconnected => {
+                unreadable_saves.insert(
+                    path.clone(),
+                    format!(
+                        "the drive with {} is disconnected. Connect it and look again",
+                        path.display()
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
     let readable: Vec<SnapshotTarget> = targets
         .iter()
         .filter(|target| !unreadable_saves.contains_key(&target.location.path))
@@ -559,7 +590,7 @@ pub(super) fn load_history(
                     ),
                     emulator_use: Some(emulator_use),
                     working_copies,
-                    unwatchable: archivefs_core::save_storage_guard::unwatchable_given(
+                    unwatchable: unwatchable_through_gate(
                         target.emulator,
                         &target.location.path,
                         emulator_use == EmulatorUseStatus::Unknown,
@@ -596,6 +627,23 @@ pub(super) fn load_history(
     }
 }
 
+/// [`archivefs_core::save_storage_guard::unwatchable_given`] through the
+/// gate of the reading check on this thread (directly outside one). Storage
+/// that does not answer gives no answer here; the save is named as not
+/// answering where its storage was looked at.
+fn unwatchable_through_gate(
+    emulator: StateEmulator,
+    path: &std::path::Path,
+    closure_unknown: bool,
+) -> Option<archivefs_core::save_storage_guard::UnwatchableSave> {
+    let asked = path.to_path_buf();
+    archivefs_core::bounded_paths::look(path, move || {
+        archivefs_core::save_storage_guard::unwatchable_given(emulator, &asked, closure_unknown)
+    })
+    .answered()
+    .flatten()
+}
+
 /// Tests: lets a drive check stuck on a save named `hang-forever.srm` end.
 #[cfg(test)]
 pub(super) static RELEASE_HUNG_CHECK: std::sync::atomic::AtomicBool =
@@ -627,7 +675,7 @@ pub(super) fn untied_storage(
             let emulator_use = snapshot_emulator_use_within(*emulator, path, observer, &patience);
             (
                 path.clone(),
-                archivefs_core::save_storage_guard::unwatchable_given(
+                unwatchable_through_gate(
                     *emulator,
                     path,
                     emulator_use == EmulatorUseStatus::Unknown,
@@ -644,6 +692,8 @@ pub(super) fn create(
     target: &SnapshotTarget,
     observer: &dyn QuiescenceProvider,
 ) -> Result<String, String> {
+    // A backup first looks afresh, with a time limit, at the save's drive.
+    archivefs_core::bounded_paths::refuse_unless_answering(&target.location.path)?;
     let mut location = target.location.clone();
     if location.artifact_type == SaveArtifactType::Other
         && std::fs::symlink_metadata(&location.path).is_ok_and(|metadata| metadata.is_dir())
