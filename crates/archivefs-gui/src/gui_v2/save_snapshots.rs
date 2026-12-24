@@ -366,10 +366,10 @@ pub(super) fn history_report_in(
 ) -> SnapshotReport {
     let (whole, unreadable_saves) = unreadable_places(root, targets);
     // The backups' folder unreadable, or every save's folder: nothing at all.
-    let every_save = !targets.is_empty() && unreadable_saves.len() == targets.len();
-    if whole.is_some() || every_save {
+    if whole.is_some() {
         return SnapshotReport {
-            unreadable: whole.or_else(|| unreadable_saves.values().next().cloned()),
+            unreadable: whole,
+            unreadable_saves,
             ..SnapshotReport::default()
         };
     }
@@ -378,8 +378,7 @@ pub(super) fn history_report_in(
         .filter(|target| !unreadable_saves.contains_key(&target.location.path))
         .cloned()
         .collect();
-    let targets = readable.as_slice();
-    let mut report = load_history(root, targets, observer, receipt_roots);
+    let mut report = load_history(root, &readable, observer, receipt_roots);
     report.unreadable_saves = unreadable_saves;
     if let Some(content) = game_content {
         report.pre_cheat = pre_cheat_backups(root, content, targets);
@@ -418,7 +417,11 @@ fn unreadable_places(
                 "the folder of this save, {}, cannot be read ({why})",
                 folder.display()
             ),
-            _ => not_answering(folder),
+            Bounded::Stalled => not_answering(folder),
+            _ => format!(
+                "the folder of this save, {}, could not be checked just now",
+                folder.display()
+            ),
         };
         saves.insert(target.location.path.clone(), why);
     }
@@ -428,7 +431,11 @@ fn unreadable_places(
             "the folder EmuWiz keeps backups in, {}, cannot be read ({why})",
             root.display()
         )),
-        _ => Some(not_answering(root)),
+        Bounded::Stalled => Some(not_answering(root)),
+        _ => Some(format!(
+            "the folder EmuWiz keeps backups in, {}, could not be checked just now",
+            root.display()
+        )),
     };
     (whole, saves)
 }
@@ -853,16 +860,17 @@ pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
 /// Called after the selected game's records are known. Starts a read-only
 /// history check when the report is missing or belongs to another game or
 /// inventory generation.
-pub(super) fn ensure_history(
+/// The page shows this game now (always, also while a list from before is
+/// on screen and nothing is read): another game's list, and any
+/// confirmation opened on its page, go at once, and the game shown is
+/// remembered for the worker's check.
+pub(super) fn page_shows(
     app: &mut App,
     game_id: i64,
-    targets: Vec<SnapshotTarget>,
-    game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
+    targets: &[SnapshotTarget],
+    game_content: Option<&archivefs_core::save_library::pre_cheat::CataloguedGame>,
 ) {
     let key = (game_id, app.saves_states.generation);
-    // Another game shown: its predecessor's list, and any confirmation
-    // opened on its page, go at once, before anything waits for a read
-    // still running.
     if app.saves_states.snapshots.wanted != Some(key) {
         if app.saves_states.single_file.job.is_none() {
             app.saves_states.single_file.flow = super::single_file_restore::Flow::Idle;
@@ -878,11 +886,22 @@ pub(super) fn ensure_history(
     if let Some(root) = panel.root() {
         panel.shown = Some(super::single_file_restore::ShownGame {
             root,
-            targets: targets.clone(),
-            game_content: game_content.clone(),
+            targets: targets.to_vec(),
+            game_content: game_content.cloned(),
             dirs,
         });
     }
+}
+
+pub(super) fn ensure_history(
+    app: &mut App,
+    game_id: i64,
+    targets: Vec<SnapshotTarget>,
+    game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
+) {
+    page_shows(app, game_id, &targets, game_content.as_ref());
+    let key = (game_id, app.saves_states.generation);
+    let panel = &mut app.saves_states.snapshots;
     if panel.history_job.is_some() || panel.create_job.is_some() || panel.loaded_for == Some(key) {
         return;
     }
@@ -1072,8 +1091,15 @@ pub(super) fn show(
                     "This save's earlier saves and backups could not be read: {why}. Nothing of this save is offered until they can be read; the game's other saves are not affected. Nothing was changed."
                 ),
             );
-            if ui.button("Try again").clicked() {
+            if ui
+                .button("Look for saves again")
+                .on_hover_text("Reads this computer's save places again, then this list.")
+                .clicked()
+            {
                 history_try_again(app);
+                if !app.saves_states.loading {
+                    app.start_saves_inventory();
+                }
             }
             return;
         }

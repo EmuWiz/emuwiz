@@ -685,3 +685,43 @@ fn a_save_folder_that_is_gone_is_explained_and_a_slow_own_read_is_named() {
         "{shown:?}"
     );
 }
+
+/// ORACLE B2: while the list on screen is from before (nothing is read for
+/// it), opening another game still clears the previous game's backups and
+/// any confirmation opened on its page at once.
+#[test]
+fn a_switch_clears_the_previous_games_backups_even_while_a_past_list_is_shown() {
+    use super::super::save_snapshots::page_shows;
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let dir = tempfile::tempdir().unwrap();
+    app.saves_states.snapshots.root = Some(dir.path().join("snapshots"));
+    app.saves_states.snapshots.root_resolved = true;
+    let generation = app.saves_states.generation;
+    let save_a = dir.path().join("Game A.srm");
+    let save_b = dir.path().join("Game B.srm");
+    page_shows(
+        &mut app,
+        1,
+        &[target_for(&save_a, StateEmulator::RetroArch)],
+        None,
+    );
+    app.saves_states.snapshots.report = Some(report_for(&save_a, EmulatorUseStatus::NotDetected));
+    app.saves_states.snapshots.report_for = Some((1, generation));
+    // Game B shown; no read is started (a list from before is on screen).
+    page_shows(
+        &mut app,
+        2,
+        &[target_for(&save_b, StateEmulator::RetroArch)],
+        None,
+    );
+    assert!(app.saves_states.snapshots.report.is_none());
+    assert_eq!(app.saves_states.snapshots.wanted, Some((2, generation)));
+    assert!(app.saves_states.snapshots.history_job.is_none());
+    assert_eq!(
+        app.saves_states.snapshots.shown.as_ref().unwrap().targets[0]
+            .location
+            .path,
+        save_b
+    );
+}

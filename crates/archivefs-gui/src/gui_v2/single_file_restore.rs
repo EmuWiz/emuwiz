@@ -323,10 +323,32 @@ fn belongs_to_shown_game(
         Job::Checked { .. } => false,
     };
     if listed {
-        Ok(())
-    } else {
-        Err("This backup does not belong to the game shown, so nothing was restored or undone. Nothing was changed.".into())
+        return Ok(());
     }
+    // Not listed because its place could not be read now: say that.
+    let place = match job {
+        Job::Prepare { target, .. }
+        | Job::Undo { target, .. }
+        | Job::UndoKeepingNewer { target, .. } => Some(target.location.path.clone()),
+        Job::Apply { preview, .. } => Some(
+            preview
+                .working_copy_of
+                .clone()
+                .unwrap_or_else(|| preview.target.location.path.clone()),
+        ),
+        Job::Checked { .. } => None,
+    };
+    let unreadable = report.unreadable.clone().or_else(|| {
+        place
+            .as_ref()
+            .and_then(|place| report.unreadable_saves.get(place).cloned())
+    });
+    Err(match unreadable {
+        Some(why) => format!(
+            "This game's saves could not be read just now ({why}), so nothing was restored or undone. Nothing was changed."
+        ),
+        None => "This backup does not belong to the game shown, so nothing was restored or undone. Nothing was changed.".into(),
+    })
 }
 
 /// The refusal for `job` without running it.

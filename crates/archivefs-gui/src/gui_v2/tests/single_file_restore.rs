@@ -1811,3 +1811,93 @@ fn a_step_that_ends_after_a_switch_opens_nothing_on_the_new_page() {
         Flow::Confirm(_)
     ));
 }
+
+/// ORACLE B1: a restore checked against the game shown still counts as a
+/// save change for the save list's own check (as the step it carries); a
+/// checked preview does not.
+#[test]
+fn a_checked_restore_still_counts_as_a_save_change() {
+    use super::super::backend::{Command, SaveChange};
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let mut app = world.app(&context);
+    prepare(&world, &mut app, &CLOSED);
+    let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
+        panic!("preview expected")
+    };
+    let apply = sfr::for_shown_game(
+        &app,
+        Job::Apply {
+            preview,
+            dirs: world.dirs(),
+        },
+    );
+    assert_eq!(
+        Command::SingleFileRestore(Box::new(apply)).save_change(),
+        SaveChange::WhileRunning
+    );
+    let snapshot = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save].entries
+        [0]
+    .snapshot
+    .clone();
+    let preview_job = sfr::for_shown_game(
+        &app,
+        Job::Prepare {
+            snapshot: Box::new(snapshot),
+            target: Box::new(target),
+            records: world.dirs().record_root,
+            working_copy: None,
+        },
+    );
+    assert_eq!(
+        Command::SingleFileRestore(Box::new(preview_job)).save_change(),
+        SaveChange::None
+    );
+}
+
+/// ORACLE R2: one save of the game whose folder is gone does not stop the
+/// game's healthy save being restored through the check; a step on the gone
+/// save is refused with the reason it could not be read, not as another
+/// game's.
+#[test]
+fn a_gone_save_folder_never_blocks_the_games_healthy_save() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let app = world.app(&context);
+    let snapshot = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save].entries
+        [0]
+    .snapshot
+    .clone();
+    let mut gone = target.clone();
+    gone.location.path = world
+        .dir
+        .path()
+        .join("drive-taken-away/saves/Synthetic.srm");
+    let mut shown = app.saves_states.snapshots.shown.clone().unwrap();
+    shown.targets.push(gone.clone());
+    let job = |target: &SnapshotTarget| Job::Checked {
+        shown: Some(Box::new(shown.clone())),
+        job: Box::new(Job::Prepare {
+            snapshot: Box::new(snapshot.clone()),
+            target: Box::new(target.clone()),
+            records: world.dirs().record_root,
+            working_copy: None,
+        }),
+    };
+    let Outcome::Prepared(result) = sfr::run_with(job(&target), &CLOSED) else {
+        panic!("a preview outcome");
+    };
+    assert!(result.is_ok(), "{:?}", result.err());
+    let Outcome::Prepared(result) = sfr::run_with(job(&gone), &CLOSED) else {
+        panic!("a preview outcome");
+    };
+    let why = result.err().expect("refused");
+    assert!(
+        why.contains("could not be read just now") && why.contains("cannot be found"),
+        "{why}"
+    );
+}
