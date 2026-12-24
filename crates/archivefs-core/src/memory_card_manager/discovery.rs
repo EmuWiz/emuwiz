@@ -409,7 +409,7 @@ pub(crate) fn find_cards_in_standard_folders_where(
 /// memory-card folders, RetroArch saves, RPCS3 PS1 Classics.
 pub fn find_configured_cards() -> CardSearch {
     // Where the card search's time goes, part by part (Save Centre: 8.6 s
-    // of a 10.5 s check on the owner's library size, 2026-12-23).
+    // of a 10.5 s check on a large library, 2026-12-23).
     let mut part_at = std::time::Instant::now();
     let mut part = |name: &str, count: usize| {
         let now = std::time::Instant::now();

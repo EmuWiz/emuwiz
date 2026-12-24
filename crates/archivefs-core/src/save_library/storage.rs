@@ -376,8 +376,8 @@ pub struct Guard {
 
 impl Guard {
     /// For one read-only search of many files (the memory-card search of
-    /// the Save Centre read the table ~6,000 times, 10 s on the owner's
-    /// library size): the table is read again once it is older than
+    /// the Save Centre read the table ~6,000 times, 10 s on a large
+    /// library): the table is read again once it is older than
     /// [`SEARCH_TABLE_FOR`], so a drive mounted or gone during the search is
     /// still noticed within that time, as it is between any look and the
     /// read after it. Never for a save the person acts on: those use a
@@ -512,7 +512,7 @@ mod tests {
     use super::*;
 
     /// The Save Centre's card search asked the kernel for the mount table
-    /// for every file (~6,000 times, 10 s on the owner's library size). A
+    /// for every file (~6,000 times, 10 s on a large library). A
     /// guard for one search answers exactly as a fresh one does, reading the
     /// table once per quarter second.
     #[test]
@@ -540,10 +540,11 @@ mod tests {
             let _ = search.mounts();
         }
         let reads = LIVE_READS.with(std::cell::Cell::get) - before;
+        let questions = paths.len() * 2;
+        // However slow the machine: far fewer reads than questions.
         assert!(
-            reads <= 2,
-            "{reads} table reads for {} questions",
-            paths.len() * 2
+            reads * 10 < questions,
+            "{reads} table reads for {questions} questions"
         );
         // Older than a quarter second: read again, so a drive that came or
         // went is noticed.
