@@ -3751,13 +3751,19 @@ fn retroarch_is_not_started_from_a_kept_disk_while_one_is_being_moved() {
     // Never prepared: the refusal comes first, so this file need not exist.
     command.selection.platform_id = "Commodore 64".into();
     command.selection.content_path = ready.fixture.path("made-up/Game.d64");
-    let root = game_working_copy::root().unwrap();
+    // A root of this test's own: the turn is held for no other test's game,
+    // and never on the data folder of whoever runs the tests.
+    let root = ready.fixture.path("made-up-copies");
+    game_working_copy::TEST_ROOT.with(|slot| *slot.borrow_mut() = Some(root.clone()));
     let moving = kept_disk_turns::Turn::action(&root).unwrap();
-    let Err(LaunchSpawnError::Spawn(refused)) = spawn_retroarch(command) else {
+    let result = spawn_retroarch(command);
+    game_working_copy::TEST_ROOT.with(|slot| *slot.borrow_mut() = None);
+    drop(moving);
+    let Err(LaunchSpawnError::Spawn(refused)) = result else {
         panic!("RetroArch was started while a kept disk was being moved");
     };
     assert_eq!(refused.to_string(), kept_disk_turns::START_WAITS);
-    drop(moving);
+    assert!(!root.exists(), "nothing was prepared");
 }
 
 /// The turn lasts until EmuWiz has seen the game end.
