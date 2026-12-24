@@ -128,10 +128,15 @@ pub(super) fn remembered_play_step(
 /// The game that had focus among the first cards is not in the whole list
 /// (it was listed under an older location or name).
 pub(super) const FOCUSED_NOT_LISTED: &str = "The game you were on is not in the finished list: it moved or was renamed. Search for it by name.";
-/// In place of a count that waits for storage to be looked at.
 /// What stands beside the toolbar's game count while it is not final.
-pub(super) fn count_marker(library: &super::library::Library) -> Option<&'static str> {
-    if library.still_loading() {
+/// `total_known`: the number shown is the whole one already (a remembered
+/// total on the start page), so it is never "so far", even while the games
+/// are still arriving.
+pub(super) fn count_marker(
+    library: &super::library::Library,
+    total_known: bool,
+) -> Option<&'static str> {
+    if library.still_loading() && !total_known {
         Some("so far…")
     } else if library.checks_pending() {
         Some(CHECKING_STORAGE_SHORT)
@@ -140,6 +145,7 @@ pub(super) fn count_marker(library: &super::library::Library) -> Option<&'static
     }
 }
 
+/// In place of a count that waits for storage to be looked at.
 pub(super) const CHECKING_STORAGE_SHORT: &str = "Checking…";
 /// In place of the number of games while a live first page is shown.
 pub(super) const COUNTING_GAMES: &str = "Counting your games…";
@@ -2217,8 +2223,8 @@ impl App {
             Some(None) => {
                 ui.label(RichText::new(COUNTING_GAMES).strong());
             }
-            Some(Some(total)) => self.browse_play_summary(ui, total),
-            None => self.browse_play_summary(ui, indices.len()),
+            Some(Some(total)) => self.browse_play_summary(ui, total, true),
+            None => self.browse_play_summary(ui, indices.len(), false),
         }
         if self.browse_play.focused_not_listed {
             ui.label(RichText::new(FOCUSED_NOT_LISTED).color(theme::SECONDARY_TEXT));
@@ -2433,7 +2439,7 @@ impl App {
     }
 
     /// "392 games matching "005" in Arcade" with one-click removal of each part.
-    fn browse_play_summary(&mut self, ui: &mut egui::Ui, count: usize) {
+    fn browse_play_summary(&mut self, ui: &mut egui::Ui, count: usize, total_known: bool) {
         ui.horizontal_wrapped(|ui| {
             // With One per Game the number says what it counts and how many
             // files stand behind it, so it never reads as games gone missing.
@@ -2455,7 +2461,7 @@ impl App {
             ui.label(RichText::new(text).strong());
             // Games still arriving or storage not yet looked at: any count is
             // "so far", said once beside it and never as a final figure.
-            if let Some(marker) = count_marker(&self.library) {
+            if let Some(marker) = count_marker(&self.library, total_known) {
                 ui.small(marker);
             }
             let search = self.filter.search.trim().to_owned();

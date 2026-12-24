@@ -613,12 +613,18 @@ fn the_toolbar_count_says_so_far_while_games_arrive_and_nothing_once_whole() {
     audit_and_save(&temp);
     let live = start_page::live(&temp.db).expect("a live first page");
     assert_eq!(
-        crate::gui_v2::browse_play::count_marker(&live.library),
+        crate::gui_v2::browse_play::count_marker(&live.library, false),
         Some("so far…")
+    );
+    // The remembered page already shows the whole number: never "so far".
+    assert_eq!(
+        crate::gui_v2::browse_play::count_marker(&live.library, true),
+        live.library.checks_pending().then_some("Checking…"),
+        "a known total is not still rising"
     );
     let whole = load_library(&temp.db).unwrap();
     assert_eq!(
-        crate::gui_v2::browse_play::count_marker(&whole),
+        crate::gui_v2::browse_play::count_marker(&whole, false),
         whole.checks_pending().then_some("Checking…"),
         "a whole library is final unless its storage checks are still out"
     );
