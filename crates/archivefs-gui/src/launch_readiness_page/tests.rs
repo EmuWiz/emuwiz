@@ -5471,3 +5471,47 @@ fn the_choice_is_used_up_only_by_a_started_play_on_every_route() {
         }
     }
 }
+
+/// A card names the emulator the way a person knows it, and two copies of
+/// one emulator say which is which (never an internal id as the name).
+#[test]
+fn a_card_names_the_emulator_and_tells_two_copies_apart() {
+    let standalone =
+        |adapter: &'static str, id: &str, path: Option<&str>| LaunchTarget::Standalone {
+            adapter_id: adapter,
+            profile_id: id.into(),
+            profile_path: path.map(PathBuf::from),
+        };
+    let name = |target: &LaunchTarget| target_labels(target).0;
+    assert_eq!(
+        name(&standalone("duckstation", "duckstation-native", None)),
+        "DuckStation"
+    );
+    assert_eq!(
+        name(&standalone(
+            "pcsx2",
+            "pcsx2-flatpak-1",
+            Some("/home/user/.var/app/x")
+        )),
+        "PCSX2 (Flatpak, settings in /home/user/.var/app/x)"
+    );
+    assert_eq!(
+        name(&standalone("vice", "vice:native:/opt/vice/x64sc", None)),
+        "VICE (program at /opt/vice/x64sc)"
+    );
+    // Two AppImages are two different names.
+    assert_ne!(
+        name(&standalone(
+            "dolphin",
+            "dolphin-appimage:/a/Dolphin.AppImage",
+            None
+        )),
+        name(&standalone(
+            "dolphin",
+            "dolphin-appimage:/b/Dolphin.AppImage",
+            None
+        ))
+    );
+    // An unknown adapter is shown as it is, never hidden.
+    assert_eq!(name(&standalone("brandnew", "x", None)), "brandnew");
+}

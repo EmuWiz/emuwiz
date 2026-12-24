@@ -6996,24 +6996,121 @@ fn show_firmware_summary(ui: &mut egui::Ui, candidate: &LaunchCandidate) -> bool
     false
 }
 
-/// `(name, profile description)` for one candidate's target - never the
-/// command that would launch it, only what it is.
+/// The name a person knows an emulator by (the launch adapter's id is
+/// internal); an unknown id is shown as it is.
+fn emulator_display_name(adapter_id: &str) -> &str {
+    match adapter_id {
+        "amiberry" => "Amiberry",
+        "amiga_whdload" => "Amiga WHDLoad",
+        "atari800" => "Atari800",
+        "azahar" => "Azahar",
+        "beebjit" => "beebjit",
+        "caprice32" => "Caprice32",
+        "cemu" => "Cemu",
+        "desmume" => "DeSmuME",
+        "dolphin" => "Dolphin",
+        "dosbox-staging" => "DOSBox Staging",
+        "duckstation" => "DuckStation",
+        "fbneo" => "FinalBurn Neo",
+        "flycast" => "Flycast",
+        "freej2me" => "FreeJ2ME",
+        "fsuae" => "FS-UAE",
+        "fuse" => "Fuse",
+        "hatari" => "Hatari",
+        "mame" | "mame_software" => "MAME",
+        "melonds" => "melonDS",
+        "mesen" => "Mesen",
+        "mgba" => "mGBA",
+        "openmsx" => "openMSX",
+        "pcsx2" => "PCSX2",
+        "ppsspp" => "PPSSPP",
+        "pumpkinos" => "PumpkinOS",
+        "rmg" => "RMG",
+        "rpcs3" => "RPCS3",
+        "ryujinx" => "Ryujinx",
+        "sameboy" => "SameBoy",
+        "scummvm" => "ScummVM",
+        "shadps4" => "shadPS4",
+        "snes9x" => "Snes9x",
+        "stella" => "Stella",
+        "tsugaru" => "Tsugaru",
+        "vice" => "VICE",
+        "vita3k" => "Vita3K",
+        "xemu" => "xemu",
+        "xenia" => "Xenia",
+        "xroar" => "XRoar",
+        other => other,
+    }
+}
+
+/// How a person tells two copies of one emulator apart: what kind it is
+/// (read from its profile id) and, when the id names one, where its program
+/// is. `None` for the ordinary installed program with nothing to tell.
+fn copy_words(profile_id: &str, settings_folder: Option<&Path>) -> Option<String> {
+    let id = profile_id.to_ascii_lowercase();
+    let kind = if id.contains("flatpak") {
+        Some("Flatpak")
+    } else if id.contains("appimage") {
+        Some("AppImage")
+    } else if id.contains("portable") {
+        Some("portable copy")
+    } else {
+        None
+    };
+    // An id such as "vice:native:/opt/vice/x64sc" names the program.
+    let program = profile_id.find(":/").map(|at| &profile_id[at + 1..]);
+    match (kind, program, settings_folder) {
+        (Some(kind), Some(path), _) => Some(format!("{kind} at {path}")),
+        (None, Some(path), _) => Some(format!("program at {path}")),
+        (Some(kind), None, Some(folder)) => {
+            Some(format!("{kind}, settings in {}", folder.display()))
+        }
+        (Some(kind), None, None) => Some(kind.to_owned()),
+        (None, None, _) => None,
+    }
+}
+
+/// `(name, profile description)` for one candidate's target: the name a
+/// person knows the emulator by, with what tells two copies apart; never the
+/// command that would launch it, only what it is. The profile description is
+/// the technical line (its internal id).
 fn target_labels(target: &LaunchTarget) -> (String, String) {
     match target {
         LaunchTarget::Standalone {
             adapter_id,
             profile_id,
-            ..
-        } => (adapter_id.to_string(), format!("Profile {profile_id}")),
+            profile_path,
+        } => {
+            let name = emulator_display_name(adapter_id);
+            (
+                match copy_words(profile_id, profile_path.as_deref()) {
+                    Some(words) => format!("{name} ({words})"),
+                    None => name.to_owned(),
+                },
+                format!("Profile {profile_id}"),
+            )
+        }
         LaunchTarget::RetroArchCore {
             profile, core_stem, ..
-        } => (
-            core_stem.clone(),
-            format!(
-                "RetroArch ({:?} / {:?})",
-                profile.profile_kind, profile.scope
-            ),
-        ),
+        } => {
+            let kind = match profile.profile_kind {
+                ProfileKind::Native => "installed program",
+                ProfileKind::AppImage => "AppImage",
+                ProfileKind::Flatpak => "Flatpak",
+            };
+            let settings = match profile.scope {
+                archivefs_core::emulator_environment::retroarch::ProfileScope::User => {
+                    "your settings"
+                }
+                archivefs_core::emulator_environment::retroarch::ProfileScope::System => {
+                    "system-wide settings"
+                }
+            };
+            (
+                format!("RetroArch core {core_stem} ({kind})"),
+                format!("RetroArch, {kind}, {settings}"),
+            )
+        }
     }
 }
 
