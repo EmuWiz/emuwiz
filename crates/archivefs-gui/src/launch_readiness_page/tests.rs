@@ -5575,8 +5575,10 @@ fn a_mame_library_start_takes_the_offered_claim_and_a_refusal_drops_it() {
     assert!(state.take_success().is_none());
     assert!(state.claim.is_none(), "a refused start drops its claim");
     // Nothing on offer: the next start inherits nothing.
-    let mut second = StandaloneLaunchState::default();
-    second.claim = Some(claim_a());
+    let mut second = StandaloneLaunchState {
+        claim: Some(claim_a()),
+        ..Default::default()
+    };
     second.start_mame_revalidated(PathBuf::from("/nonexistent/mame-claim2.zip"), || {
         Err("refused".into())
     });
