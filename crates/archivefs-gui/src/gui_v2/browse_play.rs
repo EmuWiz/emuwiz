@@ -1029,10 +1029,29 @@ impl App {
         // connected stay listed, and the way to check them is inside.
         let unreachable: usize = self.library.unavailable.values().sum();
         if unreachable > 0 && self.collections.scoped().is_none() {
-            marks.push(format!(
-                "{} on storage not connected",
-                thousands(unreachable)
-            ));
+            // Each state in the same words as Setup and Home ("not connected"
+            // is only for a drive that is away; a folder that is gone says so).
+            let mut by_state: Vec<(archivefs_core::catalogue_health::FolderState, usize)> =
+                Vec::new();
+            for (finding, games) in &self.library.storage_findings {
+                match by_state
+                    .iter_mut()
+                    .find(|(state, _)| *state == finding.state)
+                {
+                    Some((_, total)) => *total += games,
+                    None => by_state.push((finding.state, *games)),
+                }
+            }
+            if by_state.is_empty() {
+                marks.push(format!("{} not reachable", thousands(unreachable)));
+            }
+            for (state, games) in by_state {
+                marks.push(format!(
+                    "{}: {}",
+                    super::home_blue::front::folder_state_name(state),
+                    thousands(games)
+                ));
+            }
         }
         marks
     }

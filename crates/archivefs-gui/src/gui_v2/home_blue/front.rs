@@ -376,6 +376,44 @@ pub(in crate::gui_v2) fn storage_title(found: &[(FolderFinding, usize)]) -> Stri
     }
 }
 
+/// The short name of what a game folder's state is NOW, the same words on
+/// Setup, the Library toolbar and Home: "answering" is the state of a folder
+/// with no finding against it.
+pub(in crate::gui_v2) const FOLDER_ANSWERING: &str = "answering";
+
+pub(in crate::gui_v2) fn folder_state_name(state: FolderState) -> &'static str {
+    match state {
+        FolderState::Away => "not connected",
+        FolderState::NotResponding => "not answering",
+        FolderState::FolderGone => "folder missing",
+        FolderState::FolderEmpty => "folder empty",
+        FolderState::NoPermission => "no permission",
+        FolderState::Uncertain => "cannot be checked",
+        FolderState::NotConfirmed => "not confirmed",
+    }
+}
+
+/// "2 answering · 1 not connected · 1 folder missing" for `total` game
+/// folders of which `findings` are not answering; folders with the same state
+/// are said once.
+pub(in crate::gui_v2) fn folder_states_line(total: usize, findings: &[FolderState]) -> String {
+    let mut parts = Vec::new();
+    let answering = total.saturating_sub(findings.len());
+    if answering > 0 || findings.is_empty() {
+        parts.push(format!("{answering} {FOLDER_ANSWERING}"));
+    }
+    let mut seen: Vec<FolderState> = Vec::new();
+    for state in findings {
+        if seen.contains(state) {
+            continue;
+        }
+        seen.push(*state);
+        let count = findings.iter().filter(|other| *other == state).count();
+        parts.push(format!("{count} {}", folder_state_name(*state)));
+    }
+    parts.join(" · ")
+}
+
 pub(in crate::gui_v2) fn storage_line(finding: &FolderFinding, games: usize) -> String {
     let why = match finding.state {
         FolderState::Away => "the drive or mount is not connected",
@@ -386,6 +424,7 @@ pub(in crate::gui_v2) fn storage_line(finding: &FolderFinding, games: usize) -> 
             "EmuWiz cannot tell whether the storage is disconnected or the files are gone"
         }
         FolderState::NotConfirmed => "this may not be the storage EmuWiz recorded",
+        FolderState::NoPermission => "EmuWiz is not allowed to read this folder",
     };
     format!(
         "{} · {}: {why}",
