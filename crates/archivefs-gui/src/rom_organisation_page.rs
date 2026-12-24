@@ -2284,31 +2284,46 @@ struct JudgedRoots {
 pub(crate) enum Listed {
     /// Each entry with its own (link-level) metadata; `None`: an entry that
     /// could not be read.
-    Entries(Vec<Option<(PathBuf, std::io::Result<std::fs::Metadata>)>>),
+    Entries(ListedEntries),
     Failed(std::io::Error),
     /// The folder's drive did not answer (through the current storage gate).
     NotAnswering,
 }
 
-/// Lists `dir` and looks at each entry (links not followed) in ONE look
-/// through this thread's storage gate, so a drive that stops answering in
-/// the middle of a walk gives up that folder instead of holding the walk.
+/// One folder's entries, each with its own (link-level) metadata.
+pub(crate) type ListedEntries = Vec<Option<(PathBuf, std::io::Result<std::fs::Metadata>)>>;
+
+/// Lists `dir` and looks at each entry (links not followed) through this
+/// thread's storage gate as ONE long look that says it is getting on after
+/// every entry: a very large folder on a slow but healthy drive is read to
+/// the end, while a drive that stops answering, even in the middle of the
+/// folder, gives up that folder instead of holding the walk.
 pub(crate) fn gated_listing(dir: &Path) -> Listed {
-    use archivefs_core::bounded_paths::{Looked, look};
-    let asked = dir.to_path_buf();
-    match look(dir, move || {
-        std::fs::read_dir(&asked).map(|entries| {
+    listing_through_gate(dir, |asked| {
+        std::fs::read_dir(asked).map(|entries| {
             entries
                 .map(|entry| {
-                    entry.ok().map(|entry| {
+                    let listed = entry.ok().map(|entry| {
                         let path = entry.path();
                         let metadata = std::fs::symlink_metadata(&path);
                         (path, metadata)
-                    })
+                    });
+                    archivefs_core::bounded_paths::still_going();
+                    listed
                 })
                 .collect::<Vec<_>>()
         })
-    }) {
+    })
+}
+
+/// [`gated_listing`] with the listing itself given (tests give a slow one).
+fn listing_through_gate(
+    dir: &Path,
+    list: impl FnOnce(&Path) -> std::io::Result<ListedEntries> + Send + 'static,
+) -> Listed {
+    use archivefs_core::bounded_paths::{Looked, look_while_progressing};
+    let asked = dir.to_path_buf();
+    match look_while_progressing(dir, move || list(&asked)) {
         Looked::Answered(Ok(entries)) => Listed::Entries(entries),
         Looked::Answered(Err(error)) => Listed::Failed(error),
         Looked::NotAnswering => Listed::NotAnswering,
@@ -5297,6 +5312,65 @@ mod tests {
         assert!(!state.sources_scanned);
         state.scan_sources();
         assert_eq!(state.unavailable_source_roots, vec![missing]);
+    }
+
+    fn slow_drive_gate(mounted: &str) -> std::sync::Arc<archivefs_core::bounded_paths::PathGate> {
+        use archivefs_core::bounded_paths::PathGate;
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_secs(30),
+        ))
+    }
+
+    fn slow_entries(dir: &Path, count: usize, stop_after: Option<usize>) -> ListedEntries {
+        let (_never, wait_forever) = std::sync::mpsc::channel::<()>();
+        (0..count)
+            .map(|n| {
+                if Some(n) == stop_after {
+                    let _ = wait_forever.recv();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                archivefs_core::bounded_paths::still_going();
+                Some((
+                    dir.join(format!("{n}.zip")),
+                    Err(std::io::Error::other("not looked at in this test")),
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_large_folder_that_keeps_delivering_is_read_to_the_end() {
+        // 20 entries at 40 ms: 800 ms in all, far over the 150 ms the gate
+        // waits for silence. It keeps delivering, so it is read completely.
+        let mounted = "/organise-slow-but-healthy-test";
+        let gate = slow_drive_gate(mounted);
+        let dir = PathBuf::from(format!("{mounted}/big"));
+        let listed = archivefs_core::bounded_paths::with_gate(&gate, || {
+            listing_through_gate(&dir, |dir| Ok(slow_entries(dir, 20, None)))
+        });
+        let Listed::Entries(entries) = listed else {
+            panic!("a folder that keeps delivering must be read to the end");
+        };
+        assert_eq!(entries.len(), 20);
+    }
+
+    #[test]
+    fn a_folder_whose_drive_stops_in_the_middle_gives_up_and_is_named() {
+        let mounted = "/organise-stops-mid-folder-test";
+        let gate = slow_drive_gate(mounted);
+        let dir = PathBuf::from(format!("{mounted}/big"));
+        let started = std::time::Instant::now();
+        let listed = archivefs_core::bounded_paths::with_gate(&gate, || {
+            listing_through_gate(&dir, |dir| Ok(slow_entries(dir, 20, Some(5))))
+        });
+        assert!(matches!(listed, Listed::NotAnswering));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(did_not_answer(&dir).contains("did not answer"));
     }
 
     #[test]
