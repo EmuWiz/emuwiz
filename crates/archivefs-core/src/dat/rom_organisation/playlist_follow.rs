@@ -1128,6 +1128,9 @@ pub fn finish_follows(
     // (history id, moves) of the batches whose lists are still to follow.
     let mut later: [Vec<(&str, BTreeMap<PathBuf, PathBuf>)>; 2] = [Vec::new(), Vec::new()];
     let mut games_away = false;
+    // Renames with a game at neither its old nor its new name (renamed
+    // again, or not found): the others follow, but the mark stays.
+    let mut unsettled: Vec<&str> = Vec::new();
     for id in &ids {
         let Some(transaction) = journals.iter().find(|j| &j.transaction_id == id) else {
             // Gone for good only when every journal could be read: one that
@@ -1140,11 +1143,13 @@ pub fn finish_follows(
         // Where the games are now is asked through the storage gate: on a
         // drive that is away (silent, disconnected, or not there at all)
         // nothing can be told, so the mark stays for a later catch-up.
-        let Some((forward, back)) = moves_where_games_answer(transaction) else {
+        let Some((forward, back, at_neither)) = moves_where_games_answer(transaction) else {
             games_away = true;
             continue;
         };
-        if forward.is_empty() && back.is_empty() {
+        if at_neither {
+            unsettled.push(id.as_str());
+        } else if forward.is_empty() && back.is_empty() {
             clear_follow_pending(journal_dir, id);
         }
         for (slot, (kind, moves)) in [(FollowKind::Undo, back), (FollowKind::Follow, forward)]
@@ -1195,6 +1200,11 @@ pub fn finish_follows(
     if games_away {
         lines.push(GAMES_AWAY.to_string());
     }
+    // Whatever cleared it above, the mark of a rename with a game at neither
+    // name stays: nothing has shown that its lists need no update.
+    for id in unsettled {
+        mark_follow_pending(journal_dir, id);
+    }
     // A line said by every batch (lists left for later) is said once.
     let mut said = std::collections::BTreeSet::new();
     lines.retain(|line| said.insert(line.clone()));
@@ -1213,13 +1223,14 @@ pub fn finish_follows(
 /// Said by [`finish_follows`] when some renamed games' drive is away.
 pub const GAMES_AWAY: &str = "Some renamed games are on a drive that is not there or did not answer, so their lists were not updated yet; EmuWiz keeps them noted and updates them once that drive answers.";
 
-/// [`applied_moves`] and [`moves_now_back`] of `transaction`, looked at
-/// through the storage gate. `None` when a renamed game's drive does not
+/// [`applied_moves`] and [`moves_now_back`] of `transaction`, and whether a
+/// game is at neither name ([`at_neither_name`]), looked at through the
+/// storage gate. `None` when a renamed game's drive does not
 /// answer, is disconnected, or neither its old nor its new folder is there:
 /// then where the files are cannot be told (never taken as "nothing moved").
 fn moves_where_games_answer(
     transaction: &RenameTransaction,
-) -> Option<(BTreeMap<PathBuf, PathBuf>, BTreeMap<PathBuf, PathBuf>)> {
+) -> Option<(BTreeMap<PathBuf, PathBuf>, BTreeMap<PathBuf, PathBuf>, bool)> {
     use crate::bounded_paths::{PathGate, Storage, current_gate, storage_of, with_gate};
     let moved: Vec<(&Path, &Path)> = transaction
         .entries
@@ -1251,13 +1262,35 @@ fn moves_where_games_answer(
             }
         }
         let Some(first) = first else {
-            return Some((applied_moves(transaction), moves_now_back(transaction)));
+            return Some((
+                applied_moves(transaction),
+                moves_now_back(transaction),
+                at_neither_name(transaction),
+            ));
         };
         let owned = transaction.clone();
         crate::look_through_a_gate(&first, move || {
-            (applied_moves(&owned), moves_now_back(&owned))
+            (
+                applied_moves(&owned),
+                moves_now_back(&owned),
+                at_neither_name(&owned),
+            )
         })
     })
+}
+
+/// Whether a renamed (or put back) game's file is at neither its old nor its
+/// new name: where it went cannot be told, so its lists may still need it.
+fn at_neither_name(transaction: &RenameTransaction) -> bool {
+    transaction
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.state, EntryState::Applied | EntryState::RolledBack))
+        .filter(|entry| entry.source_path != entry.destination_path)
+        .any(|entry| {
+            std::fs::symlink_metadata(&entry.source_path).is_err()
+                && std::fs::symlink_metadata(&entry.destination_path).is_err()
+        })
 }
 
 /// Every follow event recorded for one History id, oldest first.
@@ -1349,6 +1382,13 @@ fn follow_is_complete(
     if super::playlist_follow_tags::open_steps(journal_dir, history_ids) > 0 {
         return false;
     }
+    // The person's own RetroArch playlists and ES-DE gamelists: done only
+    // when each could be read and none still names a path these moves left.
+    if let Some(home) = home
+        && !home_lists_settled(home, &moves.keys().cloned().collect())
+    {
+        return false;
+    }
     let mut pointed = moves.clone();
     pointed.extend(crate::rom_folder_media::folder_moves(moves));
     pointed.extend(renamed_before(journal_dir, history_ids, kind, moves));
@@ -1369,6 +1409,55 @@ fn follow_is_complete(
         let folder = list.parent().unwrap_or(Path::new(""));
         matches!(list_text(list, &text, folder, &pointed), Ok(None))
     })
+}
+
+/// Whether every RetroArch playlist and ES-DE gamelist under `home` could be
+/// opened and none still names a path in `left` (what these moves left
+/// behind). A list that never named these games does not hold the mark.
+fn home_lists_settled(home: &Path, left: &std::collections::BTreeSet<PathBuf>) -> bool {
+    use crate::es_de_gamelist_relink as es_de;
+    if left.is_empty() {
+        return true;
+    }
+    let opens = |file: &Path| std::fs::File::open(file).is_ok();
+    let dirs = playlist_dirs(home);
+    for dir in &dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        let unopened = entries.flatten().map(|entry| entry.path()).any(|file| {
+            file.extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("lpl"))
+                && file.is_file()
+                && !opens(&file)
+        });
+        if unopened {
+            return false;
+        }
+    }
+    if !crate::retroarch_playlist_relink::playlists_listing(&dirs, left).is_empty() {
+        return false;
+    }
+    let root = es_de::es_de_root(home);
+    match std::fs::read_dir(root.join("gamelists")) {
+        Ok(systems) => {
+            let unopened = systems
+                .flatten()
+                .map(|system| system.path().join("gamelist.xml"))
+                .any(|list| list.is_file() && !opens(&list));
+            if unopened {
+                return false;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    }
+    crate::emulator_environment::es_de_metadata::gamelists_listing(
+        &root,
+        &es_de::rom_roots(home),
+        left,
+    )
+    .is_empty()
 }
 
 /// Every gamelist entry recorded as moved to another system for

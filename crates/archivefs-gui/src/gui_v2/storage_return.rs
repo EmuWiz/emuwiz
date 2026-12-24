@@ -111,6 +111,8 @@ impl StorageReturn {
             if back {
                 log::debug!("gui_v2 library: storage that was away answers again");
                 self.reloaded = true;
+                // Renames that waited for this storage follow now, once.
+                super::catch_up_follows_in_background();
             }
             return back;
         }

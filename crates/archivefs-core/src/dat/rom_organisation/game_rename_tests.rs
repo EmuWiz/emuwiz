@@ -6621,3 +6621,82 @@ fn a_mark_stays_while_a_journal_cannot_be_read() {
     finish_follows(None, &journal, None);
     assert_eq!(pending_follow_count(&journal), 0);
 }
+
+#[test]
+fn a_mark_stays_while_a_renamed_game_is_at_neither_name() {
+    use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let home = lib.temp.path().join("home");
+    let list = playlist(
+        &home.join(".config/retroarch/playlists"),
+        "Nintendo - NES.lpl",
+        &[&lib.game],
+    );
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    mark_follow_pending(&lib.journal(), &outcome.transaction.transaction_id);
+
+    // The game was renamed again by hand: at neither name, so nothing shows
+    // that the list needs no update.
+    let elsewhere = preview.destination.with_file_name("Renamed By Hand.nes");
+    std::fs::rename(&preview.destination, &elsewhere).unwrap();
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "kept");
+    assert_eq!(listed(&list), [lib.game.to_string_lossy()]);
+
+    // Back at its new name: the list follows and the mark goes.
+    std::fs::rename(&elsewhere, &preview.destination).unwrap();
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}
+
+#[test]
+fn a_mark_stays_while_an_es_de_gamelist_still_names_the_old_file() {
+    use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let home = lib.temp.path().join("home");
+    let settings = home.join("ES-DE/settings");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("es_settings.xml"),
+        format!(
+            "<?xml version=\"1.0\"?>\n<string name=\"ROMDirectory\" value=\"{}\" />\n",
+            lib.root.display()
+        ),
+    )
+    .unwrap();
+    let gamelist = home.join("ES-DE/gamelists/nes/gamelist.xml");
+    std::fs::create_dir_all(gamelist.parent().unwrap()).unwrap();
+    // The new name is already listed (a stale entry): ES-DE's entry for the
+    // old file is reported, not changed.
+    let both = "<?xml version=\"1.0\"?>\n<gameList>\n\t<game>\n\t\t<path>./Old Name.nes</path>\n\t\t<name>Old</name>\n\t</game>\n\t<game>\n\t\t<path>./New Name.nes</path>\n\t\t<name>Stale</name>\n\t</game>\n</gameList>\n";
+    std::fs::write(&gamelist, both).unwrap();
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    mark_follow_pending(&lib.journal(), &outcome.transaction.transaction_id);
+
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert!(
+        std::fs::read_to_string(&gamelist)
+            .unwrap()
+            .contains("./Old Name.nes"),
+        "the old entry is still there"
+    );
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "kept");
+
+    // Once the stale entry is gone the list follows and the mark goes.
+    let only_old = "<?xml version=\"1.0\"?>\n<gameList>\n\t<game>\n\t\t<path>./Old Name.nes</path>\n\t\t<name>Old</name>\n\t</game>\n</gameList>\n";
+    std::fs::write(&gamelist, only_old).unwrap();
+    finish_follows(Some(&home), &lib.journal(), None);
+    let text = std::fs::read_to_string(&gamelist).unwrap();
+    assert!(
+        text.contains("./New Name.nes") && !text.contains("./Old Name.nes"),
+        "{text}"
+    );
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}

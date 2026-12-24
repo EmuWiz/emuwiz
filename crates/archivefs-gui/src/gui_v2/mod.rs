@@ -308,6 +308,25 @@ use std::{
 /// Stable release identity used by packaging and `--version` verification.
 pub const GUI_GENERATION: &str = "native-v2";
 
+/// The catch-up of playlists, gamelists and artwork that renames still owe
+/// (at start, and when storage that was away answers again), on a worker of
+/// its own; it takes the follow turn, so two never run at once.
+fn catch_up_follows_in_background() {
+    if cfg!(test) {
+        return;
+    }
+    std::thread::spawn(|| {
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        if let Ok(journal) =
+            archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
+            && let Some(line) =
+                follow::finish_follows(follow::home_folder().as_deref(), &journal, None)
+        {
+            eprintln!("EmuWiz: {line}");
+        }
+    });
+}
+
 /// Run the native EmuWiz GUI v2 application.
 pub fn run() -> eframe::Result<()> {
     // The libretro core probe child must be recognised before anything else:
@@ -400,16 +419,7 @@ pub fn run() -> eframe::Result<()> {
     }
     // A rename or Undo that was stopped, or met an open ES-DE or RetroArch,
     // may still owe its playlists, gamelists and artwork: finish those now.
-    std::thread::spawn(|| {
-        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
-        if let Ok(journal) =
-            archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
-            && let Some(line) =
-                follow::finish_follows(follow::home_folder().as_deref(), &journal, None)
-        {
-            eprintln!("EmuWiz: {line}");
-        }
-    });
+    catch_up_follows_in_background();
     let handoff = args.iter().position(|arg| arg == "--legacy").map(|index| {
         let section = args
             .get(index + 1)
