@@ -359,7 +359,10 @@ fn a_reload_of_an_empty_list_never_costs_a_click_below_it() {
         });
         seen.unwrap()
     };
-    let at = frame(false, Vec::new()).rect.center();
+    let still = frame(false, Vec::new());
+    let reloading = frame(true, Vec::new());
+    assert_eq!((still.id, still.rect), (reloading.id, reloading.rect));
+    let at = still.rect.center();
     let button = |pressed| egui::Event::PointerButton {
         pos: at,
         button: egui::PointerButton::Primary,
