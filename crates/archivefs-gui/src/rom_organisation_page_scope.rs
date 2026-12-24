@@ -170,6 +170,8 @@ fn device_from(path: &Path, metadata: &std::fs::Metadata) -> u64 {
     {
         return device;
     }
+    // Only a test looks at the path itself.
+    let _ = path;
     use std::os::unix::fs::MetadataExt;
     metadata.dev()
 }
