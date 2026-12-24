@@ -1135,6 +1135,15 @@ pub fn finish_follows(
     // (history id, moves) of the batches whose lists are still to follow.
     let mut later: [Vec<(&str, BTreeMap<PathBuf, PathBuf>)>; 2] = [Vec::new(), Vec::new()];
     let mut games_away = false;
+    // Every applied rename, old path to new: a game renamed again before its
+    // lists followed (A to B, then B to C) is followed from A to C.
+    let next: BTreeMap<PathBuf, PathBuf> = journals
+        .iter()
+        .flat_map(|transaction| transaction.entries.iter())
+        .filter(|entry| entry.state == EntryState::Applied)
+        .filter(|entry| entry.source_path != entry.destination_path)
+        .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
+        .collect();
     for id in &ids {
         let Some(transaction) = journals.iter().find(|j| &j.transaction_id == id) else {
             clear_follow_pending(journal_dir, id);
@@ -1143,7 +1152,7 @@ pub fn finish_follows(
         // Where the games are now is asked through the storage gate: on a
         // drive that is away (silent, disconnected, or not there at all)
         // nothing can be told, so the mark stays for a later catch-up.
-        let Some((forward, back)) = moves_where_games_answer(transaction) else {
+        let Some((forward, back)) = moves_where_games_answer(transaction, &next) else {
             games_away = true;
             continue;
         };
@@ -1227,6 +1236,37 @@ fn catch_up_finds<'a>(
         .collect()
 }
 
+/// [`applied_moves`], where a game renamed again later (`next`: old path to
+/// new, every applied rename) is followed to where it is now: A to B then B
+/// to C gives A to C, so a list still naming A is pointed at C. A step is
+/// taken only from a path that is gone, so a name used again by another
+/// file stops the chain there.
+fn chained_applied_moves(
+    transaction: &RenameTransaction,
+    next: &BTreeMap<PathBuf, PathBuf>,
+) -> BTreeMap<PathBuf, PathBuf> {
+    transaction
+        .entries
+        .iter()
+        .filter(|entry| entry.state == EntryState::Applied)
+        .filter(|entry| entry.source_path != entry.destination_path)
+        .filter_map(|entry| {
+            let mut now = entry.destination_path.clone();
+            // Never round a loop (A to B, B to A) more than once.
+            for _ in 0..next.len() {
+                if std::fs::symlink_metadata(&now).is_ok() {
+                    break;
+                }
+                match next.get(&now) {
+                    Some(later) if *later != entry.source_path => now = later.clone(),
+                    _ => break,
+                }
+            }
+            is_back(&entry.source_path, &now).then(|| (entry.source_path.clone(), now))
+        })
+        .collect()
+}
+
 /// Said by [`finish_follows`] when some renamed games' drive is away.
 pub const GAMES_AWAY: &str = "Some renamed games are on a drive that is not there or did not answer, so their lists were not updated yet; EmuWiz keeps them noted and updates them once that drive answers.";
 
@@ -1236,6 +1276,7 @@ pub const GAMES_AWAY: &str = "Some renamed games are on a drive that is not ther
 /// then where the files are cannot be told (never taken as "nothing moved").
 fn moves_where_games_answer(
     transaction: &RenameTransaction,
+    next: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<(BTreeMap<PathBuf, PathBuf>, BTreeMap<PathBuf, PathBuf>)> {
     use crate::bounded_paths::{PathGate, Storage, current_gate, storage_of, with_gate};
     let moved: Vec<(&Path, &Path)> = transaction
@@ -1268,11 +1309,15 @@ fn moves_where_games_answer(
             }
         }
         let Some(first) = first else {
-            return Some((applied_moves(transaction), moves_now_back(transaction)));
+            return Some((
+                chained_applied_moves(transaction, next),
+                moves_now_back(transaction),
+            ));
         };
         let owned = transaction.clone();
+        let next = next.clone();
         crate::look_through_a_gate(&first, move || {
-            (applied_moves(&owned), moves_now_back(&owned))
+            (chained_applied_moves(&owned, &next), moves_now_back(&owned))
         })
     })
 }

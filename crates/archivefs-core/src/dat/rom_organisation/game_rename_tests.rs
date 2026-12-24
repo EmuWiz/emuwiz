@@ -6638,3 +6638,55 @@ fn a_folder_move_left_for_later_is_never_promised_to_the_catch_up() {
     );
     release.send(()).unwrap();
 }
+
+#[test]
+fn a_game_renamed_twice_before_its_lists_followed_is_listed_under_its_last_name() {
+    use super::playlist_follow::{
+        FollowKind, HOME_LISTS_WAIT, applied_moves, finish_follows, follow_in_home,
+        pending_follow_count,
+    };
+    crate::test_environment::isolate_test_data();
+    let mounted = "/es-de-roms-silent-twice-test";
+    let lib = Lib::new("Name A.nes", Some("nes"));
+    let (home, list) = home_with_silent_es_de(&lib, &Path::new(mounted).join("ROMs"), &[&lib.game]);
+    let gate = gate_with_silent(mounted);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let rom_folder = Path::new(mounted).join("ROMs");
+    assert_eq!(gate.ask(&rom_folder, move || held.recv().is_ok()), None);
+
+    // A to B while ES-DE's drive is silent: left for later.
+    let first = preview_game_rename(&lib.db, &lib.game, "Name B", 1, &none()).unwrap();
+    let one = apply_game_rename(&first, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let said = crate::bounded_paths::with_gate(&gate, || {
+        follow_in_home(
+            Some(&home),
+            &lib.journal(),
+            &[one.transaction.transaction_id.as_str()],
+            FollowKind::Follow,
+            &applied_moves(&one.transaction),
+        )
+    });
+    assert_eq!(said.as_deref(), Some(HOME_LISTS_WAIT));
+
+    // The drive answers; B to C follows at once (the list does not name B).
+    release.send(()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let plain = std::sync::Arc::new(crate::bounded_paths::PathGate::new());
+    let second = preview_game_rename(&lib.db, &first.destination, "Name C", 2, &none()).unwrap();
+    let two = apply_game_rename(&second, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    crate::bounded_paths::with_gate(&plain, || {
+        follow_in_home(
+            Some(&home),
+            &lib.journal(),
+            &[two.transaction.transaction_id.as_str()],
+            FollowKind::Follow,
+            &applied_moves(&two.transaction),
+        )
+    });
+    assert_eq!(listed(&list), [lib.game.to_string_lossy()], "still A");
+
+    // The catch-up follows A straight to C, never leaving the list at A.
+    crate::bounded_paths::with_gate(&plain, || finish_follows(Some(&home), &lib.journal(), None));
+    assert_eq!(listed(&list), [second.destination.to_string_lossy()]);
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}
