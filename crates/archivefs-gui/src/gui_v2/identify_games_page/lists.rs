@@ -337,7 +337,10 @@ enum Pressed {
     Save(Vec<TitleToSave>),
     Undo(Vec<TitleToSave>),
     Go(Route),
-    DetectSystems(Option<(PathBuf, String)>),
+    /// Detect Systems at a folder that has this system already.
+    FolderSystem(PathBuf, String),
+    /// Detect Systems at the question about this folder.
+    AskFolder(PathBuf),
     System(String),
 }
 
@@ -379,7 +382,9 @@ impl App {
     /// Whether the numbers on this page are final for now. The one place that
     /// decides it: while it says no, the page says "Checking".
     pub(super) fn identify_settled(&self) -> bool {
-        self.auto_identify.counts.is_some() && !self.auto_identify.counting_again()
+        self.library.settled()
+            && self.auto_identify.counts.is_some()
+            && !self.auto_identify.counting_again()
     }
 
     /// "What is left": each number with the button that opens its games. No
@@ -473,7 +478,10 @@ impl App {
             Some(Pressed::Save(titles)) => self.save_titles(titles, false),
             Some(Pressed::Undo(titles)) => self.save_titles(titles, true),
             Some(Pressed::Go(route)) => self.go(route),
-            Some(Pressed::DetectSystems(wanted)) => self.open_folder_systems(wanted),
+            Some(Pressed::FolderSystem(folder, system)) => {
+                self.open_folder_systems(Some((folder, system)));
+            }
+            Some(Pressed::AskFolder(folder)) => self.open_folder_question(folder),
             Some(Pressed::System(system)) => self.check_platform(system),
             None => {}
         }
@@ -614,12 +622,13 @@ impl App {
             if page_kit::list_row(ui, &row).is_some() {
                 // A folder with a system opens Detect Systems on that one,
                 // where it can be taken back or changed.
-                pressed = Some(Pressed::DetectSystems(match &folder.system {
+                let at = folder.folder.clone();
+                pressed = Some(match &folder.system {
                     FolderSystem::ConfirmedButNotUsed { platform, .. } => {
-                        Some((folder.folder.clone(), platform.clone()))
+                        Pressed::FolderSystem(at, platform.clone())
                     }
-                    _ => None,
-                }));
+                    FolderSystem::Ask(_) => Pressed::AskFolder(at),
+                });
             }
         }
         pressed

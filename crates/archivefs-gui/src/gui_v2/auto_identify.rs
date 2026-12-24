@@ -745,6 +745,19 @@ impl State {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn games_wait_for_a_catalogue_for_test(&mut self, systems: &[&str]) {
+        use archivefs_core::dat::workflow_status::SystemWithoutCatalogue;
+        let waits = |system: &&str| SystemWithoutCatalogue {
+            system: (*system).into(),
+            games: 3,
+        };
+        self.status_counts = Some(LastCount {
+            systems_without_catalogue: systems.iter().map(waits).collect(),
+            ..Default::default()
+        });
+    }
+
     pub(super) fn set_enabled(&mut self, enabled: bool, now: Instant) {
         self.enabled = enabled;
         if let Ok(mut kept) = self.plans.lock() {
@@ -1166,12 +1179,6 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     if a.needs_choice > 0 {
         parts.push(format!("{} need your choice", count(a.needs_choice)));
     }
-    if a.file_moved > 0 {
-        parts.push(format!(
-            "{} old locations, file moved (not counted as unchecked; Clean Up Library can tidy these)",
-            count(a.file_moved)
-        ));
-    }
     if a.needs_checking_again > 0 {
         parts.push(format!(
             "{} need checking again",
@@ -1208,9 +1215,17 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     } else {
         String::new()
     };
+    let moved = if a.file_moved > 0 {
+        format!(
+            " {} old locations, file moved, are not counted either; Clean Up Library can tidy these.",
+            count(a.file_moved)
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "Your collection: {} current games: {}.{history}",
-        count(a.current_games),
+        "Your collection: {} current games: {}.{history}{moved}",
+        count(a.current_games.saturating_sub(a.file_moved)),
         parts.join(", ")
     )
 }
@@ -1487,7 +1502,8 @@ impl super::App {
         let frame = Frame {
             ready: self.loaded && self.preferences_restored,
             loading: self.load_job.is_some(),
-            others_busy: self.other_library_work(),
+            // It would save by itself, and a repair could no longer be undone.
+            others_busy: self.other_library_work() || self.library_repair.holds_automatic_changes(),
             gaming: self.auto_identify.gaming.is_some(),
         };
         self.sync_activity();

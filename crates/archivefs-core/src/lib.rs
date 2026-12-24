@@ -242,32 +242,33 @@ pub use database::{
     DatabaseHealthReport, DatabaseOpenOutcome, DatabaseRestorePlan, DatabaseRestoreReceipt,
     DatabaseRestoreResult, DatabaseRestoreState, DatabaseSidecarFinding, DatabaseSidecarKind,
     DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord, DiscoveryDetailsPage,
-    DiscoveryRunId, DiscoveryRunStatus, GameScanDisposition, InterruptedWrite,
-    JournalRecoveryReceipt, JournalRecoveryState, JournalRecoveryUndo, LibraryAbsence,
-    LibraryDatState, MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS, ManualPlatformChoice,
-    MissingArchiveRemovalResult, PersistedArchive, PersistedSetAuditDependency,
-    PersistedSetAuditResult, PlatformAlias, PlatformAssignmentChange, PlatformCorrectionCandidate,
-    PlatformCorrectionGroup, PlatformCorrectionPreview, PlatformCorrectionReceiptSummary,
-    PlatformCorrectionRecordSummary, PlatformCorrectionRefusal, PlatformCorrectionReview,
-    PlatformCorrections, PlatformCorrectionsApplied, PlatformCorrectionsUndone,
-    PlatformIdentityApplyOutcome, PlatformIdentityConflictDetail,
-    PlatformIdentityEnrichmentSummary, PlatformProvenanceClass, PlatformProvenanceDetails,
-    PlatformRefusalCounts, PlatformReviewItem, PreservedFile, ROMM_PLATFORM_SOURCE,
-    RecentScanAdditions, RegisteredSourceFolder, RommPlatformSuggestion,
-    SOURCE_PLATFORM_ASSIGNMENT_SOURCE, SavedDatEvidenceRow, SavedDatEvidenceStatus,
-    ScanPersistSummary, ScanRunCounts, ScummVmScanReport, SourceFolderRecord, SourceRole,
-    SourceScanStatus, TopologyPersistOutcome, UNDO_REFUSED_CHANGED_SINCE_REPAIR,
-    UpgradeBackupInspection, UpgradeBackupState, VERIFIED_DAT_PLATFORM_SOURCE, VerifiedDatEvidence,
-    VerifiedDatName, VerifiedSystem, WeakStorageMatch, WeakStorageOutcome, WhenSomeChanged,
-    apply_journal_recovery, changed_since_journal_recovery, check_database_health,
-    default_database_path, diagnose_database, format_unix_timestamp_utc,
+    DiscoveryRunId, DiscoveryRunStatus, FOLDER_NAME_AUTO_SOURCE, GameScanDisposition,
+    InterruptedWrite, JournalRecoveryCheck, JournalRecoveryReceipt, JournalRecoveryState,
+    JournalRecoveryUndo, LibraryAbsence, LibraryDatState, MANUAL_PLATFORM_SOURCE,
+    MAX_RETAINED_DISCOVERY_RUNS, ManualPlatformChoice, MissingArchiveRemovalResult,
+    PersistedArchive, PersistedSetAuditDependency, PersistedSetAuditResult, PlacedFile,
+    PlatformAlias, PlatformAssignmentChange, PlatformCorrectionCandidate, PlatformCorrectionGroup,
+    PlatformCorrectionPreview, PlatformCorrectionReceiptSummary, PlatformCorrectionRecordSummary,
+    PlatformCorrectionRefusal, PlatformCorrectionReview, PlatformCorrections,
+    PlatformCorrectionsApplied, PlatformCorrectionsUndone, PlatformIdentityApplyOutcome,
+    PlatformIdentityConflictDetail, PlatformIdentityEnrichmentSummary, PlatformProvenanceClass,
+    PlatformProvenanceDetails, PlatformRefusalCounts, PlatformReviewItem, PreservedFile,
+    RECOVERY_NEEDS_ROOM, ROMM_PLATFORM_SOURCE, RecentScanAdditions, RegisteredSourceFolder,
+    RommPlatformSuggestion, SOURCE_PLATFORM_ASSIGNMENT_SOURCE, SavedDatEvidenceRow,
+    SavedDatEvidenceStatus, ScanPersistSummary, ScanRunCounts, ScummVmScanReport,
+    SourceFolderRecord, SourceRole, SourceScanStatus, TopologyPersistOutcome, UNDO_COPY_DAMAGED,
+    UNDO_NEEDS_ROOM, UNDO_REFUSED_CHANGED_SINCE_REPAIR, UpgradeBackupInspection,
+    UpgradeBackupState, VERIFIED_DAT_PLATFORM_SOURCE, VerifiedDatEvidence, VerifiedDatName,
+    VerifiedSystem, WeakStorageMatch, WeakStorageOutcome, WhenSomeChanged, apply_journal_recovery,
+    changed_since_journal_recovery, check_database_health, check_journal_recovery,
+    cut_off_journal_recovery, default_database_path, diagnose_database, format_unix_timestamp_utc,
     inspect_upgrade_backup_evidence, inspect_upgrade_backups, interrupted_write,
-    journal_recoveries, latest_schema_version, library_absence, library_database_open_by,
-    pending_index_only_upgrade, pending_schema_migration_versions,
-    persisted_archive_has_unknown_platform, platform_source_vouches_for_disc_identity,
-    platform_source_words, prepare_database_restore, prepare_journal_recovery,
-    read_journal_recovery_receipt, restore_database, rollback_database_restore, scan_and_persist,
-    undo_journal_recovery, upgrade_library_database,
+    is_folder_confirmation, journal_recoveries, latest_schema_version, library_absence,
+    library_database_open_by, own_processes_not_inspectable, pending_index_only_upgrade,
+    pending_schema_migration_versions, persisted_archive_has_unknown_platform,
+    platform_source_vouches_for_disc_identity, platform_source_words, prepare_database_restore,
+    prepare_journal_recovery, read_journal_recovery_receipt, restore_database,
+    rollback_database_restore, scan_and_persist, undo_journal_recovery, upgrade_library_database,
 };
 pub use database::{
     ArchiveReport, BackupRow, KEEP_LATEST_UPGRADE_BACKUPS, archive_folder_for,
@@ -282,10 +283,10 @@ pub use database::{
     PreservationFreshness, validate_collection_name,
 };
 pub use database::{
-    FileIdentity, InterruptedRestoreAssessment, InterruptedRestoreOutcome,
-    assess_interrupted_restore, database_restore_receipt_path, finalise_interrupted_restore,
-    interrupted_restore_receipts, preview_interrupted_restore, read_database_restore_receipt,
-    review_database_rollback,
+    FileIdentity, InterruptedRestoreAssessment, InterruptedRestoreOutcome, LibraryFile,
+    LibraryFilesystem, LibraryReplacement, assess_interrupted_restore,
+    database_restore_receipt_path, finalise_interrupted_restore, interrupted_restore_receipts,
+    preview_interrupted_restore, read_database_restore_receipt, review_database_rollback,
 };
 pub use database::{
     INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
@@ -863,6 +864,7 @@ pub mod es_de_gamelist_relink;
 /// Renames ES-DE's downloaded artwork to follow games EmuWiz moved.
 pub mod es_de_media_follow;
 pub mod es_de_media_tags;
+pub mod folder_redetect;
 /// Game package boundaries (single file, CUE/GDI/M3U set, game folder).
 pub mod game_package;
 /// Manual system choices kept outside the database (survive rebuilds).
@@ -3862,12 +3864,31 @@ pub fn review_source_rebind_default(target: &Path) -> Result<catalogue_health::S
 }
 
 /// Commits a rebind the user reviewed and confirmed. Never scans, never marks
-/// anything Missing, and refuses if anything changed since the review.
+/// anything Missing, and refuses if anything the user was shown has changed.
+///
+/// Any write to the library since the review makes it out of date, also
+/// EmuWiz's own work in the background on other games. The folder is then
+/// reviewed once more, and only a review that says exactly the same (folder,
+/// drive, former drive, games known and found) counts as the one confirmed.
 pub fn rebind_source_after_review_at(
     database_path: &Path,
     review: &catalogue_health::SourceRebindReview,
 ) -> Result<()> {
-    Database::open_or_create(database_path)?.confirm_source_rebind(review)
+    let mut database = Database::open_or_create(database_path)?;
+    let refused = match database.confirm_source_rebind(review) {
+        Err(error)
+            if error
+                .to_string()
+                .contains(catalogue_health::REBIND_REVIEW_AGAIN) =>
+        {
+            error
+        }
+        done => return done,
+    };
+    match database.review_source_rebind(review.source_id) {
+        Ok(again) if again.says_the_same_as(review) => database.confirm_source_rebind(&again),
+        _ => Err(refused),
+    }
 }
 
 pub fn rebind_source_after_review_default(

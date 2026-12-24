@@ -470,11 +470,8 @@ struct Facts<'a> {
 }
 
 fn current_platforms(database_path: &Path) -> Result<HashMap<i64, String>, String> {
-    let conn = rusqlite::Connection::open_with_flags(
-        database_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(|e| e.to_string())?;
+    let conn =
+        crate::database::open_read_only_connection(database_path).map_err(|e| e.to_string())?;
     let mut statement = conn
         .prepare("SELECT archive_id, platform FROM platform_assignments WHERE is_current = 1")
         .map_err(|e| e.to_string())?;
@@ -519,11 +516,8 @@ fn families_used(
 }
 
 fn audited_sets(database_path: &Path) -> Result<HashSet<i64>, String> {
-    let conn = rusqlite::Connection::open_with_flags(
-        database_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(|e| e.to_string())?;
+    let conn =
+        crate::database::open_read_only_connection(database_path).map_err(|e| e.to_string())?;
     let mut statement = match conn.prepare("SELECT DISTINCT archive_id FROM dat_set_audit_results")
     {
         Ok(statement) => statement,

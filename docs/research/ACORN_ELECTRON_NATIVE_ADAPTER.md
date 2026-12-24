@@ -63,7 +63,7 @@ cleanup process accounts for them; semantic recovery alone does not delete them.
 
 Audited 2026-10-02. Starting main and origin/main:
 `006f391169b4c23484f26acca56a23234467883d` (authoritative repository
-`/home/davedap/archivefs`). Classification: **PreviewReadinessOnly**.
+`/home/user/archivefs`). Classification: **PreviewReadinessOnly**.
 This candidate validates and binds inputs; it cannot prepare or execute a launch.
 
 ## Authoritative upstream and provenance
@@ -250,15 +250,15 @@ dirty in these 11 worktrees: `archivefs`, `archivefs-fsuae-adapter`,
 `emuwiz-082-batch3-launch-clean`, `emuwiz-082-batch4-dat-dryrun`,
 `emuwiz-arcade-readiness`, `emuwiz-custom-dat-lifecycle`,
 `emuwiz-scummvm-dosbox-readiness`, `emuwiz-snes9x-stella-readiness` and
-`emuwiz-vita3k-readiness` (all under `/home/davedap`). Unrelated support-file
+`emuwiz-vita3k-readiness` (all under `/home/user`). Unrelated support-file
 dirt was also left untouched.
 
 Another writer subsequently added `launch/elkulator.rs`,
 `launch/elkulator/tests.rs` and a `launch/mod.rs` registration in the initial
-`/home/davedap/emuwiz-acorn-electron-native-adapter` worktree. The user explicitly
+`/home/user/emuwiz-acorn-electron-native-adapter` worktree. The user explicitly
 instructed preservation of that work and a separate fresh worktree. This
 candidate is therefore on `feature/acorn-electron-native-adapter-foundation`
-in `/home/davedap/emuwiz-acorn-electron-native-adapter-foundation`.
+in `/home/user/emuwiz-acorn-electron-native-adapter-foundation`.
 A follow-up scan of 431 registered worktrees confirmed those collisions and
 only the three intended additions in this candidate worktree.
 

@@ -13,7 +13,7 @@ Transform the existing Rust/egui GUI from a collection of individually functiona
 - Do not invent functionality from Stitch mockups.
 - Do not rewrite the entire GUI at once.
 - Use isolated worktrees for substantial slices.
-- Read `/home/davedap/archivefs/EMUWIZ_FULL_DUPLICATION_AUDIT.md` before major work.
+- Read `/home/user/archivefs/EMUWIZ_FULL_DUPLICATION_AUDIT.md` before major work.
 - Treat physical builds as mandatory milestone validation when the user calls for one.
 
 ## Phase 0 — GUI archaeology and component inventory

@@ -422,14 +422,14 @@ should be a typed interpretation with source/provenance, or remain absent.
 The bounded filesystem check was read-only and limited to shallow known paths;
 it did not recursively hash or scan large trees.
 
-- `/home/davedap/PlayStation3/PKGs` contains many `.pkg` files and `.rap`
+- `/home/user/PlayStation3/PKGs` contains many `.pkg` files and `.rap`
   companions. A representative `Metal Gear Solid 4 Guns of the Patriots.pkg`
   is approximately 495 MB and begins with a valid PS3 PKG magic/header shape;
   its fixed header includes a Content ID. It was not extracted or migrated.
 - The same PS3 area contains a large `pspemu/ISO` collection whose bracketed
   IDs are PSP/PSN-style names. Those names are useful navigation hints only
   and must not be misclassified as PS3 game identity.
-- `/mnt/usbdrive/games` contains original-Xbox ISO material and extensive MAME
+- `/media/games` contains original-Xbox ISO material and extensive MAME
   content. No nearby `default.xex`, `.xex`, or STFS package was found within
   the bounded sample query, so no Xbox 360 real specimen was opened.
 - No production catalogue, emulator install, or source tree was modified.

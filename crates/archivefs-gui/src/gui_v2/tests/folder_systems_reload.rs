@@ -12,6 +12,7 @@ fn nothing_found() -> confirmed_folders_page::FolderSystems {
         stopped_part_way: None,
         unsystemed: Default::default(),
         choices: Vec::new(),
+        names_undoable: 0,
         effect: None,
     }
 }
@@ -180,4 +181,132 @@ fn a_count_taken_while_the_library_changed_is_not_kept_and_the_page_is_read_agai
     app.folder_systems.job = Some(2);
     app.finish_folder_systems(Ok(counted()));
     assert!(app.folder_systems.effects.contains_key(&key));
+}
+
+#[test]
+fn the_reload_after_a_look_is_quiet_and_waits_for_a_running_load() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    // Nothing to read: nothing happens.
+    assert!(!app.take_folder_names_reload());
+    app.folder_names_reload = true;
+    // A load is running: wait, and keep the request.
+    app.load_job = Some(1);
+    assert!(!app.take_folder_names_reload());
+    assert!(app.folder_names_reload, "the request is kept, not lost");
+    app.load_job = None;
+    // Now it runs, once, and quietly (the list keeps its place).
+    assert!(app.take_folder_names_reload());
+    assert!(app.quiet_reload);
+    assert!(!app.folder_names_reload);
+    assert!(!app.take_folder_names_reload());
+}
+
+#[test]
+fn no_look_starts_after_a_failed_second_part_of_the_read() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut library = Library::new(vec![archive(1, "Look Fixture", None)]);
+    library.checks_failed();
+    app.library = Arc::new(library);
+    app.look_at_folder_names_if_due();
+    assert!(!app.folder_names_running, "no look after a failed read");
+    // The same library, read completely, is looked at.
+    app.library = Arc::new(Library::new(vec![archive(1, "Look Fixture", None)]));
+    app.look_at_folder_names_if_due();
+    assert!(app.folder_names_running);
+}
+
+fn arrive(same_games: bool) -> App {
+    let context = egui::Context::default();
+    let mut first = Library::new(
+        (1..=5)
+            .map(|id| archive(id, &format!("Look Game {id}"), Some("SNES")))
+            .collect(),
+    );
+    first.mark_checks_pending();
+    let mut games: Vec<_> = (1..=5)
+        .map(|id| archive(id, &format!("Look Game {id}"), Some("SNES")))
+        .collect();
+    if !same_games {
+        games.insert(0, archive(100, "Look Game 0", Some("PS3")));
+    }
+    let mut whole = Library::new(games);
+    whole.checks_done();
+    let mut app = fixture(&context);
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    app.first_rows_arrived(id, Arc::new(first));
+    assert!(
+        !app.folder_names_running,
+        "no look on the first rows, which are not verified yet"
+    );
+    app.library_loaded(id, Arc::new(whole));
+    app
+}
+
+#[test]
+fn the_look_starts_once_the_complete_library_replaces_the_first_rows_in_place() {
+    assert!(arrive(true).folder_names_running);
+}
+
+#[test]
+fn the_look_starts_once_after_an_ordinary_reload_of_a_changed_library() {
+    assert!(arrive(false).folder_names_running);
+}
+
+/// "Say which system" on Identify Games opens Detect Systems with that very
+/// folder first, not somewhere among the others.
+#[test]
+fn the_folder_identify_games_asked_about_is_the_first_question() {
+    use archivefs_core::unsystemed_folders::{Kind, Unsystemed, UnsystemedFolder};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let folder = |name: &str| UnsystemedFolder {
+        folder: format!("/home/user/games/{name}").into(),
+        games: 1,
+        guessed: 0,
+        kinds: vec![Kind {
+            extension: Some(".d64".into()),
+            games: 1,
+            paths: Vec::new(),
+            systems: vec!["C64"],
+        }],
+        together: vec!["C64"],
+        suggested: None,
+        reach: None,
+    };
+    let mut found = nothing_found();
+    found.unsystemed = Unsystemed {
+        folders: vec![
+            folder("disks-one"),
+            folder("disks-two"),
+            folder("disks-three"),
+        ],
+        total_games: 3,
+    };
+    app.finish_folder_systems(Ok(found));
+    app.open_folder_question("/home/user/games/disks-three".into());
+    assert!(app.router.current == Route::FolderSystems);
+    // The page is read again when it opens; this read has just ended.
+    app.folder_systems.loaded = true;
+    let strings = text(&frame(&context, &mut app, [1280.0, 1400.0]));
+    let at = |name: &str| {
+        strings
+            .iter()
+            .position(|shown| shown == name)
+            .unwrap_or_else(|| panic!("{name} is not shown: {strings:?}"))
+    };
+    assert!(at("disks-three") < at("disks-one"));
+    assert!(
+        at("disks-one") < at("disks-two"),
+        "the others keep their order"
+    );
+    assert!(!app.folder_systems.show_first, "brought into view once");
+    // Opened in another way, no folder is put first.
+    app.open_folder_systems(None);
+    assert!(app.folder_systems.first.is_none());
 }

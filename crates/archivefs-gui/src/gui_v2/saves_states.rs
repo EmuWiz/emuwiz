@@ -4,6 +4,10 @@
 //! neutral records into a compact, beginner-friendly view. Restore/export
 //! actions use the established PS2 Save Vault embedded in this Blue page.
 
+/// EmuWiz's own picture for the Save Centre: an original handheld under blossom
+/// (scripts/art/hero_save_centre.py OUT.jpg handheld).
+const HERO: &[u8] = include_bytes!("../../assets/hero_save_centre_handheld.jpg");
+
 use super::{
     App,
     imagery::{EmptyArt, empty_state},
@@ -18,6 +22,8 @@ use archivefs_core::persistent_state_inventory::{
 };
 use archivefs_core::sram_provenance::{CheatTrackingFailure, CheatTrackingNotice};
 use eframe::egui;
+
+use super::nav_groups::NavIcon;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Filter {
@@ -526,9 +532,13 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 .count(),
         ]
     });
+    // Nothing listed (not looked yet, or looked and none found): the way to look
+    // is a button with words, not a small icon.
+    let nothing_listed = counts.is_none_or(|counts| counts.iter().sum::<usize>() == 0);
     let mut refresh = false;
     {
         use crate::ui::page_kit;
+        use crate::ui::theme::blue;
         let title = if app.saves_states.vault_open {
             "PS2 Save Vault"
         } else if selected_game.is_some() {
@@ -541,10 +551,57 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         } else if selected_game.is_some() {
             "Progress EmuWiz has tied to this game, with restore points and Undo."
         } else {
-            "Your game saves, memory cards and savestates in one place. Inspection never changes them."
+            "Your game saves, memory cards and save states in one place. Inspection never changes them."
         };
-        crate::ui::page_kit::hero_banner(ui, title, subtitle, None);
-        if !app.saves_states.vault_open {
+        let main_page = !app.saves_states.vault_open && selected_game.is_none();
+        if main_page {
+            // The tall hero: picture, title, subtitle and the counters.
+            super::hero_panel::hero_panel(
+                ui,
+                "save-centre-hero",
+                HERO,
+                super::nav_groups::NavIcon::Card,
+                title,
+                subtitle,
+                |ui| {
+                    if let Some([saves, cards, states]) = counts {
+                        let name = |count: usize, one: &'static str, many: &'static str| {
+                            if count == 1 { one } else { many }
+                        };
+                        for (count, what, accent) in [
+                            (saves, name(saves, "game save", "game saves"), blue::CYAN),
+                            (
+                                states,
+                                name(states, "save state", "save states"),
+                                blue::VIOLET,
+                            ),
+                            (
+                                cards,
+                                name(cards, "memory card", "memory cards"),
+                                blue::MAGENTA,
+                            ),
+                        ] {
+                            super::hero_panel::stat_pill(ui, &count.to_string(), what, accent);
+                        }
+                    } else if loading {
+                        ui.spinner();
+                        ui.label("Looking for your saves…");
+                    }
+                    page_kit::status_chip(
+                        ui,
+                        if loading {
+                            "Inspecting save locations"
+                        } else {
+                            "Read-only inspection"
+                        },
+                        page_kit::Chip::Good,
+                    );
+                },
+            );
+        } else {
+            crate::ui::page_kit::hero_banner_art(ui, title, subtitle, None, None);
+        }
+        if !app.saves_states.vault_open && !main_page {
             let label = if has_inventory {
                 "Refresh save locations"
             } else {
@@ -581,7 +638,8 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             ui.add_space(8.0);
         }
         if !app.saves_states.vault_open {
-            if let Some([saves, cards, states]) = counts {
+            if main_page {
+            } else if let Some([saves, cards, states]) = counts {
                 count_tiles(ui, saves, states, cards);
             } else if loading {
                 ui.horizontal(|ui| {
@@ -591,40 +649,72 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             }
             // What this page does to your files, at the top where it is
             // seen: it only looks until you confirm an action.
-            page_kit::status_chip(
-                ui,
-                if loading {
-                    "Inspecting save locations"
+            if !main_page {
+                page_kit::status_chip(
+                    ui,
+                    if loading {
+                        "Inspecting save locations"
+                    } else {
+                        "Read-only inspection"
+                    },
+                    page_kit::Chip::Good,
+                );
+                ui.add_space(8.0);
+            }
+            if main_page {
+                if nothing_listed {
+                    // Nothing listed: a bright button with words comes first, so
+                    // there is something to press; the row wraps if it must.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                        if icon_button(ui, NavIcon::Refresh, "Find my saves", true).clicked()
+                            && !loading
+                        {
+                            refresh = true;
+                        }
+                        centre_buttons(ui, app, false);
+                    });
                 } else {
-                    "Read-only inspection"
-                },
-                page_kit::Chip::Good,
-            );
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
-                if page_kit::primary_button(ui, "Save Editor").clicked() {
-                    app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
+                    // One line of small icon buttons; refresh is the small one at the right.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                        centre_buttons(ui, app, true);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_only_button(ui, NavIcon::Refresh, "Refresh save locations")
+                                .clicked()
+                                && !loading
+                            {
+                                refresh = true;
+                            }
+                        });
+                    });
                 }
-                if page_kit::secondary_button(ui, "Memory Cards").clicked() {
-                    app.go(Route::Tool(super::routes::ToolPage::MemoryCards));
-                }
-                if page_kit::secondary_button(ui, "Open PS2 Save Vault")
-                    .on_hover_text(SAVE_VAULT_PURPOSE)
-                    .clicked()
-                {
-                    app.saves_states.vault_open = true;
-                }
-                if page_kit::secondary_button(ui, "Save Manager")
-                    .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
-                    .clicked()
-                {
-                    app.go(Route::Tool(super::routes::ToolPage::SaveManager));
-                }
-                if page_kit::secondary_button(ui, "Open Emulator Setup").clicked() {
-                    app.go(Route::Section(Section::Emulators));
-                }
-            });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
+                    if page_kit::primary_button(ui, "Save Editor").clicked() {
+                        app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
+                    }
+                    if page_kit::secondary_button(ui, "Memory Cards").clicked() {
+                        app.go(Route::Tool(super::routes::ToolPage::MemoryCards));
+                    }
+                    if page_kit::secondary_button(ui, "Open PS2 Save Vault")
+                        .on_hover_text(SAVE_VAULT_PURPOSE)
+                        .clicked()
+                    {
+                        app.saves_states.vault_open = true;
+                    }
+                    if page_kit::secondary_button(ui, "Save Manager")
+                        .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
+                        .clicked()
+                    {
+                        app.go(Route::Tool(super::routes::ToolPage::SaveManager));
+                    }
+                    if page_kit::secondary_button(ui, "Open Emulator Setup").clicked() {
+                        app.go(Route::Section(Section::Emulators));
+                    }
+                });
+            }
             if !loading && !has_inventory && app.saves_states.error.is_none() {
                 // Read-only and off the page thread: looking costs nothing.
                 refresh = true;
@@ -653,6 +743,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             ))
         });
         if workflows.show_save_vault(ui, advanced) {
+            super::setup_target::request(ui.ctx(), "PCSX2");
             app.go(Route::Section(Section::Emulators));
         }
         return;
@@ -693,7 +784,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 &mut app.imagery,
                 EmptyArt::Glyph("cartridge"),
                 "No saves checked yet",
-                "EmuWiz is ready to look for game saves, memory cards and savestates in your configured emulator locations. Inspection never changes them.",
+                "EmuWiz is ready to look for game saves, memory cards and save states in your configured emulator locations. Inspection never changes them.",
                 Some("Refresh save locations"),
             )
         {
@@ -776,7 +867,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             (Filter::All, "All"),
             (Filter::GameSaves, "Game saves"),
             (Filter::MemoryCards, "Memory cards"),
-            (Filter::SaveStates, "Savestates"),
+            (Filter::SaveStates, "Save states"),
             (Filter::SystemStorage, "System storage"),
             (Filter::NeedsAttention, "Needs attention"),
         ] {
@@ -846,7 +937,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         } else if split_cheat_tracking(&inventory.warnings).1.is_empty() {
             (
                 "No saves found yet",
-                "EmuWiz looks for game saves, memory cards and savestates in the configured emulator locations. None were found yet; inspection never changes them.",
+                "EmuWiz looks for game saves, memory cards and save states in the configured emulator locations. None were found yet; inspection never changes them.",
             )
         } else {
             (
@@ -1428,6 +1519,80 @@ fn serial_match_note(ui: &mut egui::Ui) {
     );
 }
 
+/// A small button with its icon at the left (the page's one-line action row).
+/// The Save Centre's one row of tool buttons.
+fn centre_buttons(ui: &mut egui::Ui, app: &mut App, save_editor_primary: bool) {
+    if icon_button(ui, NavIcon::Pencil, "Save Editor", save_editor_primary).clicked() {
+        app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
+    }
+    if icon_button(ui, NavIcon::Card, "Memory Cards", false).clicked() {
+        app.go(Route::Tool(super::routes::ToolPage::MemoryCards));
+    }
+    if icon_button(ui, NavIcon::Disk, "PS2 Save Vault", false)
+        .on_hover_text(SAVE_VAULT_PURPOSE)
+        .clicked()
+    {
+        app.saves_states.vault_open = true;
+    }
+    if icon_button(ui, NavIcon::Folder, "Save Manager", false)
+        .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
+        .clicked()
+    {
+        app.go(Route::Tool(super::routes::ToolPage::SaveManager));
+    }
+    if icon_button(ui, NavIcon::Gear, "Emulator Setup", false).clicked() {
+        app.go(Route::Section(Section::Emulators));
+    }
+}
+
+fn icon_button(ui: &mut egui::Ui, icon: NavIcon, label: &str, primary: bool) -> egui::Response {
+    use crate::ui::{page_kit, theme::blue};
+    let fill = if primary {
+        blue::PRIMARY_ACTION
+    } else {
+        blue::RAISED_SURFACE
+    };
+    // The text stays exactly the label (screen readers and tests read it);
+    // the wider side padding leaves room for the painted icon at the left.
+    let response = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding.x = 24.0;
+            ui.add(
+                egui::Button::new(egui::RichText::new(label).size(page_kit::BODY))
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(1.0_f32, blue::BORDER_STRONG))
+                    .corner_radius(10)
+                    .min_size(egui::vec2(0.0, 40.0)),
+            )
+        })
+        .inner;
+    let slot = egui::Rect::from_center_size(
+        egui::pos2(response.rect.left() + 20.0, response.rect.center().y),
+        egui::vec2(16.0, 16.0),
+    );
+    super::nav_groups::paint_icon(ui.painter(), icon, slot, blue::PRIMARY_TEXT);
+    response
+}
+
+/// A small square icon button; the name is its hover text.
+fn icon_only_button(ui: &mut egui::Ui, icon: NavIcon, hover: &str) -> egui::Response {
+    use crate::ui::theme::blue;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+    let fill = if response.hovered() {
+        blue::BORDER_STRONG
+    } else {
+        blue::RAISED_SURFACE
+    };
+    ui.painter().rect_filled(rect, 10, fill);
+    super::nav_groups::paint_icon(
+        ui.painter(),
+        icon,
+        egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0)),
+        blue::PRIMARY_TEXT,
+    );
+    response.on_hover_text(hover)
+}
+
 /// Game-page snapshot status: last result and unreadable snapshot entries.
 /// The three real counts, side by side where they fit.
 fn count_tiles(ui: &mut egui::Ui, saves: usize, states: usize, cards: usize) {
@@ -1961,7 +2126,17 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                     save_cover(ui, row.artwork, game.id, egui::vec2(side * 0.75, side));
                 }
                 None => {
-                    if let Some(platform) = emulator_platform_artwork(record.emulator) {
+                    // A memory card with no game to show is drawn as the card
+                    // it is (where the emulator has one kind only).
+                    if let (SaveKind::MemoryCard, Some(look)) = (
+                        kind,
+                        super::card_picture::CardLook::for_emulator(record.emulator),
+                    ) {
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
+                        super::card_picture::paint(ui.painter(), rect, look);
+                        response.on_hover_text(look.label());
+                    } else if let Some(platform) = emulator_platform_artwork(record.emulator) {
                         row.imagery.platform_icon(ui, platform, side);
                     }
                 }
@@ -2170,7 +2345,7 @@ fn state_type_label(value: PersistentStateType) -> &'static str {
     match value {
         PersistentStateType::NativeSave => "Game save",
         PersistentStateType::MemoryCard => "Memory card",
-        PersistentStateType::SaveState => "Savestate",
+        PersistentStateType::SaveState => "Save state",
         PersistentStateType::NandOrVirtualDisk => "System storage",
         PersistentStateType::ConfigBoundState => "Emulator settings/state",
         PersistentStateType::CloudManaged => "Managed externally",
@@ -3010,7 +3185,7 @@ mod tests {
         );
         assert_eq!(
             state_type_label(PersistentStateType::SaveState),
-            "Savestate"
+            "Save state"
         );
         assert_eq!(
             portability_label(PortabilityClass::SafeToCopy),
@@ -3146,7 +3321,7 @@ mod tests {
         );
         assert_eq!(
             state_type_label(PersistentStateType::SaveState),
-            "Savestate"
+            "Save state"
         );
     }
 

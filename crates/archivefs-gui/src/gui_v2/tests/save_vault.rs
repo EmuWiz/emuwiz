@@ -6,7 +6,7 @@ fn gui_v2_save_vault_is_embedded_and_never_opens_a_classic_window() {
     let mut app = fixture(&context);
     app.saves_states.inventory = Some(saves_inventory(Vec::new()));
     let first = saves_frame(&context, &mut app, [1280.0, 1200.0]);
-    let point = text_bounds(&first, "Open PS2 Save Vault")
+    let point = text_bounds(&first, "PS2 Save Vault")
         .first()
         .expect("native action")
         .center();

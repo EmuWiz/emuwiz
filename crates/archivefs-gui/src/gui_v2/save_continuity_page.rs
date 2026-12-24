@@ -18,6 +18,7 @@
 //! unless it is still running or needs attention.
 
 use super::guidance::GuidanceCategory;
+use super::played_page::{did_not_start, played_at};
 use crate::ui::components::{self as widgets, ActionStyle, StatusTone};
 use archivefs_core::save_continuity::play_history::{
     PlayHistory, held_snapshots, recovery_available, safety_outcome,
@@ -29,15 +30,31 @@ use archivefs_core::save_continuity::status::Advisory;
 use archivefs_core::save_continuity::store::{CaptureReason, SnapshotStore};
 use archivefs_core::save_continuity::workflow::{Timeline, TimelineEntry, timelines};
 use eframe::egui;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 /// How many sessions are shown, newest first.
 const SESSIONS_SHOWN: usize = 50;
+/// How many a game's own plays are counted from: all that are kept.
+const SESSIONS_COUNTED: usize = 1000;
+/// What was read is read again after this, while a page shows it: a game
+/// closed since then is in it.
+const READ_AGAIN: Duration = Duration::from_secs(15);
+
+/// One game's plays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Plays {
+    pub last: i64,
+    pub count: usize,
+}
 
 pub(super) struct Loaded {
     pub sessions: Vec<ShownSession>,
     pub saves: Vec<Timeline>,
+    /// By Library game, where the game may be shown.
+    pub plays: HashMap<i64, Plays>,
 }
 
 /// One recorded session and how much of it may be shown.
@@ -63,6 +80,7 @@ pub(super) struct State {
     root: Option<PathBuf>,
     loading: Option<Receiver<Loaded>>,
     pub(super) loaded: Option<Loaded>,
+    asked: Option<Instant>,
     error: Option<String>,
 }
 
@@ -93,6 +111,7 @@ impl State {
         };
         let (sender, receiver) = mpsc::channel();
         self.loading = Some(receiver);
+        self.asked = Some(Instant::now());
         self.error = None;
         let context = context.clone();
         let spawned = std::thread::Builder::new()
@@ -121,7 +140,12 @@ impl State {
                         Some("Reading the recorded sessions stopped unexpectedly.".to_string());
                 }
             }
-        } else if self.loaded.is_none() && self.error.is_none() {
+        } else if self.error.is_none()
+            && (self.loaded.is_none()
+                || self
+                    .asked
+                    .is_some_and(|asked| asked.elapsed() >= READ_AGAIN))
+        {
             self.reload(context);
         }
     }
@@ -132,14 +156,26 @@ impl State {
 pub(super) fn load(root: &Path) -> Loaded {
     let store = SnapshotStore::open_existing(root).ok();
     let held = held_snapshots(store.as_ref());
-    let sessions = read_recorded_sessions(root, SESSIONS_SHOWN);
+    let sessions = read_recorded_sessions(root, SESSIONS_COUNTED);
     let shown = PlayHistory::at(root)
         .title_visibility()
         .games_shown(&sessions);
+    let mut plays: HashMap<i64, Plays> = HashMap::new();
+    for (record, _) in sessions.iter().zip(&shown).filter(|(_, shown)| **shown) {
+        if let Some(game) = record.game.library_id
+            && !did_not_start(record)
+        {
+            let game = plays.entry(game).or_default();
+            game.last = game.last.max(played_at(record));
+            game.count += 1;
+        }
+    }
     Loaded {
+        plays,
         sessions: sessions
             .into_iter()
             .zip(shown)
+            .take(SESSIONS_SHOWN)
             .map(|(record, game_shown)| ShownSession {
                 game_shown,
                 recovery_available: recovery_available(&record, &held),
@@ -613,6 +649,69 @@ mod tests {
             archivefs_core::save_continuity::play_history::safety_outcome(&plain),
             "Save status unknown"
         );
+    }
+
+    /// A second play of a game is in the answer without a new start of
+    /// EmuWiz, also behind many later launches; a start that gave up at once
+    /// is not a play, a crash later on is.
+    #[test]
+    fn a_games_plays_are_counted_from_all_records_and_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("save-continuity");
+        let journal = SessionJournal::open(&root, "dev").unwrap();
+        let launch = |game: i64| {
+            let game = SessionGame {
+                title: format!("Game {game}"),
+                library_id: Some(game),
+                ..Default::default()
+            };
+            let launch = SessionLaunch {
+                emulator: "RetroArch".into(),
+                profile: "native".into(),
+                ..Default::default()
+            };
+            journal.request(game, launch, Vec::new()).unwrap()
+        };
+        let give_up = |id: &str| {
+            journal.mark_started(id, 72, &Nothing).unwrap();
+            journal
+                .mark_ended(id, ExitObservation::Code(1), None, &Nothing)
+                .unwrap()
+        };
+        launch(7);
+        let context = egui::Context::default();
+        let mut state = State::with_root(&root);
+        let read = |state: &mut State| {
+            state.poll(&context);
+            while state.loading.is_some() {
+                std::thread::yield_now();
+                state.poll(&context);
+            }
+        };
+        read(&mut state);
+        let plays = |state: &State, game| {
+            let loaded = state.loaded.as_ref().unwrap();
+            loaded.plays.get(&game).map_or(0, |plays| plays.count)
+        };
+        assert_eq!(plays(&state, 7), 1);
+
+        launch(7);
+        let failed = give_up(&launch(8).session_id);
+        assert!(did_not_start(&failed));
+        let mut later = failed.clone();
+        later.ended_unix = later.started_unix.map(|at| at + 60);
+        assert!(!did_not_start(&later), "a crash is a play, too");
+        for _ in 0..SESSIONS_SHOWN {
+            launch(9);
+        }
+        read(&mut state);
+        assert_eq!(plays(&state, 7), 1, "read again only after a while");
+        state.asked = Instant::now().checked_sub(READ_AGAIN);
+        read(&mut state);
+        assert_eq!(plays(&state, 7), 2);
+        assert_eq!(plays(&state, 8), 0);
+        let loaded = state.loaded.as_ref().unwrap();
+        assert_eq!(loaded.sessions.len(), SESSIONS_SHOWN);
     }
 
     #[test]

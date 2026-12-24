@@ -3,7 +3,7 @@
 Decision: **C. BUILD A SMALL RECONCILED CANDIDATE**.
 
 Main was verified at `ab4fa810505830fc1dbc87de705f23707a11fa90` in
-`/home/davedap/emuwiz-main-release-fix`, branch `main`, local `origin/main`
+`/home/user/emuwiz-main-release-fix`, branch `main`, local `origin/main`
 parity and tracked-clean. Neither authoritative main nor either candidate
 worktree is edited. The new branch is `integration/cue-chd-canonical`.
 

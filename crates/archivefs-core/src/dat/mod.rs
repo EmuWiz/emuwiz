@@ -89,6 +89,7 @@ pub mod model;
 /// evidence. See that module's own doc for the reuse contract.
 pub mod neogeo_set;
 pub mod open_decisions;
+pub mod other_version;
 pub mod pack_detect;
 pub mod parser;
 pub mod parsers;
@@ -100,6 +101,7 @@ mod regression;
 pub mod release_names;
 pub mod rename_apply;
 pub mod rename_plan;
+pub mod rename_policy;
 pub mod rom_organisation;
 pub mod set;
 pub mod sources;

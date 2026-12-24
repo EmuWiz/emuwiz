@@ -320,6 +320,7 @@ mod tests {
             platform: "Saturn".into(),
             binding: None,
             confirmed_at_unix: 0,
+            by_name: false,
         };
         let mut disk = game(1, "dreamcast/d.d64");
         disk.archive_kind = "direct_game_image".into();

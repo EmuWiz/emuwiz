@@ -1,0 +1,438 @@
+//! Looking again at games that have no system, when the platform list's
+//! folder names change.
+//!
+//! A game with no system (or only a guess from its path) is looked at again
+//! from its folder NAME when the platform list's folder names or the games
+//! present have changed since the last look (one small query when neither
+//! did), so a folder added to the list (`dragon-32-slash-64`) or to the
+//! library is recognised without a rescan. It reads no game file and touches nothing the person
+//! chose, identified by content or confirmed: only games with no system, or
+//! with a guess from the path, can change. One Undo puts back everything set
+//! since the last Undo.
+//!
+//! The folder name is a hint for the system, never a verified game.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::confirmed_folders as folders;
+use crate::database::Database;
+
+const FILE_NAME: &str = "folder-name-systems.json";
+
+/// What one look changed, kept so it can be undone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Batch {
+    pub items: Vec<Item>,
+    /// Folders confirmed by themselves because their own name is the system's.
+    #[serde(default)]
+    pub folders: Vec<(PathBuf, String)>,
+    /// Games those folder confirmations set.
+    #[serde(default)]
+    pub folder_games: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Item {
+    pub archive_id: i64,
+    pub platform: String,
+    /// The system and source the game had before, if any.
+    pub before: Option<(String, String)>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Record {
+    /// The folder-name table the last look used.
+    table: String,
+    last: Batch,
+    /// Folders confirmed by themselves once already. Each is done at most
+    /// once, so a folder the person takes back is never confirmed again.
+    #[serde(default)]
+    auto_seen: Vec<PathBuf>,
+    /// The list version and number of games the folder confirmations last ran
+    /// for: when both are as now, opening the app costs one small query.
+    #[serde(default)]
+    confirmed_for: String,
+}
+
+fn record_path(database_path: &Path) -> PathBuf {
+    database_path.with_file_name(FILE_NAME)
+}
+
+/// A fingerprint of every platform's folder names: it changes exactly when
+/// the list a folder is recognised from changes, with nothing to bump by hand.
+pub fn table_version() -> String {
+    // FNV-1a over each platform id and its folder aliases, in list order.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut feed = |text: &str| {
+        for byte in text.bytes().chain(std::iter::once(0)) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    for platform in crate::platform::PLATFORMS {
+        feed(platform.id);
+        for alias in platform.folder_aliases {
+            feed(alias);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+/// The record, or nothing yet. A record that exists but cannot be read is an
+/// error: nothing is done then, never started again from empty.
+fn load(path: &Path) -> crate::Result<Record> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| {
+            crate::ArchiveFsError::Database(format!(
+                "the folder-name record ({}) cannot be read: {error}",
+                path.display()
+            ))
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Record::default()),
+        Err(error) => Err(crate::ArchiveFsError::Database(format!(
+            "the folder-name record ({}) cannot be read: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// The list version with a fingerprint of the present games: a look runs again
+/// when either changed (a new list, or a scan that added, removed, renamed or
+/// moved games, even if their number is the same), and costs one query when
+/// neither did.
+fn fingerprint(database: &Database) -> crate::Result<String> {
+    Ok(format!(
+        "{}:{}",
+        table_version(),
+        database.present_archives_fingerprint()?
+    ))
+}
+
+/// Whether a folder name is one of the Apple IIGS's: until it is a system of
+/// its own, those stay out of the automatic passes.
+fn names_the_iigs(name: &str) -> bool {
+    let text: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    text.contains("iigs") || text.contains("apple2gs")
+}
+
+fn path_names_the_iigs(path: &Path) -> bool {
+    path.components()
+        .any(|part| names_the_iigs(&part.as_os_str().to_string_lossy()))
+}
+
+/// Whether a folder above `folder` is named for another system than
+/// `platform`: the two disagree, so a person is asked.
+fn above_names_another(folder: &Path, platform: &str) -> bool {
+    folder.ancestors().skip(1).any(|above| {
+        above
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .and_then(|name| crate::platform::detect::platform_for_folder_name(&name))
+            .is_some_and(|other| other.id != platform)
+    })
+}
+
+fn save(path: &Path, record: &Record) -> crate::Result<()> {
+    let text = serde_json::to_string(record)
+        .map_err(|error| crate::ArchiveFsError::Database(error.to_string()))?;
+    crate::atomic_write_text(path, &text)
+}
+
+/// What a look found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Looked {
+    /// Games that now have the system their folder names.
+    pub set: usize,
+    /// Of those, how many only had a guess from their path before.
+    pub replaced_guess: usize,
+}
+
+/// The games with no system, or a guess from the path, and the system their
+/// folder name gives. Read-only; reads no game file.
+pub fn from_folder_names(
+    database: &Database,
+    rules: &[folders::Rule],
+) -> crate::Result<Vec<(i64, String)>> {
+    let mut found = Vec::new();
+    for game in database.all_folder_games()? {
+        let open = match &game.current {
+            None => true,
+            Some((_, source)) => source == crate::unsystemed_folders::GUESS_SOURCE,
+        };
+        // A folder the person confirmed is theirs, whatever its name says.
+        if !open || folders::nearest(rules, &game.path).is_some() {
+            continue;
+        }
+        if let Some((platform, _)) =
+            crate::detect_platform_from_folder_alias_with_match(&game.path, &game.source_root)
+        {
+            found.push((game.archive_id, platform.to_string()));
+        }
+    }
+    Ok(found)
+}
+
+/// Looks again, but only when the folder-name table differs from the one the
+/// last look used. `None` means nothing was due.
+pub fn look_again_if_due(
+    database: &mut Database,
+    database_path: &Path,
+    store: &Path,
+) -> crate::Result<Option<Looked>> {
+    let path = record_path(database_path);
+    let mut record = load(&path)?;
+    let version = fingerprint(database)?;
+    if record.table == version {
+        return Ok(None);
+    }
+    let rules = folders::load(store)?.rules;
+    let names = from_folder_names(database, &rules)?;
+    let done = database.set_from_folder_names(&names)?;
+    let looked = Looked {
+        set: done.len(),
+        replaced_guess: done
+            .iter()
+            .filter(|(_, _, before)| before.is_some())
+            .count(),
+    };
+    record.table = version;
+    // The one Undo takes back everything set since the last Undo, so earlier
+    // runs are added to, never replaced.
+    record
+        .last
+        .items
+        .extend(done.into_iter().map(|(archive_id, platform, before)| Item {
+            archive_id,
+            platform,
+            before,
+        }));
+    save(&path, &record)?;
+    Ok(Some(looked))
+}
+
+/// Systems whose discs share a format with another system (Xbox and Xbox 360
+/// both use XDVDFS), where a confirmed folder would vouch for a disc's
+/// identity. A folder name never does that on its own: these always ask.
+const NEVER_BY_NAME: &[&str] = &["Xbox", "Xbox360", "PC"];
+
+/// What confirming the folders whose own name is the system's did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutoConfirmed {
+    pub folders: usize,
+    pub games: usize,
+    /// Folders left out because EmuWiz cannot keep a rule for them (a name it
+    /// cannot store); they stay as questions.
+    pub left_out: Vec<PathBuf>,
+}
+
+/// Whether a rule for `folder` can be kept: its name must be text, because the
+/// rule files store names as text. (A folder that cannot be reached is a
+/// different case: it is looked at again later.)
+fn can_keep_a_rule_for(folder: &Path) -> bool {
+    folder.to_str().is_some()
+}
+
+/// Confirms, once each, the folders whose own name is the system's name
+/// (`.../amiga` for Amiga) and where every game agrees, so they are not asked
+/// about. Confirming never changes a game that stronger evidence or the
+/// person put on another system, nor a file the system does not use, so those
+/// do not make a folder ask. A different system in a subfolder, a folder that
+/// cannot be reached now, and the systems in `NEVER_BY_NAME` still ask. The
+/// one Undo is [`undo`]; a folder taken back is never confirmed again.
+pub fn confirm_named_folders(
+    database: &mut Database,
+    database_path: &Path,
+    store: &Path,
+) -> crate::Result<Option<AutoConfirmed>> {
+    let path = record_path(database_path);
+    let mut record = load(&path)?;
+    let version = fingerprint(database)?;
+    if record.confirmed_for == version {
+        return Ok(None);
+    }
+    let mut wanted: Vec<(PathBuf, String)> = Vec::new();
+    let mut left_out: Vec<PathBuf> = Vec::new();
+    // A folder that was only skipped because its drive is away is looked at
+    // again; the record is not marked done then.
+    let mut away = false;
+    for candidate in folders::preview(database, store)? {
+        let named_by_itself = candidate
+            .folder
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .and_then(|name| crate::platform::detect::platform_for_folder_name(&name))
+            .is_some_and(|platform| platform.id == candidate.platform);
+        let iigs = candidate.platform == "Apple II" && path_names_the_iigs(&candidate.folder);
+        if !named_by_itself
+            || iigs
+            || candidate.games == 0
+            || candidate.mixed > 0
+            || candidate.own_folder > 0
+            || candidate.replaced > 0
+            || NEVER_BY_NAME.contains(&candidate.platform.as_str())
+            || candidate.already_confirmed
+            || record.auto_seen.contains(&candidate.folder)
+            || above_names_another(&candidate.folder, &candidate.platform)
+        {
+            continue;
+        }
+        if !candidate.reachable() {
+            away = true;
+            continue;
+        }
+        if !can_keep_a_rule_for(&candidate.folder) {
+            left_out.push(candidate.folder);
+            continue;
+        }
+        wanted.push((candidate.folder, candidate.platform));
+    }
+    if !away {
+        record.confirmed_for.clone_from(&version);
+    }
+    // Folders EmuWiz cannot keep a rule for are named, even when they are the
+    // only ones: never forgotten silently.
+    let only_left_out = || {
+        (!left_out.is_empty()).then(|| AutoConfirmed {
+            folders: 0,
+            games: 0,
+            left_out: left_out.clone(),
+        })
+    };
+    if wanted.is_empty() {
+        save(&path, &record)?;
+        return Ok(only_left_out());
+    }
+    // One write for all of them, in batches.
+    let applied = folders::confirm_by_name(database, store, &wanted)?;
+    if applied.cancelled {
+        return Ok(None);
+    }
+    // A folder that was away is not done: it is looked at again later.
+    let done: Vec<(PathBuf, String)> = wanted
+        .into_iter()
+        .filter(|(folder, _)| !applied.inactive.iter().any(|(away, _)| away == folder))
+        .collect();
+    record
+        .auto_seen
+        .extend(done.iter().map(|(folder, _)| folder.clone()));
+    if done.is_empty() {
+        save(&path, &record)?;
+        return Ok(only_left_out());
+    }
+    let result = AutoConfirmed {
+        folders: done.len(),
+        games: applied.confirmed,
+        left_out,
+    };
+    record.last.folders.extend(done);
+    record.last.folder_games += applied.confirmed;
+    save(&path, &record)?;
+    Ok(Some(result))
+}
+
+/// How many games the last look and the last folder confirmations set, which
+/// [`undo`] can still take back.
+pub fn undoable(database: &Database, database_path: &Path) -> usize {
+    let Ok(record) = load(&record_path(database_path)) else {
+        return 0;
+    };
+    changes_now(database, &record).unwrap_or(0)
+}
+
+/// How many distinct games Undo would change now (a game a look set and a
+/// folder confirmation then confirmed is one game, not two).
+fn changes_now(database: &Database, record: &Record) -> crate::Result<usize> {
+    let items: Vec<(i64, String)> = record
+        .last
+        .items
+        .iter()
+        .map(|item| (item.archive_id, item.platform.clone()))
+        .collect();
+    database.count_folder_name_changes(&items)
+}
+
+/// Leaves `folder` as a question for the person: the automatic pass never
+/// confirms it from its name (as for a folder taken back with Undo). For a
+/// test or a person who wants to be asked about one folder.
+pub fn keep_asking_about(database_path: &Path, folder: &Path) -> crate::Result<()> {
+    let path = record_path(database_path);
+    let mut record = load(&path)?;
+    if !record.auto_seen.iter().any(|seen| seen == folder) {
+        record.auto_seen.push(folder.to_path_buf());
+    }
+    save(&path, &record)
+}
+
+/// What an Undo did: how many games went back and how many it could not take
+/// back (still as the look left them). A partly finished Undo is never
+/// reported as complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Undone {
+    pub back: usize,
+    pub left: usize,
+}
+
+/// [`undo_counted`], the number that went back.
+pub fn undo(database: &mut Database, database_path: &Path, store: &Path) -> crate::Result<usize> {
+    undo_counted(database, database_path, store).map(|done| done.back)
+}
+
+/// Takes the last look back, and the folders confirmed by themselves. A game
+/// changed since (chosen, identified or confirmed) is left as it is. Counts
+/// again after the write, so what went back is what was really taken back.
+pub fn undo_counted(
+    database: &mut Database,
+    database_path: &Path,
+    store: &Path,
+) -> crate::Result<Undone> {
+    let path = record_path(database_path);
+    let mut record = load(&path)?;
+    // What the button promised, counted once before anything changes.
+    let changing = changes_now(database, &record)?;
+    let mut restored = 0;
+    // Only folders still confirmed by name for the same system: one the
+    // person has confirmed or taken back since is theirs, and stays.
+    let rules = folders::load(store)?.rules;
+    let names: Vec<PathBuf> = record
+        .last
+        .folders
+        .iter()
+        .filter(|(folder, platform)| {
+            rules
+                .iter()
+                .any(|rule| &rule.folder == folder && rule.by_name && &rule.platform == platform)
+        })
+        .map(|(folder, _)| folder.clone())
+        .collect();
+    if !names.is_empty() {
+        restored += folders::undo(database, store, &names)?;
+    }
+    let items: Vec<crate::database::confirmed_folders::FolderNameChange> = record
+        .last
+        .items
+        .iter()
+        .map(|item| (item.archive_id, item.platform.clone(), item.before.clone()))
+        .collect();
+    restored += database.restore_before_folder_names(&items)?;
+    // Counted again with the same record: what is still as the look left it.
+    let left = changes_now(database, &record)?;
+    if left == 0 {
+        record.last = Batch::default();
+    }
+    save(&path, &record)?;
+    log::info!("folder-name Undo: {changing} games promised, {restored} writes, {left} left");
+    Ok(Undone {
+        back: changing.saturating_sub(left),
+        left,
+    })
+}
+
+#[cfg(test)]
+#[path = "folder_redetect_tests.rs"]
+mod tests;

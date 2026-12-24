@@ -430,6 +430,18 @@ fn derive_proposal(
         }
     }
 
+    // A 7z or RAR keeps its file name (owner decision 26 Nov 2026). Only a
+    // row that would really change the name is refused: one already named
+    // right stays "correct".
+    if proposed_basename.is_some()
+        && let Some(why) =
+            crate::dat::rename_policy::keeps_its_name_by_name(Path::new(&entry.local_path))
+    {
+        state = ProposalState::Unsupported;
+        proposed_basename = None;
+        blockers.push(why.to_string());
+    }
+
     RenameProposal {
         source_path: entry.local_path.clone().into(),
         current_basename,
@@ -645,6 +657,17 @@ fn derive_outer_archive_proposals(
             }
         }
 
+        // A 7z or RAR keeps its file name (owner decision 26 Nov 2026); the row
+        // stays visible and counted. One already named right stays "correct".
+        if proposed_basename.is_some()
+            && let Some(why) =
+                crate::dat::rename_policy::keeps_its_name_by_name(&archive.archive_path)
+        {
+            state = ProposalState::Unsupported;
+            proposed_basename = None;
+            blockers.push(why.to_string());
+        }
+
         proposals.push(RenameProposal {
             source_path: archive.archive_path.clone(),
             current_basename: current_basename.to_string(),
@@ -784,6 +807,17 @@ fn derive_combined_archive_proposals(
             .collect::<Vec<_>>();
         source_labels.sort();
         source_labels.dedup();
+        // A 7z or RAR keeps its file name (owner decision 26 Nov 2026); the row
+        // stays visible and counted. One already named right stays "correct".
+        if proposed_basename.is_some()
+            && let Some(why) =
+                crate::dat::rename_policy::keeps_its_name_by_name(&archive.archive_path)
+        {
+            state = ProposalState::Unsupported;
+            proposed_basename = None;
+            blockers.push(why.to_string());
+        }
+
         proposals.push(RenameProposal {
             source_path: archive.archive_path.clone(),
             current_basename: current_basename.to_string(),
@@ -2428,7 +2462,7 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_one_set_7z_produces_a_correct_outer_rename_proposal() {
+    fn a_complete_one_set_7z_is_shown_but_never_renamed() {
         let dir = temp();
         let archive = write(dir.path(), "old.7z");
         let mut out = outcome(dir.path(), Vec::new(), Vec::new(), None, false);
@@ -2451,10 +2485,15 @@ mod tests {
         assert_eq!(plan.proposals.len(), 1);
         let proposal = &plan.proposals[0];
         assert!(proposal.is_outer_archive);
-        assert_eq!(proposal.state, ProposalState::Suggested);
-        assert_eq!(
-            proposal.proposed_basename.as_deref(),
-            Some("Golden Axe (Europe).7z")
+        // Owner decision (26 Nov 2026): a 7z keeps its file name.
+        assert_eq!(proposal.state, ProposalState::Unsupported);
+        assert!(!proposal.actionable);
+        assert_eq!(proposal.proposed_basename, None);
+        assert!(
+            proposal
+                .blockers
+                .iter()
+                .any(|b| b.contains("keep the file name"))
         );
     }
 

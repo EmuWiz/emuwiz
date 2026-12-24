@@ -1075,6 +1075,31 @@ impl VerificationPreview {
             }
         }
         totals.saved = saved.inserted + saved.updated;
+        // A check of one game that settled nothing is remembered with its
+        // reason, as the background check does for its games: the game was
+        // checked, and its page has to say so. Only an answer: a read that
+        // failed is not one, and a note of it would keep the background check
+        // away from the game for a day. (A re-check of rows records its own
+        // reasons.)
+        if self.single_game && !self.rows_population {
+            let notes: Vec<_> = totals
+                .unchecked
+                .iter()
+                .filter(|one| super::reaudit::reason_is_definitive(&one.reason))
+                .filter_map(|one| {
+                    let row = self.scope.eligible.get(&one.path)?;
+                    Some((*row, one.path.clone(), one.reason.clone()))
+                })
+                .collect();
+            let answered = super::dim_contents::answer_digest(&self.platform, &self.sha256);
+            if let Err(error) =
+                db.record_dat_recheck_attempts(&self.scope.source_id, Some(&answered), &notes)
+            {
+                totals.save_withheld.get_or_insert(format!(
+                    "That this game was checked could not be saved: {error}"
+                ));
+            }
+        }
         totals.protected_prior = saved.skipped_protected_prior_result;
         // The disc-order rebuild reads and rewrites every release in the
         // library, so a one-game check leaves it to the next platform check.
@@ -1184,6 +1209,27 @@ impl VerificationPreview {
             .map(|a| a.archive_path.to_string_lossy().into_owned())
             .collect();
         let unhashed: BTreeSet<_> = outcome.unhashed.iter().map(|f| f.path.as_str()).collect();
+        // Only a game that would get "no usable evidence" is asked for: any
+        // other verdict came from what was read.
+        let without_verdict: BTreeSet<&Path> = outcome
+            .report
+            .entries
+            .iter()
+            .filter(|e| {
+                matches!(e.verdict, super::audit::AuditVerdict::NoUsableEvidence)
+                    && !unhashed.contains(e.local_path.as_str())
+                    && self.scope.eligible.contains_key(Path::new(&e.local_path))
+            })
+            .map(|e| Path::new(&e.local_path))
+            .collect();
+        let read_failed: BTreeMap<PathBuf, &'static str> = outcome
+            .archives
+            .iter()
+            .filter(|archive| without_verdict.contains(archive.archive_path.as_path()))
+            .filter_map(|archive| {
+                Some((archive.archive_path.clone(), read_failed(archive, cancel)?))
+            })
+            .collect();
         outcome.report.entries.retain(|e| {
             // Companion hashes already fed the whole-disc judgement above.
             // They are evidence for that game, not additional Library games.
@@ -1194,6 +1240,7 @@ impl VerificationPreview {
             // unavailable when either the content representation or any relevant
             // catalogue hashes could not be compared by this engine.
             !unhashed.contains(e.local_path.as_str())
+                && !read_failed.contains_key(Path::new(&e.local_path))
                 && (!matches!(e.verdict, super::audit::AuditVerdict::NotInDat)
                     || (!incomplete_coverage.contains(&e.local_path)
                         && (self
@@ -1264,6 +1311,8 @@ impl VerificationPreview {
                 outcome.unhashed.iter().find(|f| Path::new(&f.path) == path)
             {
                 format!("Could not read content: {}", failure.detail)
+            } else if let Some(why) = read_failed.get(path) {
+                (*why).into()
             } else if let Some(archive) = outcome.archives.iter().find(|a| a.archive_path == *path)
             {
                 if archive.completion != super::archive::ArchivePassCompletion::Complete
@@ -1326,6 +1375,111 @@ impl VerificationPreview {
             totals,
             member_hits,
         })
+    }
+}
+
+// Why an archive was not read. None of them is an answer about the file, so the
+// game is tried again.
+const STORAGE_FAILED: &str = "Could not read content: its drive or folder stopped answering";
+const NOT_ALLOWED: &str = "Could not read content: EmuWiz is not allowed to read this file";
+const TOOK_TOO_LONG: &str = "Could not read content: opening it took too long";
+const CHANGED_OR_GONE: &str =
+    "Could not read content: the file changed, or its drive stopped answering, during the read";
+
+/// Why an archive was not read, when that lies in the reading and not in what
+/// is in it. A drive that goes away can still answer for the file's size and
+/// date, and the readers report that as a damaged archive, some of them
+/// without its cause: such a file is then read through once more. One that is
+/// locked, of an unknown kind or too large is never read for this.
+fn read_failed(
+    archive: &super::sources::audit_run::DatArchiveAudit,
+    cancel: &AtomicBool,
+) -> Option<&'static str> {
+    use super::archive::{ArchiveMemberStatus, ArchivePassCompletion, ArchivePassStopReason};
+    use super::archive::{lha::LhaError, rar::RarError};
+    let mut causes = Vec::new();
+    match &archive.completion {
+        ArchivePassCompletion::Incomplete {
+            reason: ArchivePassStopReason::OuterFileChanged,
+        } => return Some(CHANGED_OR_GONE),
+        ArchivePassCompletion::Incomplete {
+            reason:
+                ArchivePassStopReason::SourceError { detail }
+                | ArchivePassStopReason::MemberRefused {
+                    status: ArchiveMemberStatus::Corrupt { detail },
+                    ..
+                },
+        } => causes.push(detail),
+        _ => {}
+    }
+    causes.extend(
+        archive
+            .members
+            .iter()
+            .filter_map(|m| match &m.evidence.status {
+                ArchiveMemberStatus::Corrupt { detail } => Some(detail),
+                _ => None,
+            }),
+    );
+    let too_many = super::archive::limits::too_many_files();
+    causes.retain(|detail| {
+        !["Encrypted", "Unsupported", "RefusedLimits"]
+            .iter()
+            .any(|answer| detail.starts_with(answer))
+            && **detail != too_many
+    });
+    if causes.is_empty() {
+        return None;
+    }
+    let says = |one: &dyn Fn(&str) -> bool| causes.iter().any(|detail| one(detail.as_str()));
+    let timeouts = [RarError::Timeout.to_string(), LhaError::Timeout.to_string()];
+    // As the error of a file in the archive, or of opening the archive.
+    if says(&|detail| {
+        timeouts
+            .iter()
+            .any(|out| detail == out || detail == format!("Open {{ detail: {out:?} }}"))
+    }) {
+        return Some(TOOK_TOO_LONG);
+    }
+    // How an error of the operating system reads, shown and in debug form.
+    if says(&|detail| detail.contains("(os error 13)") || detail.contains("Os { code: 13,")) {
+        return Some(NOT_ALLOWED);
+    }
+    if says(&|detail| detail.contains("(os error ") || detail.contains("Os { code")) {
+        return Some(STORAGE_FAILED);
+    }
+    super::sources::archive_reads::read_through(&archive.archive_path, || {
+        reads_through(&archive.archive_path, cancel)
+    })
+}
+
+/// Reads the whole file: `Ok(None)` when that works, `Ok(Some(why))` when it
+/// does not, `Err` when it was cancelled.
+fn reads_through(path: &Path, cancel: &AtomicBool) -> Result<Option<&'static str>, ()> {
+    use std::io::{ErrorKind, Read};
+    #[cfg(test)]
+    if tests::STORAGE_AWAY.with(std::cell::Cell::get) {
+        return Ok(Some(STORAGE_FAILED));
+    }
+    let why = |error: std::io::Error| match error.kind() {
+        ErrorKind::PermissionDenied => Ok(Some(NOT_ALLOWED)),
+        _ => Ok(Some(STORAGE_FAILED)),
+    };
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => return why(error),
+    };
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(());
+        }
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(None),
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return why(error),
+        }
     }
 }
 

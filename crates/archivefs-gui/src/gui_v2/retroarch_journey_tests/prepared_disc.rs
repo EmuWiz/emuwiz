@@ -56,6 +56,14 @@ fn profile_in(root: &Path, folder: &str) -> VerifiedGameFixture {
         "prepared-disc-journey",
     )
     .unwrap();
+    // This journey is about a system known only from the folder, which asks
+    // the person. EmuWiz now settles a folder named for its system by itself
+    // (Detect Systems); the folder is left to the person here, as after an Undo.
+    archivefs_core::folder_redetect::keep_asking_about(
+        &fixture.database_path,
+        &collection.join(folder),
+    )
+    .unwrap();
     let row = archivefs_core::Database::open_read_only(&fixture.database_path)
         .unwrap()
         .load_archives()

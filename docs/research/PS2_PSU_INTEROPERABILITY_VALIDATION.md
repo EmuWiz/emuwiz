@@ -50,7 +50,7 @@ and the [PCSX2 memory-card filesystem reference](https://github.com/PCSX2/pcsx2/
 ## 4. Validation Environment
 
 - Host: `saltbox26`
-- Worktree: `/home/davedap/emuwiz-main-release-fix`
+- Worktree: `/home/user/emuwiz-main-release-fix`
 - Starting HEAD: `7921a0e0c48b98a4282af30403ca63843174a03e`
 - Temporary artifacts: `/tmp/emuwiz-psu-validation/`
 - Independent tool: `pypsu 0.1.2` in `/tmp/emuwiz-psu-validation-venv`
