@@ -8259,9 +8259,10 @@ fn failed_initial_load_shows_no_spinner_and_no_authoritative_zero_games() {
         .filter(|figure| figure.label != "Emulators")
         .map(|figure| figure.value)
         .collect();
-    assert_eq!(values, ["–"; 4], "a dash: neither loading nor 0");
+    assert_eq!(values, ["Not read"; 4], "neither loading nor 0");
     // A new try is loading again.
     app.load_job = Some(1);
+    assert!(app.home_figures().iter().all(|f| f.value != "Not read"));
     let strings = home(&mut app);
     assert!(has(&strings, "Loading your game list"));
     assert!(has(&strings, "Loading your games"));

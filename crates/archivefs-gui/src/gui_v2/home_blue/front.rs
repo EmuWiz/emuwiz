@@ -459,9 +459,9 @@ impl App {
             move |value: Option<usize>| value.map_or_else(|| unknown.to_owned(), grouped)
         };
         let looked_up = said("…");
-        // A dash, not dots and never 0, once the library could not be read.
+        // What comes from the library, once that could not be read.
         let known = said(if self.library_read_failed() {
-            "–"
+            NOT_READ
         } else {
             "…"
         });
