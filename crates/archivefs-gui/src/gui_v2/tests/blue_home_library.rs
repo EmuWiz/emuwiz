@@ -1268,6 +1268,49 @@ fn mr_wizzy_does_not_claim_an_empty_library_while_it_is_still_loading() {
     assert!(line.action.is_none());
 }
 
+/// The app's own path: storage findings arrive after the start through
+/// `set_storage`. A drive that is really away gets the note on Home. A folder
+/// that is merely gone (the drive is there, the folder is not) is a different
+/// fault ("Game folder not found") and gets no "waiting for a drive" note,
+/// though the toolbar still counts it among the games it cannot reach.
+#[test]
+fn storage_findings_after_the_start_give_the_drive_note_only_for_a_drive_that_is_away() {
+    use archivefs_core::catalogue_health::{FolderFinding, FolderState};
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, games());
+    app.environment = None;
+    app.problem_summary = None;
+    let folder = std::path::Path::new(&app.library.games[0].archive.absolute_path)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let total_note = |app: &App| {
+        app.home_figures()
+            .into_iter()
+            .find(|figure| figure.label == "Total Games")
+            .unwrap()
+            .note
+    };
+    assert_eq!(total_note(&app), None);
+    Arc::make_mut(&mut app.library).set_storage(&[FolderFinding {
+        folder: folder.clone(),
+        state: FolderState::FolderGone,
+    }]);
+    assert!(
+        app.library.unavailable.values().sum::<usize>() > 0,
+        "the toolbar counts a gone folder as unreachable"
+    );
+    assert_eq!(total_note(&app), None, "a gone folder is not a drive away");
+    Arc::make_mut(&mut app.library).set_storage(&[FolderFinding {
+        folder,
+        state: FolderState::Away,
+    }]);
+    assert!(
+        total_note(&app).is_some_and(|text| text.contains("waiting for a drive")),
+        "a drive that is away is said on Home, as the toolbar says it"
+    );
+}
+
 /// Games on a drive that is not connected: the tiles say so instead of a bare
 /// 0 or an unexplained total; nothing away is as before; while storage is
 /// still being looked at nothing is claimed.
