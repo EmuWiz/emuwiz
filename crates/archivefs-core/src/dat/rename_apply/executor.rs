@@ -1049,8 +1049,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// While entered, asked before each entry that is not part of a disc set
-/// starts (and before one joins a window): `Some(reason)` skips it, with
+/// While entered, asked before each entry starts (and before one joins a
+/// window; for a disc set the answer has to be the same for all its files): `Some(reason)` skips it, with
 /// the reason, and the run carries on. Bulk Rename uses it for games that
 /// RetroArch loads during a long run (O8).
 pub struct HoldBack(());
@@ -1069,9 +1069,6 @@ impl Drop for HoldBack {
 }
 
 fn held_back(entry: &TransactionEntry) -> Option<String> {
-    if crate::database::organisation_paths::disc_set_of(entry).is_some() {
-        return None;
-    }
     HOLD_BACK.with(|slot| slot.borrow_mut().as_mut().and_then(|gate| gate(entry)))
 }
 

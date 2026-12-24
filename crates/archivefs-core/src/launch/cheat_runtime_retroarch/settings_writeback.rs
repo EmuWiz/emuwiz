@@ -275,7 +275,22 @@ const ATTEMPTS: usize = 3;
 /// change the same file, so each whole pass (read, decide, write) runs under
 /// it. Released when dropped or when the process ends.
 pub(crate) struct SettingsLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        unlock(&self.file);
+    }
+}
+
+/// Lets a file lock go for every copy of `file`. Closing it is not enough: a
+/// program being started by another thread at that moment holds a copy until
+/// it runs, and the lock would last as long, so the next look would take the
+/// launch or the settings for busy.
+fn unlock(file: &fs::File) {
+    // SAFETY: a valid open descriptor; flock has no other preconditions.
+    unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(file), libc::LOCK_UN) };
 }
 
 /// Takes the lock for `real` (the player's settings file); the lock files
@@ -306,7 +321,7 @@ pub(crate) fn lock_settings_file(data_dir: &Path, real: &Path) -> Result<Setting
             )
         } == 0;
         if held {
-            return Ok(SettingsLock { _file: file });
+            return Ok(SettingsLock { file });
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }

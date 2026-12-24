@@ -9,6 +9,7 @@
 //! `docs/GUI_V2_LAUNCH_DIAGNOSIS.md`.
 
 use super::ReadinessAction;
+use archivefs_core::emulator_install_choice as choice;
 use archivefs_core::launch::{
     FirmwareReadiness, LaunchBlocker, LaunchBlockerKind, LaunchCandidate, LaunchReadiness,
     LaunchTarget,
@@ -451,21 +452,21 @@ const WHDLOAD_PROGRAM_MISSING: Wording = Wording {
 
 const CHOSEN_COPY_GONE: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
-    title: "The emulator copy you chose can't be found",
-    why: "EmuWiz will not start a different copy by itself, because it may keep other saves and settings. Your game file was found and is unchanged.",
+    title: choice::CHOSEN_COPY_GONE_TITLE,
+    why: choice::CHOSEN_COPY_WHY,
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
 const CHOSEN_COPY_NOT_READY: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
-    title: "The emulator copy you chose isn't ready to play yet",
-    why: "EmuWiz will not start a different copy by itself, because it may keep other saves and settings. Your game file was found and is unchanged.",
+    title: choice::CHOSEN_COPY_NOT_READY_TITLE,
+    why: choice::CHOSEN_COPY_WHY,
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
 const CHOSEN_COPY_AWAY: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
-    title: "The drive or folder with the emulator copy you chose isn't available",
+    title: choice::CHOSEN_COPY_AWAY_TITLE,
     why: "Your choice is kept for when it is back. EmuWiz will not start a different copy by itself, because it may keep other saves and settings. Your game file was found and is unchanged.",
     fix: Some(ReadinessAction::SetUpEmulator),
 };
@@ -486,29 +487,42 @@ impl Finding {
 
     /// The fixes offered for this finding, in order, with their button
     /// labels. A chosen copy that can't be found, or whose drive isn't
-    /// available, offers "Choose another" (Emulator Setup) and "Look again"
-    /// (check again: the drive may only need connecting).
+    /// available, offers "Fix <emulator>" (Emulator Setup, at its card) and
+    /// "Look again" (the drive may only need connecting). What is put right
+    /// in the emulator itself ("…, then check again") offers "Check again".
     #[must_use]
     pub(crate) fn fixes(&self) -> Vec<(ReadinessAction, String)> {
         let Some(fix) = self.fix else {
             return Vec::new();
         };
+        let reason = self.missing.as_deref().unwrap_or_default();
+        if reason.ends_with("then check again")
+            && [AMIBERRY_OWN_REASON.title, CHOSEN_COPY_NOT_READY.title].contains(&self.title)
+        {
+            let check = ReadinessAction::RecheckReadiness;
+            return vec![(check, super::action_label(check).to_owned())];
+        }
         if !self.is_chosen_copy_refusal() {
             return vec![(fix, super::action_label(fix).to_owned())];
         }
         // A chosen Flatpak that can't be started yet: one button, to the
         // one other installed copy, saved only when it is pressed.
-        let choose_another = (ReadinessAction::SetUpEmulator, "Choose another".to_owned());
+        let set_up = ReadinessAction::SetUpEmulator;
+        let label = crate::emulator_setup::chosen_copy::refused_name(reason).map_or_else(
+            || super::action_label(set_up).to_owned(),
+            |name| format!("Fix {name}"),
+        );
+        let fix_it = (set_up, label);
         if self.title == CHOSEN_FLATPAK_NOT_STARTABLE.title {
             return match self.use_other_copy() {
                 Some((action, label)) => vec![(action, label)],
-                None => vec![choose_another],
+                None => vec![fix_it],
             };
         }
         // A chosen copy that has gone, with one other copy installed (an
         // AppImage an update renamed, say): the same button first.
         let mut fixes: Vec<(ReadinessAction, String)> = self.use_other_copy().into_iter().collect();
-        fixes.push(choose_another);
+        fixes.push(fix_it);
         if self.title != CHOSEN_COPY_NOT_READY.title {
             fixes.push((ReadinessAction::RecheckReadiness, "Look again".to_owned()));
         }

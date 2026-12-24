@@ -10,21 +10,40 @@ pub(super) fn catalogues(
     >,
     String,
 > {
+    with_inputs(path, |inputs| {
+        Ok(archivefs_core::dat::configured_catalogues::configured_catalogues(inputs))
+    })
+}
+
+/// The one count of the collection, as Activity and Identify Games show it.
+pub(super) fn counts(
+    path: &std::path::Path,
+) -> Result<archivefs_core::dat::collection_counts::CollectionCounts, String> {
+    with_inputs(path, |inputs| {
+        archivefs_core::dat::collection_counts::collection_counts(path, inputs)
+    })
+}
+
+fn with_inputs<T>(
+    path: &std::path::Path,
+    work: impl FnOnce(
+        archivefs_core::dat::catalogue_selection::CatalogueInventoryInputs<'_>,
+    ) -> Result<T, String>,
+) -> Result<T, String> {
     let config = archivefs_core::dat::sources::load_dat_sources_config_from(
         path.with_file_name("dat_sources.toml"),
     )
     .map_err(|error| error.to_string())?;
     let (local, problems) = archivefs_core::dat::sources::DatSourceRegistry::from_config(&config);
     assert!(problems.is_empty(), "{problems:?}");
-    let sources = archivefs_core::dat::configured_catalogues::configured_catalogues(
+    work(
         archivefs_core::dat::catalogue_selection::CatalogueInventoryInputs {
             local_registry: &local,
             managed_sources: &Default::default(),
             managed_root: &path.with_file_name("managed-dats"),
             limits: Default::default(),
         },
-    );
-    Ok(sources)
+    )
 }
 
 pub(super) fn load_library(path: &std::path::Path) -> Result<super::library::Library, String> {
