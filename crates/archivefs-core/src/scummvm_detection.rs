@@ -1962,14 +1962,18 @@ mod tests {
         // The fake really would rewrite the user's file if it were handed it.
         let control = dir.path().join("control.ini");
         fs::copy(&user, &control).unwrap();
-        assert!(
-            std::process::Command::new(&exe)
-                .arg(format!("--config={}", control.display()))
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
+        // The stand-in was written a moment ago: start it the way the program
+        // does, retrying "Text file busy" while another start still holds it open.
+        let mut control_start = std::process::Command::new(&exe);
+        control_start
+            .arg(format!("--config={}", control.display()))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let control_output = spawn_tolerating_transient_text_busy(&mut control_start)
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert!(control_output.status.success());
         assert_ne!(fs::read(&control).unwrap(), UNUSUAL_USER_CONFIG.as_bytes());
         fs::remove_file(dir.path().join("calls.log")).unwrap();
 
