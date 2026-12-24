@@ -486,11 +486,15 @@ impl SaveLibrary {
     /// [`Self::skipped`], except that an unset folder that is simply not
     /// there (`chosen` false, and no link leads there) is not worth a word.
     fn may_read(&mut self, guard: &Guard, path: &Path, what: &str, chosen: bool) -> bool {
+        // Local drives can hang too: looked at through the reading check's
+        // gate before anything else asks of it (place() looks at every
+        // folder on the way), and one not answering is named and kept.
+        if !answers(path) {
+            return false;
+        }
         let place = guard.place(path);
         if place.storage == Storage::Local {
-            // Local drives can hang too: looked at through the reading
-            // check's gate, and one not answering is named and kept.
-            return answers(path);
+            return true;
         }
         if (chosen || !place.absent || place.through_link)
             && !self.skipped.iter().any(|known| known.path == path)
@@ -512,13 +516,18 @@ type Refused = std::cell::RefCell<BTreeSet<(PathBuf, Storage, &'static str)>>;
 /// Whether a path may be read, noting in `refused` each one that may not.
 fn allowed_by<'a>(guard: &'a Guard, refused: &'a Refused) -> impl Fn(&Path) -> bool + 'a {
     move |path: &Path| {
+        // Through the check's gate first: place() looks at every folder on
+        // the way, and a local drive can hang too.
+        if !answers(path) {
+            return false;
+        }
         let place = guard.place(path);
         if place.storage != Storage::Local && (!place.absent || place.through_link) {
             refused
                 .borrow_mut()
                 .insert((path.to_path_buf(), place.storage, place.because()));
         }
-        if place.storage != Storage::Local || !answers(path) {
+        if place.storage != Storage::Local {
             return false;
         }
         // A folder card is read with all that is in it.
@@ -597,7 +606,11 @@ fn search(roots: &SearchRoots, library: &mut SaveLibrary) -> Search {
             library.save_folders.push(profile.root.clone());
             continue;
         }
-        if !fs::metadata(&profile.root).is_ok_and(|meta| meta.is_dir()) {
+        let root = profile.root.clone();
+        let is_folder = crate::bounded_paths::look(&profile.root, move || {
+            fs::metadata(root).is_ok_and(|meta| meta.is_dir())
+        });
+        if is_folder != crate::bounded_paths::Looked::Answered(true) {
             continue;
         }
         match profile_folders(profile, &mut *library, guard) {

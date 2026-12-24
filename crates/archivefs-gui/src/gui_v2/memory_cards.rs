@@ -55,6 +55,9 @@ enum Outcome {
         tools: Vec<ExternalTool>,
         backups: Vec<CardBackup>,
         gists: HashMap<PathBuf, Gist>,
+        /// Folders whose drive did not answer or is disconnected: the cards
+        /// listed there before are kept, marked, and not opened.
+        unreachable: Vec<PathBuf>,
     },
     Card(PathBuf, Result<CardReport, String>, Vec<VmuIcon>),
     Backup(Result<CardBackup, String>, Vec<CardBackup>),
@@ -135,6 +138,9 @@ pub(super) struct State {
     job: Option<Receiver<Outcome>>,
     busy: Option<&'static str>,
     cards: Vec<FoundCard>,
+    /// Cards kept from the last search because their drive did not answer
+    /// or is disconnected this time: listed, never opened or changed.
+    not_checked: std::collections::HashSet<PathBuf>,
     unavailable: Vec<String>,
     /// Show the cards as a plain list instead of picture tiles.
     list_view: bool,
@@ -220,9 +226,22 @@ impl State {
                 tools,
                 backups,
                 gists,
+                unreachable,
             } => {
                 self.gists = gists;
+                let before = std::mem::take(&mut self.cards);
                 self.cards = search.cards;
+                self.not_checked.clear();
+                for card in before {
+                    if unreachable
+                        .iter()
+                        .any(|folder| card.path.starts_with(folder))
+                        && !self.cards.iter().any(|now| now.path == card.path)
+                    {
+                        self.not_checked.insert(card.path.clone());
+                        self.cards.push(card);
+                    }
+                }
                 self.unavailable = search.unavailable;
                 self.seen = search.seen;
                 self.tools = tools;
@@ -302,7 +321,10 @@ impl State {
         let only = self.only_folder.clone();
         let backups = self.folders().map(|folders| folders.backups).ok();
         self.start(ctx, "Looking for memory cards…", move || {
-            let (search, tools) = match only {
+            // Every look through one gate (owner 2026-12-24): a drive that
+            // does not answer holds up nothing and loses no card.
+            let gate = std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new());
+            let (mut search, tools) = archivefs_core::bounded_paths::with_gate(&gate, || match only {
                 Some(folder) => (
                     CardSearch {
                         cards: discovery::find_cards_in(&folder, None),
@@ -315,7 +337,20 @@ impl State {
                     discovery::find_configured_cards(),
                     external_tools::find_external_tools(),
                 ),
-            };
+            });
+            let mut unreachable = Vec::new();
+            for (folder, why) in gate.not_answering() {
+                search.unavailable.push(format!(
+                    "{} ({}). Cards listed there before are kept below, marked; nothing was changed.",
+                    folder.display(),
+                    if why == archivefs_core::bounded_paths::Storage::Disconnected {
+                        "its drive is disconnected"
+                    } else {
+                        "its drive did not answer in time"
+                    }
+                ));
+                unreachable.push(folder);
+            }
             let gists = search
                 .cards
                 .iter()
@@ -326,6 +361,7 @@ impl State {
                 search,
                 tools,
                 gists,
+                unreachable,
                 backups: backups
                     .map(|root| backup::list_backups(&root))
                     .unwrap_or_default(),
@@ -522,7 +558,7 @@ pub(super) fn show(
     let mut open = None;
     let total = state.cards.len() + state.seen.len();
     page_kit::section_title(ui, &format!("Cards found ({total})"));
-    if total == 0 && idle {
+    if total == 0 && idle && state.unavailable.is_empty() {
         ui.label(
             "No memory cards were found in the save folders of PCSX2, DuckStation, \
              RetroArch, RPCS3 or Flycast. Use “Open a card file…” for a card kept \
@@ -725,8 +761,24 @@ pub(super) fn show(
     for line in &state.unavailable {
         ui.colored_label(ui.visuals().warn_fg_color, format!("Not readable: {line}"));
     }
+    if !state.not_checked.is_empty() {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            format!(
+                "{} card(s) are kept from the last search: their drive did not answer or is disconnected, so they were not checked now and cannot be opened or changed until it answers. Refresh tries again.",
+                state.not_checked.len()
+            ),
+        );
+    }
     if let Some(path) = open {
-        state.open(ui.ctx(), path);
+        if state.not_checked.contains(&path) {
+            state.message = Some((
+                false,
+                "This card's drive did not answer or is disconnected, so it was not opened. Nothing was changed; Refresh tries again.".into(),
+            ));
+        } else {
+            state.open(ui.ctx(), path);
+        }
     }
 
     let mut export = None;

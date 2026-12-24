@@ -440,8 +440,26 @@ fn game_object(path: &Path) -> Result<(Object, File), String> {
     object_file(path, open_object_with(path, true)?)
 }
 /// [`current`] for the game file (see [`game_object`]).
+/// Why a recorded game, core, RetroArch or save could not be compared now:
+/// its drive did not answer in time. Never "changed since": nothing is
+/// known to have changed, and a Refresh checks again.
+pub const EVIDENCE_NOT_ANSWERING: &str = "The drive with this game, its core, RetroArch or this save did not answer in time, so this was not checked now. Nothing was changed; Refresh checks again.";
+
+/// `read` (a look at the recorded file `path`) through the reading check's
+/// gate; [`EVIDENCE_NOT_ANSWERING`] when its drive does not answer.
+fn evidence_look<T: Send + 'static>(
+    path: &Path,
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    match crate::bounded_paths::look_while_progressing(path, read) {
+        crate::bounded_paths::Looked::Answered(found) => found,
+        crate::bounded_paths::Looked::NotAnswering => Err(EVIDENCE_NOT_ANSWERING.into()),
+    }
+}
+
 fn current_game(object_expected: &Object) -> Result<(), String> {
-    let (now, _) = game_object(&object_expected.path)?;
+    let path = object_expected.path.clone();
+    let (now, _) = evidence_look(&object_expected.path, move || game_object(&path))?;
     if &now != object_expected {
         return Err(format!(
             "Evidence changed: {}",
@@ -554,10 +572,17 @@ fn object_file_with(path: &Path, mut file: File, links: u64) -> Result<(Object, 
         return Err("Unbounded or hard-linked observation file refused".into());
     }
     let mut bytes = Vec::new();
-    file.by_ref()
-        .take(MAX_FILE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+    // Block by block: a slow but healthy drive is still getting on.
+    let mut block = vec![0u8; 1 << 20];
+    let mut limited = file.by_ref().take(MAX_FILE + 1);
+    loop {
+        crate::bounded_paths::still_going();
+        let read = limited.read(&mut block).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&block[..read]);
+    }
     let after = Stamp::from_metadata(&file.metadata().map_err(|e| e.to_string())?);
     if before != after || bytes.len() as u64 != before.size {
         return Err("File changed while its evidence was read".into());
@@ -689,7 +714,11 @@ pub(super) fn core_identity(library: &Path, launch_stem: &str) -> String {
 pub(super) fn as_now(object_expected: &Object, put_back: &PutBack) -> Result<Object, String> {
     match current(object_expected) {
         Ok(()) => Ok(object_expected.clone()),
-        Err(changed) => match object(&object_expected.path) {
+        Err(changed) if changed == EVIDENCE_NOT_ANSWERING => Err(changed),
+        Err(changed) => match {
+            let path = object_expected.path.clone();
+            evidence_look(&object_expected.path, move || object(&path))
+        } {
             Ok((now, _))
                 if now.sha256 == object_expected.sha256
                     && now.stamp.size == object_expected.stamp.size
@@ -707,11 +736,10 @@ fn current(object_expected: &Object) -> Result<(), String> {
     // Only a Flatpak RetroArch program is ever recorded with more than one
     // name; everything else is held to one, as when it was recorded.
     let links = object_expected.stamp.links.clamp(1, FLATPAK_PROGRAM_LINKS);
-    let (now, _) = object_file_with(
-        &object_expected.path,
-        open_object(&object_expected.path)?,
-        links,
-    )?;
+    let path = object_expected.path.clone();
+    let (now, _) = evidence_look(&object_expected.path, move || {
+        object_file_with(&path, open_object(&path)?, links)
+    })?;
     if &now != object_expected {
         return Err(format!(
             "Evidence changed: {}",

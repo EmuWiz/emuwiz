@@ -560,7 +560,7 @@ pub(super) fn load_history(
         .map(|target| {
             // The same observation the writers make (`observe_card_now`), so
             // "cannot change here" is said exactly when they would refuse.
-            let emulator_use = snapshot_emulator_use_within(
+            let emulator_use = emulator_use_through_gate(
                 target.emulator,
                 &target.location.path,
                 observer,
@@ -627,6 +627,32 @@ pub(super) fn load_history(
     }
 }
 
+/// Whether the save's emulator is using it now: the check opens the save
+/// (its lease), so in EmuWiz it is made through the reading check's gate,
+/// and a drive that does not answer gives `Unknown`, which offers no change.
+/// Tests keep their own observer.
+fn emulator_use_through_gate(
+    emulator: StateEmulator,
+    path: &std::path::Path,
+    observer: &dyn QuiescenceProvider,
+    patience: &LeasePatience,
+) -> EmulatorUseStatus {
+    if cfg!(test) || archivefs_core::bounded_paths::current_gate().is_none() {
+        return snapshot_emulator_use_within(emulator, path, observer, patience);
+    }
+    let asked = path.to_path_buf();
+    archivefs_core::bounded_paths::look(path, move || {
+        snapshot_emulator_use_within(
+            emulator,
+            &asked,
+            &archivefs_core::save_snapshots::history::default_closure_observer(),
+            &LeasePatience::whole_job(),
+        )
+    })
+    .answered()
+    .unwrap_or(EmulatorUseStatus::Unknown)
+}
+
 /// [`archivefs_core::save_storage_guard::unwatchable_given`] through the
 /// gate of the reading check on this thread (directly outside one). Storage
 /// that does not answer gives no answer here; the save is named as not
@@ -672,7 +698,7 @@ pub(super) fn untied_storage(
     saves
         .iter()
         .map(|(emulator, path)| {
-            let emulator_use = snapshot_emulator_use_within(*emulator, path, observer, &patience);
+            let emulator_use = emulator_use_through_gate(*emulator, path, observer, &patience);
             (
                 path.clone(),
                 unwatchable_through_gate(
@@ -694,6 +720,7 @@ pub(super) fn create(
 ) -> Result<String, String> {
     // A backup first looks afresh, with a time limit, at the save's drive.
     archivefs_core::bounded_paths::refuse_unless_answering(&target.location.path)?;
+    archivefs_core::bounded_paths::refuse_unless_answering(root)?;
     let mut location = target.location.clone();
     if location.artifact_type == SaveArtifactType::Other
         && std::fs::symlink_metadata(&location.path).is_ok_and(|metadata| metadata.is_dir())

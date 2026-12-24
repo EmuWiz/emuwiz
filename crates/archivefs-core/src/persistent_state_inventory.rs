@@ -267,6 +267,18 @@ pub fn inventory_persistent_state(roots: &[PersistentStateRoot]) -> PersistentSt
             found
         });
         match found {
+            // A read that met an error may have met a drive whose connection
+            // ended (during the walk too): looked at once more, and then the
+            // folder is noted and kept as it was, never read as emptier.
+            crate::bounded_paths::Looked::Answered(found)
+                if !found.warnings.is_empty()
+                    && crate::bounded_paths::storage_of(&root.path).keeps_last_known() =>
+            {
+                crate::bounded_paths::note_unreachable(
+                    &root.path,
+                    crate::bounded_paths::storage_of(&root.path),
+                );
+            }
             crate::bounded_paths::Looked::Answered(found) => {
                 inventory.records.extend(found.records);
                 inventory.warnings.extend(found.warnings);
@@ -565,6 +577,8 @@ fn hash_file(path: &Path) -> Result<String, String> {
     loop {
         let count =
             std::io::Read::read(&mut file, &mut buffer).map_err(|error| error.to_string())?;
+        // Each block read: a slow but healthy drive is still getting on.
+        crate::bounded_paths::still_going();
         if count == 0 {
             break;
         }

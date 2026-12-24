@@ -316,23 +316,27 @@ fn root_or_unavailable(
             path: Some(root.path),
             reason: PATH_UNAVAILABLE.into(),
         });
-    } else if let why @ (crate::bounded_paths::Storage::NotAnswering
-    | crate::bounded_paths::Storage::Disconnected) =
-        crate::bounded_paths::storage_of(&root.path)
-    {
-        // Looked at through the reading check's gate: storage that is not
-        // there to answer says nothing about the saves in it. Named, and
-        // what was known about it kept; never "not there".
-        crate::bounded_paths::note_unreachable(&root.path, why);
-    } else if Path::new(&root.path).exists() {
-        roots.push(root);
     } else {
-        unavailable.push(UnavailableStateRoot {
-            emulator: root.emulator,
-            profile: Some(profile.into()),
-            path: Some(root.path),
-            reason: PATH_UNAVAILABLE.into(),
-        });
+        // Looked at once, through the reading check's gate (links followed
+        // to the drive they lead to): storage that is not there to answer
+        // says nothing about the saves in it. Named, and what was known
+        // about it kept; never "not there".
+        match crate::bounded_paths::storage_of(&root.path) {
+            why @ (crate::bounded_paths::Storage::NotAnswering
+            | crate::bounded_paths::Storage::Disconnected) => {
+                crate::bounded_paths::note_unreachable(&root.path, why);
+            }
+            crate::bounded_paths::Storage::Present => roots.push(root),
+            crate::bounded_paths::Storage::Missing
+            | crate::bounded_paths::Storage::NoPermission => {
+                unavailable.push(UnavailableStateRoot {
+                    emulator: root.emulator,
+                    profile: Some(profile.into()),
+                    path: Some(root.path),
+                    reason: PATH_UNAVAILABLE.into(),
+                });
+            }
+        }
     }
 }
 

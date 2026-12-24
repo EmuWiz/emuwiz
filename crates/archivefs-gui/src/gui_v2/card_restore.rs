@@ -520,6 +520,7 @@ pub(super) fn undo_restore(
         .parent()
         .ok_or("The restore record has no folder. Nothing was changed.")?;
     records_gate(journal_dir, &card)?;
+    archivefs_core::bounded_paths::refuse_unless_answering(&card)?;
     undo_ps2_psu_restore_guarded(journal, observer, now_unix_seconds)
         .map_err(|error| psu_restore_error_message(&error))
 }
@@ -719,6 +720,7 @@ pub(super) fn run(job: Job) -> Outcome {
         },
         Job::Create { root, location, .. } => Outcome::Created {
             result: archivefs_core::bounded_paths::refuse_unless_answering(&location.path)
+                .and_then(|()| archivefs_core::bounded_paths::refuse_unless_answering(&root))
                 .and_then(|()| create_card_snapshot(&root, &location, &observer)),
             card: location.path,
         },
@@ -761,8 +763,7 @@ pub(super) fn run(job: Job) -> Outcome {
             Outcome::Applied { location, result }
         }
         Job::Undo { restore, location } => Outcome::Undone {
-            result: archivefs_core::bounded_paths::refuse_unless_answering(&location.path)
-                .and_then(|()| undo_restore(&restore.journal_path, &observer, now())),
+            result: undo_restore(&restore.journal_path, &observer, now()),
             restore,
             location,
         },

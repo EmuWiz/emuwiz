@@ -480,7 +480,7 @@ pub(super) fn unreachable_note(warning: &str) -> bool {
 pub(super) fn roots_that_answer(
     roots: Vec<PersistentStateRoot>,
     gate: &archivefs_core::bounded_paths::PathGate,
-    look: impl Fn(std::path::PathBuf) + Clone + Send + 'static,
+    look: impl Fn(std::path::PathBuf) -> archivefs_core::bounded_paths::Storage + Clone + Send + 'static,
 ) -> (Vec<PersistentStateRoot>, Silent) {
     let mut silent = Silent::default();
     let answering = roots
@@ -488,16 +488,18 @@ pub(super) fn roots_that_answer(
         .filter(|root| {
             let path = root.path.clone();
             let look = look.clone();
-            let answered = gate.ask(&root.path, move || look(path)).is_some();
-            if !answered {
-                silent.warnings.push(format!(
-                    "{}: {} {DID_NOT_ANSWER}",
-                    root.emulator.as_str(),
-                    root.path.display()
-                ));
-                silent.folders.push(root.path.clone());
-            }
-            answered
+            let said = match gate.ask(&root.path, move || look(path)) {
+                None => DID_NOT_ANSWER,
+                Some(archivefs_core::bounded_paths::Storage::Disconnected) => DISCONNECTED,
+                Some(_) => return true,
+            };
+            silent.warnings.push(format!(
+                "{}: {} {said}",
+                root.emulator.as_str(),
+                root.path.display()
+            ));
+            silent.folders.push(root.path.clone());
+            false
         })
         .collect();
     (answering, silent)
@@ -612,10 +614,23 @@ pub(super) fn keep_unanswered_saves(
 
 /// The first look at a save folder: its own entry and, for a folder, its
 /// first item. Nothing is opened for reading.
-pub(super) fn first_look(path: std::path::PathBuf) {
-    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
-        let _ = std::fs::read_dir(&path).map(|mut items| items.next());
-    }
+/// What it found: a drive whose connection ended answers with an error,
+/// kept apart from a folder that is not there.
+pub(super) fn first_look(path: std::path::PathBuf) -> archivefs_core::bounded_paths::Storage {
+    use archivefs_core::bounded_paths::Storage;
+    let found = std::fs::metadata(&path).and_then(|meta| {
+        if meta.is_dir() {
+            std::fs::read_dir(&path).map(|mut items| {
+                if let Some(Err(error)) = items.next() {
+                    return Storage::from_error(&error);
+                }
+                Storage::Present
+            })
+        } else {
+            Ok(Storage::Present)
+        }
+    });
+    found.unwrap_or_else(|error| Storage::from_error(&error))
 }
 
 /// Says, above the list, that storage protections left places unread, so a
@@ -4484,6 +4499,7 @@ mod tests {
             if path.starts_with("/net-hang-saves") {
                 std::thread::sleep(std::time::Duration::from_secs(30));
             }
+            archivefs_core::bounded_paths::Storage::Present
         };
         let started = std::time::Instant::now();
         let (answering, silent) = roots_that_answer(roots, &gate, look);
@@ -4536,6 +4552,7 @@ mod tests {
         );
         let (answering, silent) = roots_that_answer(roots, &gate, |_| {
             std::thread::sleep(std::time::Duration::from_secs(30));
+            archivefs_core::bounded_paths::Storage::Present
         });
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
@@ -4761,6 +4778,72 @@ mod tests {
             assert!(folder.join("zelda.srm").exists(), "nothing deleted");
         }
         let _ = release.send(());
+    }
+
+    /// Review B2: a save folder on a drive whose connection ended answers
+    /// with an error: named as disconnected (not "did not answer", not
+    /// missing), left out of the reading, and its saves kept, marked.
+    #[test]
+    fn a_disconnected_save_folder_is_named_and_its_saves_kept() {
+        use archivefs_core::bounded_paths::{PathGate, Storage};
+        use archivefs_core::persistent_state_inventory::{
+            PersistentStateInventory, PersistentStateRoot, StateEmulator,
+        };
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        let table =
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:93 / /net-gone-test rw - fuse.sshfs s:/x rw\n";
+        let gate = PathGate::with(
+            StorageMap::from_mountinfo(table),
+            std::time::Duration::from_millis(300),
+            std::time::Duration::MAX,
+        );
+        let gone = std::path::PathBuf::from("/net-gone-test/saves");
+        let here = std::path::PathBuf::from("/tmp/here-saves");
+        let roots = vec![
+            PersistentStateRoot::configured(StateEmulator::RetroArch, gone.clone(), None),
+            PersistentStateRoot::configured(StateEmulator::RetroArch, here.clone(), None),
+        ];
+        let (answering, silent) = roots_that_answer(roots, &gate, |path| {
+            if path.starts_with("/net-gone-test") {
+                Storage::from_error(&std::io::Error::from_raw_os_error(libc::ENOTCONN))
+            } else {
+                Storage::Present
+            }
+        });
+        assert_eq!(answering.len(), 1);
+        assert_eq!(silent.folders, std::slice::from_ref(&gone));
+        assert!(
+            silent.warnings[0].ends_with(DISCONNECTED),
+            "{:?}",
+            silent.warnings
+        );
+        assert!(unreachable_note(&silent.warnings[0]));
+        let record = |path: &str| {
+            let mut record = record_at(path);
+            record.warnings.clear();
+            record
+        };
+        let before = PersistentStateInventory {
+            records: vec![record("/net-gone-test/saves/zelda.srm")],
+            warnings: vec![],
+            roots_inspected: 1,
+            read_only: true,
+        };
+        let mut fresh = PersistentStateInventory {
+            records: vec![],
+            warnings: silent.warnings.clone(),
+            roots_inspected: 1,
+            read_only: true,
+        };
+        keep_unanswered_saves(
+            &mut fresh,
+            &mut Default::default(),
+            &mut NameMatches::default(),
+            Some((&before, &Default::default(), &NameMatches::default())),
+            &silent.folders,
+        );
+        assert_eq!(fresh.records.len(), 1, "kept");
+        assert!(not_checked_now(&fresh.records[0]), "marked: actions off");
     }
 
     /// R6 (review C): a PS2 Save Vault restore or a Save Editor Apply/Undo

@@ -2194,6 +2194,15 @@ pub(super) fn execute(
                 inventory.warnings.extend(cards_unread);
                 // Folders given up while being read: named and kept like the rest.
                 silent.add_noted(check_gate.not_answering());
+                // A folder reached through a link: its saves were recorded
+                // under where it really is, so they are kept by that too.
+                let real: Vec<_> = silent
+                    .folders
+                    .iter()
+                    .map(|folder| check_gate.real_spelling(folder))
+                    .filter(|real| !silent.folders.contains(real))
+                    .collect();
+                silent.folders.extend(real);
                 inventory.warnings.extend(silent.warnings.iter().cloned());
                 stage("saves read", inventory.records.len());
                 stop_if_superseded!();

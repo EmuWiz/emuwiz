@@ -761,3 +761,56 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 }
+
+#[cfg(test)]
+mod gated_host_filesystem_tests {
+    use super::*;
+    use crate::bounded_paths::{PathGate, with_gate};
+    use crate::repair::duplicate_storage::StorageMap;
+    use std::time::{Duration, Instant};
+
+    /// Review (replaces the removed RetroArch-settings test): inside a
+    /// reading check every look of the host filesystem, which RetroArch's
+    /// settings discovery reads through, goes through the check's gate. On
+    /// a drive set aside as not answering each comes back at once as an I/O
+    /// error, never as "missing"; outside a check the same look is direct.
+    #[test]
+    fn host_filesystem_looks_in_a_check_go_only_through_the_gate() {
+        let table =
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:91 / /net-ra-settings-test rw - nfs4 s:/x rw\n";
+        let gate = || {
+            std::sync::Arc::new(PathGate::with(
+                StorageMap::from_mountinfo(table),
+                Duration::from_millis(100),
+                Duration::MAX,
+            ))
+        };
+        let settings = Path::new("/net-ra-settings-test/.config/retroarch/retroarch.cfg");
+        let folder = Path::new("/net-ra-settings-test/.config/retroarch");
+        // Outside a check: direct (the path is simply not there).
+        assert_eq!(HostReadOnlyFilesystem.probe(settings), FsProbe::Missing);
+        // The drive stops answering.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert_eq!(gate().ask(settings, move || held.recv().is_ok()), None);
+        let started = Instant::now();
+        with_gate(&gate(), || {
+            let fs = HostReadOnlyFilesystem;
+            assert_eq!(fs.probe(settings), FsProbe::IoError);
+            assert!(matches!(
+                fs.read_bounded(settings, 4096),
+                BoundedReadResult::IoError
+            ));
+            assert!(matches!(
+                fs.list_dir_bounded(folder, 64),
+                BoundedListResult::IoError
+            ));
+            assert_eq!(fs.size_no_follow(settings), None);
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        let _ = release.send(());
+    }
+}

@@ -230,9 +230,17 @@ pub(super) fn project_adopted(
                 )
         }) {
             let mut origin = adoption.origin();
-            if valid.is_err() {
-                origin.adopted = None;
-                origin.explanation = "You confirmed this save belongs to this game, but the save, the game, RetroArch, its core or its settings changed since. It is not tracked.".into();
+            match &valid {
+                Err(why) if why == super::EVIDENCE_NOT_ANSWERING => {
+                    origin.adopted = None;
+                    origin.explanation =
+                        format!("You confirmed this save belongs to this game. {why}");
+                }
+                Err(_) => {
+                    origin.adopted = None;
+                    origin.explanation = "You confirmed this save belongs to this game, but the save, the game, RetroArch, its core or its settings changed since. It is not tracked.".into();
+                }
+                Ok(()) => {}
             }
             if origin.adopted.is_some() {
                 // The lapsed record's warning is answered by the confirmation.
@@ -280,7 +288,8 @@ pub(super) fn project_with(
                 Ok(())
             })();
             if let Err(e) = valid {
-                // A withdrawn confirmation's own explanation is kept.
+                // A withdrawn confirmation's own explanation is kept; a drive
+                // that did not answer is said as that (EVIDENCE_NOT_ANSWERING).
                 if origin.explanation != CONFIRMATION_WITHDRAWN {
                     origin.explanation = e;
                 }

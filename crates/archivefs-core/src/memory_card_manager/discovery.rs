@@ -83,6 +83,7 @@ pub fn sniff_format(path: &Path) -> CardFormat {
 /// Fills `buffer`: `Ok(false)` when the file ends first (too short to be that
 /// kind of card), an error for any other failure to read.
 fn fill(file: &mut fs::File, buffer: &mut [u8]) -> std::io::Result<bool> {
+    crate::bounded_paths::still_going();
     match file.read_exact(buffer) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
@@ -200,17 +201,40 @@ fn listed(folder: &Path) -> Vec<(PathBuf, bool)> {
     }
 }
 
+/// The card at `path`, looked at through the check's gate. A card whose
+/// drive did not answer or is disconnected is not "no card": its folder is
+/// noted for the check, which names it and keeps what was known there.
 fn found(path: &Path, emulator: Option<&str>) -> Option<FoundCard> {
+    use crate::bounded_paths::{Looked, Storage, note_unreachable};
     let asked = path.to_path_buf();
     let emulator = emulator.map(str::to_string);
-    crate::bounded_paths::look(path, move || found_directly(&asked, emulator.as_deref()))
-        .answered()
-        .flatten()
+    let unreachable = |why| {
+        note_unreachable(path.parent().unwrap_or(path), why);
+        None
+    };
+    match crate::bounded_paths::look(path, move || found_directly(&asked, emulator.as_deref())) {
+        Looked::NotAnswering => unreachable(Storage::NotAnswering),
+        Looked::Answered(Err(why)) => unreachable(why),
+        Looked::Answered(Ok(card)) => card,
+    }
 }
 
-fn found_directly(path: &Path, emulator: Option<&str>) -> Option<FoundCard> {
-    let format = sniff_format(path);
-    (format != CardFormat::NotACard).then(|| FoundCard {
+/// The card at `path`, or why its drive could not say.
+fn found_directly(
+    path: &Path,
+    emulator: Option<&str>,
+) -> Result<Option<FoundCard>, crate::bounded_paths::Storage> {
+    let format = match sniff_format_checked(path) {
+        Ok(format) => format,
+        Err(error) => {
+            let why = crate::bounded_paths::Storage::from_error(&error);
+            if why.keeps_last_known() {
+                return Err(why);
+            }
+            CardFormat::NotACard
+        }
+    };
+    Ok((format != CardFormat::NotACard).then(|| FoundCard {
         path: path.to_path_buf(),
         emulator: emulator.map(str::to_string),
         format,
@@ -218,7 +242,7 @@ fn found_directly(path: &Path, emulator: Option<&str>) -> Option<FoundCard> {
             .ok()
             .filter(|metadata| metadata.is_file())
             .map_or(0, |metadata| metadata.len()),
-    })
+    }))
 }
 
 /// PS1 cards inside an RPCS3 storage folder (`dev_hdd0`): each PS1 Classic

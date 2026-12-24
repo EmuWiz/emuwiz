@@ -21,6 +21,9 @@ const WAIT: Duration = Duration::from_secs(3);
 const NO_TOTAL: Duration = Duration::MAX;
 /// A look this slow is logged.
 const SLOW: Duration = Duration::from_millis(500);
+/// The first look at a local disk in a gate: a disk that has gone to sleep
+/// takes 5 to 10 s to spin up, and is not called silent for that.
+const SPIN_UP: Duration = Duration::from_secs(15);
 
 /// The first two folders of `path` (a mount or drive name, never a file).
 fn top_folders(path: &Path) -> String {
@@ -48,9 +51,12 @@ struct State {
     /// own thread, never the looks at another mount.
     workers: HashMap<PathBuf, Sender<Look>>,
     spent: HashMap<PathBuf, Duration>,
-    /// By folder: its mount, or none when it is asked directly. The mount
-    /// table is long.
-    folders: HashMap<PathBuf, Option<PathBuf>>,
+    /// By folder: where it really is (links followed on directly asked
+    /// drives only).
+    folders: HashMap<PathBuf, PathBuf>,
+    /// Mounts that answered a look in this gate (a sleeping disk's first
+    /// look gets [`SPIN_UP`]).
+    answered: HashSet<PathBuf>,
 }
 
 thread_local! {
@@ -59,6 +65,9 @@ thread_local! {
     static IN_LOOK: Cell<bool> = const { Cell::new(false) };
     /// The gate of the reading check running on this thread ([`with_gate`]).
     static SCOPED: RefCell<Option<Arc<PathGate>>> = const { RefCell::new(None) };
+    /// Tests of the writers: places under these act as a drive that does
+    /// not answer for [`refuse_unless_answering`] on this thread.
+    static PRETEND_SILENT: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     /// The progress of the long look running on this look thread
     /// ([`still_going`]).
     static PROGRESS: RefCell<Option<Progress>> = const { RefCell::new(None) };
@@ -200,7 +209,8 @@ pub fn note_unreachable(path: &Path, why: Storage) {
 
 /// The entries of `folder` (with whether each is a folder, from the listing
 /// itself), read through this thread's gate as one long look. A folder whose
-/// storage does not answer is noted for the check ([`note_not_answering`]).
+/// storage does not answer, or is disconnected, is noted for the check
+/// ([`note_unreachable`]).
 pub fn list_folder(folder: &Path) -> Looked<std::io::Result<Vec<(PathBuf, bool)>>> {
     let asked = folder.to_path_buf();
     let listed = look_while_progressing(folder, move || {
@@ -215,8 +225,14 @@ pub fn list_folder(folder: &Path) -> Looked<std::io::Result<Vec<(PathBuf, bool)>
                 .collect()
         })
     });
-    if listed == Looked::NotAnswering {
-        note_not_answering(folder);
+    match &listed {
+        Looked::NotAnswering => note_not_answering(folder),
+        // A drive whose connection ended answers with an error: kept apart
+        // from a folder that is not there, and noted the same way.
+        Looked::Answered(Err(error)) if Storage::from_error(error).keeps_last_known() => {
+            note_unreachable(folder, Storage::from_error(error));
+        }
+        Looked::Answered(_) => {}
     }
     listed
 }
@@ -226,15 +242,31 @@ pub fn list_folder(folder: &Path) -> Looked<std::io::Result<Vec<(PathBuf, bool)>
 /// with what to say, when the storage does not answer or is disconnected;
 /// the writer's own checks follow when it answers.
 pub fn refuse_unless_answering(save: &Path) -> Result<(), String> {
+    if PRETEND_SILENT.with(|silent| silent.borrow().iter().any(|place| save.starts_with(place))) {
+        return Err(not_answering_refusal(save));
+    }
     refuse_unless_answering_on(&Arc::new(PathGate::new()), save)
+}
+
+/// For tests of the writers (any crate): from now on, on this thread,
+/// [`refuse_unless_answering`] treats `place` and all under it as a drive
+/// that does not answer. A real drive that hangs cannot be made in a test
+/// container.
+#[doc(hidden)]
+pub fn pretend_not_answering_for_tests(place: &Path) {
+    PRETEND_SILENT.with(|silent| silent.borrow_mut().push(place.to_path_buf()));
+}
+
+fn not_answering_refusal(save: &Path) -> String {
+    format!(
+        "The drive with {} is not answering, so nothing was changed. Try again once it answers.",
+        save.display()
+    )
 }
 
 fn refuse_unless_answering_on(gate: &Arc<PathGate>, save: &Path) -> Result<(), String> {
     match with_gate(gate, || storage_of(save)) {
-        Storage::NotAnswering => Err(format!(
-            "The drive with {} is not answering, so nothing was changed. Try again once it answers.",
-            save.display()
-        )),
+        Storage::NotAnswering => Err(not_answering_refusal(save)),
         Storage::Disconnected => Err(format!(
             "The drive with {} is disconnected, so nothing was changed. Connect it and try again.",
             save.display()
@@ -243,11 +275,12 @@ fn refuse_unless_answering_on(gate: &Arc<PathGate>, save: &Path) -> Result<(), S
     }
 }
 
-/// The storage state of `path` (one look, links not followed), through this
+/// The storage state of `path` (one look, links followed), through this
 /// thread's gate when a check is running.
 pub fn storage_of(path: &Path) -> Storage {
     let asked = path.to_path_buf();
-    match look(path, move || std::fs::symlink_metadata(&asked).map(|_| ())) {
+    // Links followed: the gate picks the drive the path really is on.
+    match look(path, move || std::fs::metadata(&asked).map(|_| ())) {
         Looked::NotAnswering => Storage::NotAnswering,
         Looked::Answered(Ok(())) => Storage::Present,
         Looked::Answered(Err(error)) => Storage::from_error(&error),
@@ -370,7 +403,7 @@ impl PathGate {
         }
         let (mount, worker, wait) = {
             let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
-            let Some(mount) = self.bounded_mount(&mut state, path) else {
+            let Some((mount, local)) = self.bounded_mount(&mut state, path) else {
                 drop(state);
                 // Asked directly; a slow one is named (by its top folders
                 // only, never a file name).
@@ -404,87 +437,191 @@ impl PathGate {
                     worker
                 }
             };
-            (
-                mount,
-                worker,
-                self.wait.min(self.budget.saturating_sub(spent)),
-            )
+            // A local disk that sleeps takes seconds to spin up: its first
+            // look in this gate gets that long, the rest the usual time.
+            let wait = if local && !state.answered.contains(&mount) {
+                self.wait.max(SPIN_UP)
+            } else {
+                self.wait
+            };
+            (mount, worker, wait.min(self.budget.saturating_sub(spent)))
         };
-        // The state is not held while waiting: looks at other mounts go on.
+        // The clock starts when the look begins on the mount's thread, not
+        // while it waits there behind another look.
+        let began: Arc<std::sync::OnceLock<Instant>> = Arc::default();
         let (answer, answers) = channel();
-        let started = Instant::now();
-        if worker
-            .send(Box::new(move || drop(answer.send(look()))))
-            .is_err()
-        {
+        let begins = Arc::clone(&began);
+        let handed = progress.clone();
+        let queued = Instant::now();
+        let sent = worker.send(Box::new(move || {
+            let _ = begins.set(Instant::now());
+            if let Some(progress) = &handed {
+                progress.tick();
+            }
+            // A look that panics answers nothing; the mount's thread goes on
+            // and the mount is not set aside for it.
+            if let Ok(found) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(look)) {
+                let _ = answer.send(found);
+            }
+        }));
+        if sent.is_err() {
             let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
             state.workers.remove(&mount);
             return None;
         }
-        let found = match progress {
-            None => answers.recv_timeout(wait).ok(),
-            Some(progress) => loop {
-                match answers.recv_timeout(Duration::from_millis(50).min(wait)) {
-                    Ok(answer) => break Some(answer),
-                    Err(RecvTimeoutError::Disconnected) => break None,
-                    Err(RecvTimeoutError::Timeout) if progress.quiet_for() >= wait => break None,
-                    Err(RecvTimeoutError::Timeout) => {}
-                }
-            },
+        // The state is not held while waiting: looks at other mounts go on.
+        let mut gave_up = false;
+        let found = loop {
+            match answers.recv_timeout(Duration::from_millis(50).min(wait)) {
+                Ok(found) => break Some(found),
+                // It panicked: no answer, and nothing to set aside.
+                Err(RecvTimeoutError::Disconnected) => break None,
+                Err(RecvTimeoutError::Timeout) => match began.get() {
+                    // Still behind another look: given up only once that one
+                    // has set the mount aside.
+                    None if stuck(|mounts| mounts.contains(&mount)) => break None,
+                    None => {}
+                    Some(start) => {
+                        let quiet = match &progress {
+                            Some(progress) => progress.quiet_for(),
+                            None => start.elapsed(),
+                        };
+                        if quiet >= wait {
+                            gave_up = true;
+                            break None;
+                        }
+                    }
+                },
+            }
         };
+        let took = began.get().map_or(Duration::ZERO, Instant::elapsed);
         let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
         let spent = state.spent.entry(mount.clone()).or_default();
-        *spent = spent.saturating_add(started.elapsed());
-        if found.is_none() || started.elapsed() >= SLOW {
+        *spent = spent.saturating_add(took);
+        if found.is_some() {
+            state.answered.insert(mount.clone());
+        }
+        if gave_up || took >= SLOW {
             log::debug!(
-                "path gate: a look on {} took {} ms{}",
+                "path gate: a look on {} took {} ms ({} ms queued){}",
                 mount.display(),
-                started.elapsed().as_millis(),
-                if found.is_none() {
+                took.as_millis(),
+                queued.elapsed().saturating_sub(took).as_millis(),
+                if gave_up {
                     " and did not answer; mount set aside"
                 } else {
                     ""
                 }
             );
         }
-        if found.is_none() {
+        if gave_up {
             state.spent.insert(mount.clone(), self.budget);
             // Its thread may never come back: the next look at this mount gets
             // another, once this one has returned and cleared its mark.
             state.workers.remove(&mount);
             stuck(|mounts| mounts.insert(mount.clone()));
-            let _ = worker.send(Box::new(move || {
+            let clear = mount.clone();
+            if worker
+                .send(Box::new(move || {
+                    stuck(|mounts| mounts.remove(&clear));
+                }))
+                .is_err()
+            {
                 stuck(|mounts| mounts.remove(&mount));
-            }));
+            }
         }
         found
     }
 
-    /// The mount `path` is on when looks there are bounded: any mount that is
-    /// not a local disk, and local disks too when bounded (except EmuWiz's
-    /// own). A path that is itself a mount is asked for by itself.
-    fn bounded_mount(&self, state: &mut State, path: &Path) -> Option<PathBuf> {
-        let find = || {
-            let mount = self.storage.mount_point_of(path).unwrap_or(Path::new("/"));
-            let bounded = match (&self.bound_local, self.storage.class_of(path)) {
-                (_, class) if class != StorageClass::Local => true,
-                (Some(own), _) => own.as_deref() != Some(mount),
-                (None, _) => false,
+    /// The mount `path` is on when looks there are bounded (any mount that
+    /// is not a local disk, and local disks too when bounded, except
+    /// EmuWiz's own), with whether it is a local disk. Chosen by where the
+    /// path really is: links are followed step by step on the drives asked
+    /// directly, never into a bounded one.
+    fn bounded_mount(&self, state: &mut State, path: &Path) -> Option<(PathBuf, bool)> {
+        let real = self.through_links(state, path);
+        let mount = self.storage.mount_point_of(&real).unwrap_or(Path::new("/"));
+        let local = self.storage.class_of(&real) == StorageClass::Local;
+        let bounded = match &self.bound_local {
+            _ if !local => true,
+            Some(own) => own.as_deref() != Some(mount),
+            None => false,
+        };
+        bounded.then(|| (mount.to_path_buf(), local))
+    }
+
+    /// `path` as it really is spelt, its links followed on the drives asked
+    /// directly only (nothing on a bounded drive is touched): how the saves
+    /// under a folder reached through a link were recorded.
+    pub fn real_spelling(&self, path: &Path) -> PathBuf {
+        let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
+        self.through_links(&mut state, path)
+    }
+
+    /// Whether looks under `path` (spelt as it really is) are bounded.
+    fn bounds(&self, path: &Path) -> bool {
+        let mount = self.storage.mount_point_of(path).unwrap_or(Path::new("/"));
+        match &self.bound_local {
+            _ if self.storage.class_of(path) != StorageClass::Local => true,
+            Some(own) => own.as_deref() != Some(mount),
+            None => false,
+        }
+    }
+
+    /// `path` with its links followed, one step at a time, as long as each
+    /// step is on a drive asked directly (only a link itself is read, never
+    /// what it points at); from the first bounded drive on, the rest is as
+    /// spelt. Folders are remembered for the gate.
+    fn through_links(&self, state: &mut State, path: &Path) -> PathBuf {
+        if !path.is_absolute() || self.points.contains(path) {
+            return path.to_path_buf();
+        }
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+            return path.to_path_buf();
+        };
+        let folder = match state.folders.get(folder) {
+            Some(known) => known.clone(),
+            None => {
+                let real = self.follow(folder, 0);
+                state.folders.insert(folder.to_path_buf(), real.clone());
+                real
+            }
+        };
+        self.follow(&folder.join(name), 0)
+    }
+
+    fn follow(&self, path: &Path, hops: usize) -> PathBuf {
+        let mut at = PathBuf::from("/");
+        let mut names = path.components().skip(1);
+        while let Some(name) = names.next() {
+            let next = match name {
+                std::path::Component::ParentDir => {
+                    at.pop();
+                    continue;
+                }
+                std::path::Component::CurDir => continue,
+                name => at.join(name),
             };
-            bounded.then(|| mount.to_path_buf())
-        };
-        let Some(folder) = path.parent() else {
-            return find();
-        };
-        if self.points.contains(path) {
-            return find();
+            if self.bounds(&next) || hops >= 40 {
+                let mut rest = next;
+                rest.extend(names);
+                return rest;
+            }
+            match std::fs::symlink_metadata(&next) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let Ok(target) = std::fs::read_link(&next) else {
+                        let mut rest = next;
+                        rest.extend(names);
+                        return rest;
+                    };
+                    let mut joined = at.join(target);
+                    joined.extend(names);
+                    return self.follow(&joined, hops + 1);
+                }
+                _ => at = next,
+            }
         }
-        if let Some(known) = state.folders.get(folder) {
-            return known.clone();
-        }
-        let found = find();
-        state.folders.insert(folder.to_path_buf(), found.clone());
-        found
+        at
     }
 }
 
@@ -548,10 +685,14 @@ mod tests {
         assert!((1..=3).contains(&answered), "{answered}");
     }
 
-    fn two_shares(wait_ms: u64) -> PathGate {
-        let table = "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /net-quiet-a rw - nfs4 a:/x rw\n3 1 0:51 / /net-busy-b rw - nfs4 b:/x rw\n";
+    /// Two shares, `/net-<test>-quiet` and `/net-<test>-busy`: each test its
+    /// own, so no test sees another's set-aside mark.
+    fn two_shares(test: &str, wait_ms: u64) -> PathGate {
+        let table = format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /net-{test}-quiet rw - nfs4 a:/x rw\n3 1 0:51 / /net-{test}-busy rw - nfs4 b:/x rw\n"
+        );
         PathGate::with(
-            StorageMap::from_mountinfo(table),
+            StorageMap::from_mountinfo(&table),
             Duration::from_millis(wait_ms),
             NO_TOTAL,
         )
@@ -562,15 +703,17 @@ mod tests {
     /// waiting, so a look at another share answers at once meanwhile.
     #[test]
     fn a_silent_share_does_not_delay_looks_at_another() {
-        let gate = Arc::new(two_shares(400));
+        let gate = Arc::new(two_shares("t2", 400));
         let (release, held) = channel::<()>();
         let quiet = Arc::clone(&gate);
         let waiting = std::thread::spawn(move || {
-            quiet.ask(Path::new("/net-quiet-a/saves"), move || held.recv().is_ok())
+            quiet.ask(Path::new("/net-t2-quiet/saves"), move || {
+                held.recv().is_ok()
+            })
         });
         std::thread::sleep(Duration::from_millis(50));
         let started = Instant::now();
-        assert_eq!(gate.ask(Path::new("/net-busy-b/saves"), || 7), Some(7));
+        assert_eq!(gate.ask(Path::new("/net-t2-busy/saves"), || 7), Some(7));
         assert!(
             started.elapsed() < Duration::from_millis(200),
             "{:?}",
@@ -586,8 +729,8 @@ mod tests {
     /// making progress is waited for; one that stops is given up.
     #[test]
     fn a_long_look_is_given_up_only_when_it_stops_making_progress() {
-        let gate = two_shares(150);
-        let path = Path::new("/net-busy-b/big.srm");
+        let gate = two_shares("t3", 150);
+        let path = Path::new("/net-t3-busy/big.srm");
         let read = gate.ask_while_progressing(path, |progress| {
             for _ in 0..10 {
                 std::thread::sleep(Duration::from_millis(60));
@@ -600,8 +743,8 @@ mod tests {
             Some("all"),
             "600 ms of steady progress is read to the end"
         );
-        let other = two_shares(150);
-        let stalled = other.ask_while_progressing(Path::new("/net-quiet-a/big.srm"), |progress| {
+        let other = two_shares("t3", 150);
+        let stalled = other.ask_while_progressing(Path::new("/net-t3-quiet/big.srm"), |progress| {
             progress.tick();
             std::thread::sleep(Duration::from_secs(2));
         });
@@ -612,10 +755,10 @@ mod tests {
     /// thread it is running on.
     #[test]
     fn a_look_inside_a_look_does_not_wait_on_itself() {
-        let gate = Arc::new(two_shares(300));
+        let gate = Arc::new(two_shares("t4", 300));
         let inner = Arc::clone(&gate);
-        let answer = gate.ask(Path::new("/net-busy-b/a"), move || {
-            inner.ask(Path::new("/net-busy-b/b"), || 5)
+        let answer = gate.ask(Path::new("/net-t4-busy/a"), move || {
+            inner.ask(Path::new("/net-t4-busy/b"), || 5)
         });
         assert_eq!(answer, Some(Some(5)));
     }
@@ -657,26 +800,26 @@ mod tests {
         assert!(current_gate().is_none());
         let here = std::thread::current().id();
         assert_eq!(
-            look(Path::new("/net-busy-b/a"), move || std::thread::current()
+            look(Path::new("/net-t5-busy/a"), move || std::thread::current()
                 .id()),
             Looked::Answered(here),
             "no check running: asked directly"
         );
-        let gate = Arc::new(two_shares(100));
+        let gate = Arc::new(two_shares("t5", 100));
         with_gate(&gate, || {
             assert!(current_gate().is_some());
             assert_ne!(
-                look(Path::new("/net-busy-b/a"), || std::thread::current().id()),
+                look(Path::new("/net-t5-busy/a"), || std::thread::current().id()),
                 Looked::Answered(here)
             );
             assert_eq!(
-                look(Path::new("/net-quiet-a/a"), || std::thread::sleep(
+                look(Path::new("/net-t5-quiet/a"), || std::thread::sleep(
                     Duration::from_secs(1)
                 )),
                 Looked::NotAnswering
             );
             assert_eq!(
-                storage_of(Path::new("/net-quiet-a/a")),
+                storage_of(Path::new("/net-t5-quiet/a")),
                 Storage::NotAnswering
             );
         });
@@ -727,9 +870,9 @@ mod tests {
     /// answer is noted for the check, which names it.
     #[test]
     fn a_long_look_in_a_check_ticks_and_a_silent_place_is_noted() {
-        let gate = Arc::new(two_shares(150));
+        let gate = Arc::new(two_shares("t6", 150));
         with_gate(&gate, || {
-            let walked = look_while_progressing(Path::new("/net-busy-b/saves"), || {
+            let walked = look_while_progressing(Path::new("/net-t6-busy/saves"), || {
                 for _ in 0..8 {
                     std::thread::sleep(Duration::from_millis(60));
                     still_going();
@@ -737,7 +880,7 @@ mod tests {
                 8
             });
             assert_eq!(walked, Looked::Answered(8));
-            let quiet = Path::new("/net-quiet-a/saves");
+            let quiet = Path::new("/net-t6-quiet/saves");
             if look_while_progressing(quiet, || std::thread::sleep(Duration::from_secs(2)))
                 == Looked::NotAnswering
             {
@@ -747,7 +890,7 @@ mod tests {
         });
         assert_eq!(
             gate.not_answering(),
-            [(PathBuf::from("/net-quiet-a/saves"), Storage::NotAnswering)]
+            [(PathBuf::from("/net-t6-quiet/saves"), Storage::NotAnswering)]
         );
     }
 
@@ -779,5 +922,96 @@ mod tests {
             refuse_unless_answering_on(&Arc::new(gate("/net-write-test", 100)), save),
             Ok(())
         );
+    }
+
+    /// Review R2: several threads asking at one mount queue on its thread;
+    /// each look's time starts when it begins, so none is given up for the
+    /// time it waited behind the others.
+    #[test]
+    fn looks_queued_on_one_mount_each_get_their_own_time() {
+        let gate = Arc::new(gate("/net-queue-test", 300));
+        let askers: Vec<_> = (0..4)
+            .map(|n| {
+                let gate = Arc::clone(&gate);
+                std::thread::spawn(move || {
+                    gate.ask(Path::new("/net-queue-test/a"), move || {
+                        std::thread::sleep(Duration::from_millis(150));
+                        n
+                    })
+                })
+            })
+            .collect();
+        let answers: Vec<_> = askers.into_iter().map(|a| a.join().unwrap()).collect();
+        assert!(answers.iter().all(Option::is_some), "{answers:?}");
+    }
+
+    /// Review F1: a look that panics answers nothing, and its mount is not
+    /// set aside: the next look there answers.
+    #[test]
+    fn a_look_that_panics_does_not_set_its_mount_aside() {
+        let gate = gate("/net-panic-test", 300);
+        let file = Path::new("/net-panic-test/a");
+        assert_eq!(
+            gate.ask(file, || -> u8 { panic!("a look that fails") }),
+            None
+        );
+        assert!(!stuck(
+            |mounts| mounts.contains(Path::new("/net-panic-test"))
+        ));
+        assert_eq!(gate.ask(file, || 4), Some(4));
+    }
+
+    /// Review R3: a local disk that is asleep gets time to spin up on its
+    /// first look; after that the usual time.
+    #[test]
+    fn a_sleeping_local_disk_gets_time_to_spin_up_once() {
+        let table =
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 8:33 / /disk-sleepy rw - ext4 /dev/c rw\n";
+        let gate = PathGate::with(
+            StorageMap::from_mountinfo(table),
+            Duration::from_millis(100),
+            NO_TOTAL,
+        )
+        .bounding_local_except(None);
+        let file = Path::new("/disk-sleepy/saves");
+        assert_eq!(
+            gate.ask(file, || std::thread::sleep(Duration::from_millis(400))),
+            Some(()),
+            "first look: spin-up time"
+        );
+        assert_eq!(
+            gate.ask(file, || std::thread::sleep(Duration::from_millis(400))),
+            None,
+            "then the usual time"
+        );
+    }
+
+    /// Review R4: the mount is chosen by where a path really is. A folder on
+    /// a directly asked drive that links to a share is looked at on the
+    /// share's thread, without following the link on this thread.
+    #[test]
+    fn a_link_to_a_share_is_looked_at_as_the_share() {
+        let home = tempfile::tempdir().unwrap();
+        let link = home.path().join("saves");
+        std::os::unix::fs::symlink("/net-link-test/saves", &link).unwrap();
+        let gate = gate("/net-link-test", 100);
+        assert_eq!(
+            gate.real_spelling(&link),
+            PathBuf::from("/net-link-test/saves")
+        );
+        let here = std::thread::current().id();
+        assert_ne!(
+            gate.ask(&link.join("a.srm"), || std::thread::current().id()),
+            Some(here),
+            "asked on the share's thread"
+        );
+    }
+
+    /// Writers' tests can make a place act as not answering.
+    #[test]
+    fn a_pretended_silent_place_is_refused() {
+        pretend_not_answering_for_tests(Path::new("/pretend-silent"));
+        let why = refuse_unless_answering(Path::new("/pretend-silent/a.srm")).unwrap_err();
+        assert!(why.contains("not answering, so nothing was changed"));
     }
 }

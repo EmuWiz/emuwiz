@@ -433,15 +433,21 @@ pub(super) fn run_with(job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
     // A write first looks afresh, with a time limit, at the save's drive:
     // one that does not answer is refused, never waited on (owner
     // 2026-12-24).
-    let writes_to = match &job {
-        Job::Apply { preview, .. } => Some(preview.target.location.path.clone()),
-        Job::Undo { target, .. } | Job::UndoKeepingNewer { target, .. } => {
-            Some(target.location.path.clone())
+    // The backup's own drive too, where the job keeps one.
+    let writes_to: Vec<PathBuf> = match &job {
+        Job::Apply { preview, dirs } => vec![
+            preview.target.location.path.clone(),
+            dirs.backup_root.clone(),
+        ],
+        Job::UndoKeepingNewer { target, dirs, .. } => {
+            vec![target.location.path.clone(), dirs.backup_root.clone()]
         }
-        Job::Prepare { .. } | Job::Checked { .. } => None,
+        Job::Undo { target, .. } => vec![target.location.path.clone()],
+        Job::Prepare { .. } | Job::Checked { .. } => Vec::new(),
     };
-    if let Some(save) = writes_to
-        && let Err(why) = archivefs_core::bounded_paths::refuse_unless_answering(&save)
+    if let Some(why) = writes_to
+        .iter()
+        .find_map(|path| archivefs_core::bounded_paths::refuse_unless_answering(path).err())
     {
         return refused(job, why);
     }

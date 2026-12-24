@@ -232,6 +232,15 @@ pub(in super::super) fn recover_run(
             return Err("EmuWiz could not confirm PCSX2 is closed, so interrupted restores were not checked. Nothing was changed.".into());
         }
     }
+    // Each card a recovery could write: one fresh look with a time limit
+    // first; a drive that does not answer is refused, never waited on.
+    for card in load_records(journal_dir)
+        .rows
+        .iter()
+        .filter_map(|row| row.card_path.as_ref())
+    {
+        archivefs_core::bounded_paths::refuse_unless_answering(card)?;
+    }
     let run = recover_all_interrupted_ps2_restores(journal_dir, now_unix_seconds);
     let attention = !run.problems.is_empty()
         || run.outcomes.iter().any(|(_, outcome)| {
