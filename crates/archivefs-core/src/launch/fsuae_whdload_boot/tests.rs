@@ -350,6 +350,11 @@ fn each_missing_amiga_helper_program_is_named() {
         said.contains("needs: SetPatch and uae-configuration are missing"),
         "{said}"
     );
+    // The way out is said before the list.
+    assert!(
+        said.find("play this game with Amiberry") < said.find("SetPatch"),
+        "{said}"
+    );
     // No start-up set at all: all three are named.
     std::fs::remove_file(manifest_path(
         lab.request.profile.configuration.as_ref().unwrap(),

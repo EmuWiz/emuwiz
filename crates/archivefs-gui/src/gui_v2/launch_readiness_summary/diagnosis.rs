@@ -446,7 +446,7 @@ const AMIBERRY_OWN_REASON: Wording = Wording {
 const WHDLOAD_HELPER_MISSING: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "An Amiga file this game needs is missing",
-    why: "WHDLoad games need a small Amiga program and an Amiga Kickstart that the emulator has to have. Your game file was found and is unchanged.",
+    why: "WHDLoad games need a small Amiga program called WHDLoad and a Kickstart, the system software that was built into the Amiga. The emulator has to have both. Your game file was found and is unchanged.",
     fix: Some(ReadinessAction::RecheckReadiness),
 };
 

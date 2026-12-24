@@ -144,18 +144,27 @@ pub fn check_amiberry_helpers(
     }
     let mut said = Vec::new();
     if !missing.is_empty() {
-        said.push(format!(
-            "Amiberry does not have {}. In Amiberry, open Paths and press \"Update WHDBooter \
-             files\" (this needs the internet). EmuWiz looked in {}.",
-            missing.join(" and "),
-            folder.display()
-        ));
-        if !fetched {
-            said.push(
-                "That button does not bring the .RTB file; you have to add it yourself, to the \
-                 folder save-data/Kickstarts below it."
-                    .into(),
-            );
+        // What to do comes first: the Library card has room for two lines.
+        let lacks = missing.join(" and ");
+        if fetched || missing.len() > 1 {
+            said.push(format!(
+                "In Amiberry, open Paths and press \"Update WHDBooter files\" (this needs the \
+                 internet). Amiberry does not have {lacks}. EmuWiz looked in {}.",
+                folder.display()
+            ));
+            if !fetched {
+                said.push(
+                    "That button does not bring the .RTB file; you have to add it yourself, to the \
+                     folder save-data/Kickstarts below it."
+                        .into(),
+                );
+            }
+        } else {
+            said.push(format!(
+                "You have to add it yourself: Amiberry does not have {lacks}, and its \"Update \
+                 WHDBooter files\" button does not bring it. It belongs in {}.",
+                folder.join("save-data/Kickstarts").display()
+            ));
         }
     }
     let (own_settings, unsure) = own_settings(settings.configurations.as_deref(), package);
@@ -612,6 +621,10 @@ mod tests {
         assert!(said.contains("kick34005.A500.RTB"), "{said}");
         assert!(!said.contains("helper program WHDLoad"), "{said}");
         assert!(!said.contains("add it yourself"), "{said}");
+        assert!(
+            said.starts_with("In Amiberry, open Paths and press"),
+            "{said}"
+        );
         // Capitals make no difference to the Amiga.
         lab.add("save-data/Kickstarts/kick34005.a500.rtb");
         // The Kickstart itself is found by its content, not by its name.
@@ -628,7 +641,9 @@ mod tests {
         assert_eq!(lab.check(), HelperCheck::Present);
         // One Amiberry's button does not bring.
         lab.slave.kick_name = Some("kick99999.x".into());
-        assert!(lab.missing().contains("add it yourself"));
+        let said = lab.missing();
+        assert!(said.starts_with("You have to add it yourself"), "{said}");
+        assert!(!said.contains("open Paths and press"), "{said}");
     }
 
     /// An ordinary Amiberry whose ROM folder holds only the free AROS files.
@@ -676,6 +691,12 @@ mod tests {
         let said = lab.missing();
         assert!(said.contains("Kickstart 3.1 for the Amiga 1200"), "{said}");
         assert!(said.contains("kick34005.A500"), "{said}");
+        // What to do comes first, and once for both.
+        assert!(
+            said.starts_with("Put your own copy into your BIOS folder: "),
+            "{said}"
+        );
+        assert_eq!(said.matches("BIOS folder").count(), 1, "{said}");
 
         let host = lab.bios("Kick 3.1 (A1200) [!].rom", &a1200());
         let game = lab.bios("b.bin", &named);
@@ -712,6 +733,10 @@ mod tests {
         let said = lab.missing();
         assert!(said.contains("is not connected"), "{said}");
         assert!(said.contains(&away.display().to_string()), "{said}");
+        assert!(
+            said.starts_with("Connect the drive with your BIOS folder."),
+            "{said}"
+        );
     }
 
     /// King's Quest VI's shape: version 15, the name only in its code.
@@ -728,7 +753,7 @@ mod tests {
         let said = lab.not_checked();
         assert!(said.contains("kick34005.A500.RTB"), "{said}");
         assert!(
-            said.contains("has kick34005.A500, which this game probably needs"),
+            said.contains("BIOS folder: kick34005.A500, which this game probably needs"),
             "{said}"
         );
         assert_eq!(lab.start().arguments().len(), 2);
