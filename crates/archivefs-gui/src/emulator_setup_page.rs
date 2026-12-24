@@ -718,6 +718,10 @@ pub(crate) fn show(
     } else {
         candidate_grid_layout(ui.available_width(), candidates.len())
     };
+    // The opened emulator is brought into view once, at its first card: an
+    // emulator with a card per system (Amiberry: Amiga, CD32, CDTV) must not
+    // end with the view on the last of them.
+    let focus_scrolled = std::cell::Cell::new(false);
     for row in candidates.chunks(grid.columns) {
         // `ui.horizontal` centres its children on the cross (vertical) axis
         // by default - with cards of differing heights (a "Ready" card's
@@ -756,7 +760,7 @@ pub(crate) fn show(
                             focus.eq_ignore_ascii_case(candidate.name)
                                 || focus.eq_ignore_ascii_case(candidate.adapter_id)
                         });
-                        if focused {
+                        if focused && !focus_scrolled.replace(true) {
                             ui.scroll_to_rect(
                                 egui::Rect::from_min_size(
                                     ui.cursor().min,
