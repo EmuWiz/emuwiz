@@ -449,9 +449,8 @@ impl ArchiveFsApp {
             self.start_retroarch_profile_scan(context.clone());
         }
         self.revalidate_retroarch_installation(context);
-        crate::gui_v2::hero_panel::page_hero(
+        widgets::workflow_header(
             ui,
-            crate::gui_v2::hero_panel::PageHero::Emulators,
             "Emulators",
             "Check which emulators are installed and ready.",
         );
