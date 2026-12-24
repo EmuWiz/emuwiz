@@ -50,7 +50,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::identity::{capture_identity, identity_matches};
 use super::journal::checkpoint_journal as write_journal;
 use super::model::{
-    EntryState, RenameTransaction, RollbackResult, TransactionOperation, TransactionState,
+    EntryState, ObjectKind, RenameTransaction, RollbackResult, TransactionOperation,
+    TransactionState,
 };
 use super::noclobber::NoClobberError;
 use crate::safe_read::TrustedRoots;
@@ -397,21 +398,31 @@ fn sheet_holds_recorded_text(entry: &super::model::TransactionEntry) -> bool {
 pub(crate) fn disc_sets_to_keep_by_metadata(
     transaction: &RenameTransaction,
 ) -> std::collections::BTreeMap<String, String> {
-    disc_sets_to_keep_by(transaction, |entry| {
-        std::fs::symlink_metadata(&entry.destination_path).is_ok_and(|now| {
-            let known = &entry.identity;
-            #[cfg(unix)]
-            let same = {
-                use std::os::unix::fs::MetadataExt;
-                now.ino() == known.ino
-                    && now.dev() == known.dev
-                    && now.mtime() == known.modified_unix
-            };
-            #[cfg(not(unix))]
-            let same = true;
-            same && now.is_file() && now.len() == known.size_bytes
-        }) || sheet_holds_recorded_text(entry)
-    })
+    #[cfg(unix)]
+    let transaction = &*super::drive_number::with_numbers_now(transaction);
+    disc_sets_to_keep_by(transaction, looks_unchanged)
+}
+
+/// Whether the moved file of `entry` still looks like the recorded one, from
+/// metadata only.
+pub(crate) fn looks_unchanged(entry: &super::model::TransactionEntry) -> bool {
+    std::fs::symlink_metadata(&entry.destination_path).is_ok_and(|now| {
+        let known = &entry.identity;
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            now.ino() == known.ino && now.dev() == known.dev && now.mtime() == known.modified_unix
+        };
+        #[cfg(not(unix))]
+        let same = true;
+        // A game may itself be a link, which Undo puts back like a file.
+        let same_kind = match known.kind {
+            ObjectKind::RegularFile => now.is_file(),
+            ObjectKind::Symlink | ObjectKind::BrokenSymlink => now.file_type().is_symlink(),
+            ObjectKind::Other => false,
+        };
+        same && same_kind && now.len() == known.size_bytes
+    }) || sheet_holds_recorded_text(entry)
 }
 
 fn disc_sets_to_keep_by(
@@ -441,6 +452,16 @@ fn disc_sets_to_keep_by(
             std::fs::symlink_metadata(&entry.source_path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
         );
+        #[cfg(unix)]
+        if !unchanged && super::drive_number::seems_only_renumbered(entry) {
+            let path = entry.destination_path.display();
+            let reason = format!(
+                "kept with its {what} ({lead}): {path}: {}. Nothing of this set was changed",
+                super::drive_number::unproven(&entry.destination_path)
+            );
+            held.insert(lead, reason);
+            continue;
+        }
         let why = if !unchanged {
             format!(
                 "{} has changed since it was moved",
@@ -626,6 +647,8 @@ fn split_disc_sets_on_disk(
             sets.entry(lead).or_default().push(entry);
         }
     }
+    #[cfg(unix)]
+    let numbers = super::drive_number::DriveNumbers::of(transaction);
     // Where a file is, from metadata only (device and inode): its content
     // is never read to locate it, and a file that cannot be read is still
     // where it is.
@@ -637,7 +660,8 @@ fn split_disc_sets_on_disk(
         {
             use std::os::unix::fs::MetadataExt;
             std::fs::symlink_metadata(path).is_ok_and(|current| {
-                current.ino() == entry.identity.ino && current.dev() == entry.identity.dev
+                current.ino() == entry.identity.ino
+                    && current.dev() == numbers.now(entry.identity.dev)
             })
         }
         #[cfg(not(unix))]
@@ -757,6 +781,42 @@ pub fn split_disc_set_reports(transaction: &RenameTransaction) -> Vec<(String, S
     reports
 }
 
+/// The first step of an Undo that looks at saves before the engine runs: puts
+/// the numbers the drives have now on record, in the sealed journal, before
+/// anything judges a file by them. The caller holds the transaction's Undo
+/// lock. Changes nothing when no drive got another number, and leaves every
+/// refusal to [`rollback_transaction`], which checks the same things again.
+#[cfg(unix)]
+pub(crate) fn put_drive_numbers_on_record(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+) -> Result<(), String> {
+    let settled =
+        transaction.state.undo_surrendered() || transaction.state == TransactionState::RolledBack;
+    if settled || !super::drive_number::DriveNumbers::of(transaction).changed() {
+        return Ok(());
+    }
+    // A compact journal is written only through its own checkpoints.
+    #[cfg(target_os = "linux")]
+    if super::compact_recovery::is_enrolled(journal_dir, &transaction.transaction_id) {
+        return Ok(());
+    }
+    crate::launch::es_de_publish::operation::require_independent(journal_dir, transaction)?;
+    super::writer_gate::protect(journal_dir);
+    super::writer_gate::protect(Path::new(&transaction.source_scan_root));
+    super::writer_gate::check()?;
+    // Takes the journal's word: another Undo may have finished meanwhile.
+    let mut fence = JournalFence::validate(transaction, journal_dir)?;
+    if fence.is_some()
+        && transaction.state != TransactionState::RolledBack
+        && !transaction.state.undo_surrendered()
+        && super::drive_number::take_numbers_now(transaction)
+    {
+        persist(journal_dir, transaction, &mut fence)?;
+    }
+    Ok(())
+}
+
 /// How many plain renames one journal write may put in flight together on Undo.
 const UNDO_WINDOW_ENTRIES: usize = 32;
 
@@ -854,6 +914,13 @@ fn rollback_transaction_inner(
             },
             transaction: transaction.clone(),
         });
+    }
+
+    // A drive that has another number since is met with its number of now, on
+    // record before anything moves; every check below then stays as it is.
+    #[cfg(unix)]
+    if fence.is_some() && super::drive_number::take_numbers_now(transaction) {
+        persist(journal_dir, transaction, &mut fence)?;
     }
 
     // Reconcile any in-flight entries first: a crash can have left an entry
@@ -1670,6 +1737,10 @@ fn guarded_move_retry(entry: &super::model::TransactionEntry) -> Result<(), Stri
     }
     let current = capture_identity(&entry.destination_path)
         .map_err(|_| "the moved file at its recorded location cannot be identified".to_string())?;
+    #[cfg(unix)]
+    if super::drive_number::only_number_differs(&entry.identity, &current) {
+        return Err(super::drive_number::unproven(&entry.destination_path).into());
+    }
     if !identity_matches(&entry.identity, &current) {
         return Err(
             "the file at the recorded location is no longer the one that was moved (identity changed)"
@@ -2162,7 +2233,12 @@ fn rollback_mutation(
             identity_matches(&entry.identity, &destination)
         };
         if !identity_matches(&entry.identity, &source) || !destination_matches {
-            return Err("rollback refused: hardlink identity changed".to_string());
+            return Err(
+                "rollback refused: hardlink identity changed, or its drive has another number \
+                 now, so EmuWiz cannot tell that this is the link it made. The link stays where \
+                 it is and can be used; if you no longer want it, check it and remove it yourself"
+                    .to_string(),
+            );
         }
         // Removed through a private quarantine (see `remove_recorded_hardlink`),
         // never by an unchecked unlink of the export name. Leftovers are
@@ -2224,6 +2300,13 @@ fn rollback_mutation(
                 "rollback refused: the destination no longer exists (it was changed externally)"
                     .to_string(),
             );
+        }
+        #[cfg(unix)]
+        Ok(current) if super::drive_number::only_number_differs(&entry.identity, &current) => {
+            return Err(format!(
+                "rollback refused: {}",
+                super::drive_number::unproven(&entry.destination_path)
+            ));
         }
         Ok(current)
             if !identity_matches(&entry.identity, &current)

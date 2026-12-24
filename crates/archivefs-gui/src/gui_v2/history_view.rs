@@ -1546,6 +1546,8 @@ pub(super) fn empty_copy(cause: EmptyCause) -> (&'static str, &'static str) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Blocker {
     OutputChanged(String),
+    /// The drive has another number now, and nothing proves it is the same.
+    DriveUnproven(String, &'static str),
     OutputMissing(String),
     OriginalPathOccupied(String),
     WorkflowOwned(String),
@@ -1558,6 +1560,7 @@ impl Blocker {
             Self::OutputChanged(name) => {
                 format!("The output has changed since the operation: {name}.")
             }
+            Self::DriveUnproven(name, reason) => format!("{name}: {reason}."),
             Self::OutputMissing(name) => {
                 format!("The destination no longer exists: {name}.")
             }
@@ -1592,6 +1595,9 @@ impl UndoPreview {
             match first {
                 Blocker::WorkflowOwned(_) => "Undo requires the workflow that owns this operation.",
                 Blocker::OutputChanged(_) => "Undo is unavailable because the output has changed.",
+                Blocker::DriveUnproven(..) => {
+                    "Undo is unavailable because EmuWiz cannot prove that this is the same drive."
+                }
                 Blocker::OutputMissing(_) => {
                     "Undo is unavailable because the destination no longer exists."
                 }
@@ -1632,8 +1638,18 @@ fn check_entry(entry: &TransactionEntry, blockers: &mut Vec<Blocker>) {
                 blockers.push(Blocker::OutputMissing(name));
                 return;
             }
-            if !identity_still_matches(&entry.identity, &entry.destination_path) {
-                blockers.push(Blocker::OutputChanged(name));
+            // A save that was played since goes back with its game or holds it;
+            // which one, the look at its saves says (`UndoSaveOutlook`).
+            let save = entry
+                .unknown
+                .contains_key(archivefs_core::dat::rom_organisation::game_rename::SAVE_ENTRY_KEY);
+            if !save && !identity_still_matches(&entry.identity, &entry.destination_path) {
+                blockers.push(
+                    match archivefs_core::dat::rename_apply::unproven_drive(entry) {
+                        Some(reason) => Blocker::DriveUnproven(name, reason),
+                        None => Blocker::OutputChanged(name),
+                    },
+                );
                 return;
             }
             if matches!(entry.operation, TransactionOperation::RenameMove)
@@ -1691,7 +1707,8 @@ const STAY_RENAMED: &str = "cannot be put back now and will stay renamed";
 /// and its refusal reason is shown if it declines.
 pub(super) fn check_undo_safety(entry: &HistoryEntry) -> UndoPreview {
     use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
-    let transaction = &entry.transaction;
+    // Undo itself starts with the numbers the drives have now.
+    let transaction = &*archivefs_core::dat::rename_apply::with_numbers_now(&entry.transaction);
     let mut blockers = Vec::new();
     let known_owned = transaction
         .unknown
@@ -3221,6 +3238,12 @@ const NAMED_GAMES: usize = 5;
 /// game left as it is, with why. Held games are never in the first part.
 pub(super) fn undo_outlook_lines(found: &UndoSaveOutlook, will_change: &[String]) -> Vec<String> {
     let mut lines = Vec::new();
+    if found.in_flight > 0 {
+        lines.push(format!(
+            "EmuWiz was interrupted while it moved {}. Undo finishes that first.",
+            plural(found.in_flight, "file", "files")
+        ));
+    }
     for (game, saves) in found.games.iter().take(NAMED_GAMES) {
         lines.push(match saves {
             0 => format!("{game} gets its old name back."),
@@ -3243,9 +3266,11 @@ pub(super) fn undo_outlook_lines(found: &UndoSaveOutlook, will_change: &[String]
 }
 
 /// The confirm box's button: "Undo now", "Undo 4 of 5 games" when some are
-/// held back, or `None` when every game is (then only Check again).
+/// held back, or `None` when every game is (then only Check again). "Finish
+/// Undo" while a file is still in flight: that is settled whatever is held.
 pub(super) fn confirm_button(outlook: Option<&Result<UndoSaveOutlook, String>>) -> Option<String> {
     match outlook {
+        Some(Ok(found)) if found.in_flight > 0 => Some("Finish Undo".to_string()),
         Some(Ok(found)) if !found.held.is_empty() => {
             let total = found.games.len() + found.held.len();
             (!found.games.is_empty())

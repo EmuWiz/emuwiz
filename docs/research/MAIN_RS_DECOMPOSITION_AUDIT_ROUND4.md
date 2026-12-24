@@ -1,7 +1,7 @@
 # MAIN.RS Decomposition Audit — Round 4
 
 Audit date: 2026-09-15  
-Worktree: /home/davedap/emuwiz-main-release-fix  
+Worktree: /home/user/emuwiz-main-release-fix  
 Starting revision: 399e488cfb836e156169f2306fd9be2779044a23  
 Scope: read-only forensic architecture, state-blob, dead-code, crate-boundary, and performance audit. No production Rust was modified.
 

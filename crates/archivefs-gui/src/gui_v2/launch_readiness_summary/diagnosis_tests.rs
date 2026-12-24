@@ -741,6 +741,39 @@ fn a_missing_amiga_helper_program_is_named_and_offers_check_again() {
     );
 }
 
+/// The page said only "The emulator setup is incomplete" of an Amiga emulator
+/// whose program was not found.
+#[test]
+fn a_missing_amiga_emulator_program_is_said_first_with_one_button() {
+    let mut candidate = blocked(
+        &[
+            LaunchBlockerKind::WhdloadHelperMissing,
+            LaunchBlockerKind::WhdloadExecutableMissing,
+        ],
+        Some("/g/game.lha"),
+        FirmwareReadiness::NotRequired,
+    );
+    candidate.target = LaunchTarget::Standalone {
+        adapter_id: "amiberry",
+        profile_id: "default".into(),
+        profile_path: None,
+    };
+    candidate.blockers[1].detail = "EmuWiz found no Amiberry program.".into();
+    let summary = project(&plan(vec![candidate]), ReadinessFreshness::Current);
+    assert_eq!(summary.findings.len(), 1);
+    let finding = &summary.findings[0];
+    assert_eq!(
+        finding.title,
+        "The Amiga emulator's program is missing or not chosen"
+    );
+    assert_eq!(
+        finding.missing.as_deref(),
+        Some("EmuWiz found no Amiberry program")
+    );
+    assert_eq!(finding.fixes().len(), 1);
+    assert_eq!(summary.primary_action, Some(ReadinessAction::SetUpEmulator));
+}
+
 #[test]
 fn helper_files_that_could_not_be_checked_are_never_called_ready() {
     let mut candidate = blocked(&[], Some("/g/game.lha"), FirmwareReadiness::NotRequired);
@@ -1164,7 +1197,7 @@ fn a_chosen_copy_that_has_gone_says_so_and_offers_emulator_setup() {
     assert_eq!(
         finding.missing.as_deref(),
         Some(
-            "The copy of DuckStation you chose can't be found. If it's on a drive that isn't connected, connect it and press Look again. Or press Choose another to pick another copy"
+            "The copy of DuckStation you chose can't be found. If it's on a drive that isn't connected, connect it and press Look again. Or press Fix DuckStation to pick another copy"
         )
     );
     assert_eq!(finding.fix, Some(ReadinessAction::SetUpEmulator));
@@ -1212,7 +1245,7 @@ fn a_gone_mgba_choice_names_the_copy_and_offers_choose_another_and_look_again() 
     assert_eq!(
         finding.fixes(),
         vec![
-            (ReadinessAction::SetUpEmulator, "Choose another".to_owned()),
+            (ReadinessAction::SetUpEmulator, "Fix mGBA".to_owned()),
             (ReadinessAction::RecheckReadiness, "Look again".to_owned()),
         ]
     );
@@ -1251,7 +1284,7 @@ fn a_gone_mgba_choice_names_the_copy_and_offers_choose_another_and_look_again() 
             if both { 2 } else { 1 },
             "{problem:?}"
         );
-        assert_eq!(finding.fixes()[0].1, "Choose another");
+        assert_eq!(finding.fixes()[0].1, "Fix DuckStation");
     }
 }
 
@@ -1336,7 +1369,10 @@ fn a_chosen_flatpak_that_cannot_start_offers_one_button_to_the_other_copy() {
             .expect("the refusal is explained");
         assert_eq!(
             finding.fixes(),
-            vec![(ReadinessAction::SetUpEmulator, "Choose another".to_owned())]
+            vec![(
+                ReadinessAction::SetUpEmulator,
+                format!("Fix {display_name}")
+            )]
         );
     }
 }

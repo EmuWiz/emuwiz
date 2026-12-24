@@ -85,6 +85,17 @@ fn a_game_whose_file_left_its_place_is_an_old_location_not_an_unchecked_game() {
         "it is not counted as unchecked"
     );
     assert_eq!(c.by_system["ZX Spectrum"].file_moved, 1);
+    // The status names a total and its parts, and they add up.
+    let shown = crate::dat::workflow_status::GameCounts::from_collection(&c);
+    assert_eq!((shown.games, shown.moved), (4, 1));
+    assert_eq!(
+        shown.games,
+        shown.verified
+            + shown.checked_without_match
+            + shown.need_choice
+            + shown.to_check
+            + shown.waiting
+    );
 }
 
 #[test]
@@ -159,4 +170,206 @@ fn a_checked_game_loses_its_waiting_reason_and_a_verified_one_has_none() {
     );
     assert_eq!(c.by_game[&3].why, CheckWhy::NoMatch);
     assert_eq!(c.by_game.len(), 3);
+}
+
+/// The catalogue lists game 1's exact contents under two titles.
+fn one_file_two_titles() -> Fixture {
+    let f = library();
+    let list = std::fs::read_to_string(&f.dat).unwrap();
+    let entry = list
+        .split_inclusive("</game>")
+        .next()
+        .and_then(|first| first.find("<game ").map(|at| first[at..].to_string()))
+        .unwrap();
+    std::fs::write(
+        &f.dat,
+        list.replace(
+            "</datafile>",
+            &format!(
+                "{}</datafile>",
+                entry.replace("<game name=\"Game 0000\">", "<game name=\"Other Title\">")
+            ),
+        ),
+    )
+    .unwrap();
+    f.sized();
+    let registry = f.registry();
+    verify_games(
+        &f.db,
+        &BTreeSet::from([1, 2, 3, 4, 5]),
+        inputs_for(&registry, &f),
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+    .unwrap();
+    f
+}
+
+#[test]
+fn only_exact_contents_under_several_titles_and_folders_without_a_system_need_a_person() {
+    use crate::dat::game_check::CheckWhy;
+    let f = one_file_two_titles();
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!(c.needs_choice, 1, "{c:?}");
+    let ids: Vec<i64> = c.decisions.titles.iter().map(|t| t.archive_id).collect();
+    assert_eq!(ids, vec![1]);
+    // Game 5 has no system: one folder to say something about.
+    assert_eq!(c.decisions.folders_to_ask().count(), 1);
+    assert_eq!(c.decisions.games_to_ask(), 1);
+    // Game 3 is in no catalogue: a result, never a decision.
+    assert_eq!(c.by_game[&3].why, CheckWhy::NoMatch);
+    assert_eq!(c.decisions.answers(), 2);
+}
+
+/// A game that lost its system keeps an old "in no catalogue": the folder
+/// still needs a system, and its number is every such game in it.
+#[test]
+fn a_game_without_a_system_is_asked_about_whatever_was_saved_for_it() {
+    let f = one_file_two_titles();
+    let before = counts(&f);
+    assert_eq!(before.decisions.games_to_ask(), 1);
+    let changed = rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "UPDATE platform_assignments SET is_current = 0 WHERE archive_id = 3",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!(c.waiting.get(&WaitingFor::SystemKnown), Some(&2), "{c:?}");
+    assert_eq!(c.decisions.games_to_ask(), 2);
+    assert_eq!(c.checked_no_match + 1, before.checked_no_match);
+}
+
+#[test]
+fn a_missing_file_is_never_a_decision() {
+    use crate::dat::game_check::CheckWhy;
+    let f = one_file_two_titles();
+    f.mark_missing(1);
+    f.mark_missing(5);
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!((c.needs_choice, c.decisions.answers()), (0, 0), "{c:?}");
+    assert_eq!(c.by_game[&1].why, CheckWhy::FileMoved);
+}
+
+/// The catalogue lists the same title twice: there is one title, so nothing to
+/// choose. The count says so like the game's own page does.
+#[test]
+fn a_title_listed_twice_is_not_a_choice() {
+    use crate::dat::game_check::CheckWhy;
+    let f = one_file_two_titles();
+    let changed = rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "UPDATE library_dat_identities SET facts_json = \
+             CAST(json_set(CAST(facts_json AS TEXT), '$.ambiguous_candidates', \
+             json('[\"Game 0000\",\"Game 0000\"]')) AS BLOB) \
+             WHERE archive_id = 1",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!((c.needs_choice, c.decisions.titles.len()), (0, 0));
+    assert_eq!(c.checked_unsettled, 1);
+    assert!(matches!(c.by_game[&1].why, CheckWhy::Unsettled(_)));
+}
+
+/// A drive that is only disconnected: its files cannot be reached, but no scan
+/// found them gone, so no game becomes an old record.
+#[test]
+fn games_on_a_disconnected_drive_are_not_gone() {
+    let f = one_file_two_titles();
+    std::fs::rename(&f.root, f.root.with_file_name("unplugged")).unwrap();
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!((c.current_games, c.file_moved), (5, 0), "{c:?}");
+    // The folder still needs its system when the drive is back.
+    assert_eq!(c.decisions.games_to_ask(), 1);
+}
+
+#[test]
+fn entries_that_do_not_confirm_a_game_are_a_result_and_not_a_decision() {
+    use crate::dat::game_check::{CheckFix, CheckWhy};
+    let f = one_file_two_titles();
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "UPDATE library_dat_identities SET verification_state = 'conflicting', \
+             facts_json = CAST(json_set(CAST(facts_json AS TEXT), '$.verification_state', \
+             json('{\"state\":\"conflicting\",\"detail\":\"the parts differ\"}')) AS BLOB) \
+             WHERE archive_id = 1",
+            [],
+        )
+        .unwrap();
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!((c.needs_choice, c.decisions.titles.len()), (0, 0));
+    assert_eq!(c.checked_unsettled, 1);
+    assert_eq!(c.decisions.nothing_to_choose.len(), 1);
+    assert!(c.decisions.nothing_to_choose[0].sentence.is_some());
+    assert!(!c.families_used["ZX Spectrum"].is_empty());
+    assert!(matches!(c.by_game[&1].why, CheckWhy::Unsettled(_)));
+    assert_eq!(c.by_game[&1].fix(), Some(CheckFix::SeeEvidence));
+}
+
+/// Home and Identify Games show the count, Detect Systems shows its list of
+/// folders: on one library with a removed game folder both say the same, also
+/// after that folder is added again.
+#[test]
+fn the_count_and_the_list_of_folders_agree_with_a_removed_game_folder() {
+    let f = library();
+    let old = f.dir.path().join("old");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("still.bin"), b"still there").unwrap();
+    let set_folders = |folders: &[PathBuf]| {
+        crate::Database::open_or_create(&f.db)
+            .unwrap()
+            .register_source_folders(folders)
+            .unwrap()
+    };
+    let both = [f.root.clone(), old.clone()];
+    let source = set_folders(&both)[1].id;
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    // One file is still where it was; the other two are gone.
+    for (id, name) in [(11, "still.bin"), (12, "gone.bin"), (13, "lost.bin")] {
+        f.add(id, name, None, None);
+        conn.execute(
+            "UPDATE archives SET source_folder_id = ?1, absolute_path_cached = ?2 WHERE id = ?3",
+            rusqlite::params![source, old.join(name).as_os_str().as_bytes(), id],
+        )
+        .unwrap();
+    }
+    let agree = |expected: (usize, usize)| {
+        let c = counts(&f);
+        assert!(c.is_consistent(), "{c:?}");
+        let counted = (
+            c.decisions.folders_to_ask().count(),
+            c.decisions.games_to_ask(),
+        );
+        let listed = crate::unsystemed_folders::unsystemed_folders(
+            &crate::Database::open_read_only(&f.db).unwrap(),
+            &crate::confirmed_folders::store_path(&f.db),
+            &crate::source_availability::SourceProber::live(),
+        )
+        .unwrap();
+        let games: usize = listed.folders.iter().map(|folder| folder.games).sum();
+        assert_eq!((listed.folders.len(), games), counted, "{listed:?}");
+        assert_eq!(listed.total_games, games);
+        assert_eq!(counted, expected);
+    };
+    agree((2, 4));
+    set_folders(std::slice::from_ref(&f.root));
+    // Only the file that is still there is a game; the others are old records.
+    agree((2, 2));
+    std::fs::remove_file(old.join("still.bin")).unwrap();
+    agree((1, 1));
+    set_folders(&both);
+    agree((2, 4));
 }

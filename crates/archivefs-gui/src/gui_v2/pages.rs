@@ -89,6 +89,10 @@ pub(super) fn short_window(context: &egui::Context) -> bool {
     context.content_rect().height() < SHORT_GAME_WINDOW
 }
 
+/// Game details opened before the game list is read.
+const DETAILS_AFTER_LOADING: &str =
+    "Loading your game list. This game's details open as soon as it is ready.";
+
 impl App {
     fn romm_library_page(&mut self, ui: &mut egui::Ui) {
         ui.label("Read-only provider browsing. Local EmuWiz evidence is never replaced by RomM metadata.");
@@ -385,14 +389,24 @@ impl App {
                 let running = self.activity.running();
                 let queued = self.activity.queued();
                 if running == 0 && queued == 0 {
-                    ui.label("Ready · browsing does not change your game files");
+                    let note = self
+                        .native_workflows
+                        .as_ref()
+                        .and_then(|workflows| workflows.cancelled_note());
+                    if let Some(note) = note {
+                        ui.label(note);
+                        context.request_repaint_after(std::time::Duration::from_secs(31));
+                    } else {
+                        ui.label("Ready · browsing does not change your game files");
+                    }
                 } else {
                     if running > 0 {
                         super::busy_symbol::show(ui);
                     }
+                    let active = running + queued;
                     ui.label(format!(
-                        "{} active jobs · {running} running · {queued} waiting",
-                        running + queued
+                        "{active} active {} · {running} running · {queued} waiting",
+                        if active == 1 { "job" } else { "jobs" }
                     ));
                 }
                 // The running job's own title, progress and Cancel only fit
@@ -658,7 +672,7 @@ impl App {
                 }
                 if self.library_failure.is_none() && self.library_repair.takes_over_failure() {
                     // A finished repair reports above the page it gave back.
-                    self.show_library_repair(ui);
+                    self.show_library_repair(ui, true);
                 }
                 if self.show_library_failure(ui) {
                     return;
@@ -672,7 +686,10 @@ impl App {
                     .id_salt("v2_library_repair_elsewhere")
                     .max_height(height)
                     .auto_shrink([false, true])
-                    .show(ui, |ui| self.show_library_repair(ui));
+                    .show(ui, |ui| self.show_library_repair(ui, false));
+            }
+            if matches!(route, Route::Home | Route::Section(Section::Home)) {
+                self.show_library_failure_on_home(ui);
             }
             // Browse & Play is an application layout: the shelf scrolls, the page
             // does not, so the selected game and its Play button stay in view.
@@ -770,7 +787,11 @@ impl App {
                                 .as_mut()
                                 .is_some_and(|workflows| workflows.take_open_dat_details())
                                 || self.review.dat_context.is_some();
-                            egui::CollapsingHeader::new("Details")
+                            let jumps = self
+                                .native_workflows
+                                .as_mut()
+                                .is_some_and(|workflows| *workflows.jump_to_catalogues());
+                            let details = egui::CollapsingHeader::new("Details")
                                 .id_salt("dat-page-details")
                                 // Page tests look at what is inside.
                                 .default_open(cfg!(test))
@@ -782,6 +803,19 @@ impl App {
                                         self.go(Route::TosecInventory);
                                     }
                                 });
+                            // While it slides open only a strip of it counts as
+                            // page, and a jump ends there: jump until all of it
+                            // is there. Closed again there is nothing to jump to.
+                            if jumps
+                                && !details.fully_open()
+                                && let Some(workflows) = self.native_workflows.as_mut()
+                            {
+                                let slides = open || details.body_response.is_some();
+                                *workflows.jump_to_catalogues() = slides;
+                                if slides {
+                                    ui.ctx().request_repaint();
+                                }
+                            }
                         }
                         Route::Section(Section::Artwork) => self.artwork_metadata(ui, None),
                         Route::Section(Section::Mods) => self.mods_page(ui, None),
@@ -993,9 +1027,36 @@ impl App {
 
     fn saves_states(&mut self, ui: &mut egui::Ui, game_id: Option<i64>) {
         self.vmu_entry(ui);
-        let library = std::sync::Arc::as_ptr(&self.library) as usize;
-        if !self.saves_states.loading
-            && (self.saves_states.inventory.is_none()
+        let library = self.library_number;
+        self.saves_states.take_kept_check(&self.library.games);
+        // The kept list's game names, once for each library (it may arrive
+        // before the library has loaded; then it had no games to name).
+        if self.saves_states.kept_from.is_some()
+            && self.library_ready_for_saves()
+            && self.saves_states.kept_rows_for != Some(library)
+            && let Some(inventory) = &self.saves_states.inventory
+        {
+            self.saves_states.row_games =
+                super::save_centre_rows::confirmed_games(&inventory.records, &self.library.games);
+            self.saves_states.kept_rows_for = Some(library);
+        }
+        // Another library arrived while a check runs: that check stops early
+        // and the next frame starts one for the new library.
+        if self.saves_states.loading
+            && self
+                .saves_states
+                .matched_library
+                .is_some_and(|seen| seen != library)
+        {
+            self.saves_states.supersede_running_check();
+        }
+        // Names need the game list: a check before it has loaded matched
+        // nothing and was done again at once (cold start, 2026-12-23).
+        if self.library_ready_for_saves()
+            && !self.saves_states.loading
+            && ((self.saves_states.inventory.is_none() && self.saves_states.error.is_none())
+                || (self.saves_states.kept_from.is_some() && self.saves_states.error.is_none())
+                || self.saves_states.wants_recheck()
                 || self
                     .saves_states
                     .matched_library
@@ -1242,9 +1303,9 @@ impl App {
         let route = self.router.current.clone();
         // A compact Library has no trail: selecting a game would push the
         // search and cards down under the pointer. Its title row has Back.
-        if matches!(route, Route::BrowsePlayGame(_))
-            && super::browse_play::library_compact(ui.ctx())
-        {
+        // (At every size: the empty row once kept for it only pushed the
+        // games down.)
+        if matches!(route, Route::BrowsePlay | Route::BrowsePlayGame(_)) {
             return;
         }
         let game_title = route
@@ -1520,9 +1581,8 @@ impl App {
             // The Library's quick actions sit on the title row: no extra
             // height, and the same row whether or not a game is selected.
             let mut chosen = None;
-            let back = matches!(self.router.current, Route::BrowsePlayGame(_))
-                && super::browse_play::library_compact(ui.ctx())
-                && self.router.can_back();
+            let back =
+                matches!(self.router.current, Route::BrowsePlayGame(_)) && self.router.can_back();
             let mut go_back = false;
             ui.horizontal_wrapped(|ui| {
                 ui.heading(title);
@@ -1542,6 +1602,10 @@ impl App {
             if let Some(target) = chosen {
                 if target == super::quick_actions::QuickTarget::CleanUp {
                     super::library_cleanup_ui::open(ui.ctx());
+                } else if target == super::quick_actions::QuickTarget::VerifyGames {
+                    self.open_verify_games();
+                } else if target == super::quick_actions::QuickTarget::SurpriseMe {
+                    self.open_surprise_me();
                 } else {
                     self.quick_target(target);
                 }
@@ -1553,10 +1617,8 @@ impl App {
             self.router.current,
             Route::BrowsePlay | Route::BrowsePlayGame(_)
         ) {
-            // A compact window keeps its height for the covers.
-            if !super::browse_play::library_compact(ui.ctx()) {
-                ui.label("Find a game, check that it is ready, then play.");
-            }
+            // The Library says nothing under its title: the games, not a
+            // sentence, are what belongs in the top third of the window.
         } else if let Route::Tool(tool) = &self.router.current {
             ui.label(tool.purpose());
         } else if matches!(self.router.current, Route::GameCheck(_)) {
@@ -1778,6 +1840,8 @@ impl App {
     }
 
     fn home(&mut self, ui: &mut egui::Ui) {
+        // A choice for RetroArch settings from a game, when one is open.
+        self.waiting_settings.show(ui);
         if self.simple.simple_navigation() {
             self.home_blue(ui);
             return;
@@ -1885,8 +1949,8 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if !self.filter_inflight && self.filter_dirty.is_none() {
                 ui.label(format!("{} catalogued games shown", self.indices.len()));
-                // Home counts every game; this list leaves out the ones known to
-                // be missing unless asked. Say so, so the two figures agree.
+                // Home and this list leave out the games known to be missing;
+                // say how to see them.
                 if !self.filter.shows_missing() && self.filter.search.trim().is_empty() {
                     let hidden: usize = if self.filter.platform.is_empty() {
                         self.library.known_missing.values().sum()
@@ -2192,11 +2256,18 @@ impl App {
                 detail_on_tile,
             );
             // Small tiles have no room for words; the tooltip carries them.
-            let hover = match &label.detail {
-                Some(detail) => format!("{}\n{detail}", label.headline),
-                None => label.headline.to_string(),
+            // Where the words fit they are drawn on the tile already; a
+            // tip then adds only what is not drawn (never the same words).
+            let labelled = rect.width() > 90.0 && rect.height() > 90.0;
+            let hover = match (&label.detail, labelled) {
+                (Some(detail), false) => Some(format!("{}\n{detail}", label.headline)),
+                (None, false) => Some(label.headline.to_string()),
+                (Some(detail), true) if !detail_on_tile => Some(detail.clone()),
+                (_, true) => None,
             };
-            response.on_hover_text(hover);
+            if let Some(hover) = hover {
+                response.on_hover_text(hover);
+            }
         }
     }
 
@@ -2214,7 +2285,7 @@ impl App {
 
         let library = self.library.clone();
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{} catalogued games", library.games.len()));
+            ui.label(format!("{} catalogued games", library.total()));
             ui.label(format!("{} platforms", library.platforms.len()));
             if self.artwork.index_loading {
                 ui.spinner();
@@ -2244,16 +2315,13 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let all_selected = selected_platform.is_empty();
             if ui
-                .selectable_label(
-                    all_selected,
-                    format!("All systems ({})", library.games.len()),
-                )
+                .selectable_label(all_selected, format!("All systems ({})", library.total()))
                 .clicked()
             {
                 self.filter.select_platform(String::new());
                 self.interacted = true;
             }
-            for (platform, count) in &library.platforms {
+            for (platform, count) in library.totals() {
                 if ui
                     .selectable_label(
                         selected_platform == *platform,
@@ -2389,6 +2457,12 @@ impl App {
         };
         self.game_dat_check
             .open(Target::of(&game), game_dat_check::load_inputs);
+        self.game_dat_check.confirmed = game.dat_exact.is_some()
+            && self
+                .game_dat_check
+                .target
+                .as_ref()
+                .is_some_and(|target| target.archive_id == id);
         match game_dat_check::show(ui, &mut self.game_dat_check, id) {
             Some(PageAction::BackToGame) => self.go(Route::Game(id)),
             Some(PageAction::CheckWholePlatform) => self.go_verification(
@@ -2438,11 +2512,18 @@ impl App {
         }
         if self.check_platform.is_none() {
             self.identify_games_header(ui);
+            if let Some(listed) = self.identify_games.listed {
+                self.identify_list(ui, listed);
+                return;
+            }
             self.identify_wizzy(ui);
+            self.identify_what_is_left(ui);
             // Saved results that stopped counting, and the way to check
             // those games again. Shows nothing when there are none.
             self.show_auto_identify(ui);
-            self.saved_recheck.show(ui);
+            if self.saved_recheck.show(ui) {
+                self.go(Route::Section(Section::Home));
+            }
             self.identify_read_only_note(ui);
             // The systems come first where there is little height: the
             // optional online step must not push them all below the window.
@@ -2459,67 +2540,51 @@ impl App {
         }
         let platform = self.check_platform.clone().unwrap_or_default();
         ui.label(theme::card_title(format!("{platform} games")));
-        let summary = self.check_summary(&platform);
+        let tally = self.system_tally(&platform);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            let count = |n: usize| super::job_card::count(n as u64);
             ui.label(
-                egui::RichText::new(super::identify_games_page::plain_result(
-                    summary.verified + summary.matched,
-                    summary.need_choice + summary.no_match,
-                    summary.not_checked + summary.no_data,
-                ))
-                .size(theme::BODY_SIZE)
-                .strong(),
+                egui::RichText::new(super::identify_games_page::plain_result(&tally))
+                    .size(theme::BODY_SIZE)
+                    .strong(),
             );
             // One big action. Whether the games still need checking or the
             // identification data must be set up first, the next page walks
             // through it; the person never has to pick a catalogue here.
-            if (summary.not_checked > 0 || summary.no_data > 0)
+            if (!tally.counted || tally.not_checked > 0 || tally.no_catalogue > 0)
                 && primary(ui, super::identify_games_page::IDENTIFY)
             {
                 self.go(Route::PlatformCheck(platform.clone()));
             }
-            ui.label(format!("{} verified", count(summary.verified)));
             crate::ui::page_kit::advanced_section(ui, ("identify-counts", &platform), |ui| {
-                if summary.matched > 0 {
-                    ui.label(format!("{} matched to reference data", count(summary.matched)));
-                }
-                for (n, text) in [
-                    (summary.not_checked, "ready to verify (not checked yet)"),
-                    (summary.no_data, "waiting for identification data"),
-                    (summary.no_match, "no match found"),
-                    (summary.need_choice, "need your choice"),
-                ] {
-                    if n > 0 {
-                        ui.label(format!("{} {text}", count(n)));
-                    }
-                }
-                ui.label("Verified requires an exact content fingerprint match in trusted catalogue data.");
+                ui.label(
+                    "Identified means an exact content fingerprint matched trusted catalogue data.",
+                );
             });
         });
-        let help = summary.rows.len();
-        if help == 0 {
-            ui.label("Every game here is verified or matched. Nothing needs your help.");
+        let rows = self.system_rows(&platform);
+        if !tally.counted {
+            ui.label("Checking\u{2026} The games that are not identified are listed here when they are counted.");
+        } else if rows.is_empty() {
+            ui.label("Every game here is identified. Nothing needs your help.");
         } else {
             ui.add_space(6.0);
             ui.strong(format!(
-                "Review {help} game{}",
-                if help == 1 { "" } else { "s" }
+                "Not identified ({})",
+                super::job_card::count(rows.len() as u64)
             ));
             let mut open = None;
             egui::ScrollArea::vertical()
                 .id_salt(("v2_check_rows", &platform))
                 .max_height(360.0)
-                .show_rows(ui, 30.0, help, |ui, range| {
-                    for index in range {
-                        let (id, label) = summary.rows[index];
-                        if let Some(game) = self.library.game(id) {
+                .show_rows(ui, 30.0, rows.len(), |ui, range| {
+                    for (id, label) in &rows[range] {
+                        if let Some(game) = self.library.game(*id) {
                             ui.horizontal(|ui| {
                                 if ui.link(&game.title).clicked() {
-                                    open = Some(id);
+                                    open = Some(*id);
                                 }
-                                ui.label(label);
+                                ui.label(*label);
                             });
                         }
                     }
@@ -2972,6 +3037,16 @@ impl App {
 
     fn game_detail(&mut self, ui: &mut egui::Ui, id: i64) {
         let library = self.library.clone();
+        if !self.loaded && library.game(id).is_none() {
+            // Opened from a remembered card: its details open with the list.
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(DETAILS_AFTER_LOADING);
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        }
         let Some(game) = library.game(id) else {
             ui.label("This game is not in the current game list. It may have moved or its folder may be disconnected.");
             if primary(ui, "Return to games") {
@@ -3559,7 +3634,16 @@ impl App {
         // Identification confidence only; requirements and Play stay on the card.
         if let Some(identity) = self.detail_identity_wording(game) {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(format!("Identity: {}", identity.label));
+                // One status line. The catalogue (DAT) half is added only where
+                // it says something else; both facts are in the hover text.
+                let dat = game.dat_identity_summary();
+                ui.strong(format!("Identity: {}", identity.label))
+                    .on_hover_text(super::status_words::hover(game));
+                if dat != identity.label
+                    && super::status_words::dat_adds_something(identity.label, dat)
+                {
+                    ui.small(format!("· Catalogue (DAT): {dat}"));
+                }
                 let label = if identity.is_verified() {
                     "View evidence"
                 } else {
@@ -3947,7 +4031,7 @@ impl App {
             // The kind of storage this console's saves live on, when it has a
             // recognisable one.
             if let Some(look) = super::card_picture::CardLook::for_system(&game.platform) {
-                super::card_picture::with_label(ui, look, 36.0);
+                super::card_picture::with_label(ui, look, 72.0);
             }
             ui.label("Create a local backup of your save before making changes.");
             ui.label("Save files and save states are kept as different kinds of data.");
@@ -4739,7 +4823,9 @@ impl App {
                 self.preferences_dirty = Some(now);
             }
             Some(Ask::Step(Step::ReadAgain)) => self.auto_identify.count_again(),
-            Some(Ask::Step(Step::ChooseMatches)) => self.go(Route::Section(Section::Check)),
+            Some(Ask::Step(Step::ChooseMatches)) => {
+                self.open_identify_list(super::identify_games_page::Listed::Titles);
+            }
             Some(Ask::Step(Step::ChooseSystems | Step::ShowUnused) | Ask::FindCatalogue(_)) => {
                 self.go(Route::Section(Section::Dat));
             }

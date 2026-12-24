@@ -945,7 +945,9 @@ impl Run<'_, '_, '_> {
             let folders: Vec<&Path> = folders.iter().map(PathBuf::as_path).collect();
             if SourceRootBinding::inspect(&root.path).as_ref() != Some(&root.binding) {
                 return refused(format!(
-                    "library root {} is unavailable or is no longer the same filesystem",
+                    "library root {} is unavailable or is no longer the same filesystem. If its \
+                     drive is not connected, connect it and try again. If it is, the \
+                     drive may have another number now: EmuWiz then leaves the files as they are",
                     root.path.display()
                 ));
             }
@@ -1345,6 +1347,19 @@ impl Run<'_, '_, '_> {
                     "before_rename"
                 },
             )?;
+            // An Undo may have started while the file was copied: asked again
+            // directly before a file of the game takes its new name.
+            if !compensate
+                && self.plan.kind == PlanKind::Relocate
+                && let Some(m) = self
+                    .plan
+                    .members()
+                    .find(|m| m.destination_path.as_path() == to)
+            {
+                let one = [(m.source_path.to_path_buf(), to.to_path_buf())];
+                super::plan::refuse_reserved_names(&self.plan.catalogue, &one)
+                    .map_err(StepError::Refused)?;
+            }
             match dirs.rename_noreplace(reverse) {
                 Ok(()) => {}
                 Err(NoClobberError::DestinationExists) => {

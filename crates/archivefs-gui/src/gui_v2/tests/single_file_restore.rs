@@ -158,6 +158,14 @@ impl World {
         let generation = app.saves_states.generation;
         app.saves_states.snapshots.report = Some(report);
         app.saves_states.snapshots.loaded_for = Some((1, generation));
+        app.saves_states.snapshots.wanted = Some((1, generation));
+        app.saves_states.snapshots.report_for = Some((1, generation));
+        app.saves_states.snapshots.shown = Some(super::super::single_file_restore::ShownGame {
+            root: self.root(),
+            targets: vec![snapshot_target(&self.record, &self.game()).unwrap()],
+            game_content: None,
+            dirs: Some(dirs),
+        });
     }
 }
 
@@ -218,6 +226,70 @@ fn click(context: &egui::Context, app: &mut App, label: &str) {
             },
         );
     }
+}
+
+/// Runs `job` as the game page does (bound to the game shown, read afresh
+/// by the worker), after first showing it is refused, with nothing changed,
+/// when another game is shown.
+fn checked(app: &App, world: &World, job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
+    let this_game = app
+        .saves_states
+        .snapshots
+        .shown
+        .clone()
+        .expect("the page shows a game");
+    let other_save = world.dir.path().join("Another game.srm");
+    if !other_save.exists() {
+        std::fs::write(&other_save, b"another game").unwrap();
+    }
+    let mut other_record = world.record.clone();
+    other_record.path = other_save;
+    let other_game = sfr::ShownGame {
+        targets: snapshot_target(&other_record, &world.game())
+            .into_iter()
+            .collect(),
+        ..this_game
+    };
+    let files = || {
+        let mut files: Vec<_> = walk(world.dir.path())
+            .into_iter()
+            .filter(|path| !path.starts_with(world.dir.path().join("restore-receipts")))
+            .map(|path| (std::fs::read(&path).ok(), path))
+            .collect();
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+        files
+    };
+    let before = files();
+    let refused = sfr::run_with(
+        Job::Checked {
+            shown: Some(Box::new(other_game)),
+            job: Box::new(job.clone()),
+        },
+        observer,
+    );
+    let why = match &refused {
+        Outcome::Prepared(result) => result.as_ref().err().cloned(),
+        Outcome::Applied { result, .. } => result.as_ref().err().cloned(),
+        Outcome::Undone { result, .. } => result.as_ref().err().cloned(),
+        Outcome::UndoneKeepingNewer { result, .. } => result.as_ref().err().cloned(),
+    }
+    .expect("refused for another game");
+    assert!(why.contains("does not belong to the game shown"), "{why}");
+    assert!(before == files(), "nothing changed on a refusal");
+    sfr::run_with(sfr::for_shown_game(app, job), observer)
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
 }
 
 fn prepare(world: &World, app: &mut App, observer: &dyn QuiescenceProvider) {
@@ -291,7 +363,9 @@ fn sram_restore_and_undo_journey_through_the_game_page_including_restart() {
     let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
         panic!("preview expected")
     };
-    let outcome = sfr::run_with(
+    let outcome = checked(
+        &app,
+        &world,
         Job::Apply {
             preview,
             dirs: world.dirs(),
@@ -322,7 +396,9 @@ fn sram_restore_and_undo_journey_through_the_game_page_including_restart() {
         .expect("undoable receipt after restart");
 
     // Undo (worker): original contents verified, and no Undo is offered again.
-    let outcome = sfr::run_with(
+    let outcome = checked(
+        &restarted,
+        &world,
         Job::Undo {
             receipt,
             target: Box::new(target),
@@ -683,7 +759,9 @@ fn undo_after_play_is_explained_cancellable_and_keeps_the_newer_progress() {
     let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
         panic!("preview expected")
     };
-    let outcome = sfr::run_with(
+    let outcome = checked(
+        &app,
+        &world,
         Job::Apply {
             preview,
             dirs: world.dirs(),
@@ -757,7 +835,9 @@ fn undo_after_play_is_explained_cancellable_and_keeps_the_newer_progress() {
 
     // Confirmed with the emulator closed: the save from before the restore is
     // back, and the newer progress is kept where the message says.
-    let outcome = sfr::run_with(
+    let outcome = checked(
+        &app,
+        &world,
         Job::UndoKeepingNewer {
             receipt,
             target: Box::new(target),
@@ -858,6 +938,7 @@ fn a_carried_multi_disc_save_has_its_undo_on_the_saves_page() {
 
     let context = egui::Context::default();
     let mut app = fixture(&context);
+    let dirs_again = dirs.clone();
     app.saves_states.single_file.dirs_for_tests(Some(dirs));
     let page = |app: &mut App| {
         text(&context.run(
@@ -888,10 +969,57 @@ fn a_carried_multi_disc_save_has_its_undo_on_the_saves_page() {
         &dir.path().join("restore-backups"),
     )
     .remove(0);
+    // On a game page: listed only on the page of the game whose save place
+    // it was carried onto, and its Undo checked against that game.
+    let carried_target = sfr::carried_target_for_tests(&receipt);
+    let this_game = sfr::ShownGame {
+        root: dir.path().join("snapshots"),
+        targets: vec![carried_target.clone()],
+        game_content: None,
+        dirs: Some(dirs_again.clone()),
+    };
+    let mut elsewhere = carried_target.clone();
+    elsewhere.location.path = saves.join("Another game.srm");
+    let other_game = sfr::ShownGame {
+        targets: vec![elsewhere],
+        ..this_game.clone()
+    };
+    let game_page = |app: &mut App| {
+        text(&context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                sfr::show_carried(ui, app, Some(7));
+            });
+        }))
+    };
+    let generation = app.saves_states.generation;
+    app.saves_states.snapshots.wanted = Some((7, generation));
+    app.saves_states.snapshots.shown = Some(other_game.clone());
+    assert!(!has(&game_page(&mut app), "Undo carry-over"));
+    app.saves_states.snapshots.shown = Some(this_game.clone());
+    assert!(has(&game_page(&mut app), "Undo carry-over"));
+    // Shown for another game number than the page's: nothing listed.
+    app.saves_states.snapshots.wanted = Some((8, generation));
+    assert!(!has(&game_page(&mut app), "Undo carry-over"));
+    let job = Job::Undo {
+        target: Box::new(carried_target),
+        receipt: Box::new(receipt),
+    };
+    let refused = sfr::run_with(
+        Job::Checked {
+            shown: Some(Box::new(other_game)),
+            job: Box::new(job.clone()),
+        },
+        &LeaseClosed,
+    );
+    assert!(
+        matches!(&refused, Outcome::Undone { result: Err(why), .. } if why.contains("does not belong")),
+        "refused for another game"
+    );
+    assert!(check.target.exists(), "nothing taken away on a refusal");
     let outcome = sfr::run_with(
-        Job::Undo {
-            target: Box::new(sfr::carried_target_for_tests(&receipt)),
-            receipt: Box::new(receipt),
+        Job::Checked {
+            shown: Some(Box::new(this_game)),
+            job: Box::new(job),
         },
         &LeaseClosed,
     );
@@ -1064,7 +1192,9 @@ fn a_backup_goes_into_the_working_copy_and_back_and_the_original_is_never_touche
     .snapshot
     .clone();
     let on_copy = save_snapshots::copy_target(&target, &record);
-    let outcome = sfr::run_with(
+    let outcome = checked(
+        &app,
+        &world,
         Job::Prepare {
             snapshot: Box::new(snapshot.clone()),
             target: Box::new(on_copy.clone()),
@@ -1084,7 +1214,9 @@ fn a_backup_goes_into_the_working_copy_and_back_and_the_original_is_never_touche
     for expected in ["Working copy:", "which is not changed", "Confirm restore"] {
         assert!(has(&strings, expected), "missing {expected}: {strings:?}");
     }
-    let outcome = sfr::run_with(
+    let outcome = checked(
+        &app,
+        &world,
         Job::Apply {
             preview,
             dirs: world.dirs(),
@@ -1113,7 +1245,9 @@ fn a_backup_goes_into_the_working_copy_and_back_and_the_original_is_never_touche
         "the original has no restore to undo"
     );
     let receipt = entry.undoable.expect("undo of the restore into the copy");
-    let outcome = sfr::run_with(
+    let outcome = checked(
+        &app,
+        &world,
         Job::Undo {
             receipt,
             target: Box::new(on_copy),
@@ -1544,7 +1678,8 @@ fn an_untied_check_that_never_answers_holds_up_nothing_and_claims_nothing() {
     app.start_untied_check(vec![(StateEmulator::RetroArch, hung)], (1, 0));
     let stuck = app.saves_states.snapshots.untied.job;
     app.saves_states.snapshots.report = None;
-    app.start_snapshot_history(world.root(), vec![target], None);
+    let shown_game = app.saves_states.snapshots.wanted.expect("a game is shown");
+    app.start_snapshot_history(world.root(), vec![target], None, shown_game);
     for _ in 0..500 {
         app.poll(&context);
         if app.saves_states.snapshots.report.is_some() {
@@ -1591,5 +1726,231 @@ fn an_untied_save_with_backups_kept_before_cheats_is_not_said_to_have_none() {
     assert!(
         !has(&strings, &BACKUPS_START_WHEN_TRACKED[..80]),
         "{strings:?}"
+    );
+}
+
+/// The owner's fourth line: before a Restore pressed on a game page, the
+/// worker reads the shown game's backups afresh from the page's own game and
+/// goes on only if exactly this backup is among them. A backup listed for
+/// another game (a stale list) is refused and nothing changes; an unknown
+/// shown game refuses too.
+#[test]
+fn a_restore_goes_ahead_only_for_a_backup_of_the_game_shown() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let app = world.app(&context);
+    let snapshot = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save].entries
+        [0]
+    .snapshot
+    .clone();
+    let before = std::fs::read(&world.save).unwrap();
+    let prepare = || Job::Prepare {
+        snapshot: Box::new(snapshot.clone()),
+        target: Box::new(target.clone()),
+        records: world.dirs().record_root,
+        working_copy: None,
+    };
+    let checked = |shown: Option<sfr::ShownGame>| Job::Checked {
+        shown: shown.map(Box::new),
+        job: Box::new(prepare()),
+    };
+    // The game shown is this save's game: it goes ahead.
+    let this_game = app.saves_states.snapshots.shown.clone().unwrap();
+    let Outcome::Prepared(result) = sfr::run_with(checked(Some(this_game.clone())), &CLOSED) else {
+        panic!("a preview outcome");
+    };
+    assert!(result.is_ok(), "{:?}", result.err());
+    // Another game shown (its own save places, none of them this one): the
+    // backup does not belong to it.
+    let other_save = world.dir.path().join("Another game.srm");
+    std::fs::write(&other_save, b"another game").unwrap();
+    let mut other_record = world.record.clone();
+    other_record.path = other_save;
+    let other_game = sfr::ShownGame {
+        targets: snapshot_target(&other_record, &world.game())
+            .into_iter()
+            .collect(),
+        ..this_game
+    };
+    let Outcome::Prepared(result) = sfr::run_with(checked(Some(other_game)), &CLOSED) else {
+        panic!("a preview outcome");
+    };
+    let why = result.expect_err("refused");
+    assert!(why.contains("does not belong to the game shown"), "{why}");
+    // The game shown unknown: refused.
+    let Outcome::Prepared(result) = sfr::run_with(checked(None), &CLOSED) else {
+        panic!("a preview outcome");
+    };
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&world.save).unwrap(), before);
+}
+
+/// A preview, restore or Undo still running when another game is shown:
+/// its confirmation or result never opens on the new game's page (where
+/// that game's own Undo would otherwise be hidden behind it).
+#[test]
+fn a_step_that_ends_after_a_switch_opens_nothing_on_the_new_page() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let mut app = world.app(&context);
+    let generation = app.saves_states.generation;
+    // Started on this game's page; another game shown before it ends.
+    app.saves_states.single_file.started_for = app.saves_states.snapshots.wanted;
+    app.saves_states.snapshots.wanted = Some((2, generation));
+    prepare(&world, &mut app, &CLOSED);
+    assert!(matches!(app.saves_states.single_file.flow, Flow::Idle));
+    // Still the same page: the confirmation opens as before.
+    app.saves_states.snapshots.wanted = Some((1, generation));
+    app.saves_states.single_file.started_for = Some((1, generation));
+    prepare(&world, &mut app, &CLOSED);
+    assert!(matches!(
+        app.saves_states.single_file.flow,
+        Flow::Confirm(_)
+    ));
+}
+
+/// ORACLE B1: a restore checked against the game shown still counts as a
+/// save change for the save list's own check (as the step it carries); a
+/// checked preview does not.
+#[test]
+fn a_checked_restore_still_counts_as_a_save_change() {
+    use super::super::backend::{Command, SaveChange};
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let mut app = world.app(&context);
+    prepare(&world, &mut app, &CLOSED);
+    let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
+        panic!("preview expected")
+    };
+    let apply = sfr::for_shown_game(
+        &app,
+        Job::Apply {
+            preview,
+            dirs: world.dirs(),
+        },
+    );
+    assert_eq!(
+        Command::SingleFileRestore(Box::new(apply)).save_change(),
+        SaveChange::WhileRunning
+    );
+    let snapshot = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save].entries
+        [0]
+    .snapshot
+    .clone();
+    let preview_job = sfr::for_shown_game(
+        &app,
+        Job::Prepare {
+            snapshot: Box::new(snapshot),
+            target: Box::new(target),
+            records: world.dirs().record_root,
+            working_copy: None,
+        },
+    );
+    assert_eq!(
+        Command::SingleFileRestore(Box::new(preview_job)).save_change(),
+        SaveChange::None
+    );
+}
+
+/// ORACLE R2: one save of the game whose folder is gone does not stop the
+/// game's healthy save being restored through the check; a step on the gone
+/// save is refused with the reason it could not be read, not as another
+/// game's.
+#[test]
+fn a_gone_save_folder_never_blocks_the_games_healthy_save() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let app = world.app(&context);
+    let snapshot = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save].entries
+        [0]
+    .snapshot
+    .clone();
+    let mut gone = target.clone();
+    gone.location.path = world
+        .dir
+        .path()
+        .join("drive-taken-away/saves/Synthetic.srm");
+    let mut shown = app.saves_states.snapshots.shown.clone().unwrap();
+    shown.targets.push(gone.clone());
+    let job = |target: &save_snapshots::SnapshotTarget| Job::Checked {
+        shown: Some(Box::new(shown.clone())),
+        job: Box::new(Job::Prepare {
+            snapshot: Box::new(snapshot.clone()),
+            target: Box::new(target.clone()),
+            records: world.dirs().record_root,
+            working_copy: None,
+        }),
+    };
+    let Outcome::Prepared(result) = sfr::run_with(job(&target), &CLOSED) else {
+        panic!("a preview outcome");
+    };
+    assert!(result.is_ok(), "{:?}", result.err());
+    let Outcome::Prepared(result) = sfr::run_with(job(&gone), &CLOSED) else {
+        panic!("a preview outcome");
+    };
+    let why = result.expect_err("refused");
+    assert!(
+        why.contains("could not be read just now") && why.contains("cannot be found"),
+        "{why}"
+    );
+}
+
+/// ORACLE 2 / owner "until the current game's history loads successfully":
+/// while the game's own list is being read again, Confirm restore is off with
+/// the reason beside it and starts nothing; a step from the list is refused
+/// too. Once the read is in, the same press goes ahead.
+#[test]
+fn a_new_step_waits_while_the_games_own_list_is_read_again() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    std::fs::write(&world.save, b"CHECKPOINT-TWO-LATER").unwrap();
+    let mut app = world.app(&context);
+    prepare(&world, &mut app, &CLOSED);
+    world.reload_history(&mut app);
+    let wanted = app.saves_states.snapshots.wanted;
+    app.saves_states.snapshots.history_job = Some(4_242);
+    app.saves_states.snapshots.history_for = wanted;
+    app.saves_states.snapshots.history_started = Some(std::time::Instant::now());
+    let strings = shown(&context, &mut app);
+    assert!(
+        has(&strings, save_snapshots::READ_AGAIN_WAIT),
+        "{strings:?}"
+    );
+    assert!(
+        has(&strings, "Review this restore"),
+        "the preview stays readable: {strings:?}"
+    );
+    click(&context, &mut app, "Confirm restore");
+    assert!(
+        app.saves_states.single_file.job.is_none(),
+        "nothing started while the list is read again"
+    );
+    assert!(!save_snapshots::list_is_for_shown_game(&mut app));
+    assert!(
+        app.saves_states.snapshots.report.is_some(),
+        "the list is not thrown away"
+    );
+    // The read is in: the same press goes ahead.
+    app.saves_states.snapshots.history_job = None;
+    app.saves_states.snapshots.history_for = None;
+    let strings = shown(&context, &mut app);
+    assert!(
+        !has(&strings, save_snapshots::READ_AGAIN_WAIT),
+        "{strings:?}"
+    );
+    click(&context, &mut app, "Confirm restore");
+    assert!(
+        app.saves_states.single_file.job.is_some(),
+        "the restore starts once the list is in"
     );
 }

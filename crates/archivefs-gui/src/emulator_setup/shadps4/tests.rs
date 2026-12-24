@@ -634,7 +634,7 @@ fn the_gamer_view_never_presents_a_shadps4_launch_as_plainly_ready() {
 }
 /// A gone chosen shadPS4 (the owner's `~/Applications/shadPS4/shadps4`) is
 /// refused on shadPS4's own entry with the shared sentence, shown as it is
-/// so the card offers Choose another and Look again; a chosen copy that is
+/// so the card offers Fix and Look again; a chosen copy that is
 /// there, or no choice, keeps shadPS4's own refusal.
 #[test]
 fn a_gone_chosen_shadps4_is_refused_with_the_chosen_copy_sentence() {

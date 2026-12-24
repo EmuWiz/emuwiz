@@ -62,6 +62,7 @@ fn facts(profiles: Vec<AmigaProfileFacts>) -> AmigaEnvironmentFacts {
         discovery_available: true,
         whdload: None,
         adf_identity: None,
+        chosen_trouble: Vec::new(),
     }
 }
 

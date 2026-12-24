@@ -423,6 +423,21 @@ pub(crate) enum DialogAction {
 /// "changed since it was reviewed" refusal is turned into plain language and
 /// the internal "database error:" prefix never reaches the screen.
 pub(crate) fn rebind_refusal_text(message: &str) -> String {
+    if let Some((refusal, games)) =
+        message.rsplit_once(archivefs_core::catalogue_health::CHECKS_CARRIED_OVER)
+    {
+        let why = if refusal.contains(archivefs_core::catalogue_health::REBIND_REVIEW_AGAIN) {
+            "The folder changed after you checked it, so it was not confirmed. Check it again to \
+             continue."
+                .to_string()
+        } else {
+            rebind_refusal_text(refusal.trim_end())
+        };
+        return format!(
+            "{why} The saved checks were already carried over to the drive's new number (games: \
+             {games}). They only count for files that have not changed."
+        );
+    }
     if message.contains(archivefs_core::catalogue_health::REBIND_REVIEW_AGAIN) {
         return "The folder changed after you checked it, so nothing was accepted. Check it \
                 again to continue."
@@ -469,6 +484,9 @@ const WHAT_STAYS: &str = "Your games' names, their saves and what EmuWiz has ver
      all stay. No game file is changed.";
 const DIALOG_WIDTH: f32 = 560.0;
 
+/// Kept free at the right of the dialog's scrolling text.
+const SCROLL_BAR_ROOM: f32 = 16.0;
+
 /// The check of a folder that is on another drive than before. A fixed width,
 /// the text scrolls, and the buttons below it are always on screen. Escape and
 /// a click beside it close it without accepting anything.
@@ -489,8 +507,10 @@ pub(crate) fn show_rebind_dialog(
         egui::ScrollArea::vertical()
             .id_salt("check_game_folder_text")
             .max_height((screen.y - 260.0).max(120.0))
+            .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.set_width(width);
+                // Beside the scroll bar, never under it.
+                ui.set_width(width - SCROLL_BAR_ROOM);
                 // The line below cuts a long path off at its end, which is
                 // the part that says which folder it is.
                 if let Some(name) = path.file_name() {
@@ -1264,6 +1284,12 @@ mod tests {
             assert!(visible, "{label} is on screen: {after:?}");
             assert_eq!(before, after, "{label} stays where it is");
         }
+        let (heading, _) = painted(&last, "Check this game folder").unwrap();
+        let (copy, _) = painted(&last, "Copy").unwrap();
+        assert!(
+            copy.right() <= heading.left() + DIALOG_WIDTH - SCROLL_BAR_ROOM + 1.0,
+            "Copy stays clear of the scroll bar: {copy:?}"
+        );
         let escape = egui::Event::Key {
             key: egui::Key::Escape,
             physical_key: None,
@@ -1385,6 +1411,17 @@ mod tests {
         assert!(shown.contains("changed after you checked it"));
         assert!(shown.contains("nothing was accepted"));
         assert!(!shown.contains("database error"));
+        // Something was done already: never "nothing was accepted".
+        let carried = format!(
+            "database error: {stale}. {}12",
+            archivefs_core::catalogue_health::CHECKS_CARRIED_OVER
+        );
+        let shown = rebind_refusal_text(&carried);
+        assert!(shown.contains("was not confirmed"), "{shown}");
+        assert!(shown.contains("already carried over"), "{shown}");
+        assert!(shown.contains("(games: 12)"), "{shown}");
+        assert!(!shown.contains("nothing was accepted"), "{shown}");
+        assert!(!shown.contains("database error"), "{shown}");
         assert_eq!(
             rebind_refusal_text(
                 "database error: the source folder cannot be reached right now; reconnect it and try again"

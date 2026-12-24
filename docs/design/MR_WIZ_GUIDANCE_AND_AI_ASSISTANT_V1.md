@@ -4,7 +4,7 @@ Status: design for review; no implementation authorised by this document.
 
 > **Phase 1 backend implemented.** The typed model, the deterministic selector, the script catalogue and the repeat model now exist in `crates/archivefs-gui/src/gui_v2/guidance/`; see [MR_WIZ_GUIDANCE_PHASE1_CURRENT_STATE.md](MR_WIZ_GUIDANCE_PHASE1_CURRENT_STATE.md) for what was built, where it deliberately differs from this design, and what is deferred. GUI placement and all AI work remain unimplemented.
 
-Audited base: `b9d82821a7d6f1cbb5f9362ea7eaf52bc28738a5`, authoritative main at the start of this task. Worktree: `/home/davedap/emuwiz-mr-wiz-guidance-design`; branch: `docs/mr-wiz-guidance-ai-design`. Production code, dependencies and provider configuration are unchanged. This design selects no AI provider, model, SDK or deployment service.
+Audited base: `b9d82821a7d6f1cbb5f9362ea7eaf52bc28738a5`, authoritative main at the start of this task. Worktree: `/home/user/emuwiz-mr-wiz-guidance-design`; branch: `docs/mr-wiz-guidance-ai-design`. Production code, dependencies and provider configuration are unchanged. This design selects no AI provider, model, SDK or deployment service.
 
 ## 1. Purpose and current audit
 

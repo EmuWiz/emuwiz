@@ -465,7 +465,7 @@ impl App {
         vec![
             Figure {
                 label: "Total Games",
-                value: library(self.library.games.len()),
+                value: library(self.library.total()),
                 route: Route::BrowsePlay,
             },
             Figure {
@@ -567,22 +567,36 @@ impl App {
         }
         found.sort_by_key(|(_, games)| std::cmp::Reverse(*games));
         let mut open = false;
+        let toggle = ui.id().with("home_storage_folders");
+        let mut listed = ui.data_mut(|data| data.get_persisted::<bool>(toggle).unwrap_or(false));
         neon::panel(ui, Some(neon::GOLD), |ui| {
-            ui.label(
-                RichText::new(storage_title(&found))
-                    .size(page_kit::H3)
-                    .strong()
-                    .color(blue::PRIMARY_TEXT),
-            );
+            // One line: what is away, the button, and where the folders are.
             ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(storage_title(&found))
+                        .size(page_kit::BODY)
+                        .strong()
+                        .color(blue::PRIMARY_TEXT),
+                );
                 open = neon::outline_button(ui, None, "Review game folders").clicked();
+                if ui
+                    .small_button(if listed {
+                        "Hide folders"
+                    } else {
+                        "Show folders"
+                    })
+                    .on_hover_text("Nothing has been removed from your library.")
+                    .clicked()
+                {
+                    listed = !listed;
+                }
+            });
+            if listed {
                 ui.label(
                     RichText::new("Nothing has been removed from your library.")
                         .size(page_kit::SMALL)
                         .color(blue::SECONDARY_TEXT),
                 );
-            });
-            ui.collapsing("Show folders", |ui| {
                 for (finding, games) in found.iter().take(MAX_STORAGE_LINES) {
                     ui.label(
                         RichText::new(storage_line(finding, *games))
@@ -597,8 +611,9 @@ impl App {
                         RichText::new(format!("And {more} more {folders}.")).size(page_kit::BODY),
                     );
                 }
-            });
+            }
         });
+        ui.data_mut(|data| data.insert_persisted(toggle, listed));
         ui.add_space(GAP);
         if open {
             self.go(Route::Section(Section::Sources));
@@ -845,19 +860,25 @@ impl App {
                 pictured: true,
             });
         }
-        let unsorted = self
-            .library
-            .platforms
-            .get(UNKNOWN_PLATFORM)
-            .copied()
-            .unwrap_or(0);
-        if self.loaded && unsorted > 0 {
+        // The one count of the collection, the same as on Identify Games:
+        // folders that wait for a system, without records whose file is gone.
+        // No number is said before the games were counted.
+        let (folders, unsorted) = self.auto_identify.counts.as_ref().map_or((0, 0), |counts| {
+            let decisions = &counts.decisions;
+            (decisions.folders_to_ask().count(), decisions.games_to_ask())
+        });
+        if unsorted > 0 {
             let words = if unsorted == 1 {
                 "One game has no system yet. Detect Systems can help sort it.".to_owned()
             } else {
                 format!(
-                    "{} games have no system yet. Detect Systems can help sort them.",
-                    grouped(unsorted)
+                    "{} games in {} have no system yet. Detect Systems can help sort them.",
+                    grouped(unsorted),
+                    if folders == 1 {
+                        "one folder".to_owned()
+                    } else {
+                        format!("{} folders", grouped(folders))
+                    }
                 )
             };
             let action = nav_groups::entry("detect-systems")
@@ -875,7 +896,7 @@ impl App {
         else {
             // No tip applies: Mr Wizzy still says hello, so Home always has him.
             return self.loaded.then(|| WizzyLine {
-                words: friendly_greeting(self.library.games.len()),
+                words: friendly_greeting(self.library.total()),
                 action: (!self.library.games.is_empty())
                     .then_some(("Open my games", Route::BrowsePlay)),
                 pictured: true,

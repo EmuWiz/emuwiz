@@ -2907,6 +2907,9 @@ fn a_sheet_restored_before_the_journal_update_is_recovered_and_undone() {
             == crate::dat::rename_apply::reconcile::RecoveryIssueKind::RenameConfirmed),
         "{issues:?}"
     );
+    // The preview does not hold what this Undo finishes.
+    let outlook = super::game_rename::undo_save_outlook(&reopened).unwrap();
+    assert_eq!((outlook.games.len(), outlook.held.len()), (1, 0));
     super::game_rename::undo_rename_by_id(&lib.journal(), &reopened.transaction_id, &no_cancel())
         .unwrap();
     assert_eq!(snapshot(&dir), before);
@@ -3569,6 +3572,333 @@ fn a_case_only_collision_between_two_windowed_renames_is_caught() {
     assert!(!dir.join("Same.nes").exists() && !dir.join("SAME.nes").exists());
 }
 
+/// A drive got another number since the rename. The save has no library row,
+/// so only the game's record can prove the drive; without that proof the game
+/// and its save both stay. A save on another drive that nothing proves goes
+/// back as one that changed since does: it is certainly this game's.
+#[test]
+fn a_game_and_its_save_go_back_together_after_a_drive_got_another_number() {
+    use crate::dat::rename_apply::drive_number::UNPROVEN;
+    use crate::dat::rename_apply::drive_number::testing::{record_another_number, recorded_roots};
+    use std::os::unix::fs::MetadataExt;
+    // (save on another drive than the game, game's number changed, save's
+    // number changed, the game's record proves its drive, all goes back)
+    for case in [
+        (false, true, true, true, true),
+        (false, true, true, false, false),
+        (true, true, false, true, true),
+        (true, false, true, true, true),
+        (true, true, true, true, true),
+    ] {
+        let (elsewhere, game_changed, save_changed, provable, goes_back) = case;
+        let lib = Lib::new("Zelda.nes", Some("nes"));
+        let other = tempfile::tempdir_in("/dev/shm").unwrap();
+        let saves = if elsewhere {
+            other.path().to_path_buf()
+        } else {
+            lib.temp.path().join("ra-saves")
+        };
+        std::fs::create_dir_all(&saves).unwrap();
+        let save = saves.join("Zelda.srm");
+        std::fs::write(&save, b"save").unwrap();
+        let drive = |path: &Path| std::fs::metadata(path).unwrap().dev();
+        if elsewhere {
+            assert_ne!(drive(&save), drive(&lib.game), "two drives are needed");
+        }
+        let locations = saves_in(&saves);
+        let preview =
+            preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &locations).unwrap();
+        let mut tx = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &locations)
+            .unwrap()
+            .transaction;
+        assert_eq!(tx.entries.len(), 2);
+        let mut proven = true;
+        for entry in &mut tx.entries {
+            let is_save = entry.unknown.contains_key(SAVE_ENTRY_KEY);
+            if is_save && save_changed {
+                // Far from any number in use, as another drive's would be.
+                record_another_number(entry, if elsewhere { 1 << 40 } else { 1 });
+            } else if !is_save && game_changed {
+                proven = record_another_number(entry, 1);
+                for root in recorded_roots(entry) {
+                    if !provable {
+                        root["filesystem_id"] = serde_json::json!([0, 0, 0, 0, 0, 0, 0, 0]);
+                    }
+                }
+            }
+        }
+        crate::dat::rename_apply::write_journal(&lib.journal(), &tx).unwrap();
+        let undone =
+            rollback_organisation_transaction(&mut tx, &lib.journal(), &no_cancel(), &lib.root);
+        let back = goes_back && proven;
+        assert_eq!(lib.game.exists(), back, "{case:?}: {undone:?}");
+        assert_eq!(save.exists(), back, "{case:?}: {undone:?}");
+        assert_eq!(saves.join("Zelda (USA).srm").exists(), !back, "{case:?}");
+        if back {
+            assert_eq!(std::fs::read(&save).unwrap(), b"save");
+            assert_eq!(lib.id_at(&lib.game), Some(lib.id));
+        } else {
+            let held = undone.unwrap().kept_for_retroarch;
+            assert_eq!(held.len(), 1, "{case:?}");
+            assert!(held[0].reason.contains(UNPROVEN), "{}", held[0].reason);
+        }
+    }
+}
+
+/// `id`'s journal as if its drive had another number at the rename. Whether
+/// its record proves the drive all the same.
+fn renumber(lib: &Lib, id: &str) -> (crate::dat::rename_apply::RenameTransaction, bool) {
+    use crate::dat::rename_apply::drive_number::testing::record_another_number;
+    let path = crate::dat::rename_apply::journal_path(&lib.journal(), id).unwrap();
+    let mut tx = crate::dat::rename_apply::read_journal(&path).unwrap();
+    let mut proven = false;
+    for entry in &mut tx.entries {
+        proven |= record_another_number(entry, 1);
+    }
+    crate::dat::rename_apply::write_journal(&lib.journal(), &tx).unwrap();
+    (tx, proven)
+}
+
+/// Another drive number, a save played since and a save made since, in one
+/// Undo: the preview promises what Undo then does.
+#[test]
+fn an_undo_after_a_new_drive_number_takes_the_saves_played_and_made_since() {
+    use crate::dat::rename_apply::drive_number::UNPROVEN;
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let nes = lib.root.join("nes");
+    std::fs::write(nes.join("Quest.srm"), b"before").unwrap();
+    let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+    let id = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+        .unwrap()
+        .transaction
+        .transaction_id;
+    std::fs::write(nes.join("Quest (USA).srm"), b"played since, longer").unwrap();
+    std::fs::write(nes.join("Quest (USA).state1"), b"made since").unwrap();
+    let (tx, proven) = renumber(&lib, &id);
+    let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+    let undone = super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel());
+    if !proven {
+        // A filesystem without an identity of its own: all of it stays.
+        assert!(outlook.held[0].reason.contains(UNPROVEN));
+        assert!(undone.unwrap_err().contains(UNPROVEN));
+        assert!(nes.join("Quest (USA).srm").exists() && !lib.game.exists());
+        return;
+    }
+    assert!(outlook.held.is_empty(), "{:?}", outlook.held);
+    assert_eq!(outlook.games, vec![("Quest.nes".to_string(), 2)]);
+    undone.unwrap();
+    assert!(lib.game.exists() && !nes.join("Quest (USA).nes").exists());
+    assert_eq!(lib.id_at(&lib.game), Some(lib.id));
+    for (name, wanted) in [
+        ("Quest.srm", b"played since, longer".as_slice()),
+        ("Quest.state1", b"made since".as_slice()),
+    ] {
+        assert_eq!(std::fs::read(nes.join(name)).unwrap(), wanted, "{name}");
+    }
+}
+
+/// Reviewer C D1: a save on another drive that nothing proves and that differs
+/// in more than the drive's number may be an older copy of that drive. The
+/// game stays with it, and the preview says so too.
+#[test]
+fn a_changed_save_on_an_unproven_drive_keeps_the_game() {
+    use crate::dat::rename_apply::drive_number::testing::record_another_number;
+    let lib = Lib::new("Zelda.nes", Some("nes"));
+    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let locations = saves_in(other.path());
+    std::fs::write(other.path().join("Zelda.srm"), b"save").unwrap();
+    let preview = preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &locations).unwrap();
+    let mut tx = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &locations)
+        .unwrap()
+        .transaction;
+    for entry in &mut tx.entries {
+        if entry.unknown.contains_key(SAVE_ENTRY_KEY) {
+            record_another_number(entry, 1 << 40);
+        }
+    }
+    crate::dat::rename_apply::write_journal(&lib.journal(), &tx).unwrap();
+    let save = other.path().join("Zelda (USA).srm");
+    std::fs::write(&save, b"an older copy").unwrap();
+    let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+    assert!(outlook.games.is_empty() && outlook.held.len() == 1);
+    let held = rollback_organisation_transaction(&mut tx, &lib.journal(), &no_cancel(), &lib.root)
+        .unwrap()
+        .kept_for_retroarch;
+    for held in [&outlook.held, &held] {
+        let why = &held[0].reason;
+        assert!(why.contains("whether this is the same drive"), "{why}");
+        // By hand only when it is the same drive: a copy's save must stay.
+        let by_hand = "If it is the same drive and you played since, rename the game again";
+        assert!(why.contains(by_hand), "{why}");
+        assert_eq!(why.matches("rename the game again").count(), 1, "{why}");
+    }
+    assert_eq!(std::fs::read(&save).unwrap(), b"an older copy");
+    assert!(!lib.game.exists() && !other.path().join("Zelda.srm").exists());
+}
+
+/// Reviewer C D2: a game without saves on a drive that nothing proves: the
+/// preview does not promise the old name that Undo then refuses.
+#[test]
+fn the_preview_holds_a_game_without_saves_on_an_unproven_drive() {
+    use crate::dat::rename_apply::drive_number::UNPROVEN;
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+    let mut tx = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+        .unwrap()
+        .transaction;
+    let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+    assert_eq!(outlook.games, vec![("Quest.nes".to_string(), 0)]);
+    // Only the file's number: no recorded folder has it, so none proves it.
+    tx.entries[0].identity.dev += 1;
+    crate::dat::rename_apply::write_journal(&lib.journal(), &tx).unwrap();
+    let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+    assert!(outlook.games.is_empty());
+    assert_eq!(outlook.held.len(), 1);
+    assert!(outlook.held[0].reason.contains(UNPROVEN));
+    let id = tx.transaction_id.clone();
+    super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap_err();
+    assert!(!lib.game.exists());
+}
+
+/// Reviewer C L1: a game without saves whose own file changed, is gone or is
+/// a copy is not promised its old name: the preview and Undo say the same.
+#[test]
+fn the_preview_holds_a_game_without_saves_whose_file_is_another() {
+    for case in ["changed", "gone", "a copy"] {
+        let lib = Lib::new("Quest.nes", Some("nes"));
+        let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+        let tx = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+            .unwrap()
+            .transaction;
+        let renamed = tx.entries[0].destination_path.clone();
+        let aside = lib.temp.path().join("aside");
+        match case {
+            "changed" => std::fs::write(&renamed, b"patched since, longer").unwrap(),
+            "gone" => std::fs::rename(&renamed, &aside).unwrap(),
+            _ => {
+                std::fs::rename(&renamed, &aside).unwrap();
+                std::fs::copy(&aside, &renamed).unwrap();
+            }
+        }
+        let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+        assert!(outlook.games.is_empty(), "{case}: {:?}", outlook.games);
+        assert_eq!(outlook.held.len(), 1, "{case}");
+        let id = tx.transaction_id.clone();
+        super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap_err();
+        assert!(!lib.game.exists(), "{case}");
+    }
+}
+
+/// The look compares the kind too: a renamed link is the recorded one, a file
+/// in its place or a link in a file's place is not.
+#[cfg(unix)]
+#[test]
+fn the_look_before_an_undo_knows_a_renamed_link() {
+    use crate::dat::rename_apply::{identity::capture_identity, rollback::looks_unchanged};
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+    let applied =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let mut entry = applied.transaction.entries[0].clone();
+    assert!(looks_unchanged(&entry));
+    let file = entry.destination_path.clone();
+    let link = lib.temp.path().join("link.nes");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    entry.destination_path = link.clone();
+    assert!(!looks_unchanged(&entry), "a link where a file was");
+    entry.identity = capture_identity(&link).unwrap();
+    assert!(looks_unchanged(&entry), "the recorded link");
+    std::fs::remove_file(&link).unwrap();
+    std::fs::write(&link, b"a file now").unwrap();
+    assert!(!looks_unchanged(&entry), "a file where a link was");
+}
+
+/// A set of a playlist and two cue sheets with one disc's save changed on a
+/// drive that nothing proves: every file and every save stays.
+#[test]
+fn a_disc_set_stays_whole_with_a_changed_save_on_an_unproven_drive() {
+    use crate::dat::rename_apply::drive_number::testing::record_another_number;
+    let mut lib = Lib::new("other.nes", Some("nes"));
+    let m3u = multi_disc_set(&mut lib);
+    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let locations = saves_in(other.path());
+    for save in ["Final (Disc 1).srm", "Final (Disc 2).srm"] {
+        std::fs::write(other.path().join(save), b"save").unwrap();
+    }
+    let preview = preview_disc_set_rename(&lib.db, &m3u, "Final Fantasy", 1, &locations).unwrap();
+    let mut tx = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &locations)
+        .unwrap()
+        .transaction;
+    for entry in &mut tx.entries {
+        if entry.unknown.contains_key(SAVE_ENTRY_KEY) {
+            record_another_number(entry, 1 << 40);
+        }
+    }
+    crate::dat::rename_apply::write_journal(&lib.journal(), &tx).unwrap();
+    std::fs::write(
+        other.path().join("Final Fantasy (Disc 2).srm"),
+        b"an older copy",
+    )
+    .unwrap();
+    let dir = lib.root.join("nes");
+    let (games, saves) = (snapshot(&dir), snapshot(other.path()));
+    let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+    assert!(outlook.games.is_empty(), "{:?}", outlook.games);
+    let id = tx.transaction_id.clone();
+    super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap_err();
+    assert_eq!(snapshot(&dir), games);
+    assert_eq!(snapshot(other.path()), saves);
+}
+
+/// The same for a set of a playlist and two cue sheets: every name, every
+/// sheet's text and the saves of both discs.
+#[test]
+fn a_disc_set_and_its_saves_go_back_after_a_new_drive_number() {
+    let mut lib = Lib::new("other.nes", Some("nes"));
+    let m3u = multi_disc_set(&mut lib);
+    let dir = lib.root.join("nes");
+    std::fs::write(dir.join("Final (Disc 2).srm"), b"disc two").unwrap();
+    let mut before = snapshot(&dir);
+    let preview = preview_disc_set_rename(&lib.db, &m3u, "Final Fantasy", 1, &none()).unwrap();
+    let id = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+        .unwrap()
+        .transaction
+        .transaction_id;
+    let played = dir.join("Final Fantasy (Disc 2).srm");
+    assert!(played.exists());
+    std::fs::write(&played, b"disc two, played since").unwrap();
+    std::fs::write(dir.join("Final Fantasy.srm"), b"made since").unwrap();
+    let after = snapshot(&dir);
+    let (tx, proven) = renumber(&lib, &id);
+    let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+    assert_eq!(outlook.held.is_empty(), proven, "{:?}", outlook.held);
+    let undone = super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel());
+    assert_eq!(undone.is_ok(), proven, "{undone:?}");
+    if proven {
+        for (name, bytes) in &mut before {
+            if name == "Final (Disc 2).srm" {
+                *bytes = b"disc two, played since".to_vec();
+            }
+        }
+        before.push(("Final.srm".into(), b"made since".to_vec()));
+        before.sort();
+        assert_eq!(snapshot(&dir), before);
+    } else {
+        assert_eq!(snapshot(&dir), after, "all of it stays");
+    }
+}
+
+/// A 7z or RAR is never renamed by hand, so that is not advised.
+#[test]
+fn an_unproven_drive_does_not_advise_renaming_a_7z() {
+    use crate::dat::rename_apply::drive_number::{UNPROVEN, unproven};
+    for (name, by_hand) in [("Game.nes", true), ("Game.7z", false), ("Game.rar", false)] {
+        let said = unproven(Path::new(name));
+        assert!(said.starts_with(UNPROVEN));
+        assert_eq!(said.contains("rename it again"), by_hand, "{name}");
+    }
+}
+
 /// O8 (reviewer C B1): a game with no save yet that RetroArch has loaded is
 /// not renamed (its first save would keep the old name), wherever RetroArch
 /// keeps saves; open with another game it is renamed with a notice.
@@ -3913,6 +4243,156 @@ fn two_games_in_one_step(lib: &mut Lib, group: Option<&str>) -> String {
     journals[0].transaction_id.clone()
 }
 
+/// Reviewer C L1: an Undo was cut off with Hero back at its old name and not
+/// yet settled, and Quest cannot go back. The preview says a file is in
+/// flight, and the next Undo settles Hero although Quest is held.
+#[test]
+fn an_interrupted_undo_is_finished_although_the_other_game_is_held() {
+    use crate::dat::rename_apply::model::EntryState;
+    for save_in_the_way in [true, false] {
+        let mut lib = Lib::new("Quest_X.nes", Some("nes"));
+        let id = if save_in_the_way {
+            two_games_one_held(&mut lib, None)
+        } else {
+            two_games_step(&mut lib)
+        };
+        let nes = lib.root.join("nes");
+        if !save_in_the_way {
+            std::fs::write(nes.join("Quest.nes"), b"patched since, longer").unwrap();
+        }
+        let quest = std::fs::read(nes.join("Quest.nes")).unwrap();
+        let path = crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap();
+        let mut tx = crate::dat::rename_apply::read_journal(&path).unwrap();
+        std::fs::rename(nes.join("Hero.nes"), nes.join("Hero_X.nes")).unwrap();
+        for entry in &mut tx.entries {
+            if entry.source_path.ends_with("Hero_X.nes") {
+                entry.state = EntryState::RollingBack;
+            }
+        }
+        tx.state = TransactionState::RollbackFailed;
+        crate::dat::rename_apply::write_journal(&lib.journal(), &tx).unwrap();
+
+        let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+        assert!(outlook.games.is_empty(), "{:?}", outlook.games);
+        assert_eq!((outlook.held.len(), outlook.in_flight), (1, 1));
+
+        super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap_err();
+        let after = crate::dat::rename_apply::read_journal(&path).unwrap();
+        for entry in &after.entries {
+            let hero = entry.source_path.ends_with("Hero_X.nes");
+            assert_eq!(entry.state == EntryState::RolledBack, hero, "{entry:?}");
+        }
+        assert!(nes.join("Hero_X.nes").exists() && !nes.join("Hero.nes").exists());
+        assert_eq!(std::fs::read(nes.join("Quest.nes")).unwrap(), quest);
+        let outlook = super::game_rename::undo_save_outlook(&after).unwrap();
+        assert_eq!((outlook.held.len(), outlook.in_flight), (1, 0));
+    }
+}
+
+/// The look before an Undo of a very large rename: thousands of games, each
+/// looked at once. Looking through all of them for each one took minutes.
+#[test]
+fn the_look_before_an_undo_of_nine_thousand_games_looks_at_each_once() {
+    use super::game_groups::TEST_LOOKED_AT;
+    use crate::dat::rename_apply::identity::capture_identity;
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+    let applied =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let many = lib.temp.path().join("many");
+    std::fs::create_dir(&many).unwrap();
+    let (mut timed, mut steps) = (Vec::new(), Vec::new());
+    for count in [3_000, 9_000] {
+        let mut tx = applied.transaction.clone();
+        let one = tx.entries.remove(0);
+        for n in 0..count {
+            let file = many.join(format!("Game {n} (USA).nes"));
+            std::fs::write(&file, n.to_string()).unwrap();
+            let mut entry = one.clone();
+            entry.unknown.clear();
+            entry.source_path = many.join(format!("Game {n}.nes"));
+            entry.identity = capture_identity(&file).unwrap();
+            entry.destination_path = file;
+            tx.entries.push(entry);
+        }
+        let before = TEST_LOOKED_AT.get();
+        let started = std::time::Instant::now();
+        let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+        timed.push(started.elapsed());
+        assert_eq!((outlook.games.len(), outlook.held.len()), (count, 0));
+        // All of them gone: each is held, once.
+        for entry in &mut tx.entries {
+            entry.destination_path.set_extension("gone");
+        }
+        let started = std::time::Instant::now();
+        let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+        timed.push(started.elapsed());
+        assert_eq!((outlook.games.len(), outlook.held.len()), (0, count));
+        steps.push(TEST_LOOKED_AT.get() - before);
+    }
+    eprintln!("3,000 and 9,000 games, each back and held: {timed:?}");
+    // Three times the games, three times the work: never each game against all.
+    assert!(steps[0] > 0);
+    assert_eq!(steps[1], steps[0] * 3);
+}
+
+/// A disc set, its tracks and every disc's save are one group; another game
+/// and its save are not in it.
+#[test]
+fn one_game_and_everything_of_it_is_one_group() {
+    use super::game_groups::GameGroups;
+    use crate::database::organisation_paths::{COMPANION_KEY, DISC_SET_KEY};
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+    let applied =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let one = &applied.transaction.entries[0];
+    let entry = |name: &str, tie: Option<(&str, serde_json::Value)>| {
+        let mut entry = one.clone();
+        entry.unknown.clear();
+        entry.source_path = PathBuf::from(name);
+        if let Some((key, value)) = tie {
+            entry.unknown.insert(key.into(), value);
+        }
+        entry
+    };
+    let set = || Some((DISC_SET_KEY, serde_json::json!({"lead": "/g/Final.m3u"})));
+    let of = |lead: &str| Some((COMPANION_KEY, serde_json::json!({ "lead": lead })));
+    let save = |game: &str| Some((SAVE_ENTRY_KEY, serde_json::json!({ "game": game })));
+    let entries = [
+        entry("/g/Final (Disc 2).srm", save("/g/Final (Disc 2).cue")),
+        entry("/g/Final.m3u", set()),
+        entry("/g/Other.nes", None),
+        entry("/g/Final (Disc 1).cue", set()),
+        entry("/g/Final (Disc 2).cue", set()),
+        entry("/g/Final (Disc 2).bin", of("/g/Final (Disc 2).cue")),
+        entry("/g/Other.srm", save("/g/Other.nes")),
+    ];
+    let groups = GameGroups::new(&entries);
+    let names = |entry| -> Vec<&Path> {
+        groups
+            .of(entry)
+            .iter()
+            .map(|member| member.source_path.as_path())
+            .collect()
+    };
+    let other = ["/g/Other.nes", "/g/Other.srm"].map(Path::new);
+    for (index, entry) in entries.iter().enumerate() {
+        let found = names(entry);
+        if [2, 6].contains(&index) {
+            assert_eq!(found, other);
+        } else {
+            assert_eq!(found.len(), 5, "{found:?}");
+            assert!(other.iter().all(|name| !found.contains(name)));
+        }
+    }
+    // The track is named after its sheet, the discs and the game are not.
+    let own: Vec<bool> = [1, 2, 3, 4, 5]
+        .map(|index| groups.can_own_saves(&entries[index]))
+        .to_vec();
+    assert_eq!(own, [true, true, true, true, false]);
+}
+
 /// Reviewer C B1: a batch Undo that held one game back is never reported
 /// as fully undone, from History (by id) nor as a bulk-rename group; the
 /// held game is named with why, the other is back, nothing is overwritten.
@@ -4012,6 +4492,25 @@ fn quest_with_its_own_save() -> (Lib, String) {
         .transaction_id;
     assert!(lib.root.join("nes").join("Quest (USA).srm").exists());
     (lib, id)
+}
+
+/// A file of the game that is gone, its save or the game itself: connecting
+/// its drive may help, renaming the game again cannot.
+#[test]
+fn a_held_game_with_a_missing_file_says_what_can_help() {
+    for gone in ["Quest (USA).srm", "Quest (USA).nes"] {
+        let (lib, id) = quest_with_its_own_save();
+        let nes = lib.root.join("nes");
+        std::fs::remove_file(nes.join(gone)).unwrap();
+        let before = files_of(&[&nes]);
+        let why =
+            super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap_err();
+        assert!(why.contains(gone), "{why}");
+        assert!(why.contains("connect it and press Undo again"), "{why}");
+        assert!(why.contains("nothing left to do here"), "{why}");
+        assert!(!why.contains("rename the game again"), "{why}");
+        assert_eq!(files_of(&[&nes]), before, "{why}");
+    }
 }
 
 /// Reviewer C R1: a held game keeps every file of its own, the save renamed
@@ -4846,6 +5345,22 @@ fn a_set_moved_by_folder_check_takes_the_save_of_a_disc_played_directly() {
         vec![(old.join("Game (Disc 1).srm"), new.join("Game (Disc 1).srm"))]
     );
 
+    // The same after the drive got another number.
+    let mut then = transaction.clone();
+    let mut proven = false;
+    for entry in &mut then.entries {
+        proven |= crate::dat::rename_apply::drive_number::testing::record_another_number(entry, 1);
+    }
+    let now = crate::dat::rename_apply::with_numbers_now(&then);
+    let found = super::game_rename::first_save_on_undo(&now, &none()).unwrap();
+    assert_eq!(found.carry.len(), 1, "{:?}", found.held);
+    let same = now
+        .entries
+        .iter()
+        .zip(&transaction.entries)
+        .all(|(now, moved)| now.identity.dev == moved.identity.dev);
+    assert_eq!(same, proven, "every file of the set goes by the one record");
+
     // Another save in the way at the old place: the whole set is held.
     std::fs::write(old.join("Game (Disc 1).srm"), b"another save").unwrap();
     let found = super::game_rename::first_save_on_undo(&transaction, &none()).unwrap();
@@ -5234,4 +5749,279 @@ fn an_interrupted_undo_says_nothing_more_was_undone() {
         before.contains("Nothing was undone") && !before.contains("more"),
         "{before}"
     );
+}
+
+/// After an Undo that did not finish, the old names it still needs (the
+/// game's and its save's) are reserved: another game may not take them, the
+/// game itself may go back to its own old name, and once Try Undo goes
+/// through no name stays blocked. A rename that matches no reserved name
+/// looks at the disk not once.
+#[test]
+fn an_unfinished_undo_keeps_its_old_names_until_it_finishes() {
+    use super::game_rename::{FREE_LOOKS, names_an_undo_needs, refuse_if_unfinished_rename};
+    let (mut lib, games, previews) = three_games();
+    let nes = lib.root.join("nes");
+    // B has a save, renamed with it.
+    std::fs::write(nes.join("B.srm"), b"b save").unwrap();
+    let previews: Vec<_> = games
+        .iter()
+        .zip(previews)
+        .map(|((old, new, _), _)| {
+            let stem = new.file_stem().unwrap().to_str().unwrap();
+            preview_game_rename(&lib.db, old, stem, 1, &none()).unwrap()
+        })
+        .collect();
+    let refs: Vec<_> = previews.iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let id = apply_game_rename_batch(
+        &refs,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &none(),
+    )
+    .unwrap()
+    .transaction
+    .transaction_id;
+    assert!(nes.join("B new.srm").exists());
+    // B is away: the Undo puts A and C back and cannot do B.
+    let away = lib.temp.path().join("away-B new.nes");
+    std::fs::rename(&games[1].1, &away).unwrap();
+    let _ = undo_rename_by_id(&lib.journal(), &id, &no_cancel());
+    assert!(games[0].0.exists() && games[2].0.exists());
+    let journal_file = crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap();
+    let journal = || crate::dat::rename_apply::read_journal(&journal_file).unwrap();
+    let needed: Vec<PathBuf> = names_an_undo_needs(&journal())
+        .into_iter()
+        .map(|n| n.0)
+        .collect();
+    assert!(
+        needed.contains(&games[1].0) && needed.contains(&nes.join("B.srm")),
+        "{needed:?}"
+    );
+
+    // Another game whose SAVE would take B.srm is refused; nothing moves.
+    let other = add_disc_file(&mut lib, "Other.unf", "other game", Some("nes"));
+    std::fs::write(nes.join("Other.srm"), b"other save").unwrap();
+    let preview = preview_game_rename(&lib.db, &other, "B", 1, &none()).unwrap();
+    assert!(
+        preview
+            .saves
+            .iter()
+            .any(|s| s.destination == nes.join("B.srm")),
+        "{:?}",
+        preview.saves
+    );
+    let why = refuse_if_unfinished_rename(&preview, &lib.journal()).unwrap_err();
+    assert!(why.contains("B.srm is the old name"), "{why}");
+    assert!(other.exists() && nes.join("Other.srm").exists());
+
+    // A rename that takes no reserved name: no look at the disk at all.
+    let elsewhere = preview_game_rename(&lib.db, &other, "Elsewhere", 1, &none()).unwrap();
+    FREE_LOOKS.with(|looks| looks.set(0));
+    refuse_if_unfinished_rename(&elsewhere, &lib.journal()).unwrap();
+    assert_eq!(FREE_LOOKS.with(std::cell::Cell::get), 0);
+
+    // B back where the rename left it: going back to its own old name is
+    // allowed (it is what the Undo wants).
+    std::fs::rename(&away, &games[1].1).unwrap();
+    let back = preview_game_rename(&lib.db, &games[1].1, "B", 1, &none()).unwrap();
+    refuse_if_unfinished_rename(&back, &lib.journal()).unwrap();
+
+    // Try Undo again goes through, and the reservation ends with it.
+    undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap();
+    assert!(games[1].0.exists() && nes.join("B.srm").exists());
+    assert!(names_an_undo_needs(&journal()).is_empty());
+    assert!(!is_unfinished_rename(&journal()));
+}
+
+/// Named limit: when EVERY game of an Undo is held (here the one game is
+/// away), nothing is written, the record stays plainly Applied and nothing
+/// is reserved; the later Undo refuses, nothing is overwritten.
+#[test]
+fn an_undo_that_holds_every_game_reserves_nothing() {
+    let (lib, id) = quest_with_its_own_save();
+    let nes = lib.root.join("nes");
+    std::fs::rename(
+        nes.join("Quest (USA).nes"),
+        lib.temp.path().join("away-Quest (USA).nes"),
+    )
+    .unwrap();
+    let _ = undo_rename_by_id(&lib.journal(), &id, &no_cancel());
+    let journal = crate::dat::rename_apply::read_journal(
+        &crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(journal.state, TransactionState::Applied);
+    assert!(names_an_undo_needs(&journal).is_empty());
+}
+
+/// Reviewer C on the reserved names: a game an Undo HELD back keeps its old
+/// name reserved (compared without regard to case) against other games; when
+/// the person renames it back by hand, as EmuWiz advises, the reservation
+/// ends by itself (B2.1); an export's links never reserve the real game's
+/// name (B2.2); and is_unfinished_rename keeps its old meaning.
+#[test]
+fn a_held_games_old_name_is_reserved_until_it_is_renamed_back_by_hand() {
+    use super::game_rename::TEST_LIVE_LOCATIONS;
+    use crate::dat::rename_apply::model::TransactionOperation;
+    let (lib, games, previews) = three_games();
+    let refs: Vec<_> = previews.iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let id = apply_game_rename_batch(
+        &refs,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &none(),
+    )
+    .unwrap()
+    .transaction
+    .transaction_id;
+    // RetroArch has B open: the Undo holds B back, A and C go back.
+    TEST_LIVE_LOCATIONS.with(|l| {
+        *l.borrow_mut() = RetroArchSaveLocations {
+            retroarch_running: true,
+            retroarch_open: vec![games[1].1.clone()],
+            ..Default::default()
+        }
+    });
+    let _ = undo_rename_by_id(&lib.journal(), &id, &no_cancel());
+    TEST_LIVE_LOCATIONS.with(|l| *l.borrow_mut() = RetroArchSaveLocations::default());
+    assert!(games[0].0.exists() && games[2].0.exists() && games[1].1.exists());
+    let journal_file = crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap();
+    let journal = || crate::dat::rename_apply::read_journal(&journal_file).unwrap();
+    assert_eq!(journal().state, TransactionState::Applied);
+    assert_eq!(
+        names_an_undo_needs(&journal()),
+        vec![(games[1].0.clone(), games[1].1.clone())]
+    );
+    assert!(!is_unfinished_rename(&journal()));
+
+    // Another game may not take "b.nes" (B.nes on a drive that ignores case).
+    let c_as_b = preview_game_rename(&lib.db, &games[2].0, "b", 1, &none()).unwrap();
+    let why = refuse_if_unfinished_rename(&c_as_b, &lib.journal()).unwrap_err();
+    assert!(why.contains("B.nes is the old name"), "{why}");
+    assert!(games[2].0.exists());
+
+    // An export's links share History; their source is the real game.
+    let mut export = journal();
+    for entry in &mut export.entries {
+        entry.operation = TransactionOperation::CreateSymlink {
+            expected_target: entry.source_path.clone(),
+            destination_root: lib.root.clone(),
+        };
+    }
+    assert!(names_an_undo_needs(&export).is_empty());
+
+    // B renamed back by hand: allowed, and the reservation is over.
+    let back = preview_game_rename(&lib.db, &games[1].1, "B", 1, &none()).unwrap();
+    refuse_if_unfinished_rename(&back, &lib.journal()).unwrap();
+    apply_game_rename(&back, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    assert!(games[1].0.exists());
+    assert!(names_an_undo_needs(&journal()).is_empty());
+}
+
+/// Reviewer C on the reserved names: a game an Undo HELD back (the
+/// transaction stays Applied) keeps its old name reserved too, compared
+/// without regard to case; Bulk Rename holds back only the game that would
+/// take it; a move to another drive is refused; a damaged History record is
+/// named and the run goes on, History out of reach refuses; Undo itself is
+/// never refused and ends the reservation.
+#[test]
+fn a_held_game_keeps_its_old_name_on_every_route_until_its_undo_finishes() {
+    use super::game_rename::{
+        ReservedNames, ReservedWatch, TEST_LIVE_LOCATIONS, names_an_undo_needs,
+    };
+    use super::rename_guard::reserved_names_gate;
+    let (lib, games, previews) = three_games();
+    let refs: Vec<_> = previews.iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let id = apply_game_rename_batch(
+        &refs,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &none(),
+    )
+    .unwrap()
+    .transaction
+    .transaction_id;
+    // RetroArch has B open: the Undo holds B back, A and C go back.
+    TEST_LIVE_LOCATIONS.with(|l| {
+        *l.borrow_mut() = RetroArchSaveLocations {
+            retroarch_running: true,
+            retroarch_open: vec![games[1].1.clone()],
+            ..Default::default()
+        }
+    });
+    let _ = undo_rename_by_id(&lib.journal(), &id, &no_cancel());
+    assert!(games[0].0.exists() && games[2].0.exists() && games[1].1.exists());
+    let journal_file = crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap();
+    let journal = || crate::dat::rename_apply::read_journal(&journal_file).unwrap();
+    assert_eq!(journal().state, TransactionState::Applied);
+    assert_eq!(
+        names_an_undo_needs(&journal()),
+        vec![(games[1].0.clone(), games[1].1.clone())]
+    );
+
+    let reserved = super::run_cache::scoped(|| ReservedNames::read(&lib.journal())).unwrap();
+    let b_lower = lib.root.join("nes/b.nes");
+    // Case: "b.nes" is B.nes's old name on a drive that ignores case.
+    assert!(reserved.conflict(&games[2].0, &b_lower).is_some());
+    // B itself may go back to its own old name.
+    assert!(reserved.conflict(&games[1].1, &games[1].0).is_none());
+
+    // Bulk Rename: only the game (and its save) on the reserved name is held.
+    let mut c_entry = journal().entries[0].clone();
+    c_entry.unknown.clear();
+    c_entry.source_path = games[2].0.clone();
+    c_entry.destination_path = b_lower.clone();
+    let mut other = c_entry.clone();
+    other.source_path = games[0].0.clone();
+    other.destination_path = lib.root.join("nes/A free.nes");
+    let mut gate = reserved_names_gate(
+        ReservedWatch::open(&lib.journal(), "this-run", false).unwrap(),
+        &[c_entry.clone(), other.clone()],
+        Some(Box::new(|_| Some("next gate".into()))),
+    );
+    assert!(gate(&c_entry).unwrap().contains("B.nes is the old name"));
+    assert_eq!(gate(&other).as_deref(), Some("next gate"));
+
+    // A move to another drive (History beside its catalogue) is refused.
+    let catalogue_dir = lib.temp.path().join("profile");
+    std::fs::create_dir_all(&catalogue_dir).unwrap();
+    let sealed =
+        catalogue_dir.join(crate::dat::rename_apply::journal::RENAME_TRANSACTIONS_DIRECTORY);
+    for file in std::fs::read_dir(lib.journal()).unwrap() {
+        let file = file.unwrap().path();
+        if file.is_file() {
+            std::fs::create_dir_all(&sealed).unwrap();
+            std::fs::copy(&file, sealed.join(file.file_name().unwrap())).unwrap();
+        }
+    }
+    let why = crate::transform::plan::refuse_reserved_names(
+        &catalogue_dir.join("library.sqlite3"),
+        &[(games[2].0.clone(), b_lower.clone())],
+    )
+    .unwrap_err();
+    assert!(why.contains("Nothing was moved"), "{why}");
+
+    // A damaged record is named once and the run goes on; History that
+    // cannot be reached refuses.
+    std::fs::write(sealed.join("zz-damaged.json"), b"{ not a journal").unwrap();
+    let read = super::run_cache::scoped(|| ReservedNames::read(&sealed)).unwrap();
+    assert!(read.damaged_notice().unwrap().contains("Open History"));
+    let unreachable = lib.temp.path().join("a-file-not-a-folder");
+    std::fs::write(&unreachable, b"x").unwrap();
+    assert!(super::run_cache::scoped(|| ReservedNames::read(&unreachable)).is_err());
+
+    // Undo pressed again is never refused by the reservation, and ends it.
+    TEST_LIVE_LOCATIONS.with(|l| *l.borrow_mut() = RetroArchSaveLocations::default());
+    undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap();
+    assert!(games[1].0.exists());
+    assert!(names_an_undo_needs(&journal()).is_empty());
 }

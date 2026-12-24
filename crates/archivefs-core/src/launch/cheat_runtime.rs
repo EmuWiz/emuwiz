@@ -714,6 +714,49 @@ pub struct WorkspaceMarker {
     pub owner_start_ticks: Option<u64>,
     pub state: MarkerState,
     pub emulator_pid: Option<u32>,
+    /// RetroArch: settings changed during play that are still to be saved,
+    /// so an EmuWiz restart finishes them. An older journal has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_waiting:
+        Option<super::cheat_runtime_retroarch::settings_writeback::pending::SettingsWaiting>,
+}
+
+/// A launch folder's journal, read only if the folder is provably EmuWiz's.
+pub(crate) fn read_journal(
+    approved_root: &Path,
+    root: &Path,
+) -> Result<WorkspaceMarker, CleanupError> {
+    approved_root_is_ours(approved_root)?;
+    verify_owned(approved_root, root)
+}
+
+/// Whether the EmuWiz that made this journal is still running.
+pub(crate) fn journal_owner_alive(marker: &WorkspaceMarker) -> bool {
+    owner_is_alive(marker.owner_pid, marker.owner_start_ticks)
+}
+
+/// Changes the settings part of a launch folder's journal (everything else
+/// as it is on disk), atomically.
+pub(crate) fn update_settings_waiting(
+    approved_root: &Path,
+    root: &Path,
+    change: impl FnOnce(
+        &mut Option<super::cheat_runtime_retroarch::settings_writeback::pending::SettingsWaiting>,
+    ),
+) -> std::io::Result<()> {
+    let mut marker =
+        verify_owned(approved_root, root).map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+    change(&mut marker.settings_waiting);
+    update_marker(root, &marker)
+}
+
+/// Settings changed during play still wait in this launch folder: it is
+/// never removed then.
+fn settings_wait(marker: &WorkspaceMarker) -> bool {
+    marker
+        .settings_waiting
+        .as_ref()
+        .is_some_and(|part| part.waiting())
 }
 
 fn now_unix() -> u64 {
@@ -729,7 +772,7 @@ fn proc_alive(pid: u32) -> bool {
 
 /// Field 22 of `/proc/<pid>/stat`: stable for the life of a process, and
 /// different for a later process that reuses the id.
-fn start_ticks(pid: u32) -> Option<u64> {
+pub(crate) fn start_ticks(pid: u32) -> Option<u64> {
     let text = fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("stat")).ok()?;
     let after = text.rsplit_once(')')?.1;
     after.split_whitespace().nth(19)?.parse().ok()
@@ -737,7 +780,7 @@ fn start_ticks(pid: u32) -> Option<u64> {
 
 /// Whether the recorded owner is still the same live process. Unknown is
 /// treated as alive: an uncertain owner is never swept.
-fn owner_is_alive(pid: u32, recorded_ticks: Option<u64>) -> bool {
+pub(crate) fn owner_is_alive(pid: u32, recorded_ticks: Option<u64>) -> bool {
     if !proc_alive(pid) {
         return false;
     }
@@ -1014,6 +1057,7 @@ impl CheatRuntimeWorkspace {
             owner_start_ticks: start_ticks(std::process::id()),
             state: MarkerState::Materialised,
             emulator_pid: None,
+            settings_waiting: None,
         };
         if let Err(e) = write_marker_new(&plan.root, &marker) {
             return Err(fail(&mut created, &plan.root, e.to_string()));
@@ -1130,6 +1174,9 @@ impl CheatRuntimeWorkspace {
         if on_disk.plan_digest != self.marker.plan_digest {
             return Err(std::io::Error::other("marker belongs to another plan"));
         }
+        // The settings part may have been written since (it is recorded
+        // just before the emulator starts): it is kept as it is on disk.
+        self.marker.settings_waiting = on_disk.settings_waiting;
         self.marker.state = state;
         if emulator_pid.is_some() {
             self.marker.emulator_pid = emulator_pid;
@@ -1148,9 +1195,16 @@ impl CheatRuntimeWorkspace {
         if marker.plan_digest != self.marker.plan_digest {
             return Err(CleanupError::WrongLaunch);
         }
+        if settings_wait(&marker) {
+            return Err(CleanupError::Failed(SETTINGS_WAIT.into()));
+        }
         remove_keeping_player_data(&self.approved_root, &self.root)
     }
 }
+
+/// Why a launch folder is kept while settings wait.
+pub const SETTINGS_WAIT: &str =
+    "settings changed during play are still waiting to be saved; the folder is kept until they are";
 
 /// How a kept-folder note starts, so a surface can pick it out of the notes.
 pub const KEPT_FOLDER_NOTE_START: &str = "This game stored files in a temporary folder.";
@@ -1382,7 +1436,11 @@ fn staging_may_be_active(pid: u32) -> bool {
 /// when no RetroArch using it is running (proven, never assumed), the
 /// folders the game wrote to are kept as at a normal clean-up. Off the
 /// window thread only.
-fn rescue_abandoned_retroarch_files(root: &Path) {
+///
+/// While another check is reading the process list this one learns nothing,
+/// so it asks again, for all folders together no longer than until
+/// `ask_until`; what is still unknown then waits for the next start.
+fn rescue_abandoned_retroarch_files(root: &Path, ask_until: std::time::Instant) {
     if approved_root_is_ours(root).is_err() {
         return;
     }
@@ -1414,8 +1472,9 @@ fn rescue_abandoned_retroarch_files(root: &Path) {
         let launched = marker
             .owner_start_ticks
             .and_then(crate::cheat_finder::running_guard::LaunchMoment::from_start_ticks);
-        let check =
-            crate::cheat_finder::running_guard::launch_retroarch_running_now(&path, None, launched);
+        let check = crate::cheat_finder::running_guard::launch_retroarch_running_until(
+            ask_until, &path, None, launched,
+        );
         if check.state != crate::save_snapshots::tree_restore::safety::EmulatorQuiescence::Closed {
             continue;
         }
@@ -1523,8 +1582,9 @@ pub fn recover_kept_folders(approved_roots: &[PathBuf], data_root: &Path) -> Kep
     // closed, the game's files are moved out beside the workspace, so the
     // look below copies them like any kept folder. Nothing else in the
     // workspace is touched; its clean-up stays with the stale clean-up.
+    let ask_until = crate::cheat_finder::running_guard::ask_until();
     for root in approved_roots {
-        rescue_abandoned_retroarch_files(root);
+        rescue_abandoned_retroarch_files(root, ask_until);
     }
     let mut claimed = Vec::new();
     {
@@ -1693,6 +1753,19 @@ fn remove_keeping_player_data(
     }
 }
 
+/// A launch folder whose settings were saved (or needed no saving) after a
+/// restart: the folder goes, the game's own files first moved aside as at
+/// every removal. Never while settings still wait, and never while the
+/// EmuWiz that made it still runs (it clears its own). Ownership is
+/// verified again here.
+pub(crate) fn remove_settled_workspace(approved: &Path, root: &Path) -> Result<(), CleanupError> {
+    let marker = verify_owned(approved, root)?;
+    if settings_wait(&marker) || owner_is_alive(marker.owner_pid, marker.owner_start_ticks) {
+        return Err(CleanupError::WrongLaunch);
+    }
+    remove_keeping_player_data(approved, root).map(|_| ())
+}
+
 /// Receipt-driven rollback: removes only what was created, children first,
 /// without recursion. Returns whether everything was removed.
 fn rollback(created: &mut Vec<PathBuf>, root: &Path) -> bool {
@@ -1741,6 +1814,13 @@ pub struct CheatRuntimeSession<P: RuntimeProcess> {
     /// Runs once after the emulator exited, while the workspace still
     /// exists, before cleanup; its words go into the receipt's notes.
     after_exit: Option<Box<dyn FnOnce() -> String + Send>>,
+    /// Like `after_exit`, but run on its own worker (it may wait for a lock
+    /// or sync files); the launch is finished once it has answered.
+    after_exit_background: Option<Box<dyn FnOnce() -> String + Send>>,
+    after_exit_answer: Option<std::sync::mpsc::Receiver<String>>,
+    /// The comparisons of `run_checks(false)` were made (once, before any
+    /// step that changes files).
+    checks_done: bool,
     /// EmuWiz's data folder: a folder the game wrote to is copied there so
     /// it survives a restart. `None` keeps it in the temporary area only.
     durable_root: Option<PathBuf>,
@@ -2023,6 +2103,15 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
         self.after_exit = Some(Box::new(step));
     }
 
+    /// Like [`Self::after_exit`], on a worker: the window thread never waits
+    /// for it (it may take a lock and sync files, and the process scan
+    /// refuses to run on the window thread). The comparisons of the launch
+    /// are made first, before the step changes anything; the clean-up waits
+    /// for its answer.
+    pub fn after_exit_in_background(&mut self, step: impl FnOnce() -> String + Send + 'static) {
+        self.after_exit_background = Some(Box::new(step));
+    }
+
     #[must_use]
     pub fn receipt(&self) -> &CheatRuntimeReceipt {
         &self.receipt
@@ -2121,15 +2210,61 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
     /// Dropping the session (EmuWiz closing while it waits) never deletes
     /// anything: the workspace stays for the look at the next start.
     fn finalise_or_leave(&mut self) {
+        if !self.checks_done {
+            // Before any step that changes the files.
+            self.run_checks(false);
+            self.checks_done = true;
+        }
+        if let Some(step) = self.after_exit_background.take() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let started = std::thread::Builder::new()
+                .name("emuwiz-after-exit".into())
+                .spawn(move || {
+                    let _ = sender.send(step());
+                });
+            match started {
+                Ok(_) => self.after_exit_answer = Some(receiver),
+                Err(error) => self
+                    .receipt
+                    .note(format!("The last step could not be started: {error}")),
+            }
+        }
+        if let Some(receiver) = &self.after_exit_answer {
+            match receiver.try_recv() {
+                Ok(said) => {
+                    if !said.is_empty() {
+                        self.receipt.note(said);
+                    }
+                    self.after_exit_answer = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    // Still working: the files stay until it has answered.
+                    self.receipt.cleanup = CleanupOutcome::DeferredEmulatorRunning;
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.receipt
+                        .note("The last step ended without an answer; the files are kept.");
+                    self.receipt.cleanup = CleanupOutcome::DeferredEmulatorRunning;
+                    self.after_exit_answer = None;
+                    return;
+                }
+            }
+        }
         self.finalise();
     }
 
     fn finalise(&mut self) {
         // Comparisons that must hold while the files still exist.
-        self.run_checks(false);
+        if !self.checks_done {
+            self.run_checks(false);
+            self.checks_done = true;
+        }
         if let Some(step) = self.after_exit.take() {
             let said = step();
-            self.receipt.note(said);
+            if !said.is_empty() {
+                self.receipt.note(said);
+            }
         }
         match self.workspace.take() {
             None => {
@@ -2220,6 +2355,9 @@ pub fn execute_cheat_runtime<C, P: RuntimeProcess>(
         expectations: Vec::new(),
         finished: false,
         after_exit: None,
+        after_exit_background: None,
+        after_exit_answer: None,
+        checks_done: false,
         durable_root: None,
         kept_temp: None,
         durable_copy: None,
@@ -2478,7 +2616,9 @@ fn scan_with_env(
             }
         };
         let age = now_unix_seconds.saturating_sub(marker.created_unix);
-        let (disposition, detail) = if !processes_visible
+        let (disposition, detail) = if settings_wait(&marker) {
+            (WorkspaceDisposition::OwnedAmbiguous, SETTINGS_WAIT)
+        } else if !processes_visible
             && !boot_unix.is_some_and(|boot| boot > marker.created_unix + REBOOT_MARGIN_SECS)
         {
             (
@@ -2618,6 +2758,9 @@ fn cleanup_with_env(
             // and its marker must still be exactly what was judged stale.
             if verify_owned(&roots.approved_root, path)? != marker {
                 return Err(CleanupError::WrongLaunch);
+            }
+            if settings_wait(&marker) {
+                return Err(CleanupError::Failed(SETTINGS_WAIT.into()));
             }
             remove_keeping_player_data(&roots.approved_root, path)
         }

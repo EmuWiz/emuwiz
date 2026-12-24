@@ -136,6 +136,14 @@ pub(super) fn reconcile_owned(
     let mut issues = Vec::new();
     let mut changed = false;
     let original_state = transaction.state;
+    #[cfg(unix)]
+    if transaction
+        .entries
+        .iter()
+        .any(|entry| matches!(entry.state, EntryState::Applying | EntryState::RollingBack))
+    {
+        changed = super::drive_number::take_numbers_now(transaction);
+    }
     let mut found = transaction.clone();
     let mut published_bindings = Vec::new();
 

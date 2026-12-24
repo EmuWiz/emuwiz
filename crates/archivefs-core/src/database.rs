@@ -108,6 +108,10 @@ pub use discovery_import::{
     DiscoveryImportUndoPreview, DiscoveryImportUndoResult,
 };
 mod catalogue_health;
+mod checks_follow_drive;
+#[cfg(test)]
+#[path = "database/checks_follow_drive_tests.rs"]
+mod checks_follow_drive_tests;
 mod nested_scan;
 pub use installed_games::{
     INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
@@ -4279,6 +4283,12 @@ pub struct ScanPersistSummary {
     /// this is in-memory detail for the caller of *this* scan only, exactly
     /// like `folder_errors`/`platform_assignment_warnings` above.
     pub skipped_files: Vec<crate::SkippedFile>,
+    /// One plain sentence when an arcade folder was scanned but its games
+    /// could not be checked against the MAME catalogue this time (catalogue
+    /// file missing or unusable, DAT settings unreadable). The scan itself
+    /// still succeeded and earlier arcade results are untouched. `None` for
+    /// every scan without arcade games.
+    pub arcade_check_note: Option<String>,
     /// The mixed-collection breakdown from
     /// [`crate::ingestion::discover_source`], run alongside (not instead
     /// of) the archive scanner above for every folder that scanned
@@ -4965,6 +4975,16 @@ pub const SOURCE_PLATFORM_ASSIGNMENT_SOURCE: &str = "source_assignment";
 /// A system the person confirmed for every game in one folder
 /// ([`crate::confirmed_folders`]): their choice, never identity.
 pub const CONFIRMED_FOLDER_SOURCE: &str = "confirmed_folder";
+/// A folder whose own name is the system's, confirmed by EmuWiz itself, not by
+/// the person. It lets shared-format files start like a confirmed folder, but
+/// it is a hint from a name: it never vouches for a disc's identity.
+pub const FOLDER_NAME_AUTO_SOURCE: &str = "folder_name_auto";
+
+/// Whether a system came from a confirmed folder, by the person or by name.
+#[must_use]
+pub fn is_folder_confirmation(source: &str) -> bool {
+    source == CONFIRMED_FOLDER_SOURCE || source == FOLDER_NAME_AUTO_SOURCE
+}
 /// Automatic platform identity established by a usable, canonically mapped
 /// RomM record.
 pub const ROMM_PLATFORM_SOURCE: &str = "romm";
@@ -5008,14 +5028,18 @@ pub const ARCHIVE_MEMBER_PLATFORM_SOURCE: &str = "archive_member_structure";
 fn provenance_priority(source: &str) -> u8 {
     match source {
         "folder_alias" => 0,
-        CUSTOM_FOLDER_ALIAS_SOURCE => 2,
-        ARCHIVE_MEMBER_PLATFORM_SOURCE => 2,
-        SOURCE_PLATFORM_ASSIGNMENT_SOURCE => 3,
-        CONFIRMED_FOLDER_SOURCE => 4,
-        "header_identity" => 5,
-        ROMM_PLATFORM_SOURCE => 6,
-        VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => 7,
-        MANUAL_PLATFORM_SOURCE => 8,
+        // The automatic folder-name confirmation sits above the generic
+        // guesses and below every setting a person made (their own folder
+        // name, a source's system, a confirmed folder, a choice per game).
+        FOLDER_NAME_AUTO_SOURCE => 2,
+        CUSTOM_FOLDER_ALIAS_SOURCE => 3,
+        ARCHIVE_MEMBER_PLATFORM_SOURCE => 3,
+        SOURCE_PLATFORM_ASSIGNMENT_SOURCE => 4,
+        CONFIRMED_FOLDER_SOURCE => 5,
+        "header_identity" => 6,
+        ROMM_PLATFORM_SOURCE => 7,
+        VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => 8,
+        MANUAL_PLATFORM_SOURCE => 9,
         _ => 1,
     }
 }
@@ -5035,6 +5059,26 @@ fn enrichment_source(
         (false, true) => Some(ROMM_PLATFORM_SOURCE),
         (false, false) => None,
     }
+}
+
+/// How a saved disagreement is named in the library: by what it really is.
+pub(crate) fn disagreement_state(detail: &str) -> LibraryDatState {
+    if crate::dat::title_choice::is_known_bad_dump(detail) {
+        LibraryDatState::KnownBadDump
+    } else if crate::dat::title_choice::is_part_of_disc(detail) {
+        LibraryDatState::PartOfDisc
+    } else {
+        LibraryDatState::Ambiguous
+    }
+}
+
+/// What a title choice was read from (see `Database::read_for_title_choice`).
+#[derive(Debug, Clone)]
+pub(crate) struct TitleChoiceRead {
+    catalogue_sha256: Option<String>,
+    matched_algorithm: Option<String>,
+    matched_value: Option<String>,
+    rom_name: Option<String>,
 }
 
 /// What [`Database::persist_library_dat_identity`] did with one per-item DAT
@@ -5202,9 +5246,18 @@ fn persist_library_dat_identity_row_as(
         if nothing_new {
             return Ok(LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult);
         }
-        let Ok(chosen) = persisted.with_title_chosen(&choice.title, &choice.chosen_at) else {
+        let Ok(mut chosen) = persisted.with_title_chosen(&choice.title, &choice.chosen_at) else {
             return Ok(LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult);
         };
+        // The file name found when the person chose stays with their choice,
+        // but only while the catalogue is the very one it was read from: a
+        // newer catalogue may spell it differently, and a wrong name would
+        // count as verified. Until it is read again the name is missing.
+        if chosen.canonical.canonical_rom_name.is_none()
+            && prior.source.catalogue_sha256 == persisted.source.catalogue_sha256
+        {
+            chosen.canonical.canonical_rom_name = prior.canonical.canonical_rom_name.clone();
+        }
         let ambiguous_facts = serde_json::to_vec(persisted).map_err(|error| {
             ArchiveFsError::Database(format!("failed to serialize library DAT identity: {error}"))
         })?;
@@ -5354,7 +5407,27 @@ pub enum LibraryDatState {
     Verified,
     Probable,
     Ambiguous,
+    /// The catalogue knows this exact file, but only as a bad dump (see
+    /// [`crate::dat::title_choice::KNOWN_BAD_DUMP`]). Never verified; counted
+    /// like an unsettled result wherever that matters.
+    KnownBadDump,
+    /// A disc where only part of what the catalogue lists matched (see
+    /// [`crate::dat::title_choice::PART_OF_DISC`]). Never verified.
+    PartOfDisc,
     NoMatch,
+}
+
+impl LibraryDatState {
+    /// The one short word for the state of a result that is not verified, for
+    /// the states with a name of their own.
+    #[must_use]
+    pub fn short_label(self) -> Option<&'static str> {
+        match self {
+            Self::KnownBadDump => Some(crate::dat::title_choice::KNOWN_BAD_DUMP),
+            Self::PartOfDisc => Some(crate::dat::title_choice::PART_OF_DISC),
+            _ => None,
+        }
+    }
 }
 
 /// The saved DAT rows a review looks at, from one pass over the table:
@@ -5658,6 +5731,7 @@ impl PlatformProvenanceClass {
     pub fn of(source: &str) -> Self {
         match source {
             "folder_alias"
+            | FOLDER_NAME_AUTO_SOURCE
             | "registry_detector"
             | "heuristic-path-detector"
             | ARCHIVE_MEMBER_PLATFORM_SOURCE
@@ -5760,6 +5834,7 @@ pub fn platform_source_words(source: &str) -> &'static str {
         VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => "a verified DAT match",
         "header_identity" => "from the game's header",
         "folder_alias" => "from its folder",
+        FOLDER_NAME_AUTO_SOURCE => "from the folder's name",
         _ => "found by EmuWiz",
     }
 }
@@ -9139,6 +9214,22 @@ impl Database {
             .map_err(|error| db_error("failed to read archives", error))
     }
 
+    /// [`Self::load_archives`] without the saved identity reports, which are
+    /// most of what a large library holds: for a question about places.
+    pub(crate) fn load_archives_without_reports(&self) -> Result<Vec<PersistedArchive>> {
+        let select = ARCHIVE_SELECT.replace("a.identity_report_json", "NULL");
+        let mut stmt = self
+            .connection
+            .prepare(&format!(
+                "{select} WHERE a.archive_kind <> '{}' ORDER BY a.id",
+                installed_games::INSTALLED_GAME_ARCHIVE_KIND
+            ))
+            .map_err(|error| db_error("failed to prepare the list of places", error))?;
+        stmt.query_map([], persisted_archive_from_row)
+            .and_then(Iterator::collect)
+            .map_err(|error| db_error("failed to read the list of places", error))
+    }
+
     /// One archive, exactly as [`Self::load_archives`] would return it, or
     /// `None` when no row has this id.
     pub fn load_archive(&self, archive_id: i64) -> Result<Option<PersistedArchive>> {
@@ -9589,7 +9680,45 @@ impl Database {
         dat_source_id: &str,
         title: &str,
     ) -> Result<()> {
+        // The catalogue's own file name for this title is read before the
+        // write lock is taken (it parses the catalogue file).
+        let read = self.read_for_title_choice(archive_id, dat_source_id, title)?;
+        self.commit_title_choice(archive_id, dat_source_id, title, read)
+    }
+
+    /// What a choice is made from: the saved row as first read, and the
+    /// catalogue's own file name for the title found from that very row.
+    pub(crate) fn read_for_title_choice(
+        &self,
+        archive_id: i64,
+        dat_source_id: &str,
+        title: &str,
+    ) -> Result<TitleChoiceRead> {
+        let saved =
+            library_dat_identity_for_item_conn(&self.connection, archive_id, dat_source_id)?
+                .ok_or_else(|| {
+                    ArchiveFsError::Database("This game has no saved check to choose from.".into())
+                })?;
+        let rom_name = crate::dat::title_choice::catalogue_rom_name_for(&saved, title);
+        Ok(TitleChoiceRead {
+            catalogue_sha256: saved.source.catalogue_sha256.clone(),
+            matched_algorithm: saved.hash_evidence.matched_algorithm.clone(),
+            matched_value: saved.hash_evidence.matched_value.clone(),
+            rom_name,
+        })
+    }
+
+    /// Writes the choice, only if the row is still the one the file name was
+    /// read for; otherwise the name could belong to another check.
+    pub(crate) fn commit_title_choice(
+        &mut self,
+        archive_id: i64,
+        dat_source_id: &str,
+        title: &str,
+        read: TitleChoiceRead,
+    ) -> Result<()> {
         let now = now_utc_string();
+        let rom_name = read.rom_name.clone();
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -9598,9 +9727,20 @@ impl Database {
             .ok_or_else(|| {
                 ArchiveFsError::Database("This game has no saved check to choose from.".into())
             })?;
-        let chosen = existing
+        if existing.source.catalogue_sha256 != read.catalogue_sha256
+            || existing.hash_evidence.matched_algorithm != read.matched_algorithm
+            || existing.hash_evidence.matched_value != read.matched_value
+        {
+            return Err(ArchiveFsError::Database(
+                "The check changed, look again.".into(),
+            ));
+        }
+        let mut chosen = existing
             .with_title_chosen(title, &now)
             .map_err(|refusal| ArchiveFsError::Database(refusal.message().to_string()))?;
+        if chosen.canonical.canonical_rom_name.is_none() {
+            chosen.canonical.canonical_rom_name = rom_name;
+        }
         if let LibraryDatIdentityPersistOutcome::RefusedPlatform(reason) =
             persist_library_dat_identity_row_as(&tx, archive_id, &chosen, &now, true)?
         {
@@ -9722,13 +9862,25 @@ impl Database {
                 continue;
             }
             let negative_applies = applicable
-                .get(&(source, platform))
+                .get(&(source.clone(), platform))
                 .copied()
                 .unwrap_or(false);
             let state = match state.as_str() {
                 "verified_single_match" => LibraryDatState::Verified,
                 "probable" => LibraryDatState::Probable,
-                "ambiguous_multiple_candidates" | "conflicting" => LibraryDatState::Ambiguous,
+                "ambiguous_multiple_candidates" => LibraryDatState::Ambiguous,
+                "conflicting" => {
+                    match library_dat_identity_for_item_conn(&self.connection, archive_id, &source)?
+                        .map(|saved| saved.verification_state)
+                    {
+                        Some(
+                            crate::dat::library_identity_summary::DatVerificationState::Conflicting {
+                                detail,
+                            },
+                        ) => disagreement_state(&detail),
+                        _ => LibraryDatState::Ambiguous,
+                    }
+                }
                 // `no_usable_evidence` had no hash to compare: not a "no match".
                 "no_match" if negative_applies => LibraryDatState::NoMatch,
                 _ => continue,
@@ -13255,6 +13407,7 @@ fn scan_and_persist_folders_transaction(
         platform_assignment_warnings,
         preservation_fingerprint_warnings,
         skipped_files,
+        arcade_check_note: None,
         ingestion_stats,
         ingestion_skip_reasons,
         ingestion_platform_counts,
@@ -26253,6 +26406,176 @@ echo "$out"
                 database
                     .undo_library_dat_title_choice(id, "no-intro-nes")
                     .is_err()
+            );
+        }
+
+        #[test]
+        fn a_known_bad_dump_is_its_own_library_state_and_other_disagreements_are_not() {
+            let (_root, mut database) = open("known-bad-dump-state");
+            let bad = seed_archive(&database, "Bad.gba");
+            let other = seed_archive(&database, "Other.gba");
+            let disc = seed_archive(&database, "Disc.chd");
+            let track_disc = seed_archive(&database, "Track.chd");
+            // A saved result is only written for an item whose system the
+            // source covers; a disc needs its system and a Redump source.
+            set_system(&database, disc, Some("PlayStation"));
+            set_system(&database, track_disc, Some("PlayStation"));
+            for (id, detail) in [
+                (
+                    bad,
+                    format!(
+                        "matched only records {} (baddump)",
+                        crate::dat::audit::UNVERIFIABLE_MARK
+                    ),
+                ),
+                (other, "sizes differ".to_string()),
+                (
+                    disc,
+                    crate::dat::chd_track_audit::FIRST_TRACK_ONLY.to_string(),
+                ),
+                (
+                    track_disc,
+                    crate::dat::chd_track_audit::TRACK_BAD_DUMP.to_string(),
+                ),
+            ] {
+                let is_disc = id == disc || id == track_disc;
+                let (source_id, ecosystem) = if is_disc {
+                    ("redump-psx", DatEcosystem::Redump)
+                } else {
+                    ("no-intro-gba", DatEcosystem::NoIntro)
+                };
+                let mut row = verified(
+                    source_id,
+                    ecosystem,
+                    Some("20240501"),
+                    "Game (Europe)",
+                    DatAuditCompleteness::Exhaustive,
+                );
+                row.verification_state = DatVerificationState::Conflicting { detail };
+                row.canonical = DatCanonicalIdentity::default();
+                if is_disc {
+                    row.source.configured_platform = Some("PlayStation".into());
+                }
+                // A refused row must never pass silently: nothing would be stored.
+                let outcome = database.persist_library_dat_identity(id, &row).unwrap();
+                assert!(
+                    matches!(outcome, LibraryDatIdentityPersistOutcome::Inserted),
+                    "row {id} was not stored: {outcome:?}"
+                );
+            }
+            let states = database.library_dat_states().unwrap();
+            assert_eq!(states.get(&bad), Some(&LibraryDatState::KnownBadDump));
+            assert_eq!(states.get(&other), Some(&LibraryDatState::Ambiguous));
+            assert_eq!(states.get(&disc), Some(&LibraryDatState::PartOfDisc));
+            assert_eq!(
+                states.get(&track_disc),
+                Some(&LibraryDatState::KnownBadDump)
+            );
+            assert_eq!(
+                LibraryDatState::PartOfDisc.short_label(),
+                Some("Only part of the disc matched")
+            );
+            assert_eq!(
+                LibraryDatState::KnownBadDump.short_label(),
+                Some("Known bad dump")
+            );
+        }
+
+        #[test]
+        fn a_name_read_for_one_check_is_never_written_for_another_and_never_outlives_its_catalogue()
+        {
+            let (_root, mut database) = open("title-choice-name-tied");
+            let id = seed_archive(&database, "Zelda.nes");
+            let mut several = verified(
+                "no-intro-nes",
+                DatEcosystem::NoIntro,
+                Some("20240501"),
+                "Zelda (USA)",
+                DatAuditCompleteness::Exhaustive,
+            );
+            several.verification_state = DatVerificationState::AmbiguousMultipleCandidates {
+                algorithm: "SHA-1".into(),
+                candidate_count: 2,
+            };
+            several.canonical = DatCanonicalIdentity::default();
+            several.ambiguous_candidates = vec!["Zelda (USA)".into(), "Zelda (USA) (Rev 1)".into()];
+            several.matched_entries[0].rom_name = Some("Zelda (USA).nes".into());
+            let mut second = several.matched_entries[0].clone();
+            second.game_name = "Zelda (USA) (Rev 1)".into();
+            second.rom_name = Some("Zelda (USA) (Rev 1).nes".into());
+            several.matched_entries.push(second);
+            database.persist_library_dat_identity(id, &several).unwrap();
+
+            // R1: the check changes between the read and the write.
+            let read = database
+                .read_for_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)")
+                .unwrap();
+            let mut other = several.clone();
+            other.source.catalogue_sha256 = Some("e".repeat(64));
+            database.persist_library_dat_identity(id, &other).unwrap();
+            let refused = database
+                .commit_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)", read)
+                .unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .contains("The check changed, look again.")
+            );
+            assert!(
+                database
+                    .library_dat_identity_for_item(id, "no-intro-nes")
+                    .unwrap()
+                    .unwrap()
+                    .person_choice
+                    .is_none()
+            );
+
+            // R2: a choice with a file name, then a catalogue update that spells
+            // it differently: the old name is not carried over.
+            let read = database
+                .read_for_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)")
+                .unwrap();
+            database
+                .commit_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)", read)
+                .unwrap();
+            let stored = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.canonical.canonical_rom_name.as_deref(),
+                Some("Zelda (USA) (Rev 1).nes")
+            );
+            // The same catalogue, seen again by a newer check: the name stays,
+            // so dropping it always would not pass.
+            let mut again = other.clone();
+            again.source.source_revision = Some("20250202".into());
+            for entry in &mut again.matched_entries {
+                entry.rom_name = None;
+            }
+            database.persist_library_dat_identity(id, &again).unwrap();
+            let kept = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                kept.canonical.canonical_rom_name.as_deref(),
+                Some("Zelda (USA) (Rev 1).nes")
+            );
+            let mut updated = other.clone();
+            updated.source.catalogue_sha256 = Some("d".repeat(64));
+            for entry in &mut updated.matched_entries {
+                entry.rom_name = None;
+            }
+            database.persist_library_dat_identity(id, &updated).unwrap();
+            let after = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert!(after.person_choice.is_some());
+            assert_eq!(
+                after.canonical.canonical_rom_name, None,
+                "a name from another catalogue must not count as current"
             );
         }
 

@@ -4,7 +4,7 @@ Read these before touching production code:
 
 1. `docs/GUI_DESIGN_SYSTEM.md`
 2. `docs/GUI_REDESIGN_IMPLEMENTATION_PLAN.md`
-3. `/home/davedap/archivefs/EMUWIZ_FULL_DUPLICATION_AUDIT.md`
+3. `/home/user/archivefs/EMUWIZ_FULL_DUPLICATION_AUDIT.md`
 4. the current source for the screen being changed
 
 The approved Stitch mockups are visual references, not functional specifications.

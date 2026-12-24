@@ -594,7 +594,8 @@ fn states_beside_the_game_are_offered_by_slot_and_imported_only_when_chosen() {
             "snes:abc",
             &f.roots,
             &f.rom.with_extension("000"),
-            &closed(&f)
+            &closed(&f),
+            None
         ),
         Ok(None)
     );
@@ -629,6 +630,7 @@ fn states_beside_the_game_are_offered_by_slot_and_imported_only_when_chosen() {
         &f.roots,
         &f.rom.with_extension("007"),
         &closed(&f),
+        None,
     )
     .unwrap()
     .expect("EmuWiz's state was kept first");
@@ -710,6 +712,7 @@ fn a_replaced_snes9x_state_is_restored_and_undone_through_the_saves_route() {
         &f.roots,
         &f.rom.with_extension("003"),
         &closed(&f),
+        None,
     )
     .unwrap()
     .expect("EmuWiz's state was kept first");
@@ -979,7 +982,7 @@ fn saves_where_the_persons_gtk_snes9x_keeps_them_are_copied_in_and_offered() {
     );
     assert_eq!(beside_game_items(&f.rom, "snes:abc", &f.roots).len(), 1);
 
-    use_beside_item_with(&f.rom, "snes:abc", &f.roots, &state, &closed(&f)).unwrap();
+    use_beside_item_with(&f.rom, "snes:abc", &f.roots, &state, &closed(&f), None).unwrap();
     assert_eq!(
         fs::read(saves.save_dir.join("Game (USA).002")).unwrap(),
         state_bytes("castle")
@@ -1065,6 +1068,7 @@ fn differing_battery_saves_of_the_persons_are_all_offered_never_chosen() {
         &f.roots,
         &sram.join("Game (USA).srm"),
         &closed(&f),
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -1112,7 +1116,7 @@ fn a_chosen_battery_save_and_its_clock_are_kept_and_imported_together() {
     // The person's folder now has no clock: EmuWiz's is kept, then taken out.
     fs::write(&srm, b"v3").unwrap();
     fs::remove_file(&rtc).unwrap();
-    use_beside_item_with(&f.rom, "snes:abc", &f.roots, &srm, &closed(&f)).unwrap();
+    use_beside_item_with(&f.rom, "snes:abc", &f.roots, &srm, &closed(&f), None).unwrap();
     assert_eq!(fs::read(&inside_srm).unwrap(), b"v3");
     assert!(!inside_rtc.exists());
     assert_eq!(
@@ -1168,6 +1172,7 @@ fn copies_whose_clocks_differ_are_offered_never_chosen() {
             &f.roots,
             &sram.join("Game (USA).srm"),
             &closed(&f),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1237,7 +1242,15 @@ fn an_import_into_an_empty_slot_needs_snes9x_closed_and_never_replaces() {
     fs::write(&state, state_bytes("person's")).unwrap();
     let slot = inside.with_extension("006");
     assert!(
-        use_beside_item_with(&f.rom, "snes:abc", &f.roots, &state, &snes9x_running(&f)).is_err()
+        use_beside_item_with(
+            &f.rom,
+            "snes:abc",
+            &f.roots,
+            &state,
+            &snes9x_running(&f),
+            None
+        )
+        .is_err()
     );
     assert!(!slot.exists(), "nothing written while Snes9x runs");
 
@@ -1249,7 +1262,7 @@ fn an_import_into_an_empty_slot_needs_snes9x_closed_and_never_replaces() {
         bytes: written.clone(),
         looks: std::cell::Cell::new(0),
     };
-    assert!(use_beside_item_with(&f.rom, "snes:abc", &f.roots, &state, &observer).is_err());
+    assert!(use_beside_item_with(&f.rom, "snes:abc", &f.roots, &state, &observer, None).is_err());
     assert_eq!(fs::read(&slot).unwrap(), written);
 }
 
@@ -1290,7 +1303,7 @@ fn a_clock_kept_and_taken_out_is_listed_for_its_cartridge() {
         .unwrap();
     fs::write(&srm, b"v2").unwrap();
     fs::remove_file(&rtc).unwrap();
-    use_beside_item_with(&f.rom, "snes:abc", &f.roots, &srm, &closed(&f)).unwrap();
+    use_beside_item_with(&f.rom, "snes:abc", &f.roots, &srm, &closed(&f), None).unwrap();
     let inside_rtc = saves.save_dir.join("Game (USA).rtc");
     assert!(!inside_rtc.exists());
 
@@ -1327,7 +1340,8 @@ fn an_unreadable_clock_of_emuwizs_refuses_the_import() {
     std::os::unix::fs::symlink(&elsewhere, &inside_rtc).unwrap();
     fs::write(&srm, b"v2").unwrap();
 
-    let error = use_beside_item_with(&f.rom, "snes:abc", &f.roots, &srm, &closed(&f)).unwrap_err();
+    let error =
+        use_beside_item_with(&f.rom, "snes:abc", &f.roots, &srm, &closed(&f), None).unwrap_err();
     assert!(error.contains("could not read"), "{error}");
     assert_eq!(fs::read(&inside).unwrap(), b"v1", "nothing written");
     assert!(fs::symlink_metadata(&inside_rtc).unwrap().is_symlink());
@@ -1874,4 +1888,443 @@ fn on_a_drive_emuwiz_cannot_watch_a_save_choice_keeps_no_checked_copy() {
     );
     assert!(!crate::save_snapshots::checked_copy_root_beside(&snapshots).exists());
     assert_eq!(fs::read(&inside).unwrap(), b"v1");
+}
+
+#[test]
+fn a_stopped_export_leaves_every_file_whole_or_untouched() {
+    use crate::launch::standalone_save_export::ExportStopped;
+    use std::cell::Cell;
+    let f = Fixture::new();
+    let (_, inside) = seeded(&f);
+    fs::write(inside.with_extension("002"), gz_state()).unwrap();
+    let chosen = f.root.join("chosen");
+    let folders = StandaloneFolders {
+        battery: chosen.join("sram"),
+        states: chosen.join("states"),
+    };
+    // Stop before the second file.
+    let asked = Cell::new(0);
+    let stopped = export_saves_to_cancellable(
+        &f.rom,
+        "snes:abc",
+        &f.roots,
+        &folders,
+        false,
+        false,
+        &closed(&f),
+        &|| {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        },
+    );
+    let Err(ExportStopped::Refused(why)) = stopped else {
+        panic!("a stop is reported as a refusal: {stopped:?}");
+    };
+    assert!(why.contains("1 of 2 files"), "{why}");
+    assert_eq!(
+        fs::read(chosen.join("sram/Game (USA).srm")).unwrap(),
+        fs::read(&inside).unwrap(),
+        "the file done before the stop is complete"
+    );
+    assert!(!chosen.join("states/Game (USA).002").exists());
+    for dir in [chosen.join("sram"), chosen.join("states")] {
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .map(|d| d.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert!(
+            leftovers
+                .iter()
+                .all(|n| !n.to_string_lossy().contains("tmp")),
+            "no half-written file is left: {leftovers:?}"
+        );
+    }
+    // A stop before anything is written writes nothing.
+    let other = f.root.join("other");
+    let folders = StandaloneFolders {
+        battery: other.join("sram"),
+        states: other.join("states"),
+    };
+    let stopped = export_saves_to_cancellable(
+        &f.rom,
+        "snes:abc",
+        &f.roots,
+        &folders,
+        false,
+        false,
+        &closed(&f),
+        &|| true,
+    );
+    assert!(matches!(stopped, Err(ExportStopped::Refused(_))));
+    assert!(!other.join("sram/Game (USA).srm").exists());
+}
+
+fn offered_item(f: &Fixture) -> (PathBuf, PathBuf, BesideItem) {
+    let (beside, inside) = seeded(f);
+    fs::write(&beside, b"v2 outside").unwrap();
+    fs::write(&inside, b"v2 inside").unwrap();
+    let item = beside_game_items(&f.rom, "snes:abc", &f.roots)
+        .into_iter()
+        .find(|item| item.outside == beside)
+        .expect("offered");
+    (beside, inside, item)
+}
+
+#[test]
+fn use_yours_is_refused_when_either_save_changed_since_it_was_offered() {
+    for change_outside in [true, false] {
+        let f = Fixture::new();
+        let (beside, inside, item) = offered_item(&f);
+        fs::write(
+            if change_outside { &beside } else { &inside },
+            b"changed later",
+        )
+        .unwrap();
+        let result = use_beside_item_with(
+            &f.rom,
+            "snes:abc",
+            &f.roots,
+            &item.outside,
+            &closed(&f),
+            Some(&item),
+        );
+        let why = result.expect_err("refused");
+        assert!(why.contains("changed since you were asked"), "{why}");
+        // Nothing was copied, kept or recorded.
+        assert_eq!(
+            fs::read(&inside).unwrap(),
+            if change_outside {
+                &b"v2 inside"[..]
+            } else {
+                b"changed later"
+            }
+        );
+        assert!(
+            beside_game_items(&f.rom, "snes:abc", &f.roots)
+                .iter()
+                .any(|i| i.outside == beside)
+        );
+    }
+}
+
+#[test]
+fn keeping_emuwizs_is_refused_for_a_newer_save_and_records_nothing() {
+    let f = Fixture::new();
+    let (beside, _, item) = offered_item(&f);
+    fs::write(&beside, b"a newer save the person never saw").unwrap();
+    let why = keep_offered_item(&f.rom, "snes:abc", &f.roots, &item).expect_err("refused");
+    assert!(why.contains("changed since you were asked"), "{why}");
+    // The newer save is still waiting for a choice: it was not recorded as seen.
+    assert!(
+        beside_game_items(&f.rom, "snes:abc", &f.roots)
+            .iter()
+            .any(|i| i.outside == beside)
+    );
+    // Unchanged files: the same answer is accepted and the question goes away.
+    let (_, _, again) = {
+        let item = beside_game_items(&f.rom, "snes:abc", &f.roots)
+            .into_iter()
+            .find(|i| i.outside == beside)
+            .unwrap();
+        (0, 0, item)
+    };
+    keep_offered_item(&f.rom, "snes:abc", &f.roots, &again).unwrap();
+    assert!(
+        !beside_game_items(&f.rom, "snes:abc", &f.roots)
+            .iter()
+            .any(|i| i.outside == beside)
+    );
+}
+
+#[test]
+fn a_failure_on_a_later_file_says_how_many_were_exported() {
+    use crate::launch::standalone_save_export::ExportStopped;
+    let f = Fixture::new();
+    let (_, inside) = seeded(&f);
+    fs::write(inside.with_extension("002"), gz_state()).unwrap();
+    let chosen = f.root.join("chosen");
+    let blocked = f.root.join("not-a-folder");
+    fs::write(&blocked, b"a file where the states folder should be").unwrap();
+    let folders = StandaloneFolders {
+        battery: chosen.join("sram"),
+        states: blocked,
+    };
+    let Err(ExportStopped::Refused(why)) = export_saves_to_with(
+        &f.rom,
+        "snes:abc",
+        &f.roots,
+        &folders,
+        false,
+        false,
+        &closed(&f),
+    ) else {
+        panic!("the second file cannot be written");
+    };
+    assert!(why.contains("1 of 2 files were exported"), "{why}");
+    assert!(!why.contains("Nothing was changed"), "{why}");
+    assert!(chosen.join("sram/Game (USA).srm").is_file());
+}
+
+#[test]
+fn two_differing_saves_can_be_answered_one_after_the_other() {
+    let f = Fixture::new();
+    let (beside, inside) = seeded(&f);
+    // A second save of the same name, in the folder the person's own Snes9x uses.
+    let own = f.root.join("their-sram");
+    fs::create_dir_all(&own).unwrap();
+    fs::write(
+        f.root.join("user-config/snes9x/snes9x.conf"),
+        format!("[Files]\nSRAMDirectory = {}\n", own.display()),
+    )
+    .unwrap();
+    let second = own.join(beside.file_name().unwrap());
+    fs::write(&beside, b"beside the game").unwrap();
+    fs::write(&second, b"in their snes9x folder").unwrap();
+    fs::write(&inside, b"emuwiz own").unwrap();
+    let rows = beside_game_items(&f.rom, "snes:abc", &f.roots);
+    let first = rows
+        .iter()
+        .find(|r| r.outside == beside)
+        .expect("first row")
+        .clone();
+    let other = rows
+        .iter()
+        .find(|r| r.outside == second)
+        .expect("second row")
+        .clone();
+    let used = |item: &BesideItem| {
+        use_beside_item_with(
+            &f.rom,
+            "snes:abc",
+            &f.roots,
+            &item.outside,
+            &closed(&f),
+            Some(item),
+        )
+    };
+    used(&first).expect("the first answer is carried out");
+    assert_eq!(fs::read(&inside).unwrap(), b"beside the game");
+    // The second row, as it was shown before the first answer, is stale: refused.
+    let why = used(&other).expect_err("refused");
+    assert!(why.contains("changed since you were asked"), "{why}");
+    // After every answer the waiting saves are read again: the fresh row is
+    // answerable, in the same window.
+    let fresh = beside_game_items(&f.rom, "snes:abc", &f.roots)
+        .into_iter()
+        .find(|r| r.outside == second)
+        .expect("still waiting, with the new fingerprints");
+    used(&fresh).expect("the fresh row is carried out");
+    assert_eq!(fs::read(&inside).unwrap(), b"in their snes9x folder");
+}
+
+/// Two of the person's saves of one game (one beside the game, one in their own
+/// Snes9x folder) and no save of EmuWiz's yet, with dates two years apart.
+fn old_beside_new_elsewhere(f: &Fixture) -> (PathBuf, PathBuf) {
+    let own = f.root.join("their-sram");
+    fs::create_dir_all(&own).unwrap();
+    fs::write(
+        f.root.join("user-config/snes9x/snes9x.conf"),
+        format!("[Files]\nSRAMDirectory = {}\n", own.display()),
+    )
+    .unwrap();
+    let old = f.rom.with_extension("srm");
+    let new = own.join(old.file_name().unwrap());
+    fs::write(&old, b"progress from 2023").unwrap();
+    fs::write(&new, b"progress from 2025").unwrap();
+    set_time(&old, 1_700_000_000); // 14 Nov 2023
+    set_time(&new, 1_766_000_000); // 17 Dec 2025
+    (old, new)
+}
+
+fn set_time(path: &Path, unix: u64) {
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+}
+
+fn import(f: &Fixture, row: &BesideItem) {
+    use_beside_item_with(
+        &f.rom,
+        "snes:abc",
+        &f.roots,
+        &row.outside,
+        &closed(f),
+        Some(row),
+    )
+    .expect("the answer is carried out");
+}
+
+fn row_for(f: &Fixture, outside: &Path) -> BesideItem {
+    beside_game_items(&f.rom, "snes:abc", &f.roots)
+        .into_iter()
+        .find(|row| row.outside == outside)
+        .expect("a row for it")
+}
+
+#[test]
+fn an_imported_old_save_keeps_the_date_of_its_progress_so_the_newer_one_is_the_newer() {
+    let f = Fixture::new();
+    let (old, new) = old_beside_new_elsewhere(&f);
+    import(&f, &row_for(&f, &old));
+    let row = row_for(&f, &new);
+    // EmuWiz's copy was made just now, but its progress is from 2023.
+    assert!(row.inside_is_copy);
+    assert_eq!(row.inside_progress_unix, Some(1_700_000_000));
+    assert!(row.outside_modified_unix > row.inside_progress_unix);
+    // The copy's own file time is the moment of copying, and is left alone.
+    assert!(row.inside_modified_unix > Some(1_766_000_000));
+}
+
+#[test]
+fn once_the_game_has_been_played_since_its_own_date_counts_again() {
+    let f = Fixture::new();
+    let (old, new) = old_beside_new_elsewhere(&f);
+    import(&f, &row_for(&f, &old));
+    let inside = row_for(&f, &new).inside;
+    // The game saves new progress into EmuWiz's file.
+    fs::write(&inside, b"played on since").unwrap();
+    set_time(&inside, 1_800_000_000);
+    let row = row_for(&f, &new);
+    assert!(!row.inside_is_copy);
+    assert_eq!(row.inside_progress_unix, Some(1_800_000_000));
+    assert!(row.inside_progress_unix > row.outside_modified_unix);
+}
+
+#[test]
+fn a_copy_whose_source_date_was_not_recorded_has_no_date_and_so_no_mark() {
+    let f = Fixture::new();
+    let (old, new) = old_beside_new_elsewhere(&f);
+    import(&f, &row_for(&f, &old));
+    // As if it was copied in by an earlier version, which recorded no date.
+    let save_dir = row_for(&f, &new).inside.parent().unwrap().to_path_buf();
+    fs::remove_file(save_dir.join(COPIED_RECORD)).unwrap();
+    let row = row_for(&f, &new);
+    assert!(row.inside_is_copy);
+    assert_eq!(row.inside_progress_unix, None);
+}
+
+#[test]
+fn the_first_automatic_copy_records_where_it_came_from() {
+    let f = Fixture::new();
+    let (_, inside) = seeded(&f);
+    let copied = copied_from(inside.parent().unwrap());
+    let from = copied
+        .get(&hex(&Sha256::digest(b"v1")))
+        .expect("recorded at the copy");
+    assert!(from.is_some());
+}
+
+#[test]
+fn an_old_copy_put_back_keeps_its_true_date_but_a_save_a_restore_wrote_has_none() {
+    let f = Fixture::new();
+    let (old, new) = old_beside_new_elsewhere(&f);
+    import(&f, &row_for(&f, &old));
+    let inside = row_for(&f, &new).inside;
+    // The game plays on: its own write, in 2025.
+    fs::write(&inside, b"played by the game").unwrap();
+    set_time(&inside, 1_740_000_000);
+    // Taking over the newer save keeps the played one first (a snapshot).
+    import(&f, &row_for(&f, &new));
+    // The person's newer save moves on, so a question is open again.
+    fs::write(&new, b"even newer").unwrap();
+    set_time(&new, 1_770_000_000);
+
+    // Restore of the first copy: its bytes are back with the time of the restore.
+    fs::write(&inside, b"progress from 2023").unwrap();
+    let row = row_for(&f, &new);
+    assert!(row.inside_is_copy);
+    assert_eq!(row.inside_progress_unix, Some(1_700_000_000)); // not the restore's time
+
+    // The game-written save, put back by a restore: the receipt says so.
+    fs::write(&inside, b"played by the game").unwrap();
+    let receipts = f.roots.data_dir.join("restore-receipts");
+    fs::create_dir_all(&receipts).unwrap();
+    let receipt = receipts.join("restore-1.json");
+    fs::write(
+        &receipt,
+        serde_json::json!({
+            "target_binding": { "target_path": inside },
+            "post_restore_actual_sha256": hex(&Sha256::digest(b"played by the game")),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let row = row_for(&f, &new);
+    assert!(!row.inside_is_copy);
+    assert_eq!(row.inside_progress_unix, None, "no date, so no newest mark");
+
+    // A snapshot of bytes already there is no write: with no receipt the game's
+    // own time counts, although a snapshot of these bytes exists.
+    fs::remove_file(&receipt).unwrap();
+    set_time(&inside, 1_780_000_000);
+    let row = row_for(&f, &new);
+    assert_eq!(row.inside_progress_unix, Some(1_780_000_000));
+}
+
+#[test]
+fn a_receipt_made_under_a_linked_folder_is_still_recognised() {
+    let f = Fixture::new();
+    let (old, new) = old_beside_new_elsewhere(&f);
+    import(&f, &row_for(&f, &old));
+    let inside = row_for(&f, &new).inside;
+    fs::write(&inside, b"played by the game").unwrap();
+    set_time(&inside, 1_740_000_000);
+    fs::write(&new, b"even newer").unwrap();
+    set_time(&new, 1_770_000_000);
+    // The receipt names the save through a link to EmuWiz's data folder.
+    let link = f.root.join("data-link");
+    std::os::unix::fs::symlink(&f.roots.data_dir, &link).unwrap();
+    let through_link = link.join(inside.strip_prefix(&f.roots.data_dir).unwrap());
+    assert_ne!(through_link, inside);
+    let receipts = f.roots.data_dir.join("restore-receipts");
+    fs::create_dir_all(&receipts).unwrap();
+    fs::write(
+        receipts.join("restore-1.json"),
+        serde_json::json!({
+            "target_binding": { "target_path": through_link },
+            "post_restore_actual_sha256": hex(&Sha256::digest(b"played by the game")),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(row_for(&f, &new).inside_progress_unix, None);
+}
+
+#[test]
+fn a_receipt_whose_place_cannot_be_resolved_but_whose_file_name_is_the_same_means_no_date() {
+    let f = Fixture::new();
+    let (old, new) = old_beside_new_elsewhere(&f);
+    import(&f, &row_for(&f, &old));
+    let inside = row_for(&f, &new).inside;
+    fs::write(&inside, b"played by the game").unwrap();
+    set_time(&inside, 1_740_000_000);
+    fs::write(&new, b"even newer").unwrap();
+    set_time(&new, 1_770_000_000);
+    let gone = Path::new("/no/longer/here").join(inside.file_name().unwrap());
+    let receipts = f.roots.data_dir.join("restore-receipts");
+    fs::create_dir_all(&receipts).unwrap();
+    fs::write(
+        receipts.join("restore-1.json"),
+        serde_json::json!({
+            "target_binding": { "target_path": gone },
+            "post_restore_actual_sha256": hex(&Sha256::digest(b"played by the game")),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(row_for(&f, &new).inside_progress_unix, None);
+    // A receipt for a different file name is no business of this save.
+    fs::write(
+        receipts.join("restore-1.json"),
+        serde_json::json!({
+            "target_binding": { "target_path": "/no/longer/here/Other.srm" },
+            "post_restore_actual_sha256": hex(&Sha256::digest(b"played by the game")),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(row_for(&f, &new).inside_progress_unix, Some(1_740_000_000));
 }

@@ -51,6 +51,87 @@ fn idle_in(proc_root: &Path, cheat_root: &Path) -> Result<(), String> {
     }
 }
 
+/// Tests: settings files a RetroArch is pretended to be open on (a test
+/// names its own file, so parallel tests do not see each other's).
+#[cfg(test)]
+pub(crate) static PRETEND_OPEN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// What the person is told while a RetroArch on their own settings runs.
+pub const OWN_SETTINGS_IN_USE: &str = "RetroArch is open with your own settings, and it writes \
+     them itself when it closes";
+
+/// `Ok` only when no RetroArch that may be using the person's own settings
+/// file is running: every running RetroArch is proven to run on a launch's
+/// own copy (its command line or an open file is inside one of
+/// `launch_roots`) or is a Cheat Finder session's. One that cannot be read
+/// counts as using them. Settings are never written while one may be, so
+/// its own save on exit is never overwritten and never overwrites them.
+/// Never on the window thread.
+pub fn retroarch_on_own_settings(
+    real_settings: &Path,
+    launch_roots: &[PathBuf],
+) -> Result<(), String> {
+    retroarch_on_own_settings_until(ask_until(), real_settings, launch_roots)
+}
+
+/// [`retroarch_on_own_settings`], asking again no longer than until `until`
+/// while another check is reading the process list.
+pub(crate) fn retroarch_on_own_settings_until(
+    until: std::time::Instant,
+    real_settings: &Path,
+    launch_roots: &[PathBuf],
+) -> Result<(), String> {
+    #[cfg(test)]
+    if PRETEND_OPEN
+        .lock()
+        .is_ok_and(|open| open.iter().any(|path| path == real_settings))
+    {
+        return Err(OWN_SETTINGS_IN_USE.into());
+    }
+    own_settings_in(until, &process_list(real_settings), launch_roots)
+}
+
+pub(crate) fn own_settings_in(
+    until: std::time::Instant,
+    proc_root: &Path,
+    launch_roots: &[PathBuf],
+) -> Result<(), String> {
+    use crate::save_snapshots::tree_restore::safety::EmulatorQuiescence;
+    let root = proc_root.to_path_buf();
+    let on_a_copy = |pid: u32| {
+        another_users(&root, pid)
+            || is_finder_session(&root, pid)
+            || launch_roots
+                .iter()
+                .any(|launch| workspace_use(&root, pid, launch) == WorkspaceUse::Names)
+    };
+    // The running check: on its own worker with a time limit, and a process
+    // that cannot be read counts as possibly using the settings. Only a
+    // proven `Closed` lets a write go ahead.
+    let check = ask_again(until, || {
+        ProcScanQuiescence::with_root(root.clone()).running_check("RetroArch", &on_a_copy)
+    });
+    match check.state {
+        EmulatorQuiescence::Closed => Ok(()),
+        EmulatorQuiescence::Running | EmulatorQuiescence::CardInUse => {
+            Err(OWN_SETTINGS_IN_USE.into())
+        }
+        EmulatorQuiescence::Unknown => Err(check
+            .message
+            .unwrap_or_else(|| "it could not be checked whether RetroArch is open".into())),
+    }
+}
+
+/// This computer's start, as the kernel names it (`None` when unreadable):
+/// a different one means every process of an earlier start has ended.
+#[must_use]
+pub fn boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
 /// Whether a RetroArch started for one launch is still running, through
 /// the same process scan, for a step that must wait until it has closed
 /// (a cheat launch's settings write-back and clean-up). A RetroArch is left
@@ -68,7 +149,74 @@ pub fn launch_retroarch_running_now(
     program: Option<&Path>,
     launched_at: Option<LaunchMoment>,
 ) -> crate::memory_card_inventory::restore_guard::RunningCheck {
-    launch_retroarch_running_in(Path::new("/proc"), workspace, program, launched_at)
+    launch_retroarch_running_until(ask_until(), workspace, program, launched_at)
+}
+
+/// [`launch_retroarch_running_now`], asking again no longer than until
+/// `until` while another check is reading the process list.
+pub(crate) fn launch_retroarch_running_until(
+    until: std::time::Instant,
+    workspace: &Path,
+    program: Option<&Path>,
+    launched_at: Option<LaunchMoment>,
+) -> crate::memory_card_inventory::restore_guard::RunningCheck {
+    let list = process_list(workspace);
+    ask_again(until, || {
+        launch_retroarch_running_in(&list, workspace, program, launched_at)
+    })
+}
+
+/// The process list a question about `path` reads (tests can give their own).
+fn process_list(path: &Path) -> PathBuf {
+    #[cfg(test)]
+    {
+        let lists = TEST_PROCESS_LISTS.lock().unwrap_or_else(|p| p.into_inner());
+        let named = lists.iter().find(|(asked, _)| asked == path);
+        if let Some(list) = named
+            .map(|(_, list)| list.clone())
+            .or_else(|| TEST_PROCESS_LIST.with_borrow(Clone::clone))
+        {
+            return list;
+        }
+    }
+    let _ = path;
+    "/proc".into()
+}
+
+/// Tests: the process list read for a question about one settings file or
+/// launch folder, from whichever thread it is asked.
+#[cfg(test)]
+pub(crate) static TEST_PROCESS_LISTS: std::sync::Mutex<Vec<(PathBuf, PathBuf)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Until when a check that starts now asks again: a scan of the process
+/// list takes a fraction of a second unless a program is stuck.
+pub(crate) fn ask_until() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(3)
+}
+
+/// Only one check reads the process list at a time, and one that comes
+/// meanwhile learns nothing: it asks again until `until`. Any other answer,
+/// and one still unknown then, is returned as it is; unknown is never closed.
+fn ask_again(
+    until: std::time::Instant,
+    ask: impl Fn() -> crate::memory_card_inventory::restore_guard::RunningCheck,
+) -> crate::memory_card_inventory::restore_guard::RunningCheck {
+    loop {
+        let check = ask();
+        if !check.another_scan_was_running() || std::time::Instant::now() >= until {
+            return check;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The process list [`launch_retroarch_running_now`] reads for this test:
+    /// the real one answers "cannot tell" while another test is reading it.
+    pub(crate) static TEST_PROCESS_LIST: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// [`launch_retroarch_running_now`] against a process list (tests use a
@@ -156,11 +304,17 @@ impl LaunchMoment {
         )))
     }
 
-    /// `after` from the computer's start (tests).
-    #[cfg(test)]
+    /// `after` from the computer's start (tests, and a moment kept in a
+    /// launch's journal; it means nothing after another start).
     #[must_use]
-    pub(crate) fn after_boot(after: std::time::Duration) -> Self {
+    pub fn after_boot(after: std::time::Duration) -> Self {
         Self(after)
+    }
+
+    /// Time from the computer's start, for a launch's journal.
+    #[must_use]
+    pub fn since_boot(self) -> std::time::Duration {
+        self.0
     }
 }
 

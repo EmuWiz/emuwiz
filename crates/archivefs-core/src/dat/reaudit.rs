@@ -742,7 +742,8 @@ impl FirstMatchPlan {
 /// locations and retired rows of sources no longer configured (see
 /// `Library::with_history_retiring` in the GUI, which applies the same two
 /// rules). Reads EmuWiz's own rename journals beside the database and, for
-/// rows of removed sources only, whether their old path still exists.
+/// rows of removed sources only, whether their old path still exists. Every
+/// page that lists or counts games leaves these out by this one rule.
 pub(crate) fn old_location_rows(
     db: &Database,
     database_path: &Path,
@@ -1798,7 +1799,7 @@ pub enum PriorAttempt {
 /// Whether a saved reason is a definitive answer for unchanged inputs.
 /// Anything not named here counts as a failure that can pass, so a new
 /// reason is retried (at most daily), never given up on.
-fn reason_is_definitive(reason: &str) -> bool {
+pub(super) fn reason_is_definitive(reason: &str) -> bool {
     use super::library_verification::{
         EXACT_NOT_WHOLE, MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
     };
@@ -1854,6 +1855,40 @@ pub fn prior_attempt(
     } else {
         PriorAttempt::RetryDue
     })
+}
+
+/// The last check of a game that saved no result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedWithoutResult {
+    pub source_id: String,
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    /// Whether that was an answer; otherwise the check could not finish.
+    pub settled: bool,
+    /// The saved words, for the technical details.
+    pub reason: String,
+}
+
+/// The last check of the game at `path` that saved no result, while the file
+/// is still the one it read. Its catalogue may have been replaced since: what
+/// was found then stays true, and carries its date.
+pub fn checked_without_result(
+    database: &Database,
+    archive_id: i64,
+    path: &Path,
+) -> crate::Result<Option<CheckedWithoutResult>> {
+    Ok(database
+        .dat_recheck_attempts()?
+        .into_iter()
+        .filter(|note| note.archive_id == archive_id && note.path == path)
+        .max_by(|a, b| a.attempted_at.cmp(&b.attempted_at))
+        .filter(|note| !changed_since(path, &note.attempted_at))
+        .map(|note| CheckedWithoutResult {
+            date: note.attempted_at.chars().take(10).collect(),
+            settled: reason_is_definitive(&note.reason),
+            source_id: note.dat_source_id,
+            reason: note.reason,
+        }))
 }
 
 /// How one game of a set is settled from what every catalogue of its

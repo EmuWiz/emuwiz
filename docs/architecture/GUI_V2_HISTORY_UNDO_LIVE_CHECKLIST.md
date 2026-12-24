@@ -42,4 +42,4 @@ Validation on 2026-10-07 (base `ac37f78e2b59e53fdcdae5f44da8c1571accd04b`):
 - Sunshine/manual checks above have not been executed. Organisation integration and promotion remain separate steps.
 
 Cargo used the dedicated History target directory
-`/home/davedap/.cache/emuwiz-cargo-targets/emuwiz-gui-history-undo-current-29a82dbc27b9`.
+`/home/user/.cache/emuwiz-cargo-targets/emuwiz-gui-history-undo-current-29a82dbc27b9`.

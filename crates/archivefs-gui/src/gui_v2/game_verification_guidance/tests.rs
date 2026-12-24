@@ -360,7 +360,7 @@ fn guidance_rendering_names_the_reason_and_navigation_action() {
         },
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show(ui, &guidance, Action::Audit);
+                show(ui, &guidance, Action::Audit, None, false);
             });
         },
     );
@@ -380,7 +380,9 @@ fn guidance_rendering_names_the_reason_and_navigation_action() {
         gather(&shape.shape, &mut texts);
     }
     assert!(
-        texts.iter().any(|t| t == "Verification: Not checked yet"),
+        texts
+            .iter()
+            .any(|t| t == "Catalogue check: Not checked yet"),
         "{texts:?}"
     );
     // The one-game check has one button, under "More for this game"; the
@@ -399,7 +401,7 @@ fn guidance_rendering_names_the_reason_and_navigation_action() {
     assert!(
         !texts
             .iter()
-            .any(|t| t.starts_with("Verification: Verified"))
+            .any(|t| t.starts_with("Catalogue check: Verified"))
     );
     assert!(
         texts
@@ -414,7 +416,7 @@ fn navigation_discards_pending_and_loaded_game_guidance() {
     let mut state = State {
         game: Some(1),
         result: Some(unavailable()),
-        receiver: None,
+        ..State::default()
     };
     state.invalidate();
     assert!(state.game.is_none() && state.result.is_none() && state.receiver.is_none());
@@ -448,7 +450,7 @@ fn the_card_points_at_the_one_game_check_and_offers_no_second_button() {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     // The same show function the Game Details dispatch uses.
-                    clicked = show(ui, &guidance, Action::Audit);
+                    clicked = show(ui, &guidance, Action::Audit, None, false);
                 });
             },
         )
@@ -928,7 +930,7 @@ fn the_unloaded_card_never_says_verified() {
     app.review.verification_guidance = State {
         game: Some(game.archive.id),
         receiver: Some(receiver),
-        result: None,
+        ..State::default()
     };
     let output = context.run(eframe::egui::RawInput::default(), |context| {
         eframe::egui::CentralPanel::default().show(context, |ui| {
@@ -991,6 +993,97 @@ fn each_reason_a_game_is_unchecked_opens_the_page_that_fixes_it_and_never_acts()
     );
     // The one-game check already has its one button, which the card points at.
     assert_eq!(button(CheckFix::CheckNow), None);
+}
+
+#[test]
+fn another_version_in_the_catalogue_is_shown_as_likely_and_never_for_a_verified_game() {
+    let game = fixture("Amiga", "lha").game;
+    let found = archivefs_core::dat::other_version::other_version(
+        "Pirates_v1.4_0552.lha",
+        ["Pirates_v1.5_0552.lha"],
+    );
+    assert!(found.is_some());
+    for (reason, shown) in [
+        ("Audit has no usable exact result", true),
+        ("Verified", false),
+    ] {
+        let context = eframe::egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.review.verification_guidance = State {
+            game: Some(game.archive.id),
+            result: Some(guidance(reason, "", Action::Recheck)),
+            other_version: found.clone(),
+            ..State::default()
+        };
+        let output = context.run(eframe::egui::RawInput::default(), |context| {
+            eframe::egui::CentralPanel::default().show(context, |ui| {
+                app.detail_verification_guidance(ui, &game);
+            });
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        let text = texts.join(" ");
+        assert_eq!(
+            text.contains("you likely have version 1.4"),
+            shown,
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("You can keep the game as it is."),
+            shown,
+            "{text}"
+        );
+    }
+}
+
+/// After a check the page says what was checked and what came out, with the
+/// version directly below, and never "Not checked yet".
+#[test]
+fn a_checked_game_says_what_was_checked_and_not_that_it_was_not() {
+    let game = fixture("Amiga", "lha").game;
+    let context = eframe::egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    app.review.verification_guidance = State {
+        game: Some(game.archive.id),
+        result: Some(Guidance {
+            checked: Some("Checked on 2026-12-22 with \u{201c}Commodore - Amiga\u{201d}.".into()),
+            ..guidance(CHECKED_WITHOUT_MATCH, "the saved words", Action::Recheck)
+        }),
+        other_version: archivefs_core::dat::other_version::other_version(
+            "EvilDawn_v1.0.lha",
+            ["EvilDawn_v1.1.lha"],
+        ),
+        ..State::default()
+    };
+    let output = context.run(eframe::egui::RawInput::default(), |context| {
+        eframe::egui::CentralPanel::default().show(context, |ui| {
+            app.detail_verification_guidance(ui, &game);
+        });
+    });
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        collect_text(&clipped.shape, &mut texts);
+    }
+    let at = |start: &str| {
+        texts
+            .iter()
+            .position(|text| text.starts_with(start))
+            .unwrap_or_else(|| panic!("no {start}: {texts:#?}"))
+    };
+    let order = [
+        at("Catalogue check: Checked, no certain match"),
+        at("Checked on 2026-12-22 with"),
+        at("Going by the file name, you likely have version 1.0"),
+        at("You can keep the game as it is."),
+        at("To check it again, use"),
+        at("Technical details"),
+    ];
+    assert!(order.is_sorted(), "{texts:#?}");
+    let all = texts.join(" ");
+    assert!(!all.contains("Not checked yet"), "{all}");
+    assert!(!all.contains("the saved words"), "{all}");
 }
 
 #[test]
@@ -1109,5 +1202,175 @@ fn the_card_never_says_needs_setup_for_a_game_with_no_system() {
         CheckWhy::Waiting(WaitingFor::NetworkStorage),
     ] {
         assert_ne!(card_headline(&why), "Needs setup");
+    }
+}
+
+#[test]
+fn a_known_bad_dump_shows_the_evidence_and_never_asks_for_another_check() {
+    let mut f = fixture("PS1", "cue");
+    f.game.dat_state = Some(LibraryDatState::KnownBadDump);
+    let result = explain(
+        &f.game,
+        true,
+        true,
+        1,
+        DatProvenanceFreshness::Unknown,
+        Ok(&f.catalogues),
+        None,
+    );
+    assert_eq!(
+        result.reason,
+        archivefs_core::dat::title_choice::KNOWN_BAD_DUMP
+    );
+    assert_eq!(
+        result.explanation,
+        archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_ANY_SENTENCE
+    );
+    assert_eq!(result.action, Action::Review);
+    assert_eq!(
+        result.action.route(&f.game),
+        super::super::routes::Route::ReviewIdentity(1)
+    );
+}
+
+/// A count from before the last check must not say "Not checked yet" over its
+/// answer, and the likely other version stands below the card with one button.
+#[test]
+fn an_older_count_never_hides_what_the_last_check_said() {
+    use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+    let game = fixture("Amiga", "lha").game;
+    for (why, headline, button) in [
+        (
+            CheckWhy::Ready,
+            "Catalogue check: Checked, no certain match",
+            None,
+        ),
+        (
+            CheckWhy::Unsettled("only a weak checksum matched".into()),
+            "Catalogue check: Checked, not settled",
+            Some("See why"),
+        ),
+    ] {
+        let context = eframe::egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.review.verification_guidance = State {
+            game: Some(game.archive.id),
+            result: Some(Guidance {
+                checked: Some("Checked on 2026-12-22 with \u{201c}Amiga\u{201d}.".into()),
+                ..guidance(CHECKED_WITHOUT_MATCH, "the saved words", Action::Recheck)
+            }),
+            other_version: archivefs_core::dat::other_version::other_version(
+                "EvilDawn_v1.0.lha",
+                ["EvilDawn_v1.1.lha"],
+            ),
+            ..State::default()
+        };
+        let mut counts = archivefs_core::dat::collection_counts::CollectionCounts::default();
+        counts.by_game.insert(game.archive.id, GameCheck { why });
+        app.auto_identify.counts = Some(counts);
+        let output = context.run(eframe::egui::RawInput::default(), |context| {
+            eframe::egui::CentralPanel::default().show(context, |ui| {
+                app.detail_verification_guidance(ui, &game);
+            });
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|text| text == headline), "{texts:#?}");
+        let all = texts.join(" ");
+        assert!(!all.contains("Not checked yet"), "{all}");
+        assert_eq!(all.matches("you likely have version 1.0").count(), 1);
+        assert_eq!(texts.iter().any(|text| text == "See why"), button.is_some());
+    }
+}
+
+/// Everything the card puts on screen for one answer.
+fn card_text(guidance: &Guidance, identity_verified: bool) -> Vec<String> {
+    let context = egui::Context::default();
+    let output = context.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 500.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show(ui, guidance, Action::SelectDat, None, identity_verified);
+            });
+        },
+    );
+    fn gather(shape: &egui::Shape, texts: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => texts.push(t.galley.text().to_string()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| gather(shape, texts)),
+            _ => (),
+        }
+    }
+    let mut texts = Vec::new();
+    for shape in output.shapes {
+        gather(&shape.shape, &mut texts);
+    }
+    texts
+}
+
+#[test]
+fn a_verified_game_is_never_asked_to_set_up_a_catalogue() {
+    let f = fixture("PS1", "cue");
+    // No catalogue at all: the card's answer is "no game list yet".
+    let guidance = explain(
+        &f.game,
+        true,
+        true,
+        0,
+        DatProvenanceFreshness::Unknown,
+        Ok(&[]),
+        None,
+    );
+    assert_eq!(Outcome::of(guidance.reason), Outcome::NeedsSetup);
+
+    let verified = card_text(&guidance, true);
+    assert!(
+        verified.iter().any(|t| t == "Catalogue check: not needed"),
+        "{verified:?}"
+    );
+    assert!(
+        !verified.iter().any(|t| t.contains("Needs setup")
+            || t.contains("Set up")
+            || t.contains("needs a trusted")),
+        "{verified:?}"
+    );
+    assert!(
+        !verified.iter().any(|t| t == guidance.action.label()),
+        "{verified:?}"
+    );
+
+    // The same answer for a game that is not verified still says what is
+    // missing and offers the way there.
+    let unverified = card_text(&guidance, false);
+    assert!(
+        unverified
+            .iter()
+            .any(|t| t == "Catalogue check: No game list for this system yet"),
+        "{unverified:?}"
+    );
+    assert!(
+        unverified.iter().any(|t| t == guidance.action.label()),
+        "{unverified:?}"
+    );
+}
+
+#[test]
+fn the_one_problem_card_does_not_ask_a_verified_game_for_a_game_list() {
+    use archivefs_core::dat::collection_counts::WaitingFor;
+    use archivefs_core::dat::game_check::CheckWhy;
+    let no_list = CheckWhy::Waiting(WaitingFor::Catalogue);
+    assert!(verified_needs_no_catalogue(&no_list, true));
+    // Not verified: it is still asked, and any other problem is still shown.
+    assert!(!verified_needs_no_catalogue(&no_list, false));
+    for other in [CheckWhy::Ready, CheckWhy::NoMatch, CheckWhy::NeedsChoice] {
+        assert!(!verified_needs_no_catalogue(&other, true), "{other:?}");
     }
 }

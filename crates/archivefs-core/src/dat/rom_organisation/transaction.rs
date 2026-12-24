@@ -129,6 +129,8 @@ pub fn undo_can_wait_in_history(journal_dir: &Path, transaction_id: &str) -> boo
 /// metadata only and changes nothing.
 fn plain_renames_all_settled(transaction: &RenameTransaction) -> bool {
     use crate::dat::rename_apply::model::{EntryState, TransactionOperation, TransactionState};
+    #[cfg(unix)]
+    let transaction = &*crate::dat::rename_apply::drive_number::with_numbers_now(transaction);
     // Sheets, saves, moved folders and adopted links need their companions.
     let companions = [
         crate::database::organisation_paths::SAVE_KEY,
@@ -707,11 +709,13 @@ pub fn apply_organisation_transaction(
                 && entry.destination_path == new
         })
     });
+    // A game held back does not matter to the sets that moved: each check is
+    // carried only when every file of its own set was applied.
     let complete = transaction.state == TransactionState::Applied
         && transaction
             .entries
             .iter()
-            .all(|entry| entry.state == EntryState::Applied);
+            .all(|entry| matches!(entry.state, EntryState::Applied | EntryState::Skipped));
     if complete {
         crate::database::organisation_paths::carry_disc_set_checks(
             transaction,
@@ -1289,6 +1293,10 @@ pub fn rollback_organisation_transaction(
         journal_dir,
         &transaction.transaction_id,
     );
+    // First of all, or every file on a drive that got another number would look
+    // changed to the save checks below.
+    #[cfg(unix)]
+    crate::dat::rename_apply::rollback::put_drive_numbers_on_record(transaction, journal_dir)?;
     // O8: never while RetroArch may write saves this Undo takes back; a game
     // it has loaded, or with progress made since, stays as it is. Saves made
     // since and saves changed by playing are recorded first, so every later
@@ -1307,7 +1315,17 @@ pub fn rollback_organisation_transaction(
                 | crate::dat::rename_apply::model::EntryState::RollbackFailed
         )
     });
-    if !first_save.keep.is_empty()
+    // A file an interrupted Undo was moving is settled first, even when every
+    // other game is held back.
+    let in_flight = transaction.entries.iter().any(|entry| {
+        matches!(
+            entry.state,
+            crate::dat::rename_apply::model::EntryState::Applying
+                | crate::dat::rename_apply::model::EntryState::RollingBack
+        )
+    });
+    if !in_flight
+        && !first_save.keep.is_empty()
         && still
             .clone()
             .all(|entry| first_save.keep.contains(&entry.destination_path))
@@ -1492,6 +1510,7 @@ fn carry_newer_saves_into_journal(
             .collect();
         first_save.refresh.clear();
         let entries = transaction.entries.clone();
+        let groups = super::game_groups::GameGroups::new(&entries);
         for game in games {
             if let Some(entry) = entries.iter().find(|entry| entry.source_path == game) {
                 let name = entry
@@ -1501,7 +1520,7 @@ fn carry_newer_saves_into_journal(
                     .unwrap_or_default();
                 super::game_rename::hold_game(
                     first_save,
-                    &entries,
+                    &groups,
                     entry,
                     format!(
                         "{name} keeps its new name or place with its saves: {why} Nothing is overwritten, and this stays in History."
@@ -1675,6 +1694,9 @@ fn refuse_to_separate_a_game_from_its_saves(
     if !has_saves {
         return Ok(());
     }
+    #[cfg(unix)]
+    let transaction = &*crate::dat::rename_apply::drive_number::with_numbers_now(transaction);
+    let groups = super::game_groups::GameGroups::new(&transaction.entries);
     for entry in &transaction.entries {
         if entry.state != EntryState::Applied || kept.contains(&entry.destination_path) {
             continue;
@@ -1684,20 +1706,27 @@ fn refuse_to_separate_a_game_from_its_saves(
         let with_saves = entry
             .unknown
             .contains_key(crate::database::organisation_paths::SAVE_KEY)
-            || super::game_rename::game_group(&transaction.entries, entry)
-                .iter()
-                .any(|member| {
-                    member
-                        .unknown
-                        .contains_key(crate::database::organisation_paths::SAVE_KEY)
-                });
+            || groups.of(entry).iter().any(|member| {
+                member
+                    .unknown
+                    .contains_key(crate::database::organisation_paths::SAVE_KEY)
+            });
         if !with_saves {
             continue;
         }
-        let unchanged = capture_identity(&entry.destination_path)
-            .is_ok_and(|current| identity_matches(&entry.identity, &current));
-        if !unchanged {
-            let group = super::game_rename::game_group(&transaction.entries, entry);
+        let current = capture_identity(&entry.destination_path);
+        #[cfg(unix)]
+        if current.as_ref().is_ok_and(|current| {
+            crate::dat::rename_apply::drive_number::only_number_differs(&entry.identity, current)
+        }) {
+            return Err(format!(
+                "{}: {}. Nothing was undone.",
+                entry.destination_path.display(),
+                crate::dat::rename_apply::drive_number::unproven(&entry.destination_path)
+            ));
+        }
+        if !current.is_ok_and(|current| identity_matches(&entry.identity, &current)) {
+            let group = groups.of(entry);
             return Err(format!(
                 "{} has changed since the rename (a save changes when the game is played), so Undo would separate the game from its saves. Nothing was undone: the game and its saves keep the new name together. {}",
                 entry.destination_path.display(),

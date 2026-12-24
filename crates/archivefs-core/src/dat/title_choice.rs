@@ -164,6 +164,60 @@ fn name_agrees(file_name: &str, entry: &str) -> bool {
     wanted.iter().all(|word| have.contains(word))
 }
 
+/// The catalogue's own file name for the chosen title: the one `<rom>` of the
+/// entry named `title` whose hash is the one this file matched. Read from the
+/// catalogue file the result was made from, and only if that file is still the
+/// very catalogue (same digest) the result recorded; otherwise `None` and the
+/// title simply has no file name (rename then says so). Never guessed from the
+/// title.
+pub fn catalogue_rom_name_for(saved: &PersistedLibraryDatIdentity, title: &str) -> Option<String> {
+    let digest = saved.source.catalogue_sha256.as_deref()?;
+    let value = saved.hash_evidence.matched_value.as_deref()?.to_lowercase();
+    let algorithm = saved.hash_evidence.matched_algorithm.as_deref()?;
+    let (parsed, bound) = super::parsers::parse_dat_file_bound(
+        std::path::Path::new(&saved.source.dat_path),
+        super::limits::DatLimits::default(),
+    )
+    .ok()?;
+    if !bound.eq_ignore_ascii_case(digest) {
+        return None;
+    }
+    let mut names = parsed
+        .dat
+        .games
+        .iter()
+        .filter(|game| game.name == title)
+        .flat_map(|game| game.roms.iter())
+        .filter(|rom| {
+            let held = match algorithm {
+                "SHA-256" => rom.sha256.as_deref(),
+                "SHA-1" => rom.sha1.as_deref(),
+                "MD5" => rom.md5.as_deref(),
+                _ => return false,
+            };
+            held.is_some_and(|held| held.to_lowercase() == value)
+        })
+        .map(|rom| rom.name.clone());
+    match (names.next(), names.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
+/// Several entries that are one title listed again: the only case where
+/// "the same title more than once" is true.
+pub fn is_one_title_listed_again(identity: &PersistedLibraryDatIdentity) -> bool {
+    matches!(
+        identity.verification_state,
+        DatVerificationState::AmbiguousMultipleCandidates { .. }
+    ) && identity
+        .ambiguous_candidates
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        == 1
+}
+
 /// Why a saved "evidence disagrees" result offers nothing to choose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoChoiceKind {
@@ -174,8 +228,11 @@ pub enum NoChoiceKind {
     /// content to compare with.
     NoDump,
     /// A disc whose first track matches a catalogue disc but whose other
-    /// tracks do not, or whose catalogue entry marks a track as a bad dump.
+    /// tracks do not.
     PartOfDisc,
+    /// A disc that matches a catalogue entry which marks one of its tracks as
+    /// a bad dump or not dumped.
+    TrackBadDump,
     /// Any other disagreement: the saved detail is shown as it is.
     Other,
 }
@@ -186,7 +243,61 @@ pub fn no_choice_kind(identity: &PersistedLibraryDatIdentity) -> Option<NoChoice
     let DatVerificationState::Conflicting { detail } = &identity.verification_state else {
         return None;
     };
-    Some(if detail.contains(super::audit::UNVERIFIABLE_MARK) {
+    Some(no_choice_kind_of_detail(detail))
+}
+
+/// The one word for the state "the catalogue knows this exact file, but only
+/// as a bad dump", shown in the Library, on the game's page and by Mr Wizzy.
+pub const KNOWN_BAD_DUMP: &str = "Known bad dump";
+
+/// The sentence that goes with [`KNOWN_BAD_DUMP`].
+pub const KNOWN_BAD_DUMP_SENTENCE: &str = "The catalogue knows this exact file, but lists it as a bad dump, so EmuWiz does not mark it as verified. You can still play it.";
+
+/// The one phrase for a disc where only part of what the catalogue lists
+/// matched (the first track, or a track the catalogue marks as a bad dump).
+pub const PART_OF_DISC: &str = "Only part of the disc matched";
+
+/// The sentence that goes with [`PART_OF_DISC`].
+pub const PART_OF_DISC_SENTENCE: &str = "Only the first track matches the disc in the catalogue; the others differ, so the disc is not verified. It may be another version of the game or an incomplete copy.";
+
+/// Whether a saved disagreement (its detail text) is that state.
+#[must_use]
+pub fn is_part_of_disc(detail: &str) -> bool {
+    no_choice_kind_of_detail(detail) == NoChoiceKind::PartOfDisc
+}
+
+/// Whether a saved disagreement (its detail text) is that state.
+#[must_use]
+pub fn is_known_bad_dump(detail: &str) -> bool {
+    matches!(
+        no_choice_kind_of_detail(detail),
+        NoChoiceKind::BadDump | NoChoiceKind::TrackBadDump
+    )
+}
+
+/// The sentence for [`KNOWN_BAD_DUMP`] when only the state is known (no saved
+/// detail at hand): true for a file and for a disc track alike.
+pub const KNOWN_BAD_DUMP_ANY_SENTENCE: &str = "The catalogue lists this game, or one of its tracks, as a bad dump, so EmuWiz does not mark it as verified. You can still play it.";
+
+/// The sentence for a disc that matches a catalogue entry which marks one of
+/// its tracks as a bad dump or not dumped.
+pub const KNOWN_BAD_DUMP_TRACK_SENTENCE: &str = "This disc matches a catalogue entry, but the catalogue marks one of its tracks as a bad dump or not dumped, so EmuWiz does not mark it as verified. You can still play it.";
+
+/// The one sentence that goes with [`KNOWN_BAD_DUMP`] for this saved detail.
+#[must_use]
+pub fn known_bad_dump_sentence(detail: &str) -> &'static str {
+    if no_choice_kind_of_detail(detail) == NoChoiceKind::TrackBadDump {
+        KNOWN_BAD_DUMP_TRACK_SENTENCE
+    } else {
+        KNOWN_BAD_DUMP_SENTENCE
+    }
+}
+
+/// [`no_choice_kind`] from the saved detail alone, for views that hold only
+/// that (the decision is made here and nowhere else).
+#[must_use]
+pub fn no_choice_kind_of_detail(detail: &str) -> NoChoiceKind {
+    if detail.contains(super::audit::UNVERIFIABLE_MARK) {
         // Each matched record ends with its own status label, from the
         // catalogue's `status` field (never from the name).
         let bad = format!("({})", super::audit::DumpStatus::BadDump.label());
@@ -196,13 +307,13 @@ pub fn no_choice_kind(identity: &PersistedLibraryDatIdentity) -> Option<NoChoice
         } else {
             NoChoiceKind::BadDump
         }
-    } else if detail == super::chd_track_audit::FIRST_TRACK_ONLY
-        || detail == super::chd_track_audit::TRACK_BAD_DUMP
-    {
+    } else if detail == super::chd_track_audit::TRACK_BAD_DUMP {
+        NoChoiceKind::TrackBadDump
+    } else if detail == super::chd_track_audit::FIRST_TRACK_ONLY {
         NoChoiceKind::PartOfDisc
     } else {
         NoChoiceKind::Other
-    })
+    }
 }
 
 /// The one sentence for a result with nothing to choose, true for the case and
@@ -210,9 +321,10 @@ pub fn no_choice_kind(identity: &PersistedLibraryDatIdentity) -> Option<NoChoice
 /// It promises nothing the catalogue was not asked.
 pub fn no_choice_sentence(identity: &PersistedLibraryDatIdentity) -> Option<String> {
     Some(match no_choice_kind(identity)? {
-        NoChoiceKind::BadDump => "The catalogue knows this exact file, but lists it as a bad dump, so EmuWiz does not mark it as verified. You can still play it.".to_string(),
+        NoChoiceKind::BadDump => KNOWN_BAD_DUMP_SENTENCE.to_string(),
         NoChoiceKind::NoDump => "The catalogue lists this file only as a placeholder: it has no good dump to compare with, so EmuWiz does not mark it as verified. You can still play it.".to_string(),
-        NoChoiceKind::PartOfDisc => "Only the first track matches the disc in the catalogue; the others differ, so the disc is not verified. It may be another version of the game or an incomplete copy.".to_string(),
+        NoChoiceKind::PartOfDisc => PART_OF_DISC_SENTENCE.to_string(),
+        NoChoiceKind::TrackBadDump => KNOWN_BAD_DUMP_TRACK_SENTENCE.to_string(),
         NoChoiceKind::Other => match &identity.verification_state {
             DatVerificationState::Conflicting { detail } => {
                 format!("The evidence disagrees: {detail}.")

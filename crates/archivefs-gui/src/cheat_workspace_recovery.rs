@@ -360,6 +360,7 @@ mod tests {
                 owner_start_ticks: None,
                 state,
                 emulator_pid,
+                settings_waiting: None,
             };
             fs::write(
                 path.join(WORKSPACE_MARKER_NAME),
@@ -382,11 +383,10 @@ mod tests {
         super::unix_now() + LOOKING_LATER
     }
 
+    /// A number no process has. Linux never gives one out above 4,194,304; that of
+    /// a process that ended could be given to another one during the test.
     fn dead_pid() -> u32 {
-        let mut child = Command::new("sh").arg("-c").arg("exit 0").spawn().unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        pid
+        i32::MAX as u32
     }
 
     /// A fake emulator that stays alive until killed.

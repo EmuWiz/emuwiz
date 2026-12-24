@@ -20,11 +20,12 @@
 //! [`choice_batches`] lists them and [`undo_choice`] takes them back together,
 //! also after a restart.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::confirmed_folders::{self as folders, Reach};
 use crate::database::Database;
+use crate::database::confirmed_folders::FolderGame;
 
 /// The source of a system that was only guessed from a file or folder name.
 pub const GUESS_SOURCE: &str = "heuristic-path-detector";
@@ -84,6 +85,13 @@ pub struct Unsystemed {
 /// file, whether its system was only a guess, and that guess.
 type Entry = (PathBuf, bool, bool, Option<String>);
 
+/// No system yet, or only a guess from the path.
+fn is_open(game: &FolderGame) -> bool {
+    game.current
+        .as_ref()
+        .is_none_or(|(_, source)| source == GUESS_SOURCE)
+}
+
 fn systems_using(extension: &str) -> Vec<&'static str> {
     let mut ids: Vec<&'static str> = crate::platform::PLATFORMS
         .iter()
@@ -93,6 +101,25 @@ fn systems_using(extension: &str) -> Vec<&'static str> {
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+/// Which of `games` are old records and not games: they came from a folder the
+/// person removed, and their file is gone or known at its new place. The rule
+/// is the one the shared count leaves records out by, never a second one.
+/// `beside` is any file beside the library. Reads no game file; without a game
+/// of a removed folder nothing more is read at all (a present game of a folder
+/// still in use is never an old record).
+fn old_records(
+    database: &Database,
+    beside: &Path,
+    games: &[&FolderGame],
+) -> crate::Result<HashSet<i64>> {
+    if games.iter().all(|game| game.source_configured) {
+        return Ok(HashSet::new());
+    }
+    let archives = database.load_archives_without_reports()?;
+    crate::dat::reaudit::old_location_rows(database, beside, &archives)
+        .map_err(crate::ArchiveFsError::Database)
 }
 
 /// The folders that hold games with no system (or only a guessed one),
@@ -105,12 +132,15 @@ pub fn unsystemed_folders(
     let rules = folders::load(store)?.rules;
     let mut by_folder: BTreeMap<PathBuf, Vec<Entry>> = BTreeMap::new();
     let mut total = 0usize;
-    for game in database.all_folder_games()? {
-        let (guessed, guess) = match &game.current {
-            None => (false, None),
-            Some((platform, source)) if source == GUESS_SOURCE => (true, Some(platform.clone())),
-            Some(_) => continue,
-        };
+    let games = database.all_folder_games()?;
+    let open: Vec<&FolderGame> = games.iter().filter(|game| is_open(game)).collect();
+    let old = old_records(database, store, &open)?;
+    for game in open {
+        if old.contains(&game.archive_id) {
+            continue;
+        }
+        let guess = game.current.as_ref().map(|(platform, _)| platform.clone());
+        let guessed = guess.is_some();
         if folders::nearest(&rules, &game.path).is_some() {
             continue;
         }
@@ -202,6 +232,9 @@ pub struct ConfirmEffect {
     pub kept: usize,
     /// Files this system does not use, left out.
     pub left_out: usize,
+    /// Old records of a removed game folder that get the system too. No page
+    /// counts them as games.
+    pub old_records: usize,
 }
 
 impl ConfirmEffect {
@@ -227,15 +260,26 @@ pub fn confirm_effect(
             platform: platform.to_string(),
             binding: None,
             confirmed_at_unix: 0,
+            by_name: false,
         });
     }
     let mut effect = ConfirmEffect::default();
-    for game in database
-        .all_folder_games()?
+    let games = database.all_folder_games()?;
+    let inside: Vec<&FolderGame> = games
         .iter()
         .filter(|game| game.path != folder && game.path.starts_with(folder))
-    {
-        match folders::fate(game, &after, folder, platform) {
+        .collect();
+    let old = old_records(database, store, &inside)?;
+    for game in inside {
+        let fate = folders::fate(game, &after, folder, platform);
+        if old.contains(&game.archive_id) {
+            // Counted apart, so the numbers of games are the list's.
+            if matches!(fate, folders::Fate::Change { .. }) {
+                effect.old_records += 1;
+            }
+            continue;
+        }
+        match fate {
             folders::Fate::Change { guess } => {
                 if game.path.parent() == Some(folder) {
                     effect.here += 1;
@@ -265,23 +309,25 @@ pub struct Chosen {
 
 /// Sets `platform` as the person's own choice for `paths`, in one write that
 /// reads no game file. Each game is checked again here: one that has since
-/// been identified, or chosen for, is left as it is and counted.
+/// been identified, or chosen for, is left as it is and counted. An old record
+/// at the same place is no game of the list and is left as it is.
 pub fn choose_system(
     database: &mut Database,
+    store: &Path,
     paths: &[PathBuf],
     platform: &str,
 ) -> crate::Result<Chosen> {
-    let wanted: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+    let wanted: HashSet<&PathBuf> = paths.iter().collect();
     let mut ids = Vec::new();
-    for game in database.all_folder_games()?.iter() {
-        if !wanted.contains(&game.path) {
-            continue;
-        }
-        let open = match &game.current {
-            None => true,
-            Some((_, source)) => source == GUESS_SOURCE,
-        };
-        if open
+    let games = database.all_folder_games()?;
+    let games: Vec<&FolderGame> = games
+        .iter()
+        .filter(|game| wanted.contains(&game.path))
+        .collect();
+    let old = old_records(database, store, &games)?;
+    for game in games {
+        if is_open(game)
+            && !old.contains(&game.archive_id)
             && crate::database::confirmed_folders::format_fits(game.direct, &game.path, platform)
         {
             ids.push(game.archive_id);

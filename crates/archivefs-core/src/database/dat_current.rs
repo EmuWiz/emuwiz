@@ -877,8 +877,12 @@ impl Database {
             let state = match summary.verification_state {
                 DatVerificationState::VerifiedSingleMatch { .. } => LibraryDatState::Verified,
                 DatVerificationState::Probable => LibraryDatState::Probable,
-                DatVerificationState::AmbiguousMultipleCandidates { .. }
-                | DatVerificationState::Conflicting { .. } => LibraryDatState::Ambiguous,
+                DatVerificationState::Conflicting { detail } => {
+                    crate::database::disagreement_state(&detail)
+                }
+                DatVerificationState::AmbiguousMultipleCandidates { .. } => {
+                    LibraryDatState::Ambiguous
+                }
                 DatVerificationState::NoMatch => LibraryDatState::NoMatch,
                 _ => continue,
             };
@@ -905,9 +909,13 @@ impl Database {
             let recorded = platform
                 .as_deref()
                 .and_then(crate::canonical_platform_for_alias);
-            if state == LibraryDatState::Ambiguous
-                || (state != LibraryDatState::NoMatch
-                    && !recorded.is_some_and(|platform| names_system(&saved, platform)))
+            if matches!(
+                state,
+                LibraryDatState::Ambiguous
+                    | LibraryDatState::KnownBadDump
+                    | LibraryDatState::PartOfDisc
+            ) || (state != LibraryDatState::NoMatch
+                && !recorded.is_some_and(|platform| names_system(&saved, platform)))
             {
                 system_unsettled.insert(archive_id);
             } else if state == LibraryDatState::Verified
@@ -1218,7 +1226,7 @@ pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
         ) else {
             if row.person_choice {
                 return VerifiedDatName::NotUsable(
-                    "you chose this title yourself, and EmuWiz cannot name the file after it yet (Rename by rule can)"
+                    "you chose this title yourself, and the catalogue's file name for it was not saved. If the catalogue changed, undo your choice and choose again to read it; if the catalogue lists the file more than once, choosing again will not help"
                         .into(),
                 );
             }

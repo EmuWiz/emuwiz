@@ -908,15 +908,10 @@ fn orphan(
     workspace.root().to_path_buf()
 }
 
+/// A number no process has. Linux never gives one out above 4,194,304; that of
+/// a process that ended could be given to another one during the test.
 fn dead_pid() -> u32 {
-    let mut child = std::process::Command::new("sh")
-        .arg("-c")
-        .arg("exit 0")
-        .spawn()
-        .unwrap();
-    let pid = child.id();
-    child.wait().unwrap();
-    pid
+    i32::MAX as u32
 }
 
 #[test]
@@ -1100,6 +1095,7 @@ fn a_foreign_directory_is_never_deleted_by_the_scan_or_the_cleanup() {
         owner_start_ticks: None,
         state: MarkerState::Materialised,
         emulator_pid: None,
+        settings_waiting: None,
     };
     fs::write(
         other_owner.join(WORKSPACE_MARKER_NAME),
@@ -2190,6 +2186,71 @@ fn the_write_back_and_clean_up_wait_while_retroarch_still_runs() {
     assert!(receipt.notes.iter().any(|n| n == "written back"));
 }
 
+/// The window thread polls the session to its end; the process scan and the
+/// settings step run on the "has it closed" worker, never on that thread
+/// (the scan refuses there, and a refusal would leave the launch uncleaned).
+#[test]
+fn an_ordinary_launch_ends_cleanly_when_polled_on_the_window_thread() {
+    use crate::launch::cheat_runtime_retroarch::retroarch_closed_check;
+    use std::sync::atomic::AtomicBool;
+    let td = tempfile::TempDir::new().unwrap();
+    let env = Env {
+        base: td.path().join("w"),
+        roots: CheatRuntimeRoots {
+            approved_root: td.path().join("w").join("approved"),
+        },
+    };
+    fs::create_dir_all(&env.base).unwrap();
+    let proc_root = td.path().join("proc");
+    fake_proc(&proc_root, &[("900100", "bash", "/bin/bash")]);
+    let built = build(&env, "window");
+    let workspace = env.root_for("window");
+    let fake = Fake::new();
+    let (mut session, _, _) = run(&env, &built, &binding(), &fake);
+    let worker_ran = Arc::new(AtomicBool::new(false));
+    let ran = worker_ran.clone();
+    let scanned = proc_root.clone();
+    let watched = workspace.clone();
+    // The step runs on its own worker: the process scan is allowed there,
+    // and refuses on the window thread.
+    session.after_exit_in_background(move || {
+        let state = crate::cheat_finder::running_guard::launch_retroarch_running_in(
+            &scanned, &watched, None, None,
+        )
+        .state;
+        ran.store(true, Ordering::SeqCst);
+        if matches!(
+            retroarch_closed_check(
+                crate::cheat_finder::running_guard::launch_retroarch_running_in(
+                    &scanned, &watched, None, None
+                )
+            ),
+            EmulatorClosedCheck::Closed
+        ) {
+            format!("settings saved ({state:?})")
+        } else {
+            "the scan refused".into()
+        }
+    });
+    session.wait_until_emulator_closed(|| EmulatorClosedCheck::Closed);
+    session.closed_check.as_mut().unwrap().every = std::time::Duration::ZERO;
+    // This thread is the window thread from here on.
+    crate::memory_card_inventory::restore_guard::mark_window_thread();
+    fake.exit_with(true);
+    let receipt = finish(&mut session);
+    assert!(worker_ran.load(Ordering::SeqCst));
+    assert_eq!(receipt.cleanup, CleanupOutcome::Completed);
+    assert!(
+        receipt
+            .notes
+            .iter()
+            .any(|n| n.starts_with("settings saved")),
+        "{:?}",
+        receipt.notes
+    );
+    assert!(!env.root_for("window").exists(), "nothing left behind");
+}
+
 #[test]
 fn only_a_retroarch_using_this_launchs_folder_is_waited_for() {
     use crate::cheat_finder::running_guard::launch_retroarch_running_in;
@@ -2461,6 +2522,13 @@ fn when_it_cannot_be_told_nothing_is_written_until_closed_is_proven() {
     assert_eq!(said(&session).len(), 1, "said once");
 }
 
+/// For this test the only program running is a shell.
+fn no_retroarch_runs(env: &Env) {
+    let list = env.base.join("processes");
+    fake_proc(&list, &[("900100", "bash", "/bin/bash")]);
+    crate::cheat_finder::running_guard::TEST_PROCESS_LIST.set(Some(list));
+}
+
 /// A RetroArch launch EmuWiz stopped waiting for: at the next start, once
 /// no RetroArch using its folder runs, the game's files are kept and copied
 /// like any kept folder; one whose EmuWiz still runs is left alone (B2).
@@ -2468,6 +2536,7 @@ fn when_it_cannot_be_told_nothing_is_written_until_closed_is_proven() {
 fn the_next_start_keeps_the_files_of_an_abandoned_retroarch_launch() {
     let env = Env::new("abandoned");
     let data = env.base.join("data");
+    no_retroarch_runs(&env);
     let dead = dead_pid();
     let mark = |root: &Path, owner: u32| {
         let marker_path = root.to_path_buf();
@@ -2515,6 +2584,7 @@ fn the_next_start_keeps_the_files_of_an_abandoned_retroarch_launch() {
 fn the_next_start_after_a_restart_still_keeps_an_abandoned_launchs_files() {
     let env = Env::new("rebooted");
     let data = env.base.join("data");
+    no_retroarch_runs(&env);
     let dead = dead_pid();
     let abandoned = orphan(&env, "before-restart", 3600, dead, Some(dead));
     let mut marker = verify_owned(&env.roots.approved_root, &abandoned).unwrap();
@@ -2536,6 +2606,78 @@ fn the_next_start_after_a_restart_still_keeps_an_abandoned_launchs_files() {
         .collect();
     assert_eq!(copied.len(), 1, "{copied:?} {:?}", found.notes);
     assert_eq!(fs::read(copied[0].join("game.srm")).unwrap(), b"progress");
+}
+
+/// Another check reading the list of running programs at that moment is
+/// waited for a little; one that does not end leaves everything as it is,
+/// and the start after that keeps the files.
+#[test]
+fn an_abandoned_launchs_files_are_kept_although_another_check_was_running() {
+    use crate::memory_card_inventory::restore_guard::scan_in_progress;
+    let env = Env::new("busy-check");
+    let data = env.base.join("data");
+    no_retroarch_runs(&env);
+    let list = env.base.join("processes");
+    let abandon = |id: &str| {
+        let dead = dead_pid();
+        let root = orphan(&env, id, 3600, dead, Some(dead));
+        let mut marker = verify_owned(&env.roots.approved_root, &root).unwrap();
+        marker.adapter_id = "retroarch".into();
+        marker.owner_pid = dead;
+        update_marker(&root, &marker).unwrap();
+        let system = root.join("retroarch/profile/system");
+        fs::create_dir_all(&system).unwrap();
+        fs::write(system.join("game.srm"), b"progress").unwrap();
+        system.join("game.srm")
+    };
+    let recover = || recover_kept_folders(std::slice::from_ref(&env.roots.approved_root), &data);
+    let kept = || {
+        fs::read_dir(data.join(DURABLE_KEPT_DIR))
+            .into_iter()
+            .flatten()
+            .count()
+    };
+
+    let first = abandon("first");
+    let other = scan_in_progress(&list);
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(other);
+    });
+    recover();
+    ends.join().unwrap();
+    assert_eq!(kept(), 1);
+    assert!(!first.exists());
+
+    let second = abandon("second");
+    let other = scan_in_progress(&list);
+    recover();
+    assert_eq!(kept(), 1, "never kept without an answer");
+    assert_eq!(fs::read(&second).unwrap(), b"progress");
+    drop(other);
+    recover();
+    assert_eq!(kept(), 2);
+    assert!(!second.exists());
+}
+
+/// The player's settings are saved after a game although another check was
+/// running at that moment; while no answer comes, nothing says "closed".
+#[test]
+fn whether_the_players_settings_are_free_is_asked_again_while_another_check_runs() {
+    use crate::cheat_finder::running_guard::{ask_until, own_settings_in};
+    use crate::memory_card_inventory::restore_guard::scan_in_progress;
+    let td = tempfile::TempDir::new().unwrap();
+    let list = td.path().join("processes");
+    fake_proc(&list, &[("900100", "bash", "/bin/bash")]);
+    let other = scan_in_progress(&list);
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(other);
+    });
+    assert_eq!(own_settings_in(ask_until(), &list, &[]), Ok(()));
+    ends.join().unwrap();
+    let _other = scan_in_progress(&list);
+    assert!(own_settings_in(ask_until(), &list, &[]).is_err());
 }
 
 /// EmuWiz stopped after a copy finished but before the temporary folder was
