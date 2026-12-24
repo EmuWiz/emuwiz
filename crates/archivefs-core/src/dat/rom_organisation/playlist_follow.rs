@@ -1128,8 +1128,9 @@ pub fn finish_follows(
     // (history id, moves) of the batches whose lists are still to follow.
     let mut later: [Vec<(&str, BTreeMap<PathBuf, PathBuf>)>; 2] = [Vec::new(), Vec::new()];
     let mut games_away = false;
-    // Renames with a game at neither its old nor its new name (renamed
-    // again, or not found): the others follow, but the mark stays.
+    // Renames with a game whose whereabouts are not settled (at neither
+    // name, or a different file at each): the others follow, the mark stays
+    // and is never removed meanwhile.
     let mut unsettled: Vec<&str> = Vec::new();
     for id in &ids {
         let Some(transaction) = journals.iter().find(|j| &j.transaction_id == id) else {
@@ -1143,11 +1144,11 @@ pub fn finish_follows(
         // Where the games are now is asked through the storage gate: on a
         // drive that is away (silent, disconnected, or not there at all)
         // nothing can be told, so the mark stays for a later catch-up.
-        let Some((forward, back, at_neither)) = moves_where_games_answer(transaction) else {
+        let Some((forward, back, unsettled_here)) = moves_where_games_answer(transaction) else {
             games_away = true;
             continue;
         };
-        if at_neither {
+        if unsettled_here {
             unsettled.push(id.as_str());
         } else if forward.is_empty() && back.is_empty() {
             clear_follow_pending(journal_dir, id);
@@ -1162,6 +1163,7 @@ pub fn finish_follows(
                     home,
                     journal_dir,
                     &[id.as_str()],
+                    &unsettled,
                     kind,
                     &moves,
                 ));
@@ -1172,6 +1174,7 @@ pub fn finish_follows(
                     home,
                     journal_dir,
                     &[id.as_str()],
+                    &unsettled,
                     kind,
                     &moves,
                 ));
@@ -1193,17 +1196,13 @@ pub fn finish_follows(
             home,
             journal_dir,
             &history_ids,
+            &unsettled,
             kind,
             &moves,
         ));
     }
     if games_away {
         lines.push(GAMES_AWAY.to_string());
-    }
-    // Whatever cleared it above, the mark of a rename with a game at neither
-    // name stays: nothing has shown that its lists need no update.
-    for id in unsettled {
-        mark_follow_pending(journal_dir, id);
     }
     // A line said by every batch (lists left for later) is said once.
     let mut said = std::collections::BTreeSet::new();
@@ -1279,17 +1278,33 @@ fn moves_where_games_answer(
     })
 }
 
-/// Whether a renamed (or put back) game's file is at neither its old nor its
-/// new name: where it went cannot be told, so its lists may still need it.
+/// Whether a renamed (or put back) game's whereabouts are not settled: its
+/// file is at neither its old nor its new name, or a different file is at
+/// each (something new saved under the old name). Renames that move a file
+/// only, as [`moves_now_back`]: a link, or a name differing only in case on a
+/// drive that ignores case, is one file at both names and settles.
 fn at_neither_name(transaction: &RenameTransaction) -> bool {
+    use std::os::unix::fs::MetadataExt;
     transaction
         .entries
         .iter()
         .filter(|entry| matches!(entry.state, EntryState::Applied | EntryState::RolledBack))
+        .filter(|entry| {
+            matches!(
+                entry.operation,
+                crate::dat::rename_apply::model::TransactionOperation::RenameMove
+            )
+        })
         .filter(|entry| entry.source_path != entry.destination_path)
         .any(|entry| {
-            std::fs::symlink_metadata(&entry.source_path).is_err()
-                && std::fs::symlink_metadata(&entry.destination_path).is_err()
+            match (
+                std::fs::symlink_metadata(&entry.source_path),
+                std::fs::symlink_metadata(&entry.destination_path),
+            ) {
+                (Err(_), Err(_)) => true,
+                (Ok(old), Ok(new)) => (old.dev(), old.ino()) != (new.dev(), new.ino()),
+                _ => false,
+            }
         })
 }
 
@@ -1421,18 +1436,37 @@ fn home_lists_settled(home: &Path, left: &std::collections::BTreeSet<PathBuf>) -
     }
     let opens = |file: &Path| std::fs::File::open(file).is_ok();
     let dirs = playlist_dirs(home);
+    // A playlist that opens but is not RetroArch's JSON form (damaged, half
+    // written, the old six-line form) is not read by the listing below: it
+    // holds the mark when its raw text names a file these moves left.
+    let names: Vec<String> = left
+        .iter()
+        .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+        .collect();
     for dir in &dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return false;
         };
-        let unopened = entries.flatten().map(|entry| entry.path()).any(|file| {
-            file.extension()
+        for file in entries.flatten().map(|entry| entry.path()) {
+            if !file
+                .extension()
                 .is_some_and(|x| x.eq_ignore_ascii_case("lpl"))
-                && file.is_file()
-                && !opens(&file)
-        });
-        if unopened {
-            return false;
+                || !file.is_file()
+            {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&file) else {
+                return false;
+            };
+            let parsed = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .is_some_and(|value| value.get("items").is_some_and(|items| items.is_array()));
+            if !parsed {
+                let text = String::from_utf8_lossy(&bytes);
+                if names.iter().any(|name| text.contains(name.as_str())) {
+                    return false;
+                }
+            }
         }
     }
     if !crate::retroarch_playlist_relink::playlists_listing(&dirs, left).is_empty() {
@@ -1513,6 +1547,7 @@ pub fn follow_in_home(
         home,
         journal_dir,
         history_ids,
+        &[],
         kind,
         moves,
     )
@@ -1531,7 +1566,7 @@ pub fn follow_in_home_stage(
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
     let _one_at_a_time = follow_turn_or_mark(journal_dir, history_ids)?;
-    follow_in_home_locked(stage, home, journal_dir, history_ids, kind, moves)
+    follow_in_home_locked(stage, home, journal_dir, history_ids, &[], kind, moves)
 }
 
 /// Following changes the records, the artwork and the lists beside the games.
@@ -1611,11 +1646,14 @@ fn follow_turn_within(journal_dir: &Path, wait: std::time::Duration) -> Option<F
     })
 }
 
+/// `keep`: ids whose mark stays even when this follow is complete (a game
+/// whose whereabouts are not settled); their mark is never removed here.
 fn follow_in_home_locked(
     stage: FollowStage,
     home: Option<&Path>,
     journal_dir: &Path,
     history_ids: &[&str],
+    keep: &[&str],
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
@@ -1712,7 +1750,7 @@ fn follow_in_home_locked(
         }));
         let complete = follow_is_complete(home, journal_dir, history_ids, kind, moves);
         if complete {
-            for id in history_ids {
+            for id in history_ids.iter().filter(|id| !keep.contains(id)) {
                 clear_follow_pending(journal_dir, id);
             }
         }

@@ -6700,3 +6700,110 @@ fn a_mark_stays_while_an_es_de_gamelist_still_names_the_old_file() {
     );
     assert_eq!(pending_follow_count(&lib.journal()), 0);
 }
+
+#[test]
+fn a_mark_stays_while_a_different_file_is_at_the_old_name() {
+    use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let home = lib.temp.path().join("home");
+    let list = playlist(
+        &home.join(".config/retroarch/playlists"),
+        "Nintendo - NES.lpl",
+        &[&lib.game],
+    );
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    mark_follow_pending(&lib.journal(), &outcome.transaction.transaction_id);
+    // Something new was saved under the old name: which file the list means
+    // cannot be told.
+    std::fs::write(&lib.game, b"something else").unwrap();
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "kept");
+    assert_eq!(listed(&list), [lib.game.to_string_lossy()]);
+
+    // Gone again: the list follows and the mark goes.
+    std::fs::remove_file(&lib.game).unwrap();
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}
+
+#[test]
+fn a_damaged_playlist_naming_the_old_file_holds_the_mark() {
+    use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let home = lib.temp.path().join("home");
+    let lists = home.join(".config/retroarch/playlists");
+    let list = playlist(&lists, "Nintendo - NES.lpl", &[&lib.game]);
+    // The old six-line form, never parsed by EmuWiz.
+    let old_form = lists.join("Old Form.lpl");
+    std::fs::write(
+        &old_form,
+        format!(
+            "{}\nOld Name\nDETECT\nDETECT\n0|crc\nNES.lpl\n",
+            lib.game.display()
+        ),
+    )
+    .unwrap();
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    mark_follow_pending(&lib.journal(), &outcome.transaction.transaction_id);
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "kept");
+
+    // Once it no longer names the old file, nothing holds the mark.
+    std::fs::write(&old_form, "Another Game.nes\n").unwrap();
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}
+
+#[test]
+fn an_unsettled_mark_is_never_removed_while_the_rest_of_the_rename_follows() {
+    use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let home = lib.temp.path().join("home");
+    let list = playlist(
+        &home.join(".config/retroarch/playlists"),
+        "Nintendo - NES.lpl",
+        &[&lib.game],
+    );
+    let save = lib.root.join("nes/Old Name.srm");
+    std::fs::write(&save, b"save").unwrap();
+    let saves = lib.temp.path().join("ra-saves");
+    std::fs::create_dir_all(&saves).unwrap();
+    let preview =
+        preview_game_rename(&lib.db, &lib.game, "New Name", 1, &saves_in(&saves)).unwrap();
+    assert_eq!(preview.saves.len(), 1);
+    let outcome = apply_game_rename(
+        &preview,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &saves_in(&saves),
+    )
+    .unwrap();
+    mark_follow_pending(&lib.journal(), &outcome.transaction.transaction_id);
+    // The save is at neither name now; the game itself follows.
+    std::fs::remove_file(lib.root.join("nes/New Name.srm")).unwrap();
+    // A second name for the mark: shared still afterwards only if the mark
+    // was never removed (and written again) on the way.
+    let mark = super::playlist_follow::record_folder(&lib.journal())
+        .join(format!("{}.pending", outcome.transaction.transaction_id));
+    let witness = mark.with_extension("pending-witness");
+    std::fs::hard_link(&mark, &witness).unwrap();
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "kept");
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::nlink(&std::fs::metadata(&mark).unwrap()),
+        2,
+        "never removed"
+    );
+    std::fs::remove_file(&witness).unwrap();
+}
