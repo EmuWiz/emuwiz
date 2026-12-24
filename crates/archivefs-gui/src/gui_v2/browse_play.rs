@@ -3526,18 +3526,106 @@ impl App {
                         self.go(Route::Section(Section::Sources));
                     }
                 } else {
-                    ui.label(theme::section_title("No games match"));
-                    ui.label("Try a different search or system, or clear what you have chosen.");
-                    if ui.button("Clear search and system").clicked() {
-                        self.filter = Filter {
-                            list: self.filter.list,
-                            sort: self.filter.sort,
-                            ..Default::default()
-                        };
+                    if !self.loaded {
+                        // Still reading: the list may yet fill in, so nobody
+                        // is sent to clear anything for nothing.
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(theme::section_title("Still reading your game list…"));
+                        });
+                        ui.label("Games are added to the list as they are read. Nothing is being changed.");
+                        return;
                     }
+                    ui.label(theme::section_title("No games match"));
+                    let hidden_missing = match self.filter.platform.as_str() {
+                        "" => self.library.known_missing.values().sum(),
+                        platform => self.library.known_missing.get(platform).copied().unwrap_or(0),
+                    };
+                    for line in hidden_by(&self.filter, hidden_missing) {
+                        ui.label(line);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if narrowed(&self.filter) && ui.button("Clear these choices").clicked() {
+                            clear_narrowing(&mut self.filter);
+                        }
+                        if hidden_missing > 0
+                            && !self.filter.shows_missing()
+                            && ui.button("Show missing games").clicked()
+                        {
+                            self.filter.show_missing = true;
+                        }
+                    });
                 }
             });
     }
+}
+
+/// What is hiding the games when the list is empty, in plain words, one line
+/// each: the search, the system and every other choice that narrows the list,
+/// and the missing games that are left out. Empty when nothing narrows it.
+pub(super) fn hidden_by(filter: &Filter, hidden_missing: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let search = filter.search.trim();
+    if !search.is_empty() {
+        lines.push(format!(
+            "Your search \u{201c}{search}\u{201d} matches none of them."
+        ));
+    }
+    if !filter.platform.is_empty() {
+        lines.push(format!(
+            "Only {} is shown.",
+            archivefs_core::platform::display_name_for(&filter.platform)
+        ));
+    }
+    match filter.readiness {
+        ReadinessFilter::All => {}
+        other => lines.push(format!(
+            "Only games marked \u{201c}{}\u{201d} are shown.",
+            other.label()
+        )),
+    }
+    if filter.unverified_only {
+        lines.push("Only games not yet verified are shown.".into());
+    }
+    if filter.installed_only {
+        lines.push(format!(
+            "Only \u{201c}{INSTALLED_FILTER}\u{201d} games are shown."
+        ));
+    }
+    if hidden_missing > 0 && !filter.shows_missing() {
+        lines.push(format!(
+            "{} missing {} left out. Their records are kept.",
+            thousands(hidden_missing),
+            if hidden_missing == 1 {
+                "game is"
+            } else {
+                "games are"
+            }
+        ));
+    }
+    if lines.is_empty() {
+        lines.push("Nothing in the list fits what you have chosen.".into());
+    }
+    lines
+}
+
+/// Whether any choice besides the missing games narrows the list.
+fn narrowed(filter: &Filter) -> bool {
+    !filter.search.trim().is_empty()
+        || !filter.platform.is_empty()
+        || filter.readiness != ReadinessFilter::All
+        || filter.unverified_only
+        || filter.installed_only
+}
+
+/// Clears exactly the choices [`hidden_by`] names; the chosen sorting, the
+/// list or grid view and everything else stay.
+fn clear_narrowing(filter: &mut Filter) {
+    filter.search.clear();
+    filter.platform.clear();
+    filter.readiness = ReadinessFilter::All;
+    filter.unverified_only = false;
+    filter.installed_only = false;
 }
 
 /// A toolbar on/off control: a real button, so the unselected state matches
@@ -3890,4 +3978,84 @@ fn counting_row(ui: &mut egui::Ui) {
         ui.label(RichText::new(COUNTING_GAMES).strong());
         ui.add_enabled(false, egui::Button::new("How your library adds up").small());
     });
+}
+
+#[cfg(test)]
+mod empty_list_tests {
+    use super::*;
+
+    #[test]
+    fn a_search_alone_is_named_and_nothing_else() {
+        let filter = Filter {
+            search: "zelda".into(),
+            ..Default::default()
+        };
+        let lines = hidden_by(&filter, 0);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("zelda"));
+        assert!(narrowed(&filter));
+    }
+
+    #[test]
+    fn a_system_alone_is_named() {
+        let filter = Filter {
+            platform: "PSX".into(),
+            ..Default::default()
+        };
+        let lines = hidden_by(&filter, 0);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("Only "));
+    }
+
+    #[test]
+    fn a_readiness_view_is_named_by_its_own_word() {
+        let filter = Filter {
+            readiness: ReadinessFilter::NeedsAttention,
+            ..Default::default()
+        };
+        let lines = hidden_by(&filter, 0);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("Needs attention"));
+    }
+
+    #[test]
+    fn missing_games_left_out_are_counted_and_not_called_a_choice() {
+        let filter = Filter::default();
+        let lines = hidden_by(&filter, 3);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("3 missing games are left out"));
+        assert!(!narrowed(&filter), "nothing to clear, only to show");
+        // Shown already: not named.
+        let shown = Filter {
+            show_missing: true,
+            ..Default::default()
+        };
+        assert!(hidden_by(&shown, 3)[0].contains("Nothing in the list"));
+        assert!(hidden_by(&filter, 1)[0].starts_with("1 missing game is left out"));
+    }
+
+    #[test]
+    fn several_choices_are_all_named_and_clearing_resets_exactly_those() {
+        let mut filter = Filter {
+            search: "mario".into(),
+            platform: "NES".into(),
+            readiness: ReadinessFilter::Ready,
+            unverified_only: true,
+            installed_only: true,
+            list: true,
+            sort: SortOrder::LargestFirst,
+            show_missing: true,
+            ..Default::default()
+        };
+        assert_eq!(hidden_by(&filter, 0).len(), 5);
+        clear_narrowing(&mut filter);
+        assert!(!narrowed(&filter));
+        assert!(filter.list);
+        assert_eq!(filter.sort, SortOrder::LargestFirst);
+        assert!(filter.show_missing);
+        assert_eq!(
+            hidden_by(&filter, 0),
+            vec!["Nothing in the list fits what you have chosen.".to_string()]
+        );
+    }
 }

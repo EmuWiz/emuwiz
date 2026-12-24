@@ -1414,6 +1414,25 @@ fn is_container(path: &str) -> bool {
         })
 }
 
+/// Why the list of recorded changes is empty: for the whole history, none are
+/// recorded; for one game, none was made for that game, and the other games'
+/// records are not shown here. Only the game's own scope narrows the list.
+fn empty_reason(scope: &GameScope) -> &'static str {
+    match scope {
+        GameScope::NoGame => "No installation records are kept yet.",
+        // Nothing can be matched to this game yet: not "none was made".
+        GameScope::IdentityUnavailable
+        | GameScope::FileHashNeeded { .. }
+        | GameScope::InsideArchive { .. }
+        | GameScope::FileUnavailable { .. } => {
+            "No matching installation records are available in this view."
+        }
+        _ => {
+            "No recorded change was made for this game. Records made for other games are not shown here."
+        }
+    }
+}
+
 fn for_scope<'a>(history: &'a ModHistory, scope: &GameScope) -> Vec<&'a ModReceiptSummary> {
     match scope {
         GameScope::NoGame => history.receipts.iter().collect(),
@@ -1482,7 +1501,8 @@ fn installed(ui: &mut egui::Ui, history: Option<&ModHistory>, scope: &GameScope)
     };
     let receipts = for_scope(history, scope);
     if receipts.is_empty() {
-        ui.label("No matching installation records are available in this view. Mods installed outside EmuWiz may not be recorded here.");
+        ui.label(empty_reason(scope));
+        ui.label("Mods installed outside EmuWiz may not be recorded here.");
         ui.label("Choose Available packages to inspect a local mod safely.");
         return;
     }
@@ -1616,7 +1636,7 @@ fn stack(ui: &mut egui::Ui, history: Option<&ModHistory>, scope: &GameScope) {
     let Some(history) = history else { return };
     let receipts = for_scope(history, scope);
     if receipts.is_empty() {
-        ui.label("No matching mod changes are recorded in this view.");
+        ui.label(empty_reason(scope));
     }
     for (index, receipt) in receipts.into_iter().enumerate() {
         ui.label(format!(
@@ -1664,6 +1684,19 @@ fn conflicts(ui: &mut egui::Ui, history: Option<&ModHistory>, scope: &GameScope)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_empty_list_says_why_without_blaming_the_game_when_it_cannot_be_matched() {
+        assert!(empty_reason(&GameScope::NoGame).contains("kept yet"));
+        assert!(
+            empty_reason(&GameScope::IdentityUnavailable).starts_with("No matching installation")
+        );
+        let matched = GameScope::VerifiedFile {
+            sha256: "00".repeat(32),
+            path: "game.bin".into(),
+        };
+        assert!(empty_reason(&matched).contains("for this game"));
+    }
+
     use super::*;
     use eframe::egui;
 
