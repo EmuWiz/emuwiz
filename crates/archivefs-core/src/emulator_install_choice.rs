@@ -711,10 +711,22 @@ pub enum ChosenCopyProblem {
 /// when nothing is chosen.
 #[must_use]
 pub fn chosen_copy_problem(emulator_id: &str) -> Option<ChosenCopyProblem> {
-    if let Some(kept_copy) = choices_unreadable() {
+    chosen_copy_problem_for(emulator_id, choices_unreadable(), get(emulator_id))
+}
+
+/// [`chosen_copy_problem`] for a choice and an "unreadable" answer the caller
+/// already took from memory: a worker that looks at the disk is handed them
+/// rather than asking again (a test's choices belong to its own thread).
+#[must_use]
+pub fn chosen_copy_problem_for(
+    emulator_id: &str,
+    unreadable: Option<PathBuf>,
+    choice: Option<Choice>,
+) -> Option<ChosenCopyProblem> {
+    if let Some(kept_copy) = unreadable {
         return Some(ChosenCopyProblem::ChoicesUnreadable { kept_copy });
     }
-    match get(emulator_id)? {
+    match choice? {
         Choice::Path { path } => {
             if path.is_file() {
                 return Some(ChosenCopyProblem::NotReady);

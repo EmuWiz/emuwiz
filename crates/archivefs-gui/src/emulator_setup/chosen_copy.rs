@@ -126,8 +126,21 @@ pub(crate) fn chosen_copy_named(choice_id: &str) -> Option<String> {
 /// Reads the real installations, so it is never called from a test.
 #[must_use]
 pub(crate) fn other_copies(choice_id: &str) -> Vec<PathBuf> {
+    other_copies_for(
+        choice_id,
+        archivefs_core::emulator_install_choice::get(choice_id),
+    )
+}
+
+/// [`other_copies`] for a choice already taken from memory (a worker is
+/// handed it).
+#[must_use]
+pub(crate) fn other_copies_for(
+    choice_id: &str,
+    choice: Option<archivefs_core::emulator_install_choice::Choice>,
+) -> Vec<PathBuf> {
     use archivefs_core::emulator_install_choice::{self as choices, Choice};
-    let mut found = match choices::get(choice_id) {
+    let mut found = match choice {
         None => return Vec::new(),
         Some(Choice::Flatpak { .. }) => choices::other_programs(choice_id),
         Some(Choice::Path { path }) => {
@@ -569,15 +582,60 @@ pub(crate) fn copies_known(choice_id: &str, platform: &str) -> super::program_fa
     use super::program_facts::{FactKind, ProgramFacts, Subject, facts, shared};
     use archivefs_core::emulator_install_choice as choices;
     let id = choice_id.to_owned();
-    facts(
-        shared(),
-        &Subject::now(FactKind::Copies, choice_id, platform, 0, 0),
-        move || ProgramFacts::Copies {
-            chosen: choices::chosen_program(&id),
-            problem: choices::chosen_copy_problem(&id),
-            others: other_copies(&id),
-        },
-    )
+    // The choices are read from memory here, on the asking thread, and handed
+    // to the worker: only the disk is looked at there.
+    let choice = choices::get(choice_id);
+    let unreadable = choices::choices_unreadable();
+    // Tests keep their choices per thread while the store is shared by the
+    // whole process, so a test's facts are its own thread's.
+    #[cfg(test)]
+    let extra = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::thread::current().id().hash(&mut hasher);
+        hasher.finish() | 1
+    };
+    #[cfg(not(test))]
+    let extra = 0_u64;
+    let ask = || {
+        let (id, choice, unreadable) = (id.clone(), choice.clone(), unreadable.clone());
+        facts(
+            shared(),
+            &Subject::now(FactKind::Copies, choice_id, platform, 0, extra),
+            move || ProgramFacts::Copies {
+                chosen: choice.as_ref().and_then(|c| c.path().map(PathBuf::from)),
+                problem: choices::chosen_copy_problem_for(&id, unreadable, choice.clone()),
+                others: other_copies_for(&id, choice),
+            },
+        )
+    };
+    let answer = ask();
+    // A test waits (at most 5 s) for the worker's answer; the window never
+    // does. A test of the first moment (nothing known yet) asks it not to.
+    #[cfg(test)]
+    {
+        if FIRST_MOMENT.get() {
+            return answer;
+        }
+        let started = std::time::Instant::now();
+        let mut answer = answer;
+        while answer == super::program_facts::Facts::Checking
+            && started.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            answer = ask();
+        }
+        return answer;
+    }
+    #[cfg(not(test))]
+    answer
+}
+
+/// Test switch, on this thread only: do not wait for the worker, so the first
+/// moment (nothing known yet) can be looked at.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FIRST_MOMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Why a copy's facts are not known.
@@ -836,11 +894,20 @@ pub(crate) fn explain_candidates(
         let Some(entry) = found.iter().find(|entry| entry.adapter_id == adapter_id) else {
             continue;
         };
+        let mut explained = false;
         for blocker in &mut candidate.blockers {
             if blocker.kind == LaunchBlockerKind::ProfileIneligible {
                 blocker.detail.clone_from(&entry.sentence);
                 used = Some(entry.sentence.clone());
+                explained = true;
             }
+        }
+        // The chosen program is what has to be put right first; a helper or
+        // set-up of the same emulator is not said on top of it.
+        if explained {
+            candidate
+                .blockers
+                .retain(|blocker| blocker.kind == LaunchBlockerKind::ProfileIneligible);
         }
     }
     used
@@ -1000,7 +1067,7 @@ mod tests {
 
     #[test]
     fn a_copy_not_yet_looked_at_holds_play_and_says_it_is_still_checking() {
-        let ids = vec![("cemu".to_owned(), Wait::Checking)];
+        let ids = vec![("Cemu".to_owned(), Wait::Checking)];
         let chosen = |_: &str| Some("/apps/Cemu.AppImage".to_owned());
         let held = still_checking(&[input("cemu", false)], &ids, chosen);
         assert_eq!(held.len(), 1);
@@ -1009,11 +1076,11 @@ mod tests {
         // A usable settings folder of it needs no wait; nothing chosen, none.
         assert!(still_checking(&[input("cemu", true)], &ids, chosen).is_empty());
         assert!(still_checking(&[input("cemu", false)], &ids, |_| None).is_empty());
-        let stuck = vec![("cemu".to_owned(), Wait::NotAnswering)];
+        let stuck = vec![("Cemu".to_owned(), Wait::NotAnswering)];
         let said = still_checking(&[input("cemu", false)], &stuck, chosen);
         assert!(said[0].sentence.contains("is not answering"));
         assert!(!said[0].sentence.contains("still checking"));
-        let broke = vec![("cemu".to_owned(), Wait::BrokeOff)];
+        let broke = vec![("Cemu".to_owned(), Wait::BrokeOff)];
         let said = still_checking(&[input("cemu", false)], &broke, chosen);
         assert!(said[0].sentence.contains("could not look"));
         assert!(still_checking(&[input("cemu", false)], &[], chosen).is_empty());
