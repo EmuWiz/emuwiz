@@ -610,10 +610,6 @@ pub(crate) fn copies_known(choice_id: &str, platform: &str) -> super::program_fa
     use super::program_facts::{FactKind, ProgramFacts, Subject, facts, shared};
     use archivefs_core::emulator_install_choice as choices;
     let id = choice_id.to_owned();
-    // The choices are read from memory here, on the asking thread, and handed
-    // to the worker: only the disk is looked at there.
-    let choice = choices::get(choice_id);
-    let unreadable = choices::choices_unreadable();
     // Tests keep their choices per thread while the store is shared by the
     // whole process, so a test's facts are its own thread's.
     #[cfg(test)]
@@ -626,16 +622,20 @@ pub(crate) fn copies_known(choice_id: &str, platform: &str) -> super::program_fa
     #[cfg(not(test))]
     let extra = 0_u64;
     let ask = || {
-        let (id, choice, unreadable) = (id.clone(), choice.clone(), unreadable.clone());
-        facts(
-            shared(),
-            &Subject::now(FactKind::Copies, choice_id, platform, 0, extra),
-            move || ProgramFacts::Copies {
-                chosen: choice.as_ref().and_then(|c| c.path().map(PathBuf::from)),
-                problem: choices::chosen_copy_problem_for(&id, unreadable, choice.clone()),
-                others: other_copies_for(&id, choice),
-            },
-        )
+        // The subject (which carries the choices' generation) is built BEFORE
+        // the choices are read, on the asking thread, and the worker only
+        // looks at the disk. A choice saved in between then lands under the
+        // old key (harmless); read first, the old choice would be kept under
+        // the new generation and the wrong copy judged until the next change.
+        let subject = Subject::now(FactKind::Copies, choice_id, platform, 0, extra);
+        let choice = choices::get(choice_id);
+        let unreadable = choices::choices_unreadable();
+        let id = id.clone();
+        facts(shared(), &subject, move || ProgramFacts::Copies {
+            chosen: choice.as_ref().and_then(|c| c.path().map(PathBuf::from)),
+            problem: choices::chosen_copy_problem_for(&id, unreadable, choice.clone()),
+            others: other_copies_for(&id, choice),
+        })
     };
     let answer = ask();
     // A test waits (at most 5 s) for the worker's answer; the window never
