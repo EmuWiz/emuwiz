@@ -55,6 +55,11 @@ pub enum WaitingState {
     KeptAside,
     /// The copy RetroArch saved is gone: there is nothing left to save.
     CopyGone,
+    /// Nothing was saved, and settings were left out because the person's
+    /// file reads another file (`#include`). An EmuWiz from before this
+    /// state cannot read such a journal (it is invalid to it) and, failing
+    /// closed, leaves that launch folder as it is.
+    NotAdded,
 }
 
 /// The settings part of a launch's journal. Never a settings value.
@@ -368,6 +373,23 @@ fn state_of(outcome: &Writeback) -> (WaitingState, Option<String>, Option<PathBu
         Writeback::Saved { .. } => (WaitingState::Saved, None, None),
         Writeback::KeptAside { file, .. } => (WaitingState::KeptAside, None, Some(file.clone())),
         Writeback::NotSaved(why) => (WaitingState::Waiting, Some(why.clone()), None),
+        // What was left out is carried in `reason`, which a finished state
+        // does not otherwise use (an older EmuWiz ignores it there), so it
+        // is still said after a restart.
+        Writeback::Partly {
+            done,
+            include_held_back,
+            newer_account,
+        } => {
+            let (state, _, kept) = match **done {
+                Writeback::NothingChanged if *include_held_back => {
+                    (WaitingState::NotAdded, None, None)
+                }
+                _ => state_of(done),
+            };
+            let said = super::left_out_words(*include_held_back, newer_account);
+            (state, Some(said).filter(|s| !s.is_empty()), kept)
+        }
     }
 }
 
@@ -447,9 +469,29 @@ impl WaitingItem {
         }
     }
 
-    /// What the player is told.
+    /// What the player is told. A finished launch that left a setting out
+    /// says so too (names only, never a value; carried in `reason`).
     #[must_use]
     pub fn words(&self) -> String {
+        let extra = self.reason.as_deref().filter(|_| {
+            matches!(
+                self.state,
+                WaitingState::Saved
+                    | WaitingState::NothingChanged
+                    | WaitingState::KeptAside
+                    | WaitingState::NotAdded
+            )
+        });
+        match (extra, self.state) {
+            (Some(extra), WaitingState::NothingChanged | WaitingState::NotAdded) => {
+                extra.to_string()
+            }
+            (Some(extra), _) => format!("{} {extra}", self.base_words()),
+            (None, _) => self.base_words(),
+        }
+    }
+
+    fn base_words(&self) -> String {
         match self.state {
             WaitingState::Waiting => format!(
                 "Settings from {} are waiting to be saved: {}.",
@@ -465,6 +507,11 @@ impl WaitingItem {
                 "Settings from {} were saved where your RetroArch settings had not changed \
                  since. Where they had, your newer value stayed and the one from the game is kept \
                  for you to choose on Home.",
+                self.game
+            ),
+            WaitingState::NotAdded => format!(
+                "Your RetroArch settings file reads another file (#include), so settings from \
+                 {} that it does not list itself were not added to it.",
                 self.game
             ),
             WaitingState::CopyGone => format!(
@@ -483,7 +530,7 @@ impl WaitingItem {
 pub fn clear_settled_launch(approved_roots: &[PathBuf], item: &WaitingItem) -> bool {
     if !matches!(
         item.state,
-        WaitingState::Saved | WaitingState::NothingChanged
+        WaitingState::Saved | WaitingState::NothingChanged | WaitingState::NotAdded
     ) {
         return false;
     }
