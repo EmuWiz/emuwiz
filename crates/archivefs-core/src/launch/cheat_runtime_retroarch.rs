@@ -945,6 +945,9 @@ pub fn launch_prepared_command(
     .map_err(RetroArchCheatLaunchError::Sandbox)?;
     let seed_path = facts.real_config_path.clone();
     let core_library_name = facts.core_library_name.clone();
+    // The content as RetroArch is given it: its folder and name pick the
+    // override files.
+    let content_for_overrides = command.selection.content_path.clone();
     let planner_request = CheatLaunchRequest {
         launch_id: launch_id.to_string(),
         target: CheatLaunchTarget {
@@ -1061,7 +1064,7 @@ pub fn launch_prepared_command(
                     real,
                     &launched,
                     &core_library_name,
-                    &request.selected_content_path,
+                    &content_for_overrides,
                     home.as_deref(),
                 );
                 settings_writeback::SettingsWriteback {

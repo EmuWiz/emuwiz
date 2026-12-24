@@ -819,3 +819,39 @@ fn a_journal_without_override_paths_falls_back_to_every_override() {
         "{r:?}"
     );
 }
+
+/// A folder setting that is set but cannot be resolved is never guessed: the
+/// careful rule over every override applies. Missing, empty or "default" is the
+/// standard folder.
+#[test]
+fn an_unresolvable_override_folder_falls_back_and_a_default_one_does_not() {
+    let c = case();
+    let paths = |extra: &str| {
+        override_paths_for(
+            &c.w.real,
+            &format!("{}{extra}", c.w.launched),
+            "Core",
+            Path::new("/games/F/G.zip"),
+            None,
+        )
+    };
+    assert!(paths("").is_some());
+    assert!(paths("rgui_config_directory = \"default\"\n").is_some());
+    assert!(paths("rgui_config_directory = \"\"\n").is_some());
+    for bad in [":/config", "~someone/config", "relative/config"] {
+        assert!(
+            paths(&format!("rgui_config_directory = \"{bad}\"\n")).is_none(),
+            "{bad}"
+        );
+        assert!(
+            paths(&format!("input_remapping_directory = \"{bad}\"\n")).is_none(),
+            "{bad}"
+        );
+    }
+    assert!(
+        paths("rgui_config_directory = \"/other/config\"\n")
+            .unwrap()
+            .iter()
+            .any(|p| p.starts_with("/other/config/Core"))
+    );
+}

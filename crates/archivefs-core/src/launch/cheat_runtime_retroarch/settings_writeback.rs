@@ -98,10 +98,16 @@ pub struct SettingsWriteback {
 
 /// The override files RetroArch applies to a start with this core (its
 /// library name) and content, from the settings the launch was given
-/// (`launched`): `<config folder>/<core>/<core|folder|game>.cfg` and
-/// `<remap folder>/<core>/<core|folder|game>.rmp`. A kind the launch's own
-/// settings switch off (`auto_overrides_enable`, `auto_remaps_enable`) is not
-/// applied, so it is not listed. `None` when the core is not known.
+/// (`launched`): `<config folder>/<core>/<name>.cfg` and
+/// `<remap folder>/<core>/<name>.rmp` for each of the names RetroArch builds
+/// them from (the core's, the content folder's, the game's:
+/// `retroarch_overrides::override_names`). A kind the launch's own settings
+/// switch off (`auto_overrides_enable`, `auto_remaps_enable`) is not applied,
+/// so it is not listed. Only a missing, empty or `default` folder setting
+/// means the standard folder; one that is set but cannot be resolved (`:/…`,
+/// `~user`, a relative path) gives `None`, and the careful rule over every
+/// override applies: it is never guessed. `None` too when the core is not
+/// known.
 #[must_use]
 pub fn override_paths_for(
     real: &Path,
@@ -110,39 +116,36 @@ pub fn override_paths_for(
     content: &Path,
     home: Option<&Path>,
 ) -> Option<Vec<PathBuf>> {
-    let safe = |name: &str| !name.is_empty() && !name.contains('/') && name != "." && name != "..";
-    if !safe(core) {
+    use crate::launch::retroarch_overrides::{expand_directory, override_names};
+    if core.is_empty() {
         return None;
     }
     let all = values(launched);
     let get = |key: &str| {
         all.iter()
             .find(|(k, _)| k == key)
-            .map(|(_, v)| expanded(v, home))
+            .map(|(_, v)| v.trim().to_string())
     };
-    let folder_of = |key: &str, fallback: PathBuf| match get(key) {
-        Some(v) if !v.is_empty() && v != "default" && Path::new(&v).is_absolute() => {
-            PathBuf::from(v)
-        }
-        _ => fallback,
+    let folder_of = |key: &str, fallback: Option<PathBuf>| match get(key) {
+        None => fallback,
+        Some(v) if v.is_empty() || v == "default" => fallback,
+        Some(v) => expand_directory(&v, home).ok(),
     };
-    let config_dir = folder_of("rgui_config_directory", real.parent()?.join("config"));
-    let remap_dir = folder_of("input_remapping_directory", config_dir.join("remaps"));
+    let config_dir = folder_of(
+        "rgui_config_directory",
+        real.parent().map(|p| p.join("config")),
+    )?;
+    let remap_dir = folder_of("input_remapping_directory", Some(config_dir.join("remaps")))?;
     let off = |key: &str| get(key).is_some_and(|v| v == "false");
-    let names: Vec<String> = [
-        Some(core.to_string()),
-        content
-            .parent()
-            .and_then(Path::file_name)
-            .map(|n| n.to_string_lossy().into_owned()),
-        content
-            .file_stem()
-            .map(|n| n.to_string_lossy().into_owned()),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|n| safe(n))
-    .collect();
+    let names: Vec<String> = override_names(core, content)
+        .into_iter()
+        .filter(|n| !n.is_empty() && !n.contains(['/', '\0']) && n != "." && n != "..")
+        .collect();
+    // The core's own folder is named like the core; a core name that cannot
+    // be a folder's is not guessed at.
+    if core.contains(['/', '\0']) || core == "." || core == ".." {
+        return None;
+    }
     let mut paths = Vec::new();
     if !off("auto_overrides_enable") {
         for name in &names {
@@ -453,11 +456,12 @@ fn scan(w: &SettingsWriteback, copy_now: &str, real: &str) -> (Vec<(String, Stri
     (taken, left)
 }
 
-/// The settings the overrides list, as RetroArch reads them for a start: the
-/// files under the configuration folder (`<core>/<core>.cfg`,
-/// `<core>/<folder>.cfg`, `<core>/<game>.cfg`, remaps), every core's and every
-/// game's, not only this start's: a setting any of them lists is never added
-/// by this play (only what is NOT in any of them is). Read-only, bounded.
+/// The settings the overrides list. With this start's own files known
+/// (`override_paths`) only those are read, also ones that do not exist yet.
+/// Otherwise (an older journal, a core or folder that cannot be resolved) the
+/// careful fallback reads every `.cfg` and `.rmp` under the configuration
+/// folder, every core's and every game's: a setting any of them lists is
+/// never added by this play. Read-only, bounded.
 struct Overrides {
     keys: Vec<(String, Vec<String>)>,
     /// A file or folder that exists could not be read (or is too big).
