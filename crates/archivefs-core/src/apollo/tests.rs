@@ -682,6 +682,46 @@ mod retroarch {
         pending.discard();
     }
 
+    /// With the core and content known, the override files of THIS start are
+    /// looked at: one that lists the changed setting keeps it out of the main
+    /// settings (and says so), another game's does not.
+    #[test]
+    fn a_setting_of_this_games_override_is_left_out_and_another_games_is_not() {
+        use crate::launch::cheat_runtime_retroarch::settings_writeback::{Writeback, write_back};
+        let content = Path::new("/games/Folder/dizzy.zip");
+        for (override_name, left_out) in [("dizzy.cfg", true), ("other.cfg", false)] {
+            let temp = tempfile::tempdir().unwrap();
+            let play = Play::new(temp.path(), "true", "audio_volume = \"0.0\"\n");
+            // Where this style makes RetroArch look: beside the settings file.
+            let folder = temp.path().join("Core");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(override_name), "audio_volume = \"-12.0\"\n").unwrap();
+            play.choose(VisualPreset::ClassicCrt);
+            let pending = play
+                .run("dizzy")
+                .0
+                .unwrap()
+                .writeback
+                .unwrap()
+                .with_start("Core", content);
+            let copy = pending.writeback.copy.clone();
+            let saved = std::fs::read_to_string(&copy)
+                .unwrap()
+                .replace("audio_volume = \"0.0\"", "audio_volume = \"-6.0\"");
+            std::fs::write(&copy, saved).unwrap();
+            let outcome = write_back(&pending.writeback);
+            let real = std::fs::read_to_string(&play.config).unwrap();
+            if left_out {
+                assert!(matches!(outcome, Writeback::Partly { .. }), "{outcome:?}");
+                assert_eq!(config_value(&real, "audio_volume"), Some("0.0"));
+            } else {
+                assert!(matches!(outcome, Writeback::Saved { .. }), "{outcome:?}");
+                assert_eq!(config_value(&real, "audio_volume"), Some("-6.0"));
+            }
+            pending.discard();
+        }
+    }
+
     #[test]
     fn a_setting_changed_meanwhile_wins_and_the_value_from_play_is_kept_aside() {
         use crate::launch::cheat_runtime_retroarch::settings_writeback::write_back;

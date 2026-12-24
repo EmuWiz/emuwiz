@@ -2059,7 +2059,21 @@ pub(super) fn add_picture_style(
             .selected_content_path
             .file_stem()
             .map_or_else(|| "this game".into(), |stem| stem.to_string_lossy());
-        style.for_game(&game)
+        let style = style.for_game(&game);
+        // The override files this start applies need the core's own name
+        // (asked once per core file, in the isolated helper and within a
+        // time limit). When it cannot be had, no override is looked at and
+        // the settings are kept as before.
+        match crate::cheat_finder::native_export::core_own_name(
+            &command.selection.core_library,
+            &super::libretro_probe::CurrentExecutableLauncher,
+        ) {
+            Ok(core) => style.with_start(&core, &command.selection.content_path),
+            Err(why) => {
+                log::warn!("APOLLO: the core's name is not known, so its overrides are not looked at: {why}");
+                style
+            }
+        }
     })
 }
 

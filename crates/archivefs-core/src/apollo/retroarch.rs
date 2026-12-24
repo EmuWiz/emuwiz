@@ -471,15 +471,14 @@ fn prepare_copy(
                 .unwrap_or(backup_dir)
                 .join(settings_writeback::kept_aside::KEPT_DIR),
             game: "this game".into(),
-            // The core and content are not known here, so this start's own
-            // override files cannot be named. Looking at every file below the
-            // configuration folder is not an option either: this style pins
-            // that folder to the whole RetroArch folder (assets, shaders,
-            // overlays, autoconfig, ...), which holds thousands of .cfg files
-            // and is deeper than the careful reader goes, so it would keep
-            // nothing the player changes. No override is looked at: an
-            // override's value may end up in the main file, as before
-            // (named limit; dev.10.7 gives this start the core and content).
+            // Until [`PendingStyleWriteback::with_start`] names this start's
+            // own override files (the core and content are not known here),
+            // none is looked at. Looking at every file below the configuration
+            // folder is not an option: this style pins that folder to the
+            // whole RetroArch folder (assets, shaders, overlays, autoconfig,
+            // ...), which holds thousands of .cfg files and is deeper than the
+            // careful reader goes, so it would keep nothing the player
+            // changes. An override's value may then end up in the main file.
             override_paths: Some(Vec::new()),
         },
         scratch_dir,
@@ -503,6 +502,24 @@ impl PendingStyleWriteback {
     #[must_use]
     pub fn for_game(mut self, game: &str) -> Self {
         game.clone_into(&mut self.writeback.game);
+        self
+    }
+
+    /// The core (its library name) and the content RetroArch is given: the
+    /// override files this start applies are then known, so a setting that
+    /// belongs to one game or core is not copied into the main settings. Call
+    /// before [`Self::record`], so the journal has them too.
+    #[must_use]
+    pub fn with_start(mut self, core_library_name: &str, content: &Path) -> Self {
+        if let Some(paths) = settings_writeback::override_paths_for(
+            &self.writeback.real,
+            &self.writeback.launched,
+            core_library_name,
+            content,
+            self.writeback.home.as_deref(),
+        ) {
+            self.writeback.override_paths = Some(paths);
+        }
         self
     }
 
