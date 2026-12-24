@@ -125,7 +125,24 @@ fn plan_with(
         files: Vec::new(),
         other_discs: Vec::new(),
     };
-    match build(db, sources, destination_dir, authority, saves, &mut preview) {
+    let built = build(db, sources, destination_dir, authority, saves, &mut preview);
+    // The preview says it too: a game on a name an unfinished Undo needs.
+    if let Ok(plan) = &built {
+        let moves: Vec<(PathBuf, PathBuf)> = plan
+            .members()
+            .map(|m| {
+                (
+                    m.source_path.to_path_buf(),
+                    m.destination_path.to_path_buf(),
+                )
+            })
+            .collect();
+        match refuse_reserved_names(&plan.catalogue, &moves) {
+            Ok(notice) => preview.effects.extend(notice),
+            Err(why) => preview.blockers.push(why),
+        }
+    }
+    match built {
         Ok(plan) if preview.blockers.is_empty() => {
             preview.digest = Some(engine::plan_digest(&plan));
             preview.plan = Some(plan);
@@ -641,6 +658,23 @@ pub(crate) fn saved_progress_is_current(db: &Database, plan: &Plan) -> Result<()
     let locations = save_locations();
     let moving: Vec<&Path> = plan.members().map(|m| m.source_path.as_path()).collect();
     let brought = new_saved_progress(plan, &locations)?;
+    // Directly before the first write: no file of this game, nor a save it
+    // brings, takes a name an Undo that did not finish still needs.
+    let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (m, brings) in plan.members().zip(&brought) {
+        moves.push((
+            m.source_path.to_path_buf(),
+            m.destination_path.to_path_buf(),
+        ));
+        if let Some(destination) = m.destination_path.parent() {
+            for save in brings {
+                if let Some(name) = save.file_name() {
+                    moves.push((save.clone(), destination.join(name)));
+                }
+            }
+        }
+    }
+    refuse_reserved_names(&plan.catalogue, &moves)?;
     if locations.retroarch_running && brought.iter().all(Vec::is_empty) {
         let games: Vec<&Path> = plan.members().map(|m| m.source_path.as_path()).collect();
         if first_save_risk(&games, &locations) == RetroArchHas::Loaded {
@@ -671,6 +705,27 @@ pub(crate) fn saved_progress_is_current(db: &Database, plan: &Plan) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Refuses when one of `moves` would take a name an Undo that did not
+/// finish still needs (History beside `catalogue`). A damaged History
+/// record does not stop a move (its notice is returned, for the preview);
+/// History that cannot be reached does.
+pub(crate) fn refuse_reserved_names(
+    catalogue: &Path,
+    moves: &[(PathBuf, PathBuf)],
+) -> Result<Option<String>, String> {
+    let Some(profile) = catalogue.parent() else {
+        return Err("the catalogue has no folder".into());
+    };
+    let dir = profile.join(crate::dat::rename_apply::journal::RENAME_TRANSACTIONS_DIRECTORY);
+    let reserved = crate::dat::rom_organisation::game_rename::ReservedNames::read(&dir)?;
+    for (from, to) in moves {
+        if let Some(why) = reserved.conflict(from, to) {
+            return Err(format!("{why} Nothing was moved."));
+        }
+    }
+    Ok(reserved.damaged_notice())
 }
 
 fn build(

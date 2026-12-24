@@ -373,6 +373,11 @@ pub fn apply(
         &plan.destination,
         journal_dir,
     )?;
+    let reserved =
+        crate::dat::rom_organisation::game_rename::ReservedNames::read_whole(journal_dir)?;
+    if let Some(why) = reserved.conflict_in_folders(&plan.source, &plan.destination) {
+        return Err(format!("{why} Nothing was moved."));
+    }
     let now = capture_folder_layout(&plan.source)?;
     if now != plan.layout {
         return Err(format!(
@@ -466,6 +471,15 @@ pub fn apply(
         Ok(library) => library,
         Err(why) => return Err(fail(&mut record, why)),
     };
+    // Asked again directly before the rename: an Undo may have started.
+    let reserved =
+        crate::dat::rom_organisation::game_rename::ReservedNames::read_whole(journal_dir)
+            .map(|names| names.conflict_in_folders(&plan.source, &plan.destination))
+            .map(|found| found.map(|why| format!("{why} Nothing was moved.")));
+    if let Some(why) = reserved.unwrap_or_else(Some) {
+        drop(library);
+        return Err(fail(&mut record, why));
+    }
     if let Err(error) = rename(&plan.source, &plan.destination) {
         drop(library);
         return Err(fail(&mut record, format!("not moved: {error}")));
@@ -839,8 +853,12 @@ pub(crate) mod faults {
         static TRACE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
+    type Hook = (&'static str, Box<dyn FnOnce()>);
+    thread_local!(static HOOK_AT: RefCell<Option<Hook>> = const { RefCell::new(None) });
+
     /// Clears every fault and the trace.
     pub(crate) fn reset() {
+        HOOK_AT.with(|h| *h.borrow_mut() = None);
         CRASH_AT.with(|c| *c.borrow_mut() = None);
         FAIL_SYNC.with(|f| *f.borrow_mut() = None);
         SYNCS.with(|s| *s.borrow_mut() = 0);
@@ -872,8 +890,17 @@ pub(crate) mod faults {
         TRACE.with(|t| t.borrow_mut().push(what));
     }
 
+    /// The next time `point` is reached, `hook` runs.
+    pub(crate) fn hook_at(point: &'static str, hook: impl FnOnce() + 'static) {
+        HOOK_AT.with(|h| *h.borrow_mut() = Some((point, Box::new(hook))));
+    }
+
     pub(super) fn point(name: &'static str) {
         trace(format!("point {name}"));
+        let hook = HOOK_AT.with(|h| h.borrow_mut().take_if(|(at, _)| *at == name));
+        if let Some((_, hook)) = hook {
+            hook();
+        }
         let hit = CRASH_AT.with(|c| {
             let mut c = c.borrow_mut();
             if *c == Some(name) {

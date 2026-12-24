@@ -76,6 +76,7 @@ use archivefs_core::dat::rename_plan::{
     PortabilityAssessment, PortabilityTarget, ProposalState, RenamePlan, RenamePlanContext,
     ReviewDecision, assess_component, build_rename_plan,
 };
+use archivefs_core::dat::rom_organisation::{game_rename::ReservedWatch, rename_guard};
 use archivefs_core::dat::sources::audit_run::{
     CombinedDatAuditRequest, CombinedDatAuditSource, DatAuditOutcome, DatAuditProgress,
     DatAuditRequest, run_combined_dat_audit_with_targets, run_dat_audit_with_targets,
@@ -1534,6 +1535,13 @@ pub(crate) struct RenamePlanView {
     pub(crate) truncated: bool,
     pub(crate) rows: Vec<RenamePlanRowView>,
     pub(crate) error: Option<String>,
+}
+
+impl RenamePlanView {
+    /// Only the reason is shown: there is no plan behind it.
+    fn not_produced(&self) -> bool {
+        self.error.is_some() && self.scan_root.is_empty()
+    }
 }
 
 fn portability_target_label(target: PortabilityTarget) -> &'static str {
@@ -3011,6 +3019,8 @@ enum JobMessage {
         /// The read-only rename plan derived from the audit, when one could be
         /// built (and was not cancelled).
         plan: Option<Box<RenamePlan>>,
+        /// Said with the plan when a History record is damaged.
+        plan_notice: Option<String>,
     },
     Failed(String),
     /// An audit found only files on remote storage and read none of them.
@@ -5157,6 +5167,7 @@ impl DatSourcesPageState {
                     enrichment,
                     corrections,
                     plan,
+                    plan_notice,
                 }) => {
                     if job.cancel_requested {
                         // A cancelled audit never appears complete - even when
@@ -5191,7 +5202,7 @@ impl DatSourcesPageState {
                         match plan {
                             Some(plan) => {
                                 self.rename_plan = Some(*plan);
-                                self.rename_plan_error = None;
+                                self.rename_plan_error = plan_notice;
                             }
                             None => {
                                 self.rename_plan = None;
@@ -5892,6 +5903,19 @@ impl DatSourcesPageState {
         let apply_sender = sender.clone();
 
         std::thread::spawn(move || {
+            // Read fresh, directly before the writes: a game that would take
+            // a name an unfinished Undo still needs is held back.
+            let watch = match ReservedWatch::open(&journal_dir, &transaction.transaction_id, false)
+            {
+                Ok(watch) => watch,
+                Err(why) => {
+                    let _ = apply_sender.send(ApplyJobMessage::Failed(why));
+                    return;
+                }
+            };
+            let _hold_back = archivefs_core::dat::rename_apply::executor::HoldBack::enter(
+                rename_guard::reserved_names_gate(watch, &transaction.entries, None),
+            );
             let result = apply_transaction(&mut ApplyExecution {
                 transaction: &mut transaction,
                 approved_paths: approved,
@@ -8468,6 +8492,7 @@ impl DatSourcesPageState {
         let worker_cancel = cancel.clone();
         let trusted = self.trusted.clone();
         let database_path = self.database_path.clone();
+        let history = self.transaction_dir.clone();
         std::thread::spawn(move || {
             let report_sender = sender.clone();
             let targets = audit_targets_for(
@@ -8518,19 +8543,24 @@ impl DatSourcesPageState {
                         &sender,
                         JobMessage::Progress("Building rename plan…".to_string()),
                     );
+                    let mut plan_notice = None;
                     let plan = build_rename_plan(
                         &outcome,
                         &RenamePlanContext { generation },
                         &worker_cancel,
                     )
                     .ok()
-                    .map(Box::new);
+                    .map(|mut plan| {
+                        plan_notice = rename_guard::block_reserved_proposals(&mut plan, &history);
+                        Box::new(plan)
+                    });
                     sender.send(JobMessage::Audited {
                         generation,
                         outcome: Box::new(outcome),
                         enrichment,
                         corrections,
                         plan,
+                        plan_notice,
                     })
                 }
                 Err(archivefs_core::dat::sources::audit_run::DatAuditError::Cancelled) => {
@@ -8613,6 +8643,7 @@ impl DatSourcesPageState {
             limits: self.limits,
         };
 
+        let history = self.transaction_dir.clone();
         std::thread::spawn(move || {
             let report_sender = sender.clone();
             let outcome = run_combined_dat_audit_with_targets(
@@ -8642,19 +8673,24 @@ impl DatSourcesPageState {
                         &sender,
                         JobMessage::Progress("Building combined rename plan…".to_string()),
                     );
+                    let mut plan_notice = None;
                     let plan = build_rename_plan(
                         &outcome,
                         &RenamePlanContext { generation },
                         &worker_cancel,
                     )
                     .ok()
-                    .map(Box::new);
+                    .map(|mut plan| {
+                        plan_notice = rename_guard::block_reserved_proposals(&mut plan, &history);
+                        Box::new(plan)
+                    });
                     sender.send(JobMessage::Audited {
                         generation,
                         outcome: Box::new(outcome),
                         enrichment: None,
                         corrections: None,
                         plan,
+                        plan_notice,
                     })
                 }
                 Err(archivefs_core::dat::sources::audit_run::DatAuditError::Cancelled) => {
@@ -12819,6 +12855,9 @@ pub(crate) fn show_quick_rename_page(
                         .color(theme::muted(ui))
                         .small(),
                     );
+                }
+                if let Some(notice) = &plan.error {
+                    ui.colored_label(theme::WARNING, notice);
                 }
                 if conflicts > 0 {
                     ui.label(
@@ -17303,7 +17342,13 @@ fn show_rename_plan_section(
         }
         if let Some(error) = &plan.error {
             ui.add_space(4.0);
-            widgets::banner(ui, "Plan not produced", error, widgets::StatusTone::Warning);
+            // With a plan it is the notice about a damaged History record.
+            let title = if plan.not_produced() {
+                "Plan not produced"
+            } else {
+                "A History record needs a look"
+            };
+            widgets::banner(ui, title, error, widgets::StatusTone::Warning);
         }
 
         ui.add_space(6.0);
