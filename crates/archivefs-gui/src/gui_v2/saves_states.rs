@@ -846,18 +846,18 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                         centre_buttons(ui, app, false);
                     });
                 } else {
-                    // One line of small icon buttons; refresh is the small one at the right.
-                    ui.horizontal(|ui| {
+                    // The icon buttons, then the small refresh button after them;
+                    // the row wraps when the window is narrow, so the refresh
+                    // button never lies on another button (it did at 1280 px).
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
                         centre_buttons(ui, app, true);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_only_button(ui, NavIcon::Refresh, "Refresh save locations")
-                                .clicked()
-                                && !loading
-                            {
-                                refresh = true;
-                            }
-                        });
+                        if icon_only_button(ui, NavIcon::Refresh, "Refresh save locations")
+                            .clicked()
+                            && !loading
+                        {
+                            refresh = true;
+                        }
                     });
                 }
             } else {
@@ -923,9 +923,13 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         app.start_saves_inventory();
     }
 
-    if loading {
-        ui.spinner();
-        ui.label("Checking save locations in the background. You can keep browsing; another check can start when this one finishes.");
+    // A past list says itself that it is being checked again, with its own
+    // spinner: one line, not two saying the same.
+    if loading && !app.saves_states.showing_past_list() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.label("Checking save locations in the background. You can keep browsing; another check can start when this one finishes.");
+        });
     }
     if let Some(busy) = &app.saves_states.step_busy {
         ui.colored_label(theme::warning(ui), busy);
