@@ -14385,3 +14385,34 @@ fn a_save_not_checked_this_time_offers_no_restore_or_change() {
             .any(|value| value.contains(super::saves_states::NOT_CHECKED_NO_ACTIONS))
     );
 }
+
+/// ORACLE 2026-12-24: a save check that runs long says so in plain words,
+/// from the window's clock only; a short one does not.
+#[test]
+fn a_save_check_that_runs_long_says_a_drive_may_not_be_answering() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = true;
+    app.saves_states.inventory = Some(saves_inventory(vec![state_record(
+        PersistentStateType::NativeSave,
+        StateEmulator::RetroArch,
+    )]));
+    app.saves_states.loading = true;
+    app.router.current = Route::Section(Section::Saves);
+    app.saves_states.check_started = Some(std::time::Instant::now());
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::LONG_CHECK))
+    );
+    app.saves_states.check_started = std::time::Instant::now()
+        .checked_sub(super::saves_states::LONG_CHECK_AFTER + std::time::Duration::from_secs(1));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::LONG_CHECK)),
+        "after the time, the page says why it may take long"
+    );
+}

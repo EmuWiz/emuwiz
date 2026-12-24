@@ -2023,6 +2023,7 @@ impl App {
             false,
         );
         self.saves_states.loading = true;
+        self.saves_states.check_started = Some(std::time::Instant::now());
         self.saves_states.job = Some(id);
         self.saves_states.matched_library = Some(self.library_number);
         // Xbox drives are read again with the saves.

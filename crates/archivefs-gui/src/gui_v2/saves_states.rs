@@ -46,6 +46,9 @@ pub(super) struct SavesStatesState {
     pub(super) vault_open: bool,
     pub(super) vault_advanced: bool,
     pub(super) loading: bool,
+    /// When the running check started (the window's clock only): a check
+    /// that runs long says so ([`LONG_CHECK`]).
+    pub(super) check_started: Option<std::time::Instant>,
     pub(super) job: Option<u64>,
     pub(super) generation: u64,
     pub(super) observed_completion: u64,
@@ -623,6 +626,11 @@ pub(super) struct Silent {
 /// answer this time.
 pub(super) const KEPT_FROM_LAST_CHECK: &str =
     "Not checked this time: its save location did not answer. Shown as it was at the last check.";
+
+/// Said when a save check has run this long (time in the window only).
+pub(super) const LONG_CHECK_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+/// What a long save check says.
+pub(super) const LONG_CHECK: &str = "Still checking. A drive with a save folder may not be answering. You can keep using EmuWiz; nothing is changed meanwhile.";
 
 /// Why a save kept from the last check offers nothing to do.
 pub(super) const NOT_CHECKED_NO_ACTIONS: &str = "Restore, backups and changes are off for this save until its save location answers again. Refresh to check it.";
@@ -1340,6 +1348,16 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         app.start_saves_inventory();
     }
 
+    // A check that runs long says why it may: a save folder's drive can stop
+    // answering, and some of the check's reads still wait for it.
+    if loading
+        && app
+            .saves_states
+            .check_started
+            .is_some_and(|started| started.elapsed() >= LONG_CHECK_AFTER)
+    {
+        ui.colored_label(theme::warning(ui), LONG_CHECK);
+    }
     // A past list says itself that it is being checked again, with its own
     // spinner: one line, not two saying the same.
     if loading && !app.saves_states.showing_past_list() {
