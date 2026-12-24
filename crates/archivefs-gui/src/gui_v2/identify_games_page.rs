@@ -159,6 +159,7 @@ impl App {
         if route == Route::Section(Section::Check) && self.router.current == route {
             self.check_platform = None;
             self.verification = None;
+            self.identify_games.listed = None;
             super::page_memory::go_to_top(context);
         }
         self.go(route);

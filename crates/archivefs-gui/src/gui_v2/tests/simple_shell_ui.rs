@@ -2,6 +2,7 @@
 //! view changes navigation chrome only, every existing location stays
 //! reachable, and the Classic view remains an explicit fallback.
 use super::*;
+use crate::gui_v2::identify_games_page::Listed;
 use crate::gui_v2::nav_groups::{self, ENTRIES, NavEntry, NavTarget, entry_for};
 use crate::gui_v2::simple_shell::{Destination, palette};
 
@@ -2397,7 +2398,8 @@ fn slice2a_a_genuine_offscreen_page_control_is_revealed_after_the_status_bar_fix
 }
 
 /// Identify Games in the sidebar goes back to the top of its page from one
-/// system's games. Coming from another page keeps what was open.
+/// system's games and from each of its lists. Coming from another page keeps
+/// what was open.
 #[test]
 fn identify_games_in_the_sidebar_goes_back_to_the_top_of_the_page() {
     let context = egui::Context::default();
@@ -2415,4 +2417,19 @@ fn identify_games_in_the_sidebar_goes_back_to_the_top_of_the_page() {
     click(&mut app);
     assert_eq!(app.router.current, Route::Section(Section::Check));
     assert_eq!(app.check_platform, None);
+    for listed in [
+        Listed::Titles,
+        Listed::Folders,
+        Listed::NotConfirmed,
+        Listed::InNoCatalogue,
+    ] {
+        app.open_identify_list(listed);
+        app.router.current = Route::Section(Section::Home);
+        click(&mut app);
+        assert_eq!(app.router.current, Route::Section(Section::Check));
+        assert!(app.identify_games.listed == Some(listed), "{listed:?}");
+        click(&mut app);
+        assert_eq!(app.router.current, Route::Section(Section::Check));
+        assert!(app.identify_games.listed.is_none(), "{listed:?}");
+    }
 }
