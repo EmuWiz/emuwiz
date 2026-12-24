@@ -24,8 +24,9 @@ pub(crate) struct LaunchChoiceState {
     /// The last save failure, shown until the next successful change.
     pub(crate) save_error: Option<String>,
     path: Option<PathBuf>,
-    /// Whether a RetroArch or Dolphin launch was active when last observed.
-    launch_was_active: bool,
+    /// Whether each launch state (RetroArch, Dolphin, PCSX2, WHDLoad) was
+    /// active when last observed: each has its own edge.
+    states_before: [bool; 4],
     /// How many standalone starts had been pressed when last observed.
     starts_seen: u64,
 }
@@ -37,7 +38,7 @@ impl Default for LaunchChoiceState {
             once: None,
             save_error: None,
             path: None,
-            launch_was_active: false,
+            states_before: [false; 4],
             starts_seen: 0,
         }
     }
@@ -72,7 +73,7 @@ impl LaunchChoiceState {
             once: None,
             save_error: None,
             path: Some(path),
-            launch_was_active: false,
+            states_before: [false; 4],
             starts_seen: 0,
         }
     }
@@ -88,11 +89,23 @@ impl LaunchChoiceState {
     /// any launch that a choice can apply to (RetroArch or Dolphin) is
     /// starting or running. A one-time choice is used up by the launch that
     /// starts after it was made, from any Play or Launch button.
+    #[cfg(test)]
     pub(crate) fn observe_launches(&mut self, launch_active: bool) {
-        if launch_active && !self.launch_was_active {
+        self.observe_launch_states([launch_active, false, false, false]);
+    }
+
+    /// [`Self::observe_launches`] for the four launch states that have their
+    /// own (RetroArch, Dolphin, PCSX2, WHDLoad), each with its own edge: one
+    /// still running does not hide another that starts.
+    pub(crate) fn observe_launch_states(&mut self, states: [bool; 4]) {
+        if states
+            .iter()
+            .zip(self.states_before)
+            .any(|(now, before)| *now && !before)
+        {
             self.once = None;
         }
-        self.launch_was_active = launch_active;
+        self.states_before = states;
     }
 
     /// Call once per frame with how many standalone starts have been pressed

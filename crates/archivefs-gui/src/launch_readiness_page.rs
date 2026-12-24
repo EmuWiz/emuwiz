@@ -2078,7 +2078,7 @@ enum StandaloneLaunchStage {
 pub(crate) fn said_once_is_over(reason: String, once_over: bool) -> String {
     if once_over {
         format!(
-            "{}. The one-time choice you made is over; press Play to use your saved choice.",
+            "{}. The one-time choice you made is over; press Play again.",
             reason.trim_end().trim_end_matches('.')
         )
     } else {
@@ -2256,6 +2256,7 @@ impl StandaloneLaunchState {
             return;
         }
         self.starts += 1;
+        self.last_start_game = None;
         let (sender, receiver) = mpsc::channel();
         let storage = content.clone();
         thread::spawn(move || {
@@ -2291,6 +2292,7 @@ impl StandaloneLaunchState {
             return;
         }
         self.starts += 1;
+        self.last_start_game = None;
         let (sender, receiver) = mpsc::channel();
         let storage = content.clone();
         thread::spawn(move || {

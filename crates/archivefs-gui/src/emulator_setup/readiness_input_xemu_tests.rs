@@ -1370,3 +1370,29 @@ fn another_games_start_keeps_the_choice_and_a_refusal_says_it_is_over() {
         "Plain."
     );
 }
+
+/// Z1 through real discovery: a native settings folder under ~/.config is as
+/// shared as the one in the data folder: with the chosen xemu-kvm gone,
+/// plain xemu does not take its place.
+#[test]
+fn a_config_folder_is_shared_too_and_the_chosen_program_is_not_replaced() {
+    use archivefs_core::emulator_install_choice::Choice;
+    let mut fixture = Fixture::new();
+    let kvm = fixture.home.join("Applications/xemu-kvm");
+    std::fs::remove_dir_all(fixture.home.join(".local/share/xemu/xemu")).unwrap();
+    let config = fixture.home.join(".config/xemu/xemu");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("xemu.toml"), b"[sys]\n").unwrap();
+    set_in_memory_for_test("xemu", Some(Choice::Path { path: kvm.clone() }));
+    fixture.save_system_choice(&format!("xemu:{}", config.display()));
+    assert_eq!(
+        fixture.started().map(|(program, _)| program),
+        Some(kvm.clone())
+    );
+    std::fs::remove_file(&kvm).unwrap();
+    assert_eq!(
+        fixture.started(),
+        None,
+        "plain xemu must not take its place"
+    );
+}

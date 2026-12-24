@@ -781,6 +781,8 @@ pub struct XemuFacts {
     pub chosen_program: Option<PathBuf>,
     /// Whether the chosen copy is the Flatpak.
     pub chosen_flatpak: bool,
+    /// Emulator Setup's saved choices cannot be read.
+    pub choices_unreadable: bool,
     /// Every xemu that can start for Play once, whatever is chosen: what a
     /// refused game or system choice offers (the chosen program is not
     /// left out, as it is for an installation choice that cannot start).
@@ -981,6 +983,7 @@ pub fn xemu_facts(roots: &XemuProfileDiscoveryRoots, inputs: XemuDecisionInputs<
         chosen_problem,
         others: xemu_other_startables(roots, chosen_program.as_deref(), chosen_flatpak),
         all_startable: xemu_other_startables(roots, None, false),
+        choices_unreadable: crate::emulator_install_choice::choices_unreadable_in_force().is_some(),
         chosen_program,
         chosen_flatpak,
     }
@@ -1065,12 +1068,16 @@ pub fn decide_xemu_from(facts: &XemuFacts) -> XemuDecision {
         // and xemu-kvm in one folder): the program chosen in Emulator Setup
         // is the one that starts; with none chosen the programs' own
         // settings folders decide, else nothing is guessed.
-        // A program chosen in Emulator Setup (saved or the older setting) is
-        // the only program that starts on SHARED native settings (xemu's data
-        // folder): its own fits are used; when it is gone, no other program
-        // takes its place on that folder and its own problem is said. A
-        // folder of another program's own (a portable xemu) and the Flatpak
-        // are as independent of it as the game's own choice is meant to be.
+        // Every native setup that reaches this decision is xemu's standard
+        // (shared) location: the binding refuses portable AppImage folders and
+        // caller-supplied configuration roots (`resolve_xemu_native_launch_binding`),
+        // so only `Native` and the Flatpak ever are in `fits`. A program chosen
+        // in Emulator Setup (saved or the older setting) is therefore the only
+        // program that starts on native settings: when it is gone, no other
+        // program takes its place and its own problem is said. Emulator
+        // Setup's choices file unreadable counts the same: no program is
+        // taken as "the only one found". A choice naming the Flatpak is
+        // independent of all this.
         // The same program found by a link and by its real path is one
         // program, not two.
         let mut unique: Vec<XemuSetupFact> = Vec::new();
@@ -1083,20 +1090,22 @@ pub fn decide_xemu_from(facts: &XemuFacts) -> XemuDecision {
             }
         }
         fits = unique;
-        if let Some(chosen) = facts.chosen_program.as_ref()
-            && !facts.chosen_flatpak
-        {
+        if (facts.chosen_program.is_some() || facts.choices_unreadable) && !facts.chosen_flatpak {
             let of_chosen: Vec<XemuSetupFact> = fits
                 .iter()
-                .filter(|one| crate::emulator_install_choice::same_program(chosen, &one.program))
+                .filter(|one| {
+                    facts.chosen_program.as_ref().is_some_and(|chosen| {
+                        crate::emulator_install_choice::same_program(chosen, &one.program)
+                    })
+                })
                 .cloned()
                 .collect();
             if !of_chosen.is_empty() {
                 fits = of_chosen;
             } else {
-                let had_shared = fits.iter().any(|one| one.in_data_home);
-                fits.retain(|one| is_flatpak_launcher(&one.program) || !one.in_data_home);
-                if fits.is_empty() && had_shared {
+                let had_native = fits.iter().any(|one| !is_flatpak_launcher(&one.program));
+                fits.retain(|one| is_flatpak_launcher(&one.program));
+                if fits.is_empty() && had_native {
                     return cannot(chosen_problem_words(facts.chosen_problem.as_ref()));
                 }
             }
@@ -1106,7 +1115,7 @@ pub fn decide_xemu_from(facts: &XemuFacts) -> XemuDecision {
             .all(|pair| pair[0].program == pair[1].program);
         return match fits.as_slice() {
             [] if id.contains("app.xemu.xemu") => cannot(
-                "the Flatpak xemu you chose for this game or for Xbox isn't installed any more"
+                "the Flatpak xemu you chose for this game or for Xbox can't be started (it may have been removed)"
                     .into(),
             ),
             [] => cannot("the xemu you chose for this game can't be started".into()),
@@ -1602,7 +1611,7 @@ mod decision_table_tests {
     /// A game's choice and the program chosen in Emulator Setup: the chosen
     /// program decides only on SHARED native settings.
     #[test]
-    fn the_chosen_program_decides_only_on_shared_native_settings() {
+    fn the_chosen_program_decides_on_native_settings_but_not_on_the_flatpaks() {
         use crate::emulator_install_choice::ChosenCopyProblem;
         let kvm_path = std::path::PathBuf::from("/home/p/Applications/xemu-kvm");
         let shared_kvm = setup("native", "/home/p/Applications/xemu-kvm");
@@ -1624,29 +1633,43 @@ mod decision_table_tests {
                 program: kvm_path.clone()
             }
         );
-        // (2) A portable xemu's own settings folder beside it: the game's own
-        // choice stands above Emulator Setup, whatever is chosen there.
-        let portable = XemuSetupFact {
-            profile_id: "portable".into(),
-            program: "/mnt/usb/xemu".into(),
-            folder: "/mnt/usb/xemu-data".into(),
+        // (2) A portable xemu's own settings folder cannot arise here: the
+        // binding refuses Portable and caller-supplied configuration roots, so
+        // such a setup never reaches this decision (xemu_local.rs,
+        // `resolve_xemu_native_launch_binding`). Any native setup is shared.
+        // (2b) A native folder outside xemu's data folder (~/.config/xemu) is
+        // as shared as any: the chosen program gone, nothing else takes it.
+        let config_folder = XemuSetupFact {
+            profile_id: "config".into(),
+            program: "/usr/bin/xemu".into(),
+            folder: "/home/p/.config/xemu/xemu".into(),
             in_data_home: false,
         };
-        let own = XemuFacts {
-            game_choice: Some("portable".into()),
+        let shared_config = XemuFacts {
+            game_choice: Some("config".into()),
             saved_choice: true,
             chosen_program: Some(kvm_path.clone()),
-            chosen_setups: vec![shared_kvm.clone()],
-            setups: vec![shared_kvm.clone(), portable.clone()],
+            chosen_problem: Some(ChosenCopyProblem::Gone),
+            setups: vec![config_folder],
             ..XemuFacts::default()
         };
-        assert_eq!(
-            decide_xemu_from(&own),
-            XemuDecision::Start {
-                profile_id: "portable".into(),
-                program: "/mnt/usb/xemu".into()
-            }
-        );
+        assert!(matches!(
+            decide_xemu_from(&shared_config),
+            XemuDecision::CannotStart { .. }
+        ));
+        // (2c) Emulator Setup's choices file unreadable: the only xemu found
+        // is not taken.
+        let unreadable = XemuFacts {
+            game_choice: Some("native".into()),
+            saved_choice: true,
+            choices_unreadable: true,
+            setups: vec![shared_xemu.clone()],
+            ..XemuFacts::default()
+        };
+        assert!(matches!(
+            decide_xemu_from(&unreadable),
+            XemuDecision::CannotStart { .. }
+        ));
         // (3) Shared native settings, the chosen program gone: no other
         // program takes its place; its own problem is said.
         let gone = XemuFacts {

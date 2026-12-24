@@ -18,14 +18,17 @@ pub(crate) fn poll_and_reconcile(app: &mut ArchiveFsApp, context: &egui::Context
     // First in every frame of both GUIs and before any launch state is
     // polled, so a launch started from any page (Details, Gamer View, Big
     // Picture, cheats) is seen as starting and uses up a one-time choice.
-    app.emulator_readiness.launch_choices.observe_launches(
-        app.launch_retroarch.is_active()
-                || app.launch_dolphin.is_active()
-                // PCSX2 (memory cards at stake) and WHDLoad have launch
-                // states of their own: they use a one-time choice up too.
-                || app.launch_pcsx2.is_active()
-                || app.launch_amiga_whdload.is_active(),
-    );
+    app.emulator_readiness
+        .launch_choices
+        .observe_launch_states([
+            app.launch_retroarch.is_active(),
+            app.launch_dolphin.is_active(),
+            // PCSX2 (memory cards at stake) and WHDLoad have launch states of
+            // their own: they use a one-time choice up too, each by its own
+            // edge, so one still running hides no other.
+            app.launch_pcsx2.is_active(),
+            app.launch_amiga_whdload.is_active(),
+        ]);
     // Every standalone start (xemu, MAME, the others) uses up a one-time
     // choice too, refused or not.
     app.emulator_readiness.launch_choices.observe_starts(
