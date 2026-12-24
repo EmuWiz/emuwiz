@@ -1461,6 +1461,7 @@ fn the_sentence_under_the_card_heading_does_not_repeat_it_and_says_what_to_do() 
 
 #[test]
 fn get_a_catalogue_opens_the_page_for_the_games_system_only_when_it_is_known() {
+    use crate::gui_v2::routes::{Route, Section};
     let known = fixture("PSX", "cue").game;
     let route = Route::Section(Section::Dat);
     assert!(opens_catalogues_for(&route, &known));
