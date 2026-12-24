@@ -104,12 +104,19 @@ fn remembered_cards_show_at_once_on_the_shelf_only_and_hand_over_to_the_first_ro
 
     app.router.current = Route::BrowsePlay;
     frame(&context, &mut app, [1400.0, 900.0]);
-    let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
+    let output = frame(&context, &mut app, [1400.0, 900.0]);
+    let strings = text(&output);
     assert!(
         strings
             .iter()
             .any(|s| s == crate::gui_v2::browse_play::START_PAGE_NOTE)
     );
+    // On one line, so it is never taller than the letters that replace it.
+    assert_eq!(note_rows(&output), Some(1), "the note never wraps");
+    frame(&context, &mut app, [800.0, 900.0]);
+    let narrow = frame(&context, &mut app, [800.0, 900.0]);
+    assert_eq!(note_rows(&narrow), Some(1), "nor in a narrow window");
+    frame(&context, &mut app, [1400.0, 900.0]);
     assert!(
         strings
             .iter()
@@ -876,4 +883,20 @@ fn letters_typed_into_the_search_while_only_the_first_rows_are_there_stay_and_ar
     assert!(context.text_edit_focused(), "still typing in the box");
     let game = &app.library.games[app.browse_play.indices[0]];
     assert_eq!(game.archive.id, 1_000_007, "the game searched for");
+}
+
+/// How many lines the "first games" note takes in `output`.
+fn note_rows(output: &egui::FullOutput) -> Option<usize> {
+    fn visit(shape: &egui::Shape) -> Option<usize> {
+        match shape {
+            egui::Shape::Text(t)
+                if t.galley.text() == crate::gui_v2::browse_play::START_PAGE_NOTE =>
+            {
+                Some(t.galley.rows.len())
+            }
+            egui::Shape::Vec(v) => v.iter().find_map(visit),
+            _ => None,
+        }
+    }
+    output.shapes.iter().find_map(|s| visit(&s.shape))
 }

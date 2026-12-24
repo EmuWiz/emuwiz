@@ -3796,6 +3796,9 @@ fn start_page_letters_place(ui: &mut egui::Ui) {
         .add_visible_ui(false, |ui| alpha_buttons(ui, &[None; ALPHA_BUCKETS]))
         .response
         .rect;
+    // One line, never taller than the letters it holds the place of: a
+    // wrapped note moved the cards when the letters arrived. The whole
+    // note is on hover when the line is cut short.
     ui.put(
         place,
         egui::Label::new(
@@ -3803,8 +3806,9 @@ fn start_page_letters_place(ui: &mut egui::Ui) {
                 .size(theme::METADATA_SIZE)
                 .color(theme::SECONDARY_TEXT),
         )
-        .wrap(),
-    );
+        .truncate(),
+    )
+    .on_hover_text(START_PAGE_NOTE);
 }
 
 /// "Counting your games…" in the same row as the count that follows, button
