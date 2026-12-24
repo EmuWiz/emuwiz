@@ -1866,3 +1866,22 @@ fn four_drive_undos_after_restoring_a_b_a_b_reach_the_played_drive() {
         assert_eq!(&first_save_bytes(&j.drive), expected);
     }
 }
+
+/// ORACLE 2026-12-24: P, then A, B, A; Undo; A again (the third restore's
+/// record is reused and stands, though `.undone` is still beside it). The
+/// Undos then give B, A, P: a restore made again is never passed over.
+#[test]
+fn a_drive_restore_made_again_after_its_undo_is_undone_first() {
+    let j = Journey::new();
+    let (b, b_bytes) = second_backup(&j);
+    for snapshot in [&j.backup, &b, &j.backup] {
+        restore_backup(&j, snapshot);
+    }
+    undo_first_listed(&j);
+    assert_eq!(first_save_bytes(&j.drive), b_bytes);
+    restore_backup(&j, &j.backup);
+    for expected in [&b_bytes, &j.data, &j.played] {
+        undo_first_listed(&j);
+        assert_eq!(&first_save_bytes(&j.drive), expected);
+    }
+}
