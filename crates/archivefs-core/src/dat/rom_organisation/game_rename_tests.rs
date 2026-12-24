@@ -6596,3 +6596,28 @@ fn the_catch_up_keeps_the_mark_while_the_games_drive_is_away() {
     assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
     assert_eq!(pending_follow_count(&lib.journal()), 0);
 }
+
+#[test]
+fn a_mark_stays_while_a_journal_cannot_be_read() {
+    use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let journal = lib.journal();
+    std::fs::create_dir_all(&journal).unwrap();
+    mark_follow_pending(&journal, "rename-whose-journal-is-unreadable");
+    let damaged = journal.join("rename-whose-journal-is-unreadable.json");
+    std::fs::write(&damaged, b"{ not a journal").unwrap();
+    assert!(
+        !crate::dat::rename_apply::journal::list_journals(&journal)
+            .1
+            .is_empty(),
+        "the damaged journal is reported"
+    );
+    finish_follows(None, &journal, None);
+    assert_eq!(pending_follow_count(&journal), 1, "not dropped");
+
+    // Every journal readable and this rename's is gone: nothing can follow.
+    std::fs::remove_file(&damaged).unwrap();
+    finish_follows(None, &journal, None);
+    assert_eq!(pending_follow_count(&journal), 0);
+}

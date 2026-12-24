@@ -1116,7 +1116,7 @@ pub fn finish_follows(
     if ids.is_empty() {
         return None;
     }
-    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    let (journals, unreadable) = crate::dat::rename_apply::journal::list_journals(journal_dir);
     let before: Vec<usize> = ids
         .iter()
         .map(|id| events_of(journal_dir, id).len())
@@ -1130,7 +1130,11 @@ pub fn finish_follows(
     let mut games_away = false;
     for id in &ids {
         let Some(transaction) = journals.iter().find(|j| &j.transaction_id == id) else {
-            clear_follow_pending(journal_dir, id);
+            // Gone for good only when every journal could be read: one that
+            // could not be read now may be this rename's, so its mark stays.
+            if unreadable.is_empty() {
+                clear_follow_pending(journal_dir, id);
+            }
             continue;
         };
         // Where the games are now is asked through the storage gate: on a
