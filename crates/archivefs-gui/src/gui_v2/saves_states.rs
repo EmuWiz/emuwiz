@@ -422,6 +422,133 @@ pub(super) fn memory_card_roots(
     }
 }
 
+/// The host's read-only filesystem with every look made through the check's
+/// gate. A look that gets no answer is an I/O error (nothing waits); the
+/// folder is still named as configured, and then as not answering.
+pub(super) struct GatedFilesystem<'a>(pub(super) &'a archivefs_core::bounded_paths::PathGate);
+
+impl GatedFilesystem<'_> {
+    fn ask<T: Send + 'static>(
+        &self,
+        path: &std::path::Path,
+        look: impl FnOnce(&std::path::Path) -> T + Send + 'static,
+        no_answer: T,
+    ) -> T {
+        let asked = path.to_path_buf();
+        self.0.ask(path, move || look(&asked)).unwrap_or(no_answer)
+    }
+}
+
+impl archivefs_core::emulator_environment::ReadOnlyHostFilesystem for GatedFilesystem<'_> {
+    fn probe(&self, path: &std::path::Path) -> archivefs_core::emulator_environment::FsProbe {
+        use archivefs_core::emulator_environment::{
+            FsProbe, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
+        };
+        self.ask(
+            path,
+            |path| HostReadOnlyFilesystem.probe(path),
+            FsProbe::IoError,
+        )
+    }
+    fn directory_writable(&self, path: &std::path::Path) -> Option<bool> {
+        use archivefs_core::emulator_environment::{
+            HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
+        };
+        self.ask(
+            path,
+            |path| HostReadOnlyFilesystem.directory_writable(path),
+            None,
+        )
+    }
+    fn size_no_follow(&self, path: &std::path::Path) -> Option<u64> {
+        use archivefs_core::emulator_environment::{
+            HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
+        };
+        self.ask(
+            path,
+            |path| HostReadOnlyFilesystem.size_no_follow(path),
+            None,
+        )
+    }
+    fn probe_executable(
+        &self,
+        path: &std::path::Path,
+    ) -> archivefs_core::emulator_environment::ExecutableProbe {
+        use archivefs_core::emulator_environment::{
+            ExecutableProbe, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
+        };
+        self.ask(
+            path,
+            |path| HostReadOnlyFilesystem.probe_executable(path),
+            ExecutableProbe::IoError,
+        )
+    }
+    fn resolve_executable(&self, path: &std::path::Path) -> Option<std::path::PathBuf> {
+        use archivefs_core::emulator_environment::{
+            HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
+        };
+        self.ask(
+            path,
+            |path| HostReadOnlyFilesystem.resolve_executable(path),
+            None,
+        )
+    }
+    fn probe_firmware_candidate(
+        &self,
+        path: &std::path::Path,
+    ) -> archivefs_core::emulator_environment::FsProbe {
+        use archivefs_core::emulator_environment::{
+            FsProbe, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
+        };
+        self.ask(
+            path,
+            |path| HostReadOnlyFilesystem.probe_firmware_candidate(path),
+            FsProbe::IoError,
+        )
+    }
+    fn read_bounded(
+        &self,
+        path: &std::path::Path,
+        max_bytes: usize,
+    ) -> archivefs_core::emulator_environment::BoundedReadResult {
+        use archivefs_core::emulator_environment::{
+            BoundedReadResult, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
+        };
+        self.ask(
+            path,
+            move |path| HostReadOnlyFilesystem.read_bounded(path, max_bytes),
+            BoundedReadResult::IoError,
+        )
+    }
+    fn executable_header(
+        &self,
+        path: &std::path::Path,
+    ) -> archivefs_core::emulator_environment::BoundedReadResult {
+        use archivefs_core::emulator_environment::{
+            BoundedReadResult, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
+        };
+        self.ask(
+            path,
+            |path| HostReadOnlyFilesystem.executable_header(path),
+            BoundedReadResult::IoError,
+        )
+    }
+    fn list_dir_bounded(
+        &self,
+        path: &std::path::Path,
+        max_entries: usize,
+    ) -> archivefs_core::emulator_environment::BoundedListResult {
+        use archivefs_core::emulator_environment::{
+            BoundedListResult, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
+        };
+        self.ask(
+            path,
+            move |path| HostReadOnlyFilesystem.list_dir_bounded(path, max_entries),
+            BoundedListResult::IoError,
+        )
+    }
+}
+
 /// The real path of a save folder, asked through `gate`. A folder whose
 /// storage does not answer (or that cannot be resolved) is compared as
 /// written: its mount is then set aside, so [`roots_that_answer`] names it
@@ -769,7 +896,13 @@ fn configured_roots_from_environment(
         profile_kind: archivefs_core::emulator_environment::retroarch::ProfileKind::Native,
         scope: archivefs_core::emulator_environment::retroarch::ProfileScope::User,
     };
-    if let Ok(folder) = archivefs_core::save_library::state_origin::retroarch_state_folder(native) {
+    // Its settings name folders that are looked at (each exists, is a
+    // folder): those looks go through the gate too (real window 2026-12-24:
+    // a look at the save-state folder held the check).
+    if let Ok(folder) = archivefs_core::save_library::state_origin::retroarch_state_folder_in(
+        native,
+        &GatedFilesystem(gate),
+    ) {
         add_state_folder_with(&mut roots, folder, &|path| {
             real_path_through(gate, path, |path| std::fs::canonicalize(path).ok())
         });
@@ -4391,6 +4524,39 @@ mod tests {
         assert_eq!(silent.warnings.len(), 1);
         assert!(silent.warnings[0].contains(&hanging.display().to_string()));
         assert!(silent.warnings[0].ends_with(DID_NOT_ANSWER));
+    }
+
+    /// Real window 2026-12-24 (second look): RetroArch's settings discovery
+    /// looked at each configured folder directly. Through the gated
+    /// filesystem, a folder whose storage is set aside gets an I/O error at
+    /// once; local storage answers as the host does.
+    #[test]
+    fn retroarch_settings_look_at_folders_only_through_the_gate() {
+        use archivefs_core::bounded_paths::PathGate;
+        use archivefs_core::emulator_environment::{
+            BoundedListResult, FsProbe, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
+        };
+        use archivefs_core::repair::StorageMap;
+        // No time at all for the share: as after a look that did not answer.
+        let gate = PathGate::with(
+            StorageMap::from_mountinfo(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /net-hang-saves rw - nfs4 server:/x rw\n",
+            ),
+            std::time::Duration::from_millis(100),
+            std::time::Duration::ZERO,
+        );
+        let gated = GatedFilesystem(&gate);
+        let started = std::time::Instant::now();
+        let share = std::path::Path::new("/net-hang-saves/states");
+        assert_eq!(gated.probe(share), FsProbe::IoError);
+        assert!(matches!(
+            gated.list_dir_bounded(share, 10),
+            BoundedListResult::IoError
+        ));
+        assert_eq!(gated.directory_writable(share), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let local = std::env::temp_dir();
+        assert_eq!(gated.probe(&local), HostReadOnlyFilesystem.probe(&local));
     }
 
     /// Real window 2026-12-24: a RetroArch save-state folder on storage that
