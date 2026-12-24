@@ -771,7 +771,8 @@ fn holder_sentence(holder: &Holder) -> String {
 }
 
 /// The one thing to know beside a finished repair's two buttons.
-const UNDO_UNTIL_DONE: &str = "You can undo the repair until you press Done.";
+const UNDO_UNTIL_DONE: &str =
+    "You can undo the repair until you press Done or change your library.";
 
 /// Heading and plain text for a phase. `None` for phases with no panel.
 pub(super) fn words(phase: &Phase) -> Option<(&'static str, String)> {
