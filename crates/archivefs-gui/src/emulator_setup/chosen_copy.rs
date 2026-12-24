@@ -2137,8 +2137,11 @@ mod tests {
         assert!(is_retroarch(automatic(&this_launch)), "{this_launch:?}");
 
         // The launch started: the one-time choice is used up.
-        state.observe_launches(true);
-        state.observe_launches(false);
+        let claim = crate::launch_readiness_page::launch_choice::UseClaim {
+            game_key: state.once.as_ref().unwrap().game_key.clone(),
+            option_id: state.once.as_ref().unwrap().option_id.clone(),
+        };
+        state.used_by_success(&claim);
         assert_eq!(state.once, None);
         assert_eq!(state.preferences, saved_before);
         assert_eq!(choices::get("Flycast"), Some(chosen));

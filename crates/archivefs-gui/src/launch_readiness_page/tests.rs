@@ -2919,6 +2919,7 @@ fn dolphin_starting_stage_shows_a_starting_label_and_no_active_launch_button() {
     let key = DolphinLaunchKey::from_request(&request);
     let (_sender, receiver) = mpsc::channel();
     let mut state = DolphinLaunchState {
+        claim: None,
         tracked: Some((key, DolphinLaunchStage::Starting { receiver })),
     };
 
@@ -2940,6 +2941,7 @@ fn dolphin_running_stage_shows_running_status_and_pid() {
         spawn_test_dolphin_process("/bin/sleep", &["1"], &ready.content_path, &ready.profile_id);
     let pid = process.pid;
     let mut state = DolphinLaunchState {
+        claim: None,
         tracked: Some((
             key,
             DolphinLaunchStage::Running {
@@ -2970,6 +2972,7 @@ fn dolphin_clean_process_exit_enters_exited_and_shows_a_clean_exit_message() {
         spawn_test_dolphin_process("/bin/true", &[], &ready.content_path, &ready.profile_id);
     wait_until_dolphin_exited(&mut process);
     let mut state = DolphinLaunchState {
+        claim: None,
         tracked: Some((
             key,
             DolphinLaunchStage::Exited {
@@ -3003,6 +3006,7 @@ fn dolphin_non_zero_exit_shows_bounded_stderr_behind_technical_details() {
     );
     wait_until_dolphin_exited(&mut process);
     let mut state = DolphinLaunchState {
+        claim: None,
         tracked: Some((
             key,
             DolphinLaunchStage::Exited {
@@ -3081,6 +3085,7 @@ fn dolphin_switching_selection_never_shows_stale_state_and_still_reaps_the_old_w
     let process =
         spawn_test_dolphin_process("/bin/sleep", &["1"], &ready.content_path, &ready.profile_id);
     let mut state = DolphinLaunchState {
+        claim: None,
         tracked: Some((
             other_key,
             DolphinLaunchStage::Running {
@@ -5020,4 +5025,42 @@ pub(crate) fn verified_and_choosing_inputs(
         pcsx2_plan_input(pcsx2_plan_with(vec![chooses]), ready.context.clone()),
         Box::new(ready),
     )
+}
+
+/// The claim of a Play comes only from the plan the start is built from:
+/// the same game and a candidate of the chosen program. A plan for another
+/// game, another program, or no plan at all takes no claim, so such a start
+/// never uses the one-time choice up.
+#[test]
+fn a_play_takes_the_one_time_choice_only_from_its_own_plan() {
+    use archivefs_core::launch::launch_choice::{LaunchOnceChoice, launch_option_id};
+    let candidate = ready_candidate();
+    let option = launch_option_id(&candidate.target);
+    let input = plan_input(plan_with(vec![candidate]));
+    let once = |game: &str, option: &str| LaunchOnceChoice {
+        platform_id: "PSX".into(),
+        game_key: game.into(),
+        option_id: option.into(),
+    };
+    assert_eq!(
+        use_claim(&input, Some(&once("SLUS-00001", &option))),
+        Some(launch_choice::UseClaim {
+            game_key: "SLUS-00001".into(),
+            option_id: option.clone(),
+        })
+    );
+    assert_eq!(use_claim(&input, Some(&once("OTHER", &option))), None);
+    assert_eq!(
+        use_claim(&input, Some(&once("SLUS-00001", "standalone/other/1"))),
+        None
+    );
+    assert_eq!(use_claim(&input, None), None);
+    assert_eq!(
+        use_claim(
+            &LaunchReadinessInput::EvidenceNotLoaded,
+            Some(&once("SLUS-00001", &option))
+        ),
+        None,
+        "a route without a plan"
+    );
 }

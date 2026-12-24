@@ -41,6 +41,7 @@ fn process() -> AmigaWHDLoadProcess {
 
 fn state(stage: AmigaWHDLoadStage) -> AmigaWHDLoadLaunchState {
     AmigaWHDLoadLaunchState {
+        claim: None,
         tracked: Some(("/disposable/game.lha".into(), "fsuae".into(), stage)),
     }
 }
@@ -115,6 +116,7 @@ fn game_details_repeat_dispatch_reenters_preflight_after_exit_and_failure() {
             &mut Pcsx2LaunchState::default(),
             &mut StandaloneLaunchState::default(),
             &mut state,
+            None,
         );
         assert!(state.is_active());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
