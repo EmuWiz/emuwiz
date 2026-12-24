@@ -334,8 +334,8 @@ fn duckstation_binary_version(
         mark_unsettled();
         return None;
     };
+    // A file over the cap stays over the cap: that is a final "not known".
     if !meta.is_file() || meta.len() > LIMIT {
-        mark_unsettled();
         return None;
     }
     let Ok(bytes) = fs::read(&program) else {
@@ -793,7 +793,47 @@ fn cached_appimage_version(path: &Path) -> Option<String> {
     let file = crate::app_dirs::data_dir()
         .ok()
         .map(|d| d.join(VERSION_CACHE_FILE));
-    cached_version_with(file.as_deref(), path, &appimage_declared_version)
+    cached_version_with(file.as_deref(), path, &gated_appimage_version)
+}
+
+/// Files whose version look could not finish in this session: they are not
+/// looked at again until EmuWiz is restarted.
+static UNFINISHED_THIS_SESSION: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> =
+    std::sync::Mutex::new(None);
+
+/// The look at an AppImage's version, asked through the path gate so storage
+/// that does not answer is not waited for. A look that did not answer or could
+/// not finish is not remembered as the file's answer and is not repeated at
+/// every refresh: once per session per file.
+fn gated_appimage_version(path: &Path) -> Option<String> {
+    let session = |change: &dyn Fn(&mut std::collections::HashSet<PathBuf>) -> bool| {
+        let mut held = UNFINISHED_THIS_SESSION
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        change(held.get_or_insert_with(Default::default))
+    };
+    if session(&|set| set.contains(path)) {
+        mark_unsettled();
+        return None;
+    }
+    let owned = path.to_path_buf();
+    let answer = crate::bounded_paths::PathGate::new().ask(path, move || {
+        let version = appimage_declared_version(&owned);
+        (version, UNSETTLED.with(std::cell::Cell::get))
+    });
+    match answer {
+        Some((version, false)) => version,
+        Some((version, true)) => {
+            session(&|set| set.insert(path.to_path_buf()));
+            mark_unsettled();
+            version
+        }
+        None => {
+            session(&|set| set.insert(path.to_path_buf()));
+            mark_unsettled();
+            None
+        }
+    }
 }
 
 /// A version carried by another name in the same folder that resolves to
