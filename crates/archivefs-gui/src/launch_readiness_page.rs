@@ -67,9 +67,7 @@ pub(crate) mod script_for_tests {
 pub(crate) mod disc_zip;
 mod dolphin_profile_guidance;
 mod dolphin_stop;
-// Not used yet: the next steps of dev.10.7 hand its words to Game Details.
-#[allow(dead_code)]
-mod ended_words;
+pub(crate) mod ended_words;
 mod failure_notice;
 mod fbneo;
 mod mame_software;
@@ -8551,7 +8549,9 @@ fn atari800_launchable(plan: &LaunchPlan, candidate: &LaunchCandidate) -> bool {
     }
 }
 
-/// The same honest wording for any adapter: a process result only.
+/// The same honest wording for any adapter: a process result only. A start
+/// that ended with an error is said in plain words, never with what the
+/// program printed (that is in [`exit_failure_text`]'s technical part).
 fn exit_line(
     name: &str,
     report: &archivefs_core::launch::process_spawn::ProcessExitReport,
@@ -8560,18 +8560,19 @@ fn exit_line(
         Ok(status) if status.success() => {
             format!("{name} exited normally; this does not prove the game ran.")
         }
-        Ok(status) => {
-            let stderr = String::from_utf8_lossy(&report.stderr);
-            let stderr = stderr.trim();
-            if stderr.is_empty() {
-                format!("{name} failed: {status}")
-            } else {
-                let shown: String = stderr.chars().take(400).collect();
-                format!("{name} failed: {status} · {shown}")
-            }
-        }
-        Err(error) => format!("{name} could not be watched to completion: {error}"),
+        _ => ended_words::of_failed_exit(name, report)
+            .map_or_else(|| format!("{name} was closed."), |words| words.sentence),
     }
+}
+
+/// What a launch state keeps when an emulator ended with an error: the plain
+/// sentence, then the technical part. `None` for a normal close and for a stop
+/// the player or EmuWiz asked for.
+fn exit_failure_text(
+    name: &str,
+    report: &archivefs_core::launch::process_spawn::ProcessExitReport,
+) -> Option<String> {
+    ended_words::failure_text(name, report)
 }
 
 pub(crate) fn show_standalone_launch_action(

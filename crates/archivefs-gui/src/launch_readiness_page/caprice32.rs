@@ -872,16 +872,17 @@ pub(super) fn exit_failure(launched: &LaunchedCaprice32) -> Option<String> {
     let report = launched.process.process.exit_report()?;
     match &report.status {
         Ok(status) if status.success() => refused,
-        _ => Some(
-            [
-                Some(super::exit_line("Caprice32", report)),
+        _ => {
+            let said = [
+                super::exit_failure_text("Caprice32", report),
                 cleanup_line(&outcome),
             ]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
-            .join(" "),
-        ),
+            .join(" ");
+            (!said.is_empty()).then_some(said)
+        }
     }
 }
 

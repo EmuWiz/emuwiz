@@ -34,6 +34,33 @@ pub(crate) struct EndedWords {
     pub(crate) technical: String,
 }
 
+/// The line that starts the technical part of [`EndedWords::as_text`].
+pub(crate) const HOW_IT_ENDED: &str = "\nHow it ended: ";
+
+impl EndedWords {
+    /// Both parts in one text, the way a launch state keeps a failure: the
+    /// sentence first, then the technical part. [`sentence_of`] splits it
+    /// again, so nothing the program printed is ever read as plain words.
+    pub(crate) fn as_text(&self) -> String {
+        format!("{}\n{}", self.sentence, self.technical)
+    }
+}
+
+/// The plain sentence at the start of a text made by [`EndedWords::as_text`];
+/// any other text is returned whole.
+pub(crate) fn sentence_of(text: &str) -> &str {
+    match text.find(HOW_IT_ENDED) {
+        Some(at) => &text[..at],
+        None => text,
+    }
+}
+
+/// The text a launch state keeps for a start that ended with an error, or
+/// `None` for a normal close or a stop that was asked for.
+pub(crate) fn failure_text(emulator: &str, report: &ProcessExitReport) -> Option<String> {
+    of_failed_exit(emulator, report).map(|words| words.as_text())
+}
+
 /// The words for one ended start. `emulator` is a display name chosen by
 /// EmuWiz, never text from the output. `None` for a normal close and for a
 /// stop the player or EmuWiz asked for.
@@ -216,5 +243,23 @@ mod tests {
             "{said:?}"
         );
         assert!(!said.sentence.contains("line"), "{said:?}");
+    }
+
+    #[test]
+    fn the_sentence_is_split_off_again_and_other_text_is_left_whole() {
+        let said = words("cannot open the thing\n");
+        assert_eq!(sentence_of(&said.as_text()), said.sentence);
+        assert!(said.as_text().contains("cannot open the thing"));
+        assert_eq!(
+            sentence_of("Spawn failed: no such file"),
+            "Spawn failed: no such file"
+        );
+    }
+
+    #[test]
+    fn the_text_a_launch_state_keeps_is_made_only_for_an_error_end() {
+        assert_eq!(failure_text("mGBA", &exited(0, "")), None);
+        assert_eq!(failure_text("mGBA", &exited(libc::SIGTERM, "")), None);
+        assert!(failure_text("mGBA", &exited(256, "x\n")).is_some());
     }
 }

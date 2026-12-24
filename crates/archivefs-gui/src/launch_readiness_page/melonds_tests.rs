@@ -349,8 +349,12 @@ fn a_process_failure_is_reported_as_a_failure_with_its_stderr() {
     assert!(!status.success());
     assert_eq!(status.code(), Some(3));
     let line = melonds_exit_line(&report);
-    assert!(line.contains("melonDS failed"), "{line}");
-    assert!(line.contains("oops"), "{line}");
+    assert!(
+        line.contains("melonDS started, then stopped with an error"),
+        "{line}"
+    );
+    // What the program printed is not in the plain sentence.
+    assert!(!line.contains("oops"), "{line}");
     assert!(!line.contains("exited normally"), "{line}");
 }
 

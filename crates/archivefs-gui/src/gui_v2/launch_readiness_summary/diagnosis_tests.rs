@@ -1400,3 +1400,23 @@ fn a_whdload_refusal_with_its_own_sentence_says_it_instead_of_a_safety_check() {
         assert!(text.contains("technical detail for"), "{kind:?}: {text}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_start_that_ended_with_an_error_shows_its_sentence_and_keeps_the_program_text_technical() {
+    let text = crate::launch_readiness_page::ended_words::failure_text(
+        "mGBA",
+        &archivefs_core::launch::process_spawn::ProcessExitReport {
+            status: Ok(std::os::unix::process::ExitStatusExt::from_raw(256)),
+            stderr: b"bad frobnicator 7 in a made-up place\n".to_vec(),
+        },
+    )
+    .unwrap();
+    let failure = LaunchFailure::new(None, text);
+    assert_eq!(failure.reason, "mGBA started, then stopped with an error.");
+    assert!(failure.technical.contains("bad frobnicator 7"));
+    assert_eq!(
+        classify_start_failure(&failure.technical),
+        StartFailure::EmulatorStopped
+    );
+}

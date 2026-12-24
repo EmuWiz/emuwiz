@@ -881,6 +881,7 @@ fn emulator_stopped_text(technical: &str) -> bool {
     let lower = technical.to_ascii_lowercase();
     [
         "after it started",
+        "stopped with an error",
         "exited with",
         "terminated by signal",
         "stop code",
@@ -904,7 +905,11 @@ impl LaunchFailure {
     /// `technical` is what the launch state keeps: a sentence, or a rendered
     /// error with the sentence in it. `message` says it in general.
     pub(crate) fn new(message: Option<&str>, technical: String) -> Self {
-        let said = said_in(&technical);
+        // What the program printed comes after the plain sentence and is never
+        // read as words (see `ended_words`).
+        let said = said_in(crate::launch_readiness_page::ended_words::sentence_of(
+            &technical,
+        ));
         let reason = match (message, said) {
             (Some(message), Some(said)) if !message.contains(said.as_str()) => {
                 format!("{message} {said}")
