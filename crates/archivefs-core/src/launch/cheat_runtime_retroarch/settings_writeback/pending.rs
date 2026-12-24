@@ -31,7 +31,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{SettingsWriteback, Writeback, read_regular, write_back_checked};
 use crate::cheat_finder::running_guard::{
-    LaunchMoment, boot_id, launch_retroarch_running_now, retroarch_on_own_settings,
+    LaunchMoment, ask_until, boot_id, launch_retroarch_running_until,
+    retroarch_on_own_settings_until,
 };
 use crate::launch::cheat_runtime::{
     WORKSPACE_DIR_PREFIX, journal_owner_alive, owner_is_alive, read_journal, start_ticks,
@@ -503,7 +504,13 @@ const CANNOT_TELL: &str = "EmuWiz can't tell yet whether RetroArch from that gam
 /// An exclusive hold on one launch folder's settings (released when dropped,
 /// or when the process ends).
 struct Hold {
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        super::unlock(&self.file);
+    }
 }
 
 fn hold(root: &Path) -> Option<Hold> {
@@ -518,16 +525,16 @@ fn hold(root: &Path) -> Option<Hold> {
         .ok()?;
     // SAFETY: a valid open descriptor; flock has no other preconditions.
     let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    held.then_some(Hold { _file: file })
+    held.then(|| Hold { file })
 }
 
 /// Whether this launch's RetroArch is proven closed: `Ok(())`, or why not.
-fn proven_closed(part: &SettingsWaiting) -> Result<(), &'static str> {
+fn proven_closed(part: &SettingsWaiting, until: std::time::Instant) -> Result<(), &'static str> {
     proven_closed_with(part, boot_id(), &|| {
         let at = part
             .launched_at_ms
             .map(|ms| LaunchMoment::after_boot(std::time::Duration::from_millis(ms)));
-        launch_retroarch_running_now(&part.launch_root, part.program.as_deref(), at).state
+        launch_retroarch_running_until(until, &part.launch_root, part.program.as_deref(), at).state
     })
 }
 
@@ -561,11 +568,13 @@ pub fn resume_waiting_settings(
 ) -> Vec<WaitingItem> {
     let mut launch_roots = approved_roots.to_vec();
     launch_roots.extend_from_slice(style_roots);
+    // One limit for all launches together, not one for each question.
+    let until = ask_until();
     resume_with(
         approved_roots,
         style_roots,
-        &|real| retroarch_on_own_settings(real, &launch_roots),
-        &|part| proven_closed(part),
+        &|real| retroarch_on_own_settings_until(until, real, &launch_roots),
+        &|part| proven_closed(part, until),
     )
 }
 

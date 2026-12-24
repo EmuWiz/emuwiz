@@ -577,12 +577,21 @@ impl Command {
                 | Xbox::BackupGame { .. }
                 | Xbox::ListGameBackups { .. } => SaveChange::None,
             },
-            Command::SingleFileRestore(job) => match &**job {
-                Single::Apply { .. } | Single::Undo { .. } | Single::UndoKeepingNewer { .. } => {
-                    SaveChange::WhileRunning
+            Command::SingleFileRestore(job) => {
+                // A step checked against the game shown counts as the step
+                // it carries.
+                let mut job = &**job;
+                while let Single::Checked { job: inner, .. } = job {
+                    job = inner;
                 }
-                Single::Prepare { .. } => SaveChange::None,
-            },
+                match job {
+                    Single::Apply { .. }
+                    | Single::Undo { .. }
+                    | Single::UndoKeepingNewer { .. }
+                    | Single::Checked { .. } => SaveChange::WhileRunning,
+                    Single::Prepare { .. } => SaveChange::None,
+                }
+            }
             // A new copy, or a remembered choice: listed once finished. A
             // copy from a drive that hangs never holds up the checks (R3).
             Command::SaveLocalCopy { .. } => SaveChange::OnceFinished,
@@ -2240,23 +2249,12 @@ pub(super) fn execute(
             game_content,
             generation,
         } => {
-            let restore_roots =
-                archivefs_core::save_snapshots::default_single_file_restore_roots().ok();
-            let receipt_roots = restore_roots
-                .as_ref()
-                .map(|(backups, receipts)| (receipts.as_path(), backups.as_path()));
-            let mut report = super::save_snapshots::load_history(
+            let report = super::save_snapshots::history_report(
                 &root,
                 &targets,
+                game_content.as_ref(),
                 &archivefs_core::save_snapshots::history::default_closure_observer(),
-                receipt_roots,
             );
-            if let Some(content) = &game_content {
-                report.pre_cheat =
-                    super::save_snapshots::pre_cheat_backups(&root, content, &targets);
-                report.pre_cheat_undo =
-                    super::save_snapshots::pre_cheat_undo(&report.pre_cheat, receipt_roots);
-            }
             Ok(Payload::SaveSnapshotHistory { report, generation })
         }
         Command::XboxSaves(job) => Ok(Payload::XboxSaves(Box::new(super::xbox_saves::run(*job)))),
@@ -2422,6 +2420,9 @@ pub(super) fn scan_warning_text(summary: &archivefs_core::ScanPersistSummary) ->
             first.detail.as_deref().unwrap_or("not read"),
             more_text(attention.len()),
         ));
+    }
+    if let Some(note) = &summary.arcade_check_note {
+        parts.push(note.clone());
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
