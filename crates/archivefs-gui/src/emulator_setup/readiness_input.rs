@@ -2260,16 +2260,24 @@ impl ReadinessSources<'_> {
         // Whether the chosen copy is still there, and the other copies, are
         // read from the disk by a worker; the window is handed what is known.
         let platform_id = chosen_platform.clone().unwrap_or_default();
-        let still_looking = std::cell::RefCell::new(Vec::<String>::new());
+        let still_looking = std::cell::RefCell::new(Vec::<(
+            String,
+            crate::emulator_setup::chosen_copy::Wait,
+        )>::new());
         let known = |choice_id: &str| {
+            use crate::emulator_setup::chosen_copy::Wait;
             use crate::emulator_setup::program_facts::Facts;
-            match crate::emulator_setup::chosen_copy::copies_known(choice_id, &platform_id) {
-                Facts::Known(found) => Some(found),
-                _ => {
-                    still_looking.borrow_mut().push(choice_id.to_owned());
-                    None
-                }
-            }
+            let wait =
+                match crate::emulator_setup::chosen_copy::copies_known(choice_id, &platform_id) {
+                    Facts::Known(found) => return Some(found),
+                    Facts::Checking => Wait::Checking,
+                    Facts::NotAnswering => Wait::NotAnswering,
+                    Facts::BrokeOff => Wait::BrokeOff,
+                };
+            still_looking
+                .borrow_mut()
+                .push((choice_id.to_owned(), wait));
+            None
         };
         let mut chosen_unusable = crate::emulator_setup::chosen_copy::unusable(
             &standalone_profiles,

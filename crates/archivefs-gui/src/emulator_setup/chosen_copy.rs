@@ -558,6 +558,14 @@ pub(crate) fn copies_known(choice_id: &str, platform: &str) -> super::program_fa
     )
 }
 
+/// Why a copy's facts are not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wait {
+    Checking,
+    NotAnswering,
+    BrokeOff,
+}
+
 /// The entries for emulators whose chosen copy has not been looked at yet:
 /// "still checking", which holds Play exactly where an unusable copy would,
 /// so nothing starts on a guess. `ids` are the choice ids still being looked
@@ -565,12 +573,12 @@ pub(crate) fn copies_known(choice_id: &str, platform: &str) -> super::program_fa
 #[must_use]
 pub(crate) fn still_checking(
     profiles: &[StandaloneProfileInput],
-    ids: &[String],
+    ids: &[(String, Wait)],
     chosen: impl Fn(&str) -> Option<String>,
 ) -> Vec<Unusable> {
     CHOOSABLE
         .iter()
-        .filter(|entry| ids.iter().any(|id| id == entry.choice_id))
+        .filter(|entry| ids.iter().any(|(id, _)| id == entry.choice_id))
         .filter(|entry| {
             !profiles
                 .iter()
@@ -578,12 +586,25 @@ pub(crate) fn still_checking(
         })
         .filter_map(|entry| {
             let chosen = chosen(entry.choice_id)?;
+            let wait = ids
+                .iter()
+                .find(|(id, _)| id == entry.choice_id)
+                .map_or(Wait::Checking, |(_, wait)| *wait);
+            let name = entry.display_name;
+            let sentence = match wait {
+                Wait::Checking => format!(
+                    "EmuWiz is still checking the {name} you chose ({chosen}). Play waits until it has."
+                ),
+                Wait::NotAnswering => format!(
+                    "The drive with the {name} you chose ({chosen}) is not answering. Nothing starts by itself; you can fix it, play once with another emulator, or choose another."
+                ),
+                Wait::BrokeOff => format!(
+                    "EmuWiz could not look at the {name} you chose ({chosen}) just now. Nothing starts by itself; you can look again, play once with another emulator, or choose another."
+                ),
+            };
             Some(Unusable {
                 adapter_id: entry.adapter_id,
-                sentence: format!(
-                    "EmuWiz is still checking the {} you chose ({chosen}). Play waits until it has.",
-                    entry.display_name
-                ),
+                sentence,
                 choice_id: entry.choice_id,
                 display_name: entry.display_name,
                 problem: None,
@@ -957,7 +978,7 @@ mod tests {
 
     #[test]
     fn a_copy_not_yet_looked_at_holds_play_and_says_it_is_still_checking() {
-        let ids = vec!["cemu".to_owned()];
+        let ids = vec![("cemu".to_owned(), Wait::Checking)];
         let chosen = |_: &str| Some("/apps/Cemu.AppImage".to_owned());
         let held = still_checking(&[input("cemu", false)], &ids, chosen);
         assert_eq!(held.len(), 1);
@@ -966,6 +987,13 @@ mod tests {
         // A usable settings folder of it needs no wait; nothing chosen, none.
         assert!(still_checking(&[input("cemu", true)], &ids, chosen).is_empty());
         assert!(still_checking(&[input("cemu", false)], &ids, |_| None).is_empty());
+        let stuck = vec![("cemu".to_owned(), Wait::NotAnswering)];
+        let said = still_checking(&[input("cemu", false)], &stuck, chosen);
+        assert!(said[0].sentence.contains("is not answering"));
+        assert!(!said[0].sentence.contains("still checking"));
+        let broke = vec![("cemu".to_owned(), Wait::BrokeOff)];
+        let said = still_checking(&[input("cemu", false)], &broke, chosen);
+        assert!(said[0].sentence.contains("could not look"));
         assert!(still_checking(&[input("cemu", false)], &[], chosen).is_empty());
     }
 
