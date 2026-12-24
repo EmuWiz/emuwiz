@@ -2421,6 +2421,9 @@ pub(super) fn scan_warning_text(summary: &archivefs_core::ScanPersistSummary) ->
             more_text(attention.len()),
         ));
     }
+    if let Some(note) = &summary.arcade_check_note {
+        parts.push(note.clone());
+    }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 

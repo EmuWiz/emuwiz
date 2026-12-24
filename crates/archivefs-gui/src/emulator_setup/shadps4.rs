@@ -147,7 +147,7 @@ fn resolution_summary(resolution: &ResolutionOutcome) -> String {
 
 /// Play's refusal when the copy chosen in Emulator Setup has gone, its
 /// drive is not connected, or the choices cannot be read: the shared
-/// sentence, which offers Choose another and Look again. A chosen copy that
+/// sentence, which offers Fix and Look again. A chosen copy that
 /// is there keeps shadPS4's own, more exact refusal.
 fn chosen_copy_refusal(
     problem: Option<ChosenCopyProblem>,
