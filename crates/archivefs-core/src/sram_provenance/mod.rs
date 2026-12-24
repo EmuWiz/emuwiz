@@ -38,8 +38,8 @@ pub use adopt::{
     withdraw_adoption,
 };
 mod store;
-pub use capture::sweep_stale_observer_folders;
 pub(crate) use capture::prepare_attested;
+pub use capture::sweep_stale_observer_folders;
 pub(crate) use capture::{not_observed, observation_supported};
 pub use inventory::{
     discovered_native_save_root, inventory_with_sram_origins, with_native_save_root,
