@@ -1374,17 +1374,15 @@ mod tests {
         assert_eq!(second, Looked::Answered(7));
         assert_eq!(again, Looked::NotAnswering);
         assert_eq!(gate.jobs_not_answering(), ["JobTestA".to_string()]);
-        // Its late answer goes nowhere; once it has returned, it may run again.
+        // Its late answer goes nowhere. This check does not ask it again;
+        // once it has returned, the next check (a new gate, as every Refresh
+        // makes) runs it again.
         let _ = release.send(());
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(
-            with_gate(&gate, || bounded_job_within(
-                "JobTestA",
-                Duration::from_millis(300),
-                || 1
-            )),
-            Looked::Answered(1)
-        );
+        let job = || bounded_job_within("JobTestA", Duration::from_millis(300), || 1);
+        assert_eq!(with_gate(&gate, job), Looked::NotAnswering);
+        let next_check = Arc::new(self::gate("/net-job-unused", 200));
+        assert_eq!(with_gate(&next_check, job), Looked::Answered(1));
     }
 
     /// A job's own looks go through the gate: one at a silent drive inside
@@ -1489,7 +1487,13 @@ mod tests {
         } else {
             "1 1 8:1 / / rw - ext4 /dev/a rw\n".to_string()
         };
-        let table = format!("{root}3 1 0:61 / {} rw - nfs4 a:/x rw\n", drive.display());
+        // The drive is mounted inside the own drive (mount 2) when that has
+        // its own mount, as the kernel records it.
+        let parent = if nfs_root { 2 } else { 1 };
+        let table = format!(
+            "{root}3 {parent} 0:61 / {} rw - nfs4 a:/x rw\n",
+            drive.display()
+        );
         let own_point = if nfs_root {
             own.path().to_path_buf()
         } else {
