@@ -1745,8 +1745,13 @@ impl App {
         root: std::path::PathBuf,
         targets: Vec<save_snapshots::SnapshotTarget>,
         game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
+        for_key: (i64, u64),
     ) {
         let generation = self.saves_states.generation;
+        // Every read says whose it is: its answer is listed only while that
+        // game is still the one shown.
+        self.saves_states.snapshots.history_for = Some(for_key);
+        self.saves_states.snapshots.history_started = Some(std::time::Instant::now());
         let id = self.activity.queue(
             "Checking save snapshots",
             Route::Section(Section::Saves),
@@ -1902,6 +1907,7 @@ impl App {
             .activity
             .queue(label, Route::Section(Section::Saves), false);
         self.saves_states.single_file.job = Some(id);
+        self.saves_states.single_file.started_for = self.saves_states.snapshots.wanted;
         if !self.send(id, Command::SingleFileRestore(Box::new(job))) {
             self.saves_states.single_file.job = None;
         }
@@ -3585,15 +3591,11 @@ impl App {
                                     );
                                 }
                                 Payload::SaveSnapshotHistory { report, generation } => {
-                                    let panel = &mut self.saves_states.snapshots;
-                                    if panel.history_job == Some(id) {
-                                        panel.history_job = None;
-                                    }
-                                    if generation == self.saves_states.generation {
-                                        panel.report = Some(report);
-                                    } else {
-                                        panel.loaded_for = None;
-                                    }
+                                    save_snapshots::history_received(
+                                        self,
+                                        id,
+                                        Ok((report, generation)),
+                                    );
                                     self.activity.finish(
                                         id,
                                         "Save snapshots checked. No files were changed.".into(),
@@ -4050,7 +4052,7 @@ impl App {
                                 self.saves_states.error = Some(error.clone());
                             }
                             if self.saves_states.snapshots.history_job == Some(id) {
-                                self.saves_states.snapshots.history_job = None;
+                                save_snapshots::history_received(self, id, Err(error.clone()));
                             }
                             if self.saves_states.card_restore.job == Some(id) {
                                 card_restore::job_failed(self, &error);
