@@ -210,6 +210,9 @@ pub struct AmigaEnvironmentFacts {
     /// complete single-disk game, or the plain reason it is not launchable.
     /// `None` when not read.
     pub adf_identity: Option<Result<String, String>>,
+    /// Why a program the player CHOSE (or the saved choices) cannot be used:
+    /// nothing else takes its place, so the card says which and why.
+    pub chosen_trouble: Vec<String>,
 }
 
 /// The library's own multi-disk grouping for this entry, if any.
@@ -266,7 +269,49 @@ pub fn observe_amiga_environment(
         discovery_available: roots.is_some(),
         whdload,
         adf_identity: None,
+        chosen_trouble: chosen_trouble(),
     }
+}
+
+/// The reason a chosen Amiberry or FS-UAE (or the saved choices) cannot be
+/// used. EmuWiz starts no other copy in its place; the person fixes it or
+/// chooses another in Emulator Setup.
+fn chosen_trouble() -> Vec<String> {
+    use crate::emulator_install_choice as choice;
+    if let Some(kept) = choice::choices_unreadable() {
+        return vec![choice::choices_unreadable_sentence(
+            "Amiberry or FS-UAE",
+            &kept,
+        )];
+    }
+    let mut out = Vec::new();
+    for name in ["Amiberry", "FS-UAE"] {
+        let Some(path) = choice::chosen_program(name) else {
+            continue;
+        };
+        if let Some(why) = crate::patch_manager::chosen_program_problem(&path) {
+            let away = why == crate::patch_manager::PLACE_UNAVAILABLE;
+            let title = if away {
+                choice::CHOSEN_COPY_AWAY_TITLE
+            } else if why.starts_with("it is not allowed") || why.starts_with("it is not a program")
+            {
+                choice::CHOSEN_COPY_NOT_READY_TITLE
+            } else {
+                choice::CHOSEN_COPY_GONE_TITLE
+            };
+            let kept = if away {
+                format!("{} ", choice::CHOSEN_COPY_AWAY_WHY)
+            } else {
+                String::new()
+            };
+            out.push(format!(
+                "{title} ({name}: {}): {why}. {kept}{} Fix it, or choose another {name} in Emulator Setup. If the game's launch card offers Play once, that uses another emulator this one time.",
+                path.display(),
+                choice::CHOSEN_COPY_WHY
+            ));
+        }
+    }
+    out
 }
 
 /// One profile's facts, read from its own configuration and Kickstart path.
@@ -401,6 +446,13 @@ pub fn assess_amiga_game(
                 "EmuWiz could not look for FS-UAE or Amiberry (no home folder is set).",
                 Some(AmigaFixRoute::EmulatorSetup),
             )
+        } else if runnable.is_empty() && !facts.chosen_trouble.is_empty() {
+            check(
+                K::Emulator,
+                Blocked,
+                facts.chosen_trouble.join(" "),
+                Some(AmigaFixRoute::EmulatorSetup),
+            )
         } else if facts.profiles.is_empty() {
             check(
                 K::Emulator,
@@ -422,6 +474,19 @@ pub fn assess_amiga_game(
                 format!(
                     "{} settings were found, but not the program itself.",
                     names(&eligible)
+                ),
+                Some(AmigaFixRoute::EmulatorSetup),
+            )
+        } else if !facts.chosen_trouble.is_empty() {
+            // Another emulator can run the game, but a program the person
+            // chose cannot be used: that is said here, never left out.
+            check(
+                K::Emulator,
+                Warning,
+                format!(
+                    "{} found. {}",
+                    names(&runnable),
+                    facts.chosen_trouble.join(" ")
                 ),
                 Some(AmigaFixRoute::EmulatorSetup),
             )
@@ -693,7 +758,7 @@ pub fn assess_amiga_game(
         (_, Some(Ok(entry))) => (
             Ready,
             format!(
-                "Verified by its DAT hash as {entry}. Play (FS-UAE) is offered in the launch card once its own checks pass."
+                "Verified by its DAT hash as {entry}. Play is offered in the launch card, which names the emulator, once its own checks pass."
             ),
         ),
         _ => (

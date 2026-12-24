@@ -36,12 +36,28 @@ pub fn inventory_configured_state() -> ConfiguredStateInventory {
     inventory_discovered_profiles(&profiles)
 }
 
+/// As [`inventory_configured_state`] for a caller that wants only the save
+/// locations: the installed emulators are not looked for again just to be
+/// counted (`lifecycle_projections` is 0). That count probes every installed
+/// emulator's version and took ~4.5 s of each Save Centre check on the owner's
+/// computer copy (2026-12-23), while no save location depends on it.
+pub fn inventory_configured_save_locations() -> ConfiguredStateInventory {
+    let profiles = DiscoveredProfiles::from_environment(Vec::new());
+    inventory_profiles(&profiles, 0)
+}
+
 /// Compose already-discovered profiles.  This entry point makes deterministic
 /// CLI and adapter tests possible without touching process configuration.
 pub fn inventory_discovered_profiles(profiles: &DiscoveredProfiles) -> ConfiguredStateInventory {
+    inventory_profiles(profiles, inspect_discovered_emulator_lifecycles().len())
+}
+
+fn inventory_profiles(
+    profiles: &DiscoveredProfiles,
+    lifecycle_projections: usize,
+) -> ConfiguredStateInventory {
     let mut roots = Vec::new();
     let mut unavailable = Vec::new();
-    let lifecycle_projections = inspect_discovered_emulator_lifecycles().len();
 
     if let Ok(discovery) = &profiles.duckstation {
         for profile in selected_profiles(&discovery.profiles) {
@@ -561,5 +577,28 @@ mod tests {
             u.emulator == StateEmulator::DuckStation
                 && u.reason.contains("memory-card folder was refused")
         }));
+    }
+
+    /// Save Centre speed (2026-12-23): the save locations without the
+    /// emulator count are exactly the locations with it.
+    #[test]
+    fn save_locations_without_the_emulator_count_are_the_same_locations() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("duckstation");
+        fs::create_dir_all(root.join("memcards")).unwrap();
+        fs::write(
+            root.join("settings.ini"),
+            "[MemoryCards]\nCard1Type = PerGameTitle\n",
+        )
+        .unwrap();
+        fs::write(root.join("memcards/Game_1.mcd"), ps1_card()).unwrap();
+        let profiles = profiles_for(&root);
+        let full = inventory_discovered_profiles(&profiles);
+        let locations = inventory_profiles(&profiles, 0);
+        assert_eq!(locations.inventory, full.inventory);
+        assert_eq!(locations.unavailable, full.unavailable);
+        assert_eq!(locations.read_only, full.read_only);
+        assert_eq!(locations.lifecycle_projections, 0);
+        assert_eq!(duckstation_cards(&locations).len(), 1);
     }
 }
