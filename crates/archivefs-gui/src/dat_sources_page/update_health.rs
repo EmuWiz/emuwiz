@@ -525,20 +525,25 @@ fn run_checks(
     BatchResult { checks, cooldowns }
 }
 
+const PARTS: &str = "Updates, catalogue by catalogue";
+
 pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
     let mut action = None;
-    widgets::full_width_card(ui, |ui| {
-        ui.strong("Installed catalogue updates & health");
-        ui.label("Provider checks run only when requested. Check All never replaces DATs or rechecks games.");
-        if ui
-            .add_enabled(
-                !view.background_busy && view.managed_load_error.is_none(),
-                egui::Button::new("Check All"),
-            )
-            .clicked()
-        {
-            action = Some(DatSourcesPageAction::CheckAllDatUpdates);
-        }
+    let folded = egui::CollapsingHeader::new(PARTS).default_open(cfg!(test));
+    folded.show(ui, |ui| {
+        ui.label("\u{201c}Check for updates\u{201d} above looks and installs. Here you can only look: nothing is replaced and no game is checked again.");
+        ui.horizontal_wrapped(|ui| {
+            let can = !view.background_busy && view.managed_load_error.is_none();
+            if ui
+                .add_enabled(can, egui::Button::new("Only look, install nothing"))
+                .clicked()
+            {
+                action = Some(DatSourcesPageAction::CheckAllDatUpdates);
+            }
+            if let Some(asked) = update_all::show_read_folders_again(ui, view) {
+                action = Some(asked);
+            }
+        });
         if view.update_health.is_empty() {
             ui.label("No installed catalogues.");
         }

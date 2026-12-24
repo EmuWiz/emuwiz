@@ -170,6 +170,8 @@ pub(crate) struct ValidationSummary {
     pub(crate) unused: Vec<AttentionRow>,
 }
 
+const NO_SYSTEM: &str = "No system is set. Find it in the catalogue list and press \u{201c}Choose its system\u{2026}\u{201d}";
+
 pub(crate) fn validation_summary(rows: &[DatSourceRowView]) -> ValidationSummary {
     let mut summary = ValidationSummary::default();
     for row in rows {
@@ -204,9 +206,7 @@ pub(crate) fn validation_summary(rows: &[DatSourceRowView]) -> ValidationSummary
                         "A folder of several catalogues. Import the single file you want to use"
                             .to_string()
                     }
-                    CatalogueUse::NoSystem => "No system is set. Find it in the catalogue list \
-                         below and press \u{201c}Choose its system\u{2026}\u{201d}"
-                        .to_string(),
+                    CatalogueUse::NoSystem => NO_SYSTEM.to_string(),
                     CatalogueUse::NoChecksums => NO_CHECKSUMS.trim_end_matches('.').to_string(),
                     CatalogueUse::Refused { says } => format!(
                         "It can\u{2019}t be used for {}: the catalogue says {says}",
@@ -539,7 +539,7 @@ impl DatSourcesPageState {
         self.start_update_all(None);
     }
 
-    /// "Refresh catalogues": re-reads every imported pack's folder so the
+    /// "Read my pack folders again": re-reads every imported pack's folder so the
     /// counts and DAT lists match what is really there. Choices are kept. The
     /// reading and hashing run on the catalogue worker.
     pub(super) fn refresh_tosec_packs(&mut self) {
@@ -939,21 +939,28 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
                 });
             });
         }
-        if widgets::action_button(
-            ui,
-            "Refresh catalogues",
-            widgets::ActionStyle::Secondary,
-            !view.background_busy && view.tosec_load_error.is_none() && !view.tosec_packs.is_empty(),
-        )
-        .on_hover_text("Re-reads your imported catalogue folders so the counts match what is really there. Your ticked choices and history are kept.")
-        .clicked()
-        {
-            action = Some(DatSourcesPageAction::RefreshCatalogues);
-        }
         show_validation_summary(ui, view);
         show_coverage(ui, view);
     });
     action
+}
+
+pub(crate) const READ_FOLDERS_AGAIN: &str = "Read my pack folders again";
+
+/// Not an update: an unpacked release may have been changed by hand.
+pub(super) fn show_read_folders_again(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+) -> Option<DatSourcesPageAction> {
+    widgets::action_button(
+        ui,
+        READ_FOLDERS_AGAIN,
+        widgets::ActionStyle::Secondary,
+        !view.background_busy && view.tosec_load_error.is_none() && !view.tosec_packs.is_empty(),
+    )
+    .on_hover_text("For a TOSEC pack whose folder you changed yourself: counts again what is in it. Downloads nothing. Your ticked choices and history are kept.")
+    .clicked()
+    .then_some(DatSourcesPageAction::RefreshCatalogues)
 }
 
 /// The one button that brings every catalogue up to date, and whether that
@@ -1091,18 +1098,24 @@ fn show_validation_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) {
     show_unused(ui, &summary);
 }
 
-/// The catalogues no system uses, each with what would put it to use.
+/// The catalogues that cannot be used, each with the reason. Those that only
+/// have no system are counted above and have their button in the list.
 fn show_unused(ui: &mut egui::Ui, summary: &ValidationSummary) {
-    if summary.unused.is_empty() {
+    let unusable: Vec<_> = summary
+        .unused
+        .iter()
+        .filter(|row| row.reason != NO_SYSTEM)
+        .collect();
+    if unusable.is_empty() {
         return;
     }
     egui::CollapsingHeader::new(format!(
-        "Show the {} not used by any system yet",
-        summary.not_used
+        "Show the {} that cannot be used, and why",
+        unusable.len()
     ))
     .default_open(false)
     .show(ui, |ui| {
-        for row in &summary.unused {
+        for row in unusable {
             ui.label(format!("{}: {}.", row.name, row.reason))
                 .on_hover_text(&row.technical);
         }
