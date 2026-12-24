@@ -855,3 +855,29 @@ fn an_unresolvable_override_folder_falls_back_and_a_default_one_does_not() {
             .any(|p| p.starts_with("/other/config/Core"))
     );
 }
+
+/// A picture-style start pins the configuration folder to the folder the
+/// player's settings file is in: that file is not an override of itself, so
+/// a setting the player changed in the menu is saved.
+#[test]
+fn the_players_own_file_is_not_an_override_of_itself() {
+    let c = case();
+    let folder = c.w.real.parent().unwrap().to_str().unwrap().to_string();
+    let launched = format!("{}rgui_config_directory = \"{folder}\"\n", c.w.launched);
+    let w = SettingsWriteback {
+        launched: launched.clone(),
+        ..c.w.clone()
+    };
+    let copy = fs::read_to_string(&w.copy).unwrap();
+    fs::write(
+        &w.copy,
+        format!("{copy}rgui_config_directory = \"{folder}\"\n"),
+    )
+    .unwrap();
+    played(&c, &[("audio_volume", "-3.000000")]);
+    let r = write_back(&w);
+    assert!(
+        matches!(&r, Writeback::Saved { keys, .. } if keys == &["audio_volume"]),
+        "{r:?}"
+    );
+}

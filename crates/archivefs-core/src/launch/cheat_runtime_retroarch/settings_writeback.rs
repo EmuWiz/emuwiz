@@ -466,6 +466,9 @@ struct Overrides {
     keys: Vec<(String, Vec<String>)>,
     /// A file or folder that exists could not be read (or is too big).
     unreadable: bool,
+    /// The player's own settings file: never an override, also when the
+    /// configuration folder RetroArch was pinned to is the folder it is in.
+    own_file: Option<PathBuf>,
 }
 
 impl Overrides {
@@ -477,6 +480,7 @@ impl Overrides {
         let mut me = Self {
             keys: Vec::new(),
             unreadable: false,
+            own_file: Some(w.real.clone()),
         };
         // This start's own files, when they are known.
         if let Some(paths) = &w.override_paths {
@@ -541,7 +545,7 @@ impl Overrides {
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("cfg") || e.eq_ignore_ascii_case("rmp"));
-            if !is_override {
+            if !is_override || self.own_file.as_deref() == Some(path.as_path()) {
                 continue;
             }
             *seen += 1;
