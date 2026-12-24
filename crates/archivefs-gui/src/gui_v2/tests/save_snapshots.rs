@@ -625,8 +625,31 @@ fn a_save_folder_that_is_gone_is_explained_and_a_slow_own_read_is_named() {
     app.saves_states.snapshots.root = Some(root.clone());
     app.saves_states.snapshots.root_resolved = true;
     let generation = app.saves_states.generation;
+    // One save of a game whose folder is gone, beside a healthy one: only
+    // that save is not offered, the healthy one is listed.
+    let healthy = dir.path().join("Game A (healthy).srm");
+    std::fs::write(&healthy, b"made-up save").unwrap();
     let gone = dir.path().join("drive-taken-away/saves/Game A.srm");
     let target = target_for(&gone, StateEmulator::RetroArch);
+    let both = history_report_in(
+        &root,
+        &[
+            target.clone(),
+            target_for(&healthy, StateEmulator::RetroArch),
+        ],
+        None,
+        &Observed(EmulatorQuiescence::Closed),
+        None,
+    );
+    assert!(both.unreadable.is_none());
+    assert!(
+        both.records.contains_key(&healthy),
+        "{:?}",
+        both.records.keys()
+    );
+    assert!(!both.records.contains_key(&gone));
+    assert!(both.unreadable_saves[&gone].contains("cannot be found"));
+    // Every save's folder gone: the whole read failed.
     let report = history_report_in(
         &root,
         std::slice::from_ref(&target),

@@ -562,12 +562,21 @@ impl Command {
                 | Xbox::BackupGame { .. }
                 | Xbox::ListGameBackups { .. } => SaveChange::None,
             },
-            Command::SingleFileRestore(job) => match &**job {
-                Single::Apply { .. } | Single::Undo { .. } | Single::UndoKeepingNewer { .. } => {
-                    SaveChange::WhileRunning
+            Command::SingleFileRestore(job) => {
+                // A step checked against the game shown counts as the step
+                // it carries.
+                let mut job = &**job;
+                while let Single::Checked { job: inner, .. } = job {
+                    job = inner;
                 }
-                Single::Prepare { .. } => SaveChange::None,
-            },
+                match job {
+                    Single::Apply { .. }
+                    | Single::Undo { .. }
+                    | Single::UndoKeepingNewer { .. }
+                    | Single::Checked { .. } => SaveChange::WhileRunning,
+                    Single::Prepare { .. } => SaveChange::None,
+                }
+            }
             // A new copy, or a remembered choice: listed once finished. A
             // copy from a drive that hangs never holds up the checks (R3).
             Command::SaveLocalCopy { .. } => SaveChange::OnceFinished,
