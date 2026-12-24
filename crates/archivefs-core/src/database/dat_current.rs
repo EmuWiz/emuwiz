@@ -1190,6 +1190,10 @@ pub struct SavedDatNameRow {
     pub canonical_dat_name: Option<String>,
     /// The match was made through one member of an outer archive.
     pub through_archive_member: bool,
+    /// The kind of catalogue that made the match. A MAME software list names
+    /// games by short codes ("barb2"), never by file names, so it verifies a
+    /// file but never names it.
+    pub ecosystem: Option<crate::dat::model::DatEcosystem>,
     /// The title is a person's choice among entries for the same bytes.
     pub person_choice: bool,
     /// The file is a disc's sheet: the disc is named, not one of its files.
@@ -1202,6 +1206,17 @@ pub struct SavedDatNameRow {
     /// The catalogue lists a file of the same kind (extension) as this one.
     pub same_kind: bool,
 }
+
+/// The one rule: a catalogue of this kind (a MAME software list) names games by
+/// short codes, so a match from it verifies a file but gives no title and no
+/// file name. Arcade catalogues are different: there the short name is right.
+#[must_use]
+pub fn names_games_by_short_code(ecosystem: Option<crate::dat::model::DatEcosystem>) -> bool {
+    ecosystem == Some(crate::dat::model::DatEcosystem::MAMESoftwareList)
+}
+
+/// Said when only a MAME software list verified the file.
+pub const SOFTWARE_LIST_NAMES_NO_FILE: &str = "the catalogue that verified this game (a MAME software list) names games by short codes, not by file names, so your file name is kept; you can still choose a name yourself";
 
 /// Whether a library item has one verified catalogue name that a rename may
 /// use. Only current, unique, single-match evidence qualifies.
@@ -1272,8 +1287,36 @@ pub enum DatNameDecision {
 /// The single rule for a verified rename name, on already-judged rows. Every
 /// catalogue whose check still counts has a say, also when only the storage
 /// keeps it from being proved; [`crate::dat::release_names::one_name`] says
-/// which of their names is used.
+/// which of their names is used. A list that names games by short codes has no
+/// say at all, not even as the title a person chose.
 pub fn decide_dat_name(rows: &[SavedDatNameRow]) -> DatNameDecision {
+    use SavedDatEvidenceStatus as S;
+    let (short, naming): (Vec<_>, Vec<_>) = rows
+        .iter()
+        .cloned()
+        .partition(|row| names_games_by_short_code(row.ecosystem));
+    let decision = decide_among_naming_lists(&naming);
+    if decision != DatNameDecision::None {
+        return decision;
+    }
+    // No other list knows the file: say what the short-code list did.
+    let counted = |verdict: &str| {
+        short.iter().any(|row| {
+            matches!(row.status, S::Current | S::ContentUnconfirmed) && row.saved_verdict == verdict
+        })
+    };
+    if counted("verified_single_match") {
+        DatNameDecision::NotUsable(SOFTWARE_LIST_NAMES_NO_FILE.into())
+    } else if counted("ambiguous_multiple_candidates") || counted("conflicting") {
+        DatNameDecision::NotUsable(MORE_THAN_ONE_MATCH.into())
+    } else {
+        DatNameDecision::None
+    }
+}
+
+const MORE_THAN_ONE_MATCH: &str = "a catalogue check found more than one possible match";
+
+fn decide_among_naming_lists(rows: &[SavedDatNameRow]) -> DatNameDecision {
     use crate::dat::release_names::{NoOneName, VerifiedAs, file_stem_for, one_name};
     use DatNameDecision as D;
     use SavedDatEvidenceStatus as S;
@@ -1284,7 +1327,7 @@ pub fn decide_dat_name(rows: &[SavedDatNameRow]) -> DatNameDecision {
             "conflicting" | "ambiguous_multiple_candidates"
         )
     }) {
-        return D::Open("a catalogue check found more than one possible match".into());
+        return D::Open(MORE_THAN_ONE_MATCH.into());
     }
     let matches = |row: &&SavedDatNameRow| row.saved_verdict == "verified_single_match";
     let mut named = Vec::new();
@@ -1527,6 +1570,7 @@ fn judge_name_row(
             canonical_rom_name: rom_name,
             canonical_dat_name: saved.canonical.canonical_dat_name.clone(),
             through_archive_member: saved.archive_member.is_some(),
+            ecosystem: saved.source.ecosystem,
             person_choice: saved.person_choice.is_some(),
             loose_disc: !saved.disc_members.is_empty(),
             rank,

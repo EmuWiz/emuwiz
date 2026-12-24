@@ -273,6 +273,10 @@ fn agreed_candidate(
         D::Proved(name) => (name, CandidateStatus::Applicable),
         D::Recheck(name) => (name, CandidateStatus::RecheckRequired),
         D::Open(why) => return Err(format!("{NAME_OPEN} ({why})")),
+        // Checking the game again cannot give this one a name.
+        D::NotUsable(why) if why == crate::database::SOFTWARE_LIST_NAMES_NO_FILE => {
+            return Err(why);
+        }
         D::None | D::NotUsable(_) => return Err(NO_VERIFIED_NAME.into()),
     };
     let found = candidates.iter();

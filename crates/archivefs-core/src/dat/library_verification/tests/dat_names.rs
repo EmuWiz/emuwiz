@@ -87,6 +87,7 @@ fn row(source: &str, status: Status, verdict: &str, rom: Option<&str>) -> SavedD
         canonical_rom_name: rom.map(Into::into),
         canonical_dat_name: rom.map(|r| r.trim_end_matches(".gba").into()),
         through_archive_member: false,
+        ecosystem: None,
         person_choice: false,
         loose_disc: false,
         rank: 1,
@@ -125,6 +126,46 @@ fn proved(rows: &[SavedDatNameRow]) -> String {
         DatNameDecision::Proved(name) => name.rom_name,
         other => panic!("{other:?}"),
     }
+}
+
+/// A MAME software list verifies a file but its short code never names one,
+/// alone or beside another list, chosen by the person or not. An arcade set
+/// keeps its short name, which there is the file name.
+#[test]
+fn a_short_code_never_names_a_file() {
+    use crate::dat::model::DatEcosystem as E;
+    let of = |ecosystem, row: SavedDatNameRow| SavedDatNameRow {
+        ecosystem: Some(ecosystem),
+        ..row
+    };
+    let code = of(E::MAMESoftwareList, ranked("list", 1, "barb2.gba"));
+    let chosen = SavedDatNameRow {
+        person_choice: true,
+        ..code.clone()
+    };
+    let unclear = SavedDatNameRow {
+        saved_verdict: "ambiguous_multiple_candidates".into(),
+        ..code.clone()
+    };
+    let no_intro = of(E::NoIntro, ranked("other", 0, "Barbarian II (Europe).gba"));
+    for only in [code.clone(), chosen.clone(), unproved(code.clone())] {
+        assert_eq!(
+            decided(&[only]),
+            DatNameDecision::NotUsable(crate::database::SOFTWARE_LIST_NAMES_NO_FILE.into())
+        );
+    }
+    for beside in [code, chosen, unclear.clone()] {
+        assert_eq!(
+            proved(&[beside, no_intro.clone()]),
+            "Barbarian II (Europe).gba"
+        );
+    }
+    assert!(matches!(
+        decided(&[unclear]),
+        DatNameDecision::NotUsable(why) if why.contains("more than one")
+    ));
+    let arcade = of(E::MAMEArcade, ranked("arcade", 1, "barb2.gba"));
+    assert_eq!(proved(&[arcade]), "barb2.gba");
 }
 
 #[test]
