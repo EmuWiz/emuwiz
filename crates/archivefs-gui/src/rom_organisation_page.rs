@@ -517,13 +517,19 @@ impl RomOrganisationPageState {
     /// walk runs on the first Preview (`generate_plan_reporting`) or on
     /// `rescan_sources`, both of which Blue runs on its worker.
     pub(crate) fn load_deferred() -> Self {
+        Self::load_deferred_with(Config::load_default().ok().as_ref())
+    }
+
+    /// [`Self::load_deferred`] from an already-read configuration (`None`:
+    /// none could be read).
+    pub(crate) fn load_deferred_with(config: Option<&Config>) -> Self {
         let mut state = Self {
             sources_scanned: false,
             #[cfg(test)]
             own_source_roots: false,
             ..Self::default()
         };
-        if let Ok(config) = Config::load_default() {
+        if let Some(config) = config {
             state.saved_master_root = config.master_rom_root.clone();
             state.master_root_draft = config
                 .master_rom_root
@@ -531,7 +537,11 @@ impl RomOrganisationPageState {
                 .map(|path| path.display().to_string())
                 .unwrap_or_default();
             state.source_roots = config.source_folders.clone();
-            state.unavailable_source_roots = unavailable_roots(&config.source_folders);
+            // No look at the folders here: this runs on the GUI thread while
+            // the window is being made, and one source on a drive that does
+            // not answer held the whole window black until it answered. The
+            // walk on the worker (`scan_sources_bounded`) finds the
+            // unavailable sources before anything is shown or planned.
         }
         match load_persisted_approved_set(None) {
             Ok(Some(set)) => state.approved = set,
@@ -5124,6 +5134,27 @@ mod tests {
                 .collect(),
             ..TransactionSummary::default()
         }
+    }
+
+    #[test]
+    fn building_the_page_never_looks_at_the_source_folders() {
+        // Built on the GUI thread while the window is made: a source on a
+        // drive that does not answer must not be looked at here, or the
+        // whole window waits for that drive. The walk on the worker finds it.
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("a source that is not there");
+        let config = archivefs_core::parse_config(&format!(
+            "source_folders = [\"{}\"]\nmount_root = \"{}\"\n",
+            missing.display(),
+            dir.path().join("mnt").display()
+        ))
+        .unwrap();
+        let mut state = RomOrganisationPageState::load_deferred_with(Some(&config));
+        assert_eq!(state.source_roots, vec![missing.clone()]);
+        assert!(state.unavailable_source_roots.is_empty());
+        assert!(!state.sources_scanned);
+        state.scan_sources();
+        assert_eq!(state.unavailable_source_roots, vec![missing]);
     }
 
     #[test]
