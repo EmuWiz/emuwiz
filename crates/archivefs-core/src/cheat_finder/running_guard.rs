@@ -98,7 +98,9 @@ pub(crate) fn own_settings_in(
     // The running check: on its own worker with a time limit, and a process
     // that cannot be read counts as possibly using the settings. Only a
     // proven `Closed` lets a write go ahead.
-    let check = ProcScanQuiescence::with_root(root.clone()).running_check("RetroArch", &on_a_copy);
+    let check = ask_again(ask_until(), || {
+        ProcScanQuiescence::with_root(root.clone()).running_check("RetroArch", &on_a_copy)
+    });
     match check.state {
         EmulatorQuiescence::Closed => Ok(()),
         EmulatorQuiescence::Running | EmulatorQuiescence::CardInUse => {
@@ -137,11 +139,47 @@ pub fn launch_retroarch_running_now(
     program: Option<&Path>,
     launched_at: Option<LaunchMoment>,
 ) -> crate::memory_card_inventory::restore_guard::RunningCheck {
+    launch_retroarch_running_until(ask_until(), workspace, program, launched_at)
+}
+
+/// [`launch_retroarch_running_now`], asking again no longer than until
+/// `until` while another check is reading the process list.
+pub(crate) fn launch_retroarch_running_until(
+    until: std::time::Instant,
+    workspace: &Path,
+    program: Option<&Path>,
+    launched_at: Option<LaunchMoment>,
+) -> crate::memory_card_inventory::restore_guard::RunningCheck {
     #[cfg(test)]
-    if let Some(list) = TEST_PROCESS_LIST.with_borrow(Clone::clone) {
-        return launch_retroarch_running_in(&list, workspace, program, launched_at);
+    let list = TEST_PROCESS_LIST.with_borrow(Clone::clone);
+    #[cfg(not(test))]
+    let list: Option<std::path::PathBuf> = None;
+    let list = list.unwrap_or_else(|| "/proc".into());
+    ask_again(until, || {
+        launch_retroarch_running_in(&list, workspace, program, launched_at)
+    })
+}
+
+/// Until when a check that starts now asks again: a scan of the process
+/// list takes a fraction of a second unless a program is stuck.
+pub(crate) fn ask_until() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(3)
+}
+
+/// Only one check reads the process list at a time, and one that comes
+/// meanwhile learns nothing: it asks again until `until`. Any other answer,
+/// and one still unknown then, is returned as it is; unknown is never closed.
+fn ask_again(
+    until: std::time::Instant,
+    ask: impl Fn() -> crate::memory_card_inventory::restore_guard::RunningCheck,
+) -> crate::memory_card_inventory::restore_guard::RunningCheck {
+    loop {
+        let check = ask();
+        if !check.another_scan_was_running() || std::time::Instant::now() >= until {
+            return check;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    launch_retroarch_running_in(Path::new("/proc"), workspace, program, launched_at)
 }
 
 #[cfg(test)]

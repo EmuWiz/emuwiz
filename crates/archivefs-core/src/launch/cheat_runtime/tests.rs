@@ -2660,6 +2660,26 @@ fn an_abandoned_launchs_files_are_kept_although_another_check_was_running() {
     assert!(!second.exists());
 }
 
+/// The player's settings are saved after a game although another check was
+/// running at that moment; while no answer comes, nothing says "closed".
+#[test]
+fn whether_the_players_settings_are_free_is_asked_again_while_another_check_runs() {
+    use crate::cheat_finder::running_guard::own_settings_in;
+    use crate::memory_card_inventory::restore_guard::scan_in_progress;
+    let td = tempfile::TempDir::new().unwrap();
+    let list = td.path().join("processes");
+    fake_proc(&list, &[("900100", "bash", "/bin/bash")]);
+    let other = scan_in_progress(&list);
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(other);
+    });
+    assert_eq!(own_settings_in(&list, Path::new("/unused"), &[]), Ok(()));
+    ends.join().unwrap();
+    let _other = scan_in_progress(&list);
+    assert!(own_settings_in(&list, Path::new("/unused"), &[]).is_err());
+}
+
 /// EmuWiz stopped after a copy finished but before the temporary folder was
 /// removed: the identical copy counts as done and the temporary folder
 /// goes; a different one at that name is never replaced (B3).

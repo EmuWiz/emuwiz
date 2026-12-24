@@ -1432,11 +1432,6 @@ fn staging_may_be_active(pid: u32) -> bool {
     pid == std::process::id() || Path::new("/proc").join(pid.to_string()).exists()
 }
 
-/// How long, and how often, a recovery asks again while another check is
-/// reading the list of running programs.
-const ASK_AGAIN_FOR: std::time::Duration = std::time::Duration::from_secs(3);
-const ASK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
-
 /// For each RetroArch launch workspace under `root` whose EmuWiz has gone:
 /// when no RetroArch using it is running (proven, never assumed), the
 /// folders the game wrote to are kept as at a normal clean-up. Off the
@@ -1477,14 +1472,9 @@ fn rescue_abandoned_retroarch_files(root: &Path, ask_until: std::time::Instant) 
         let launched = marker
             .owner_start_ticks
             .and_then(crate::cheat_finder::running_guard::LaunchMoment::from_start_ticks);
-        let ask = || {
-            crate::cheat_finder::running_guard::launch_retroarch_running_now(&path, None, launched)
-        };
-        let mut check = ask();
-        while check.another_scan_was_running() && std::time::Instant::now() < ask_until {
-            std::thread::sleep(ASK_AGAIN_AFTER);
-            check = ask();
-        }
+        let check = crate::cheat_finder::running_guard::launch_retroarch_running_until(
+            ask_until, &path, None, launched,
+        );
         if check.state != crate::save_snapshots::tree_restore::safety::EmulatorQuiescence::Closed {
             continue;
         }
@@ -1592,7 +1582,7 @@ pub fn recover_kept_folders(approved_roots: &[PathBuf], data_root: &Path) -> Kep
     // closed, the game's files are moved out beside the workspace, so the
     // look below copies them like any kept folder. Nothing else in the
     // workspace is touched; its clean-up stays with the stale clean-up.
-    let ask_until = std::time::Instant::now() + ASK_AGAIN_FOR;
+    let ask_until = crate::cheat_finder::running_guard::ask_until();
     for root in approved_roots {
         rescue_abandoned_retroarch_files(root, ask_until);
     }
