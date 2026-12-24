@@ -380,9 +380,13 @@ impl App {
     }
 
     /// Whether the numbers on this page are final for now. The one place that
-    /// decides it: while it says no, the page says "Checking".
-    pub(super) fn identify_settled(&self) -> bool {
+    /// decides it: while it says no, the page says "Checking". Folders may
+    /// still get their system from their names, and then the library is read
+    /// again.
+    pub(in crate::gui_v2) fn identify_settled(&self) -> bool {
         self.library.settled()
+            && !self.folder_names_running
+            && !self.folder_names_reload
             && self.auto_identify.counts.is_some()
             && !self.auto_identify.counting_again()
     }

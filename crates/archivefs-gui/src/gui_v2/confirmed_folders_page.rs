@@ -265,16 +265,28 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         FolderAction::Undo(chosen) => {
             let mut database = archivefs_core::Database::open_or_create(database_path)
                 .map_err(|error| error.to_string())?;
+            // A folder set from its name was never confirmed by the person.
+            let by_name = folders::load(&store)
+                .map_err(|error| error.to_string())?
+                .rules
+                .iter()
+                .filter(|rule| chosen.contains(&rule.folder))
+                .all(|rule| rule.by_name);
+            let (removed, removing) = if by_name {
+                ("Folder's system removed", "Removing the folder's system")
+            } else {
+                ("Confirmation removed", "Removing the confirmation")
+            };
             match folders::undo(&mut database, &store, chosen) {
                 Ok(changed) => Some(format!(
-                    "Confirmation removed. {changed} game{} went back to the system EmuWiz had before. Your game files were not changed.",
+                    "{removed}. {changed} game{} went back to the system EmuWiz had before. Your game files were not changed.",
                     plural(changed)
                 )),
                 Err(error) => {
                     let error = error.to_string();
                     let error = error.trim_start_matches("database error: ").to_string();
                     let text = format!(
-                        "Removing the confirmation stopped part-way ({error}). Some games may have gone back; the list below shows which, and Undo can be pressed again. Your game files were not changed."
+                        "{removing} stopped part-way ({error}). Some games may have gone back; the list below shows which, and Undo can be pressed again. Your game files were not changed."
                     );
                     stopped_part_way = Some(error);
                     Some(text)
@@ -536,6 +548,7 @@ impl App {
         self.folder_systems.loaded = false;
         self.folder_systems.postponed.clear();
         self.folder_systems.first = None;
+        self.folder_systems.show_first = false;
         self.go(Route::FolderSystems);
     }
 
@@ -553,7 +566,7 @@ impl App {
         let label = match action {
             FolderAction::Load => "Reading folder systems",
             FolderAction::Confirm(_) => "Confirming folder systems",
-            FolderAction::Undo(_) => "Removing a folder confirmation",
+            FolderAction::Undo(_) => "Removing a folder's system",
             FolderAction::Review(..) => "Reading why some games stay as they are",
             FolderAction::ChooseKind(..) => "Setting a system for some games",
             FolderAction::UndoChoice(..) => "Taking back a system choice",
@@ -618,6 +631,19 @@ impl App {
                     state.review = found.review;
                 }
                 state.result = found.note.or(state.result.take());
+                // The folder Identify Games asked about has its system by now:
+                // say so, and put no other folder in its place.
+                if !outdated
+                    && let Some(folder) = state.first.take_if(|first| {
+                        !state.unsystemed.folders.iter().any(|f| f.folder == *first)
+                    })
+                    && std::mem::take(&mut state.show_first)
+                {
+                    state.result = Some(format!(
+                        "'{}' no longer needs an answer.",
+                        folder_name(&folder)
+                    ));
+                }
                 let before = state.ticked.len();
                 if !outdated {
                     state.ticked.retain(|key| {
@@ -1012,7 +1038,11 @@ impl App {
                                 !busy,
                                 egui::Button::new(if rule.by_name { "Remove" } else { "Undo" }),
                             )
-                            .on_hover_text("Removes this confirmation. Each game gets back the system EmuWiz had before; a system you chose for one game stays.")
+                            .on_hover_text(if rule.by_name {
+                                "Removes this folder's system. Each game gets back the system EmuWiz had before; a system you chose for one game stays."
+                            } else {
+                                "Removes this confirmation. Each game gets back the system EmuWiz had before; a system you chose for one game stays."
+                            })
                             .clicked()
                         {
                             action = Some(FolderAction::Undo(vec![rule.folder.clone()]));
@@ -1282,7 +1312,7 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
             ));
             if ui
                 .add_enabled(!busy, egui::Button::new("Undo"))
-                .on_hover_text("Puts all of those games back as they were, and takes back the folders EmuWiz confirmed from their names. A folder or game you set yourself stays. Nothing is renamed or moved.")
+                .on_hover_text("Puts all of those games back as they were, and takes back the folders EmuWiz set from their names. A folder or game you set yourself stays. Nothing is renamed or moved.")
                 .clicked()
             {
                 action = Some(FolderAction::UndoFolderNames);
@@ -1314,10 +1344,10 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
     }
     let hidden_by_limit = visible.len().saturating_sub(SHOWN_FOLDERS);
     let visible = &visible[..visible.len().min(SHOWN_FOLDERS)];
-    if *loaded && first.is_some() && std::mem::take(show_first) {
+    if *loaded && std::mem::take(show_first) {
         ui.scroll_to_cursor(Some(egui::Align::TOP));
     }
-    page_kit::section_title(ui, "Games with no system yet");
+    page_kit::section_title(ui, "Games with no system, or only a guess");
     ui.label(UNSYSTEMED_INTRO);
     if postponed_count > 0 {
         ui.horizontal_wrapped(|ui| {
@@ -1480,17 +1510,26 @@ fn unsystemed_summary(folder: &UnsystemedFolder) -> String {
         .iter()
         .map(|kind| kind_label(kind.extension.as_deref(), kind.games))
         .collect();
-    let guessed = if folder.guessed > 0 {
-        format!(" {} only have a guess from their path.", folder.guessed)
+    let have = |n: usize| if n == 1 { "has" } else { "have" };
+    const GUESS: &str = "only a guess from their folder or file name";
+    const ONE_GUESS: &str = "only a guess from its folder or file name";
+    let guessed = folder.guessed;
+    let guess = if guessed == 1 { ONE_GUESS } else { GUESS };
+    // The first number is the one Home and Identify Games count.
+    let none = folder.games.saturating_sub(guessed);
+    let mut text = if none == 0 {
+        format!(
+            "{guessed} game{} {} {guess}.",
+            plural(guessed),
+            have(guessed)
+        )
     } else {
-        String::new()
+        format!("{none} game{} {} no system yet.", plural(none), have(none))
     };
-    format!(
-        "{} game{} with no system yet ({}).{guessed}",
-        folder.games,
-        plural(folder.games),
-        kinds.join(", ")
-    )
+    if none > 0 && guessed > 0 {
+        text.push_str(&format!(" {guessed} more {} {guess}.", have(guessed)));
+    }
+    format!("{text} Kinds of file: {}.", kinds.join(", "))
 }
 
 fn kind_label(extension: Option<&str>, games: usize) -> String {
@@ -1616,6 +1655,69 @@ mod tests {
         assert!(undone.choices.is_empty());
         for path in paths {
             assert!(path.exists());
+        }
+    }
+
+    #[test]
+    fn the_first_number_is_only_the_games_without_any_system() {
+        let folder = |games, guessed| UnsystemedFolder {
+            folder: "/home/user/games/Disks".into(),
+            games,
+            guessed,
+            kinds: vec![unsystemed_folders::Kind {
+                extension: Some(".d64".into()),
+                games,
+                paths: Vec::new(),
+                systems: Vec::new(),
+            }],
+            together: Vec::new(),
+            suggested: None,
+            reach: None,
+        };
+        let says = |games, guessed| unsystemed_summary(&folder(games, guessed));
+        assert_eq!(
+            says(30, 20),
+            "10 games have no system yet. 20 more have only a guess from their folder or file name. Kinds of file: 30 .d64."
+        );
+        assert_eq!(
+            says(20, 20),
+            "20 games have only a guess from their folder or file name. Kinds of file: 20 .d64."
+        );
+        assert_eq!(
+            says(1, 0),
+            "1 game has no system yet. Kinds of file: 1 .d64."
+        );
+        assert_eq!(
+            says(2, 1),
+            "1 game has no system yet. 1 more has only a guess from its folder or file name. Kinds of file: 2 .d64."
+        );
+    }
+
+    /// A folder set from its name was never confirmed by the person, so taking
+    /// it back does not speak of a confirmation.
+    #[test]
+    fn taking_back_a_folder_says_whether_it_was_a_confirmation() {
+        for by_name in [true, false] {
+            let (dir, database, paths) = library_with_disks();
+            let store = folders::store_path(&database);
+            let folder = paths[0].parent().unwrap().to_path_buf();
+            let chosen = vec![(folder, "Commodore 64".to_string())];
+            let mut db = archivefs_core::Database::open_or_create(&database).unwrap();
+            if by_name {
+                folders::confirm_by_name(&mut db, &store, &chosen).unwrap();
+            } else {
+                folders::confirm(&mut db, &store, &chosen).unwrap();
+            }
+            drop(db);
+            let undo = FolderAction::Undo(vec![chosen[0].0.clone()]);
+            let note = run(&database, &undo).unwrap().note.unwrap();
+            let expected = if by_name {
+                "Folder's system removed."
+            } else {
+                "Confirmation removed."
+            };
+            assert!(note.starts_with(expected), "{note}");
+            drop(dir);
         }
     }
 
