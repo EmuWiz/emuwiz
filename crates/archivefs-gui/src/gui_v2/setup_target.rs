@@ -54,8 +54,9 @@ pub(super) fn route(context: &egui::Context, emulator: &str) -> super::routes::R
 }
 
 /// The emulator a game's "Set up emulator" is about: the chosen one a held
-/// game waits for ("Fix <emulator>"), else its only option, or the first emulator for its system when nothing is installed. With several
-/// options it can't be told, so the page opens as before.
+/// game waits for ("Fix <emulator>"), else its only option, or the first
+/// emulator for its system when nothing is installed. With several options it
+/// can't be told, so the page opens as before.
 pub(super) fn for_game(
     input: &crate::launch_readiness_page::LaunchReadinessInput,
 ) -> Option<&'static str> {
