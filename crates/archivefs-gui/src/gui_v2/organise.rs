@@ -506,6 +506,7 @@ impl State {
         if self.busy() {
             return;
         }
+        self.undo_message = None;
         self.phase = Phase::Working("Preparing the preview. Nothing is moved yet.");
         self.moving = false;
         self.progress = Arc::new(Progress::default());
@@ -622,6 +623,8 @@ impl State {
             self.phase = Phase::Failed(self.undo_message.clone().unwrap_or_default());
             return;
         }
+        // A refusal from an earlier press is over once a run really starts.
+        self.undo_message = None;
         self.phase = Phase::Working("Moving the approved games. Each move is journalled.");
         self.moving = true;
         let progress = Arc::new(Progress::default());
@@ -651,6 +654,7 @@ impl State {
         if self.busy() || self.refuse_beside_other_change() {
             return;
         }
+        self.undo_message = None;
         self.phase = Phase::Working("Finishing interrupted folder moves. Nothing new is moved.");
         self.settling = true;
         let (sender, receiver) = mpsc::channel();
@@ -900,11 +904,12 @@ fn journal_folders(journal: &Path, ids: &[String]) -> (Vec<FolderMoveRecord>, Ve
     (folders, notes)
 }
 
-/// A real game of an organisation entry: one with a catalogue binding. A
-/// track of a disc set or another companion file moves with its game and is
-/// not counted (a .cue with 20 tracks is one game, not 21).
+/// A game of an organisation entry: anything that is neither a companion
+/// (a track or disc of a set, even one with its own library row) nor a save.
+/// A picked file or a link without a library row is a game too.
 fn is_game_entry(entry: &archivefs_core::dat::rename_apply::TransactionEntry) -> bool {
-    entry.unknown.contains_key("organisation_catalogue_v1")
+    use archivefs_core::database::organisation_paths::{COMPANION_KEY, SAVE_KEY};
+    !entry.unknown.contains_key(COMPANION_KEY) && !entry.unknown.contains_key(SAVE_KEY)
 }
 
 /// Whether any game of `transaction` is still moved (or half-moved) and so has
@@ -1198,6 +1203,9 @@ fn run_undo(
     progress: &Progress,
 ) -> UndoOutcome {
     let mut restored = 0;
+    // Whether anything was really put back (never decided by a count, which
+    // can be zero for a game that has no catalogue row).
+    let mut rolled_any = false;
     let mut problems = notes;
     // Games a stop left alone: counted, never listed by name.
     let mut not_reached_games = 0usize;
@@ -1216,6 +1224,7 @@ fn run_undo(
         match folder_move::undo(&mut record, journal) {
             Ok(()) => {
                 restored += 1;
+                rolled_any = true;
                 history_ids.push(record.id.clone());
                 if follow::is_back(&record.destination, &record.source) {
                     back.insert(record.destination.clone(), record.source.clone());
@@ -1259,6 +1268,7 @@ fn run_undo(
         ) {
             Ok(outcome) => match outcome.rollback.result {
                 RollbackResult::FullyRolledBack => {
+                    rolled_any = true;
                     restored += moved;
                     progress.done.fetch_add(moved.max(1), Ordering::Relaxed);
                 }
@@ -1267,6 +1277,7 @@ fn run_undo(
                     failed,
                 } => {
                     restored += rolled_back.len();
+                    rolled_any |= !rolled_back.is_empty();
                     progress
                         .done
                         .fetch_add(rolled_back.len().max(1), Ordering::Relaxed);
@@ -1323,7 +1334,7 @@ fn run_undo(
     pending.extend(kept);
     kept_folders.reverse();
     let not_put_back = pending_folders.len() + pending.len() + kept_folders.len();
-    let mut message = if problems.is_empty() && restored == 0 {
+    let mut message = if problems.is_empty() && !rolled_any {
         // Never "everything is back" when nothing was put back.
         format!("Nothing was left to put back.{playlists}")
     } else if problems.is_empty() {
@@ -1947,6 +1958,38 @@ mod tests {
             "one game, its 20 tracks are not counted"
         );
         assert_eq!(undo_total(&[], &[t]), 1);
+    }
+
+    /// R1: a picked file (only the uncatalogued marker) is a game; a set
+    /// member with its own library row is not.
+    #[test]
+    fn a_picked_file_is_a_game_and_a_set_member_with_a_row_is_not() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        let mut picked =
+            organisation_in("1766000000017-picked", T::ApplyFailed, EntryState::Applied);
+        picked.entries[0].unknown.clear();
+        picked.entries[0]
+            .unknown
+            .insert("organisation_uncatalogued_v1".into(), serde_json::json!({}));
+        assert_eq!(undo_total(&[], std::slice::from_ref(&picked)), 1);
+        let journal = tempfile::tempdir().unwrap();
+        write(journal.path(), &picked);
+        assert_eq!(
+            list_stopped_in(journal.path(), &[])[0].moved,
+            1,
+            "not 0 games"
+        );
+        // A set member that has a library row of its own is still a member.
+        let mut set = organisation_in("1766000000018-set", T::ApplyFailed, EntryState::Applied);
+        let mut member = set.entries[0].clone();
+        member.source_path = PathBuf::from("/nonexistent/roms/t1.bin");
+        member.destination_path = PathBuf::from("/nonexistent/roms/NES/t1.bin");
+        member.unknown.insert(
+            "organisation_companion_v1".into(),
+            serde_json::json!({"lead": "/nonexistent/roms/a.nes"}),
+        );
+        set.entries.push(member);
+        assert_eq!(undo_total(&[], std::slice::from_ref(&set)), 1, "one game");
     }
 
     /// Requirement 1: nothing starts beside a scan, a rename or a History

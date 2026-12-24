@@ -1607,6 +1607,8 @@ impl App {
                 context.data_mut(|d| *d.get_temp_mut_or_insert_with(wished, || now)),
             ))
         } else {
+            // No wish now: a later one counts from its own start.
+            context.data_mut(|d| d.remove::<Instant>(wished));
             None
         };
         if context.input(|i| i.viewport().close_requested()) {
