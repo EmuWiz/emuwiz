@@ -709,11 +709,13 @@ pub fn apply_organisation_transaction(
                 && entry.destination_path == new
         })
     });
+    // A game held back does not matter to the sets that moved: each check is
+    // carried only when every file of its own set was applied.
     let complete = transaction.state == TransactionState::Applied
         && transaction
             .entries
             .iter()
-            .all(|entry| entry.state == EntryState::Applied);
+            .all(|entry| matches!(entry.state, EntryState::Applied | EntryState::Skipped));
     if complete {
         crate::database::organisation_paths::carry_disc_set_checks(
             transaction,

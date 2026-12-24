@@ -131,6 +131,10 @@ pub(crate) struct RomOrganisationPageState {
     /// "preferences keep disappearing" footgun never recurs. Cleared on every
     /// successful save / load.
     approval_persistence_warning: Option<String>,
+    /// One sentence for the run when a History record is damaged: an
+    /// unfinished Undo in it is not protected (shown in the preview and the
+    /// result, once).
+    history_notice: Option<String>,
     /// Injected location of the approval sidecar. `None` means the normal
     /// EmuWiz data directory in a production build; a test build with no
     /// injected path performs no approval I/O at all, so a test can never read
@@ -311,6 +315,7 @@ impl RomOrganisationPageState {
             reveal: false,
             pending_preview: false,
             approval_persistence_warning: None,
+            history_notice: None,
             approvals_file: None,
             #[cfg(test)]
             approval_writes: 0,
@@ -985,6 +990,15 @@ impl RomOrganisationPageState {
         // In every mode: files of a disc set an earlier operation left in two
         // places stay blocked until that set is whole again (Undo).
         bulk_guard::block_split_disc_sets(&mut plan, &self.applied_journal);
+        // A new name an Undo that did not finish still needs is blocked.
+        match bulk_guard::block_reserved_names(&mut plan, &self.applied_journal) {
+            Ok(notice) => self.history_notice = notice,
+            Err(reason) => {
+                self.error = Some(reason);
+                self.plan = None;
+                return true;
+            }
+        }
         if stop() {
             return false;
         }
@@ -1296,16 +1310,42 @@ impl RomOrganisationPageState {
             return;
         }
         transaction.entries.extend(saves.entries);
+        // Read fresh, directly before the writes: a game (with its saves)
+        // that would take a name an unfinished Undo still needs is held back
+        // with the reason; the rest go on.
+        let opened = archivefs_core::dat::rom_organisation::game_rename::ReservedWatch::open(
+            &self.applied_journal,
+            &transaction.transaction_id,
+            false,
+        )
+        .and_then(|mut watch| {
+            let notice = watch.current()?.damaged_notice();
+            Ok((watch, notice))
+        });
+        let watch = match opened {
+            Ok((watch, notice)) => {
+                self.history_notice = notice;
+                watch
+            }
+            Err(reason) => {
+                self.error = Some(reason);
+                return;
+            }
+        };
         // O8: a game RetroArch loads during a long run, with no save yet, is
         // held back with the reason; the rest carry on.
-        let _first_save = bulk_guard::mode_changes_real_files(self.mode).then(|| {
-            archivefs_core::dat::rename_apply::executor::HoldBack::enter(
-                bulk_guard::first_save_gate(
-                    save_locations.clone(),
-                    saves.approved.iter().cloned().collect(),
-                ),
-            )
-        });
+        let _hold_back = archivefs_core::dat::rename_apply::executor::HoldBack::enter(
+            bulk_guard::reserved_names_gate(
+                watch,
+                &transaction.entries,
+                bulk_guard::mode_changes_real_files(self.mode).then(|| {
+                    bulk_guard::first_save_gate(
+                        save_locations.clone(),
+                        saves.approved.iter().cloned().collect(),
+                    )
+                }),
+            ),
+        );
         approved.extend(saves.approved);
         let journal = self.applied_journal.clone();
         std::fs::create_dir_all(&journal).ok();
@@ -1330,6 +1370,12 @@ impl RomOrganisationPageState {
             &database,
         );
         self.record_apply_result(result, transaction);
+        if let Some(notice) = &self.history_notice {
+            self.result_message = Some(match self.result_message.take() {
+                Some(message) => format!("{message} {notice}"),
+                None => notice.clone(),
+            });
+        }
         if !kept.is_empty() {
             let line = kept_names_line(&kept);
             self.result_message = Some(match self.result_message.take() {
@@ -1373,10 +1419,16 @@ impl RomOrganisationPageState {
                     self.applied = Some(outcome.transaction.clone());
                 }
                 let (message, complete) = apply_result_report(self.mode, &outcome.summary);
-                self.result_message = Some(match &playlists {
-                    Some(line) => format!("{message} {line}"),
-                    None => message,
-                });
+                let held = archivefs_core::dat::rom_organisation::rename_guard::held_back_line(
+                    &outcome.transaction,
+                );
+                self.result_message = Some(
+                    std::iter::once(message)
+                        .chain(held)
+                        .chain(playlists.clone())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
                 self.result_complete = complete;
                 // Files or links changed on disk: list them again, so the
                 // next preview starts from where they are now.
@@ -3910,6 +3962,17 @@ fn show_rom_organisation_page_with_options(
         }
     }
 
+    if let Some(notice) = &state.history_notice
+        && state.plan.is_some()
+    {
+        ui.add_space(6.0);
+        widgets::banner(
+            ui,
+            "A History record could not be read",
+            notice,
+            widgets::StatusTone::Pending,
+        );
+    }
     if let Some(warning) = &state.approval_persistence_warning {
         ui.add_space(6.0);
         widgets::banner(

@@ -58,7 +58,7 @@ mod game_rename_tests;
 #[cfg(test)]
 mod linked_library_tests;
 #[cfg(test)]
-mod rename_guard_tests;
+pub(crate) mod rename_guard_tests;
 #[cfg(test)]
 mod tests;
 

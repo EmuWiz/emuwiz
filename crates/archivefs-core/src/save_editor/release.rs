@@ -663,6 +663,11 @@ fn of_file(
             identity.verification_state,
             DatVerificationState::VerifiedSingleMatch { .. }
         );
+        // A MAME software list names games by short codes, which say nothing
+        // about the release: neither for nor against the header.
+        if crate::database::names_games_by_short_code(identity.source.ecosystem) {
+            continue;
+        }
         let Some(name) = identity
             .canonical
             .canonical_dat_name
@@ -671,7 +676,10 @@ fn of_file(
         else {
             continue;
         };
-        if !names.contains(&name) {
+        // A list may put a release number in front of the name.
+        let known =
+            |one: &&str| *one == name || crate::dat::release_names::only_a_number_apart(one, name);
+        if !names.iter().any(known) {
             return Err(Unsettled::Doubt(format!(
                 "your library calls it {name}, which does not match its header ({})",
                 release.name

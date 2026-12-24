@@ -148,6 +148,11 @@ fn verification_actions_reuse_existing_routes_and_preserve_saved_state() {
             Route::GameCheck(game.archive.id),
         ),
         (
+            VerificationAction::AddCatalogue,
+            "Add a catalogue",
+            Route::Section(Section::Dat),
+        ),
+        (
             VerificationAction::Review,
             "View verification result",
             Route::ReviewIdentity(7),

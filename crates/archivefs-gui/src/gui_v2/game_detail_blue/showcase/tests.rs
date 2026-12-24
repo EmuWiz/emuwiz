@@ -560,6 +560,27 @@ fn the_museum_tile_shows_verified_exhibits_and_opens_them_at_every_scale() {
             has(&strings, "Exhibits for Fixture"),
             "{percent}%: {strings:?}"
         );
+        // Leaving it for Cheats & Mods (the card's route) and coming Back
+        // brings the same game back; the sidebar shows the whole Museum.
+        app.go(Route::Section(crate::gui_v2::routes::Section::Mods));
+        settled(&context, &mut app, size);
+        assert_eq!(app.cheats_centre.known.museum_game(), None, "{percent}%");
+        app.back();
+        settled(&context, &mut app, size);
+        assert_eq!(
+            app.cheats_centre.known.museum_game(),
+            Some(GAME),
+            "{percent}%: Back must bring the same game back"
+        );
+        app.go(Route::Section(crate::gui_v2::routes::Section::Mods));
+        settled(&context, &mut app, size);
+        app.go(Route::Tool(crate::gui_v2::routes::ToolPage::RosettaMuseum));
+        settled(&context, &mut app, size);
+        assert_eq!(
+            app.cheats_centre.known.museum_game(),
+            None,
+            "{percent}%: any other way in shows the whole Museum"
+        );
         // Opened another way, the Museum is whole again.
         app.go(Route::Home);
         settled(&context, &mut app, size);

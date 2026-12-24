@@ -184,6 +184,12 @@ impl DatabaseFacts {
                 .map(archivefs_core::check_database_health);
             let schema = health.as_ref().and_then(|health| health.schema_version);
             let error = health.as_ref().and_then(|health| {
+                if health.never_set_up() {
+                    return health
+                        .error
+                        .as_deref()
+                        .map(|error| super::error_summary::plain_error(error).summary);
+                }
                 ((!health.database_opens || health.error.is_some()) && schema.is_none())
                     .then(|| "The library database could not be opened safely.".to_string())
             });

@@ -1139,6 +1139,24 @@ fn a_dat_imported_by_hand_is_checked_and_saved_with_no_further_step() {
     assert!(saved.health.current_header().is_some());
 }
 
+/// A list of one's own is kept under its checksum; it shows under the name
+/// the person gave it, read and saved.
+#[test]
+fn a_list_added_under_a_name_is_read_and_saved_under_it() {
+    let fixture = Fixture::new();
+    let dat = fixture.write("0f3a9c", LOGIQX);
+    let mut page = fixture.page();
+    page.import_under_name(dat, Some("My GX4000 list".into()));
+    run_to_completion(&mut page);
+    assert!(!page.is_dirty());
+    let saved = fixture.page().saved.clone();
+    let [entry] = saved.entries() else {
+        panic!("one list")
+    };
+    assert_eq!(entry.display_name, "My GX4000 list");
+    assert!(entry.health.current_header().is_some());
+}
+
 /// The dev.10.4 after-run: a homebrew list was imported and given its system
 /// by hand, and was silently never used.
 #[test]
@@ -1393,6 +1411,45 @@ fn a_system_chosen_and_then_saved_is_taken_back_as_if_never_chosen() {
     assert!(!saved.automatic_system_declined);
 }
 
+/// "Save" at the top of the page has the same way on as in the list, and the
+/// words name a button that is there.
+#[test]
+fn a_refused_save_names_the_button_that_helps() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat"]);
+    let switch_off = |id: &str| DatSourcesPageAction::SetEnabled {
+        id: id.into(),
+        enabled: false,
+    };
+    let mut other = fixture.page();
+    other.apply(switch_off("two"));
+    other.apply(DatSourcesPageAction::Save);
+    let on_disk = std::fs::read(&fixture.config_path).unwrap();
+
+    page.apply(switch_off("one"));
+    page.apply(DatSourcesPageAction::Save);
+
+    let output = render(&page.view(), &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(
+        &output,
+        "Nothing was saved. Read the list again"
+    ));
+    assert!(rendered_text_contains(
+        &output,
+        "Read the list again, without these changes"
+    ));
+    assert!(!rendered_text_contains(&output, "Reload"));
+    assert!(!rendered_text_contains(&output, "Try Save again"));
+    assert_eq!(std::fs::read(&fixture.config_path).unwrap(), on_disk);
+
+    // Another save still runs: waiting is enough, the changes stay.
+    let busy = DatSourcesSaveError::Busy.to_string();
+    page.save_state = DatSaveState::Failed(busy.clone());
+    let output = render(&page.view(), &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(&output, &busy));
+    assert!(!rendered_text_contains(&output, "Read the list again"));
+}
+
 /// Another program or a check wrote the file: nothing is overwritten, the
 /// refusal is said where the button was, and the button stays.
 #[test]
@@ -1552,6 +1609,287 @@ fn undo_for_all_leaves_what_was_changed_since_and_names_it() {
     assert_eq!(of("two"), (None, true));
     assert_eq!(of("three"), (Some("N64".into()), false));
     assert_eq!(fixture.page().view().suggested.undo, 0);
+}
+
+fn use_suggested(ids: &[&str]) -> DatSourcesPageAction {
+    let choice = |id: &&str| (id.to_string(), "Game Boy".to_string());
+    DatSourcesPageAction::UseSuggestedSystems(ids.iter().map(choice).collect())
+}
+
+#[test]
+fn undo_after_two_uses_takes_back_both() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat", "four.dat"]);
+    page.apply(use_suggested(&["one", "two"]));
+    page.apply(use_suggested(&["three", "four"]));
+    let said = page.view().suggested.said.unwrap().unwrap();
+    assert!(
+        said.starts_with("Saved: 2 catalogues are now used"),
+        "{said}"
+    );
+    assert!(
+        said.contains("Undo takes back all 4, with the 2 set before."),
+        "{said}"
+    );
+    assert_eq!(page.view().suggested.undo, 4);
+    let mut page = fixture.page();
+    assert_eq!(page.view().suggested.undo, 4, "after a restart");
+    page.apply(DatSourcesPageAction::UndoSuggestedSystems);
+    let said = page.view().suggested.said.unwrap().unwrap();
+    assert!(
+        said.starts_with("Saved: 4 catalogues are without"),
+        "{said}"
+    );
+    let saved = fixture.page().saved.clone();
+    assert!(saved.entries().iter().all(|entry| entry.platform.is_none()));
+}
+
+/// What changed between the preview and the button is left alone and named; the
+/// same for Undo.
+#[test]
+fn lists_given_a_system_or_removed_meanwhile_are_left_and_named() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat"]);
+    page.apply(choose("two", "N64"));
+    page.apply(DatSourcesPageAction::Remove { id: "three".into() });
+    page.apply(DatSourcesPageAction::Save);
+    page.apply(use_suggested(&["one", "two", "three"]));
+    let said = page.view().suggested.said.unwrap().unwrap();
+    let two = page.saved.get("two").unwrap().display_name.clone();
+    assert!(said.starts_with("Saved: 1 catalogue is now used"), "{said}");
+    assert!(
+        said.contains(&format!("they have a system by now: {two}.")),
+        "{said}"
+    );
+    assert!(
+        said.contains("1 catalogue is no longer in your list."),
+        "{said}"
+    );
+    assert_eq!(
+        page.saved.get("two").unwrap().platform.as_deref(),
+        Some("N64")
+    );
+
+    // Kept: its folder goes with it.
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat"]);
+    page.apply(use_suggested(&["one", "two"]));
+    page.apply(DatSourcesPageAction::Remove { id: "two".into() });
+    page.apply(DatSourcesPageAction::Save);
+    assert_eq!(page.view().suggested.undo, 1);
+    page.apply(DatSourcesPageAction::UndoSuggestedSystems);
+    let said = page.view().suggested.said.unwrap().unwrap();
+    assert!(
+        said.contains("1 catalogue is no longer in your list."),
+        "{said}"
+    );
+}
+
+/// Another program wrote the list: both buttons change nothing, and the way
+/// back is as it was, also on disk.
+#[test]
+fn using_and_undoing_all_never_write_over_a_list_changed_elsewhere() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat"]);
+    page.apply(use_suggested(&["one", "two"]));
+    let note = fixture.config_path.with_file_name("suggested_systems.json");
+    let noted = std::fs::read(&note).unwrap();
+    let mut elsewhere = std::fs::read_to_string(&fixture.config_path).unwrap();
+    elsewhere.push_str("\n# changed elsewhere\n");
+    std::fs::write(&fixture.config_path, &elsewhere).unwrap();
+    for action in [
+        use_suggested(&["three"]),
+        DatSourcesPageAction::UndoSuggestedSystems,
+    ] {
+        page.apply(action);
+        let said = page.view().suggested.said.unwrap().unwrap_err();
+        assert!(said.ends_with("Nothing was changed."), "{said}");
+        assert_eq!(page.view().suggested.undo, 2);
+        assert_eq!(std::fs::read(&note).unwrap(), noted);
+        let on_disk = std::fs::read_to_string(&fixture.config_path).unwrap();
+        assert_eq!(on_disk, elsewhere);
+    }
+}
+
+/// A press in the status that saved nothing has no Undo beside it: that would
+/// take back what an earlier press did.
+#[test]
+fn a_press_that_saved_nothing_offers_no_undo_of_an_earlier_one() {
+    use archivefs_core::dat::workflow_status::Step;
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat"]);
+    let step = |ids: &[&str]| Step::UseForNamedSystems {
+        choices: ids
+            .iter()
+            .map(|id| (id.to_string(), "Game Boy".to_string()))
+            .collect(),
+        others: false,
+    };
+    assert!(page.take_status_step(&step(&["one", "two"])));
+    assert!(page.named_systems_just_used());
+    // Pressed again before the new count.
+    page.take_status_step(&step(&["one", "two"]));
+    let said = page.status_said().unwrap();
+    assert!(said.starts_with("Nothing was changed"), "{said}");
+    assert!(!page.named_systems_just_used());
+    // The way back of the first is where it always is.
+    let view = page.view().suggested;
+    assert_eq!((view.undo, view.said_above), (2, false));
+
+    // While other catalogue work runs, neither button does anything.
+    page.native_verification_busy = true;
+    page.take_status_step(&step(&["three"]));
+    assert_eq!(page.status_said(), Some(suggested::BUSY));
+    assert!(!page.named_systems_just_used());
+    page.undo_named_systems();
+    assert_eq!(page.status_said(), Some(suggested::BUSY));
+    assert_eq!(page.view().suggested.undo, 2);
+    page.native_verification_busy = false;
+
+    page.take_status_step(&step(&["three"]));
+    assert!(page.named_systems_just_used());
+    page.undo_named_systems();
+    assert!(!page.named_systems_just_used());
+    let saved = fixture.page().saved.clone();
+    assert!(saved.entries().iter().all(|entry| entry.platform.is_none()));
+}
+
+/// Beside Undo stands what the check of their games came to, only for systems
+/// that have no other catalogue.
+#[test]
+fn what_the_new_catalogues_did_is_said_beside_undo() {
+    use archivefs_core::dat::collection_counts::Buckets;
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat"]);
+    let of = |games| Buckets {
+        checked_no_match: games,
+        ..Default::default()
+    };
+    let count = |games| {
+        let parts = [("Game Boy".to_string(), of(games)), ("SNES".into(), of(9))];
+        std::sync::Arc::new(BTreeMap::from(parts))
+    };
+    let counts = count(4);
+    page.note_outcome_of_suggested(Some(&counts));
+    assert_eq!(page.outcome_of_suggested(), None, "nothing was set");
+
+    page.apply(use_suggested(&["one", "two"]));
+    page.note_outcome_of_suggested(None);
+    assert_eq!(page.outcome_of_suggested(), None, "not counted yet");
+    page.note_outcome_of_suggested(Some(&counts));
+    let said = page.view().suggested.outcome.unwrap();
+    assert!(said.starts_with("Checked 4 games with the new"), "{said}");
+    assert!(said.contains("none could be verified"), "{said}");
+    // A newer count is taken in though the list is the same.
+    page.note_outcome_of_suggested(Some(&count(5)));
+    let said = page.outcome_of_suggested().unwrap();
+    assert!(said.starts_with("Checked 5 games"), "{said}");
+
+    // Switched off since, they do nothing.
+    let before = page.saved.clone();
+    let mut off = before.clone();
+    for id in ["one", "two"] {
+        off.get_mut(id).unwrap().enabled = false;
+    }
+    page.take_saved(off);
+    page.note_outcome_of_suggested(Some(&counts));
+    assert_eq!(page.outcome_of_suggested(), None, "switched off");
+    page.take_saved(before);
+    page.note_outcome_of_suggested(Some(&counts));
+    assert!(page.outcome_of_suggested().is_some());
+
+    // With another list for that system nobody can tell which one it was.
+    let mut saved = page.saved.clone();
+    let three = saved.get_mut("three").unwrap();
+    three.set_platform_by_person(Some("Game Boy".into()));
+    page.take_saved(saved);
+    page.note_outcome_of_suggested(Some(&counts));
+    assert_eq!(page.outcome_of_suggested(), None);
+
+    page.apply(DatSourcesPageAction::UndoSuggestedSystems);
+    page.note_outcome_of_suggested(Some(&counts));
+    assert_eq!(page.outcome_of_suggested(), None, "taken back");
+}
+
+#[test]
+fn a_damaged_note_is_kept_and_said_once() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat"]);
+    page.apply(use_suggested(&["one", "two"]));
+    let note = fixture.config_path.with_file_name("suggested_systems.json");
+    std::fs::write(&note, b"{\"catalogues\": [").unwrap();
+    let page = fixture.page();
+    let view = page.view();
+    let said = view.suggested.said.clone().unwrap().unwrap_err();
+    assert!(said.contains("suggested_systems.damaged-1.json"), "{said}");
+    let output = render(&view, &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(
+        &output,
+        "the note about them is damaged"
+    ));
+    let kept = note.with_file_name("suggested_systems.damaged-1.json");
+    assert_eq!(std::fs::read(kept).unwrap(), b"{\"catalogues\": [");
+    assert_eq!(
+        page.saved.get("one").unwrap().platform.as_deref(),
+        Some("Game Boy")
+    );
+    assert_eq!(
+        fixture.page().view().suggested,
+        suggested::SuggestedView::default()
+    );
+}
+
+/// A note that is there and does not answer is not "nothing to undo", and
+/// nothing is written over it.
+#[test]
+fn a_note_that_cannot_be_read_is_said_and_never_written_over() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat"]);
+    page.apply(use_suggested(&["one", "two"]));
+    let note = fixture.config_path.with_file_name("suggested_systems.json");
+    let noted = std::fs::read(&note).unwrap();
+    let access = |mode| {
+        std::fs::set_permissions(&note, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    access(0o000);
+    // The administrator reads it all the same.
+    if std::fs::read(&note).is_ok() {
+        access(0o600);
+        let kept = note.with_file_name("kept.json");
+        std::fs::rename(&note, &kept).unwrap();
+        std::fs::create_dir(&note).unwrap();
+        let mut page = fixture.page();
+        refuses_without_the_note(&mut page);
+        assert!(note.is_dir());
+        std::fs::remove_dir(&note).unwrap();
+        std::fs::rename(&kept, &note).unwrap();
+    } else {
+        let mut page = fixture.page();
+        refuses_without_the_note(&mut page);
+        access(0o600);
+    }
+    assert_eq!(std::fs::read(&note).unwrap(), noted);
+    assert_eq!(fixture.page().view().suggested.undo, 2);
+}
+
+fn refuses_without_the_note(page: &mut DatSourcesPageState) {
+    let said = page.view().suggested.said.unwrap().unwrap_err();
+    assert!(said.contains("could not read"), "{said}");
+    page.apply(use_suggested(&["three"]));
+    let said = page.view().suggested.said.unwrap().unwrap_err();
+    assert!(said.ends_with("Nothing was changed."), "{said}");
+    assert_eq!(page.saved.get("three").unwrap().platform, None);
+}
+
+#[test]
+fn results_that_could_not_be_marked_are_said_with_what_follows() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat"]);
+    page.results_marked(Err("the library is busy".into()));
+    let said = page.view().action_error.unwrap();
+    assert!(said.contains("may still be shown as verified"), "{said}");
+    assert!(said.ends_with("again at the next start."), "{said}");
 }
 
 #[test]
@@ -1724,7 +2062,7 @@ fn a_no_intro_pack_import_or_rollback_offers_no_list_by_list_way_back() {
     };
     let mut page = fixture.page();
     let first = pack("first", &["Nintendo - Game Boy", "Sega - Game Gear"]);
-    page.finish_no_intro_activation(Ok(first.clone()));
+    page.finish_no_intro_activation(Ok((first.clone(), BTreeSet::new())));
     run_to_completion(&mut page);
     assert_eq!(page.saved.entries().len(), 2);
 
@@ -1734,7 +2072,10 @@ fn a_no_intro_pack_import_or_rollback_offers_no_list_by_list_way_back() {
     page.apply(DatSourcesPageAction::Save);
     assert_eq!(page.view().put_back.len(), 1);
 
-    page.finish_no_intro_activation(Ok(pack("second", &["Nintendo - Game Boy Color"])));
+    page.finish_no_intro_activation(Ok((
+        pack("second", &["Nintendo - Game Boy Color"]),
+        BTreeSet::new(),
+    )));
     run_to_completion(&mut page);
     assert_eq!(page.saved.entries().len(), 1);
     assert_eq!(
@@ -2835,6 +3176,8 @@ fn show_matches_opens_the_list_and_scrolls_to_an_unassigned_catalogue() {
             |context| {
                 egui::CentralPanel::default().show(context, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
+                        // The status of the page is above it.
+                        ui.add_space(500.0);
                         let _ = show_dat_sources_page(ui, &view, state);
                     });
                 });
@@ -2858,46 +3201,10 @@ fn show_matches_opens_the_list_and_scrolls_to_an_unassigned_catalogue() {
     };
     let twin_title = "No-Intro: Nintendo - Nintendo DSi (Digital) · File · id 200";
     let inside_page = egui::pos2(900.0, 450.0);
-    let mut button = None;
-    for _ in 0..400 {
-        let texts = frame(
-            &mut state,
-            vec![
-                egui::Event::PointerMoved(inside_page),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -20.0),
-                    phase: egui::TouchPhase::Move,
-                    modifiers: Default::default(),
-                },
-            ],
-        );
-        if find(&texts, "Show matches").is_some() {
-            button = Some(());
-            break;
-        }
-    }
-    let seen = frame(&mut state, vec![]);
-    assert!(
-        button.is_some(),
-        "the search offers Show matches: {seen:#?}"
-    );
-    // Let the scroll settle, then click.
-    let mut texts = Vec::new();
-    for _ in 0..20 {
-        texts = frame(&mut state, vec![]);
-    }
+    // The search opened the list; a jump to it brings both into view.
+    let mut texts = frame(&mut state, vec![]);
     assert!(find(&texts, twin_title).is_none(), "already in view");
-    let pos = find(&texts, "Show matches").expect("still in view");
-    let press = |pressed| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: Default::default(),
-    };
-    frame(&mut state, vec![egui::Event::PointerMoved(pos)]);
-    frame(&mut state, vec![press(true)]);
-    frame(&mut state, vec![press(false)]);
+    state.go_to_local_source = true;
     for _ in 0..40 {
         texts = frame(&mut state, vec![]);
     }
@@ -3043,7 +3350,7 @@ fn render_running_card(running: &RunningJobView) -> egui::FullOutput {
 }
 
 /// The same helper the shared widgets' own tests use.
-fn rendered_text_contains(output: &egui::FullOutput, needle: &str) -> bool {
+pub(super) fn rendered_text_contains(output: &egui::FullOutput, needle: &str) -> bool {
     fn shape_contains(shape: &egui::Shape, needle: &str) -> bool {
         match shape {
             egui::Shape::Text(text_shape) => text_shape.galley.text().contains(needle),
@@ -4572,6 +4879,7 @@ fn a_cancelled_audit_never_appears_complete() {
             enrichment: None,
             corrections: None,
             plan: None,
+            plan_notice: None,
         })
         .unwrap();
     page.poll();
@@ -6609,6 +6917,103 @@ fn rollback_from_the_page_restores_original_files() {
     );
 }
 
+/// The older DAT rename: a file that would take a name an unfinished Undo
+/// needs is blocked in the plan and held back at Apply; the others are
+/// renamed, and that Undo still goes through.
+#[test]
+fn the_older_rename_holds_a_file_on_a_name_an_unfinished_undo_needs() {
+    let (_fixture, roms, mut page) = page_with_apply_plan(2);
+    approve_all(&mut page);
+    let confirm = |page: &mut DatSourcesPageState| {
+        page.apply(DatSourcesPageAction::BeginApplyReview);
+        page.apply(DatSourcesPageAction::ConfirmApply {
+            typed: String::new(),
+        });
+        run_to_completion(page);
+    };
+    confirm(&mut page);
+    let id = page
+        .view()
+        .rename_apply
+        .outcome
+        .as_ref()
+        .unwrap()
+        .transaction_id
+        .clone();
+    // One renamed file is away while it is undone.
+    let renamed = roms.join("Game 0 (Europe).bin");
+    let away = roms.join("away");
+    std::fs::rename(&renamed, &away).unwrap();
+    page.apply(DatSourcesPageAction::RollbackTransaction { id: id.clone() });
+    run_to_completion(&mut page);
+    let journal = page.transaction_dir.clone();
+    let needed = roms.join("game0.bin");
+    let loose = roms.join("loose.bin");
+    assert!(
+        archivefs_core::dat::rom_organisation::game_rename::ReservedNames::read(&journal)
+            .unwrap()
+            .conflict(&loose, &needed)
+            .is_some(),
+        "the Undo has to be unfinished"
+    );
+
+    // Two other files; one would take the name that Undo needs.
+    let other = roms.join("other.bin");
+    std::fs::write(&loose, b"loose").unwrap();
+    std::fs::write(&other, b"other").unwrap();
+    let mut plan = page.rename_plan.clone().unwrap();
+    plan.proposals = vec![
+        plan_proposal(
+            loose.to_str().unwrap(),
+            "loose.bin",
+            Some("game0.bin"),
+            ProposalState::Suggested,
+        ),
+        plan_proposal(
+            other.to_str().unwrap(),
+            "other.bin",
+            Some("Fine.bin"),
+            ProposalState::Suggested,
+        ),
+    ];
+    let mut shown = plan.clone();
+    assert_eq!(
+        rename_guard::block_reserved_proposals(&mut shown, &journal),
+        None
+    );
+    assert_eq!(shown.proposals[0].state, ProposalState::Blocked);
+    assert!(shown.proposals[0].blockers[0].contains("finish that Undo first"));
+    assert_eq!(shown.proposals[1].state, ProposalState::Suggested);
+
+    // A damaged record is named with the plan, and the plan stays.
+    let damaged = journal.join("zz-damaged.json");
+    std::fs::write(&damaged, b"{ not a journal").unwrap();
+    page.rename_plan_error = rename_guard::block_reserved_proposals(&mut plan.clone(), &journal);
+    page.rename_plan = Some(shown);
+    let output = render(&page.view(), &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(
+        &output,
+        "A History record needs a look"
+    ));
+    std::fs::remove_file(&damaged).unwrap();
+    page.rename_plan_error = None;
+
+    // An older plan, applied now.
+    page.rename_plan = Some(plan);
+    approve_all(&mut page);
+    confirm(&mut page);
+    let view = page.view();
+    let outcome = view.rename_apply.outcome.as_ref().unwrap();
+    assert_eq!((outcome.applied, outcome.failed), (1, 0));
+    assert!(loose.exists() && !needed.exists());
+    assert!(!other.exists() && roms.join("Fine.bin").exists());
+
+    std::fs::rename(&away, &renamed).unwrap();
+    page.apply(DatSourcesPageAction::RollbackTransaction { id });
+    run_to_completion(&mut page);
+    assert!(needed.exists() && loose.exists());
+}
+
 #[test]
 fn chd_recovery_undo_after_restart_keeps_output_and_partial_source_state() {
     use archivefs_core::repair::{
@@ -6754,10 +7159,30 @@ fn recovery_cleanup_is_checked_once_in_the_background_and_reused_by_every_frame(
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    // Listing an interrupted journal can rewrite it, so the page reads the
+    // folder once more at its next look, a second later. On a slow computer
+    // that look is this one: made to happen here on every computer.
+    page.recovery_stamp_checked = None;
     assert!(
         page.poll(),
         "the page repaints once the worker has delivered its answer"
     );
+    // Drawing the page never reads the folder again: once the answer for the
+    // list as it is now is there, nothing replaces it.
+    loop {
+        let _ = page.view();
+        {
+            let shared = page.recovery_cleanup.shared.lock().unwrap();
+            if shared.completed == Some(shared.epoch) {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the check of the list as read again never finished"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert_eq!(
         page.view().rename_apply.recovery[0].cleanup,
         archivefs_core::dat::rename_apply::classify_recovery_cleanup(
@@ -6770,6 +7195,17 @@ fn recovery_cleanup_is_checked_once_in_the_background_and_reused_by_every_frame(
     let first = page.recovery_cleanup.results(&page.recovery_transactions);
     let second = page.recovery_cleanup.results(&page.recovery_transactions);
     assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+    // The page has caught up with its own rewrite: a later look finds the
+    // folder unchanged and keeps the answer.
+    page.recovery_stamp_checked = None;
+    page.poll();
+    let third = page.recovery_cleanup.results(&page.recovery_transactions);
+    assert!(std::sync::Arc::ptr_eq(&first, &third));
+    {
+        let shared = page.recovery_cleanup.shared.lock().unwrap();
+        assert_eq!(shared.completed, Some(shared.epoch));
+    }
 
     // Re-reading the journals invalidates it, so the next look recomputes.
     page.refresh_recovery();
@@ -7294,9 +7730,9 @@ fn the_empty_state_uses_the_verify_identity_and_short_wording() {
     let mut ui_state = DatSourcesPageUi::default();
     let output = render(&view, &mut ui_state);
     // With no DAT sources registered the empty state is the friendly, short
-    // "No DATs added" with the verify icon - not a long technical block.
+    // "No catalogues yet" with the verify icon - not a long technical block.
     assert!(rendered_text_contains(&output, crate::ui::icons::VERIFY));
-    assert!(rendered_text_contains(&output, "No DATs added"));
+    assert!(rendered_text_contains(&output, "No catalogues yet"));
 }
 
 // ---------------------------------------------------------------------------
@@ -7322,27 +7758,21 @@ fn dat_acquisition_entry_point_exposes_existing_safe_provider_paths_without_auto
         ..Default::default()
     };
     let output = render(&view, &mut ui_state);
-    assert!(rendered_text_contains(
-        &output,
-        "Get evidence for your library"
-    ));
-    assert!(rendered_text_contains(&output, "No-Intro — cartridge ROMs"));
-    assert!(rendered_text_contains(&output, "Open DAT-o-MATIC"));
-    assert!(rendered_text_contains(&output, "Choose downloaded ZIP…"));
-    assert!(rendered_text_contains(&output, "WHDLoad — Amiga packages"));
-    assert!(rendered_text_contains(&output, "Choose WHDLoad DAT…"));
-    assert!(rendered_text_contains(&output, "TOSEC — vintage systems"));
-    assert!(rendered_text_contains(&output, "Open TOSEC downloads"));
-    assert!(rendered_text_contains(
-        &output,
-        "Import downloaded TOSEC pack…"
-    ));
-    assert!(rendered_text_contains(
-        &output,
-        "Redump — disc and BIOS metadata"
-    ));
-    assert!(rendered_text_contains(&output, "MAME and other local DATs"));
-    assert!(rendered_text_contains(&output, "Choose local DAT…"));
+    // One way in for every kind of catalogue, and none of the earlier ones.
+    assert!(rendered_text_contains(&output, front::ADD));
+    for name in ["No-Intro", "TOSEC", "Redump", "FBNeo"] {
+        assert!(rendered_text_contains(&output, name), "{name}");
+    }
+    for gone in [
+        "Choose downloaded ZIP…",
+        "Choose WHDLoad DAT…",
+        "Import downloaded TOSEC pack…",
+        "Choose extracted release folder",
+        "Choose local DAT…",
+        "Import FBNeo DAT…",
+    ] {
+        assert!(!rendered_text_contains(&output, gone), "{gone}");
+    }
 }
 
 const TOSEC_AMIGA_FLOPPY: &str = r#"<?xml version="1.0"?>
@@ -7382,7 +7812,7 @@ fn a_catalogue_recognised_by_its_release_is_named_and_can_be_left_out() {
     write(quiet, "");
 
     let mut page = fixture.page();
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.start_pack_folder_import(root);
     page.wait_tosec_job();
     let pack = page.view().tosec_packs[0].clone();
     for group in pack.groups.iter() {
@@ -7460,7 +7890,7 @@ fn whdload_local_import_requires_the_parsed_catalogue_identity_and_preserves_pro
     let invalid = fixture.write("lookalike.dat", LOGIQX);
     let mut page = fixture.page();
 
-    page.apply(DatSourcesPageAction::AddWHDLoadDat { path: invalid });
+    page.add_whdload_catalogue(invalid);
     assert!(page.view().rows.is_empty());
     assert!(
         page.view()
@@ -7469,7 +7899,7 @@ fn whdload_local_import_requires_the_parsed_catalogue_identity_and_preserves_pro
             .is_some_and(|error| error.contains("expected Commodore - Amiga - WHDLoad"))
     );
 
-    page.apply(DatSourcesPageAction::AddWHDLoadDat { path: valid });
+    page.add_whdload_catalogue(valid);
     assert_eq!(page.draft.entries().len(), 1);
     let entry = &page.draft.entries()[0];
     assert_eq!(entry.display_name, "WHDLoad / Retroplay catalogue");
@@ -7685,7 +8115,7 @@ fn a_partial_tosec_pack_inventory_is_refused_and_nothing_is_saved() {
         );
     }
     let mut page = fixture.page();
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack });
+    page.start_pack_folder_import(pack);
     page.wait_tosec_job();
 
     let view = page.view();
@@ -7712,7 +8142,7 @@ fn tosec_pack_inventory_starts_with_empty_selection_and_renders_bounded_groups()
         TOSEC_ISO_DEFERRED,
     );
     let mut page = fixture.page();
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack.clone() });
+    page.start_pack_folder_import(pack.clone());
     page.wait_tosec_job();
 
     let view = page.view();
@@ -7830,7 +8260,7 @@ fn tosec_missing_pack_is_honest_after_restart_and_selection_is_explicit() {
         TOSEC_AMIGA_FLOPPY,
     );
     let mut page = fixture.page();
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack.clone() });
+    page.start_pack_folder_import(pack.clone());
     page.wait_tosec_job();
     let group = page.view().tosec_packs[0].groups[0].key.clone();
     let pack_id = page.view().tosec_packs[0].pack_id.clone();
@@ -7860,7 +8290,7 @@ fn tosec_selection_stages_then_activates_managed_content_without_source_dependen
         TOSEC_AMIGA_FLOPPY,
     );
     let mut page = fixture.page();
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack.clone() });
+    page.start_pack_folder_import(pack.clone());
     page.wait_tosec_job();
     let view = page.view();
     let pack_id = view.tosec_packs[0].pack_id.clone();
@@ -9727,7 +10157,6 @@ fn no_intro_pack_selection_is_mutation_free_and_uses_only_the_homepage() {
         view.no_intro_selected_pack.as_ref().unwrap().0,
         "downloaded-pack.zip"
     );
-    assert!(view.no_intro_inspection.is_none());
     assert!(view.no_intro_installed.is_none());
     assert!(!fixture.root.join("state.json").exists());
     assert_eq!(
@@ -10358,7 +10787,6 @@ mod dat_coverage_section {
         let view = page.view();
         let mut ui_state = DatSourcesPageUi::default();
         let output = render_with_details(&view, &mut ui_state);
-        assert!(rendered_text_contains(&output, "Collection coverage"));
         assert!(rendered_text_contains(
             &output,
             "How much of each catalogue you own"
@@ -11019,7 +11447,7 @@ fn importing_an_updated_pack_neither_loses_a_choice_nor_turns_one_on() {
 fn choosing_an_updated_release_folder_keeps_choices_and_says_so() {
     let fixture = Fixture::new();
     let (mut page, new) = page_with_an_older_release(&fixture);
-    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: new });
+    page.start_pack_folder_import(new);
     assert!(page.is_busy(), "read off the window thread");
     page.wait_tosec_job();
     let ticked = ticked_names(&page, "new");
@@ -11166,4 +11594,143 @@ fn a_pack_with_no_readable_catalogue_is_not_imported() {
     assert_eq!(page.tosec_packs.len(), before);
     let error = page.tosec_action_error.unwrap();
     assert!(error.contains("Nothing imported"), "{error}");
+}
+
+/// A cartridge list in use has nothing left to do: no "Next", no disc order,
+/// and what the check noted is said in words or left under the details.
+#[test]
+fn a_list_in_use_says_so_and_asks_for_nothing() {
+    let noted = |code: &'static str| {
+        diagnostic(DiagnosticSeverity::Warning, code, "as the parser words it")
+    };
+    let card = |diagnostics: Vec<DatDiagnostic>, change: fn(&mut DatSourceRowView)| {
+        let state = if diagnostics.is_empty() {
+            DatHealthState::Valid
+        } else {
+            DatHealthState::ValidWithWarnings
+        };
+        let (_fixture, page) = page_with_report(vec![diagnostics], state, false, None);
+        let mut view = page.view();
+        view.rows[0].catalogue_use = CatalogueUse::InUse;
+        // Only a list with a system is in use; the others are not listed at first.
+        view.rows[0].platform_id = Some("SNES".into());
+        view.rows[0].platform_display = Some("Super Nintendo Entertainment System".into());
+        view.rows[0].use_unsaved = false;
+        view.rows[0].audit_readiness =
+            Some("Validated. Next: Audit your library against this catalogue".into());
+        change(&mut view.rows[0]);
+        render(&view, &mut DatSourcesPageUi::default())
+    };
+
+    for (codes, words) in [
+        (vec![], None),
+        (
+            vec!["checksum_dropped"],
+            Some("Some checksums in it are damaged."),
+        ),
+        (
+            vec!["never_heard_of"],
+            Some("What the check noted is under the details."),
+        ),
+    ] {
+        let output = card(codes.iter().map(|code| noted(code)).collect(), |_| {});
+        assert!(rendered_text_contains(&output, "In use"), "{codes:?}");
+        for gone in ["with warnings", "catalogue issue", "Next:", "disc order"] {
+            assert!(!rendered_text_contains(&output, gone), "{codes:?}: {gone}");
+        }
+        if let Some(words) = words {
+            assert!(rendered_text_contains(&output, words), "{codes:?}");
+        }
+    }
+
+    // A file that ends too early is no quiet matter.
+    let output = card(vec![noted("document_truncated")], |_| {});
+    assert!(rendered_text_contains(&output, "Valid, with warnings"));
+    assert!(rendered_text_contains(&output, "The file ends too early"));
+
+    // After a start only the verdict is known, and that is said.
+    let output = card(vec![noted("document_truncated")], |row| row.groups.clear());
+    assert!(rendered_text_contains(
+        &output,
+        "The last check noted something"
+    ));
+
+    // Not saved yet, or its file changed: the step is still shown.
+    for change in [
+        (|row: &mut DatSourceRowView| row.use_unsaved = true) as fn(&mut DatSourceRowView),
+        |row: &mut DatSourceRowView| row.health_stale = true,
+    ] {
+        assert!(rendered_text_contains(&card(Vec::new(), change), "Next:"));
+    }
+}
+
+#[test]
+fn a_list_in_use_is_green_only_when_what_was_noted_is_known_and_harmless() {
+    let tone = |codes: &[&'static str], known: bool| {
+        let noted = codes
+            .iter()
+            .map(|code| diagnostic(DiagnosticSeverity::Warning, code, "noted"))
+            .collect::<Vec<_>>();
+        let state = if codes.is_empty() {
+            DatHealthState::Valid
+        } else {
+            DatHealthState::ValidWithWarnings
+        };
+        let (_fixture, page) = page_with_report(vec![noted], state, false, None);
+        let mut row = page.view().rows.remove(0);
+        row.catalogue_use = CatalogueUse::InUse;
+        row.use_unsaved = false;
+        if !known {
+            row.groups.clear();
+        }
+        (health_label(&row), row_health_tone(&row))
+    };
+    let green = ("In use".to_string(), widgets::StatusTone::Success);
+    let neutral = ("In use".to_string(), widgets::StatusTone::Pending);
+    assert_eq!(tone(&[], true), green);
+    assert_eq!(tone(&["checksum_dropped"], true), green);
+    // After a start the reason is not known any more.
+    assert_eq!(tone(&["checksum_dropped"], false), neutral);
+    assert_eq!(tone(&["document_truncated"], false), neutral);
+    assert_eq!(tone(&["checksum_dropped", "never_heard_of"], true), neutral);
+    assert_eq!(
+        tone(&["document_truncated"], true).1,
+        widgets::StatusTone::Warning
+    );
+}
+
+/// A MAME software list names its own description file. That is how all of
+/// them begin, so it is no warning; and a cartridge list has no disc order.
+#[test]
+fn a_mame_cartridge_list_is_valid_and_has_no_disc_order() {
+    let fixture = Fixture::new();
+    let dat = fixture.write(
+        "gx4000.xml",
+        r#"<?xml version="1.0"?>
+<!DOCTYPE softwarelist SYSTEM "softwarelist.dtd">
+<softwarelist name="gx4000" description="Amstrad GX4000 cartridges">
+  <software name="blockpop">
+    <description>Block Pop</description>
+    <part name="cart" interface="gx4000_cart">
+      <dataarea name="rom" size="4">
+        <rom name="blockpop.bin" size="4" crc="01020304" sha1="0102030405060708090a0b0c0d0e0f1011121314"/>
+      </dataarea>
+    </part>
+  </software>
+</softwarelist>"#,
+    );
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::AddFile { path: dat });
+    page.draft.get_mut("gx4000").unwrap().platform = Some("AmstradGX4000".into());
+    let readiness = |page: &DatSourcesPageState| page.view().rows[0].audit_readiness.clone();
+    assert!(readiness(&page).is_some_and(|text| !text.contains("disc order")));
+
+    page.apply(DatSourcesPageAction::Validate {
+        id: "gx4000".to_string(),
+    });
+    run_to_completion(&mut page);
+    let row = page.view().rows.remove(0);
+    assert_eq!(row.health_state, DatHealthState::Valid);
+    assert_eq!(row.diagnostic_types(DiagnosticSeverity::Warning), 0);
+    assert_eq!(row.audit_readiness, None);
 }

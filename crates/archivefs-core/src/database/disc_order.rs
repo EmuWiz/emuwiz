@@ -125,7 +125,7 @@ impl Database {
                     && content_evidence(&summary.verification_state)
                 {
                     ambiguous |= summary.is_ambiguous();
-                    named.extend(summary.canonical.canonical_dat_name.clone());
+                    named.extend(summary.title_name().map(str::to_string));
                 }
                 let strong = matches!(&summary.verification_state,
                     DatVerificationState::VerifiedSingleMatch { algorithm }
@@ -138,7 +138,7 @@ impl Database {
                     && persisted.person_choice.is_none()
                     && summary.provenance_freshness == DatProvenanceFreshness::Current
                     && persisted.archive_member.is_none()
-                    && let Some(name) = summary.canonical.canonical_dat_name.clone()
+                    && let Some(name) = summary.title_name().map(str::to_string)
                     && let Some(revision) = summary.source.source_revision.clone()
                 {
                     claims.push((summary, name, revision));

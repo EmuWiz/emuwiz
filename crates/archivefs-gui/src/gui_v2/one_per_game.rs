@@ -1256,7 +1256,10 @@ impl App {
         let index = self.one_per_game.index()?.clone();
         if let Some((group, member)) = self.one_per_game.group_member_row(game) {
             let member = &group.members[member];
-            let text = format!("Also on {}", member.platform);
+            let text = format!(
+                "Also on {}",
+                archivefs_core::platform::display_name_for(&member.platform)
+            );
             ui.add(
                 egui::Label::new(
                     RichText::new(text)

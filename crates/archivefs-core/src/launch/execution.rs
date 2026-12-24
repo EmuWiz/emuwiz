@@ -1435,6 +1435,8 @@ pub struct LaunchedRetroArchProcess {
     /// A linked disc's launch layout (links to its real tracks); retired when
     /// the process has exited.
     linked_media: Option<super::linked_media::StagedLinkedMedia>,
+    /// While the game may use its kept disk, nothing moves it.
+    kept_disk_turn: Option<super::kept_disk_turns::Turn>,
 }
 
 impl Drop for LaunchedRetroArchProcess {
@@ -1474,6 +1476,7 @@ impl LaunchedRetroArchProcess {
     pub fn poll(&mut self) -> Option<&LaunchExitReport> {
         if self.watched.poll().is_some() {
             self.staged_cartridge = None;
+            self.kept_disk_turn = None;
             if let Some(layout) = self.linked_media.take() {
                 // Removes only the links EmuWiz made; anything else in the
                 // folder (a save the core wrote there) stays.
@@ -1749,6 +1752,19 @@ fn spawn_retroarch_inner(
             "The Amiga hard-disk game could not be prepared: {detail}"
         )))
     })?;
+    // Taken before the game is pointed at its kept disk and held until it has
+    // ended: a Reset that has begun is not started into, and none begins.
+    let kept_disk_turn = if super::game_working_copy::applies(
+        &command.selection.platform_id,
+        &command.selection.content_path,
+    ) {
+        let taken = super::game_working_copy::root()
+            .and_then(|root| super::kept_disk_turns::Turn::start(&root))
+            .map_err(|reason| LaunchSpawnError::Spawn(std::io::Error::other(reason)))?;
+        Some(taken)
+    } else {
+        None
+    };
     super::game_working_copy::redirect_for_launch(
         &command.selection.platform_id,
         &command.selection.content_path,
@@ -1817,6 +1833,7 @@ fn spawn_retroarch_inner(
     Ok(LaunchedRetroArchProcess {
         staged_cartridge: None,
         linked_media: None,
+        kept_disk_turn,
         pid: watched.pid,
         command_facts: facts,
         cheat_tracking,

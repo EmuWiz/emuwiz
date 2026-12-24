@@ -1,15 +1,24 @@
-//! Identify Games: one card per system, with its artwork, how many games it
-//! holds, how many are identified, how many need a decision, and the actions
-//! (Identify, Review). Reads the same identity tally every other page uses;
-//! nothing new is decided here and no game file is touched.
+//! Identify Games: what is left for the person, then one card per system with
+//! its artwork, how many of its games are identified and the button to identify
+//! the rest. Every number comes from the one count of the collection
+//! ([`lists`]); nothing new is decided here and no game file is touched.
 
-use crate::dat_sources_page::simple::ArcadeSetupState;
+use std::collections::BTreeMap;
+
+use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts, WaitingFor};
+use archivefs_core::dat::open_decisions::decisions_sentence;
 use eframe::egui;
 
 use super::App;
 use super::identity_review_page::{CheckSummary, summarize_platform};
-use super::routes::{Route, ToolPage};
+use super::library::UNKNOWN_PLATFORM;
+use super::routes::{Route, Section, ToolPage};
+use crate::dat_sources_page::simple::ArcadeSetupState;
 use crate::ui::page_kit::{self, Chip};
+
+mod lists;
+pub(super) use lists::{Listed, TitleToSave, TitlesSaved, save_titles_at};
+use lists::{library_name, row_label};
 
 /// What this page is for, under its heading.
 pub(super) const PURPOSE: &str = "Check your games against trusted catalogues, system by system.";
@@ -17,84 +26,273 @@ pub(super) const PURPOSE: &str = "Check your games against trusted catalogues, s
 /// The one big action on a system's card.
 pub(super) const IDENTIFY: &str = "Identify these games";
 
-/// The per-system tally, kept until the library is read again.
+/// Which library and which count something was worked out from.
+type Made = (usize, u64);
+
+/// The rows of one system's page.
+type Rows = std::sync::Arc<Vec<(i64, &'static str)>>;
+
+/// Games checked but not confirmed, with the reason.
+pub(super) type NotConfirmedRows = std::sync::Arc<Vec<(i64, String)>>;
+
 #[derive(Default)]
 pub(super) struct State {
-    cards: Option<(usize, Vec<Card>)>,
+    /// The list one of the numbers opened, in place of the cards.
+    pub(super) listed: Option<Listed>,
+    /// Titles being saved or taken back.
+    pub(super) titles_job: Option<u64>,
+    /// The last titles saved, and the count they were still open in.
+    pub(super) titles_saved: Option<(u64, TitlesSaved)>,
+    cards: Option<(Made, Vec<Card>)>,
+    rows: Option<(Made, String, Rows)>,
+    not_confirmed: Option<(Made, NotConfirmedRows)>,
+}
+
+/// One system's games whose file is present, each in one part.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Tally {
+    pub games: usize,
+    pub identified: usize,
+    /// A person says which title it is.
+    pub choose: usize,
+    pub not_confirmed: usize,
+    pub not_listed: usize,
+    pub not_checked: usize,
+    /// No catalogue that could check them is installed.
+    pub no_catalogue: usize,
+    pub no_system: usize,
+    /// From the count of the collection. Before that is made, only what the
+    /// saved library says is known, so nothing is called final.
+    pub counted: bool,
+}
+
+impl Tally {
+    /// `special_lists_only`: nothing but special lists were asked about these
+    /// games, so what is not in them still waits for a normal one, as on the
+    /// catalogue page.
+    fn add(&mut self, part: &Buckets, special_lists_only: bool) {
+        let waiting = |why| part.waiting.get(&why).copied().unwrap_or(0);
+        self.games += part.current_games - part.file_moved;
+        self.identified += part.verified + part.arcade_sets_checked;
+        self.choose += part.needs_choice;
+        if special_lists_only {
+            self.no_catalogue += part.checked_unsettled + part.checked_no_match;
+        } else {
+            self.not_confirmed += part.checked_unsettled;
+            self.not_listed += part.checked_no_match;
+        }
+        self.not_checked += part.ready_to_check
+            + part.tried_again_later
+            + part.needs_checking_again
+            + part.unplaced
+            + waiting(WaitingFor::FileAccess)
+            + waiting(WaitingFor::NetworkStorage);
+        self.no_catalogue += waiting(WaitingFor::Catalogue);
+        self.no_system += waiting(WaitingFor::SystemKnown);
+        self.counted = true;
+    }
+
+    fn before_the_count(games: usize, summary: &CheckSummary) -> Self {
+        Self {
+            games,
+            identified: summary.verified + summary.matched,
+            ..Default::default()
+        }
+    }
+}
+
+/// The systems of a count under the names the Library uses, without the games
+/// that have no system (they are a list of folders, not a system).
+fn tallies(counts: &CollectionCounts) -> BTreeMap<String, Tally> {
+    let mut systems: BTreeMap<String, Tally> = BTreeMap::new();
+    for (system, part) in &counts.by_system {
+        let special = counts.special_lists_only(system);
+        let tally = systems.entry(library_name(system)).or_default();
+        tally.add(part, special);
+    }
+    systems.remove(UNKNOWN_PLATFORM);
+    systems.retain(|_, tally| tally.games > 0);
+    systems
 }
 
 #[derive(Clone)]
 struct Card {
     platform: String,
-    games: usize,
-    summary: CheckSummary,
+    tally: Tally,
+    /// Games an emulator installed itself. With the tally's games they are the
+    /// Library's number.
+    installed: usize,
 }
 
 impl Card {
-    /// Games that need a person: a choice to make, or no match found.
-    fn to_review(&self) -> usize {
-        self.summary.need_choice + self.summary.no_match
+    /// Every game of the system, the installed ones by name.
+    fn games_words(&self) -> String {
+        let games = lists::games(self.tally.games);
+        match self.installed {
+            0 => games,
+            1 => format!("{games} and 1 installed game"),
+            n => format!(
+                "{games} and {} installed games",
+                super::job_card::count(n as u64)
+            ),
+        }
     }
 }
 
 /// The plain-words result for one system, in a sentence a player can read
 /// without knowing what a catalogue is.
-pub(super) fn plain_result(identified: usize, to_review: usize, not_checked: usize) -> String {
-    let games = |n: usize| format!("{n} game{}", if n == 1 { "" } else { "s" });
-    match (identified, to_review, not_checked) {
-        (0, 0, 0) => "No games here yet.".into(),
-        (_, 0, 0) => format!("All {} identified.", games(identified)),
-        (0, 0, n) => format!(
+pub(super) fn plain_result(tally: &Tally) -> String {
+    let games = lists::games;
+    if tally.games == 0 {
+        return "No games here yet.".into();
+    }
+    if !tally.counted {
+        return format!("Checking\u{2026} {} here.", games(tally.games));
+    }
+    if tally.identified == tally.games {
+        return format!("All {} identified.", games(tally.games));
+    }
+    if tally.not_checked == tally.games {
+        return format!(
             "Not identified yet: {} waiting. Press Identify these games.",
-            games(n)
-        ),
-        (i, r, n) => {
-            let mut parts = vec![format!("{} identified", games(i))];
-            if r > 0 {
-                parts.push(format!("{} need your decision", games(r)));
-            }
-            if n > 0 {
-                parts.push(format!("{} not checked yet", games(n)));
-            }
-            format!("{}.", parts.join(", "))
+            games(tally.games)
+        );
+    }
+    let mut parts = vec![format!("{} identified", games(tally.identified))];
+    for (n, words) in [
+        (tally.choose, "need you to say which title is yours"),
+        (tally.not_checked, "not checked yet"),
+        (tally.no_catalogue, "waiting for a catalogue"),
+        (tally.not_listed, "in none of your catalogues"),
+        (tally.not_confirmed, "checked but not confirmed"),
+    ] {
+        if n > 0 {
+            parts.push(format!("{} {words}", super::job_card::count(n as u64)));
         }
     }
+    format!("{}.", parts.join(", "))
 }
 
 /// What a card's buttons asked for.
 enum Pressed {
     Identify(String),
-    Review(String),
     SetUpArcade(String),
 }
 
 impl App {
+    /// Opens a page from the sidebar. Its own entry, clicked while Identify
+    /// Games shows one system or one list, goes back to the top of that page.
+    /// Coming from another page keeps what was open there.
+    pub(super) fn go_from_sidebar(&mut self, route: Route, context: &egui::Context) {
+        if route == Route::Section(Section::Check) && self.router.current == route {
+            self.check_platform = None;
+            self.verification = None;
+            self.identify_games.listed = None;
+            super::page_memory::go_to_top(context);
+        }
+        self.go(route);
+    }
+
+    fn identify_made(&self) -> Made {
+        (
+            std::sync::Arc::as_ptr(&self.library) as usize,
+            self.auto_identify.counts_made,
+        )
+    }
+
     fn identify_cards(&mut self) -> Vec<Card> {
-        let key = std::sync::Arc::as_ptr(&self.library) as usize;
+        let made = self.identify_made();
         if let Some((cached, cards)) = &self.identify_games.cards
-            && *cached == key
+            && *cached == made
         {
             return cards.clone();
         }
-        let cards: Vec<Card> = self
-            .library
-            .platforms
-            .iter()
-            .map(|(platform, games)| Card {
-                platform: platform.clone(),
-                games: *games,
-                summary: summarize_platform(&self.library, platform),
-            })
-            .collect();
-        self.identify_games.cards = Some((key, cards.clone()));
+        // Installed games have no file to compare, so they are in no part.
+        let mut installed: BTreeMap<&str, usize> = BTreeMap::new();
+        for game in self.library.games.iter().filter(|g| g.is_installed_game()) {
+            *installed.entry(game.platform.as_str()).or_default() += 1;
+        }
+        let installed = |system: &str| installed.get(system).copied().unwrap_or(0);
+        let cards: Vec<Card> = match &self.auto_identify.counts {
+            Some(counts) => tallies(counts)
+                .into_iter()
+                .map(|(platform, tally)| Card {
+                    installed: installed(&platform),
+                    platform,
+                    tally,
+                })
+                .collect(),
+            None => self
+                .library
+                .totals()
+                .map(|(platform, games)| (platform, games.saturating_sub(installed(platform))))
+                // A game that is not here cannot be read.
+                .filter(|(_, games)| *games > 0)
+                .map(|(platform, games)| Card {
+                    installed: installed(platform),
+                    platform: platform.clone(),
+                    tally: Tally::before_the_count(
+                        games,
+                        &summarize_platform(&self.library, platform),
+                    ),
+                })
+                .collect(),
+        };
+        self.identify_games.cards = Some((made, cards.clone()));
         cards
+    }
+
+    /// One system's numbers, the same as on its card.
+    pub(super) fn system_tally(&mut self, platform: &str) -> Tally {
+        self.identify_cards()
+            .into_iter()
+            .find(|card| card.platform == platform)
+            .map(|card| card.tally)
+            .unwrap_or_default()
+    }
+
+    /// The games of one system that are not identified, those that need the
+    /// person first. Empty until the games are counted.
+    pub(super) fn system_rows(&mut self, platform: &str) -> Rows {
+        let made = self.identify_made();
+        if let Some((cached, name, rows)) = &self.identify_games.rows
+            && *cached == made
+            && name == platform
+        {
+            return rows.clone();
+        }
+        let mut rows = Vec::new();
+        if let Some(counts) = &self.auto_identify.counts {
+            let special = counts.special_lists_only(platform);
+            for game in self
+                .library
+                .games
+                .iter()
+                .filter(|game| game.platform == platform)
+            {
+                let check = counts.by_game.get(&game.archive.id);
+                if let Some((order, label)) = check.and_then(|check| row_label(check, special)) {
+                    rows.push((order, game.archive.id, label));
+                }
+            }
+            rows.sort_by_key(|(order, ..)| *order);
+        }
+        let rows: Rows =
+            std::sync::Arc::new(rows.into_iter().map(|(_, id, label)| (id, label)).collect());
+        self.identify_games.rows = Some((made, platform.to_string(), rows.clone()));
+        rows
     }
 
     /// The system cards, shown where the plain list of systems used to be.
     pub(super) fn identify_system_cards(&mut self, ui: &mut egui::Ui) {
         let cards = self.identify_cards();
         if cards.is_empty() {
-            ui.label("Add a game folder first, then come back to identify your games.");
+            ui.label(match self.library.games.is_empty() {
+                true => "Add a game folder first, then come back to identify your games.",
+                false => {
+                    "The files of all your games are missing, so there is nothing to identify."
+                }
+            });
             return;
         }
         // Arcade readiness is read from the saved DAT registry, the same way
@@ -112,6 +310,7 @@ impl App {
             workflows.app.arcade_setup_state()
         });
         let mut pressed = None;
+        let settled = self.identify_settled();
         let count = |n: usize| super::job_card::count(n as u64);
         let imagery = &mut self.imagery;
         page_kit::card_grid(ui, "identify-systems", 340.0, cards.len(), |ui, index| {
@@ -135,36 +334,26 @@ impl App {
                         .size(page_kit::H3)
                         .strong(),
                     );
-                    ui.label(format!(
-                        "{} {}",
-                        count(card.games),
-                        if card.games == 1 { "game" } else { "games" }
-                    ));
+                    ui.label(card.games_words());
                 });
             });
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                let identified = card.summary.verified + card.summary.matched;
-                if identified > 0 {
-                    page_kit::status_chip(
-                        ui,
-                        &format!("{} identified", count(identified)),
-                        Chip::Good,
-                    );
+                let tally = &card.tally;
+                if !settled {
+                    page_kit::status_chip(ui, "Checking\u{2026}", Chip::Neutral);
                 }
-                if card.to_review() > 0 {
-                    page_kit::status_chip(
-                        ui,
-                        &format!("{} to review", count(card.to_review())),
-                        Chip::Attention,
-                    );
-                }
-                if card.summary.not_checked > 0 {
-                    page_kit::status_chip(
-                        ui,
-                        &format!("{} not checked", count(card.summary.not_checked)),
-                        Chip::Neutral,
-                    );
+                // Orange only where a person is needed; the rest is a result.
+                for (n, words, tone) in [
+                    (tally.identified, "identified", Chip::Good),
+                    (tally.choose, "need you", Chip::Attention),
+                    (tally.not_checked, "not checked", Chip::Neutral),
+                    (tally.not_listed, "in no catalogue", Chip::Neutral),
+                    (tally.not_confirmed, "not confirmed", Chip::Neutral),
+                ] {
+                    if n > 0 {
+                        page_kit::status_chip(ui, &format!("{} {words}", count(n)), tone);
+                    }
                 }
                 let arcade_needs = arcade_state
                     .filter(|_| card.platform.eq_ignore_ascii_case("Arcade"))
@@ -180,40 +369,18 @@ impl App {
                     {
                         pressed = Some(Pressed::SetUpArcade(card.platform.clone()));
                     }
-                } else if card.summary.no_data > 0 {
+                } else if card.tally.no_catalogue > 0 {
                     page_kit::status_chip(ui, "Needs catalogue data", Chip::Neutral);
                 }
             });
             ui.add_space(6.0);
-            let secondary = card.to_review() > 0;
-            let actions: &[&str] = if secondary {
-                &[IDENTIFY, "Review the ones that need me"]
-            } else {
-                &[IDENTIFY]
-            };
-            ui.horizontal_wrapped(|ui| {
-                for (i, label) in actions.iter().enumerate() {
-                    let response = if i == 0 {
-                        page_kit::primary_button(ui, label)
-                    } else {
-                        page_kit::secondary_button(ui, label)
-                    };
-                    if response.clicked() {
-                        pressed = Some(if i == 0 {
-                            Pressed::Identify(card.platform.clone())
-                        } else {
-                            Pressed::Review(card.platform.clone())
-                        });
-                    }
-                }
-            });
+            if page_kit::primary_button(ui, IDENTIFY).clicked() {
+                pressed = Some(Pressed::Identify(card.platform.clone()));
+            }
         });
         match pressed {
-            // Both open the system's own page: its tally and its list of games
-            // that need a decision.
-            Some(Pressed::Identify(platform) | Pressed::Review(platform)) => {
-                self.check_platform(platform);
-            }
+            // The system's own page: its numbers and its games.
+            Some(Pressed::Identify(platform)) => self.check_platform(platform),
             Some(Pressed::SetUpArcade(platform)) => {
                 // The same guided page the readiness card opens, with the
                 // workflows started if this is the first time they are needed.
@@ -231,13 +398,28 @@ impl App {
     /// Mr Wizzy at the top of the page: what to do next, with the button.
     pub(super) fn identify_wizzy(&mut self, ui: &mut egui::Ui) {
         let cards = self.identify_cards();
-        let Some(advice) = advice(&cards) else {
+        let decisions = self.auto_identify.counts.as_ref().map(|counts| {
+            (
+                self.open_titles().len(),
+                counts.decisions.folders_to_ask().count(),
+                counts.decisions.games_to_ask(),
+            )
+        });
+        let Some(mut advice) = advice(&cards, decisions) else {
             return;
         };
-        let label = advice.platform.as_ref().map(|_| advice.button.as_str());
-        let clicked = super::wizzy_line::wizzy_line(ui, &advice.words, label);
-        if clicked && let Some(platform) = advice.platform {
-            self.check_platform(platform);
+        if decisions.is_some() && !self.identify_settled() {
+            advice
+                .words
+                .push_str(" I am checking again, so this may still change.");
+        }
+        let label = advice.opens.as_ref().map(|_| advice.button.as_str());
+        if super::wizzy_line::wizzy_line(ui, &advice.words, label) {
+            match advice.opens {
+                Some(Opens::List(listed)) => self.identify_games.listed = Some(listed),
+                Some(Opens::System(platform)) => self.check_platform(platform),
+                None => {}
+            }
         }
         ui.add_space(8.0);
     }
@@ -287,108 +469,68 @@ fn arcade_chip(state: ArcadeSetupState) -> Option<&'static str> {
     }
 }
 
-/// What Mr Wizzy suggests next, and the system its button opens.
+/// What a suggestion's button opens.
+#[derive(Debug, PartialEq, Eq)]
+enum Opens {
+    List(Listed),
+    System(String),
+}
+
+/// What Mr Wizzy suggests next.
 struct Advice {
     words: String,
     button: String,
-    platform: Option<String>,
+    opens: Option<Opens>,
 }
 
-/// One next step across every system: decisions first, then unchecked games.
-/// Never just "games need attention": it names the system and the action.
-fn advice(cards: &[Card]) -> Option<Advice> {
-    fn name(card: &Card) -> &str {
-        archivefs_core::platform::display_name_for(&card.platform)
+/// One next step: what only the person can decide, then unchecked games.
+/// `decisions` is the titles to choose, the folders without a system and the
+/// games in them; `None` before the games are counted.
+fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Advice> {
+    if cards.is_empty() && decisions.is_none_or(|(titles, folders, _)| titles + folders == 0) {
+        return None;
     }
-    let games = |n: usize| format!("{n} game{}", if n == 1 { "" } else { "s" });
-    let total_review: usize = cards.iter().map(Card::to_review).sum();
-    if let Some(card) = cards.iter().max_by_key(|card| card.to_review())
-        && total_review > 0
-    {
+    let Some((titles, folders, games)) = decisions else {
         return Some(Advice {
-            words: format!(
-                "{} {} your decision. Start with {}: I will show each one and what I found, \
-                 and you pick the right match.",
-                games(total_review),
-                if total_review == 1 { "needs" } else { "need" },
-                name(card)
-            ),
-            button: format!("Review {}", name(card)),
-            platform: Some(card.platform.clone()),
+            words: "I am still counting your games. I will say here if anything needs you.".into(),
+            button: String::new(),
+            opens: None,
+        });
+    };
+    if let Some(needed) = decisions_sentence(titles, folders, games) {
+        let (button, listed) = if titles > 0 {
+            ("Choose the titles", Listed::Titles)
+        } else {
+            ("Show the folders", Listed::Folders)
+        };
+        return Some(Advice {
+            words: format!("{needed} Nothing else needs a decision from you."),
+            button: button.into(),
+            opens: Some(Opens::List(listed)),
         });
     }
-    let total_unchecked: usize = cards.iter().map(|card| card.summary.not_checked).sum();
-    if let Some(card) = cards.iter().max_by_key(|card| card.summary.not_checked)
-        && total_unchecked > 0
+    let unchecked: usize = cards.iter().map(|card| card.tally.not_checked).sum();
+    if let Some(card) = cards.iter().max_by_key(|card| card.tally.not_checked)
+        && unchecked > 0
     {
+        let name = archivefs_core::platform::display_name_for(&card.platform);
         return Some(Advice {
             words: format!(
-                "{} {} not been checked against a catalogue yet. Start with {}; it only \
+                "{} {} not been checked against a catalogue yet. Start with {name}; it only \
                  reads your files.",
-                games(total_unchecked),
-                if total_unchecked == 1 { "has" } else { "have" },
-                name(card)
+                lists::games(unchecked),
+                if unchecked == 1 { "has" } else { "have" },
             ),
-            button: format!("Identify {}", name(card)),
-            platform: Some(card.platform.clone()),
+            button: format!("Identify {name}"),
+            opens: Some(Opens::System(card.platform.clone())),
         });
     }
-    (!cards.is_empty()).then(|| Advice {
-        words: "Everything I can check is identified. Nothing needs you here.".into(),
+    Some(Advice {
+        words: "Everything I can check is checked. Nothing needs you here.".into(),
         button: String::new(),
-        platform: None,
+        opens: None,
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn card(platform: &str, need_choice: usize, not_checked: usize) -> Card {
-        Card {
-            platform: platform.into(),
-            games: 10,
-            summary: CheckSummary {
-                need_choice,
-                not_checked,
-                ..Default::default()
-            },
-        }
-    }
-
-    #[test]
-    fn wizzy_names_the_system_and_the_action() {
-        let cards = [card("PSX", 0, 4), card("Dreamcast", 3, 0)];
-        let advice = advice(&cards).unwrap();
-        assert!(advice.words.starts_with("3 games need your decision"));
-        assert!(advice.words.contains("Dreamcast"), "{}", advice.words);
-        assert_eq!(advice.platform.as_deref(), Some("Dreamcast"));
-        assert!(advice.button.starts_with("Review"));
-    }
-
-    #[test]
-    fn unchecked_games_come_after_decisions_and_nothing_left_has_no_button() {
-        let advice_unchecked = advice(&[card("PSX", 0, 1)]).unwrap();
-        assert!(advice_unchecked.words.starts_with("1 game has"));
-        assert!(advice_unchecked.button.starts_with("Identify"));
-        let done = advice(&[card("PSX", 0, 0)]).unwrap();
-        assert!(done.platform.is_none());
-        assert!(advice(&[]).is_none());
-    }
-
-    #[test]
-    fn results_read_as_plain_sentences() {
-        assert_eq!(plain_result(0, 0, 0), "No games here yet.");
-        assert_eq!(plain_result(1, 0, 0), "All 1 game identified.");
-        assert_eq!(
-            plain_result(40, 3, 5),
-            "40 games identified, 3 games need your decision, 5 games not checked yet."
-        );
-        assert!(plain_result(0, 0, 7).contains("Identify these games"));
-    }
-
-    #[test]
-    fn the_card_has_one_primary_action_named_for_what_it_does() {
-        assert_eq!(IDENTIFY, "Identify these games");
-    }
-}
+mod tests;

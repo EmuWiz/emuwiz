@@ -252,7 +252,7 @@ pub fn load_evidence(
             Ok(outcome) => {
                 if matches!(
                     outcome.dat.source.ecosystem,
-                    DatEcosystem::Tosec | DatEcosystem::MAMEArcade
+                    DatEcosystem::Tosec | DatEcosystem::MAMEArcade | DatEcosystem::MAMESoftwareList
                 ) {
                     continue;
                 }

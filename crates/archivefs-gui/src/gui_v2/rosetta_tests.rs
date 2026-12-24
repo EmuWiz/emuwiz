@@ -358,6 +358,9 @@ fn every_whats_new_button_opens_its_own_page() {
             card.title
         );
         let title = match &card.route {
+            route if super::routes::sidebar_name(route).is_some() => {
+                super::routes::sidebar_name(route).unwrap()
+            }
             Route::Section(section) => section.title(),
             Route::Tool(page) => page.title(),
             other => panic!("{}: unexpected route {other:?}", card.title),

@@ -87,8 +87,8 @@ fn ready_to_try_leaves_out_missing_files_recordings_unknown_systems_and_not_read
 
     assert_eq!(pool(None, true), BTreeSet::from([1, 7]));
     assert_eq!(pool(Some("SNES"), true), BTreeSet::from([1]));
-    assert_eq!(pool(Some("SNES"), false), BTreeSet::from([1, 2, 3, 6]));
-    assert_eq!(pool(None, false), BTreeSet::from([1, 2, 3, 4, 5, 6, 7]));
+    assert_eq!(pool(Some("SNES"), false), BTreeSet::from([1, 3, 6]));
+    assert_eq!(pool(None, false), BTreeSet::from([1, 3, 4, 5, 6, 7]));
     assert!(pool(Some("Neo Geo"), false).is_empty());
 
     // Without the finished Not ready answer, 6 is offered again.
@@ -155,11 +155,9 @@ fn a_seed_replays_the_same_picks() {
 
 #[test]
 fn an_empty_result_is_reported_once_and_does_not_reroll_every_frame() {
-    let library = Library::new(vec![{
-        let mut row = archive(2, "Bravo", Some("SNES"));
-        row.last_verified_missing_at = Some("2026-11-01".into());
-        row
-    }]);
+    let mut gone = archive(2, "Bravo", Some("SNES"));
+    gone.last_verified_missing_at = Some("2026-11-01".into());
+    let library = Library::new(vec![gone, archive(5, "Delta", None)]);
     let cache = ReadinessCache::default();
     let mut state = SurpriseState::with_seed(SEED);
     assert_eq!(state.roll(&library, &cache), None);
@@ -167,10 +165,11 @@ fn an_empty_result_is_reported_once_and_does_not_reroll_every_frame() {
     state.refresh(&library, &cache);
     assert!(state.is_empty() && state.current.is_none());
 
-    // Turning the filter off finds the game.
+    // Turning the filter off finds the game without a system, and still not
+    // the one whose file is gone.
     state.filter.ready_to_try = false;
     state.filter_changed(&library, &cache);
-    assert_eq!(state.current, Some(2));
+    assert_eq!(state.current, Some(5));
     assert!(!state.is_empty());
 
     let empty = Library::default();

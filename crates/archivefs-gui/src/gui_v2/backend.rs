@@ -254,6 +254,11 @@ pub(super) enum Command {
         archive_id: i64,
         source_id: String,
     },
+    /// Several suggested titles at once, or their Undo.
+    TitleChoices {
+        choices: Vec<super::identify_games_page::TitleToSave>,
+        undo: bool,
+    },
     /// Remove the person's own system choice for one game.
     ClearSystem {
         archive_id: i64,
@@ -349,7 +354,7 @@ pub(super) enum Command {
         path: PathBuf,
         expected: archivefs_core::manual_document::ManualDocumentId,
     },
-    Save(Preferences),
+    Save(super::preferences_saves::PreferencesSave),
     Restore,
     PlayingLibraryPreview {
         state: Box<PlayingLibraryPageState>,
@@ -481,6 +486,7 @@ impl Command {
             Command::LookAtFolderNames => "LookAtFolderNames",
             Command::LibraryFolders { .. } => "LibraryFolders",
             Command::ClearSystem { .. } => "ClearSystem",
+            Command::TitleChoices { .. } => "TitleChoices",
             Command::PrepareDuplicateRepair { .. } => "PrepareDuplicateRepair",
             Command::ApplyDuplicateRepair { .. } => "ApplyDuplicateRepair",
             Command::UndoDuplicateRepair { .. } => "UndoDuplicateRepair",
@@ -571,12 +577,21 @@ impl Command {
                 | Xbox::BackupGame { .. }
                 | Xbox::ListGameBackups { .. } => SaveChange::None,
             },
-            Command::SingleFileRestore(job) => match &**job {
-                Single::Apply { .. } | Single::Undo { .. } | Single::UndoKeepingNewer { .. } => {
-                    SaveChange::WhileRunning
+            Command::SingleFileRestore(job) => {
+                // A step checked against the game shown counts as the step
+                // it carries.
+                let mut job = &**job;
+                while let Single::Checked { job: inner, .. } = job {
+                    job = inner;
                 }
-                Single::Prepare { .. } => SaveChange::None,
-            },
+                match job {
+                    Single::Apply { .. }
+                    | Single::Undo { .. }
+                    | Single::UndoKeepingNewer { .. }
+                    | Single::Checked { .. } => SaveChange::WhileRunning,
+                    Single::Prepare { .. } => SaveChange::None,
+                }
+            }
             // A new copy, or a remembered choice: listed once finished. A
             // copy from a drive that hangs never holds up the checks (R3).
             Command::SaveLocalCopy { .. } => SaveChange::OnceFinished,
@@ -719,6 +734,7 @@ pub(super) enum Payload {
     TitleChoiceUndone {
         archive_id: i64,
     },
+    TitlesSaved(super::identify_games_page::TitlesSaved),
     FolderSystems(super::confirmed_folders_page::FolderSystems),
     /// What the quiet look at folder names did, if anything.
     FolderNamesLooked(Option<String>),
@@ -1807,6 +1823,12 @@ pub(super) fn execute(
             super::identity_review_page::undo_title_at(&path, archive_id, &source_id)?;
             Ok(Payload::TitleChoiceUndone { archive_id })
         }
+        Command::TitleChoices { choices, undo } => {
+            let path = default_database_path().map_err(|error| error.to_string())?;
+            Ok(Payload::TitlesSaved(
+                super::identify_games_page::save_titles_at(&path, choices, undo),
+            ))
+        }
         Command::FolderSystems { action } => {
             let path = default_database_path().map_err(|error| error.to_string())?;
             super::confirmed_folders_page::run(&path, &action).map(Payload::FolderSystems)
@@ -1980,8 +2002,8 @@ pub(super) fn execute(
                 .map_err(|error| error.to_string())?;
             Ok(Payload::Done)
         }
-        Command::Save(preferences) => {
-            save_preferences(&preferences_path()?, &preferences)?;
+        Command::Save(save) => {
+            save.write()?;
             Ok(Payload::Done)
         }
         Command::Restore => {
@@ -2227,23 +2249,12 @@ pub(super) fn execute(
             game_content,
             generation,
         } => {
-            let restore_roots =
-                archivefs_core::save_snapshots::default_single_file_restore_roots().ok();
-            let receipt_roots = restore_roots
-                .as_ref()
-                .map(|(backups, receipts)| (receipts.as_path(), backups.as_path()));
-            let mut report = super::save_snapshots::load_history(
+            let report = super::save_snapshots::history_report(
                 &root,
                 &targets,
+                game_content.as_ref(),
                 &archivefs_core::save_snapshots::history::default_closure_observer(),
-                receipt_roots,
             );
-            if let Some(content) = &game_content {
-                report.pre_cheat =
-                    super::save_snapshots::pre_cheat_backups(&root, content, &targets);
-                report.pre_cheat_undo =
-                    super::save_snapshots::pre_cheat_undo(&report.pre_cheat, receipt_roots);
-            }
             Ok(Payload::SaveSnapshotHistory { report, generation })
         }
         Command::XboxSaves(job) => Ok(Payload::XboxSaves(Box::new(super::xbox_saves::run(*job)))),
@@ -2409,6 +2420,9 @@ pub(super) fn scan_warning_text(summary: &archivefs_core::ScanPersistSummary) ->
             first.detail.as_deref().unwrap_or("not read"),
             more_text(attention.len()),
         ));
+    }
+    if let Some(note) = &summary.arcade_check_note {
+        parts.push(note.clone());
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
@@ -2788,14 +2802,7 @@ pub(super) fn library_add_the_rest(
     // First, and whatever follows: a later failure still knows its storage.
     let looked = Instant::now();
     library.set_storage(
-        &archivefs_core::catalogue_health::storage_findings(&database, &gate).unwrap_or_else(
-            |_| {
-                vec![archivefs_core::catalogue_health::FolderFinding {
-                    folder: "/".into(),
-                    state: archivefs_core::catalogue_health::FolderState::NotConfirmed,
-                }]
-            },
-        ),
+        &archivefs_core::catalogue_health::storage_findings_or_unconfirmed(&database, &gate),
     );
     log::debug!(
         "gui_v2 library: storage looked at after the first rows, {} ms",
@@ -3005,7 +3012,7 @@ pub(super) fn create_mount_root_at(expected: &Path) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn preferences_path() -> Result<PathBuf, String> {
+pub(super) fn preferences_path() -> Result<PathBuf, String> {
     archivefs_core::app_dirs::config_path(archivefs_core::app_dirs::GUI_PREFERENCES_FILE)
         .map_err(|error| error.to_string())
 }

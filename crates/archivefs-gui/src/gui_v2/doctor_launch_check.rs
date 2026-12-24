@@ -381,7 +381,7 @@ pub(super) fn show_matches(
     }
     for game in &found.shown {
         if ui
-            .button(format!("{} ({})", game.title, game.platform))
+            .button(format!("{} ({})", game.title, game.system_name()))
             .clicked()
         {
             choice = Some(game.archive.id);

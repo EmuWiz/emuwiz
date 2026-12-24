@@ -37,8 +37,21 @@ impl Fixture {
     }
     /// Marks the record as one a scan found gone from its place, the way an
     /// old location looks. Test-only: production marks it through the guarded
-    /// scan path.
+    /// scan path. The folder is on the storage that scan saw.
     fn mark_missing(&self, id: i64) {
+        let binding = crate::catalogue_health::SourceRootBinding::inspect(&self.root).unwrap();
+        rusqlite::Connection::open(&self.db)
+            .unwrap()
+            .execute(
+                "INSERT OR IGNORE INTO source_scan_bindings(source_folder_id, root_identity_json, generation) VALUES(1, ?1, 1)",
+                [serde_json::to_string(&binding).unwrap()],
+            )
+            .unwrap();
+        self.mark_missing_on_unknown_storage(id);
+    }
+
+    /// The same mark, but nothing shows that the folder is on that storage now.
+    fn mark_missing_on_unknown_storage(&self, id: i64) {
         rusqlite::Connection::open(&self.db)
             .unwrap()
             .execute(

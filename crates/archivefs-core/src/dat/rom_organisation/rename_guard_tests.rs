@@ -1643,3 +1643,318 @@ fn the_saves_of_a_game_that_keeps_its_file_name_are_not_renamed() {
         "the kept game is named"
     );
 }
+
+/// Renames two games; their Undo comes in [`leave_one_away`].
+fn rename_two(lib: &Lib, games: [&Path; 2]) -> (String, [PathBuf; 2]) {
+    use super::game_rename::{
+        ApprovalSurface, apply_game_rename_batch, approve_preview, preview_game_rename,
+    };
+    let previews = [(games[0], "Renamed One"), (games[1], "Renamed Two")]
+        .map(|(game, name)| preview_game_rename(&lib.db, game, name, 1, &no_saves()).unwrap());
+    let refs: Vec<_> = previews.iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let id = apply_game_rename_batch(
+        &refs,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &AtomicBool::new(false),
+        &no_saves(),
+    )
+    .unwrap()
+    .transaction
+    .transaction_id;
+    (id, previews.map(|preview| preview.destination))
+}
+
+/// Undoes [`rename_two`] while the first game is away: the second goes back,
+/// the first still needs its old name.
+fn leave_one_away(lib: &Lib, id: &str, renamed: &Path) -> PathBuf {
+    let away = lib.temp.path().join("away");
+    std::fs::rename(renamed, &away).unwrap();
+    let _ = super::game_rename::undo_rename_by_id(&lib.journal(), id, &AtomicBool::new(false));
+    away
+}
+
+/// Writes into `journal` an Undo that did not finish and still needs the
+/// name `old` for the file now at `now` (made by a real rename and Undo in a
+/// library of its own). [`finish_undo`] ends it.
+pub(crate) fn unfinished_undo(
+    journal: &Path,
+    old: &Path,
+    now: &Path,
+) -> crate::dat::rename_apply::RenameTransaction {
+    use crate::dat::rename_apply::journal::{journal_path, read_journal, write_journal};
+    let mut lib = Lib::new();
+    let held = lib.game("nes", "Held.nes", "nes");
+    let back = lib.game("nes", "Back.nes", "nes");
+    let (id, renamed) = rename_two(&lib, [&held, &back]);
+    leave_one_away(&lib, &id, &renamed[0]);
+    let mut undo = read_journal(&journal_path(&lib.journal(), &id).unwrap()).unwrap();
+    for entry in &mut undo.entries {
+        if entry.source_path == held {
+            entry.source_path = old.to_path_buf();
+            entry.destination_path = now.to_path_buf();
+        }
+    }
+    assert_eq!(
+        super::game_rename::names_an_undo_needs(&undo),
+        vec![(old.to_path_buf(), now.to_path_buf())]
+    );
+    std::fs::create_dir_all(journal).unwrap();
+    write_journal(journal, &undo).unwrap();
+    undo
+}
+
+/// Leaves `undo` as a crash in the middle of it does.
+pub(crate) fn cut_off_undo(journal: &Path, undo: &mut crate::dat::rename_apply::RenameTransaction) {
+    use crate::dat::rename_apply::model::EntryState;
+    undo.state = TransactionState::RollingBack;
+    for entry in &mut undo.entries {
+        if entry.state != EntryState::RolledBack {
+            entry.state = EntryState::RollingBack;
+        }
+    }
+    crate::dat::rename_apply::journal::write_journal(journal, undo).unwrap();
+}
+
+pub(crate) fn finish_undo(journal: &Path, undo: &mut crate::dat::rename_apply::RenameTransaction) {
+    use crate::dat::rename_apply::model::EntryState;
+    for entry in &mut undo.entries {
+        entry.state = EntryState::RolledBack;
+    }
+    undo.state = TransactionState::RolledBack;
+    crate::dat::rename_apply::journal::write_journal(journal, undo).unwrap();
+}
+
+/// Bulk Rename: a game on a name an unfinished Undo needs is Blocked in the
+/// preview; one that got into an older preview is held back at Apply, the
+/// other games are renamed; and that Undo is never refused itself.
+#[test]
+fn bulk_rename_holds_the_game_that_would_take_a_name_an_unfinished_undo_needs() {
+    use super::game_rename::{ReservedWatch, undo_rename_by_id};
+    use super::rename_guard::{block_reserved_names, reserved_names_gate};
+    use crate::dat::rename_apply::model::EntryState;
+    let mut lib = Lib::new();
+    let held = lib.game("nes", "Quest.nes", "nes");
+    let back = lib.game("nes", "Back.nes", "nes");
+    let taker = lib.game("nes", "loose one.nes", "nes");
+    let free = lib.game("nes", "loose two.nes", "nes");
+    let (id, renamed) = rename_two(&lib, [&held, &back]);
+    let wanted: &[(&Path, &str)] = &[(&taker, "Quest.nes"), (&free, "Free (USA).nes")];
+
+    // Previewed before that Undo ran, when the name was simply free.
+    let mut plan = lib.plan(OrganisationMode::RenameInPlace, wanted);
+    assert_eq!(block_reserved_names(&mut plan, &lib.journal()), Ok(None));
+    prepare_organisation_catalogue(&mut plan, &lib.db).unwrap();
+    let approved = approved_suggested(&plan);
+    assert_eq!(approved.len(), 2);
+    let away = leave_one_away(&lib, &id, &renamed[0]);
+
+    // A preview made now says it, and only for that game.
+    let mut late = lib.plan(OrganisationMode::RenameInPlace, wanted);
+    block_reserved_names(&mut late, &lib.journal()).unwrap();
+    let shown = statuses(&late);
+    assert_eq!(shown["loose one.nes"].0, OrganisationStatus::Blocked);
+    assert!(shown["loose one.nes"].1.contains("finish that Undo first"));
+    assert_eq!(shown["loose two.nes"].0, OrganisationStatus::Suggested);
+
+    // The older preview applied now: held back with the reason, not done.
+    let mut transaction = build_organisation_transaction(&plan, &approved, 1).unwrap();
+    let watch = ReservedWatch::open(&lib.journal(), &transaction.transaction_id, false).unwrap();
+    let outcome = {
+        let _hold = crate::dat::rename_apply::executor::HoldBack::enter(reserved_names_gate(
+            watch,
+            &transaction.entries,
+            None,
+        ));
+        apply_organisation_transaction(
+            &mut transaction,
+            &approved,
+            1,
+            crate::safe_read::TrustedRoots::from_paths(vec![lib.root.clone()]),
+            &lib.journal(),
+            &AtomicBool::new(false),
+            OrganisationMode::RenameInPlace,
+            &lib.root,
+            &lib.db,
+        )
+        .unwrap()
+    };
+    assert_eq!((outcome.summary.applied, outcome.summary.skipped), (1, 1));
+    let entry = outcome
+        .transaction
+        .entries
+        .iter()
+        .find(|entry| entry.source_path == taker)
+        .unwrap();
+    assert_eq!(entry.state, EntryState::Skipped);
+    assert!(
+        entry
+            .failure_reason
+            .as_deref()
+            .unwrap()
+            .contains("is the old name")
+    );
+    let line = super::rename_guard::held_back_line(&outcome.transaction).unwrap();
+    assert!(
+        line.starts_with("Left as it was: loose one.nes. Quest.nes is the old name")
+            && !line.contains("more."),
+        "{line}"
+    );
+    assert!(taker.exists() && !held.exists());
+    assert!(!free.exists() && lib.root.join("nes/Free (USA).nes").exists());
+
+    // The game is back: its Undo goes through, and the name is its own.
+    std::fs::rename(&away, &renamed[0]).unwrap();
+    undo_rename_by_id(&lib.journal(), &id, &AtomicBool::new(false)).unwrap();
+    assert!(held.exists() && taker.exists());
+}
+
+/// A disc set with one file on a reserved name waits whole.
+#[test]
+fn a_disc_set_with_one_file_on_a_reserved_name_is_held_whole() {
+    let mut lib = Lib::new();
+    // Two discs of one list; the list itself is no game of the library.
+    let list = lib.root.join("loose/Quest.m3u");
+    let one = lib.game("loose", "Quest (Disc 1).iso", "psx");
+    let two = lib.game("loose", "Quest (Disc 2).iso", "psx");
+    let mut plan = lib.plan(
+        OrganisationMode::MoveRealFile,
+        &[(&one, "Quest (Disc 1).iso"), (&two, "Quest (Disc 2).iso")],
+    );
+    for entry in &mut plan.entries {
+        entry.disc_set = Some(list.clone());
+        entry.status = OrganisationStatus::Suggested;
+        entry.reason = None;
+    }
+    let wanted = plan
+        .entries
+        .iter()
+        .find(|entry| entry.source_path == two)
+        .unwrap()
+        .destination_path
+        .clone();
+    assert_ne!(wanted, two);
+    let now = lib.root.join("elsewhere.iso");
+    unfinished_undo(&lib.journal(), &wanted, &now);
+    super::rename_guard::block_reserved_names(&mut plan, &lib.journal()).unwrap();
+    assert!(
+        plan.entries
+            .iter()
+            .all(|entry| entry.status == OrganisationStatus::Blocked),
+        "{:?}",
+        statuses(&plan)
+    );
+}
+
+/// An Undo cut off by a crash keeps its names, in the preview and at Apply.
+#[test]
+fn an_undo_cut_off_by_a_crash_keeps_the_names_it_needs() {
+    use super::game_rename::ReservedNames;
+    let mut lib = Lib::new();
+    let taker = lib.game("nes", "loose.nes", "nes");
+    let old = lib.root.join("nes/Quest.nes");
+    let now = lib.root.join("nes/Renamed.nes");
+    let mut undo = unfinished_undo(&lib.journal(), &old, &now);
+    cut_off_undo(&lib.journal(), &mut undo);
+    let mut plan = lib.plan(OrganisationMode::RenameInPlace, &[(&taker, "Quest.nes")]);
+    super::rename_guard::block_reserved_names(&mut plan, &lib.journal()).unwrap();
+    assert_eq!(statuses(&plan)["loose.nes"].0, OrganisationStatus::Blocked);
+    // A file it already put back keeps nothing reserved.
+    std::fs::write(&old, b"back").unwrap();
+    let names = ReservedNames::read(&lib.journal()).unwrap();
+    assert!(names.conflict(&taker, &old).is_none());
+}
+
+/// A record with bytes that are not text, and one whose folder moved away
+/// with a link left in its place, are named; neither stops every rename, and
+/// the names in the second still count. A record that cannot be opened does.
+#[cfg(unix)]
+#[test]
+fn a_lasting_problem_in_one_history_record_does_not_stop_every_rename() {
+    use super::game_rename::ReservedNames;
+    use crate::dat::rename_apply::model::EntryState;
+    let lib = Lib::new();
+    std::fs::create_dir_all(lib.journal()).unwrap();
+    let bytes = lib.journal().join("aa-not-text.json");
+    std::fs::write(&bytes, [0xff, 0xfe, 0x00]).unwrap();
+    let read = ReservedNames::read(&lib.journal()).unwrap();
+    assert!(read.damaged_notice().unwrap().contains("aa-not-text.json"));
+    std::fs::remove_file(&bytes).unwrap();
+
+    let here = lib.root.join("here");
+    std::fs::create_dir_all(&here).unwrap();
+    let old = here.join("Quest.nes");
+    let mut undo = unfinished_undo(&lib.journal(), &old, &here.join("Renamed.nes"));
+    for entry in &mut undo.entries {
+        if entry.source_path == old {
+            entry.state = EntryState::Applied;
+        }
+    }
+    crate::dat::rename_apply::journal::write_journal(&lib.journal(), &undo).unwrap();
+    assert_eq!(
+        ReservedNames::read(&lib.journal())
+            .unwrap()
+            .damaged_notice(),
+        None
+    );
+    std::fs::rename(&here, lib.root.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(lib.root.join("elsewhere"), &here).unwrap();
+    let read = ReservedNames::read(&lib.journal()).unwrap();
+    assert!(read.damaged_notice().unwrap().contains("somewhere else"));
+    assert!(
+        read.conflict(&lib.root.join("nes/loose.nes"), &old)
+            .is_some()
+    );
+    // Organise stays strict.
+    assert!(ReservedNames::read_whole(&lib.journal()).is_err());
+
+    std::fs::create_dir(lib.journal().join("zz-no-answer.json")).unwrap();
+    assert!(ReservedNames::read(&lib.journal()).is_err());
+}
+
+/// An Undo that starts during a long run counts from the next game on; a
+/// game already begun is not split, and a disc set waits whole, by name.
+#[test]
+fn an_undo_that_starts_during_a_run_holds_the_games_still_to_come() {
+    use super::game_rename::ReservedWatch;
+    let mut lib = Lib::new();
+    let games =
+        ["One", "Two", "Disc"].map(|name| lib.game("nes", &format!("{name} loose.nes"), "nes"));
+    let new = ["One", "Two", "Disc"].map(|name| lib.root.join(format!("nes/{name}.nes")));
+    let undo = unfinished_undo(&lib.journal(), &new[0], &lib.root.join("nes/x.nes"));
+    let mut entry = undo.entries[0].clone();
+    entry.unknown.clear();
+    let mut entries: Vec<_> = games
+        .iter()
+        .zip(&new)
+        .map(|(from, to)| {
+            entry.source_path = from.clone();
+            entry.destination_path = to.clone();
+            entry.clone()
+        })
+        .collect();
+    entries[2].unknown.insert(
+        crate::database::organisation_paths::DISC_SET_KEY.into(),
+        serde_json::json!({ "lead": games[2] }),
+    );
+    finish_undo(&lib.journal(), &mut undo.clone());
+    let watch = ReservedWatch::open(&lib.journal(), "this-run", false).unwrap();
+    let mut gate = super::rename_guard::reserved_names_gate(watch, &entries, None);
+    assert_eq!(gate(&entries[0]), None);
+    for name in &new {
+        unfinished_undo(&lib.journal(), name, &lib.root.join("nes/x.nes"));
+    }
+    assert_eq!(gate(&entries[0]), None, "a game already begun goes on");
+    assert!(
+        gate(&entries[1])
+            .unwrap()
+            .contains("Two.nes is the old name")
+    );
+    assert!(
+        gate(&entries[2])
+            .unwrap()
+            .contains("the disc set Disc loose.nes")
+    );
+}

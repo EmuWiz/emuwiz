@@ -86,6 +86,68 @@ fn a_library_that_arrives_during_a_folder_read_goes_through_the_event_path() {
     assert!(!app.folder_systems.loaded, "it is read again");
 }
 
+/// A reading that failed and went well later takes its own message away; any
+/// other message stays until it is dismissed.
+#[test]
+fn a_could_not_finish_message_goes_when_the_same_reading_succeeds() {
+    use super::backend::{Backend, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    let shown = |app: &App| {
+        app.notice
+            .as_ref()
+            .map(|notice| notice.message.clone())
+            .unwrap_or_default()
+    };
+    let library = || Payload::Library(Arc::new(Library::new(Vec::new())));
+    for load in [true, false] {
+        let title = if load {
+            "Loading your library"
+        } else {
+            "Reading folder systems"
+        };
+        let run = |app: &mut App, outcome: Result<Payload, String>| {
+            let id = app.activity.queue(title, Route::FolderSystems, false);
+            app.activity.start(id);
+            if load {
+                app.load_job = Some(id);
+            } else {
+                app.folder_systems.job = Some(id);
+                app.folder_systems.last_was_load = true;
+            }
+            answers.send(Event::Finished { id, outcome }).unwrap();
+            app.poll(&context);
+        };
+        let good = || {
+            if load {
+                library()
+            } else {
+                Payload::FolderSystems(nothing_found())
+            }
+        };
+        run(&mut app, Err("the disk is busy".into()));
+        assert!(shown(&app).starts_with(title), "{}", shown(&app));
+        run(&mut app, Ok(good()));
+        assert!(app.notice.is_none(), "{}", shown(&app));
+        // Something else is said as well: only the reading's own line goes.
+        run(&mut app, Err("the disk is busy".into()));
+        add_to_notice(
+            &mut app.notice,
+            Notice {
+                message: "Renaming could not finish.".into(),
+                done: false,
+                technical: String::new(),
+            },
+        );
+        run(&mut app, Ok(good()));
+        assert_eq!(shown(&app), "Renaming could not finish.");
+        app.notice = None;
+    }
+}
+
 #[test]
 fn something_that_stopped_part_way_is_a_failed_activity_and_still_refreshes_the_page() {
     use super::backend::{Backend, Event, Payload};
@@ -256,4 +318,112 @@ fn the_look_starts_once_the_complete_library_replaces_the_first_rows_in_place() 
 #[test]
 fn the_look_starts_once_after_an_ordinary_reload_of_a_changed_library() {
     assert!(arrive(false).folder_names_running);
+}
+
+fn asked(name: &str) -> archivefs_core::unsystemed_folders::UnsystemedFolder {
+    archivefs_core::unsystemed_folders::UnsystemedFolder {
+        folder: format!("/home/user/games/{name}").into(),
+        games: 1,
+        guessed: 0,
+        kinds: vec![archivefs_core::unsystemed_folders::Kind {
+            extension: Some(".d64".into()),
+            games: 1,
+            paths: Vec::new(),
+            systems: vec!["Commodore 64"],
+        }],
+        together: vec!["Commodore 64"],
+        suggested: None,
+        reach: None,
+    }
+}
+
+/// "Say which system" on Identify Games opens Detect Systems with that very
+/// folder first, not somewhere among the others.
+#[test]
+fn the_folder_identify_games_asked_about_is_the_first_question() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut found = nothing_found();
+    found.unsystemed = archivefs_core::unsystemed_folders::Unsystemed {
+        folders: vec![asked("disks-one"), asked("disks-two"), asked("disks-three")],
+        total_games: 3,
+    };
+    app.finish_folder_systems(Ok(found));
+    app.open_folder_question("/home/user/games/disks-three".into());
+    assert!(app.router.current == Route::FolderSystems);
+    // The page is read again when it opens; this read has just ended.
+    app.folder_systems.loaded = true;
+    let strings = text(&frame(&context, &mut app, [1280.0, 1400.0]));
+    let at = |name: &str| {
+        strings
+            .iter()
+            .position(|shown| shown == name)
+            .unwrap_or_else(|| panic!("{name} is not shown: {strings:?}"))
+    };
+    assert!(at("disks-three") < at("disks-one"));
+    assert!(
+        at("disks-one") < at("disks-two"),
+        "the others keep their order"
+    );
+    assert!(!app.folder_systems.show_first, "brought into view once");
+    // Opened in another way, no folder is put first.
+    app.open_folder_systems(None);
+    assert!(app.folder_systems.first.is_none());
+}
+
+/// It got its system meanwhile: that is said, and the page does not jump to
+/// somebody else's question.
+#[test]
+fn an_asked_folder_that_has_its_system_by_now_is_said_to_need_no_answer() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let read = |names: &[&str]| {
+        let mut found = nothing_found();
+        found.unsystemed.folders = names.iter().map(|name| asked(name)).collect();
+        Ok(found)
+    };
+    for others in [&["disks-one"][..], &[]] {
+        app.open_folder_question("/home/user/games/disks-three".into());
+        // An outdated read decides nothing.
+        app.folder_systems.library_changed_during_read = true;
+        app.finish_folder_systems(read(others));
+        assert!(app.folder_systems.first.is_some() && app.folder_systems.show_first);
+        app.finish_folder_systems(read(others));
+        assert!(app.folder_systems.first.is_none() && !app.folder_systems.show_first);
+        assert_eq!(
+            app.folder_systems.result.take().as_deref(),
+            Some("'disks-three' no longer needs an answer.")
+        );
+    }
+    // Answered on this page: the result of the answer stays, nothing is added.
+    app.open_folder_question("/home/user/games/disks-three".into());
+    app.finish_folder_systems(read(&["disks-three"]));
+    app.folder_systems.show_first = false;
+    let mut answered = nothing_found();
+    answered.note = Some("1 folder confirmed.".into());
+    app.finish_folder_systems(Ok(answered));
+    assert_eq!(
+        app.folder_systems.result.as_deref(),
+        Some("1 folder confirmed.")
+    );
+    assert!(app.folder_systems.first.is_none());
+}
+
+/// Folders may still get their system from their names: until that is done and
+/// the library was read again, no number on Identify Games is final.
+#[test]
+fn identify_games_is_not_final_while_folder_names_are_looked_at() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.auto_identify.counts = Some(Default::default());
+    // No further count comes: only the folder names are looked at here.
+    app.auto_identify.stopped_for_session = true;
+    assert!(app.identify_settled());
+    app.folder_names_running = true;
+    assert!(!app.identify_settled());
+    app.folder_names_running = false;
+    app.folder_names_reload = true;
+    assert!(!app.identify_settled());
+    app.folder_names_reload = false;
+    assert!(app.identify_settled());
 }

@@ -33,6 +33,9 @@ use crate::Database;
 use crate::database::SavedDatEvidenceStatus;
 use crate::safe_read::TrustedRoots;
 
+mod answered;
+pub use answered::{AnsweredBefore, answered_before};
+
 /// One saved row that needs checking again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReauditItem {
@@ -72,10 +75,7 @@ pub struct PoolCatalogue {
     pub source_id: String,
     pub display_name: String,
     pub sha256: String,
-    /// How authoritative its names are for naming: 0 for the primary
-    /// providers (No-Intro, Redump), 1 for the others, 2 added when the list
-    /// is a variant (Flux, Bitstream, ...). Lower names the game when
-    /// catalogues name one exact file differently.
+    /// See [`super::release_names::naming_rank`].
     pub rank: u8,
     /// Lower-case file extensions of the entries the list holds.
     pub kinds: BTreeSet<String>,
@@ -324,6 +324,7 @@ impl ReauditPlan {
                 .collect();
         let now_unix = crate::retroachievements::now_unix_seconds();
         let (mut settled, mut later) = (0, 0);
+        let mut again = BTreeSet::new();
         for group in &mut self.groups {
             let sha = catalogues
                 .get(&group.source_id)
@@ -337,13 +338,39 @@ impl ReauditPlan {
                 {
                     Some(PriorAttempt::Settled) => settled += 1,
                     Some(PriorAttempt::RetryLater) => later += 1,
-                    Some(PriorAttempt::RetryDue) | None => return true,
+                    Some(PriorAttempt::RetryDue) => {
+                        again.insert((source_id.clone(), item.archive_id));
+                        return true;
+                    }
+                    None => return true,
                 }
                 false
             });
         }
-        self.groups.retain(|group| !group.items.is_empty());
+        self.last(|source_id, id| again.contains(&(source_id.to_string(), id)));
         Ok((settled, later))
+    }
+}
+
+impl ReauditPlan {
+    /// Moves the games `tried` names behind all others: one that failed before
+    /// may fail again, and slowly. Groups without games are dropped.
+    fn last(&mut self, tried: impl Fn(&str, i64) -> bool) {
+        let mut behind = Vec::new();
+        for group in &mut self.groups {
+            let (again, new): (Vec<_>, Vec<_>) = std::mem::take(&mut group.items)
+                .into_iter()
+                .partition(|item| tried(&group.source_id, item.archive_id));
+            if !again.is_empty() {
+                behind.push(ReauditGroup {
+                    items: again,
+                    ..group.clone()
+                });
+            }
+            group.items = new;
+        }
+        self.groups.append(&mut behind);
+        self.groups.retain(|group| !group.items.is_empty());
     }
 }
 
@@ -722,9 +749,10 @@ impl FirstMatchPlan {
                 !settled.contains(&item.archive_id) && !later.contains(&item.archive_id)
             });
         }
-        self.plan.groups.retain(|group| !group.items.is_empty());
         self.retry
             .retain(|id| !settled.contains(id) && !later.contains(id));
+        let retry = &self.retry;
+        self.plan.last(|_, id| retry.contains(&id));
         (settled.len(), later.len())
     }
 
@@ -742,7 +770,8 @@ impl FirstMatchPlan {
 /// locations and retired rows of sources no longer configured (see
 /// `Library::with_history_retiring` in the GUI, which applies the same two
 /// rules). Reads EmuWiz's own rename journals beside the database and, for
-/// rows of removed sources only, whether their old path still exists.
+/// rows of removed sources only, whether their old path still exists. Every
+/// page that lists or counts games leaves these out by this one rule.
 pub(crate) fn old_location_rows(
     db: &Database,
     database_path: &Path,
@@ -1172,7 +1201,7 @@ fn catalogues_for(
             not_eligible.push((platform.to_string(), name, why));
             continue;
         }
-        let rank = naming_rank(resolved.ecosystem, &name);
+        let rank = super::release_names::naming_rank(resolved.ecosystem, &name);
         let kinds = rom_kinds(&resolved, platform);
         pool.push(PoolCatalogue {
             source_id,
@@ -1587,6 +1616,7 @@ fn run_set(
     trusted: &TrustedRoots,
     cancel: &AtomicBool,
     progress: &dyn Fn(ReauditProgress),
+    earlier: &HashMap<i64, u32>,
 ) -> SetOutcome {
     let mut rows: BTreeMap<i64, PathBuf> = set
         .iter()
@@ -1637,6 +1667,13 @@ fn run_set(
         };
         outcome.catalogue_sha256 = Some(preview.sha256.clone());
         let watch = preview.input_watch();
+        let _noting = note_long_reads(
+            database_path,
+            &rows,
+            &group.source_id,
+            super::dim_contents::answer_digest(&group.platform, &preview.sha256),
+            earlier,
+        );
         match preview.execute(trusted, cancel, &|p| progress(ReauditProgress::Audit(p))) {
             Ok(totals) => {
                 outcome.totals = Some(totals);
@@ -1774,13 +1811,117 @@ const CATALOGUES_DISAGREE: &str = "The catalogues name it differently: ";
 const ONLY_CRC_MATCH: &str = "Only a CRC match; not verified";
 const NO_CATALOGUE_DEFINITIVE: &str =
     "No catalogue of the system could give a definitive result for it";
-const NO_USABLE_EVIDENCE: &str = "no usable content evidence";
+/// Reworded, too: 7z archives with a packed list of contents gave this answer
+/// before EmuWiz could read them, and are read once more.
+const NO_USABLE_EVIDENCE: &str = "it gave nothing to compare with";
 
 /// How long a game whose last check failed for a reason that can pass (a
 /// read error, storage, the file changing during the read, a catalogue that
 /// could not be read) waits before an automatic run tries it again. Each
 /// try records a new time, so an automatic run tries it at most once a day.
 pub const TEMPORARY_FAILURE_RETRY_AFTER_SECS: i64 = 24 * 60 * 60;
+
+/// An archive that took too long this often, unchanged, waits a week instead:
+/// every try costs minutes.
+const TIMEOUTS_BEFORE_A_LONG_WAIT: u32 = 3;
+const LONG_WAIT_SECS: i64 = 7 * TEMPORARY_FAILURE_RETRY_AFTER_SECS;
+
+/// How often in a row reading the game took too long, by its saved reason.
+fn timeouts(reason: &str) -> u32 {
+    if !reason.contains(super::library_verification::TOOK_TOO_LONG) {
+        return 0;
+    }
+    reason
+        .strip_suffix(" times)")
+        .and_then(|counted| counted.rsplit_once(" (tried "))
+        .and_then(|(_, times)| times.parse().ok())
+        .unwrap_or(1)
+}
+
+/// `reason`, saying after how many tries when it is one more timeout.
+fn counting_timeouts(reason: String, before: u32) -> String {
+    if before == 0 || timeouts(&reason) == 0 {
+        return reason;
+    }
+    format!("{reason} (tried {} times)", before.saturating_add(1))
+}
+
+/// How often reading each game took too long, for the files unchanged since.
+fn earlier_timeouts(database_path: &Path) -> HashMap<i64, u32> {
+    let notes = Database::open_read_only(database_path)
+        .and_then(|db| db.dat_recheck_attempts())
+        .unwrap_or_default();
+    let mut found = HashMap::new();
+    for note in notes {
+        let times = timeouts(&note.reason);
+        if times > 0 && !changed_since(&note.path, &note.attempted_at) {
+            let most = found.entry(note.archive_id).or_insert(0);
+            *most = times.max(*most);
+        }
+    }
+    found
+}
+
+/// While the result is alive, an archive of `rows` that takes long is noted as
+/// tried before it is done: closing EmuWiz in the middle is a try as well. Once
+/// the read is over, or was stopped for a pause, a game or another check, the
+/// earlier note is back; only one that took too long stays noted.
+fn note_long_reads(
+    database_path: &Path,
+    rows: &BTreeMap<i64, PathBuf>,
+    source_id: &str,
+    digest: String,
+    earlier: &HashMap<i64, u32>,
+) -> super::sources::archive_reads::NotingLongReads {
+    let notes: HashMap<PathBuf, (i64, String)> = rows
+        .iter()
+        .map(|(id, path)| {
+            let took = super::library_verification::TOOK_TOO_LONG.to_string();
+            let before = earlier.get(id).copied().unwrap_or(0);
+            (path.clone(), (*id, counting_timeouts(took, before)))
+        })
+        .collect();
+    let (database_path, source_id) = (database_path.to_path_buf(), source_id.to_string());
+    // What each note replaced, by game.
+    type Replaced = HashMap<i64, Option<crate::database::DatRecheckAttempt>>;
+    let replaced = std::sync::Arc::new(std::sync::Mutex::new(Replaced::new()));
+    let notes = std::sync::Arc::new(notes);
+    let back = (
+        database_path.clone(),
+        source_id.clone(),
+        notes.clone(),
+        replaced.clone(),
+    );
+    super::sources::archive_reads::NotingLongReads::begin(
+        move |path| {
+            let Some((id, reason)) = notes.get(path) else {
+                return;
+            };
+            let note = [(*id, path.to_path_buf(), reason.clone())];
+            // Without the note the archive is only tried again sooner.
+            let _ = Database::open_existing(&database_path).and_then(|mut db| {
+                let mut before = db.dat_recheck_attempts()?;
+                before.retain(|note| note.archive_id == *id && note.dat_source_id == source_id);
+                if let Ok(mut replaced) = replaced.lock() {
+                    replaced.insert(*id, before.pop());
+                }
+                db.record_dat_recheck_attempts(&source_id, Some(&digest), &note)
+            });
+        },
+        move |path| {
+            let (database_path, source_id, notes, replaced) = &back;
+            let Some((id, reason)) = notes.get(path) else {
+                return;
+            };
+            let earlier = replaced.lock().ok().and_then(|mut all| all.remove(id));
+            if let Some(earlier) = earlier {
+                let _ = Database::open_existing(database_path).and_then(|mut db| {
+                    db.take_back_dat_recheck_attempt(*id, source_id, reason, earlier.as_ref())
+                });
+            }
+        },
+    )
+}
 
 /// What an earlier check that saved nothing means for reading a game again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1789,7 +1930,8 @@ pub enum PriorAttempt {
     /// only a CRC match, formats or evidence the catalogue cannot settle):
     /// the same file against the same catalogue bytes gives it again.
     Settled,
-    /// The failure can pass, and it was less than a day ago.
+    /// The failure can pass, and it was less than a day ago (a week when the
+    /// file keeps taking too long).
     RetryLater,
     /// The failure can pass, and an automatic run may try it again now.
     RetryDue,
@@ -1848,12 +1990,54 @@ pub fn prior_attempt(
     if catalogue_sha256 == Some(then) && reason_is_definitive(&note.reason) {
         return Some(PriorAttempt::Settled);
     }
-    let due = crate::format_unix_timestamp_utc(now_unix - TEMPORARY_FAILURE_RETRY_AFTER_SECS);
+    let wait = if timeouts(&note.reason) >= TIMEOUTS_BEFORE_A_LONG_WAIT {
+        LONG_WAIT_SECS
+    } else {
+        TEMPORARY_FAILURE_RETRY_AFTER_SECS
+    };
+    let due = crate::format_unix_timestamp_utc(now_unix - wait);
     Some(if note.attempted_at.as_str() > due.as_str() {
         PriorAttempt::RetryLater
     } else {
         PriorAttempt::RetryDue
     })
+}
+
+/// The games whose saved result no longer applies and that no automatic run
+/// reads again yet: for each such result [`prior_attempt`] says to wait.
+pub(super) fn next_try_waits(
+    attempts: &[crate::database::DatRecheckAttempt],
+    rows_by_game: &HashMap<i64, Vec<crate::database::SavedDatEvidenceRow>>,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+) -> std::collections::HashSet<i64> {
+    let now_unix = crate::retroachievements::now_unix_seconds();
+    let waiting = attempts.iter().filter_map(|note| {
+        let row = rows_by_game
+            .get(&note.archive_id)?
+            .iter()
+            .find(|row| row.dat_source_id == note.dat_source_id)?;
+        let sha = catalogues
+            .get(&note.dat_source_id)
+            .and_then(|catalogue| catalogue.sha256.as_deref())
+            .map(|sha| match row.platform.as_deref() {
+                Some(platform) => super::dim_contents::answer_digest(platform, sha),
+                None => sha.to_string(),
+            });
+        (prior_attempt(note, sha.as_deref(), &note.path, now_unix)
+            == Some(PriorAttempt::RetryLater))
+        .then_some((note.archive_id, note.dat_source_id.as_str()))
+    });
+    let waiting: std::collections::HashSet<(i64, &str)> = waiting.collect();
+    waiting
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| {
+            rows_by_game[id]
+                .iter()
+                .filter(|row| row.status != SavedDatEvidenceStatus::Current)
+                .all(|row| waiting.contains(&(*id, row.dat_source_id.as_str())))
+        })
+        .collect()
 }
 
 /// The last check of a game that saved no result.
@@ -1910,7 +2094,7 @@ fn rom_kinds(resolved: &ResolvedCatalogue, platform: &str) -> BTreeSet<String> {
         .parsed
         .games
         .iter()
-        .flat_map(|game| &game.roms)
+        .flat_map(|game| game.all_roms())
         .filter_map(|rom| {
             Path::new(&rom.name)
                 .extension()
@@ -1963,13 +2147,6 @@ pub(crate) fn no_catalogue_lists_kind(
     KINDS_NEEDING_THEIR_OWN_LIST.contains(&ext.as_str()) && !kinds.contains(&ext)
 }
 
-/// See [`PoolCatalogue::rank`].
-fn naming_rank(ecosystem: super::model::DatEcosystem, name: &str) -> u8 {
-    use super::model::DatEcosystem as E;
-    let base = u8::from(!matches!(ecosystem, E::NoIntro | E::Redump));
-    base + 2 * u8::from(name.contains('('))
-}
-
 /// When every catalogue that named the file matched it by SHA-1 or SHA-256 on
 /// the same read, the file is one exact dump whatever each list calls it: the
 /// names differ by naming convention, not identity. Then the catalogue of the
@@ -2007,7 +2184,71 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
     best.filter(|_| !tied).map(|(_, index, _)| index)
 }
 
+/// A MAME software list only supports. When a catalogue that is no software
+/// list verified the file (a CRC-only "probable" answer does not count: it
+/// neither names nor contradicts, so a list that verified by SHA-1 decides), the list's own answer - its
+/// short code, "several entries", "maybe not the whole game" - neither names
+/// the file nor blocks the match; the list stays only in the same-read check
+/// and among the saved rows. Alone, a list decides as it always did. One
+/// helper for the one place the answers are judged.
 fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
+    let is_list = |index: usize| ranks.get(index) == Some(&u8::MAX);
+    if !(0..seen.len()).any(is_list) {
+        return settle_among(seen, names, ranks);
+    }
+    let another_names_it = seen
+        .iter()
+        .enumerate()
+        .any(|(index, answer)| !is_list(index) && matches!(answer, Seen::Verified(_)));
+    let list_verified = seen
+        .iter()
+        .enumerate()
+        .any(|(index, answer)| is_list(index) && matches!(answer, Seen::Verified(_)));
+    // Another catalogue verified: the lists' answers are set aside. Only a
+    // list verified (by SHA-1) while the others are CRC-only "probable": those
+    // neither name nor contradict, the list decides as if it were alone.
+    let masked: Vec<Seen> = seen
+        .iter()
+        .enumerate()
+        .map(|(index, answer)| match answer {
+            _ if another_names_it && is_list(index) => Seen::NoEntry,
+            Seen::Probable(_) if !another_names_it && list_verified && !is_list(index) => {
+                Seen::NoEntry
+            }
+            _ => answer.clone(),
+        })
+        .collect();
+    if !another_names_it && !list_verified {
+        return settle_among(seen, names, ranks);
+    }
+    match settle_among(&masked, names, ranks) {
+        Settled::Match(mut verified) if another_names_it => {
+            // The lists that verified the same bytes are saved too, but only
+            // when they read the same content from the same file.
+            let first = verified.iter().find_map(|index| match &seen[*index] {
+                Seen::Verified(identity) => Some(identity),
+                _ => None,
+            });
+            for (index, answer) in seen.iter().enumerate() {
+                if let (true, Seen::Verified(identity), Some(first)) =
+                    (is_list(index), answer, first)
+                {
+                    if !same_read(identity, first) {
+                        return Settled::Unsettled(
+                            "The file changed while it was being checked".into(),
+                        );
+                    }
+                    verified.push(index);
+                }
+            }
+            verified.sort_unstable();
+            Settled::Match(verified)
+        }
+        other => other,
+    }
+}
+
+fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     if let Some((index, Seen::Unsettled(why))) = seen
         .iter()
         .enumerate()
@@ -2271,6 +2512,7 @@ fn screen_pool(
     cancel: &AtomicBool,
     progress: &dyn Fn(ReauditProgress),
     hash_cache: &Path,
+    earlier: &HashMap<i64, u32>,
 ) -> Result<PoolScreen, PoolFailure> {
     let set_failure = |reason: String| PoolFailure::Set {
         reason,
@@ -2286,6 +2528,15 @@ fn screen_pool(
     };
     // Every archive is unpacked once for all of them.
     let _screening = super::sources::archive_reads::Screening::begin();
+    let planned = group.pool.iter();
+    let planned = planned.map(|c| (c.source_id.clone(), c.sha256.clone()));
+    let _noting = note_long_reads(
+        database_path,
+        rows,
+        &group.source_id,
+        crate::database::CatalogueSet::new(&group.platform, planned.collect()).sha256(),
+        earlier,
+    );
     let mut watch = None;
     for (index, catalogue) in group.pool.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -2384,6 +2635,7 @@ fn run_pool_set(
     cancel: &AtomicBool,
     progress: &dyn Fn(ReauditProgress),
     hash_cache: &Path,
+    earlier: &HashMap<i64, u32>,
 ) -> SetOutcome {
     let mut rows: BTreeMap<i64, PathBuf> = set
         .iter()
@@ -2422,6 +2674,7 @@ fn run_pool_set(
             cancel,
             progress,
             hash_cache,
+            earlier,
         ) {
             Ok(screen) => break screen,
             Err(PoolFailure::Group(reason)) => {
@@ -2735,6 +2988,7 @@ fn run_locked(
         ..Default::default()
     };
     let mut done = 0usize;
+    let earlier = earlier_timeouts(database_path);
     // Loose-file hashes shared by the catalogues of one set; private to this
     // run and removed with it.
     let hash_cache = if plan.groups.iter().any(|g| !g.pool.is_empty()) {
@@ -2773,6 +3027,7 @@ fn run_locked(
                     cancel,
                     progress,
                     &cache.path().join("loose-hashes.json"),
+                    &earlier,
                 ),
                 _ => run_set(
                     database_path,
@@ -2782,6 +3037,7 @@ fn run_locked(
                     trusted,
                     cancel,
                     progress,
+                    &earlier,
                 ),
             };
             let by_path: HashMap<&Path, &ReauditItem> =
@@ -2822,7 +3078,9 @@ fn run_locked(
                 }
                 for unchecked in &totals.unchecked {
                     if let Some(item) = by_path.get(unchecked.path.as_path()) {
-                        notes.push((item.archive_id, item.path.clone(), unchecked.reason.clone()));
+                        let before = earlier.get(&item.archive_id).copied().unwrap_or(0);
+                        let reason = counting_timeouts(unchecked.reason.clone(), before);
+                        notes.push((item.archive_id, item.path.clone(), reason));
                     }
                 }
                 progress(ReauditProgress::SetSaved {
@@ -3009,3 +3267,7 @@ pub fn recheck_game(
     };
     Ok(GameRecheck { plan, report })
 }
+
+#[cfg(test)]
+#[path = "reaudit_settle_tests.rs"]
+mod settle_tests;

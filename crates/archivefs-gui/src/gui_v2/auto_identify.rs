@@ -13,12 +13,15 @@ use archivefs_core::dat::auto_identify::{
     AutoPassHeld, AutoPassInputs, AutoPassLimits, AutoPassPlans, AutoPassProgress, AutoPassReport,
     AutoPhase, PlannedGames, lower_this_thread_priority, run_background_pass_reusing,
 };
-use archivefs_core::dat::collection_counts::{CollectionCounts, WaitingFor};
+use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts, WaitingFor};
 use archivefs_core::dat::configured_catalogues::same_catalogues;
 use archivefs_core::dat::reaudit::{ReauditCatalogues, ReauditProgress, show_progress_in};
-use archivefs_core::dat::workflow_status::{GameCounts, HoldReason, LastCount, Work, WorkKind};
+use archivefs_core::dat::workflow_status::{
+    CountAt, GameCounts, HoldReason, LastCount, VerifiedNow, Work, WorkKind,
+};
 use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -184,11 +187,17 @@ pub(super) struct State {
     /// The collection counted once (see [`CollectionCounts`]); kept while a
     /// newer count is being made so the line never blinks away.
     pub counts: Option<CollectionCounts>,
+    /// Its parts by system, shared with the page that shows them.
+    by_system: Option<Arc<BTreeMap<String, Buckets>>>,
+    /// Goes up with each new count, for what is worked out from one.
+    pub counts_made: u64,
     /// The same count as the shared status shows it.
     status_counts: Option<LastCount>,
     /// The last count of an earlier run, read from its small file.
     last_count: Option<Receiver<Option<LastCount>>>,
     counts_error: Option<String>,
+    /// What the loaded library says about its verified games, as on Home.
+    pub(super) library_numbers: VerifiedNow,
     counts_receiver: Option<Receiver<Result<CollectionCounts, String>>>,
     /// Raised by Pause: the count under way gives up.
     counts_cancel: Option<Arc<AtomicBool>>,
@@ -206,6 +215,19 @@ pub(super) struct State {
     extras_applied: Vec<(String, String)>,
     /// The library or the results changed since the last count.
     counts_stale: bool,
+    /// Which catalogues are without a system, as the catalogue page last said.
+    lists_seen: Option<u64>,
+    /// How often the catalogues changed, and how often something else loaded
+    /// the library again.
+    lists_changed: u64,
+    library_loaded: u64,
+    /// Both when the running count began, and when the one that is shown did.
+    /// `None` before the first count of this run.
+    counting_lists: (u64, u64),
+    lists_counted: Option<(u64, u64)>,
+    /// Tests of the window set a count without making one.
+    #[cfg(test)]
+    counted_for_test: bool,
 }
 
 impl Default for State {
@@ -240,9 +262,12 @@ impl Default for State {
             gaming_checked: None,
             gaming_look: None,
             counts: None,
+            by_system: None,
+            counts_made: 0,
             status_counts: None,
             last_count: None,
             counts_error: None,
+            library_numbers: VerifiedNow::default(),
             counts_receiver: None,
             counts_cancel: None,
             counts_progress: Arc::default(),
@@ -252,6 +277,13 @@ impl Default for State {
             extras_answer: None,
             extras_applied: Vec::new(),
             counts_stale: true,
+            lists_seen: None,
+            lists_changed: 0,
+            library_loaded: 0,
+            counting_lists: (0, 0),
+            lists_counted: None,
+            #[cfg(test)]
+            counted_for_test: false,
         }
     }
 }
@@ -284,7 +316,8 @@ impl State {
     /// while a pass runs (its messages do not wake the window), and when the
     /// next pass is due. `None` when nothing is pending.
     pub(super) fn wake_after(&self, now: Instant) -> Option<Duration> {
-        if self.busy() || self.pausing() {
+        // A count shows how far it is, and its end, also in a window left alone.
+        if self.busy() || self.pausing() || self.counts_receiver.is_some() {
             return Some(WHILE_RUNNING);
         }
         if !self.enabled || self.stopped_for_session {
@@ -339,6 +372,7 @@ impl State {
             // A scan, a catalogue change or another page reloaded the library.
             self.counts_stale = true;
             if !std::mem::take(&mut self.own_reload) {
+                self.library_loaded += 1;
                 self.forget_plans();
                 self.ask(now + FIRST_DELAY);
             }
@@ -548,11 +582,48 @@ impl State {
                     .push((source_id.to_string(), platform.to_string()));
             }
             self.counts_stale = true;
+            self.lists_changed += 1;
             // The list belongs to another system now; what was planned with it
             // does not hold, although the lists themselves are the same.
             self.forget_plans();
         }
         self.extras_answer = Some(answer);
+    }
+
+    /// The catalogue page says which catalogues are without a system. That
+    /// changes at once, for example with Undo; how many of them the games wait
+    /// for is known only after the next count.
+    pub(super) fn note_lists(&mut self, lists: Option<u64>) {
+        let Some(lists) = lists else {
+            return;
+        };
+        let seen = self.lists_seen.replace(lists);
+        if seen.is_some_and(|seen| seen != lists) {
+            self.lists_changed += 1;
+            self.counts_stale = true;
+        }
+    }
+
+    /// The catalogues changed after the count that is shown began. One from
+    /// before this start counts as made with the catalogues as they were then.
+    fn lists_outdated(&self) -> bool {
+        #[cfg(test)]
+        if self.counted_for_test {
+            return false;
+        }
+        let counted = self.lists_counted.map_or(0, |(lists, _)| lists);
+        !self.nothing_scanned && counted != self.lists_changed
+    }
+
+    /// The catalogues are the same, but the library was loaded again after
+    /// that count, or it is from before this start.
+    fn lists_last_known(&self) -> bool {
+        #[cfg(test)]
+        if self.counted_for_test {
+            return false;
+        }
+        let library = self.lists_counted.map(|(_, library)| library);
+        !self.nothing_scanned && !self.lists_outdated() && library != Some(self.library_loaded)
     }
 
     pub(super) fn counts_wanted(&self, frame: Frame) -> bool {
@@ -578,6 +649,7 @@ impl State {
         self.counts_cancel = Some(cancel.clone());
         self.counts_receiver = Some(receiver);
         self.counts_stale = false;
+        self.counting_lists = (self.lists_changed, self.library_loaded);
         let progress = Arc::new(AtomicU64::new(0));
         self.counts_progress = progress.clone();
         self.counts_moved = None;
@@ -626,16 +698,29 @@ impl State {
             }
             Ok(Ok(counts)) => {
                 self.status_counts = Some(LastCount::from_collection(&counts));
+                // What a list EmuWiz keeps did is not to be told apart from
+                // what the person's own did.
+                let own_lists_only = counts.by_system.iter().filter(|(system, _)| {
+                    counts.lists_for(system).is_none_or(|lists| !lists.managed)
+                });
+                let own_lists_only = own_lists_only.map(|(one, part)| (one.clone(), part.clone()));
+                self.by_system = Some(Arc::new(own_lists_only.collect()));
                 // An update of the catalogues arrived meanwhile: nobody has to ask.
                 self.counts_stale |= counts.catalogues_changed;
+                self.lists_changed += u64::from(counts.catalogues_changed);
+                self.lists_counted = Some(self.counting_lists);
                 // A library that can be counted has been scanned.
                 self.nothing_scanned = false;
                 self.counts = Some(counts);
+                self.counts_made += 1;
                 self.counts_error = None;
                 self.counts_receiver = None;
             }
             Ok(Err(error)) => {
                 self.nothing_scanned = is_never_scanned(&error);
+                if !self.nothing_scanned {
+                    log::warn!("the collection could not be counted: {error}");
+                }
                 self.counts_error = (!self.nothing_scanned).then_some(error);
                 self.counts_receiver = None;
             }
@@ -658,9 +743,14 @@ impl State {
         if self.counts_receiver.is_some() && !self.stopped_for_session {
             return Some("Counting your collection…".into());
         }
-        self.counts_error
-            .as_ref()
-            .map(|error| format!("The collection could not be counted: {error}"))
+        self.counts_error.as_ref().map(|_| LIBRARY_AWAY.to_string())
+    }
+
+    /// The numbers shown are being counted again.
+    pub(super) fn counting_again(&self) -> bool {
+        self.counts.is_some()
+            && !self.stopped_for_session
+            && (self.counts_stale || self.counts_receiver.is_some())
     }
 
     /// Counts again, when the last count could not be made.
@@ -723,14 +813,41 @@ impl State {
                 })
             },
             updating: updating && !waits_for_game,
+            count_at: self.counts_receiver.is_some().then(|| {
+                if self.counts_stand_still {
+                    CountAt::StandsStill
+                } else {
+                    CountAt::LookedAt(self.counts_progress.load(Ordering::Relaxed))
+                }
+            }),
             waits_for_game,
             last_known: self.counts.is_none() && last.is_some() && !self.nothing_scanned,
+            lists_outdated: self.lists_outdated(),
+            lists_last_known: self.lists_last_known(),
             change: last.as_ref().and_then(|last| last.change),
             systems_without_catalogue: last
                 .map(|last| last.systems_without_catalogue)
                 .unwrap_or_default(),
+            by_system: self.by_system.clone(),
             unreadable: self.counts_error.is_some(),
+            library: self.library_numbers,
         }
+    }
+
+    /// The count set for a test is an old one from now on: of other
+    /// catalogues, or only of the library before it was loaded again.
+    #[cfg(test)]
+    pub(super) fn count_is_old_for_test(&mut self, other_catalogues: bool) {
+        self.counted_for_test = false;
+        // The page may have opened its list after the count was set.
+        self.lists_counted = Some((self.lists_changed, self.library_loaded));
+        self.lists_changed += u64::from(other_catalogues);
+        self.library_loaded += 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_count_for_test(&mut self, last: Option<LastCount>) {
+        self.status_counts = last;
     }
 
     #[cfg(test)]
@@ -739,7 +856,10 @@ impl State {
         let waits = |system: &&str| SystemWithoutCatalogue {
             system: (*system).into(),
             games: 3,
+            ..Default::default()
         };
+        self.counted_for_test = true;
+        self.lists_counted = Some((self.lists_changed, self.library_loaded));
         self.status_counts = Some(LastCount {
             systems_without_catalogue: systems.iter().map(waits).collect(),
             ..Default::default()
@@ -847,6 +967,7 @@ impl State {
                 }
                 self.saved |= report.saved() > 0;
                 self.counts_stale |= report.saved() > 0 || report.catalogues_changed;
+                self.lists_changed += u64::from(report.catalogues_changed);
                 self.totals.read += report.read();
                 self.totals.verified += report.verified();
                 self.totals.no_match += report.no_match();
@@ -997,8 +1118,22 @@ impl State {
             }
             ui.weak(self.status_line());
         });
+        let last = self.status_counts.as_ref().map(|last| &last.games);
+        let verified = self
+            .library_numbers
+            .sentence(last.map(|games| (games.verified, games.games)));
+        if let Some(verified) = &verified {
+            ui.label(verified);
+        }
         if let Some(line) = self.counts_line() {
-            ui.weak(line);
+            if self.counts.is_some() && verified.is_some() {
+                egui::CollapsingHeader::new("What about the others?")
+                    .id_salt("identify-parts")
+                    .default_open(cfg!(test))
+                    .show(ui, |ui| ui.weak(line));
+            } else {
+                ui.weak(line);
+            }
         }
         if self.enabled && self.show_remote_offer(ui, now) {
             changed = Some(self.enabled);
@@ -1139,10 +1274,11 @@ fn gate_plain_text(why: &str) -> Option<String> {
 /// One plain sentence of the counts, each game in exactly one part.
 pub(super) fn counts_text(c: &CollectionCounts) -> String {
     let a = &c.all;
-    let mut parts = vec![format!("{} verified", count(a.verified))];
+    let verified = a.verified.saturating_sub(a.verified_unconfirmed);
+    let mut parts = vec![format!("{} verified", count(verified))];
     if a.verified_unconfirmed > 0 {
         parts.push(format!(
-            "{} of those previously matched, content unconfirmed",
+            "{} matched before, on storage that cannot show whether the file changed since",
             count(a.verified_unconfirmed)
         ));
     }
@@ -1152,16 +1288,23 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
             count(a.arcade_sets_checked)
         ));
     }
-    if a.checked_no_match > 0 {
+    let (no_match, unsettled) = c.compared_with_special_lists();
+    if a.checked_no_match > no_match {
         parts.push(format!(
             "{} checked, no catalogue entry",
-            count(a.checked_no_match)
+            count(a.checked_no_match - no_match)
         ));
     }
-    if a.checked_unsettled > 0 {
+    if a.checked_unsettled > unsettled {
         parts.push(format!(
             "{} checked but not settled",
-            count(a.checked_unsettled)
+            count(a.checked_unsettled - unsettled)
+        ));
+    }
+    if no_match + unsettled > 0 {
+        parts.push(format!(
+            "{} checked with special lists only, no normal game list yet",
+            count(no_match + unsettled)
         ));
     }
     if a.needs_choice > 0 {
@@ -1179,6 +1322,12 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
             count(a.ready_to_check)
         ));
     }
+    if a.tried_again_later > 0 {
+        parts.push(format!(
+            "{} not checked yet, tried again by itself",
+            count(a.tried_again_later)
+        ));
+    }
     for (why, n) in &a.waiting {
         let why = match why {
             WaitingFor::SystemKnown => "system not known yet",
@@ -1194,6 +1343,11 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     }
     if a.unplaced > 0 {
         parts.push(format!("{} not placed", count(a.unplaced)));
+    }
+    if c.installed_games > 0 {
+        parts.push(archivefs_core::dat::workflow_status::installed_games(
+            c.installed_games,
+        ));
     }
     let history = if c.historical_records > 0 {
         format!(
@@ -1213,7 +1367,7 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     };
     format!(
         "Your collection: {} current games: {}.{history}{moved}",
-        count(a.current_games.saturating_sub(a.file_moved)),
+        count(a.current_games.saturating_sub(a.file_moved) + c.installed_games),
         parts.join(", ")
     )
 }
@@ -1232,6 +1386,12 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
             why.push(format!(
                 "{} queued for automatic checking",
                 count(b.ready_to_check)
+            ));
+        }
+        if b.tried_again_later > 0 {
+            why.push(format!(
+                "{} not checked yet, tried again by itself",
+                count(b.tried_again_later)
             ));
         }
         if let Some(n) = b.waiting.get(&WaitingFor::Catalogue) {
@@ -1261,11 +1421,19 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
         for (reason, n) in &b.unsettled_reasons {
             why.push(format!("{} checked but not settled: {reason}", count(*n)));
         }
+        let compared = b.checked_no_match + b.checked_unsettled > 0;
+        if compared && c.lists_for(system).is_some_and(|lists| !lists.normal) {
+            why.push("no normal game list is in use yet".into());
+        }
         lines.push((open, format!("{system}: {}.", why.join("; "))));
     }
     lines.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     lines.into_iter().map(|(_, line)| line).take(12).collect()
 }
+
+/// Said when the library cannot be read. It is counted again as soon as the
+/// library loads; the technical reason is in the log.
+const LIBRARY_AWAY: &str = "EmuWiz cannot count your games right now, because your library cannot be read. It may still be checking or repairing it. The games are counted by themselves when it is back.";
 
 /// What is said while the profile has not scanned a game folder.
 pub(super) const NOTHING_SCANNED_SUMMARY: &str =
@@ -1538,8 +1706,21 @@ impl super::App {
         }
     }
 
+    /// [`super::library::Library::verified_now`], also before there is a
+    /// library to ask.
+    pub(super) fn verified_now(&self) -> VerifiedNow {
+        if self.loaded {
+            self.library.verified_now()
+        } else if self.library_read_failed() {
+            VerifiedNow::NotRead
+        } else {
+            VerifiedNow::Reading
+        }
+    }
+
     /// The card on Check Games.
     pub(super) fn show_auto_identify(&mut self, ui: &mut egui::Ui) {
+        self.auto_identify.library_numbers = self.verified_now();
         if self.auto_identify.show(ui, Instant::now()).is_some() {
             self.preferences_dirty = Some(Instant::now());
         }

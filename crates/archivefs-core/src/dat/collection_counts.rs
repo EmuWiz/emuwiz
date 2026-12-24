@@ -16,18 +16,25 @@
 //! without a match, needs a choice, needs checking again, ready to check, or
 //! waiting (with the reason). So the six parts always add up to
 //! `current_games`, whatever number of catalogue results a game has.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::auto_identify::PlannedGames;
-use super::catalogue_selection::CatalogueInventoryInputs;
+use super::catalogue_selection::{CatalogueInventoryInputs, ListsInUse};
 use super::configured_catalogues::{
     ConfiguredCatalogue, configured_catalogues, resolve_configured_catalogue_in, same_catalogues,
+};
+use super::game_check::CheckWhy;
+use super::open_decisions::{
+    NamedEntries, OpenDecisions, named_entries, names_entries, unknown_folders,
 };
 use super::reaudit::{
     FirstMatchScope, FirstMatchWait, old_location_rows, plan_first_matching_in, unless_stopped,
 };
 use crate::Database;
+use crate::catalogue_health::{
+    FolderFinding, finding_at, missing_is_known, storage_findings_or_unconfirmed,
+};
 use crate::database::{SavedDatEvidenceRow, SavedDatEvidenceStatus};
 
 /// Why a current game that has no result cannot be checked right now.
@@ -56,29 +63,40 @@ pub struct Buckets {
     /// Of `verified`: matched earlier, on storage (an archive mount) that
     /// cannot confirm the file is unchanged. Never shown as fully verified.
     pub verified_unconfirmed: usize,
-    /// Arcade set directories audited by the MAME collection tools.
+    /// Checked as whole sets against an arcade list. A game a catalogue also
+    /// lists exactly is `verified`, as on every other page.
     pub arcade_sets_checked: usize,
+    /// Of `arcade_sets_checked`: complete, with all the sets they need.
+    pub arcade_sets_complete: usize,
     /// Checked against the installed catalogues and listed in none.
     pub checked_no_match: usize,
-    /// Read, but the catalogues could not settle it (several entries fit,
-    /// the catalogues disagree, the archive's contents cannot be matched).
+    /// Read, but the catalogues could not settle it (the entries only resemble
+    /// it or disagree, the archive's contents cannot be matched).
     /// Not tried again until the file or a catalogue changes.
     pub checked_unsettled: usize,
     /// Why, in plain words, and how many.
     pub unsettled_reasons: BTreeMap<String, usize>,
-    /// More than one catalogue entry fits; waits for a choice.
+    /// The file's exact contents are listed under more than one title; waits
+    /// for a person's choice. Only games where choosing settles it: entries
+    /// that merely resemble the file, or disagree, are `checked_unsettled`.
     pub needs_choice: usize,
-    /// No current result, and a scan found the file gone from this place
-    /// (`last_verified_missing_at`): an old location the file left, often with
-    /// the same game now verified at its new place. Not a game that still needs
-    /// checking, so it is never queued or counted as unchecked. Nothing is
-    /// deleted or merged; Clean Up Library can tidy such records. A game that
-    /// already has a result keeps it and is counted by that result.
+    /// A scan found the file gone from this place (`last_verified_missing_at`)
+    /// while the folder's own storage is there: an old location the file left,
+    /// often with the same game now verified at its new place. Decided before
+    /// anything else, whatever result was once saved for it, so it is never
+    /// queued or counted as a game. Nothing is deleted or merged; Clean Up
+    /// Library can tidy such records.
     pub file_moved: usize,
     /// An earlier result is no longer current (file or catalogue changed).
     pub needs_checking_again: usize,
+    /// Of `needs_checking_again`: the last try did not finish, and the next
+    /// one waits as in `tried_again_later`.
+    pub checked_again_later: usize,
     /// No result yet; accessible, with a catalogue that can check it now.
     pub ready_to_check: usize,
+    /// No result yet: the last try could not read the file. Tried again by
+    /// itself after a day, or a week when it keeps taking too long.
+    pub tried_again_later: usize,
     /// No result yet and not checkable now, with the reason.
     pub waiting: BTreeMap<WaitingFor, usize>,
     /// Games none of the above could place. Always 0 unless a new state
@@ -93,7 +111,10 @@ impl Buckets {
 
     /// Games that still need a result: nothing saved yet, or no longer current.
     pub fn unchecked(&self) -> usize {
-        self.ready_to_check + self.waiting_total() + self.needs_checking_again
+        self.ready_to_check
+            + self.tried_again_later
+            + self.waiting_total()
+            + self.needs_checking_again
     }
 
     fn parts(&self) -> usize {
@@ -105,6 +126,7 @@ impl Buckets {
             + self.file_moved
             + self.needs_checking_again
             + self.ready_to_check
+            + self.tried_again_later
             + self.waiting_total()
             + self.unplaced
     }
@@ -114,10 +136,16 @@ impl Buckets {
 pub struct CollectionCounts {
     pub archive_records: usize,
     pub historical_records: usize,
-    /// The whole collection.
+    /// Games an emulator installed itself. They are the person's games, but no
+    /// catalogue lists them, so they are in none of the parts below.
+    pub installed_games: usize,
+    /// The whole collection, without those.
     pub all: Buckets,
     /// The same, for each system (`"(no system)"` for games without one).
     pub by_system: BTreeMap<String, Buckets>,
+    /// The systems with a catalogue in use, and what kind. Without a normal
+    /// game list most of their games stay unverified, however many are checked.
+    pub lists: BTreeMap<String, ListsInUse>,
     /// Installed extras lists that name games the person has but are not
     /// used for their system yet; a proposal only.
     pub extras: Vec<super::extras_lists::ExtrasProposal>,
@@ -127,6 +155,12 @@ pub struct CollectionCounts {
     /// parts above use (see [game_check](super::game_check)). Verified games,
     /// arcade sets and old locations are not listed.
     pub by_game: HashMap<i64, super::game_check::GameCheck>,
+    /// What only a person can decide: the titles behind `needs_choice`, and
+    /// the folders behind the games that wait for a system.
+    pub decisions: super::open_decisions::OpenDecisions,
+    /// For each system, the catalogue families any saved result of its games
+    /// came from: what has been tried when a game is in no catalogue.
+    pub families_used: BTreeMap<String, BTreeSet<super::model::DatEcosystem>>,
     /// The catalogues kept changing while the games were counted, so these
     /// numbers are out of date already: the caller counts again by itself.
     pub catalogues_changed: bool,
@@ -140,6 +174,40 @@ impl std::ops::Deref for CollectionCounts {
 }
 
 impl CollectionCounts {
+    /// The lists in use for `system`. `None`: there is none.
+    pub fn lists_for(&self, system: &str) -> Option<ListsInUse> {
+        let known = crate::canonical_platform_for_alias(system).unwrap_or(system);
+        let of_it = self
+            .lists
+            .iter()
+            .filter(|(one, _)| super::catalogue_recognition::same_platform(one, known))
+            .map(|(_, lists)| *lists);
+        of_it.reduce(|a, b| ListsInUse {
+            normal: a.normal || b.normal,
+            managed: a.managed || b.managed,
+        })
+    }
+
+    /// Only special lists are in use for `system`: what they do not name says
+    /// nothing about a game, so it waits for a normal list.
+    pub fn special_lists_only(&self, system: &str) -> bool {
+        self.lists_for(system).is_some_and(|lists| !lists.normal)
+    }
+
+    /// Games compared with special lists only: how many of
+    /// `checked_no_match`, and how many of `checked_unsettled`.
+    pub fn compared_with_special_lists(&self) -> (usize, usize) {
+        let systems = self.by_system.iter();
+        systems
+            .filter(|(system, _)| self.special_lists_only(system))
+            .fold((0, 0), |(no_match, unsettled), (_, part)| {
+                (
+                    no_match + part.checked_no_match,
+                    unsettled + part.checked_unsettled,
+                )
+            })
+    }
+
     /// Whether the parts add up to the current games, for the collection and
     /// for every system.
     pub fn is_consistent(&self) -> bool {
@@ -275,10 +343,17 @@ fn counts_and_plan_from(
 /// What a count knows about the games, read with one list of the catalogues.
 struct Gathered {
     archives: Vec<crate::PersistedArchive>,
+    /// Storage that is away or cannot be relied on now.
+    storage: Vec<FolderFinding>,
     historical: HashSet<i64>,
     rows_by_game: HashMap<i64, Vec<SavedDatEvidenceRow>>,
     reasons: HashMap<i64, String>,
-    arcade_sets: HashSet<i64>,
+    /// Games with an earlier result whose next try waits.
+    later: HashSet<i64>,
+    installed_games: usize,
+    arcade_sets: HashMap<i64, bool>,
+    named: NamedEntries,
+    confirmed_folders: Vec<crate::confirmed_folders::Rule>,
     plan: super::reaudit::FirstMatchPlan,
 }
 
@@ -295,6 +370,12 @@ fn gather(
 
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let archives = db.load_archives().map_err(|e| e.to_string())?;
+    let marked = |one: &crate::PersistedArchive| one.last_verified_missing_at.is_some();
+    let storage = if archives.iter().any(marked) {
+        storage_findings_or_unconfirmed(&db, &crate::bounded_paths::PathGate::new())
+    } else {
+        Vec::new()
+    };
     let historical: HashSet<i64> = old_location_rows(&db, database_path, &archives)?;
     let mut rows_by_game: HashMap<i64, Vec<SavedDatEvidenceRow>> = HashMap::new();
     for row in db
@@ -303,13 +384,21 @@ fn gather(
     {
         rows_by_game.entry(row.archive_id).or_default().push(row);
     }
-    let reasons: HashMap<i64, String> = db
-        .dat_recheck_attempts()
-        .map_err(|e| e.to_string())?
+    let attempts = db.dat_recheck_attempts().map_err(|e| e.to_string())?;
+    let later = super::reaudit::next_try_waits(&attempts, &rows_by_game, configured);
+    let installed_games = db.shown_installed_games().map_err(|e| e.to_string())?;
+    let reasons: HashMap<i64, String> = attempts
         .into_iter()
         .map(|attempt| (attempt.archive_id, attempt.reason))
         .collect();
     let arcade_sets = audited_sets(database_path)?;
+    let named =
+        named_entries(&db, &archives, &historical, &rows_by_game).map_err(|e| e.to_string())?;
+    // Unreadable confirmations change only what is said about a folder.
+    let confirmed_folders =
+        crate::confirmed_folders::load(&crate::confirmed_folders::store_path(database_path))
+            .map(|rules| rules.rules)
+            .unwrap_or_default();
     // The same view the background pass has, so what is counted ready is
     // what the pass will read.
     let plan = plan_first_matching_in(
@@ -325,10 +414,15 @@ fn gather(
     )?;
     Ok(Gathered {
         archives,
+        storage,
         historical,
         rows_by_game,
         reasons,
+        later,
+        installed_games,
         arcade_sets,
+        named,
+        confirmed_folders,
         plan,
     })
 }
@@ -342,10 +436,15 @@ fn count_gathered(
 ) -> Result<CollectionCounts, String> {
     let Gathered {
         archives,
+        storage,
         historical,
         rows_by_game,
         reasons,
+        later,
+        installed_games,
         arcade_sets,
+        named,
+        confirmed_folders,
         plan,
     } = gathered;
     let ready: HashSet<i64> = plan
@@ -358,6 +457,8 @@ fn count_gathered(
 
     let mut counts = CollectionCounts {
         archive_records: archives.len(),
+        installed_games: *installed_games,
+        lists: super::catalogue_selection::systems_with_lists(inputs),
         ..Default::default()
     };
     for archive in archives {
@@ -376,14 +477,22 @@ fn count_gathered(
             .get(&archive.id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let marked_gone = archive.last_verified_missing_at.is_some();
         let facts = Facts {
             id: archive.id,
             rows,
             ready: &ready,
             plan,
-            arcade: arcade_sets.contains(&archive.id),
-            missing: archive.last_verified_missing_at.is_some(),
+            arcade: arcade_sets.get(&archive.id).copied(),
+            missing: marked_gone && {
+                let found = finding_at(&archive.absolute_path, storage);
+                missing_is_known(found.map(|(_, state)| state))
+            },
+            marked_gone,
+            no_system: !platforms.contains_key(&archive.id),
+            can_choose: named.titles.contains_key(&archive.id),
             reason: reasons.get(&archive.id).map(String::as_str),
+            later: later.contains(&archive.id),
             ext: archive
                 .absolute_path
                 .extension()
@@ -399,6 +508,27 @@ fn count_gathered(
         }
         place(counts.by_system.entry(system).or_default(), &facts);
     }
+    let mut decisions = OpenDecisions::default();
+    let mut no_system = Vec::new();
+    for archive in archives {
+        match counts.by_game.get(&archive.id).map(|check| &check.why) {
+            Some(CheckWhy::NeedsChoice) => {
+                decisions
+                    .titles
+                    .extend(named.titles.get(&archive.id).cloned());
+            }
+            Some(CheckWhy::Unsettled(reason)) if reason == REASON_NO_EXACT_ENTRY => {
+                decisions
+                    .nothing_to_choose
+                    .extend(named.nothing_to_choose.get(&archive.id).cloned());
+            }
+            Some(CheckWhy::Waiting(WaitingFor::SystemKnown)) => no_system.push(archive),
+            _ => {}
+        }
+    }
+    decisions.folders = unknown_folders(no_system.into_iter(), confirmed_folders);
+    counts.decisions = decisions;
+    counts.families_used = families_used(database_path)?;
     counts.extras = super::extras_lists::extras_proposals_in(configured, database_path, inputs)
         .unwrap_or_default();
     Ok(counts)
@@ -409,10 +539,19 @@ struct Facts<'a> {
     rows: &'a [SavedDatEvidenceRow],
     ready: &'a HashSet<i64>,
     plan: &'a super::reaudit::FirstMatchPlan,
-    arcade: bool,
-    /// A scan found the file gone from this place.
+    /// Checked as an arcade set, and whether that set is complete.
+    arcade: Option<bool>,
+    /// A scan found the file gone from this place, and its storage is there.
     missing: bool,
+    /// A scan marked it as gone, whether or not its storage is there now.
+    marked_gone: bool,
+    /// Nothing says which system it is for.
+    no_system: bool,
+    /// Several titles fit its exact contents: a person can settle it.
+    can_choose: bool,
     reason: Option<&'a str>,
+    /// The next try to check it again waits.
+    later: bool,
     /// The game file's extension, lower case.
     ext: String,
 }
@@ -433,21 +572,70 @@ fn current_platforms(database_path: &Path) -> Result<HashMap<i64, String>, Strin
     Ok(rows)
 }
 
-fn audited_sets(database_path: &Path) -> Result<HashSet<i64>, String> {
-    let conn =
-        crate::database::open_read_only_connection(database_path).map_err(|e| e.to_string())?;
-    let mut statement = match conn.prepare("SELECT DISTINCT archive_id FROM dat_set_audit_results")
-    {
-        Ok(statement) => statement,
-        // A library from before set audits has none.
-        Err(_) => return Ok(HashSet::new()),
-    };
-    let ids = statement
-        .query_map([], |row| row.get::<_, i64>(0))
+fn families_used(
+    database_path: &Path,
+) -> Result<BTreeMap<String, BTreeSet<super::model::DatEcosystem>>, String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        database_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut statement = conn
+        .prepare(
+            "SELECT DISTINCT p.platform, d.dat_ecosystem FROM library_dat_identities d \
+             JOIN platform_assignments p ON p.archive_id = d.archive_id AND p.is_current = 1 \
+             WHERE d.dat_ecosystem IS NOT NULL",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut used: BTreeMap<String, BTreeSet<_>> = BTreeMap::new();
+    for (system, family) in statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
-        .collect();
-    Ok(ids)
+    {
+        if let Ok(family) = serde_json::from_value(serde_json::Value::String(family)) {
+            used.entry(system).or_default().insert(family);
+        }
+    }
+    Ok(used)
+}
+
+/// The files checked as whole sets against an arcade list, and whether the set
+/// is complete. Ordinary lists were once audited by sets too: those say nothing
+/// that the saved result of the file does not say.
+fn audited_sets(database_path: &Path) -> Result<HashMap<i64, bool>, String> {
+    use super::model::DatEcosystem as E;
+    let conn =
+        crate::database::open_read_only_connection(database_path).map_err(|e| e.to_string())?;
+    let mut statement = match conn.prepare(
+        "SELECT archive_id, ecosystem, stale = 0 AND set_state_json = '\"complete\"' \
+                AND dependency_state_json IN ('\"satisfied\"', '\"not_applicable\"') \
+         FROM dat_set_audit_results WHERE archive_id IS NOT NULL",
+    ) {
+        Ok(statement) => statement,
+        // A library from before set audits has none.
+        Err(_) => return Ok(HashMap::new()),
+    };
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut sets = HashMap::new();
+    for (id, list, complete) in rows.filter_map(Result::ok) {
+        // An audit from before the kind of list was noted was an arcade one.
+        let list = list.and_then(|list| serde_json::from_str::<E>(&list).ok());
+        if list.is_none_or(|list| matches!(list, E::MAMEArcade | E::MAMESoftwareList | E::FBNeo)) {
+            *sets.entry(id).or_insert(false) |= complete;
+        }
+    }
+    Ok(sets)
 }
 
 /// What an undecided check said, in a few plain words per kind.
@@ -459,6 +647,9 @@ pub fn unsettled_text(raw: &str, ext: &str) -> String {
     }
     plain_unsettled_reason(raw)
 }
+
+/// A result that names entries, none of which the file's exact contents settle.
+pub const REASON_NO_EXACT_ENTRY: &str = "the catalogue entries found for it do not confirm it";
 
 /// The two unsettled reasons a person can settle by choosing between entries.
 pub const REASON_DIFFERENT_NAMES: &str =
@@ -493,7 +684,11 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         plan,
         arcade,
         missing,
+        marked_gone,
+        no_system,
+        can_choose,
         reason,
+        later,
         ext,
     } = facts;
     let (id, rows, ready, plan, arcade, reason) = (*id, *rows, *ready, *plan, *arcade, *reason);
@@ -507,8 +702,10 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         rows.iter()
             .any(|row| row.status == S::Current && verdict(&row.saved_verdict))
     };
-    if arcade {
-        buckets.arcade_sets_checked += 1;
+    if *missing {
+        // Its file is gone from this place: an old location, not a game the
+        // person has here, whatever was once saved for it.
+        buckets.file_moved += 1;
     } else if current(&|v| v == "verified_single_match") {
         buckets.verified += 1;
     } else if rows.iter().any(|row| {
@@ -516,16 +713,30 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
     }) {
         buckets.verified += 1;
         buckets.verified_unconfirmed += 1;
-    } else if current(&|v| matches!(v, "conflicting" | "ambiguous_multiple_candidates")) {
+    } else if let Some(complete) = arcade {
+        buckets.arcade_sets_checked += 1;
+        buckets.arcade_sets_complete += usize::from(complete);
+    } else if *can_choose {
         buckets.needs_choice += 1;
+    } else if *marked_gone {
+        // Its storage is away: nobody can know whether it is gone, and nobody
+        // is asked for the system of a game that is not here.
+        *buckets.waiting.entry(WaitingFor::FileAccess).or_insert(0) += 1;
+    } else if *no_system {
+        // An older "in no catalogue" says nothing while the system is unknown:
+        // the right catalogue was never asked.
+        *buckets.waiting.entry(WaitingFor::SystemKnown).or_insert(0) += 1;
+    } else if current(&names_entries) {
+        // Choosing would prove nothing, so nobody is asked to.
+        buckets.checked_unsettled += 1;
+        *buckets
+            .unsettled_reasons
+            .entry(REASON_NO_EXACT_ENTRY.to_string())
+            .or_insert(0) += 1;
     } else if (current(&|v| v == "no_match") && !another_list_waits)
         || plan.not_listed_games.contains(&id)
     {
         buckets.checked_no_match += 1;
-    } else if *missing {
-        // Its file is gone from this place and nothing current is saved for
-        // it: an old location, not a game waiting to be checked.
-        buckets.file_moved += 1;
     } else if rows.iter().any(|row| {
         matches!(
             row.status,
@@ -533,6 +744,7 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         )
     }) {
         buckets.needs_checking_again += 1;
+        buckets.checked_again_later += usize::from(*later);
     } else if rows.iter().any(|row| row.status == S::FileUnavailable) {
         *buckets.waiting.entry(WaitingFor::FileAccess).or_insert(0) += 1;
     } else if rows.iter().any(|row| row.status == S::CatalogueUnavailable) {
@@ -543,6 +755,8 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
             .unsettled_reasons
             .entry(unsettled_text(reason.unwrap_or(""), ext))
             .or_insert(0) += 1;
+    } else if plan.retry_later.contains(&id) {
+        buckets.tried_again_later += 1;
     } else if ready.contains(&id) {
         buckets.ready_to_check += 1;
     } else if let Some((_, wait)) = plan.waiting_games.get(&id) {
