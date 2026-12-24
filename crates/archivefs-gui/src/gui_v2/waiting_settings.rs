@@ -42,6 +42,8 @@ pub(super) struct WaitingSettings {
     /// The line each waiting launch has on the page notice, so a later state
     /// replaces it (one line per game, the latest).
     lines: HashMap<PathBuf, String>,
+    /// Old observer folders are looked for at the first look only.
+    swept: bool,
     /// Launches already told as settled: one that cannot be marked finished
     /// on disk (the journal could not be updated) is found again at every
     /// look, and is said once.
@@ -135,19 +137,23 @@ impl WaitingSettings {
         };
         let (sender, receiver) = mpsc::channel();
         self.job = Some(receiver);
+        let sweep = !std::mem::replace(&mut self.swept, true);
         let context = context.clone();
         super::backend::spawn_worker(move || {
             let items = resume_waiting_settings(&launch_roots, &[data.join("apollo")]);
             // A recovered save ends like an ordinary run: its launch folder
             // goes (never one that waits or has a choice open), and so do
-            // observer folders a closed EmuWiz left in the temp folder.
+            // observer folders a closed EmuWiz left in the temp folder (first look only).
             for item in &items {
                 clear_settled_launch(&launch_roots, item);
             }
-            archivefs_core::sram_provenance::sweep_stale_observer_folders(
-                &std::env::temp_dir(),
-                Duration::from_secs(600),
-            );
+            if sweep {
+                // Once per start, with an age no play session reaches.
+                archivefs_core::sram_provenance::sweep_stale_observer_folders(
+                    &std::env::temp_dir(),
+                    Duration::from_secs(7 * 24 * 60 * 60),
+                );
+            }
             let kept = kept_aside::list(&data.join(kept_aside::KEPT_DIR));
             let _ = sender.send(Answer { items, kept });
             context.request_repaint_after(EVERY);

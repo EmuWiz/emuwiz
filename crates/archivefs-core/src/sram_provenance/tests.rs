@@ -2920,3 +2920,17 @@ fn a_stale_observer_folder_is_swept_and_nothing_else_is() {
     assert!(!stale.exists());
     assert!(other.exists() && target.exists());
 }
+
+#[test]
+fn an_observer_folder_with_anything_else_in_it_is_never_swept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("emuwiz-sram-observer-xyz");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("observer.so"), b"x").unwrap();
+    fs::write(folder.join("capture.srm"), b"players bytes").unwrap();
+    assert_eq!(
+        sweep_stale_observer_folders(tmp.path(), std::time::Duration::ZERO),
+        0
+    );
+    assert!(folder.join("capture.srm").exists());
+}

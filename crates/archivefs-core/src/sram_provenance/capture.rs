@@ -1085,12 +1085,18 @@ pub(super) fn game_source(selection: &crate::launch::RetroArchCommandSelection) 
 /// The observer folder's name starts with this.
 const OBSERVER_DIR_PREFIX: &str = "emuwiz-sram-observer-";
 
-/// Observer folders an EmuWiz that was closed mid-play left in `tmp`. Only
-/// this user's own real folders, older than `min_age`, that no running
-/// process has mapped (the observer is loaded into the emulator); anything
-/// uncertain stays. Off the window thread only. Returns how many went.
+/// Observer folders an EmuWiz that was closed mid-play left in `tmp`. The
+/// folder holds only EmuWiz's own copy of the observer library (the
+/// emulator talks to EmuWiz over a descriptor, never through files here), so
+/// nothing of the player's can lie in it: a folder with anything else in it
+/// is never removed, only named in the log. The folder does not record which
+/// EmuWiz made it, so only this user's own real folders older than `min_age`
+/// (pass something no play session reaches) that no running process has
+/// mapped go; when this user's own process list cannot be read, nothing
+/// goes. Off the window thread, once per start. Returns how many went.
 pub fn sweep_stale_observer_folders(tmp: &Path, min_age: std::time::Duration) -> usize {
     use std::os::unix::fs::MetadataExt;
+    let me = unsafe { libc::geteuid() };
     let Ok(entries) = fs::read_dir(tmp) else {
         return 0;
     };
@@ -1109,19 +1115,34 @@ pub fn sweep_stale_observer_folders(tmp: &Path, min_age: std::time::Duration) ->
             };
             meta.is_dir()
                 && !meta.file_type().is_symlink()
-                && meta.uid() == unsafe { libc::geteuid() }
+                && meta.uid() == me
                 && meta
                     .modified()
                     .ok()
                     .and_then(|at| at.elapsed().ok())
                     .is_some_and(|age| age >= min_age)
         })
+        .filter(|path| {
+            // Only what EmuWiz put there: the one library file.
+            let names: Vec<_> = fs::read_dir(path)
+                .map(|it| it.filter_map(Result::ok).map(|e| e.file_name()).collect())
+                .unwrap_or_default();
+            let ours = names.len() == 1 && names[0] == "observer.so";
+            if !ours {
+                log::warn!(
+                    "An old observer folder holds more than EmuWiz's library and is left as it is: {}",
+                    path.display()
+                );
+            }
+            ours
+        })
         .collect();
     if candidates.is_empty() {
         return 0;
     }
-    // A mapped observer means a running emulator uses it; an unreadable
-    // process list means nobody can tell, so nothing goes.
+    // A mapped observer means a running emulator uses it. A process of this
+    // user whose map cannot be read is unknown, and then nothing goes (other
+    // users' processes cannot open this user's private folder).
     let Ok(procs) = fs::read_dir("/proc") else {
         return 0;
     };
@@ -1131,8 +1152,17 @@ pub fn sweep_stale_observer_folders(tmp: &Path, min_age: std::time::Duration) ->
             .file_name()
             .to_str()
             .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
-        if numeric && let Ok(text) = fs::read_to_string(proc.path().join("maps")) {
-            maps.push_str(&text);
+        if !numeric {
+            continue;
+        }
+        match fs::read_to_string(proc.path().join("maps")) {
+            Ok(text) => maps.push_str(&text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                if fs::metadata(proc.path()).is_ok_and(|meta| meta.uid() == me) {
+                    return 0;
+                }
+            }
         }
     }
     let mut removed = 0;
