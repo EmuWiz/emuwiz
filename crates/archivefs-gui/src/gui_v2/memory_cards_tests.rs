@@ -430,6 +430,7 @@ fn a_card_editor_search_that_does_not_answer_offers_no_editor() {
 fn cards_of_a_given_up_emulator_search_are_kept_and_marked() {
     use archivefs_core::memory_card_manager::CardFormat;
     use archivefs_core::memory_card_manager::seen_cards::{SeenCard, SeenDevice};
+    use archivefs_core::persistent_state_inventory::StateEmulator;
     let card = |path: &str, emulator: &str| FoundCard {
         path: PathBuf::from(path),
         emulator: Some(emulator.to_string()),
@@ -437,8 +438,9 @@ fn cards_of_a_given_up_emulator_search_are_kept_and_marked() {
         size_bytes: 131_072,
     };
     let before = vec![
-        card("/cards/ds/a.mcd", "DuckStation"),
-        card("/cards/pcsx2/b.mcd", "PCSX2"),
+        // The names the card search really gives (review: not made up).
+        card("/cards/ds/a.mcd", StateEmulator::DuckStation.as_str()),
+        card("/cards/pcsx2/b.mcd", StateEmulator::Pcsx2.as_str()),
     ];
     let gc = SeenCard {
         path: PathBuf::from("/gc/Card A.raw"),
@@ -457,7 +459,8 @@ fn cards_of_a_given_up_emulator_search_are_kept_and_marked() {
         vec![gc],
         &[],
         &[
-            "DuckStation".to_string(),
+            // The name the DuckStation discovery job is given up under.
+            StateEmulator::DuckStation.as_str().to_string(),
             discovery::SEEN_CARDS_JOB.to_string(),
         ],
     );

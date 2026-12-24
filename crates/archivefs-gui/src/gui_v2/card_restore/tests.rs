@@ -581,6 +581,6 @@ fn preparing_a_restore_from_a_card_on_a_silent_drive_is_refused() {
     let Outcome::Prepared { result, .. } = outcome else {
         panic!("not a prepare outcome");
     };
-    let error = result.err().expect("refused");
+    let error = result.expect_err("refused");
     assert!(error.contains("answer"), "{error}");
 }

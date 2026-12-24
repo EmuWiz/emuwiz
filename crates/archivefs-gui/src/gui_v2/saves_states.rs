@@ -949,31 +949,32 @@ fn configured_roots_from_environment(
     // RetroArch's settings, read as one bounded job (review backstop): a
     // look inside that was missed holds up only RetroArch, which is named;
     // its saves found last time stay listed.
-    let read = archivefs_core::bounded_paths::bounded_job("RetroArch", move || {
-        let states = archivefs_core::save_library::state_origin::retroarch_state_folder_in(
-            native,
-            &archivefs_core::emulator_environment::HostReadOnlyFilesystem,
-        )
-        .ok();
-        let saves: Vec<std::path::PathBuf> = [
-            archivefs_core::emulator_environment::retroarch::ProfileKind::Native,
-            archivefs_core::emulator_environment::retroarch::ProfileKind::Flatpak,
-        ]
-        .into_iter()
-        .filter_map(|kind| {
-            archivefs_core::save_library::state_origin::retroarch_folder_in(
-                archivefs_core::emulator_environment::retroarch::ProfileRef {
-                    profile_kind: kind,
-                    scope: archivefs_core::emulator_environment::retroarch::ProfileScope::User,
-                },
-                archivefs_core::emulator_environment::retroarch::PathPurpose::Saves,
+    let read =
+        archivefs_core::bounded_paths::bounded_job(StateEmulator::RetroArch.as_str(), move || {
+            let states = archivefs_core::save_library::state_origin::retroarch_state_folder_in(
+                native,
                 &archivefs_core::emulator_environment::HostReadOnlyFilesystem,
             )
-            .ok()
-        })
-        .collect();
-        (states, saves)
-    });
+            .ok();
+            let saves: Vec<std::path::PathBuf> = [
+                archivefs_core::emulator_environment::retroarch::ProfileKind::Native,
+                archivefs_core::emulator_environment::retroarch::ProfileKind::Flatpak,
+            ]
+            .into_iter()
+            .filter_map(|kind| {
+                archivefs_core::save_library::state_origin::retroarch_folder_in(
+                    archivefs_core::emulator_environment::retroarch::ProfileRef {
+                        profile_kind: kind,
+                        scope: archivefs_core::emulator_environment::retroarch::ProfileScope::User,
+                    },
+                    archivefs_core::emulator_environment::retroarch::PathPurpose::Saves,
+                    &archivefs_core::emulator_environment::HostReadOnlyFilesystem,
+                )
+                .ok()
+            })
+            .collect();
+            (states, saves)
+        });
     if let archivefs_core::bounded_paths::Looked::Answered((states, saves)) = read {
         if let Some(folder) = states {
             add_state_folder_with(&mut roots, folder, &|path| {
