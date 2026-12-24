@@ -36,9 +36,16 @@ pub struct RelinkReport {
     pub moved_entries: Vec<(PathBuf, String)>,
 }
 
-/// The playlist folders of the native and Flatpak installs under `home`.
+/// RetroArch's config folders (native and Flatpak) under `home`.
+const CONFIG_DIRS: [&str; 2] = [
+    ".config/retroarch",
+    ".var/app/org.libretro.RetroArch/config/retroarch",
+];
+
+/// The playlist folders of the native and Flatpak installs under `home`,
+/// with any folder the person chose in RetroArch (`playlist_directory`).
 pub fn playlist_dirs(home: &Path) -> Vec<PathBuf> {
-    [
+    let mut dirs: Vec<PathBuf> = [
         ".config/retroarch/playlists",
         ".config/retroarch",
         ".var/app/org.libretro.RetroArch/config/retroarch/playlists",
@@ -46,8 +53,59 @@ pub fn playlist_dirs(home: &Path) -> Vec<PathBuf> {
     ]
     .iter()
     .map(|relative| home.join(relative))
-    .filter(|dir| dir.is_dir())
-    .collect()
+    .collect();
+    for chosen in configured_playlist_dirs(home) {
+        if !dirs.contains(&chosen) {
+            dirs.push(chosen);
+        }
+    }
+    dirs.retain(|dir| dir.is_dir());
+    dirs
+}
+
+/// The playlist folders set in RetroArch's own settings (`retroarch.cfg`'s
+/// `playlist_directory`), as RetroArch reads them: `~/` is the home folder
+/// and `:/` the config folder; `default` or nothing means the usual folder.
+/// Only reads the settings file (at most 1 MiB); never looks at the folder.
+pub fn configured_playlist_dirs(home: &Path) -> Vec<PathBuf> {
+    use std::io::Read;
+    let mut found = Vec::new();
+    for config in CONFIG_DIRS.iter().map(|relative| home.join(relative)) {
+        let mut text = String::new();
+        let Ok(file) = std::fs::File::open(config.join("retroarch.cfg")) else {
+            continue;
+        };
+        if file.take(1 << 20).read_to_string(&mut text).is_err() {
+            continue;
+        }
+        if let Some(dir) = playlist_setting(&text, home, &config)
+            && !found.contains(&dir)
+        {
+            found.push(dir);
+        }
+    }
+    found
+}
+
+fn playlist_setting(settings: &str, home: &Path, config: &Path) -> Option<PathBuf> {
+    let value = settings.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "playlist_directory").then(|| value.trim().trim_matches('"').to_string())
+    })?;
+    if value.is_empty() || value == "default" {
+        return None;
+    }
+    let path = if let Some(rest) = value.strip_prefix("~/") {
+        home.join(rest)
+    } else if let Some(rest) = value
+        .strip_prefix(":/")
+        .or_else(|| value.strip_prefix(":\\"))
+    {
+        config.join(rest)
+    } else {
+        PathBuf::from(value)
+    };
+    path.is_absolute().then_some(path)
 }
 
 /// Whether a process named `retroarch` is running (read-only `/proc` scan).
@@ -726,5 +784,45 @@ mod tests {
         std::fs::write(&only_open, b"x").unwrap();
         process("13", "retroarch", &["retroarch"], &[&only_open]);
         assert_eq!(has(&[&only_open]), RetroArchHas::Loaded, "held open");
+    }
+
+    #[test]
+    fn a_playlist_folder_chosen_in_retroarch_is_followed_too() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let config = home.join(".config/retroarch");
+        std::fs::create_dir_all(&config).unwrap();
+        let chosen = temp.path().join("my lists");
+        std::fs::create_dir_all(&chosen).unwrap();
+        std::fs::write(
+            config.join("retroarch.cfg"),
+            format!(
+                "video_driver = \"gl\"\nplaylist_directory = \"{}\"\n",
+                chosen.display()
+            ),
+        )
+        .unwrap();
+        assert!(
+            playlist_dirs(&home).contains(&chosen),
+            "{:?}",
+            playlist_dirs(&home)
+        );
+        // RetroArch's own ways of writing it.
+        assert_eq!(
+            playlist_setting("playlist_directory = \"~/lists\"", &home, &config),
+            Some(home.join("lists"))
+        );
+        assert_eq!(
+            playlist_setting("playlist_directory = \":/lists\"", &home, &config),
+            Some(config.join("lists"))
+        );
+        assert_eq!(
+            playlist_setting("playlist_directory = \"default\"", &home, &config),
+            None
+        );
+        assert_eq!(
+            playlist_setting("playlist_directory = \"\"", &home, &config),
+            None
+        );
     }
 }

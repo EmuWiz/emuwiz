@@ -6738,3 +6738,28 @@ fn forgetting_removes_only_the_marks_of_games_that_are_not_there() {
         "game untouched"
     );
 }
+
+#[test]
+fn a_playlist_folder_chosen_in_retroarch_on_a_silent_drive_holds_nothing() {
+    use super::playlist_follow::home_lists_not_answering;
+    let mounted = "/retroarch-chosen-lists-silent-test";
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let config = home.join(".config/retroarch");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("retroarch.cfg"),
+        format!("playlist_directory = \"{mounted}/lists\"\n"),
+    )
+    .unwrap();
+    let gate = gate_with_silent(mounted);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let lists = Path::new(mounted).join("lists");
+    assert_eq!(gate.ask(&lists, move || held.recv().is_ok()), None);
+    let started = std::time::Instant::now();
+    assert!(crate::bounded_paths::with_gate(&gate, || {
+        home_lists_not_answering(&home)
+    }));
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    release.send(()).unwrap();
+}

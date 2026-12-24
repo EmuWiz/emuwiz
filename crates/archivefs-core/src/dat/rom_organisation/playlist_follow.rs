@@ -1771,6 +1771,12 @@ pub fn home_lists_not_answering(home: &Path) -> bool {
                 rom_root,
                 es_de_root,
             ];
+            // A playlist folder the person chose in RetroArch, which may be
+            // on another drive.
+            folders.extend(crate::retroarch_playlist_relink::configured_playlist_dirs(
+                &asked,
+            ));
+            folders.sort();
             folders.dedup();
             folders
         }) else {
