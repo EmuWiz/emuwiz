@@ -125,7 +125,7 @@ fn append_step(path: &Path, items: &[Item]) -> crate::Result<()> {
             .open(&steps)
             .map_err(database_error)?;
         let length = file.metadata().map_err(database_error)?.len();
-        let mut last = [b'\n'];
+        let mut last = *b"\n";
         if length > 0 {
             file.seek(SeekFrom::Start(length - 1))
                 .map_err(database_error)?;
