@@ -31,7 +31,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{SettingsWriteback, Writeback, read_regular, write_back_checked};
 use crate::cheat_finder::running_guard::{
-    LaunchMoment, boot_id, launch_retroarch_running_now, retroarch_on_own_settings,
+    LaunchMoment, ask_until, boot_id, launch_retroarch_running_until,
+    retroarch_on_own_settings_until,
 };
 use crate::launch::cheat_runtime::{
     WORKSPACE_DIR_PREFIX, journal_owner_alive, owner_is_alive, read_journal, start_ticks,
@@ -416,6 +417,36 @@ pub struct WaitingItem {
 }
 
 impl WaitingItem {
+    /// The reason without the system's own error text: a refused write is
+    /// said in plain words (the error text is [`Self::technical`]).
+    fn plain_reason(&self) -> Option<String> {
+        let reason = self.reason.as_deref()?;
+        let Some(start) = reason.find(" (") else {
+            return Some(reason.to_string());
+        };
+        if !reason.starts_with("your settings file could not be written") {
+            return Some(reason.to_string());
+        }
+        let technical = &reason[start..];
+        Some(
+            if technical.contains("Permission denied") || technical.contains("Read-only") {
+                "your settings file or its folder is write-protected. EmuWiz tries again by itself"
+                    .to_string()
+            } else {
+                "your settings file could not be written. EmuWiz tries again by itself".to_string()
+            },
+        )
+    }
+
+    /// The system's own words for why it still waits, for details only.
+    #[must_use]
+    pub fn technical(&self) -> String {
+        match (&self.reason, self.plain_reason()) {
+            (Some(reason), Some(plain)) if *reason != plain => reason.clone(),
+            _ => String::new(),
+        }
+    }
+
     /// What the player is told.
     #[must_use]
     pub fn words(&self) -> String {
@@ -423,9 +454,8 @@ impl WaitingItem {
             WaitingState::Waiting => format!(
                 "Settings from {} are waiting to be saved: {}.",
                 self.game,
-                self.reason
-                    .as_deref()
-                    .unwrap_or("EmuWiz saves them once RetroArch has closed")
+                self.plain_reason()
+                    .unwrap_or_else(|| "EmuWiz saves them once RetroArch has closed".into())
             ),
             WaitingState::Saved => format!("Settings from {} were saved.", self.game),
             WaitingState::NothingChanged => {
@@ -446,6 +476,27 @@ impl WaitingItem {
     }
 }
 
+/// After a recovered save (the launch's own EmuWiz was gone): the launch
+/// folder of a launch whose settings are saved, or needed no saving, is
+/// removed like at an ordinary run's end. Never while settings wait, and
+/// never when a choice is open (`KeptAside`) or the copy is gone.
+pub fn clear_settled_launch(approved_roots: &[PathBuf], item: &WaitingItem) -> bool {
+    if !matches!(
+        item.state,
+        WaitingState::Saved | WaitingState::NothingChanged
+    ) {
+        return false;
+    }
+    let Some(parent) = item.launch_root.parent() else {
+        return false;
+    };
+    approved_roots.iter().any(|approved| {
+        approved.as_path() == parent
+            && crate::launch::cheat_runtime::remove_settled_workspace(approved, &item.launch_root)
+                .is_ok()
+    })
+}
+
 const STILL_OPEN: &str = "RetroArch from that game is still open; they are saved when it closes";
 const CANNOT_TELL: &str = "EmuWiz can't tell yet whether RetroArch from that game has closed, \
      so it keeps checking and saves them once it has. Closing RetroArch helps";
@@ -453,7 +504,13 @@ const CANNOT_TELL: &str = "EmuWiz can't tell yet whether RetroArch from that gam
 /// An exclusive hold on one launch folder's settings (released when dropped,
 /// or when the process ends).
 struct Hold {
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        super::unlock(&self.file);
+    }
 }
 
 fn hold(root: &Path) -> Option<Hold> {
@@ -468,16 +525,16 @@ fn hold(root: &Path) -> Option<Hold> {
         .ok()?;
     // SAFETY: a valid open descriptor; flock has no other preconditions.
     let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    held.then_some(Hold { _file: file })
+    held.then(|| Hold { file })
 }
 
 /// Whether this launch's RetroArch is proven closed: `Ok(())`, or why not.
-fn proven_closed(part: &SettingsWaiting) -> Result<(), &'static str> {
+fn proven_closed(part: &SettingsWaiting, until: std::time::Instant) -> Result<(), &'static str> {
     proven_closed_with(part, boot_id(), &|| {
         let at = part
             .launched_at_ms
             .map(|ms| LaunchMoment::after_boot(std::time::Duration::from_millis(ms)));
-        launch_retroarch_running_now(&part.launch_root, part.program.as_deref(), at).state
+        launch_retroarch_running_until(until, &part.launch_root, part.program.as_deref(), at).state
     })
 }
 
@@ -511,11 +568,13 @@ pub fn resume_waiting_settings(
 ) -> Vec<WaitingItem> {
     let mut launch_roots = approved_roots.to_vec();
     launch_roots.extend_from_slice(style_roots);
+    // One limit for all launches together, not one for each question.
+    let until = ask_until();
     resume_with(
         approved_roots,
         style_roots,
-        &|real| retroarch_on_own_settings(real, &launch_roots),
-        &|part| proven_closed(part),
+        &|real| retroarch_on_own_settings_until(until, real, &launch_roots),
+        &|part| proven_closed(part, until),
     )
 }
 

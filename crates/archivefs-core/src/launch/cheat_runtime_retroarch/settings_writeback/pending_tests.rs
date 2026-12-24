@@ -327,6 +327,30 @@ fn a_failed_write_keeps_everything_and_is_tried_again() {
     assert_eq!(again[0].state, WaitingState::Saved);
 }
 
+/// A program being started at that moment holds a copy of every open file
+/// until it runs. A lock let go is free all the same: the next look finds
+/// the launch, and the settings file is not taken for busy.
+#[test]
+fn a_lock_let_go_is_free_although_a_starting_program_still_has_a_copy() {
+    let d = tempfile::tempdir().unwrap();
+    let l = launch(d.path(), "copy", 10, (gone_pid(), None));
+    let held = hold(&l.root).unwrap();
+    let copy = held.file.try_clone().unwrap();
+    assert!(hold(&l.root).is_none(), "held until it is let go");
+    drop(held);
+    assert_eq!(
+        resume_with(std::slice::from_ref(&l.approved), &[], &free, &running).len(),
+        1
+    );
+    drop(copy);
+
+    let held = lock_settings_file(&l.data, &l.real).unwrap();
+    let copy = held.file.try_clone().unwrap();
+    drop(held);
+    assert!(lock_settings_file(&l.data, &l.real).is_ok());
+    drop(copy);
+}
+
 /// EmuWiz stopped after the replace but before the journal said so: the
 /// next look finds the values already there and changes nothing.
 #[test]
@@ -727,4 +751,49 @@ fn a_second_window_cannot_choose_again_or_back_up_the_changed_file() {
     // The time of a choice is kept for the page (not the time it was kept).
     let listed = kept_aside::list(&w.kept_dir);
     assert!(listed[0].chosen_unix.is_none());
+}
+
+/// A recovered save removes the launch folder (ordinary-run rule); a launch
+/// still waiting, or a choice still open, keeps it.
+#[test]
+fn a_recovered_save_clears_its_launch_folder_but_a_waiting_one_stays() {
+    let d = tempfile::tempdir().unwrap();
+    let l = launch(d.path(), "a", 10, (gone_pid(), None));
+    played(&l, &[("video_fullscreen", "true")]);
+    let roots = std::slice::from_ref(&l.approved);
+    let first = resume_with(roots, &[], &free, &running);
+    assert_eq!(first[0].state, WaitingState::Waiting);
+    assert!(!clear_settled_launch(roots, &first[0]));
+    assert!(l.root.exists());
+    let second = resume_with(roots, &[], &free, &closed);
+    assert_eq!(second[0].state, WaitingState::Saved);
+    // An item that says a choice is open is never cleared.
+    let mut open = second[0].clone();
+    open.state = WaitingState::KeptAside;
+    assert!(!clear_settled_launch(roots, &open));
+    assert!(l.root.exists());
+    assert!(clear_settled_launch(roots, &second[0]));
+    assert!(!l.root.exists());
+}
+
+#[test]
+fn a_refused_write_is_said_in_plain_words_with_the_error_kept_for_details() {
+    let item = WaitingItem {
+        launch_root: PathBuf::from("/x"),
+        game: "Game".into(),
+        created_unix: 1,
+        state: WaitingState::Waiting,
+        reason: Some(
+            "your settings file could not be written (Permission denied (os error 13))".into(),
+        ),
+        kept_file: None,
+        closed_proven_now: false,
+    };
+    assert_eq!(
+        item.words(),
+        "Settings from Game are waiting to be saved: your settings file or its folder is \
+         write-protected. EmuWiz tries again by itself."
+    );
+    assert!(!item.words().contains("os error"));
+    assert!(item.technical().contains("os error 13"));
 }
