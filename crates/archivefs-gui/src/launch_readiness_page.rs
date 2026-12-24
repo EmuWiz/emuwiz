@@ -1192,6 +1192,29 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
     action
 }
 
+/// The BIOS answer a PlayStation 2 game played from its ZIP carries: exactly the
+/// one an ordinary Play of the same game would (verified, or PCSX2 choosing a BIOS
+/// itself with its note), read from the same PCSX2 route. Anything else is a
+/// refusal in plain words: no start is made on a BIOS nobody has checked.
+pub(crate) fn zip_pcsx2_firmware(
+    input: &LaunchReadinessInput,
+) -> Result<Pcsx2ExpectedFirmware, String> {
+    let LaunchReadinessInput::Plan { plan, .. } = input else {
+        return Err("The game is still being checked. Press Play again in a moment.".into());
+    };
+    let candidate = plan.candidates.iter().find(|candidate| {
+        matches!(
+            &candidate.target,
+            LaunchTarget::Standalone { adapter_id, .. } if *adapter_id == "pcsx2"
+        )
+    });
+    match candidate.map(|candidate| candidate.firmware) {
+        Some(FirmwareReadiness::Verified) => Ok(Pcsx2ExpectedFirmware::Verified),
+        Some(FirmwareReadiness::EmulatorChooses) => Ok(Pcsx2ExpectedFirmware::EmulatorChooses),
+        _ => Err("The PS2 BIOS has not been checked, so PCSX2 is not started on this game. Open Emulator Setup, check the PS2 BIOS, then press Play again. Nothing was unpacked.".into()),
+    }
+}
+
 /// What the PS2 card showed about the BIOS when Play was pressed: `Some` only
 /// when it offered a PCSX2 start. A start built after the press must not turn
 /// a verified BIOS into "PCSX2 chooses" without the person being asked.
@@ -2170,6 +2193,15 @@ pub(crate) struct StandaloneLaunchState {
 }
 
 impl StandaloneLaunchState {
+    /// Shows why a disc from a ZIP was not started, where a refused launch is
+    /// shown, without unpacking anything.
+    pub(crate) fn refuse_disc_zip(&mut self, zip: PathBuf, adapter: &str, why: String) {
+        if self.is_active() {
+            return;
+        }
+        self.tracked = Some((zip, adapter.into(), StandaloneLaunchStage::Failed(why)));
+    }
+
     /// Starts a disc from its ZIP, unless something is already running.
     pub(crate) fn start_disc_zip(&mut self, request: disc_zip::DiscZipRequest) {
         if self.is_active() {

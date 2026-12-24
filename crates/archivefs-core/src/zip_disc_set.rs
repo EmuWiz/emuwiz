@@ -24,6 +24,61 @@ use crate::zip_cartridge_stage::StagedCartridge;
 
 /// Space left free after unpacking.
 const RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
+/// A disc played from a ZIP is never unpacked if that would leave less than
+/// this free on the drive it is unpacked to.
+pub const FLOOR_AFTER_UNPACKING_BYTES: u64 = 30_000_000_000;
+
+/// The mounted drive `folder` lives on, as its mount point (`/` for the system
+/// drive). `None` when it cannot be told.
+pub fn drive_of(folder: &Path) -> Option<String> {
+    let real = std::fs::canonicalize(folder)
+        .or_else(|_| {
+            folder
+                .parent()
+                .map_or(Err(std::io::Error::other("none")), std::fs::canonicalize)
+        })
+        .ok()?;
+    let table = std::fs::read_to_string("/proc/self/mounts").ok()?;
+    table
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .map(|point| point.replace("\\040", " "))
+        .filter(|point| real.starts_with(point))
+        .max_by_key(|point| point.len())
+}
+
+/// Whether a copy of `copy_bytes` may be unpacked into `folder`: it must leave
+/// at least `floor_bytes` free there. The refusal names the drive, what is
+/// needed and what is free, and points at the Keep folder when one is set.
+/// Nothing is written.
+pub fn check_room_after_unpacking(
+    folder: &Path,
+    copy_bytes: u64,
+    floor_bytes: u64,
+    keep_folder: Option<&Path>,
+) -> Result<(), String> {
+    let free = crate::recovery::prepared_media::available_bytes(folder)?;
+    let needed = copy_bytes.saturating_add(floor_bytes);
+    if free >= needed {
+        return Ok(());
+    }
+    let drive = drive_of(folder).unwrap_or_else(|| "the drive for temporary copies".into());
+    let gb = |bytes: u64| bytes.div_ceil(1_000_000_000);
+    let mut message = format!(
+        "There is not enough room on {drive} to unpack this disc: it needs {} GB and EmuWiz keeps {} GB free, so {} GB must be free and {} GB is. Nothing was unpacked.",
+        gb(copy_bytes),
+        gb(floor_bytes),
+        gb(needed),
+        free / 1_000_000_000
+    );
+    if keep_folder.is_some() {
+        message.push_str(
+            " You have a Keep folder set: choose Keep copies in the settings for playing from a ZIP to unpack the disc there instead.",
+        );
+    }
+    Err(message)
+}
+
 /// A CUE sheet is a few hundred bytes; anything larger is not one.
 const MAX_CUE_BYTES: u64 = 1024 * 1024;
 

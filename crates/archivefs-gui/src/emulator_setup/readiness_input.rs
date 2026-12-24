@@ -134,6 +134,7 @@ fn ps2_zip_setup(
         roots: ready.roots.clone(),
         profile,
         firmware_evidence,
+        expected_firmware: archivefs_core::launch::Pcsx2ExpectedFirmware::Verified,
     })
 }
 

@@ -715,16 +715,23 @@ impl LaunchedPcsx2Process {
 /// Starts PCSX2 on a disc image unpacked from a ZIP (see
 /// [`crate::disc_zip_stage`]). The image goes through exactly the checks of a
 /// loose `.iso`: identity and PS2 serial are read from it here (a ZIP cannot give
-/// them). The BIOS is the one the card verifies: if PCSX2 would now choose a BIOS
-/// itself, nothing is started and the person is told, never started silently.
+/// them). `expected_firmware` is what the card showed when Play was pressed, as
+/// for any Play: if PCSX2 would now choose a BIOS itself where the card showed a
+/// verified one, nothing is started and the person is told. `refuse` may stop the
+/// start for a reason only the caller knows (nothing is started then).
 /// The copy is held by the returned process and removed when it exits.
 pub fn launch_pcsx2_from_zip(
     staged: crate::zip_cartridge_stage::StagedCartridge,
     profile: &crate::patch_manager::Pcsx2Profile,
     roots: &Pcsx2ProfileDiscoveryRoots,
     firmware_evidence: &[FirmwareIdentityRecord],
+    expected_firmware: Pcsx2ExpectedFirmware,
+    refuse: &dyn Fn(&Pcsx2LaunchRequest) -> Option<String>,
 ) -> Result<LaunchedPcsx2Process, String> {
-    let request = pcsx2_zip_request(staged.path(), profile, roots)?;
+    let request = pcsx2_zip_request(staged.path(), profile, roots, expected_firmware)?;
+    if let Some(reason) = refuse(&request) {
+        return Err(reason);
+    }
     let mut process =
         preflight_and_launch_pcsx2(&request, roots, firmware_evidence).map_err(|error| {
             match &error {
@@ -747,6 +754,7 @@ pub fn pcsx2_zip_request(
     iso: &Path,
     profile: &crate::patch_manager::Pcsx2Profile,
     roots: &Pcsx2ProfileDiscoveryRoots,
+    expected_firmware: Pcsx2ExpectedFirmware,
 ) -> Result<Pcsx2LaunchRequest, String> {
     let report = crate::launch::linked_content::inspect_row_identity(
         iso,
@@ -774,7 +782,7 @@ pub fn pcsx2_zip_request(
         expected_executable: binding.executable,
         expected_user_directory_mode: binding.user_directory_mode,
         expected_installation: binding.installation,
-        expected_firmware: Pcsx2ExpectedFirmware::Verified,
+        expected_firmware,
     })
 }
 

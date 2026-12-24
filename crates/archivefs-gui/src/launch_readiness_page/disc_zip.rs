@@ -43,6 +43,51 @@ pub(crate) struct Ps2ZipSetup {
     pub(crate) profile: archivefs_core::patch_manager::Pcsx2Profile,
     pub(crate) firmware_evidence:
         Vec<archivefs_core::dat::firmware_evidence::FirmwareIdentityRecord>,
+    /// What the card said about the BIOS when Play was pressed: the same
+    /// answer an ordinary PS2 Play carries.
+    pub(crate) expected_firmware: archivefs_core::launch::Pcsx2ExpectedFirmware,
+}
+
+impl DiscZipRoots {
+    /// Sets the BIOS answer shown at the press (PlayStation 2 only).
+    pub(crate) fn with_pcsx2_firmware(
+        mut self,
+        firmware: archivefs_core::launch::Pcsx2ExpectedFirmware,
+    ) -> Self {
+        if let Self::Ps2(setup) = &mut self {
+            setup.expected_firmware = firmware;
+        }
+        self
+    }
+}
+
+/// Turned-on PlayStation 2 cheats are started by a path a ZIP copy does not
+/// take yet: said, and nothing is started, rather than starting without them.
+const PS2_CHEATS_FROM_ZIP: &str = "This game has cheats turned on in Game Details, and they cannot be started from a ZIP yet. Turn them off, or unpack the game, then press Play again. Nothing was started.";
+
+/// A PlayStation 2 disc is refused before anything is unpacked when the copy
+/// would leave too little free; only a copy into the temporary folder counts.
+fn check_room_for_iso(
+    zip: &std::path::Path,
+    folder: &std::path::Path,
+    settings: &archivefs_core::disc_keep::DiscPlaySettings,
+) -> Result<(), String> {
+    use archivefs_core::disc_keep::DiscPlayMode;
+    let disc = disc_zip_stage::disc_in_zip(zip, "PS2")?;
+    let copies = match settings.mode {
+        DiscPlayMode::Temporary => true,
+        DiscPlayMode::Automatic => disc.needs_copy(),
+        _ => false,
+    };
+    if !copies {
+        return Ok(());
+    }
+    archivefs_core::zip_disc_set::check_room_after_unpacking(
+        folder,
+        disc.copy_bytes(),
+        archivefs_core::zip_disc_set::FLOOR_AFTER_UNPACKING_BYTES,
+        settings.keep_folder.as_deref(),
+    )
 }
 
 /// What starts DuckStation on a disc unpacked from a ZIP.
@@ -207,6 +252,9 @@ impl DiscZipRequest {
         };
         let folder = disc_zip_stage::disc_play_folder()?;
         let settings = archivefs_core::disc_keep::DiscPlaySettings::load();
+        if matches!(self.roots, DiscZipRoots::Ps2(_)) {
+            check_room_for_iso(&self.zip, &folder, &settings)?;
+        }
         let progress = &self.progress;
         let staged = disc_zip_stage::stage_disc_for_play(
             &self.zip,
@@ -250,6 +298,11 @@ impl DiscZipRequest {
                 &setup.profile,
                 &setup.roots,
                 &setup.firmware_evidence,
+                setup.expected_firmware,
+                &|request| {
+                    super::library_cheats::has_ps2_cheats_on(request)
+                        .then(|| PS2_CHEATS_FROM_ZIP.to_string())
+                },
             )
             .map(StandaloneProcess::Pcsx2),
         }
@@ -262,6 +315,13 @@ impl DiscZipRequest {
     fn execute_ps1(&self, setup: &Ps1ZipSetup) -> Result<StandaloneProcess, String> {
         let set = archivefs_core::zip_disc_set::disc_set_in_zip(&self.zip)?;
         let folder = disc_zip_stage::disc_play_folder()?;
+        let settings = archivefs_core::disc_keep::DiscPlaySettings::load();
+        archivefs_core::zip_disc_set::check_room_after_unpacking(
+            &folder,
+            set.copy_bytes(),
+            archivefs_core::zip_disc_set::FLOOR_AFTER_UNPACKING_BYTES,
+            settings.keep_folder.as_deref(),
+        )?;
         let progress = &self.progress;
         progress.total.store(set.copy_bytes(), Ordering::Relaxed);
         let staged = archivefs_core::zip_disc_set::stage_set_for_play(

@@ -274,3 +274,33 @@ fn a_copy_left_by_a_crash_is_removed_and_nobody_elses_or_one_in_use_is() {
     assert!(stranger.exists(), "another folder stays");
     assert!(in_use.exists(), "a copy a process is using stays");
 }
+
+#[test]
+fn a_disc_that_would_leave_too_little_free_is_not_unpacked_and_the_drive_is_named() {
+    let temp = tempfile::tempdir().unwrap();
+    // Nothing needed, nothing required: fine.
+    assert!(check_room_after_unpacking(temp.path(), 1, 0, None).is_ok());
+    // A floor no drive can meet: refused, with sizes, the drive, and no Keep
+    // sentence when no Keep folder is set.
+    let refused =
+        check_room_after_unpacking(temp.path(), 5_000_000_000, u64::MAX / 4, None).unwrap_err();
+    assert!(refused.contains("not enough room on "), "{refused}");
+    assert!(
+        !refused.contains("the drive for temporary copies"),
+        "{refused}"
+    );
+    assert!(refused.contains("it needs 5 GB"), "{refused}");
+    assert!(refused.contains("Nothing was unpacked"), "{refused}");
+    assert!(!refused.contains("Keep folder"), "{refused}");
+    // With a Keep folder set, it is offered.
+    let kept = check_room_after_unpacking(
+        temp.path(),
+        5_000_000_000,
+        u64::MAX / 4,
+        Some(Path::new("/made-up/kept")),
+    )
+    .unwrap_err();
+    assert!(kept.contains("Keep folder"), "{kept}");
+    // The real floor is thirty gigabytes.
+    assert_eq!(FLOOR_AFTER_UNPACKING_BYTES, 30_000_000_000);
+}

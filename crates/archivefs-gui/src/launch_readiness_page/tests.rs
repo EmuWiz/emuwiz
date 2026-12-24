@@ -5022,6 +5022,36 @@ pub(crate) fn verified_and_choosing_inputs(
     )
 }
 
+/// A PlayStation 2 game played from its ZIP carries the very BIOS answer a
+/// normal Play of the same game does, and a BIOS nobody checked starts nothing.
+#[test]
+fn a_zip_start_asks_the_same_bios_question_as_a_normal_play() {
+    let (verified, chooses, _kept) = verified_and_choosing_inputs("zip-same-bios");
+    for input in [&verified, &chooses] {
+        assert_eq!(
+            zip_pcsx2_firmware(input).ok(),
+            pcsx2_firmware_shown(input),
+            "the ZIP start and the normal Play must read the same card"
+        );
+    }
+    assert_eq!(
+        zip_pcsx2_firmware(&verified),
+        Ok(Pcsx2ExpectedFirmware::Verified)
+    );
+    assert_eq!(
+        zip_pcsx2_firmware(&chooses),
+        Ok(Pcsx2ExpectedFirmware::EmulatorChooses)
+    );
+    // A BIOS that is missing: refused in words, and Emulator Setup is named.
+    let ready = build_ready_pcsx2_fixture("zip-no-bios");
+    let mut missing = pcsx2_candidate(&ready.profile_id, &ready.content_path);
+    missing.firmware = FirmwareReadiness::Missing;
+    let input = pcsx2_plan_input(pcsx2_plan_with(vec![missing]), ready.context.clone());
+    let refused = zip_pcsx2_firmware(&input).unwrap_err();
+    assert!(refused.contains("Emulator Setup"), "{refused}");
+    assert!(refused.contains("Nothing was unpacked"), "{refused}");
+}
+
 /// RetroArch's Play waits while a kept disk is being moved, for a game that is
 /// played from one, and the refusal from any other page is said in words.
 #[test]
