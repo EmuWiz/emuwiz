@@ -1607,11 +1607,57 @@ fn settings_that_cannot_be_read_at_the_end_still_wait_while_retroarch_is_open() 
     });
 }
 
+/// Writes a launch's copy the way RetroArch does when it closes: every
+/// setting anew, in another order, one it adds, a folder under home as `~/`.
+fn write_anew(copy: &Path, video_driver: &str) {
+    let home = std::env::var("HOME").unwrap();
+    let text = fs::read_to_string(copy).unwrap();
+    let at_launch = format!("screenshot_directory = \"{home}/shots\"");
+    assert!(text.contains(&at_launch), "{text}");
+    let mut lines: Vec<String> = text
+        .replace(&at_launch, "screenshot_directory = \"~/shots\"")
+        .replace("\"vulkan\"", &format!("\"{video_driver}\""))
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    lines.push("a_setting_retroarch_adds = \"1\"".into());
+    lines.sort();
+    fs::write(copy, lines.join("\n") + "\n").unwrap();
+}
+
+/// A folder under home in the player's settings, spelled out.
+fn with_a_folder_under_home(world: &World) {
+    let home = std::env::var("HOME").unwrap();
+    let mut text = fs::read_to_string(world.real_config()).unwrap();
+    text.push_str(&format!("screenshot_directory = \"{home}/shots\"\n"));
+    fs::write(world.real_config(), text).unwrap();
+}
+
+/// One really changed setting among the ones written anew still waits.
+#[test]
+fn one_changed_setting_among_those_written_anew_still_waits() {
+    own_retroarch_open_at_the_end_waits(|copy| write_anew(copy, "gl"));
+}
+
 /// Without a changed setting there is nothing to save: the player's own open
 /// RetroArch does not hold up the end, and is not said to.
 #[test]
 fn no_changed_setting_ends_the_launch_although_the_players_own_retroarch_is_open() {
+    own_retroarch_open_at_the_end_does_not_matter(|_| {});
+}
+
+/// The same when RetroArch wrote its settings anew as it closed.
+#[test]
+fn settings_written_anew_without_a_change_end_the_launch_too() {
+    own_retroarch_open_at_the_end_does_not_matter(|copy| write_anew(copy, "vulkan"));
+}
+
+/// Plays with the player's own RetroArch open, `play` done to the launch's
+/// copy of the settings, and expects a finished launch.
+fn own_retroarch_open_at_the_end_does_not_matter(play: impl FnOnce(&Path)) {
     let world = World::new("own-open-same", true);
+    with_a_folder_under_home(&world);
     let id = unique("own-open-same");
     let roots = own_roots(&world);
     let root = roots.approved_root.join(workspace_name(&id));
@@ -1621,6 +1667,7 @@ fn no_changed_setting_ends_the_launch_although_the_players_own_retroarch_is_open
     let before = fs::read(&real).unwrap();
     let written = fs::metadata(&real).unwrap().modified().unwrap();
     let mut launched = quick_launch(&world, &id, &roots);
+    play(&launch_copy(&roots, &id));
     wait_finished(&mut launched);
     let receipt = receipt_of(&launched).unwrap();
     let notes = receipt.notes.join("\n");
@@ -1639,6 +1686,7 @@ fn no_changed_setting_ends_the_launch_although_the_players_own_retroarch_is_open
 /// copy of the settings, and expects everything to wait.
 fn own_retroarch_open_at_the_end_waits(play: impl FnOnce(&Path)) {
     let world = World::new("own-open", true);
+    with_a_folder_under_home(&world);
     let id = unique("own-open");
     let roots = own_roots(&world);
     let _gone = RemoveLaunch(roots.approved_root.join(workspace_name(&id)));
