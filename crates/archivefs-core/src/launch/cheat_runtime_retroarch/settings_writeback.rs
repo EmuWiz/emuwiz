@@ -124,17 +124,16 @@ impl Writeback {
         match self {
             Self::NothingChanged => "No RetroArch settings were changed during play.".into(),
             Self::Saved { keys, backup } => format!(
-                "Settings changed during play were saved to your RetroArch settings ({}); the \
-                 file as it was is kept at {}.",
-                keys.join(", "),
+                "Your RetroArch settings were saved ({}); the file as it was is kept at {}.",
+                named(keys),
                 backup.display()
             ),
             Self::KeptAside { saved, kept, .. } => {
                 let mut said = String::new();
                 if !saved.is_empty() {
                     said.push_str(&format!(
-                        "Settings changed during play were saved to your RetroArch settings ({}). ",
-                        saved.join(", ")
+                        "Your RetroArch settings were saved ({}). ",
+                        named(saved)
                     ));
                 }
                 said.push_str(&format!(
@@ -146,6 +145,21 @@ impl Writeback {
             }
             Self::NotSaved(why) => format!("Settings changed during play were not saved: {why}."),
         }
+    }
+}
+
+/// Setting names for a sentence: all of them when few, else the first few
+/// and the number of the rest. Names only, never a value.
+fn named(keys: &[String]) -> String {
+    const SHOWN: usize = 6;
+    if keys.len() <= SHOWN {
+        keys.join(", ")
+    } else {
+        format!(
+            "{}, and {} more",
+            keys[..SHOWN].join(", "),
+            keys.len() - SHOWN
+        )
     }
 }
 
@@ -205,14 +219,24 @@ fn values(text: &str) -> Vec<(String, String)> {
 fn played(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String, String)> {
     let before = values(&w.launched);
     let real_keys = values(real);
+    let includes = uses_include(real);
     let root = w.launch_root.to_string_lossy();
     values(copy_now)
         .into_iter()
         .filter(|(k, v)| {
-            before
-                .iter()
-                .any(|(bk, bv)| bk == k && !same(w, bv, v))
-                && real_keys.iter().any(|(rk, _)| rk == k)
+            // Changed during play, in the person's file; or a setting their
+            // file does not have at all (a short or hand-written file): the
+            // program saves every setting into the file it was given, as it
+            // does by itself in an ordinary play, so the value from the copy
+            // is what it would have written. Not when the file pulls in
+            // another one (`#include`): the setting may be set there.
+            let changed = before.iter().any(|(bk, bv)| bk == k && !same(w, bv, v))
+                && real_keys.iter().any(|(rk, _)| rk == k);
+            let added = !includes
+                && !account_like(k)
+                && !before.iter().any(|(bk, _)| bk == k)
+                && !real_keys.iter().any(|(rk, _)| rk == k);
+            (changed || added)
                 && !w.owned.iter().any(|o| o == k)
                 && !RETROARCH_MANDATORY_KEYS.contains(&k.as_str())
                 && !NEVER_WRITTEN.contains(&k.as_str())
@@ -227,6 +251,31 @@ fn played(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String, Str
         .collect()
 }
 
+/// Whether the file reads another one (`#include "…"`), where a setting it
+/// does not list itself may be set.
+fn uses_include(text: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.trim_start();
+        l.starts_with("#include") || l.starts_with("#reference")
+    })
+}
+
+/// Settings that hold an account, a password or a key: never added to a file
+/// that did not have them (their value is never shown or logged either).
+fn account_like(key: &str) -> bool {
+    [
+        "password",
+        "token",
+        "secret",
+        "username",
+        "stream_key",
+        "api_key",
+        "apikey",
+    ]
+    .iter()
+    .any(|word| key.contains(word))
+}
+
 fn same(w: &SettingsWriteback, a: &str, b: &str) -> bool {
     expanded(a, w.home.as_deref()) == expanded(b, w.home.as_deref())
 }
@@ -237,7 +286,10 @@ pub fn changed(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String
     let now = values(real);
     played(w, copy_now, real)
         .into_iter()
-        .filter(|(k, v)| now.iter().any(|(rk, rv)| rk == k && !same(w, rv, v)))
+        .filter(|(k, v)| {
+            let found = now.iter().find(|(rk, _)| rk == k);
+            found.is_none_or(|(_, rv)| !same(w, rv, v))
+        })
         .collect()
 }
 
@@ -480,11 +532,23 @@ fn write_back_locked(w: &SettingsWriteback) -> Writeback {
 /// comments, as they were).
 fn with_values(real: &str, keys: &[(String, String)]) -> String {
     let mut text = String::with_capacity(real.len());
+    let mut done: Vec<&str> = Vec::new();
     for line in real.split_inclusive('\n') {
         let replaced = key_of(line)
             .and_then(|k| keys.iter().find(|(ck, _)| ck == k))
-            .map(|(k, v)| format!("{k} = \"{v}\"\n"));
+            .map(|(k, v)| {
+                done.push(k);
+                format!("{k} = \"{v}\"\n")
+            });
         text.push_str(replaced.as_deref().unwrap_or(line));
+    }
+    // Settings the file did not have go at the end, after its own lines and
+    // comments.
+    for (k, v) in keys.iter().filter(|(k, _)| !done.contains(&k.as_str())) {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!("{k} = \"{v}\"\n"));
     }
     text
 }

@@ -68,9 +68,10 @@ fn settings_changed_during_play_reach_the_players_file_with_a_backup() {
         &[
             ("video_fullscreen", "true"),
             ("audio_volume", "-3.000000"),
-            // Never written back: owned, naming the launch, or new.
+            // Never written back: owned by the launch.
             ("cheat_database_path", "/elsewhere"),
             ("config_save_on_exit", "false"),
+            // A setting the file does not have: added at the end.
             ("menu_driver", "ozone"),
         ],
     );
@@ -78,7 +79,7 @@ fn settings_changed_during_play_reach_the_players_file_with_a_backup() {
     let Writeback::Saved { keys, backup } = &r else {
         panic!("{r:?}");
     };
-    assert_eq!(keys, &["video_fullscreen", "audio_volume"]);
+    assert_eq!(keys, &["video_fullscreen", "audio_volume", "menu_driver"]);
     assert_eq!(fs::read_to_string(backup).unwrap(), REAL);
     assert_eq!(
         fs::metadata(backup).unwrap().permissions().mode() & 0o777,
@@ -88,7 +89,7 @@ fn settings_changed_during_play_reach_the_players_file_with_a_backup() {
     assert_eq!(
         now,
         "video_fullscreen = \"true\"\naudio_volume = \"-3.000000\"\ninput_player1_a = \"x\"\n\
-cheat_database_path = \"/home/p/cheats\"\n"
+cheat_database_path = \"/home/p/cheats\"\nmenu_driver = \"ozone\"\n"
     );
     assert!(r.words().contains("video_fullscreen"));
 }
@@ -99,7 +100,10 @@ fn nothing_is_written_when_nothing_changed_or_only_launch_keys_did() {
     assert_eq!(write_back(&c.w), Writeback::NothingChanged);
     played(
         &c,
-        &[("cheat_database_path", "/x"), ("menu_driver", "ozone")],
+        &[
+            ("cheat_database_path", "/x"),
+            ("config_save_on_exit", "false"),
+        ],
     );
     assert_eq!(write_back(&c.w), Writeback::NothingChanged);
     assert_eq!(fs::read_to_string(&c.w.real).unwrap(), REAL);
@@ -354,4 +358,142 @@ fn a_tilde_path_into_the_launch_folder_or_with_no_known_home_is_never_written() 
         assert_eq!(write_back(&w), Writeback::NothingChanged, "{value}");
         assert_eq!(fs::read_to_string(&w.real).unwrap(), real);
     }
+}
+
+/// A short hand-written file: RetroArch saves all its settings into the copy,
+/// so a setting the person switched on that their file lacks (the frame
+/// counter) must reach their file, after their own lines and comments.
+#[test]
+fn a_setting_missing_from_a_short_file_is_added_at_the_end() {
+    let c = case();
+    let real = format!("# my settings\n{REAL}").trim_end().to_string(); // no final newline
+    fs::write(&c.w.real, &real).unwrap();
+    let w = SettingsWriteback {
+        launched: c.w.launched.clone(),
+        real_sha256: sha256(real.as_bytes()),
+        ..c.w.clone()
+    };
+    played(&c, &[("fps_show", "true"), ("video_vsync", "true")]);
+    assert!(!unchanged_since_launch(&w), "a new setting is a change");
+    let r = write_back(&w);
+    let Writeback::Saved { keys, .. } = &r else {
+        panic!("{r:?}");
+    };
+    assert_eq!(keys, &["fps_show", "video_vsync"]);
+    let now = fs::read_to_string(&w.real).unwrap();
+    assert!(now.starts_with("# my settings\nvideo_fullscreen"), "{now}");
+    assert!(
+        now.ends_with("cheat_database_path = \"/home/p/cheats\"\nfps_show = \"true\"\nvideo_vsync = \"true\"\n"),
+        "{now}"
+    );
+    // Again: nothing more.
+    assert_eq!(write_back(&w), Writeback::NothingChanged);
+}
+
+/// A file that already has everything is not "changed" by a play that
+/// changed nothing, and the launch does not wait for it.
+#[test]
+fn a_complete_file_and_an_unchanged_play_is_nothing_changed() {
+    let c = case();
+    played(&c, &[]);
+    assert!(unchanged_since_launch(&c.w));
+    assert_eq!(write_back(&c.w), Writeback::NothingChanged);
+}
+
+/// Excluded settings are never added: the launch's own, the ones naming the
+/// launch's folder (also as `~/`), account fields, and values that cannot be
+/// written as one quoted line.
+#[test]
+fn excluded_settings_are_never_added_to_a_short_file() {
+    let c = case();
+    let root = c.w.launch_root.to_string_lossy().into_owned();
+    played(
+        &c,
+        &[
+            ("screenshot_directory", &format!("{root}/shots")),
+            ("log_dir", &format!("{root}/logs")),
+            ("cheevos_password", "hunter2"),
+            ("cheevos_token", "abc"),
+            ("netplay_password", "pw"),
+            ("stdin_cmd_enable", "true"),
+            ("libretro_directory", "/x"),
+            ("fps_show", "true"),
+        ],
+    );
+    let r = write_back(&c.w);
+    let Writeback::Saved { keys, .. } = &r else {
+        panic!("{r:?}");
+    };
+    assert_eq!(keys, &["fps_show"]);
+    let now = fs::read_to_string(&c.w.real).unwrap();
+    for never in [
+        "hunter2",
+        "abc",
+        "pw",
+        &root,
+        "stdin_cmd_enable",
+        "libretro_directory",
+    ] {
+        assert!(!now.contains(never), "{never} reached the file: {now}");
+    }
+    assert!(!r.words().contains("hunter2"));
+}
+
+/// A file that pulls in another one may have the setting there: nothing is
+/// added, and what it has is still kept up to date.
+#[test]
+fn a_file_with_an_include_gets_no_added_settings() {
+    let c = case();
+    let real = format!("#include \"more.cfg\"\n{REAL}");
+    fs::write(&c.w.real, &real).unwrap();
+    let w = SettingsWriteback {
+        real_sha256: sha256(real.as_bytes()),
+        ..c.w.clone()
+    };
+    played(&c, &[("fps_show", "true"), ("video_fullscreen", "true")]);
+    let r = write_back(&w);
+    let Writeback::Saved { keys, .. } = &r else {
+        panic!("{r:?}");
+    };
+    assert_eq!(keys, &["video_fullscreen"]);
+    assert!(!fs::read_to_string(&w.real).unwrap().contains("fps_show"));
+}
+
+/// A setting the file got meanwhile (by hand or from RetroArch elsewhere)
+/// with another value: the newer value stays and the one from play is kept.
+#[test]
+fn an_added_setting_that_appeared_meanwhile_keeps_the_newer_value() {
+    let c = case();
+    played(&c, &[("fps_show", "true")]);
+    fs::write(&c.w.real, format!("{REAL}fps_show = \"false\"\n")).unwrap();
+    let r = write_back(&c.w);
+    let Writeback::KeptAside { saved, kept, .. } = &r else {
+        panic!("{r:?}");
+    };
+    assert!(saved.is_empty());
+    assert_eq!(kept, &["fps_show"]);
+    assert!(
+        fs::read_to_string(&c.w.real)
+            .unwrap()
+            .contains("fps_show = \"false\"")
+    );
+}
+
+/// The words never list hundreds of names.
+#[test]
+fn a_long_list_of_saved_settings_is_counted_not_listed() {
+    let keys: Vec<String> = (0..40).map(|n| format!("setting_{n}")).collect();
+    let said = Writeback::Saved {
+        keys,
+        backup: PathBuf::from("/b/retroarch.cfg"),
+    }
+    .words();
+    assert!(
+        said.starts_with("Your RetroArch settings were saved"),
+        "{said}"
+    );
+    assert!(
+        said.contains("and 34 more") && !said.contains("setting_20"),
+        "{said}"
+    );
 }

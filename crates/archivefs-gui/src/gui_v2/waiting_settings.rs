@@ -82,13 +82,22 @@ fn plain_setting_name(key: &str) -> Option<&'static str> {
 
 /// "Full screen (video_fullscreen), some_other_setting".
 fn plain_setting_names(keys: &[String]) -> String {
-    keys.iter()
+    // A short settings file gets many of RetroArch's own settings added:
+    // the first few are named, the rest counted.
+    const SHOWN: usize = 6;
+    let shown = keys
+        .iter()
+        .take(SHOWN)
         .map(|key| match plain_setting_name(key) {
             Some(plain) => format!("{plain} ({key})"),
             None => key.clone(),
         })
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    match keys.len().checked_sub(SHOWN) {
+        Some(more) if more > 0 => format!("{shown}, and {more} more"),
+        _ => shown,
+    }
 }
 
 /// Takes a line out of the page notice; the notice goes when nothing is left.
@@ -474,6 +483,12 @@ mod tests {
             "Volume (audio_volume), netplay_nickname"
         );
         assert_eq!(plain_setting_names(&[]), "");
+        let many: Vec<String> = (0..40).map(|n| format!("setting_{n}")).collect();
+        let said = plain_setting_names(&many);
+        assert!(
+            said.ends_with("and 34 more") && !said.contains("setting_20"),
+            "{said}"
+        );
     }
 
     #[test]
