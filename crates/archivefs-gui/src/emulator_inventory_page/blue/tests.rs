@@ -652,3 +652,75 @@ fn up_to_date_is_said_only_when_everything_was_checked() {
 fn an_empty_check_says_no_sentence_of_its_own() {
     assert_eq!(check_summary(&[]), "");
 }
+
+fn read_answer(number: u64, found: Option<&Path>) -> RecordsRead {
+    RecordsRead {
+        number,
+        records: Vec::new(),
+        assessment: Default::default(),
+        silent: Vec::new(),
+        inventory: found.map(|root| EmulatorInventory {
+            installations: vec![install(root)],
+            ..Default::default()
+        }),
+    }
+}
+
+#[test]
+fn while_the_search_is_out_the_last_known_list_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut page, _) = fixture_page(dir.path(), Fixture::ok());
+    assert_eq!(page.inventory.as_ref().unwrap().installations.len(), 1);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_job = Some(rx);
+    page.poll_records();
+    assert!(page.records_checking());
+    assert_eq!(
+        page.inventory.as_ref().unwrap().installations.len(),
+        1,
+        "never replaced by an empty list while the search runs"
+    );
+}
+
+#[test]
+fn a_late_answer_of_an_older_search_does_not_replace_a_newer_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let mut page = EmulatorInventoryPageState::default();
+    page.blue.records_seq = 2;
+    let (tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_job = Some(rx);
+    tx.send(read_answer(2, Some(dir.path()))).unwrap();
+    page.poll_records();
+    let newer = page.inventory.clone().unwrap().installations[0]
+        .executable_path
+        .clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_job = Some(rx);
+    tx.send(read_answer(1, Some(other.path()))).unwrap();
+    page.poll_records();
+    assert_eq!(
+        page.inventory.unwrap().installations[0].executable_path,
+        newer
+    );
+}
+
+#[test]
+fn a_chosen_emulator_stays_chosen_while_the_search_is_out() {
+    use archivefs_core::emulator_install_choice::{Choice, get, set_in_memory_for_test};
+    let dir = tempfile::tempdir().unwrap();
+    let chosen = dir.path().join("Cemu.AppImage");
+    set_in_memory_for_test(
+        "cemu",
+        Some(Choice::Path {
+            path: chosen.clone(),
+        }),
+    );
+    let (mut page, _) = fixture_page(dir.path(), Fixture::ok());
+    let (_tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_job = Some(rx);
+    page.poll_records();
+    let kept = get("cemu");
+    set_in_memory_for_test("cemu", None);
+    assert_eq!(kept, Some(Choice::Path { path: chosen }));
+}

@@ -47,6 +47,15 @@ pub(crate) struct EmulatorInventoryPageState {
     blue: blue::BlueUpdateState,
 }
 
+/// Where a records read gets the emulators it looks beside: handed in, or
+/// searched for on the worker (the whole search, or the one that runs and
+/// probes nothing).
+enum InventorySource {
+    Given(EmulatorInventory),
+    Discover,
+    ReadOnly,
+}
+
 #[derive(Clone)]
 struct UpdateReview {
     installation: EmulatorInstallation,
@@ -59,7 +68,6 @@ const ROLLBACK_CONFIRMATION_PREFIX: &str = "ROLL BACK ";
 
 impl EmulatorInventoryPageState {
     pub(crate) fn refresh(&mut self) {
-        let inventory = emulator_inventory::discover_installed_emulators();
         let remembered = match discovery_roots() {
             Ok(roots) => roots,
             Err(e) => {
@@ -67,19 +75,36 @@ impl EmulatorInventoryPageState {
                 return;
             }
         };
-        self.refresh_with_inventory(inventory, remembered);
+        // The search of the usual places runs on the worker with the read of
+        // the records; until it answers the last known list stays.
+        self.start_records_read(InventorySource::Discover, remembered);
+        self.review_journal = None;
+        self.error = None;
+        #[cfg(test)]
+        self.wait_for_records();
     }
 
     /// Reads the records and works out what the page draws from them, on a
     /// worker (it hashes whole programs). Each read has a number; an older
     /// answer never replaces a newer one. Until the answer is in the page says
     /// "Checking earlier updates…" and offers neither Undo nor Recover.
-    fn start_records_read(&mut self, inventory: EmulatorInventory, roots: Vec<std::path::PathBuf>) {
+    fn start_records_read(&mut self, source: InventorySource, roots: Vec<std::path::PathBuf>) {
         self.blue.records_seq += 1;
         self.blue.records_failed = false;
         let number = self.blue.records_seq;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let (inventory, discovered) = match source {
+                InventorySource::Given(inventory) => (inventory, None),
+                InventorySource::Discover => {
+                    let found = emulator_inventory::discover_installed_emulators();
+                    (found.clone(), Some(found))
+                }
+                InventorySource::ReadOnly => (
+                    emulator_inventory::discover_installed_emulators_read_only(),
+                    None,
+                ),
+            };
             let folders = record_folders(&inventory, &roots);
             let (records, assessment, silent) = read_folders(
                 folders,
@@ -91,6 +116,7 @@ impl EmulatorInventoryPageState {
                 records,
                 assessment,
                 silent,
+                inventory: discovered,
             });
         });
         self.blue.records_job = Some(rx);
@@ -109,6 +135,11 @@ impl EmulatorInventoryPageState {
                     self.attention = read.assessment.attention;
                     self.records = read.records;
                     self.blue.silent_folders = read.silent;
+                    // A search that found the installed emulators replaces
+                    // the last known list, only when it is the newest.
+                    if let Some(found) = read.inventory {
+                        self.inventory = Some(found);
+                    }
                     // The Undo review of an update just finished is taken
                     // from the answer that now includes it.
                     if let Some(target) = self.blue.undo_review_wanted.take() {
@@ -151,7 +182,7 @@ impl EmulatorInventoryPageState {
         inventory: EmulatorInventory,
         roots: Vec<std::path::PathBuf>,
     ) {
-        self.start_records_read(inventory.clone(), roots);
+        self.start_records_read(InventorySource::Given(inventory.clone()), roots);
         #[cfg(test)]
         self.wait_for_records();
         // Undo is selected explicitly for an installation, never globally by
