@@ -117,10 +117,10 @@ fn set_wrong(what: impl std::fmt::Display) -> String {
     ))
 }
 
-const HELPERS_MISSING: &str = "This WHDLoad game cannot be started: FS-UAE does not have ";
-
-const EXPERT_SET_UP: &str = "Playing WHDLoad games with FS-UAE is an expert set-up that EmuWiz \
-     cannot make for you yet. The easier way is to play this game with Amiberry.";
+/// The way out comes first: the Library card has room for two lines.
+const HELPERS_MISSING: &str = "FS-UAE is not set up for WHDLoad games. The easier way is to play \
+     this game with Amiberry. Setting up FS-UAE for them is expert work that EmuWiz cannot do for \
+     you yet. ";
 
 /// The Amiga programs every start through FS-UAE runs.
 const HELPERS: [(&str, &str); 3] = [
@@ -147,8 +147,7 @@ fn missing_helpers(manifest: &BootManifest) -> Option<String> {
         .collect();
     (!missing.is_empty()).then(|| {
         format!(
-            "{HELPERS_MISSING}the Amiga helper programs it needs: {} missing from {}. \
-             {EXPERT_SET_UP}",
+            "{HELPERS_MISSING}Of the Amiga helper programs it needs: {} missing from {}.",
             match missing.as_slice() {
                 [only] => format!("{only} is"),
                 [rest @ .., last] => format!("{} and {last} are", rest.join(", ")),
@@ -436,9 +435,9 @@ pub fn inspect_boot(request: &WHDLoadLaunchInput) -> Result<BootApproval, String
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
         return Err(format!(
-            "{HELPERS_MISSING}a start-up set for WHDLoad games. It needs your own copies of the \
-             Amiga helper programs WHDLoad, SetPatch and uae-configuration, and a file that lists \
-             them. EmuWiz looked for {}. {EXPERT_SET_UP}",
+            "{HELPERS_MISSING}It needs a start-up set: your own copies of the Amiga helper programs \
+             WHDLoad, SetPatch and uae-configuration, and a file that lists them. EmuWiz looked \
+             for {}.",
             set_file.display()
         ));
     }

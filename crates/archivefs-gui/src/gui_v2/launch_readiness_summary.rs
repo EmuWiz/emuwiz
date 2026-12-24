@@ -2366,12 +2366,15 @@ pub(crate) fn show(
         });
         // The short note replaces the one-line warning it expands (said once).
         let said_in_note = summary.note.is_some();
+        // Nor is the sentence under Play repeated as a warning.
+        let explanation_said = short.is_none() && summary.findings.is_empty();
         for warning in summary
             .warnings
             .iter()
             .filter(|warning| {
                 !(said_in_note
                     && warning.as_str() == archivefs_core::patch_manager::PCSX2_CHOOSES_WORDS)
+                    && !(explanation_said && **warning == summary.explanation)
             })
             .take(2)
         {
@@ -2394,7 +2397,10 @@ pub(crate) fn show(
         }
         // A held game: why, and Fix / Play once / Choose another emulator.
         if let Some(held) = &summary.held_choice {
-            ui.colored_label(crate::ui::theme::warning(ui), &held.line);
+            ui.colored_label(
+                crate::ui::theme::warning(ui),
+                held_line_beside(&held.line, &summary.findings),
+            );
             if let Some(line) = &held.unfixable {
                 ui.label(line);
             }
@@ -2536,6 +2542,16 @@ pub(crate) struct CompactReadiness {
 
 /// The reason a held game's compact card gives: the held line, then the
 /// plain line where nothing in EmuWiz can fix it.
+/// The held line without the reason the numbered list above it gives in full.
+fn held_line_beside(line: &str, findings: &[Finding]) -> String {
+    findings
+        .iter()
+        .filter_map(|finding| finding.missing.as_deref())
+        .map(|reason| format!(": {}", reason.trim_end_matches('.')))
+        .find(|reason| line.contains(reason.as_str()))
+        .map_or_else(|| line.to_owned(), |reason| line.replacen(&reason, "", 1))
+}
+
 fn held_reason(held: &HeldChoice) -> String {
     match &held.unfixable {
         Some(line) => format!("{} {line}", held.line),
@@ -4813,6 +4829,20 @@ pub(crate) mod tests {
     /// A held saved emulator default (no chosen copy) gets the same Fix
     /// route, Emulator Setup for the emulator it names; where the saved
     /// choices can't be read, the plain line instead of a Fix.
+    #[test]
+    fn the_held_line_does_not_repeat_a_reason_the_list_gives() {
+        let line = "FS-UAE, your choice for this system, can't be started: It needs a file. \
+                    Look here. No other emulator is used instead.";
+        let mut findings = diagnosis::single(diagnosis::Cause::SafetyRefusal);
+        assert_eq!(held_line_beside(line, &findings), line);
+        findings[0].missing = Some("It needs a file. Look here".into());
+        assert_eq!(
+            held_line_beside(line, &findings),
+            "FS-UAE, your choice for this system, can't be started. No other emulator is used \
+             instead."
+        );
+    }
+
     #[test]
     fn a_held_saved_default_offers_fix_for_its_emulator() {
         let held_by = |detail: &str| {
