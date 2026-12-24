@@ -476,6 +476,8 @@ pub(crate) fn pcsx2_play_roots(managed: &[PathBuf]) -> Result<Pcsx2ProfileDiscov
 pub(crate) struct XemuPlayInputs {
     pub(crate) chosen: Option<PathBuf>,
     pub(crate) remembered: Option<String>,
+    /// The xemu setup the saved choice for the Xbox system names.
+    pub(crate) choice: Option<String>,
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -489,7 +491,14 @@ impl XemuPlayInputs {
             .ok()
             .and_then(|all| all.into_iter().find(|one| one.adapter == "xemu"))
             .map(|one| one.profile_id);
-        Self { chosen, remembered }
+        let choice = super::readiness_input::xemu_system_choice(
+            crate::launch_readiness_page::launch_choice::LaunchChoiceState::load_default().inputs(),
+        );
+        Self {
+            chosen,
+            remembered,
+            choice,
+        }
     }
 
     /// Play's xemu roots (`xemu_launch_roots` with Play's own arguments).
@@ -503,7 +512,13 @@ impl XemuPlayInputs {
         &self,
         roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
     ) -> archivefs_core::launch::play_installation::PlayInstallation {
-        archivefs_core::launch::play_installation::xemu_play_uses(roots, self.remembered.as_deref())
+        archivefs_core::launch::play_installation::xemu_play_uses_with(
+            roots,
+            archivefs_core::launch::XemuDecisionInputs {
+                choice_profile: self.choice.as_deref(),
+                remembered: self.remembered.as_deref(),
+            },
+        )
     }
 }
 

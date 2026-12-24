@@ -270,6 +270,8 @@ mod tests {
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
             explicit_executables: Vec::new(),
+            candidate_executables: Vec::new(),
+            once: None,
             known_version_outputs: Default::default(),
             appimage_directory: None,
             path_override: Some(Vec::new()),
@@ -296,6 +298,8 @@ mod tests {
             .clone();
         (
             XemuLaunchContext {
+                alternatives: Vec::new(),
+                once_by_player: false,
                 discovery,
                 roots,
                 verified_xbox_title_id: Some("4D530002".into()),

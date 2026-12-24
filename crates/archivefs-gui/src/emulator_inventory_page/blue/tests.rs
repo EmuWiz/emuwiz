@@ -2,6 +2,7 @@
 //! process table and no installed emulator is touched: every executable lives in
 //! a temporary directory and the backend is a fixture.
 
+use super::super::{InventorySource, source_for};
 use super::*;
 use archivefs_core::emulator_inventory::{
     BuildChannel, EmulatorInventory, InstallationType, InventoryEmulator, SaveStateRisk,
@@ -122,13 +123,11 @@ fn fixture_page(
     let installation = install(root);
     let mut page = EmulatorInventoryPageState::default();
     page.blue.backend = Some(Arc::new(fixture));
-    page.refresh_with_inventory(
-        EmulatorInventory {
-            installations: std::slice::from_ref(&installation).to_vec(),
-            ..Default::default()
-        },
-        vec![root.into()],
-    );
+    page.inventory = Some(EmulatorInventory {
+        installations: std::slice::from_ref(&installation).to_vec(),
+        ..Default::default()
+    });
+    page.reread_records(vec![root.into()], true);
     (page, installation)
 }
 
@@ -363,13 +362,11 @@ fn interrupted_update_is_recovered_through_the_worker() {
         serde_json::to_vec(&journal).unwrap(),
     )
     .unwrap();
-    page.refresh_with_inventory(
-        EmulatorInventory {
-            installations: vec![installation],
-            ..Default::default()
-        },
-        vec![dir.path().into()],
-    );
+    page.inventory = Some(EmulatorInventory {
+        installations: vec![installation],
+        ..Default::default()
+    });
+    page.reread_records(vec![dir.path().into()], true);
     let shown = render(&mut page);
     assert!(shown.contains("Recovery required"), "{shown}");
     let entry = page
@@ -651,4 +648,125 @@ fn up_to_date_is_said_only_when_everything_was_checked() {
 #[test]
 fn an_empty_check_says_no_sentence_of_its_own() {
     assert_eq!(check_summary(&[]), "");
+}
+
+fn read_answer(number: u64, found: Option<&Path>) -> RecordsRead {
+    RecordsRead {
+        number,
+        records: Vec::new(),
+        assessment: Default::default(),
+        silent: Vec::new(),
+        inventory: found.map(|root| EmulatorInventory {
+            installations: vec![install(root)],
+            ..Default::default()
+        }),
+    }
+}
+
+#[test]
+fn while_the_search_is_out_the_last_known_list_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut page, _) = fixture_page(dir.path(), Fixture::ok());
+    assert_eq!(page.inventory.as_ref().unwrap().installations.len(), 1);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_job = Some(rx);
+    page.poll_records();
+    assert!(page.records_checking());
+    assert_eq!(
+        page.inventory.as_ref().unwrap().installations.len(),
+        1,
+        "never replaced by an empty list while the search runs"
+    );
+}
+
+#[test]
+fn a_late_answer_of_an_older_search_does_not_replace_a_newer_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let mut page = EmulatorInventoryPageState::default();
+    page.blue.records_seq = 2;
+    let (tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_job = Some(rx);
+    tx.send(read_answer(2, Some(dir.path()))).unwrap();
+    page.poll_records();
+    let newer = page.inventory.clone().unwrap().installations[0]
+        .executable_path
+        .clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_job = Some(rx);
+    tx.send(read_answer(1, Some(other.path()))).unwrap();
+    page.poll_records();
+    assert_eq!(
+        page.inventory.unwrap().installations[0].executable_path,
+        newer
+    );
+}
+
+#[test]
+fn a_chosen_emulator_stays_chosen_while_the_search_is_out() {
+    use archivefs_core::emulator_install_choice::{Choice, get, set_in_memory_for_test};
+    let dir = tempfile::tempdir().unwrap();
+    let chosen = dir.path().join("Cemu.AppImage");
+    set_in_memory_for_test(
+        "cemu",
+        Some(Choice::Path {
+            path: chosen.clone(),
+        }),
+    );
+    let (mut page, _) = fixture_page(dir.path(), Fixture::ok());
+    let (_tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_job = Some(rx);
+    page.poll_records();
+    let kept = get("cemu");
+    set_in_memory_for_test("cemu", None);
+    assert_eq!(kept, Some(Choice::Path { path: chosen }));
+}
+
+#[test]
+fn a_read_started_while_a_search_is_out_searches_too() {
+    // No search owed: the read-only read stays read-only, nothing is owed.
+    let (source, owed) = source_for(InventorySource::ReadOnly, false, true);
+    assert!(matches!(source, InventorySource::ReadOnly) && !owed);
+    // A search is out: the later read searches as well, and the list is
+    // still owed until an answer brings it.
+    let (source, owed) = source_for(InventorySource::ReadOnly, true, true);
+    assert!(matches!(source, InventorySource::Discover) && owed);
+    let (source, owed) = source_for(InventorySource::Discover, false, true);
+    assert!(matches!(source, InventorySource::Discover) && owed);
+    // Right after a recovery no program is run to read a version.
+    let (source, owed) = source_for(InventorySource::ReadOnly, true, false);
+    assert!(matches!(source, InventorySource::SearchReadOnly) && owed);
+    let (source, _) = source_for(InventorySource::Discover, false, false);
+    assert!(matches!(source, InventorySource::SearchReadOnly));
+    // A list handed in is only the known one: the search is still owed.
+    let (source, owed) = source_for(InventorySource::Given(Default::default()), true, true);
+    assert!(matches!(source, InventorySource::Given(_)) && owed);
+    let (_, owed) = source_for(InventorySource::Given(Default::default()), false, true);
+    assert!(!owed);
+}
+
+#[test]
+fn a_failed_operation_without_a_known_list_never_says_none_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut page = EmulatorInventoryPageState::default();
+    assert!(page.inventory.is_none());
+    page.reload_after_failed_operation(dir.path());
+    assert!(
+        page.inventory.is_none(),
+        "no empty list is made the known one"
+    );
+}
+
+#[test]
+fn a_read_answering_while_a_search_is_owed_starts_the_search() {
+    let mut page = EmulatorInventoryPageState::default();
+    page.blue.search_out = true;
+    page.blue.search_may_probe = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    page.blue.records_job = Some(rx);
+    tx.send(read_answer(page.blue.records_seq, None)).unwrap();
+    page.poll_records();
+    // The search follows as a new read (read-only here: no program runs).
+    assert!(page.records_checking());
+    assert!(page.blue.search_out);
 }

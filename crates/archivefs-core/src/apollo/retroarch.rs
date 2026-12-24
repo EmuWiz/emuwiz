@@ -471,6 +471,16 @@ fn prepare_copy(
                 .unwrap_or(backup_dir)
                 .join(settings_writeback::kept_aside::KEPT_DIR),
             game: "this game".into(),
+            // The core and content are not known here, so this start's own
+            // override files cannot be named. Looking at every file below the
+            // configuration folder is not an option either: this style pins
+            // that folder to the whole RetroArch folder (assets, shaders,
+            // overlays, autoconfig, ...), which holds thousands of .cfg files
+            // and is deeper than the careful reader goes, so it would keep
+            // nothing the player changes. No override is looked at: an
+            // override's value may end up in the main file, as before
+            // (named limit; dev.10.7 gives this start the core and content).
+            override_paths: Some(Vec::new()),
         },
         scratch_dir,
         recorded: false,

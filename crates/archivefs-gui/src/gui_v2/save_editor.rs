@@ -396,6 +396,7 @@ impl State {
         self.writing = self.job.is_none();
         let target = self.opened.as_ref().map(|open| open.path.clone());
         self.start(ctx, "Backing up and replacing the save…", move || {
+            let _writing = crate::save_writes::writing();
             Outcome::Applied(
                 commit::apply(&prepared, &dirs, now, &default_closure_observer())
                     .map(Box::new)
@@ -413,6 +414,7 @@ impl State {
         };
         self.writing = self.job.is_none();
         self.start(ctx, "Putting the previous save back…", move || {
+            let _writing = crate::save_writes::writing();
             Outcome::Undone(
                 commit::undo(&receipt, &default_closure_observer())
                     .map_err(|error| failure_at(error, &receipt.target_binding.target_path)),

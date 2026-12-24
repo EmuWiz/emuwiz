@@ -24,6 +24,8 @@ pub(crate) enum Cause {
     /// nothing against the game, and Play may ask again.
     ArcadeCheckDidNotFinish,
     GameFileUnavailable,
+    /// The game file is there, but nothing here can start it as it is stored.
+    GameFileNotOpened,
     /// An arcade set that MAME cannot use because files of it are missing.
     ArcadeSetIncomplete,
     DiscSetProblem,
@@ -136,6 +138,11 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
             "The game file can't be found",
             "The library remembers this game, but its file or drive can't be reached right now. It may have moved, or its drive may be disconnected.",
             Some(ReadinessAction::CheckGamesFolder),
+        ),
+        Cause::GameFileNotOpened => (
+            "EmuWiz can't start this game file as it is stored",
+            "The file was found. None of the emulators set up here can start it in this form.",
+            Some(ReadinessAction::SetUpEmulator),
         ),
         Cause::DiscSetProblem => (
             "There is a problem with this game's disc set",
@@ -457,6 +464,14 @@ const CHOSEN_COPY_GONE: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+/// More than one xemu and none chosen: a question, not a lost copy.
+const CHOOSE_WHICH_XEMU: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "Choose which xemu to use",
+    why: "Each xemu keeps its own virtual hard drive and saves, so EmuWiz will not pick one for you. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::ChooseEmulator),
+};
+
 const CHOSEN_COPY_NOT_READY: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: choice::CHOSEN_COPY_NOT_READY_TITLE,
@@ -477,6 +492,7 @@ impl Finding {
     fn is_chosen_copy_refusal(&self) -> bool {
         [
             CHOSEN_COPY_GONE,
+            CHOOSE_WHICH_XEMU,
             CHOSEN_COPY_AWAY,
             CHOSEN_COPY_NOT_READY,
             CHOSEN_FLATPAK_NOT_STARTABLE,
@@ -579,7 +595,13 @@ fn own_refusal(blocker: &LaunchBlocker, adapter: Option<&str>) -> Option<(Wordin
         LaunchBlockerKind::ProfileIneligible
             if crate::emulator_setup::chosen_copy::is_refusal(&blocker.detail) =>
         {
-            if crate::emulator_setup::chosen_copy::flatpak_not_startable(&blocker.detail).is_some()
+            if blocker
+                .detail
+                .starts_with(crate::emulator_setup::chosen_copy::XEMU_ASK_START)
+            {
+                CHOOSE_WHICH_XEMU
+            } else if crate::emulator_setup::chosen_copy::flatpak_not_startable(&blocker.detail)
+                .is_some()
             {
                 CHOSEN_FLATPAK_NOT_STARTABLE
             } else if crate::emulator_setup::chosen_copy::is_place_unavailable(&blocker.detail) {

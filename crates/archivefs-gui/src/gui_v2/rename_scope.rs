@@ -40,12 +40,45 @@ pub(super) fn platform_scope(library: &Library, names: &BTreeSet<String>) -> Org
     }
 }
 
+/// Shown on the rename job card while Organise Library moves or undoes games.
+pub(super) const ORGANISE_RUNNING_NOTICE: &str = "Organise Library is moving or undoing games. Wait for it to finish, then try again. Nothing was started.";
+
 impl App {
+    /// What else changes the library's files right now, in words, or None.
+    /// Organise Library's moves and Undo never start beside any of these
+    /// (the same files and catalogue), and they never start beside it.
+    pub(super) fn other_change_reason(&self) -> Option<&'static str> {
+        if self.load_job.is_some() {
+            Some("a library scan")
+        } else if self.rename_rule.busy() {
+            Some("a rename")
+        } else if self.canonical_organisation_job.is_some() {
+            Some("a rename or an Undo in History")
+        } else {
+            None
+        }
+    }
+
+    /// Every frame: tells Organise Library what else is running, and drops the
+    /// rename page's "Organise is running" notice once that is over.
+    pub(super) fn sync_organise_lockout(&mut self) {
+        self.folder_check.organise.other_change = self.other_change_reason();
+        if !self.folder_check.organise.changing()
+            && self.organisation.busy_notice.as_deref() == Some(ORGANISE_RUNNING_NOTICE)
+        {
+            self.organisation.busy_notice = None;
+        }
+    }
+
     /// The one check every Blue entry point makes before changing the
     /// Organise & Export mode or scope: while a preview, apply or other
     /// organisation job runs, the page keeps the mode and scope that job
     /// started with, and the job card says why.
     pub(super) fn organisation_may_change(&mut self) -> bool {
+        if self.folder_check.organise.changing() {
+            self.organisation.busy_notice = Some(ORGANISE_RUNNING_NOTICE.into());
+            return false;
+        }
         if self.canonical_organisation_job.is_none() {
             self.organisation.busy_notice = None;
             return true;

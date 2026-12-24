@@ -86,6 +86,68 @@ fn a_library_that_arrives_during_a_folder_read_goes_through_the_event_path() {
     assert!(!app.folder_systems.loaded, "it is read again");
 }
 
+/// A reading that failed and went well later takes its own message away; any
+/// other message stays until it is dismissed.
+#[test]
+fn a_could_not_finish_message_goes_when_the_same_reading_succeeds() {
+    use super::backend::{Backend, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    let shown = |app: &App| {
+        app.notice
+            .as_ref()
+            .map(|notice| notice.message.clone())
+            .unwrap_or_default()
+    };
+    let library = || Payload::Library(Arc::new(Library::new(Vec::new())));
+    for load in [true, false] {
+        let title = if load {
+            "Loading your library"
+        } else {
+            "Reading folder systems"
+        };
+        let run = |app: &mut App, outcome: Result<Payload, String>| {
+            let id = app.activity.queue(title, Route::FolderSystems, false);
+            app.activity.start(id);
+            if load {
+                app.load_job = Some(id);
+            } else {
+                app.folder_systems.job = Some(id);
+                app.folder_systems.last_was_load = true;
+            }
+            answers.send(Event::Finished { id, outcome }).unwrap();
+            app.poll(&context);
+        };
+        let good = || {
+            if load {
+                library()
+            } else {
+                Payload::FolderSystems(nothing_found())
+            }
+        };
+        run(&mut app, Err("the disk is busy".into()));
+        assert!(shown(&app).starts_with(title), "{}", shown(&app));
+        run(&mut app, Ok(good()));
+        assert!(app.notice.is_none(), "{}", shown(&app));
+        // Something else is said as well: only the reading's own line goes.
+        run(&mut app, Err("the disk is busy".into()));
+        add_to_notice(
+            &mut app.notice,
+            Notice {
+                message: "Renaming could not finish.".into(),
+                done: false,
+                technical: String::new(),
+            },
+        );
+        run(&mut app, Ok(good()));
+        assert_eq!(shown(&app), "Renaming could not finish.");
+        app.notice = None;
+    }
+}
+
 #[test]
 fn something_that_stopped_part_way_is_a_failed_activity_and_still_refreshes_the_page() {
     use super::backend::{Backend, Event, Payload};

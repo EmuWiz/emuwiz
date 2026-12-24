@@ -8,7 +8,7 @@ use super::*;
 use archivefs_core::launch::{LaunchBlocker, LaunchContentRef, LaunchPlanSummary};
 use std::path::PathBuf;
 
-fn blocked(
+pub(super) fn blocked(
     kinds: &[LaunchBlockerKind],
     path: Option<&str>,
     firmware: FirmwareReadiness,
@@ -41,7 +41,7 @@ fn blocked(
     }
 }
 
-fn plan(candidates: Vec<LaunchCandidate>) -> LaunchReadinessInput {
+pub(super) fn plan(candidates: Vec<LaunchCandidate>) -> LaunchReadinessInput {
     LaunchReadinessInput::Plan {
         plan: LaunchPlan {
             platform_id: Some("PSX".into()),

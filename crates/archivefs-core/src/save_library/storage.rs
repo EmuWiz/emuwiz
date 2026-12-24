@@ -161,6 +161,8 @@ impl FolderMemo {
 impl Mounts {
     /// An unreadable table knows no mounts: everything is then unknown.
     pub fn live() -> Self {
+        #[cfg(test)]
+        LIVE_READS.with(|reads| reads.set(reads.get() + 1));
         fs::read("/proc/self/mountinfo")
             .map(|table| Self::parse(&table))
             .unwrap_or_default()
@@ -350,8 +352,67 @@ impl Mounts {
     }
 }
 
+/// How long the mount table read during [one search](for_one_search) is
+/// used again.
+pub const SEARCH_TABLE_FOR: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread read the kernel's mount table.
+    pub(crate) static LIVE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A mount table and when it was read.
+type ReadTable = (std::time::Instant, Arc<Mounts>);
+
+thread_local! {
+    /// Inside [`for_one_search`] on this thread: the table last read and
+    /// when (`Some(None)` before the first read).
+    static SEARCH_TABLE: std::cell::RefCell<Option<Option<ReadTable>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs one read-only search of many files (the memory-card search of the
+/// Save Centre read the table ~6,000 times, 10 s on a large library) with
+/// the live guards on this thread reading the mount table again only once
+/// it is older than [`SEARCH_TABLE_FOR`]: a drive mounted or gone during the
+/// search is still noticed within that time, as it is between any look and
+/// the read after it. Never around a save the person acts on: everywhere
+/// else a guard reads the table as it is at that moment.
+pub fn for_one_search<T>(search: impl FnOnce() -> T) -> T {
+    struct Leave(Option<Option<ReadTable>>);
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            SEARCH_TABLE.with(|table| *table.borrow_mut() = before);
+        }
+    }
+    let _leave = Leave(SEARCH_TABLE.with(|table| table.borrow_mut().replace(None)));
+    search()
+}
+
+/// The kernel's mount table: as it is now, or within one search as read at
+/// most [`SEARCH_TABLE_FOR`] ago.
+fn live_table() -> Arc<Mounts> {
+    SEARCH_TABLE.with(|table| {
+        let mut table = table.borrow_mut();
+        let Some(recent) = table.as_mut() else {
+            return Arc::new(Mounts::live());
+        };
+        match recent {
+            Some((read, mounts)) if read.elapsed() < SEARCH_TABLE_FOR => mounts.clone(),
+            _ => {
+                let mounts = Arc::new(Mounts::live());
+                *recent = Some((std::time::Instant::now(), mounts.clone()));
+                mounts
+            }
+        }
+    })
+}
+
 /// Decides what may be read without being asked: local storage only. The
-/// mount table is read again for every question.
+/// mount table is read again for every question (within
+/// [`for_one_search`], at most every [`SEARCH_TABLE_FOR`]).
 #[derive(Debug, Clone, Default)]
 pub struct Guard {
     /// A fixed table (tests); otherwise the kernel's, as it is now.
@@ -360,16 +421,18 @@ pub struct Guard {
 
 impl Guard {
     pub fn mounts(&self) -> Mounts {
-        self.fixed.clone().unwrap_or_else(Mounts::live)
+        match &self.fixed {
+            Some(mounts) => mounts.clone(),
+            None => (*live_table()).clone(),
+        }
     }
 
     pub fn place(&self, path: &Path) -> Place {
         match &self.fixed {
             Some(mounts) => mounts.place(path),
-            None => Mounts::live().place(path),
+            None => live_table().place(path),
         }
     }
-
     pub fn is_local(&self, path: &Path) -> bool {
         self.place(path).storage == Storage::Local
     }
@@ -457,6 +520,60 @@ fn classify(kind: &str, source: &str) -> Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Save Centre's card search asked the kernel for the mount table
+    /// for every file (~6,000 times, 10 s on a large library). A
+    /// guard for one search answers exactly as a fresh one does, reading the
+    /// table once per quarter second.
+    #[test]
+    fn a_guard_for_one_search_answers_alike_and_reads_the_table_seldom() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut paths = vec![
+            folder.path().to_path_buf(),
+            PathBuf::from("/proc/self"),
+            PathBuf::from("/"),
+            folder.path().join("missing"),
+        ];
+        for index in 0..50 {
+            let file = folder.path().join(format!("save-{index}.srm"));
+            fs::write(&file, b"x").unwrap();
+            paths.push(file);
+        }
+        let guard = Guard::default();
+        let fresh: Vec<Place> = paths.iter().map(|path| guard.place(path)).collect();
+        let (alike, reads) = for_one_search(|| {
+            let alike: Vec<Place> = paths.iter().map(|path| guard.place(path)).collect();
+            let before = LIVE_READS.with(std::cell::Cell::get);
+            for path in &paths {
+                let _ = guard.place(path);
+                let _ = guard.mounts();
+            }
+            (alike, LIVE_READS.with(std::cell::Cell::get) - before)
+        });
+        assert_eq!(alike, fresh);
+        let questions = paths.len() * 2;
+        // However slow the machine: far fewer reads than questions.
+        assert!(
+            reads * 10 < questions,
+            "{reads} table reads for {questions} questions"
+        );
+        // Older than a quarter second: read again, so a drive that came or
+        // went is noticed.
+        let again = for_one_search(|| {
+            let _ = guard.place(folder.path());
+            std::thread::sleep(SEARCH_TABLE_FOR + std::time::Duration::from_millis(20));
+            let before = LIVE_READS.with(std::cell::Cell::get);
+            let _ = guard.place(folder.path());
+            LIVE_READS.with(std::cell::Cell::get) - before
+        });
+        assert_eq!(again, 1);
+        // Outside a search (a save the person acts on): read every time.
+        let before = LIVE_READS.with(std::cell::Cell::get);
+        for _ in 0..5 {
+            let _ = guard.place(folder.path());
+        }
+        assert_eq!(LIVE_READS.with(std::cell::Cell::get) - before, 5);
+    }
     use std::os::unix::fs::symlink;
 
     fn line(id: u64, parent: u64, point: &Path, kind: &str, source: &str) -> String {

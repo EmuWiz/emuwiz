@@ -860,8 +860,17 @@ fn a_pack_that_only_adds_is_used_by_itself_and_can_be_undone() {
             .starts_with("1 catalogue of the pack was added")
     );
     assert!(page.pack_just_used());
+    // The check of the new catalogue saves its verdicts into the same list on
+    // its own thread; Undo reads and saves that list, and one that lands in
+    // between makes it change nothing ("changed elsewhere"). So the check
+    // ends and is taken up first.
+    wait_catalogue_check(&mut page);
     page.apply(DatSourcesPageAction::UndoTosecPackUpdate);
-    assert!(page.view().rows.is_empty(), "as before");
+    assert!(
+        page.view().rows.is_empty(),
+        "as before: {:?}",
+        page.tosec_action_error
+    );
     assert!(!page.pack_just_used());
     // Not brought up again, but it can still be used, also after a restart.
     for page in [page, fixture.page()] {

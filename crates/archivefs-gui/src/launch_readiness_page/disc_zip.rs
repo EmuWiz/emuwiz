@@ -22,8 +22,121 @@ pub(crate) struct DiscProgress {
 #[derive(Clone, Debug)]
 pub(crate) enum DiscZipRoots {
     /// With the xemu setup the person chose to keep using, if any.
-    Xbox(XemuProfileDiscoveryRoots, Option<String>),
+    Xbox(
+        Box<XemuProfileDiscoveryRoots>,
+        Option<String>,
+        Box<XemuZipChoices>,
+    ),
     Xbox360(XeniaProfileDiscoveryRoots),
+}
+
+/// The saved xemu choices as they were when Play was pressed. A ZIP's game is
+/// not known before it is unpacked, so the one for the system starts the
+/// first check; once the disc is unpacked the choice for that very game
+/// (when there is one) is read from the same snapshot.
+#[derive(Clone, Debug)]
+pub(crate) struct XemuZipChoices {
+    pub(crate) once: Option<archivefs_core::launch::launch_choice::LaunchOnceChoice>,
+    pub(crate) preferences:
+        Result<Vec<archivefs_core::launch::launch_choice::LaunchPreference>, String>,
+}
+
+impl XemuZipChoices {
+    pub(crate) fn of(
+        inputs: archivefs_core::launch::launch_choice::LaunchChoiceInputs<'_>,
+    ) -> Self {
+        Self {
+            once: inputs.once.cloned(),
+            preferences: inputs.preferences.map(<[_]>::to_vec).map_err(str::to_owned),
+        }
+    }
+
+    /// The same choices after the disc is unpacked, read again from what is
+    /// saved now (`fresh`): a choice changed meanwhile decides, exactly as it
+    /// does directly before an .iso starts. A one-time choice made for this
+    /// start stays. `Err` when the saved choices cannot be read any more
+    /// (and no one-time choice stands for this start): nothing is started.
+    pub(crate) fn after_unpacking(
+        &self,
+        fresh: Result<Vec<archivefs_core::launch::launch_choice::LaunchPreference>, String>,
+    ) -> Result<Self, String> {
+        if let (Err(why), None) = (&fresh, &self.once) {
+            return Err(format!(
+                "EmuWiz could not read your saved emulator choices ({why}), so it will not \
+                 guess which xemu to start. Nothing was started."
+            ));
+        }
+        Ok(Self {
+            once: self.once.clone(),
+            preferences: fresh,
+        })
+    }
+
+    /// Why the saved choices cannot be read, when they cannot: a ZIP then
+    /// holds before it is unpacked, as an .iso does.
+    pub(crate) fn unreadable(&self) -> Option<&str> {
+        self.preferences.as_ref().err().map(String::as_str)
+    }
+
+    /// [`Self::for_game`] for the disc that was unpacked, where saved choices
+    /// that cannot be read are an error (a one-time choice for another game
+    /// does not stand in for them), never "nothing chosen".
+    pub(crate) fn try_for_game(&self, game_key: &str) -> Result<Option<String>, String> {
+        let chosen = archivefs_core::launch::launch_choice::effective_choice(
+            archivefs_core::launch::XEMU_SUPPORTED_PLATFORM_ID,
+            Some(game_key),
+            archivefs_core::launch::launch_choice::LaunchChoiceInputs {
+                once: self.once.as_ref(),
+                preferences: self.preferences.as_deref().map_err(String::as_str),
+            },
+        )
+        .map_err(|why| {
+            format!(
+                "EmuWiz could not read your saved emulator choices ({why}), so it will not \
+                 guess which xemu to start. Nothing was started."
+            )
+        })?;
+        Ok(chosen
+            .and_then(|(_, option)| option.strip_prefix("standalone/xemu/").map(str::to_owned)))
+    }
+
+    /// The xemu setup chosen for `game_key` (or for the whole system when
+    /// `None`), by the same precedence the game's card uses.
+    pub(crate) fn for_game(&self, game_key: Option<&str>) -> Option<String> {
+        crate::emulator_setup::readiness_input::xemu_choice_for(
+            archivefs_core::launch::launch_choice::LaunchChoiceInputs {
+                once: self.once.as_ref(),
+                preferences: self.preferences.as_deref().map_err(String::as_str),
+            },
+            game_key,
+        )
+    }
+}
+
+impl DiscZipRoots {
+    /// The check made before anything is unpacked: the emulator that would
+    /// start must exist and the saved choices must be readable.
+    pub(crate) fn hold_before_unpacking(&self) -> Result<(), String> {
+        match self {
+            DiscZipRoots::Xbox(roots, remembered, choice) => {
+                if let Some(why) = choice.unreadable() {
+                    return Err(format!(
+                        "EmuWiz could not read your saved emulator choices ({why}), so it will \
+                         not guess which xemu to start. Nothing was unpacked or started."
+                    ));
+                }
+                archivefs_core::launch::xemu_for_disc_with(
+                    roots,
+                    archivefs_core::launch::XemuDecisionInputs {
+                        choice_profile: choice.for_game(None).as_deref(),
+                        remembered: remembered.as_deref(),
+                    },
+                )
+                .map(drop)
+            }
+            DiscZipRoots::Xbox360(roots) => archivefs_core::launch::xenia_for_disc(roots).map(drop),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -49,17 +162,16 @@ impl DiscZipRequest {
         }
     }
 
+    pub(crate) fn is_xemu(&self) -> bool {
+        matches!(self.roots, DiscZipRoots::Xbox(..))
+    }
+
     pub(super) fn execute(self) -> Result<StandaloneProcess, String> {
+        self.roots.hold_before_unpacking()?;
         let platform = match self.roots {
             DiscZipRoots::Xbox(..) => "Xbox",
             DiscZipRoots::Xbox360(_) => "Xbox360",
         };
-        match &self.roots {
-            DiscZipRoots::Xbox(roots, remembered) => {
-                archivefs_core::launch::xemu_for_disc(roots, remembered.as_deref()).map(drop)
-            }
-            DiscZipRoots::Xbox360(roots) => archivefs_core::launch::xenia_for_disc(roots).map(drop),
-        }?;
         let folder = disc_zip_stage::disc_play_folder()?;
         let settings = archivefs_core::disc_keep::DiscPlaySettings::load();
         let progress = &self.progress;
@@ -79,9 +191,21 @@ impl DiscZipRequest {
             return Err("cancelled".into());
         }
         match self.roots {
-            DiscZipRoots::Xbox(roots, remembered) => {
-                archivefs_core::launch::launch_xemu_from_zip(staged, &roots, remembered.as_deref())
-                    .map(StandaloneProcess::Xemu)
+            DiscZipRoots::Xbox(roots, remembered, choice) => {
+                // Directly before the start, with the same rule as an .iso:
+                // what is saved now decides (a one-time choice excepted).
+                #[cfg(not(test))]
+                let choice = choice.after_unpacking(
+                    crate::launch_readiness_page::launch_choice::LaunchChoiceState::load_default()
+                        .preferences,
+                )?;
+                archivefs_core::launch::launch_xemu_from_zip(
+                    staged,
+                    &roots,
+                    remembered.as_deref(),
+                    &|game_key| choice.try_for_game(game_key),
+                )
+                .map(StandaloneProcess::Xemu)
             }
             DiscZipRoots::Xbox360(roots) => {
                 archivefs_core::launch::launch_xenia_from_zip(staged, &roots)

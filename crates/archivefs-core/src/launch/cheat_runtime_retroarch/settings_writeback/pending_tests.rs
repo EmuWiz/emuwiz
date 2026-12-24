@@ -68,6 +68,7 @@ fn launch(base: &Path, id: &str, created: u64, owner: (u32, Option<u64>)) -> Lau
             handed_over: false,
             reason: None,
             kept_file: None,
+            override_paths: None,
         }),
     };
     fs::write(
@@ -439,6 +440,7 @@ fn the_journal_holds_no_value_and_the_copies_are_private() {
         home: None,
         kept_dir: l.data.join("kept"),
         game: "Game rec".into(),
+        override_paths: None,
     };
     record(&w, None, None).unwrap();
     let journal = fs::read_to_string(root.join(WORKSPACE_MARKER_NAME)).unwrap();
@@ -478,6 +480,7 @@ fn style_launch(base: &Path, name: &str) -> (PathBuf, PathBuf, SettingsWriteback
         home: None,
         kept_dir: base.join("data/retroarch-settings-kept"),
         game: format!("Style {name}"),
+        override_paths: None,
     };
     record_style(&w, None, None).unwrap();
     (style_root, root, w)
@@ -796,4 +799,80 @@ fn a_refused_write_is_said_in_plain_words_with_the_error_kept_for_details() {
     );
     assert!(!item.words().contains("os error"));
     assert!(item.technical().contains("os error 13"));
+}
+
+/// A journal as the version before this one wrote it (a short file, state
+/// Waiting) is finished at the next start under the new rule: the setting
+/// RetroArch added is kept, once.
+#[test]
+fn an_older_waiting_entry_for_a_short_file_is_finished_with_the_added_setting() {
+    let d = tempfile::tempdir().unwrap();
+    let l = launch(d.path(), "s", 10, (gone_pid(), None));
+    let copy = l.root.join("profile/retroarch.cfg");
+    let mut text = fs::read_to_string(&copy).unwrap();
+    text.push_str("fps_show = \"true\"\nnetplay_nickname = \"\"\n");
+    fs::write(&copy, text).unwrap();
+    let done = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
+    assert_eq!(done[0].state, WaitingState::Saved);
+    let now = fs::read_to_string(&l.real).unwrap();
+    assert!(now.ends_with("fps_show = \"true\"\n"), "{now}");
+    assert!(!now.contains("netplay_nickname"));
+    // Again: nothing more.
+    assert!(resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed).is_empty());
+}
+
+/// A file with an include: nothing is added, the journal says so (its own
+/// state, which survives a restart), and the words are not "nothing changed".
+#[test]
+fn a_file_with_an_include_is_said_so_after_a_restart() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("retroarch.cfg"),
+        format!("#include \"more.cfg\"\n{REAL}"),
+    )
+    .unwrap();
+    let l = launch(d.path(), "i", 10, (gone_pid(), None));
+    let copy = l.root.join("profile/retroarch.cfg");
+    let mut text = fs::read_to_string(&copy).unwrap();
+    text.push_str("fps_show = \"true\"\n");
+    fs::write(&copy, text).unwrap();
+    let done = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
+    assert_eq!(done[0].state, WaitingState::NotAdded);
+    assert!(done[0].words().contains("#include"), "{}", done[0].words());
+    assert!(!fs::read_to_string(&l.real).unwrap().contains("fps_show"));
+    assert_eq!(state(&l).state, WaitingState::NotAdded);
+}
+
+/// After a restart, a sign-in whose value in the file is another one than at
+/// launch stays as it is, and it is SAID (name only), not "nothing more
+/// needed saving"; its value is nowhere in the words.
+#[test]
+fn a_dropped_account_setting_is_said_after_a_restart_by_name() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("retroarch.cfg"),
+        format!("{REAL}cheevos_token = \"tok-at-launch\"\n"),
+    )
+    .unwrap();
+    let l = launch(d.path(), "t", 10, (gone_pid(), None));
+    let copy = l.root.join("profile/retroarch.cfg");
+    let text = fs::read_to_string(&copy)
+        .unwrap()
+        .replace("tok-at-launch", "tok-from-play");
+    fs::write(&copy, text).unwrap();
+    // Another session typed a different one meanwhile.
+    fs::write(&l.real, format!("{REAL}cheevos_token = \"tok-other\"\n")).unwrap();
+    let done = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
+    let said = done[0].words();
+    assert!(
+        said.contains("cheevos_token") && said.contains("different value"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("tok-") && !said.contains("Nothing more needed"),
+        "{said}"
+    );
+    assert!(fs::read_to_string(&l.real).unwrap().contains("tok-other"));
+    // It is in the journal, so the next look says the same.
+    assert!(state(&l).reason.unwrap().contains("cheevos_token"));
 }

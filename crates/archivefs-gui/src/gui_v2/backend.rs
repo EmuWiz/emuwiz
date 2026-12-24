@@ -772,6 +772,8 @@ pub(super) enum Payload {
         mame_reconstructions: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
         evidence: Vec<archivefs_core::dat::rename_apply::seal::JournalEvidence>,
     },
+    /// The rename history could not be read at all (its folder unknown).
+    RepairHistoryFailed(String),
     LooseChecksums(archivefs_core::repair::loose_checksums::ChecksumReport),
     ZipLooseScan(Box<archivefs_core::repair::archive_loose_scan::ArchiveLooseScanReport>),
     EquivalentScan(Box<super::equivalent_duplicates::EquivalentScan>),
@@ -826,6 +828,9 @@ pub(super) enum Payload {
         /// by the worker: the Save Centre shows dates, and the page thread
         /// never touches a file.
         modified: super::save_centre_rows::Modified,
+        /// Save folders left out because their storage did not answer: the
+        /// saves listed there before are kept, marked as not checked.
+        silent: Vec<std::path::PathBuf>,
         /// The console of each RetroArch memory card, read from its header by
         /// the worker, so its row can show the right card.
         card_looks: super::save_centre_rows::CardLooks,
@@ -1961,11 +1966,16 @@ pub(super) fn execute(
             super::duplicate_undo::undo(*record, &cancel, generation),
         ))),
         Command::LoadRepairHistory => {
-            let journal_dir =
-                archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
-                    .map_err(|error| error.to_string())?;
-            let legacy_dirs = archivefs_core::dat::rename_apply::seal::recognised_legacy_dirs();
-            Ok(load_repair_history(&journal_dir, &legacy_dirs))
+            // Always answers: History must learn the read ended, also when
+            // it could not be done, never keep saying it is checking.
+            match archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir() {
+                Ok(journal_dir) => {
+                    let legacy_dirs =
+                        archivefs_core::dat::rename_apply::seal::recognised_legacy_dirs();
+                    Ok(load_repair_history(&journal_dir, &legacy_dirs))
+                }
+                Err(error) => Ok(Payload::RepairHistoryFailed(error.to_string())),
+            }
         }
         Command::CreateStarterConfig { expected } => {
             create_starter_config_at(&expected)?;
@@ -2150,11 +2160,25 @@ pub(super) fn execute(
                 );
                 stage_at = now;
             };
-            roots.extend(super::saves_states::configured_roots());
+            // One gate for the whole check: a folder whose storage does not
+            // answer holds up nothing, from the first look on (real window
+            // 2026-12-24: its real path held the check 103 s).
+            let gate = archivefs_core::bounded_paths::PathGate::new();
+            roots.extend(super::saves_states::configured_roots(&gate));
             stage("emulator save folders", roots.len());
             let keys = snes9x_keys.len();
             roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
             stage("EmuWiz Snes9x folders", keys);
+            // A folder on storage that hangs is named and left out; the rest
+            // are read (shared stuck-reader management, one gate per check).
+            let (answering, silent) = super::saves_states::roots_that_answer(
+                roots,
+                &gate,
+                super::saves_states::first_look,
+            );
+            roots = answering;
+            stage("save folders answering", silent.folders.len());
+            stop_if_superseded!();
             let (card_roots, cards_unread) = super::saves_states::memory_card_roots(&roots);
             roots.extend(card_roots);
             stage("memory cards found", roots.len());
@@ -2167,6 +2191,7 @@ pub(super) fn execute(
                 archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
             inventory.keep_cards_as_cards();
             inventory.warnings.extend(cards_unread);
+            inventory.warnings.extend(silent.warnings.iter().cloned());
             stage("saves read", inventory.records.len());
             stop_if_superseded!();
             // States EmuWiz saw written while it ran a game are tied to it.
@@ -2236,6 +2261,7 @@ pub(super) fn execute(
                 card_looks,
                 change_epoch,
                 inventory,
+                silent: silent.folders,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
                 adoption_offers: archivefs_core::sram_provenance::adoption_offers(),
                 adopted: archivefs_core::sram_provenance::adopted_saves(),
@@ -2662,6 +2688,10 @@ pub(super) struct LibraryRest {
     database: Database,
     gate: archivefs_core::bounded_paths::PathGate,
     start: Instant,
+    /// The renames the first rows were split by (recorded, unchecked).
+    recorded: archivefs_core::catalogue_supersession::RecordedRenames,
+    /// The sources the first rows counted as current.
+    configured: std::collections::HashSet<i64>,
 }
 
 /// The first part of a library read: every game row, ready to select,
@@ -2696,15 +2726,18 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
     parts.mark("rows");
     // EmuWiz's own applied renames are evidence that an old row has moved. They
     // sit beside the database; nothing is written.
+    // What the journals record, no drive looked at: only which rows to show
+    // as an older location until the second part has the checked answer.
     parts.begin("renames");
-    let renames = path
+    let recorded = path
         .parent()
         .map(|dir| {
-            archivefs_core::catalogue_supersession::applied_renames_from_journals(
+            archivefs_core::catalogue_supersession::applied_renames_recorded(
                 &dir.join(archivefs_core::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
             )
         })
         .unwrap_or_default();
+    let renames = recorded.for_display();
     parts.mark("renames");
     // A source that is no longer configured is an old library location.
     parts.begin("sources and set audits");
@@ -2738,7 +2771,7 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
     parts.begin("rows built and sorted (old-location looks)");
     let gate = archivefs_core::bounded_paths::PathGate::new();
     let mut library =
-        Library::with_history_retiring(archives, &renames, Some(&configured), |path| {
+        Library::with_history_retiring(archives, renames, Some(&configured), |path| {
             let file = path.to_path_buf();
             gate.ask(path, move || std::fs::symlink_metadata(file).err())
                 .flatten()
@@ -2779,6 +2812,8 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
             database,
             gate,
             start,
+            recorded,
+            configured,
         }),
     ))
 }
@@ -2798,7 +2833,40 @@ pub(super) fn library_add_the_rest(
         database,
         gate,
         start,
+        recorded,
+        configured,
     } = rest;
+    // The checked renames (each folder looked at once, bounded). A journal
+    // held back (redirected, or its drive did not answer) no longer hides
+    // its rows: the split is made again from the checked answer.
+    let checked = path
+        .parent()
+        .map(|dir| {
+            let read =
+                archivefs_core::dat::rename_apply::journal::display_read::DisplayRead::begin();
+            let renames = archivefs_core::catalogue_supersession::applied_renames_from_journals(
+                &dir.join(archivefs_core::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
+            );
+            log::debug!(
+                "gui_v2 library: renames checked, {} folders looked at",
+                read.folders_looked_at()
+            );
+            renames
+        })
+        .unwrap_or_default();
+    if checked.as_slice() != recorded.for_display() {
+        log::info!(
+            "gui_v2 library: {} recorded renames, {} after checking; the list is split again",
+            recorded.for_display().len(),
+            checked.len()
+        );
+        library.split_again(&checked, Some(&configured), |path| {
+            let file = path.to_path_buf();
+            gate.ask(path, move || std::fs::symlink_metadata(file).err())
+                .flatten()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        });
+    }
     // First, and whatever follows: a later failure still knows its storage.
     let looked = Instant::now();
     library.set_storage(
@@ -3052,7 +3120,18 @@ mod duplicate_undo_tests;
 /// are found, classified and shown; nothing is rewritten, sealed, moved or
 /// created to display them. Only trusted sealed records can offer Undo.
 pub(super) fn load_repair_history(journal_dir: &Path, legacy_dirs: &[PathBuf]) -> Payload {
+    // For showing History: each folder looked at once, bounded; a folder
+    // that does not answer holds back only the journals naming it. Every
+    // Undo checks its own journal again, directly, before it changes a file.
+    let read = archivefs_core::dat::rename_apply::journal::display_read::DisplayRead::begin();
+    let looked = Instant::now();
     let found = archivefs_core::dat::rename_apply::seal::history_evidence(journal_dir, legacy_dirs);
+    log::debug!(
+        "gui_v2 history: rename history read, {} folders looked at, {} ms",
+        read.folders_looked_at(),
+        looked.elapsed().as_millis()
+    );
+    drop(read);
     let mut duplicates = Vec::new();
     let mut playing_libraries = Vec::new();
     let mut organisations = Vec::new();

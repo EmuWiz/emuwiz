@@ -128,6 +128,23 @@ pub(super) fn remembered_play_step(
 /// The game that had focus among the first cards is not in the whole list
 /// (it was listed under an older location or name).
 pub(super) const FOCUSED_NOT_LISTED: &str = "The game you were on is not in the finished list: it moved or was renamed. Search for it by name.";
+/// What stands beside the toolbar's game count while it is not final.
+/// `total_known`: the number shown is the whole one already (a remembered
+/// total on the start page), so it is never "so far", even while the games
+/// are still arriving.
+pub(super) fn count_marker(
+    library: &super::library::Library,
+    total_known: bool,
+) -> Option<&'static str> {
+    if library.still_loading() && !total_known {
+        Some("so far…")
+    } else if library.checks_pending() {
+        Some(CHECKING_STORAGE_SHORT)
+    } else {
+        None
+    }
+}
+
 /// In place of a count that waits for storage to be looked at.
 pub(super) const CHECKING_STORAGE_SHORT: &str = "Checking…";
 /// In place of the number of games while a live first page is shown.
@@ -363,6 +380,8 @@ pub(super) struct BrowsePlayState {
     /// The remembered total, shown while the list drawn is still the
     /// remembered cards (until the first filter answer).
     pub(super) start_shown: Option<StartShown>,
+    /// The wide layout's systems rows as last drawn: (page width, height).
+    pub(super) systems_measured: Option<(f32, f32)>,
     /// The whole list did not hold the card that had focus on the first
     /// cards: said under the count instead of jumping elsewhere.
     pub(super) focused_not_listed: bool,
@@ -753,6 +772,18 @@ impl App {
                         let _ = ui.button(SURPRISE_ME);
                     });
                 });
+            } else if let Some(page) = &preview {
+                // The wide layout's systems rows: the height they had at this
+                // width when the list was last complete, else one row. Taller
+                // after all: the place is kept by game.
+                let one_row = theme::SPACE_XS + 2.0 * ui.spacing().interact_size.y;
+                let height = (page.systems)
+                    .filter(|(width, _)| (width - page_width).abs() < 1.0)
+                    .map_or(one_row, |(_, height)| height);
+                // Read from a file: a damaged value never pushes the cards
+                // off the page.
+                let height = reserved_systems_height(height, one_row);
+                ui.add_space(height);
             }
         } else if library_compact(ui.ctx()) {
             self.batch_selection
@@ -763,9 +794,11 @@ impl App {
             self.batch_selection
                 .retain(|id| library.by_id.contains_key(&id));
             self.browse_play_batch_controls(ui, &library);
+            let top = ui.cursor().top();
             ui.add_space(theme::SPACE_XS);
             self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
             self.library_more_row(ui, &library, short);
+            self.browse_play.systems_measured = Some((page_width, ui.cursor().top() - top));
         }
         let indices = if let Some(page) = &preview {
             self.browse_play.start_shown = Some(StartShown {
@@ -1017,8 +1050,9 @@ impl App {
         let label = match (open, marks.is_empty()) {
             (false, true) => "▶ More".to_string(),
             (false, false) => format!("▶ More · {}", marks.join(" · ")),
-            (true, true) => "Fewer".to_string(),
-            (true, false) => format!("Fewer · {}", marks.join(" · ")),
+            // The opened row shows the choices themselves; repeating them in
+            // the label made it wrap onto a row of its own at 1920.
+            (true, _) => "Fewer".to_string(),
         };
         let button = ui.button(label).on_hover_text(
             "Collections, Favourites, One per Game, missing games and Library Views.",
@@ -2207,11 +2241,11 @@ impl App {
             .as_ref()
             .map(|shown| shown.total)
         {
-            Some(None) => {
-                ui.label(RichText::new(COUNTING_GAMES).strong());
-            }
-            Some(Some(total)) => self.browse_play_summary(ui, total),
-            None => self.browse_play_summary(ui, indices.len()),
+            Some(None) => counting_row(ui),
+            Some(Some(total)) => self.browse_play_summary(ui, total, true),
+            // Nothing read yet: never "0 games" for a library still loading.
+            None if !self.loaded && indices.is_empty() => counting_row(ui),
+            None => self.browse_play_summary(ui, indices.len(), false),
         }
         if self.browse_play.focused_not_listed {
             ui.label(RichText::new(FOCUSED_NOT_LISTED).color(theme::SECONDARY_TEXT));
@@ -2426,7 +2460,7 @@ impl App {
     }
 
     /// "392 games matching "005" in Arcade" with one-click removal of each part.
-    fn browse_play_summary(&mut self, ui: &mut egui::Ui, count: usize) {
+    fn browse_play_summary(&mut self, ui: &mut egui::Ui, count: usize, total_known: bool) {
         ui.horizontal_wrapped(|ui| {
             // With One per Game the number says what it counts and how many
             // files stand behind it, so it never reads as games gone missing.
@@ -2446,6 +2480,11 @@ impl App {
                 None => format!("{} {noun}", thousands(count)),
             };
             ui.label(RichText::new(text).strong());
+            // Games still arriving or storage not yet looked at: any count is
+            // "so far", said once beside it and never as a final figure.
+            if let Some(marker) = count_marker(&self.library, total_known) {
+                ui.small(marker);
+            }
             let search = self.filter.search.trim().to_owned();
             if !search.is_empty()
                 && ui
@@ -3164,11 +3203,15 @@ impl App {
                 .filter_map(|&index| library.games.get(index))
                 .map(|game| game.archive.id)
                 .collect(),
+            systems: self.browse_play.systems_measured,
+        };
+        let Some(target) = super::start_page::file() else {
+            return;
         };
         let _ = std::thread::Builder::new()
             .name("start-page".into())
             .spawn(move || {
-                if let Err(error) = super::start_page::write(&remembered) {
+                if let Err(error) = super::start_page::write_to(&target, &remembered) {
                     log::debug!("gui_v2 library: the start page was not remembered: {error}");
                 }
             });
@@ -3762,8 +3805,22 @@ mod favourite_star_placement_tests {
 
 /// The letter buttons; the position of the one clicked.
 fn alpha_buttons(ui: &mut egui::Ui, first: &[Option<usize>; ALPHA_BUCKETS]) -> Option<usize> {
+    alpha_row(ui, first, true).0
+}
+
+/// The letters row, laid out the same whether `visible` or not, and the
+/// rect of its buttons: the place the early page keeps for it is exactly
+/// the room the letters take.
+fn alpha_row(
+    ui: &mut egui::Ui,
+    first: &[Option<usize>; ALPHA_BUCKETS],
+    visible: bool,
+) -> (Option<usize>, egui::Rect) {
     let mut jump = None;
-    ui.horizontal_wrapped(|ui| {
+    let row = ui.horizontal_wrapped(|ui| {
+        if !visible {
+            ui.set_invisible();
+        }
         ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
         // 28 letters fit one row in a 1280 window only with slim buttons.
         ui.spacing_mut().button_padding.x = 3.0;
@@ -3780,23 +3837,52 @@ fn alpha_buttons(ui: &mut egui::Ui, first: &[Option<usize>; ALPHA_BUCKETS]) -> O
         }
     });
     ui.add_space(theme::SPACE_XS);
-    jump
+    (jump, row.response.rect)
 }
 
 /// While the first cards show: the letters' place, holding the note, so the
 /// cards do not move down when the letters arrive.
 fn start_page_letters_place(ui: &mut egui::Ui) {
-    let place = ui
-        .add_visible_ui(false, |ui| alpha_buttons(ui, &[None; ALPHA_BUCKETS]))
-        .response
-        .rect;
-    ui.put(
-        place,
-        egui::Label::new(
-            RichText::new(START_PAGE_NOTE)
-                .size(theme::METADATA_SIZE)
-                .color(theme::SECONDARY_TEXT),
-        )
-        .wrap(),
+    // The letters themselves, invisible, in the same layout as the real
+    // row: an extra container around them took one more line of spacing.
+    let (_, place) = alpha_row(ui, &[None; ALPHA_BUCKETS], false);
+    // One line, never taller than the letters it holds the place of: a
+    // wrapped note moved the cards when the letters arrived. The whole
+    // note is on hover when the line is cut short.
+    // Painted, not added: a second widget in the same place took more room
+    // than the letters and moved the cards when they arrived.
+    let note = egui::WidgetText::from(
+        RichText::new(START_PAGE_NOTE)
+            .size(theme::METADATA_SIZE)
+            .color(theme::SECONDARY_TEXT),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        place.width(),
+        egui::TextStyle::Body,
     );
+    let at = egui::pos2(place.left(), place.center().y - note.size().y / 2.0);
+    ui.painter().galley(at, note, theme::SECONDARY_TEXT);
+    ui.interact(place, ui.id().with("start_page_note"), egui::Sense::hover())
+        .on_hover_text(START_PAGE_NOTE);
+}
+
+/// The place kept for the wide layout's systems rows: the remembered
+/// height when it is a sensible one (finite, 0 to 400 px), else one row.
+pub(super) fn reserved_systems_height(remembered: f32, one_row: f32) -> f32 {
+    if remembered.is_finite() && (0.0..=400.0).contains(&remembered) {
+        remembered
+    } else {
+        one_row
+    }
+}
+
+/// "Counting your games…" in the same row as the count that follows, button
+/// included, so the cards do not move down when the number arrives.
+fn counting_row(ui: &mut egui::Ui) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(COUNTING_GAMES).strong());
+        ui.add_enabled(false, egui::Button::new("How your library adds up").small());
+    });
 }

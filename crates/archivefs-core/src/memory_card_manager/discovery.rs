@@ -423,14 +423,27 @@ pub(crate) fn find_cards_in_standard_folders_where(
 /// (the same read-only inventory the Saves page uses): PCSX2 and DuckStation
 /// memory-card folders, RetroArch saves, RPCS3 PS1 Classics.
 pub fn find_configured_cards() -> CardSearch {
+    // Where the card search's time goes, part by part (Save Centre: 8.6 s
+    // of a 10.5 s check on a large library, 2026-12-23).
+    let mut part_at = std::time::Instant::now();
+    let mut part = |name: &str, count: usize| {
+        let now = std::time::Instant::now();
+        log::info!(
+            "card search: {name} took {} ms ({count})",
+            now.duration_since(part_at).as_millis()
+        );
+        part_at = now;
+    };
     // Only the save locations: no emulator version probes (Save Centre).
     let configured = inventory_configured_save_locations();
+    part("save locations read", configured.inventory.records.len());
     let mut cards: Vec<FoundCard> = configured
         .inventory
         .records
         .iter()
         .filter_map(|record| found(&record.path, Some(record.emulator.as_str())))
         .collect();
+    part("cards among them", cards.len());
     // The inventory records RPCS3's storage folder (`dev_hdd0`) as one opaque
     // item, so the PS1 cards inside it are looked for here.
     for record in &configured.inventory.records {
@@ -438,6 +451,7 @@ pub fn find_configured_cards() -> CardSearch {
             cards.extend(find_rpcs3_cards(&record.path));
         }
     }
+    part("RPCS3 cards", cards.len());
     // The inventory reports an emulator only when it finds exactly one
     // profile for it (for example not when PCSX2 is installed both natively
     // and as a Flatpak). A card browser wants every card, so the emulators'
@@ -474,9 +488,15 @@ pub fn find_configured_cards() -> CardSearch {
     // pointed at (an AppImage or portable PCSX2 next to a native one, a
     // custom folder). Its search is the most complete, so its cards are
     // listed here too and the two pages agree.
-    let (found, skipped) = crate::save_library::search_cards(
-        &crate::save_library::SearchRoots::live(crate::save_library::storage::Guard::default()),
-    );
+    part("standard folders", cards.len());
+    // One read-only search over many files: the mount table is read again
+    // every quarter second, not for every file (10 s -> see the log).
+    let (found, skipped) = crate::save_library::storage::for_one_search(|| {
+        crate::save_library::search_cards(&crate::save_library::SearchRoots::live(
+            crate::save_library::storage::Guard::default(),
+        ))
+    });
+    part("emulator installs searched", found.len());
     cards.extend(found);
     let cards = without_duplicates(cards);
     let seen = std::env::var_os("HOME")
@@ -490,6 +510,7 @@ pub fn find_configured_cards() -> CardSearch {
             super::seen_cards::find_seen_cards(&home, &data)
         })
         .unwrap_or_default();
+    part("cards seen before", cards.len());
     CardSearch {
         cards,
         seen,

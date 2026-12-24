@@ -42,7 +42,9 @@ use std::sync::OnceLock;
 // and nothing else. An index holds no data of its own and no trigger, column or
 // relationship changes, so an import's record, its Undo and every check above
 // are exactly as they were.
-const REVIEWED_SCHEMA: i64 = 32;
+// Schema 33 reviewed: one more plain index, on `archives(display_name COLLATE
+// NOCASE, id)`, and nothing else; the same holds as for schema 32.
+const REVIEWED_SCHEMA: i64 = 33;
 const MAX_RECEIPT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BATCH: usize = crate::ingestion::saved_discovery::MAX_SELECTED;
 

@@ -807,13 +807,24 @@ pub fn record_retroarch_run(
 pub fn retroarch_state_folder(
     profile: crate::emulator_environment::retroarch::ProfileRef,
 ) -> Result<PathBuf, String> {
-    use crate::emulator_environment::HostReadOnlyFilesystem;
+    retroarch_state_folder_in(
+        profile,
+        &crate::emulator_environment::HostReadOnlyFilesystem,
+    )
+}
+
+/// [`retroarch_state_folder`] with every look at the disk made through
+/// `filesystem` (the Save Centre's check passes one that gives up on storage
+/// that does not answer: the folder is then still named, as configured).
+pub fn retroarch_state_folder_in(
+    profile: crate::emulator_environment::retroarch::ProfileRef,
+    filesystem: &dyn crate::emulator_environment::ReadOnlyHostFilesystem,
+) -> Result<PathBuf, String> {
     use crate::emulator_environment::retroarch::{
         DiscoveryEnvironment, PathPurpose, discover_retroarch_environment,
     };
     let env = DiscoveryEnvironment::from_process_environment();
-    let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &env)
-        .map_err(|e| format!("{e:?}"))?;
+    let report = discover_retroarch_environment(filesystem, &env).map_err(|e| format!("{e:?}"))?;
     let found = report
         .profiles
         .iter()

@@ -71,7 +71,7 @@ mod guidance;
 mod hackhash;
 mod hasheous_check;
 mod hdf_contents;
-mod hero_panel;
+pub(crate) mod hero_panel;
 mod hex_view;
 mod hex_workshop;
 mod hex_workshop_large;
@@ -512,6 +512,9 @@ fn add_to_notice(shown: &mut Option<Notice>, found: Notice) {
     }
 }
 
+/// The activity of reading the library.
+const LOADING_LIBRARY: &str = "Loading your library";
+
 fn notice_for_background_error(title: Option<&str>, error: &str) -> Option<Notice> {
     let title = title?;
     Some(Notice {
@@ -691,6 +694,16 @@ pub(super) struct App {
     repair_confirm: bool,
     repair_job: Option<u64>,
     repair_history: Vec<DuplicateRepairRecord>,
+    /// The rename history has been read once: until then History shows
+    /// [`history_view::CHECKING_RENAME_HISTORY`] and offers no Undo.
+    repair_history_read: bool,
+    /// When History last asked again for journals a drive did not answer for.
+    history_looked_again: Option<std::time::Instant>,
+    /// That read has been asked for and not answered yet.
+    history_asked_again: bool,
+    /// Why the rename history could not be read; History says so, offers
+    /// Try again and no Undo for renames.
+    repair_history_failed: Option<String>,
     undo_confirm: Option<usize>,
     undo_job: Option<duplicate_undo::DuplicateUndoJob>,
     undo_generation: u64,
@@ -910,6 +923,10 @@ impl App {
             repair_confirm: false,
             repair_job: None,
             repair_history: Vec::new(),
+            repair_history_read: false,
+            history_looked_again: None,
+            history_asked_again: false,
+            repair_history_failed: None,
             undo_confirm: None,
             undo_job: None,
             undo_generation: 0,
@@ -1013,8 +1030,13 @@ impl App {
         app.environment_job = Some(environment_job);
         app.send(environment_job, Command::EnvironmentCheck);
         app.send(0, Command::Restore);
-        app.send(0, Command::LoadRepairHistory);
+        // The library first: reading the rename history looks at the folders
+        // it names, and the first games never wait for that. Until it has
+        // answered, History says so and offers no Undo.
         app.load(false);
+        if !app.send(0, Command::LoadRepairHistory) {
+            app.repair_history_failed = Some("the rename history could not be asked for".into());
+        }
         app
     }
     fn send(&mut self, id: u64, command: Command) -> bool {
@@ -1354,7 +1376,16 @@ impl App {
         self.look_at_folder_names_if_due();
     }
 
+    /// The same reading went well after it had failed: its message goes by
+    /// itself. Every other message stays until it is dismissed.
+    fn reading_succeeded(&mut self, title: &str) {
+        if let Some(gone) = notice_for_background_error(Some(title), "") {
+            waiting_settings::drop_line(&mut self.notice, &gone.message);
+        }
+    }
+
     fn library_loaded(&mut self, id: u64, library: SharedLibrary) {
+        self.reading_succeeded(LOADING_LIBRARY);
         self.scan_pause
             .library_arrived(library.scan_stopped_at.as_ref());
         // One settle per job: a scan that skipped
@@ -1529,6 +1560,8 @@ impl App {
     /// saving, so none starts until it has finished.
     fn catalogue_being_changed(&self) -> bool {
         self.rename_rule.writing()
+            // The Organise Library page is moving games or putting them back.
+            || self.folder_check.organise.changing()
             || self.canonical_organisation_job.as_ref().is_some_and(|job| {
                 matches!(
                     job.kind,
@@ -1607,7 +1640,7 @@ impl App {
             if scan {
                 scan_history::SCAN_JOB_TITLE
             } else {
-                "Loading your library"
+                LOADING_LIBRARY
             },
             Route::Section(Section::Games),
             if scan {
@@ -1618,6 +1651,7 @@ impl App {
         );
         let cancel = self.job_cancel_flag(id);
         self.load_job = Some(id);
+        self.saves_states.library_load_started = Some(std::time::Instant::now());
         self.scan_job = scan.then_some(id);
         if scan && let Some(workflows) = &mut self.native_workflows {
             // Close the one-frame window before the next per-frame sync.
@@ -1669,6 +1703,124 @@ impl App {
             .as_ref()
             .is_some_and(|workflows| !workflows.app.native_writers_idle())
     }
+    /// While an Undo of an organisation runs on its worker, closing the window
+    /// asks first: it can keep waiting, or stop after the record in progress
+    /// and close when that has finished. Either way the journal stays clean
+    /// (every record is journalled; one not reached is undone by pressing
+    /// Undo again). Logging out or shutting down is never blocked by this.
+    fn hold_exit_during_undo(&mut self, context: &egui::Context) {
+        use std::time::Instant;
+        let organise = &mut self.folder_check.organise;
+        let held = egui::Id::new("undo_exit_held_notice");
+        let seen = egui::Id::new("undo_progress_seen");
+        let wished = egui::Id::new("undo_wish_seen");
+        if !organise.changing() {
+            context.data_mut(|d| {
+                d.remove::<bool>(held);
+                d.remove::<(usize, Instant)>(seen);
+                d.remove::<Instant>(wished);
+            });
+            organise.close_anyway = false;
+            if std::mem::take(&mut organise.close_when_done) {
+                context.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+        // "Close anyway" was chosen after a stuck step: let the close through.
+        if organise.close_anyway {
+            return;
+        }
+        let now = Instant::now();
+        // How long ago progress last moved (it moves per library folder or
+        // record, so a long healthy step looks quiet too).
+        let done = organise.progress.counts().0;
+        let quiet = context.data_mut(|d| {
+            let entry = d.get_temp_mut_or_insert_with(seen, || (done, now));
+            if entry.0 != done {
+                *entry = (done, now);
+            }
+            now.duration_since(entry.1)
+        });
+        // How long ago the person asked to stop or to close.
+        let wish = organise
+            .progress
+            .cancel
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || organise.close_when_done;
+        let since_wish = if wish {
+            Some(now.duration_since(
+                context.data_mut(|d| *d.get_temp_mut_or_insert_with(wished, || now)),
+            ))
+        } else {
+            // No wish now: a later one counts from its own start.
+            context.data_mut(|d| d.remove::<Instant>(wished));
+            None
+        };
+        if context.input(|i| i.viewport().close_requested()) {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            context.data_mut(|d| d.insert_temp(held, true));
+        }
+        // Stays on screen while the close waits for the step to end.
+        let shown =
+            context.data(|d| d.get_temp::<bool>(held)).unwrap_or(false) || organise.close_when_done;
+        if shown {
+            egui::Window::new("EmuWiz is changing your library")
+                .collapsible(false)
+                .resizable(false)
+                .show(context, |ui| {
+                    ui.label(if organise.close_when_done {
+                        "EmuWiz will close as soon as the step in progress is finished."
+                    } else if organise.settling {
+                        "EmuWiz is finishing interrupted folder moves. Closing now is safe only after the one in progress, so the window closes when it is done."
+                    } else if organise.undoing {
+                        "An Undo is still running. Everything it has put back is journalled, and what is not reached yet stays undoable: press Undo again later to finish it."
+                    } else {
+                        "Games are being moved. Each move is journalled and Undo puts it back; stopping finishes the game in progress first."
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Keep waiting").clicked() {
+                            // Also withdraws a close that was only waiting.
+                            organise.close_when_done = false;
+                            context.data_mut(|d| d.remove::<bool>(held));
+                        }
+                        if !organise.close_when_done {
+                            let stop_label = if organise.settling {
+                                "Close when it is done"
+                            } else {
+                                "Stop after this move, then close"
+                            };
+                            if ui.button(stop_label).clicked() {
+                                // Settling a folder move is never cut short:
+                                // only the close waits for it.
+                                if !organise.settling {
+                                    organise
+                                        .progress
+                                        .cancel
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                organise.close_when_done = true;
+                                context.data_mut(|d| d.remove::<bool>(held));
+                            }
+                        }
+                    });
+                    // A drive that no longer answers can hold the step for
+                    // ever. Closing is offered after a long wait; the words are
+                    // honest: EmuWiz cannot tell whether the step still works.
+                    if organise::close_anyway_offered(since_wish, quiet) {
+                        ui.separator();
+                        ui.label(
+                            "EmuWiz cannot tell whether this step is still working (its drive may no longer answer). It is recorded in the journal and can be finished the next time EmuWiz starts.",
+                        );
+                        if ui.button("Close anyway").clicked() {
+                            organise.close_anyway = true;
+                            context.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                });
+        }
+        context.request_repaint_after(std::time::Duration::from_millis(500));
+    }
+
     /// Every frame, whatever page is showing: runs the saved maintenance
     /// schedule on a worker, waiting while a game or library work is running.
     /// While a package change waits for the system password prompt, nothing
@@ -1993,11 +2145,32 @@ impl App {
         (self.loaded && !self.library.still_loading()) || self.library_failure.is_some()
     }
     fn start_saves_inventory(&mut self) {
-        if self.saves_states.loading
-            || !self.library_ready_for_saves()
-            || !self.saves_states.changing.is_empty()
-        {
+        if !self.library_ready_for_saves() {
             return;
+        }
+        if self.start_saves_check() {
+            self.saves_states.before_library = false;
+        }
+    }
+    /// "Look for saves now" while the library is still loading (a drive
+    /// that hangs, a very large library): the saves are listed at once and
+    /// matched to games again as soon as the library is there.
+    fn look_for_saves_before_library(&mut self) {
+        if self.library_ready_for_saves() {
+            self.start_saves_inventory();
+            return;
+        }
+        if self.start_saves_check() {
+            self.saves_states.before_library = true;
+        }
+    }
+    /// Starts a check with the library as it is now; false when none started.
+    fn start_saves_check(&mut self) -> bool {
+        // A PS2 Save Vault or Save Editor write since the last look (R6).
+        self.saves_states
+            .follow_outside_writes(crate::save_writes::status());
+        if self.saves_states.loading || !self.saves_states.changing.is_empty() {
+            return false;
         }
         self.saves_states.generation = self.saves_states.generation.wrapping_add(1);
         let generation = self.saves_states.generation;
@@ -2007,6 +2180,7 @@ impl App {
             false,
         );
         self.saves_states.loading = true;
+        self.saves_states.check_started = Some(std::time::Instant::now());
         self.saves_states.job = Some(id);
         self.saves_states.matched_library = Some(self.library_number);
         // Xbox drives are read again with the saves.
@@ -2041,7 +2215,9 @@ impl App {
             },
         ) {
             self.saves_states.loading = false;
+            return false;
         }
+        true
     }
     /// Any surface that shows artwork calls this. The first request after a
     /// catalogue load builds the index in the background (never on the UI
@@ -2626,6 +2802,12 @@ impl App {
 
     fn start_canonical_organisation_job(&mut self, kind: CanonicalOrganisationJobKind) {
         if self.canonical_organisation_job.is_some() {
+            return;
+        }
+        // Never beside the Organise Library page moving or undoing games: both
+        // change the same files. Said on the page, not dropped quietly.
+        if self.folder_check.organise.changing() {
+            self.organisation.busy_notice = Some(rename_scope::ORGANISE_RUNNING_NOTICE.into());
             return;
         }
         self.organisation.busy_notice = None;
@@ -3561,16 +3743,17 @@ impl App {
                                     );
                                 }
                                 Payload::PersistentStateInventory {
-                                    inventory,
+                                    mut inventory,
+                                    silent,
                                     cheat_failures,
                                     adoption_offers,
                                     adopted,
                                     state_names,
-                                    name_matches,
+                                    mut name_matches,
                                     suggestions,
                                     content_hints,
-                                    modified,
-                                    card_looks,
+                                    mut modified,
+                                    mut card_looks,
                                     change_epoch,
                                     generation,
                                 } => {
@@ -3580,6 +3763,32 @@ impl App {
                                         self.saves_states.cancel = None;
                                     }
                                     if self.saves_states.accepts_check(generation, change_epoch) {
+                                        // Folders that did not answer keep the
+                                        // saves the list had there (marked).
+                                        saves_states::keep_unanswered_saves(
+                                            &mut inventory,
+                                            &mut modified,
+                                            &mut name_matches,
+                                            self.saves_states.inventory.as_ref().map(|before| {
+                                                (
+                                                    before,
+                                                    &self.saves_states.modified,
+                                                    &self.saves_states.name_matches,
+                                                )
+                                            }),
+                                            &silent,
+                                        );
+                                        // Their cards keep the picture they had: the
+                                        // worker never opened a card on a drive that
+                                        // did not answer.
+                                        for record in &inventory.records {
+                                            if saves_states::not_checked_now(record)
+                                                && let Some(look) =
+                                                    self.saves_states.card_looks.get(&record.path)
+                                            {
+                                                card_looks.insert(record.path.clone(), *look);
+                                            }
+                                        }
                                         // A fresh check replaces the kept one whole.
                                         self.saves_states.fresh_list_shown();
                                         // Kept for the next opening: only a check
@@ -3812,6 +4021,10 @@ impl App {
                                     self.duplicate_undo_done(id, *result);
                                     continue;
                                 }
+                                Payload::RepairHistoryFailed(error) => {
+                                    self.history_asked_again = false;
+                                    self.repair_history_failed = Some(error);
+                                }
                                 Payload::RepairHistory {
                                     duplicates,
                                     playing_libraries,
@@ -3820,6 +4033,9 @@ impl App {
                                     evidence,
                                 } => {
                                     self.history_view.built_for = None;
+                                    self.repair_history_read = true;
+                                    self.history_asked_again = false;
+                                    self.repair_history_failed = None;
                                     self.journal_evidence = evidence;
                                     self.repair_history = duplicates;
                                     self.playing_library_history = playing_libraries;
@@ -4201,7 +4417,14 @@ impl App {
                                     notice.message.clone(),
                                     activity::Settled::Failed(error.clone()),
                                 );
-                                if was_load_job && self.library_repair.takes_over_failure() {
+                                let reading = was_load_job
+                                    || title.as_deref()
+                                        == Some(confirmed_folders_page::READING_FOLDER_SYSTEMS);
+                                if reading && error_summary::is_empty_library(&error) {
+                                    // Home, the Library pages and Detect Systems say
+                                    // it themselves, with the way out; Retry would
+                                    // not be one.
+                                } else if was_load_job && self.library_repair.takes_over_failure() {
                                     // The repair card says it; only one message.
                                     self.library_repair.keep_load_notice(notice);
                                 } else if !self.failure_stays_on_its_page(id) {
@@ -4414,6 +4637,8 @@ impl eframe::App for App {
     /// Closing EmuWiz closes a running Cheat Finder session first.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         crate::shutdown::window_closing();
+        // The automatic folder passes stop between two write steps.
+        archivefs_core::folder_redetect::CLOSING.store(true, std::sync::atomic::Ordering::Relaxed);
         // Ask the identification passes to stop at their next chunk (about a
         // quarter of a megabyte) so they are not mid-read when the process
         // ends. Asking is all this does: nothing waits for them here, and a
@@ -4434,7 +4659,6 @@ impl eframe::App for App {
             setup_target::request(ui.ctx(), "PCSX2");
             self.go(Route::Section(Section::Emulators));
         }
-        self.hold_exit_during_apt(ui.ctx());
         // A frame that stalls says where it was (never in tests).
         if !cfg!(test) {
             let action = ui.input(|input| {
@@ -4536,6 +4760,7 @@ impl eframe::App for App {
         self.saved_recheck.poll();
         self.poll_auto_identify(ui.ctx());
         self.note_quiet(ui.ctx());
+        self.sync_organise_lockout();
         self.folder_check.poll();
         self.folder_check.organise.poll();
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {
