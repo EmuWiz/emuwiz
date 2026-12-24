@@ -6025,3 +6025,52 @@ fn a_held_game_keeps_its_old_name_on_every_route_until_its_undo_finishes() {
     assert!(games[1].0.exists());
     assert!(names_an_undo_needs(&journal()).is_empty());
 }
+
+/// Review C #1244 L2 (second half): a two-disc set renamed as a group, then
+/// a save made since under the SECOND disc's new name. Undo takes it back
+/// with the set, and the preview counts it for the set, not for nobody.
+#[test]
+fn a_save_made_since_under_the_second_discs_name_is_counted_and_goes_back() {
+    let mut lib = Lib::new("other.nes", Some("nes"));
+    let m3u = add_disc_file(
+        &mut lib,
+        "Final.m3u",
+        "#EXTM3U\nFinal (Disc 1).chd\nFinal (Disc 2).chd\n",
+        Some("psx"),
+    );
+    for disc in [1, 2] {
+        add_disc_file(
+            &mut lib,
+            &format!("Final (Disc {disc}).chd"),
+            &format!("chd bytes {disc}"),
+            Some("psx"),
+        );
+    }
+    let dir = lib.root.join("nes");
+    let locations = saves_in(&dir);
+    let preview = preview_disc_set_rename(&lib.db, &m3u, "Final Fantasy", 1, &locations).unwrap();
+    let applied =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &locations).unwrap();
+    std::fs::write(
+        dir.join("Final Fantasy (Disc 2).srm"),
+        b"made since on disc 2",
+    )
+    .unwrap();
+    let id = applied.transaction.transaction_id.clone();
+    let tx = journal_after_restart(&lib);
+    let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+    assert!(outlook.held.is_empty(), "{:?}", outlook.held);
+    assert_eq!(
+        outlook.games,
+        vec![("Final.m3u".to_string(), 1)],
+        "the second disc's save is counted for its set"
+    );
+    super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap();
+    assert!(m3u.exists());
+    assert!(!dir.join("Final Fantasy (Disc 2).srm").exists());
+    assert_eq!(
+        std::fs::read(dir.join("Final (Disc 2).srm")).unwrap(),
+        b"made since on disc 2",
+        "it went back with the set"
+    );
+}

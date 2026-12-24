@@ -1115,17 +1115,25 @@ pub fn undo_save_outlook(
         hold_game(&mut found, &groups, entry, reason);
     }
     // Saves made since, and saves renamed with the game that playing has
-    // changed: both go back with it.
-    let saves_of = |game: &Path| {
+    // changed: both go back with it. A save is recorded under the file it was
+    // found by, which for a disc set may be another disc than the one that
+    // counts as the game (review C #1244 L2): it counts for the whole set.
+    let saves_of = |game: &crate::dat::rename_apply::model::TransactionEntry| {
+        let members: Vec<&Path> = groups
+            .of(game)
+            .iter()
+            .map(|member| member.source_path.as_path())
+            .collect();
+        let ours = |path: &Path| members.contains(&path);
         found
             .carry
             .iter()
-            .filter(|save| save_game_of(save).is_some_and(|recorded| recorded == game))
+            .filter(|save| save_game_of(save).is_some_and(ours))
             .count()
             + found
                 .refresh
                 .iter()
-                .filter(|(_, _, owner)| owner == game)
+                .filter(|(_, _, owner)| ours(owner))
                 .count()
     };
     let games = transaction
@@ -1138,12 +1146,7 @@ pub fn undo_save_outlook(
             ) && is_game_entry(entry)
                 && !found.keep.contains(&entry.destination_path)
         })
-        .map(|entry| {
-            (
-                file_name_of(&entry.source_path),
-                saves_of(&entry.source_path),
-            )
-        })
+        .map(|entry| (file_name_of(&entry.source_path), saves_of(entry)))
         .collect();
     Ok(UndoSaveOutlook {
         games,
