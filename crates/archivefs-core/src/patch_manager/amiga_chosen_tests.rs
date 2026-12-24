@@ -147,6 +147,9 @@ fn a_chosen_program_that_is_gone_is_named_and_no_other_takes_its_place() {
     for name in ["Amiberry", "FS-UAE"] {
         let s = scratch();
         let other = program(&s.home.join("bin").join(name.to_ascii_lowercase()));
+        // The folder is there; only the program has gone from it (a folder that
+        // is not there is an unplugged drive, said by its own test).
+        std::fs::create_dir_all(s.home.join("Applications")).unwrap();
         let gone = s.home.join("Applications/gone.AppImage");
         choose(name, &gone);
         let mut roots = roots_for(&s);
