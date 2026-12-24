@@ -2267,10 +2267,10 @@ fn preferred_filter(plan: &LaunchPlan) -> impl Fn(&&LaunchCandidate) -> bool + C
     }
 }
 
-fn the_started_candidate<'a>(
-    plan: &'a LaunchPlan,
+fn the_started_candidate(
+    plan: &LaunchPlan,
     has_request: impl Fn(&LaunchCandidate) -> bool,
-) -> Option<&'a LaunchCandidate> {
+) -> Option<&LaunchCandidate> {
     let preferred = preferred_filter(plan);
     let mut found = plan
         .candidates

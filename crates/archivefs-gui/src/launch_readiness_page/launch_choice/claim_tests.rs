@@ -18,13 +18,14 @@ fn claim(game: &str, option: &str) -> UseClaim {
 }
 
 fn state_with_once(game: &str, option: &str) -> LaunchChoiceState {
-    let mut state = LaunchChoiceState::default();
-    state.once = Some(LaunchOnceChoice {
-        platform_id: "P".into(),
-        game_key: game.into(),
-        option_id: option.into(),
-    });
-    state
+    LaunchChoiceState {
+        once: Some(LaunchOnceChoice {
+            platform_id: "P".into(),
+            game_key: game.into(),
+            option_id: option.into(),
+        }),
+        ..LaunchChoiceState::default()
+    }
 }
 
 /// A launch state whose phase the test scripts: stands for any route. Its
