@@ -601,6 +601,11 @@ const MIGRATIONS: &[Migration] = &[
         description: "index on the stored path of a game [min reader schema 31]",
         sql: include_str!("migrations/0032_archive_path_index.sql"),
     },
+    Migration {
+        version: 33,
+        description: "index in the Library's title order [min reader schema 32]",
+        sql: include_str!("migrations/0033_archive_title_order_index.sql"),
+    },
 ];
 
 /// From this version on, a migration's description is part of its identity
@@ -661,7 +666,7 @@ fn latest_known_version(migrations: &[Migration]) -> i64 {
 /// Migrations that only add an index. A library missing nothing else holds
 /// exactly the same data in the same tables, so it is read as it is. It is
 /// upgraded (with the usual verified backup) only when the person agrees.
-const INDEX_ONLY_MIGRATIONS: [i64; 1] = [32];
+const INDEX_ONLY_MIGRATIONS: [i64; 2] = [32, 33];
 
 fn only_indexes_pending(migrations: &[Migration], current_version: i64) -> bool {
     let pending = pending_migration_versions(migrations, current_version);
@@ -14729,23 +14734,23 @@ mod tests {
 
         let report = upgrade_library_database(&database_path).unwrap();
         assert_eq!(report.from_version, 16);
-        assert_eq!(report.to_version, 32);
+        assert_eq!(report.to_version, 33);
         assert_eq!(
             report.applied_versions,
             vec![
-                17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+                17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33
             ]
         );
 
         let upgraded = Database::open_or_create(&database_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 32);
+        assert_eq!(upgraded.schema_version().unwrap(), 33);
         let source = upgraded.list_source_folders().unwrap();
         assert_eq!(source.len(), 1);
         assert_eq!(source[0].role, SourceRole::Games);
         assert_eq!(upgraded.load_archives().unwrap().len(), 1);
         assert_eq!(
             pending_schema_migration_versions(19).unwrap(),
-            vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+            vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]
         );
 
         let quick_check: String = upgraded
@@ -14765,14 +14770,14 @@ mod tests {
 
         let report = upgrade_library_database(&database_path).unwrap();
         assert_eq!(report.from_version, 20);
-        assert_eq!(report.to_version, 32);
+        assert_eq!(report.to_version, 33);
         assert_eq!(
             report.applied_versions,
-            vec![21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+            vec![21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]
         );
 
         let upgraded = Database::open_or_create(&database_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 32);
+        assert_eq!(upgraded.schema_version().unwrap(), 33);
         assert_eq!(upgraded.list_source_folders().unwrap().len(), 1);
         assert_eq!(upgraded.load_archives().unwrap().len(), 1);
         let table_count: i64 = upgraded
@@ -14787,7 +14792,7 @@ mod tests {
         upgraded.close().unwrap();
 
         let reopened = Database::open_read_only(&database_path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), 32);
+        assert_eq!(reopened.schema_version().unwrap(), 33);
         reopened.close().unwrap();
         let _ = fs::remove_dir_all(root);
     }
@@ -28996,7 +29001,7 @@ echo "$out"
 
         #[test]
         fn migrations_0011_and_0012_are_registered() {
-            assert_eq!(latest_known_version(MIGRATIONS), 32);
+            assert_eq!(latest_known_version(MIGRATIONS), 33);
             assert!(MIGRATIONS.iter().any(|migration| {
                 migration.version == 11
                     && migration.sql.contains("CREATE TABLE dat_expected_entries")

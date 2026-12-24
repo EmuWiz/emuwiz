@@ -646,6 +646,42 @@ mod retroarch {
         pending.discard();
     }
 
+    /// An ordinary RetroArch folder is deep and full of .cfg files (assets,
+    /// autoconfig, overlays): none of them makes the player's menu change be
+    /// left out of the save.
+    #[test]
+    fn a_deep_retroarch_folder_with_other_cfg_files_still_keeps_the_menu_changes() {
+        use crate::launch::cheat_runtime_retroarch::settings_writeback::write_back;
+        let temp = tempfile::tempdir().unwrap();
+        let deep = temp.path().join("autoconfig/a/b/c/d/e");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("pad.cfg"), "audio_volume = \"9.0\"\n").unwrap();
+        std::fs::write(
+            temp.path().join("autoconfig/pad.cfg"),
+            "audio_volume = \"-6.0\"\n",
+        )
+        .unwrap();
+        let play = Play::new(temp.path(), "true", "audio_volume = \"0.0\"\n");
+        play.choose(VisualPreset::ClassicCrt);
+        let pending = play.run("dizzy").0.unwrap().writeback.unwrap();
+        let copy = pending.writeback.copy.clone();
+        let saved = std::fs::read_to_string(&copy)
+            .unwrap()
+            .replace("audio_volume = \"0.0\"", "audio_volume = \"-6.0\"");
+        std::fs::write(&copy, saved).unwrap();
+        let outcome = write_back(&pending.writeback);
+        assert!(
+            matches!(
+                outcome,
+                crate::launch::cheat_runtime_retroarch::settings_writeback::Writeback::Saved { .. }
+            ),
+            "{outcome:?}"
+        );
+        let real = std::fs::read_to_string(&play.config).unwrap();
+        assert_eq!(config_value(&real, "audio_volume"), Some("-6.0"));
+        pending.discard();
+    }
+
     #[test]
     fn a_setting_changed_meanwhile_wins_and_the_value_from_play_is_kept_aside() {
         use crate::launch::cheat_runtime_retroarch::settings_writeback::write_back;

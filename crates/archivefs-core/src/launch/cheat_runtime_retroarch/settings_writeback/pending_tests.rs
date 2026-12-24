@@ -68,6 +68,7 @@ fn launch(base: &Path, id: &str, created: u64, owner: (u32, Option<u64>)) -> Lau
             handed_over: false,
             reason: None,
             kept_file: None,
+            override_paths: None,
         }),
     };
     fs::write(
@@ -439,6 +440,7 @@ fn the_journal_holds_no_value_and_the_copies_are_private() {
         home: None,
         kept_dir: l.data.join("kept"),
         game: "Game rec".into(),
+        override_paths: None,
     };
     record(&w, None, None).unwrap();
     let journal = fs::read_to_string(root.join(WORKSPACE_MARKER_NAME)).unwrap();
@@ -478,6 +480,7 @@ fn style_launch(base: &Path, name: &str) -> (PathBuf, PathBuf, SettingsWriteback
         home: None,
         kept_dir: base.join("data/retroarch-settings-kept"),
         game: format!("Style {name}"),
+        override_paths: None,
     };
     record_style(&w, None, None).unwrap();
     (style_root, root, w)
