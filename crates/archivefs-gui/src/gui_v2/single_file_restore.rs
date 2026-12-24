@@ -622,6 +622,10 @@ fn undo_is_for_this_save(
         && binding.game_identity == super::save_snapshots::recorded_identity(target);
     if same {
         Ok(())
+    } else if binding.target_path == target.location.path
+        && archivefs_core::save_editor::commit::is_editor_receipt(receipt)
+    {
+        Err("This change was made in the Save Editor, so it is undone there or in History > Save restores, not from this page. Nothing was changed.".into())
     } else {
         // A game identified anew since the restore (or a record with no
         // game) is never stuck: History > Save restores undoes a restore by
@@ -772,14 +776,24 @@ pub(super) fn undoable_receipt(
     path: &Path,
 ) -> Option<Box<SaveRestoreReceipt>> {
     let hash = live_sha256(path)?;
-    list_single_file_restore_receipts(receipt_root, backup_root)
+    let matching = list_single_file_restore_receipts(receipt_root, backup_root)
         .into_iter()
-        .find(|receipt| {
+        .filter(|receipt| {
             receipt.target_binding.target_path == path
                 && receipt.rollback_eligible
                 && receipt.post_restore_actual_sha256 == hash
-        })
-        .map(Box::new)
+        });
+    newest_not_undone(matching).map(Box::new)
+}
+
+/// Review B1 (2026-12-24): the newest of these whose Undo is not finished,
+/// so undoing restores of A, B and A again in turn reaches the save from
+/// before them instead of swapping A and B for ever. A finished one only
+/// when there is no other: an older EmuWiz marked `.undone` before it wrote.
+pub(super) fn newest_not_undone(
+    newest_first: impl Iterator<Item = SaveRestoreReceipt>,
+) -> Option<SaveRestoreReceipt> {
+    archivefs_core::save_snapshots::newest_not_undone(newest_first)
 }
 
 /// Apply a worker result to the UI state. Returns the activity message.

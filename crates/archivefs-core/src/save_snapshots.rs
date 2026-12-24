@@ -288,7 +288,7 @@ pub enum SaveRestoreRefusal {
     LaterRestoreStands,
     /// The records of this save's restores could not all be read, so it
     /// cannot be told whether this restore is still the newest one.
-    RestoreRecordsUnreadable,
+    RestoreRecordsUnreadable(PathBuf),
     /// A restore record that is damaged (cut off, not valid JSON) and may
     /// belong to this save: by its file name it is this save's, or nothing
     /// that survives tells whose it is. Owner 2026-12-24: refused only for
@@ -303,6 +303,20 @@ pub enum SaveRestoreRefusal {
 impl std::fmt::Display for SaveRestoreRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::DamagedRestoreRecord(path) => {
+                return write!(
+                    f,
+                    "the restore record {} is damaged and may belong to this save, so EmuWiz cannot tell whether a later restore of this save stands. EmuWiz never removes it; it can be set aside from the game's Saves page (History > Save restores can put it back)",
+                    path.display()
+                );
+            }
+            Self::RestoreRecordsUnreadable(path) => {
+                return write!(
+                    f,
+                    "EmuWiz could not read {}, so it cannot tell whether this is still the last restore of this save. Try again when it can be read",
+                    path.display()
+                );
+            }
             Self::SaveStateCompatibilityUnknown(reason) => {
                 return write!(
                     f,
@@ -337,7 +351,10 @@ impl std::fmt::Display for SaveRestoreRefusal {
             Self::SaveStateRestoreNotSupported => {
                 "save states require emulator-specific compatibility checks"
             }
-            Self::SaveStateCompatibilityUnknown(_) | Self::SaveStateIncompatible(_) => {
+            Self::SaveStateCompatibilityUnknown(_)
+            | Self::SaveStateIncompatible(_)
+            | Self::DamagedRestoreRecord(_)
+            | Self::RestoreRecordsUnreadable(_) => {
                 unreachable!("written above")
             }
             Self::EmulatorRunning => "close the emulator before restoring this save",
@@ -353,14 +370,8 @@ impl std::fmt::Display for SaveRestoreRefusal {
             Self::LaterRestoreStands => {
                 "a later restore of this save is still in place; undo that one first"
             }
-            Self::RestoreRecordsUnreadable => {
-                "EmuWiz could not read every restore record of this save, so it cannot tell whether this is still the last restore"
-            }
             Self::ReceiptNameTaken => {
                 "a restore of this save was recorded in this same second; try again in a moment"
-            }
-            Self::DamagedRestoreRecord(_) => {
-                "a restore record that may belong to this save is damaged, so EmuWiz cannot tell whether a later restore of this save stands"
             }
             Self::BackupFailed => "a verified backup could not be created",
             Self::StagingFailed => "the restore staging file could not be prepared",
@@ -1425,8 +1436,15 @@ pub fn list_single_file_restore_receipts(
 /// "Later" is the restore that published over this one: it started from the
 /// bytes this one wrote, at or after its time. Fails closed when the records
 /// cannot be read.
-fn refuse_unless_last_restore(receipt: &SaveRestoreReceipt) -> Result<(), SaveRestoreError> {
-    let unreadable = || SaveRestoreError::Refused(SaveRestoreRefusal::RestoreRecordsUnreadable);
+fn refuse_unless_last_restore(
+    receipt: &SaveRestoreReceipt,
+    current: &str,
+) -> Result<(), SaveRestoreError> {
+    let unreadable = |path: &Path| {
+        SaveRestoreError::Refused(SaveRestoreRefusal::RestoreRecordsUnreadable(
+            path.to_path_buf(),
+        ))
+    };
     let damaged =
         |path: PathBuf| SaveRestoreError::Refused(SaveRestoreRefusal::DamagedRestoreRecord(path));
     let this_save = &receipt.target_binding.target_path;
@@ -1434,10 +1452,13 @@ fn refuse_unless_last_restore(receipt: &SaveRestoreReceipt) -> Result<(), SaveRe
     // as the same path written plainly (a doubled `/`, a `.` part).
     let plain: PathBuf = this_save.components().collect();
     let this_tokens = [short_path_token(this_save), short_path_token(&plain)];
-    let folder = receipt.receipt_path.parent().ok_or_else(unreadable)?;
-    let entries = fs::read_dir(folder).map_err(|_| unreadable())?;
+    let folder = receipt
+        .receipt_path
+        .parent()
+        .ok_or_else(|| unreadable(&receipt.receipt_path))?;
+    let entries = fs::read_dir(folder).map_err(|_| unreadable(folder))?;
     for entry in entries {
-        let path = entry.map_err(|_| unreadable())?.path();
+        let path = entry.map_err(|_| unreadable(folder))?.path();
         if path == receipt.receipt_path
             || path.extension().is_none_or(|extension| extension != "json")
         {
@@ -1467,7 +1488,7 @@ fn refuse_unless_last_restore(receipt: &SaveRestoreReceipt) -> Result<(), SaveRe
             continue;
         }
         let Ok(metadata) = fs::symlink_metadata(&path) else {
-            return Err(unreadable());
+            return Err(unreadable(&path));
         };
         if !metadata.is_file() {
             continue;
@@ -1475,7 +1496,7 @@ fn refuse_unless_last_restore(receipt: &SaveRestoreReceipt) -> Result<(), SaveRe
         let bytes = if metadata.len() > 1024 * 1024 {
             None
         } else {
-            Some(fs::read(&path).map_err(|_| unreadable())?)
+            Some(fs::read(&path).map_err(|_| unreadable(&path))?)
         };
         let parsed = bytes
             .as_deref()
@@ -1498,8 +1519,11 @@ fn refuse_unless_last_restore(receipt: &SaveRestoreReceipt) -> Result<(), SaveRe
                 // they are (the same backup was already there), its own Undo
                 // puts back its verified copy of those same bytes and marks
                 // it undone, after which this Undo is judged afresh.
+                // `current` is what the save holds now: for the plain Undo
+                // that is this restore's bytes; for "keep my newer progress"
+                // a later restore still standing there is caught too.
                 let later = other.applied_unix_seconds > receipt.applied_unix_seconds
-                    && other.post_restore_actual_sha256 == receipt.post_restore_actual_sha256;
+                    && other.post_restore_actual_sha256 == current;
                 if later && !single_file_restore_undo_finished(&other) {
                     return Err(SaveRestoreError::Refused(
                         SaveRestoreRefusal::LaterRestoreStands,
@@ -1573,6 +1597,25 @@ fn readable_target_path(bytes: &[u8]) -> Option<PathBuf> {
     serde_json::from_str::<String>(&after[..=end?])
         .ok()
         .map(PathBuf::from)
+}
+
+/// Of restore records listed newest first, the newest whose Undo is not
+/// finished (review B1, 2026-12-24): undoing restores of A, B and A again in
+/// turn then reaches the save from before them, instead of undoing a
+/// finished one again and swapping A and B for ever. A finished one only
+/// when there is no other, because an older EmuWiz marked `.undone` before
+/// it wrote.
+pub fn newest_not_undone(
+    newest_first: impl Iterator<Item = SaveRestoreReceipt>,
+) -> Option<SaveRestoreReceipt> {
+    let mut finished = None;
+    for receipt in newest_first {
+        if !single_file_restore_undo_finished(&receipt) {
+            return Some(receipt);
+        }
+        finished.get_or_insert(receipt);
+    }
+    finished
 }
 
 /// Owner 2026-12-24: a damaged restore record is never deleted by EmuWiz.
@@ -1779,9 +1822,6 @@ fn undo_single_file_restore_inner(
             SaveRestoreRefusal::DestinationChanged,
         ));
     }
-    // Before anything is written (the newer progress kept, the markers, the
-    // save): this restore must still be the last one of its save.
-    refuse_unless_last_restore(receipt)?;
     let target = &receipt.target_binding.target_path;
     if !safe_target_path(target)
         || target
@@ -1803,6 +1843,9 @@ fn undo_single_file_restore_inner(
     let current = hash_and_metadata(target)
         .map(|(_, hash, _)| hash)
         .map_err(SaveRestoreError::Snapshot)?;
+    // Before anything is written (the newer progress kept, the markers, the
+    // save): no later restore of this save may still stand there.
+    refuse_unless_last_restore(receipt, &current)?;
     // Played since the restore: only the explicit variant goes on, and only
     // after the save as it is now has been kept and verified.
     let newer_kept = if current == receipt.post_restore_actual_sha256 {
@@ -2999,6 +3042,94 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), b"PLAYED");
     }
 
+    /// Review B1 (2026-12-24): restores of A, B and A again; three Undos,
+    /// each taking the newest not-finished record whose bytes are in the
+    /// save, end at the player's own save X.
+    #[test]
+    fn three_undos_after_restoring_a_b_a_reach_the_original_save() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("save.srm");
+        let closed = SaveQuiescenceRequirement::ConfirmedClosed;
+        let snap = |bytes: &[u8], id: &str| {
+            fs::write(&source, bytes).unwrap();
+            let mut req = request(&source, &dir.path().join(format!("store-{id}")));
+            req.snapshot_id = Some(id.into());
+            create_snapshot(&req).unwrap()
+        };
+        let a = snap(b"A", "snapshot-a");
+        let b = snap(b"B", "snapshot-b");
+        fs::write(&source, b"X").unwrap();
+        for (snapshot, now) in [(&a, 200), (&b, 300), (&a, 400)] {
+            let binding = SaveTargetBinding::from_snapshot(snapshot);
+            let preflight = build_single_file_restore_preflight(snapshot, &binding, closed);
+            let mut options = restore_options(dir.path());
+            options.now_unix_seconds = now;
+            apply_single_file_restore(snapshot, &preflight, &options).unwrap();
+        }
+        let receipts = dir.path().join("receipts");
+        let backups = dir.path().join("backups");
+        for expected in [b"B", b"A", b"X"] {
+            let current = hex_digest(Sha256::new_with_prefix(fs::read(&source).unwrap()));
+            let receipt = newest_not_undone(
+                list_single_file_restore_receipts(&receipts, &backups)
+                    .into_iter()
+                    .filter(|receipt| receipt.post_restore_actual_sha256 == current),
+            )
+            .expect("an Undo is offered");
+            undo_single_file_restore(&receipt, closed).unwrap();
+            assert_eq!(fs::read(&source).unwrap(), expected);
+        }
+    }
+
+    /// Review F1: "Undo and keep my newer progress" of R1 while a later
+    /// restore R2 still stands in the save is refused before anything is
+    /// written.
+    #[test]
+    fn keeping_newer_progress_never_undoes_under_a_later_standing_restore() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("save.srm");
+        let closed = SaveQuiescenceRequirement::ConfirmedClosed;
+        let snap = |bytes: &[u8], id: &str| {
+            fs::write(&source, bytes).unwrap();
+            let mut req = request(&source, &dir.path().join(format!("store-{id}")));
+            req.snapshot_id = Some(id.into());
+            create_snapshot(&req).unwrap()
+        };
+        let a = snap(b"A", "snapshot-a");
+        let b = snap(b"B", "snapshot-b");
+        fs::write(&source, b"X").unwrap();
+        let mut receipts = Vec::new();
+        for (snapshot, now) in [(&a, 200), (&b, 300)] {
+            let binding = SaveTargetBinding::from_snapshot(snapshot);
+            let preflight = build_single_file_restore_preflight(snapshot, &binding, closed);
+            let mut options = restore_options(dir.path());
+            options.now_unix_seconds = now;
+            receipts.push(
+                apply_single_file_restore(snapshot, &preflight, &options)
+                    .unwrap()
+                    .receipt,
+            );
+        }
+        let keep = NewerProgressKeep {
+            backup_root: dir.path().join("kept"),
+            now_unix_seconds: 500,
+        };
+        let refused = undo_single_file_restore_keeping_newer(&receipts[0], closed, &|| true, &keep)
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                SaveRestoreError::Refused(SaveRestoreRefusal::LaterRestoreStands)
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"B");
+        assert!(
+            !dir.path().join("kept").exists(),
+            "nothing kept, nothing written"
+        );
+    }
+
     /// Owner 2026-12-24, damaged restore records: one blocks Undo only for
     /// the save it could belong to, is named, is never removed by EmuWiz, and
     /// can be set aside (moved, never over a file) and put back.
@@ -3180,7 +3311,7 @@ mod tests {
         assert!(
             matches!(
                 refused,
-                SaveRestoreError::Refused(SaveRestoreRefusal::RestoreRecordsUnreadable)
+                SaveRestoreError::Refused(SaveRestoreRefusal::RestoreRecordsUnreadable(_))
             ),
             "{refused:?}"
         );

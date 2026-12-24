@@ -683,6 +683,33 @@ fn replace_backs_up_journals_and_undo_restores_the_exact_bytes() {
     assert!(commit::undoable(&scene.save, &scene.dirs).is_none());
 }
 
+/// Review B1 (2026-12-24): rupees 100, 200, 100 in turn, then three Undos
+/// reach the player's own save, never swapping 100 and 200 for ever.
+#[test]
+fn three_undos_after_editing_to_a_b_a_reach_the_original_save() {
+    let scene = scene();
+    let closed = Says(EmulatorQuiescence::Closed);
+    let found = commit::find(&scene.roots);
+    let original = fs::read(&scene.save).unwrap();
+    let mut written = Vec::new();
+    for (n, rupees) in [100, 200, 100].into_iter().enumerate() {
+        let mut opened = commit::read(&scene.save).unwrap();
+        opened
+            .document
+            .set("file.0.rupees", &number(rupees))
+            .unwrap();
+        let prepared = commit::prepare(&opened, &found, &scene.dirs, &closed).unwrap();
+        commit::apply(&prepared, &scene.dirs, 1000 + n as u64, &closed).unwrap();
+        written.push(fs::read(&scene.save).unwrap());
+    }
+    assert_eq!(written[0], written[2]);
+    for expected in [&written[1], &written[0], &original] {
+        let receipt = commit::undoable(&scene.save, &scene.dirs).expect("an Undo is offered");
+        commit::undo(&receipt, &closed).unwrap();
+        assert_eq!(&fs::read(&scene.save).unwrap(), expected);
+    }
+}
+
 #[test]
 fn an_untried_release_is_replaced_only_once_accepted() {
     let scene = scene();
