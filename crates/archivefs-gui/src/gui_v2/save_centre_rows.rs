@@ -89,12 +89,16 @@ fn read_card_header(
 /// each card once. A card whose kind the header does not tell has no entry
 /// (its row shows the neutral card); a card that cannot be read is not
 /// remembered at all.
-pub(super) fn card_looks(records: &[PersistentStateRecord]) -> CardLooks {
+pub(super) fn card_looks(
+    records: &[PersistentStateRecord],
+    stopped: &dyn Fn() -> bool,
+) -> CardLooks {
     static KEPT: std::sync::OnceLock<CardLookCache> = std::sync::OnceLock::new();
     card_looks_with(
         records,
         KEPT.get_or_init(Default::default),
         &read_card_header,
+        stopped,
     )
 }
 
@@ -102,6 +106,7 @@ fn card_looks_with(
     records: &[PersistentStateRecord],
     kept: &CardLookCache,
     read: &dyn Fn(&std::path::Path) -> Option<archivefs_core::memory_card_manager::CardFormat>,
+    stopped: &dyn Fn() -> bool,
 ) -> CardLooks {
     use archivefs_core::memory_card_manager::CardFormat;
     use archivefs_core::persistent_state_inventory::{PersistentStateType, StateEmulator};
@@ -110,6 +115,10 @@ fn card_looks_with(
         record.emulator == StateEmulator::RetroArch
             && record.state_type == PersistentStateType::MemoryCard
     }) {
+        if stopped() {
+            // The caller discards a stopped check; no more cards are opened.
+            break;
+        }
         let Some(stamp) = card_stamp(&record.path) else {
             continue;
         };
@@ -152,6 +161,12 @@ pub(super) struct RowGame {
 }
 
 pub(super) type RowGames = BTreeMap<PathBuf, RowGame>;
+
+/// Orders saves newest first by when they last changed; a save whose time
+/// is unknown goes last. Equal times keep the inventory's own order.
+pub(super) fn newest_first(records: &mut [PersistentStateRecord], modified: &Modified) {
+    records.sort_by(|a, b| modified.get(&b.path).cmp(&modified.get(&a.path)));
+}
 
 /// Ties each record to its game by the existing identity rule
 /// (`saves_states::record_belongs_to_game`) and nothing weaker: a file name
@@ -333,6 +348,54 @@ mod tests {
         }
     }
 
+    /// Review C B1: a state the worker did not match is "not known yet" on
+    /// the page; nothing builds a candidate for every library game while the
+    /// page draws (that froze the window with the kept last check: 81% of
+    /// the window thread at 2,994 saves and 146,952 games).
+    #[test]
+    fn the_page_never_works_out_a_name_match_itself() {
+        use super::super::saves_states::{NameMatches, listed_name_match, matched_by_name};
+        use archivefs_core::save_library::state_names::{Associations, FilenameMatch};
+        let state = record(
+            std::path::Path::new("/states/Some Game.state"),
+            PersistentStateType::SaveState,
+        );
+        assert!(matched_by_name(&state));
+        // The library is not needed: an empty one is passed, and a game of
+        // the same name would not be looked for either.
+        let none = listed_name_match(&state, &[], &Associations::default(), &NameMatches::new());
+        assert_eq!(none, None, "not known yet, never worked out here");
+        let mut found = NameMatches::new();
+        found.insert(state.path.clone(), FilenameMatch::Unique(5));
+        assert_eq!(
+            listed_name_match(&state, &[], &Associations::default(), &found),
+            Some(FilenameMatch::Unique(5))
+        );
+    }
+
+    /// ORACLE 2026-12-23: the Save Centre lists the newest save first; one
+    /// whose time is unknown goes last, and equal times keep their order.
+    #[test]
+    fn saves_are_listed_newest_first() {
+        let path = std::path::Path::new;
+        let mut records = vec![
+            record(path("/s/a.srm"), PersistentStateType::NativeSave),
+            record(path("/s/b.srm"), PersistentStateType::NativeSave),
+            record(path("/s/c.srm"), PersistentStateType::NativeSave),
+            record(path("/s/d.srm"), PersistentStateType::NativeSave),
+        ];
+        let mut modified = Modified::new();
+        modified.insert(PathBuf::from("/s/a.srm"), 100);
+        modified.insert(PathBuf::from("/s/b.srm"), 300);
+        modified.insert(PathBuf::from("/s/d.srm"), 100);
+        newest_first(&mut records, &modified);
+        let order: Vec<_> = records
+            .iter()
+            .map(|r| r.path.display().to_string())
+            .collect();
+        assert_eq!(order, ["/s/b.srm", "/s/a.srm", "/s/d.srm", "/s/c.srm"]);
+    }
+
     #[test]
     fn ages_read_in_plain_words() {
         let now = 1_000_000_000;
@@ -369,6 +432,28 @@ mod tests {
     /// The worker reads each save's time; one that cannot be read has no date
     /// and the row shows none.
     #[test]
+    fn only_a_pcsx2_card_carries_the_snapshot_and_restore_block() {
+        use super::super::card_restore::shows_restore_block;
+        let path = std::path::Path::new("card.srm");
+        let mut card = record(path, PersistentStateType::MemoryCard);
+        // RetroArch (and every other emulator): no block repeated under each card.
+        assert!(!shows_restore_block(&card));
+        card.emulator = StateEmulator::Pcsx2;
+        assert!(shows_restore_block(&card));
+        card.container_path = Some(path.to_path_buf());
+        assert!(
+            !shows_restore_block(&card),
+            "an entry inside a card is not the card"
+        );
+        let save = {
+            let mut save = record(path, PersistentStateType::NativeSave);
+            save.emulator = StateEmulator::Pcsx2;
+            save
+        };
+        assert!(!shows_restore_block(&save));
+    }
+
+    #[test]
     fn a_retroarch_card_is_named_by_its_header_never_by_its_size() {
         use super::super::card_picture::CardLook;
         let dir = tempfile::tempdir().unwrap();
@@ -400,7 +485,7 @@ mod tests {
             save,
         ];
         let kept = CardLookCache::default();
-        let looks = card_looks_with(&records, &kept, &read_card_header);
+        let looks = card_looks_with(&records, &kept, &read_card_header, &|| false);
         assert_eq!(looks.get(&ps1), Some(&CardLook::Ps1));
         assert_eq!(looks.get(&vmu), Some(&CardLook::Vmu));
         // A card that cannot be told has no entry (its row shows the neutral
@@ -425,11 +510,11 @@ mod tests {
             read_card_header(path)
         };
         assert_eq!(
-            card_looks_with(&records, &kept, &counting).get(&path),
+            card_looks_with(&records, &kept, &counting, &|| false).get(&path),
             Some(&CardLook::Ps1)
         );
         assert_eq!(
-            card_looks_with(&records, &kept, &counting).get(&path),
+            card_looks_with(&records, &kept, &counting, &|| false).get(&path),
             Some(&CardLook::Ps1)
         );
         assert_eq!(
@@ -451,7 +536,7 @@ mod tests {
             .set_modified(later)
             .unwrap();
         assert_eq!(
-            card_looks_with(&records, &kept, &counting).get(&path),
+            card_looks_with(&records, &kept, &counting, &|| false).get(&path),
             Some(&CardLook::Vmu)
         );
         assert_eq!(reads.get(), 2);
@@ -471,8 +556,8 @@ mod tests {
             reads.set(reads.get() + 1);
             read_card_header(path)
         };
-        card_looks_with(&records, &kept, &counting);
-        card_looks_with(&records, &kept, &counting);
+        card_looks_with(&records, &kept, &counting, &|| false);
+        card_looks_with(&records, &kept, &counting, &|| false);
         assert_eq!(reads.get(), 1);
         // The file behind the link changes; the link itself does not.
         std::fs::write(&target, vec![1u8; 131_072]).unwrap();
@@ -483,7 +568,7 @@ mod tests {
             .unwrap()
             .set_modified(later)
             .unwrap();
-        card_looks_with(&records, &kept, &counting);
+        card_looks_with(&records, &kept, &counting, &|| false);
         assert_eq!(reads.get(), 2, "the change behind the link was noticed");
     }
 
@@ -506,7 +591,7 @@ mod tests {
                 .unwrap();
             format
         };
-        card_looks_with(&records, &kept, &touching);
+        card_looks_with(&records, &kept, &touching, &|| false);
         assert!(kept.lock().unwrap().is_empty());
     }
 
@@ -522,10 +607,10 @@ mod tests {
         let kept = CardLookCache::default();
         // The drive is away while the card is looked at: no answer, none kept.
         let away = |_: &std::path::Path| None;
-        assert!(card_looks_with(&records, &kept, &away).is_empty());
+        assert!(card_looks_with(&records, &kept, &away, &|| false).is_empty());
         assert!(kept.lock().unwrap().is_empty());
         // Back again: the right answer.
-        let looks = card_looks_with(&records, &kept, &read_card_header);
+        let looks = card_looks_with(&records, &kept, &read_card_header, &|| false);
         assert_eq!(looks.get(&path), Some(&CardLook::Ps1));
     }
 
