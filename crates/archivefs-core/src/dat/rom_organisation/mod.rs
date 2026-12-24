@@ -33,6 +33,7 @@
 
 pub mod disc_set_rename;
 pub mod disc_sets;
+mod game_groups;
 pub mod game_rename;
 pub mod link_target;
 pub mod model;
@@ -57,7 +58,7 @@ mod game_rename_tests;
 #[cfg(test)]
 mod linked_library_tests;
 #[cfg(test)]
-mod rename_guard_tests;
+pub(crate) mod rename_guard_tests;
 #[cfg(test)]
 mod tests;
 

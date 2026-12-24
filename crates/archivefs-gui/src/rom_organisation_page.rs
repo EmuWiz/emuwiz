@@ -86,6 +86,14 @@ pub(crate) struct RomOrganisationPageState {
     /// False when the last apply/rollback was not fully resolved (failed, pending
     /// or in-flight entries): the banner must not look like success.
     result_complete: bool,
+    /// Games the last Undo left as they are, with why, and how many games are
+    /// back of how many (History shows them; empty otherwise).
+    last_held: Option<(
+        String,
+        usize,
+        usize,
+        Vec<archivefs_core::dat::rom_organisation::game_rename::HeldGame>,
+    )>,
     /// The journal receipt of the last Undo proven complete, for History.
     last_rollback: Option<archivefs_core::dat::rename_apply::RenameTransaction>,
     /// An Undo handle whose journal no longer matched this session's record.
@@ -123,6 +131,10 @@ pub(crate) struct RomOrganisationPageState {
     /// "preferences keep disappearing" footgun never recurs. Cleared on every
     /// successful save / load.
     approval_persistence_warning: Option<String>,
+    /// One sentence for the run when a History record is damaged: an
+    /// unfinished Undo in it is not protected (shown in the preview and the
+    /// result, once).
+    history_notice: Option<String>,
     /// Injected location of the approval sidecar. `None` means the normal
     /// EmuWiz data directory in a production build; a test build with no
     /// injected path performs no approval I/O at all, so a test can never read
@@ -289,6 +301,7 @@ impl RomOrganisationPageState {
             applied_journal_unavailable: applied_journal_unavailable.clone(),
             result_message: None,
             result_complete: true,
+            last_held: None,
             last_rollback: None,
             quarantined_undo: None,
             error_after_changes: false,
@@ -302,6 +315,7 @@ impl RomOrganisationPageState {
             reveal: false,
             pending_preview: false,
             approval_persistence_warning: None,
+            history_notice: None,
             approvals_file: None,
             #[cfg(test)]
             approval_writes: 0,
@@ -377,6 +391,19 @@ impl RomOrganisationPageState {
     /// [`Self::error`].
     pub(crate) fn result_complete(&self) -> bool {
         self.result_complete
+    }
+
+    /// What the last Undo held back: (transaction, games back, games, each
+    /// held game with why).
+    pub(crate) fn last_held(
+        &self,
+    ) -> Option<&(
+        String,
+        usize,
+        usize,
+        Vec<archivefs_core::dat::rom_organisation::game_rename::HeldGame>,
+    )> {
+        self.last_held.as_ref()
     }
 
     pub(crate) fn result_message(&self) -> Option<&str> {
@@ -467,6 +494,7 @@ impl RomOrganisationPageState {
         self.undo_not_ready = None;
         self.result_message = None;
         self.result_complete = false;
+        self.last_held = None;
         self.last_rollback = None;
         self.stopped = false;
         self.pending_undo = false;
@@ -962,6 +990,15 @@ impl RomOrganisationPageState {
         // In every mode: files of a disc set an earlier operation left in two
         // places stay blocked until that set is whole again (Undo).
         bulk_guard::block_split_disc_sets(&mut plan, &self.applied_journal);
+        // A new name an Undo that did not finish still needs is blocked.
+        match bulk_guard::block_reserved_names(&mut plan, &self.applied_journal) {
+            Ok(notice) => self.history_notice = notice,
+            Err(reason) => {
+                self.error = Some(reason);
+                self.plan = None;
+                return true;
+            }
+        }
         if stop() {
             return false;
         }
@@ -1273,6 +1310,42 @@ impl RomOrganisationPageState {
             return;
         }
         transaction.entries.extend(saves.entries);
+        // Read fresh, directly before the writes: a game (with its saves)
+        // that would take a name an unfinished Undo still needs is held back
+        // with the reason; the rest go on.
+        let opened = archivefs_core::dat::rom_organisation::game_rename::ReservedWatch::open(
+            &self.applied_journal,
+            &transaction.transaction_id,
+            false,
+        )
+        .and_then(|mut watch| {
+            let notice = watch.current()?.damaged_notice();
+            Ok((watch, notice))
+        });
+        let watch = match opened {
+            Ok((watch, notice)) => {
+                self.history_notice = notice;
+                watch
+            }
+            Err(reason) => {
+                self.error = Some(reason);
+                return;
+            }
+        };
+        // O8: a game RetroArch loads during a long run, with no save yet, is
+        // held back with the reason; the rest carry on.
+        let _hold_back = archivefs_core::dat::rename_apply::executor::HoldBack::enter(
+            bulk_guard::reserved_names_gate(
+                watch,
+                &transaction.entries,
+                bulk_guard::mode_changes_real_files(self.mode).then(|| {
+                    bulk_guard::first_save_gate(
+                        save_locations.clone(),
+                        saves.approved.iter().cloned().collect(),
+                    )
+                }),
+            ),
+        );
         approved.extend(saves.approved);
         let journal = self.applied_journal.clone();
         std::fs::create_dir_all(&journal).ok();
@@ -1297,6 +1370,12 @@ impl RomOrganisationPageState {
             &database,
         );
         self.record_apply_result(result, transaction);
+        if let Some(notice) = &self.history_notice {
+            self.result_message = Some(match self.result_message.take() {
+                Some(message) => format!("{message} {notice}"),
+                None => notice.clone(),
+            });
+        }
         if !kept.is_empty() {
             let line = kept_names_line(&kept);
             self.result_message = Some(match self.result_message.take() {
@@ -1340,10 +1419,16 @@ impl RomOrganisationPageState {
                     self.applied = Some(outcome.transaction.clone());
                 }
                 let (message, complete) = apply_result_report(self.mode, &outcome.summary);
-                self.result_message = Some(match &playlists {
-                    Some(line) => format!("{message} {line}"),
-                    None => message,
-                });
+                let held = archivefs_core::dat::rom_organisation::rename_guard::held_back_line(
+                    &outcome.transaction,
+                );
+                self.result_message = Some(
+                    std::iter::once(message)
+                        .chain(held)
+                        .chain(playlists.clone())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
                 self.result_complete = complete;
                 // Files or links changed on disk: list them again, so the
                 // next preview starts from where they are now.
@@ -1572,6 +1657,18 @@ impl RomOrganisationPageState {
                     archivefs_core::dat::rename_apply::RollbackResult::FullyRolledBack
                 ) && transaction.is_fully_rolled_back();
                 self.result_complete = fully;
+                self.last_held = (!outcome.kept_for_retroarch.is_empty()).then(|| {
+                    let (back, total) =
+                        archivefs_core::dat::rom_organisation::game_rename::games_back(
+                            &transaction,
+                        );
+                    (
+                        transaction.transaction_id.clone(),
+                        back,
+                        total,
+                        outcome.kept_for_retroarch.clone(),
+                    )
+                });
                 // Undo moved things back (fully or in part): list them again.
                 self.scan_sources();
                 let kept = &outcome.tombstones.kept;
@@ -1612,7 +1709,20 @@ impl RomOrganisationPageState {
                          ({dirs} empty platform director(ies) removed)."
                     )
                 });
-                if !fully && self.mode == OrganisationMode::RenameInPlace {
+                if !fully && !outcome.kept_for_retroarch.is_empty() {
+                    // Games held back (a save in the way, RetroArch): each
+                    // named with why; the rest are back. Never "complete".
+                    self.result_message = Some(
+                        archivefs_core::dat::rom_organisation::game_rename::held_message(
+                            &transaction,
+                            &outcome.kept_for_retroarch,
+                            &outcome
+                                .retroarch_notice
+                                .map(|notice| format!(" {notice}"))
+                                .unwrap_or_default(),
+                        ),
+                    );
+                } else if !fully && self.mode == OrganisationMode::RenameInPlace {
                     self.result_message = Some(format!(
                         "Undo is NOT complete. {}",
                         archivefs_core::dat::rom_organisation::game_rename::files_left_renamed_message(
@@ -1671,7 +1781,7 @@ impl RomOrganisationPageState {
     ) {
         use archivefs_core::dat::rename_apply::journal::list_journals;
         use archivefs_core::dat::rom_organisation::game_rename::{
-            never_changed, rename_group_of, undo_rename_group,
+            games_back, never_changed, rename_group_of, undo_rename_group_with_held,
         };
         use archivefs_core::dat::rom_organisation::playlist_follow as follow;
         let journal = self.applied_journal.clone();
@@ -1682,12 +1792,17 @@ impl RomOrganisationPageState {
             steps
         };
         let before = steps();
-        let result = undo_rename_group(
+        let (result, held) = undo_rename_group_with_held(
             &journal,
             &transaction.transaction_id,
             &std::sync::atomic::AtomicBool::new(false),
         );
         let after = steps();
+        // Games across every step: how many are back, of how many.
+        let (back_games, all_games) = after
+            .iter()
+            .map(games_back)
+            .fold((0, 0), |(b, t), (back, total)| (b + back, t + total));
         let mut back = std::collections::BTreeMap::new();
         for was in &before {
             if let Some(now) = after
@@ -1736,6 +1851,14 @@ impl RomOrganisationPageState {
                         )
                     })
                     .or(Some(transaction));
+                // The games held back, each with why, for History's row
+                // (opened on the same step as Undo here).
+                if !held.is_empty()
+                    && let Some(step) = &self.applied
+                {
+                    self.last_held =
+                        Some((step.transaction_id.clone(), back_games, all_games, held));
+                }
                 self.error = Some(format!("{why}{playlists}"));
                 self.error_after_changes = true;
             }
@@ -2533,7 +2656,8 @@ thread_local! {
 ///   after resolving the folders that exist now (no symlink escape);
 /// * every file the transaction moved is still the very same file (device
 ///   and inode as journalled), so a different drive mounted at the same
-///   place, or a replaced folder, is refused.
+///   place, or a replaced folder, is refused. A drive that is proven to be
+///   the same one may have another number since a restart.
 pub(crate) fn recorded_organisation_root(
     transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
 ) -> Result<PathBuf, &'static str> {
@@ -2571,6 +2695,7 @@ pub(crate) fn recorded_organisation_root(
         return Err("the recorded folder is missing or is now reached through a link");
     }
     let mut proven = 0;
+    let transaction = &*archivefs_core::dat::rename_apply::with_numbers_now(transaction);
     for entry in &transaction.entries {
         for path in [&entry.source_path, &entry.destination_path] {
             if !plain(path) || !path.starts_with(&root) || path == &root {
@@ -2586,6 +2711,11 @@ pub(crate) fn recorded_organisation_root(
                     && now.ino() == entry.identity.ino
                     && now.dev() == entry.identity.dev
             });
+            if !same_file
+                && let Some(reason) = archivefs_core::dat::rename_apply::unproven_drive(entry)
+            {
+                return Err(reason);
+            }
             if !same_file {
                 return Err(
                     "a moved file is no longer the same file (the drive or folder has changed)",
@@ -3832,6 +3962,17 @@ fn show_rom_organisation_page_with_options(
         }
     }
 
+    if let Some(notice) = &state.history_notice
+        && state.plan.is_some()
+    {
+        ui.add_space(6.0);
+        widgets::banner(
+            ui,
+            "A History record could not be read",
+            notice,
+            widgets::StatusTone::Pending,
+        );
+    }
     if let Some(warning) = &state.approval_persistence_warning {
         ui.add_space(6.0);
         widgets::banner(

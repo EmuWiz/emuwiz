@@ -3870,30 +3870,51 @@ pub fn review_source_rebind_default(target: &Path) -> Result<catalogue_health::S
 /// EmuWiz's own work in the background on other games. The folder is then
 /// reviewed once more, and only a review that says exactly the same (folder,
 /// drive, former drive, games known and found) counts as the one confirmed.
+///
+/// When the folder is proven to be on the same drive under another device
+/// number, the saved checks of its games are first carried over to it, in small
+/// steps that let others write; the answer says so. Should the folder then not
+/// be confirmed, the error says how many games' checks were carried over.
 pub fn rebind_source_after_review_at(
     database_path: &Path,
     review: &catalogue_health::SourceRebindReview,
-) -> Result<()> {
+) -> Result<catalogue_health::SavedChecks> {
     let mut database = Database::open_or_create(database_path)?;
-    let refused = match database.confirm_source_rebind(review) {
+    let mut carried = database.carry_saved_checks(review);
+    let confirmed = if let Some(error) = carried.not_now.take() {
         Err(error)
-            if error
-                .to_string()
-                .contains(catalogue_health::REBIND_REVIEW_AGAIN) =>
-        {
-            error
+    } else {
+        match database.confirm_source_rebind(review) {
+            Err(error)
+                if error
+                    .to_string()
+                    .contains(catalogue_health::REBIND_REVIEW_AGAIN) =>
+            {
+                match database.review_source_rebind(review.source_id) {
+                    Ok(now) if now.says_the_same_as(review) => database.confirm_source_rebind(&now),
+                    _ => Err(error),
+                }
+            }
+            done => done,
         }
-        done => return done,
     };
-    match database.review_source_rebind(review.source_id) {
-        Ok(again) if again.says_the_same_as(review) => database.confirm_source_rebind(&again),
-        _ => Err(refused),
+    match confirmed {
+        Ok(()) => {
+            database.finish_saved_checks(review.source_id, &carried);
+            Ok(carried.checks)
+        }
+        Err(error) if carried.games > 0 => Err(ArchiveFsError::Database(format!(
+            "{error}. {}{}",
+            catalogue_health::CHECKS_CARRIED_OVER,
+            carried.games
+        ))),
+        Err(error) => Err(error),
     }
 }
 
 pub fn rebind_source_after_review_default(
     review: &catalogue_health::SourceRebindReview,
-) -> Result<()> {
+) -> Result<catalogue_health::SavedChecks> {
     rebind_source_after_review_at(&default_database_path()?, review)
 }
 
