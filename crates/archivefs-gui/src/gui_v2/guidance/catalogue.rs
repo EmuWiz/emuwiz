@@ -1416,7 +1416,7 @@ pub(crate) static CATALOGUE: &[GuidanceScript] = &[
         pages: &[P::DatManagement],
         excludes: &[K::LegacyDatIdentity],
         mascot: M::Helpful,
-        quick: "DAT Management keeps identity data versioned and reviewable before it is used for matching.",
+        quick: "A catalogue is a list of known games. EmuWiz compares your games with it to tell exactly what they are.",
         replaced_by: &["dat.none_available"],
         ..BASE
     },

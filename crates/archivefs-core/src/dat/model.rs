@@ -411,6 +411,17 @@ pub struct DatGameEntry {
 }
 
 impl DatGameEntry {
+    /// Every ROM of the game: its own entries and, for a software list, the
+    /// ones inside its parts' data areas (where that parser keeps them).
+    pub fn all_roms(&self) -> impl Iterator<Item = &DatRomEntry> {
+        self.roms.iter().chain(
+            self.parts
+                .iter()
+                .flat_map(|part| &part.data_areas)
+                .flat_map(|area| &area.roms),
+        )
+    }
+
     pub fn rom_count(&self) -> usize {
         self.roms.len()
     }

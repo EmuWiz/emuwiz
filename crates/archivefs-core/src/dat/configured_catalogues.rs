@@ -21,6 +21,9 @@ pub struct ConfiguredCatalogue {
     pub kind: DatSourceKind,
     pub sha256: Option<String>,
     pub revision: Option<String>,
+    /// Not an ordinary game list, and the person has set no system for it: a
+    /// check with it is refused before any game is read.
+    pub needs_system: bool,
 }
 
 impl ConfiguredCatalogue {
@@ -51,6 +54,18 @@ impl ConfiguredCatalogue {
 thread_local! {
     /// How often this thread built a list of the installed catalogues.
     pub(super) static LISTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What the last look at the file recorded; without one nothing is held back.
+fn needs_system(entry: &super::sources::DatSourceEntry) -> bool {
+    use super::catalogue_recognition::{CatalogueRecognition, recognise_catalogue};
+    entry.platform.is_none()
+        && entry.health.current_header().is_some_and(|header| {
+            !matches!(
+                recognise_catalogue(header.name.as_deref(), header.ecosystem),
+                CatalogueRecognition::Games { .. } | CatalogueRecognition::NoName
+            )
+        })
 }
 
 /// Ambiguous IDs (including collisions between stores) are withheld, never
@@ -125,6 +140,7 @@ pub fn configured_catalogues_among(
             kind: entry.kind,
             sha256,
             revision,
+            needs_system: needs_system(entry),
         });
     }
     for descriptor in inputs.managed_sources.descriptors().unwrap_or_default() {
@@ -159,6 +175,7 @@ pub fn configured_catalogues_among(
             sha256: Some(state.sha256.clone()),
             // Transport revision (e.g. a git SHA) is not the DAT's <version>.
             revision: None,
+            needs_system: false,
         });
     }
     rows

@@ -275,7 +275,22 @@ const ATTEMPTS: usize = 3;
 /// change the same file, so each whole pass (read, decide, write) runs under
 /// it. Released when dropped or when the process ends.
 pub(crate) struct SettingsLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        unlock(&self.file);
+    }
+}
+
+/// Lets a file lock go for every copy of `file`. Closing it is not enough: a
+/// program being started by another thread at that moment holds a copy until
+/// it runs, and the lock would last as long, so the next look would take the
+/// launch or the settings for busy.
+fn unlock(file: &fs::File) {
+    // SAFETY: a valid open descriptor; flock has no other preconditions.
+    unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(file), libc::LOCK_UN) };
 }
 
 /// Takes the lock for `real` (the player's settings file); the lock files
@@ -306,11 +321,25 @@ pub(crate) fn lock_settings_file(data_dir: &Path, real: &Path) -> Result<Setting
             )
         } == 0;
         if held {
-            return Ok(SettingsLock { _file: file });
+            return Ok(SettingsLock { file });
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     Err("another save of these settings is in progress".into())
+}
+
+/// Whether the launch's copy holds no setting a write-back could save,
+/// whatever the person's file says: that file only ever narrows what
+/// [`played`] finds, so the launch's own start stands in for it. RetroArch
+/// writing its settings anew (more keys, another order, `~/`) is no change.
+/// `false` when the copy cannot be read safely (a link, too large, gone, not
+/// text): then nothing is known. Asked only once this launch's RetroArch is
+/// proven closed.
+pub(super) fn unchanged_since_launch(w: &SettingsWriteback) -> bool {
+    read_regular(&w.copy)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|now| played(w, &now, &w.launched).is_empty())
 }
 
 /// Runs the write-back once (after this launch's RetroArch is proven

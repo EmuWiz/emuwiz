@@ -12,13 +12,14 @@ use std::sync::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use archivefs_core::catalogue_health::{FolderFinding, FolderState};
+use archivefs_core::dat::workflow_status::VerifiedNow;
 use eframe::egui::{self, Color32, CornerRadius, Rect, RichText, Sense, Stroke, pos2, vec2};
 
 use super::super::{
     App,
     backend::SpawnWorkerThread as _,
     guidance::GuidanceCategory,
-    library::{CHECKING, UNKNOWN_PLATFORM},
+    library::{CHECKING, NOT_READ, UNKNOWN_PLATFORM},
     media_sources::Kind,
     nav_groups::{self, NavIcon, paint_icon},
     played_page::{Filter, did_not_start},
@@ -475,11 +476,10 @@ impl App {
             },
             Figure {
                 label: "Verified",
-                // Catalogue results still being read: no figure yet.
-                value: if self.loaded && self.library.checks_pending() {
-                    CHECKING.to_owned()
-                } else {
-                    library(self.library.verification.verified)
+                value: match self.verified_now() {
+                    VerifiedNow::Reading => CHECKING.to_owned(),
+                    VerifiedNow::NotRead => NOT_READ.to_owned(),
+                    read => known(read.number()),
                 },
                 route: Route::Section(Section::Check),
             },
@@ -504,7 +504,7 @@ impl App {
         ]
     }
 
-    pub(super) fn home_figure_row(&mut self, ui: &mut egui::Ui) {
+    pub(in crate::gui_v2) fn home_figure_row(&mut self, ui: &mut egui::Ui) {
         let figures = self.home_figures();
         let width = ui.available_width();
         let columns = page_kit::columns_for(width, TILE_MIN_WIDTH).clamp(1, figures.len());
@@ -729,8 +729,8 @@ impl App {
                     continue;
                 };
                 let when = match played.at.and_then(|at| played_ago(at, now)) {
-                    Some(ago) => format!("{} • {ago}", game.platform),
-                    None => game.platform.clone(),
+                    Some(ago) => format!("{} • {ago}", game.system_name()),
+                    None => game.system_name().to_owned(),
                 };
                 let featured = index == 0 && row.played;
                 // Two editions of one game say which is which.
@@ -896,7 +896,12 @@ impl App {
         else {
             // No tip applies: Mr Wizzy still says hello, so Home always has him.
             return self.loaded.then(|| WizzyLine {
-                words: friendly_greeting(self.library.total()),
+                words: match self.library.total() {
+                    0 if !self.library.games.is_empty() => "The files of all your games are missing from their folders. \
+                         Nothing was removed from your library. In Games, \u{201c}Show missing games\u{201d} lists them."
+                        .to_owned(),
+                    games => friendly_greeting(games),
+                },
                 action: (!self.library.games.is_empty())
                     .then_some(("Open my games", Route::BrowsePlay)),
                 pictured: true,

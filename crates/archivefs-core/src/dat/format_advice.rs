@@ -107,8 +107,12 @@ pub fn advice_for(platform: &str, extension: &str) -> String {
         return known.to_owned();
     }
     match extension {
-        "chd" | "rvz" | "cso" | "wbfs" | "gcz" => format!(
-            "Catalogues list the uncompressed disc, not .{extension} files. EmuWiz cannot yet verify .{extension} against a catalogue; adding a disc catalogue alone will not change that."
+        // Proven: PlayStation discs, each with its Redump list.
+        "chd" => format!(
+            "Catalogues list the disc inside a .chd file. EmuWiz can compare what it reads of the disc with them if a Redump list for {platform} is in use."
+        ),
+        "rvz" | "cso" | "wbfs" | "gcz" => format!(
+            "Catalogues list the original disc, not .{extension} files. These files are not yet checked by EmuWiz against a list."
         ),
         "cia" => "A .cia package wraps the game. EmuWiz cannot yet check the game inside it against a catalogue.".to_owned(),
         "n64" => "Catalogues list the standard (.z64) byte order. EmuWiz cannot yet check byte-swapped .n64 files.".to_owned(),
@@ -130,7 +134,16 @@ mod tests {
         assert!(advice_for("Amiga", "hdf").contains("cannot be verified"));
         assert!(advice_for("NES", "fds").contains("cannot yet verify"));
         assert!(advice_for("Atari ST", "stx").contains("[STX]"));
-        assert!(advice_for("PlayStation", "chd").contains("alone will not change that"));
+        let disc = advice_for("PlayStation", "chd");
+        assert!(disc.contains("if a Redump list for PlayStation is in use"));
+        assert!(!disc.contains("cannot"), "such games are verified");
+        for packed in ["rvz", "cso", "wbfs", "gcz"] {
+            let said = advice_for("GameCube", packed);
+            assert!(
+                said.contains("not yet checked by EmuWiz against a list"),
+                "{said}"
+            );
+        }
         assert!(advice_for("Game Boy Color", "cia").contains("cannot yet"));
         assert!(advice_for("Some System", "xyz").contains("DAT Management"));
     }

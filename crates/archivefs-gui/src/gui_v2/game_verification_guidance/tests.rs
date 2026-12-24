@@ -1119,6 +1119,47 @@ fn the_card_offers_one_button_and_names_it_for_what_it_really_does() {
     );
 }
 
+/// Checking again would find the same short code. The way on is a catalogue
+/// with file names, where the system has one that is not in use.
+#[test]
+fn a_game_only_a_software_list_verified_is_not_sent_to_check_again() {
+    use archivefs_core::dat::model::DatEcosystem;
+    let (verified, game) = verified_game();
+    let mut database = Database::open_or_create(&verified.database_path).unwrap();
+    assert!(!only_short_codes(&game, &database), "a list with names");
+    let mut saved = verified.persisted_identity().unwrap().unwrap();
+    saved.source.ecosystem = Some(DatEcosystem::MAMESoftwareList);
+    // Such a list counts only for the system a person set for it.
+    saved.source.configured_platform = Some(game.platform.clone());
+    let outcome = database
+        .persist_library_dat_identity(game.archive.id, &saved)
+        .unwrap();
+    assert_eq!(format!("{outcome:?}"), "Updated");
+    assert!(only_short_codes(&game, &database));
+
+    // No-Intro has a list for this system, and none is in use.
+    let add = without_a_name("Game Boy Advance", &[]);
+    assert_eq!((add.reason, add.action), ("Verified", Action::AddCatalogue));
+    assert_eq!(
+        Action::one_game_check(&game, Some(&add)),
+        Action::AddCatalogue
+    );
+    assert!(
+        add.explanation.to_lowercase().contains("file name"),
+        "{}",
+        add.explanation
+    );
+    // No provider of names for this one: the saved result, never a check.
+    let none = without_a_name("Amstrad GX4000", &[]);
+    assert_eq!(
+        Action::one_game_check(&game, Some(&none)),
+        Action::Review,
+        "{none:?}"
+    );
+    // An ordinary verified game keeps its button.
+    assert_eq!(Action::one_game_check(&game, None), Action::Recheck);
+}
+
 /// Everything the drawn card says, as plain text.
 fn drawn(
     headline: &str,
@@ -1235,20 +1276,39 @@ fn a_known_bad_dump_shows_the_evidence_and_never_asks_for_another_check() {
 
 /// A count from before the last check must not say "Not checked yet" over its
 /// answer, and the likely other version stands below the card with one button.
+/// Once a catalogue was added or updated, the check is that button again.
 #[test]
 fn an_older_count_never_hides_what_the_last_check_said() {
     use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
     let game = fixture("Amiga", "lha").game;
-    for (why, headline, button) in [
+    let weak = || CheckWhy::Unsettled("only a weak checksum matched".into());
+    let settled = "Catalogue check: Checked, no certain match";
+    let again = "Catalogue check: Worth checking again";
+    for (why, action, headline, button) in [
         (
             CheckWhy::Ready,
-            "Catalogue check: Checked, no certain match",
-            None,
+            Action::AddCatalogue,
+            settled,
+            "Add a catalogue",
         ),
         (
-            CheckWhy::Unsettled("only a weak checksum matched".into()),
+            CheckWhy::NeedsCheckingAgain,
+            Action::AddCatalogue,
+            settled,
+            "Add a catalogue",
+        ),
+        (CheckWhy::Ready, Action::Recheck, again, "Check now"),
+        (
+            CheckWhy::NeedsCheckingAgain,
+            Action::Recheck,
+            "Catalogue check: Needs checking again",
+            "Check now",
+        ),
+        (
+            weak(),
+            Action::Recheck,
             "Catalogue check: Checked, not settled",
-            Some("See why"),
+            "See why",
         ),
     ] {
         let context = eframe::egui::Context::default();
@@ -1257,7 +1317,7 @@ fn an_older_count_never_hides_what_the_last_check_said() {
             game: Some(game.archive.id),
             result: Some(Guidance {
                 checked: Some("Checked on 2026-12-22 with \u{201c}Amiga\u{201d}.".into()),
-                ..guidance(CHECKED_WITHOUT_MATCH, "the saved words", Action::Recheck)
+                ..guidance(CHECKED_WITHOUT_MATCH, "the saved words", action)
             }),
             other_version: archivefs_core::dat::other_version::other_version(
                 "EvilDawn_v1.0.lha",
@@ -1281,7 +1341,11 @@ fn an_older_count_never_hides_what_the_last_check_said() {
         let all = texts.join(" ");
         assert!(!all.contains("Not checked yet"), "{all}");
         assert_eq!(all.matches("you likely have version 1.0").count(), 1);
-        assert_eq!(texts.iter().any(|text| text == "See why"), button.is_some());
+        let buttons: Vec<_> = ["Add a catalogue", "Check now", "See why"]
+            .into_iter()
+            .filter(|label| texts.iter().any(|text| text == label))
+            .collect();
+        assert_eq!(buttons, [button], "{texts:#?}");
     }
 }
 

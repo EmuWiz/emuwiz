@@ -81,6 +81,8 @@ type Prepare = Arc<dyn Fn() -> std::io::Result<PreparedTreePatch> + Send + Sync>
 #[derive(Clone)]
 struct Reviewed {
     lines: Vec<String>,
+    /// Full paths, sizes and checksums: shown closed, under Details.
+    details: Vec<String>,
     destination: PathBuf,
     /// A private working folder this review holds (a disc unpacked from a
     /// ZIP), so it is not listed as an abandoned copy.
@@ -135,6 +137,19 @@ fn apply(reviewed: &Reviewed) -> Result<Applied, String> {
         destination: reviewed.destination.clone(),
         note,
     })
+}
+
+/// The last part of `path`, for a sentence.
+fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
+/// What only some people need, closed until it is asked for.
+fn details(ui: &mut egui::Ui, id: impl std::hash::Hash, show: impl FnOnce(&mut egui::Ui)) {
+    egui::CollapsingHeader::new("Details")
+        .id_salt(("optical_patch_details", id))
+        .show(ui, show);
 }
 
 /// The first free "<name> - patched" folder in `home`.
@@ -317,6 +332,9 @@ struct Workflow {
     pending: Option<(PathBuf, Action)>,
     pending_confirmed: bool,
     note: Option<String>,
+    /// The note has just been written and is brought into view once: what
+    /// Undo takes off the page would otherwise leave it out of sight.
+    note_is_new: bool,
     /// Moves on every input change. A review that started under an older
     /// value describes inputs the person has since changed.
     generation: u64,
@@ -381,7 +399,10 @@ fn library_note(action: Action, update: Option<&LibraryUpdate>) -> Option<String
         (LibraryUpdate::Later, Action::Undo) => {
             Some("The library still lists it until your next Search for Games.".into())
         }
-        (LibraryUpdate::Later, Action::Publish) => {
+        (LibraryUpdate::NoneFound, Action::Undo) => Some(
+            "If it is still in your Game Library, the next Search for Games takes it off.".into(),
+        ),
+        (LibraryUpdate::Later | LibraryUpdate::NoneFound, Action::Publish) => {
             Some("The library lists it after your next Search for Games.".into())
         }
         // Never listed, so nothing is left behind.
@@ -573,8 +594,14 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, place: &Plac
             for line in &reviewed.lines {
                 ui.label(line);
             }
-            ui.label(format!("New folder: {}", reviewed.destination.display()));
+            ui.label(format!("New folder: {}", file_name(&reviewed.destination)));
             ui.label("Original modified: NO. The whole set is copied; only the copy is patched.");
+            details(ui, "preview", |ui| {
+                for line in &reviewed.details {
+                    ui.label(line);
+                }
+                ui.label(format!("New folder: {}", reviewed.destination.display()));
+            });
             if state.applied.is_none() {
                 ui.add_enabled(
                     !state.busy,
@@ -608,7 +635,9 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, place: &Plac
             if let Some(note) = &applied.note {
                 ui.label(note);
             }
-            ui.weak(format!("Undo record: {}", applied.journal.display()));
+            details(ui, "applied", |ui| {
+                ui.label(format!("Undo record: {}", applied.journal.display()));
+            });
         }
         ui.separator();
         ui.strong("Patched copies of this disc");
@@ -622,7 +651,10 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, place: &Plac
             refresh = true;
         }
         if let Some(note) = &state.note {
-            ui.label(note);
+            let said = ui.label(note);
+            if std::mem::take(&mut state.note_is_new) {
+                said.scroll_to_me(Some(egui::Align::Center));
+            }
         }
         if let Some(history) = &state.history {
             let (found, unreadable) = (&history.found, &history.unreadable);
@@ -639,10 +671,10 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, place: &Plac
                             Some((Action::Undo, "Undo (move out of the library, keep it)"))
                         }
                         Ok(TreePatchState::Staged) => {
-                            ui.label(format!(
-                                "Not in your library. EmuWiz keeps this copy at {}.",
-                                record.staging.display()
-                            ));
+                            ui.label("Not in your library. EmuWiz keeps this copy.");
+                            details(ui, &record.journal, |ui| {
+                                ui.label(format!("Kept at: {}", record.staging.display()));
+                            });
                             Some((Action::Publish, "Put this copy in the library"))
                         }
                         Err(why) => {
@@ -765,6 +797,7 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, place: &Plac
                 Some(note) => format!("{said} {note}"),
                 None => said,
             });
+            state.note_is_new = true;
             state.pending = None;
             state.pending_confirmed = false;
             state.applied = None;

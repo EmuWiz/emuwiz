@@ -146,6 +146,7 @@ pub mod hatari_session;
 pub mod hatari_tos_evidence;
 pub mod input_projection;
 pub mod integration;
+pub mod kept_disk_turns;
 pub mod mame_command;
 pub mod mame_execution;
 pub mod mame_software;

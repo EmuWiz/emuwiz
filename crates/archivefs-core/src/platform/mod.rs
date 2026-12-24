@@ -444,6 +444,52 @@ pub fn display_name_for(id: &str) -> &str {
     platform_by_id(id).map_or(id, |platform| platform.display_name)
 }
 
+/// Systems whose games never come on several discs, disks or tapes, so there
+/// is no disc order to save for them. An unknown system is not one of them.
+pub fn comes_without_discs(id: &str) -> bool {
+    [
+        "AmstradGX4000",
+        "Atari2600",
+        "Atari5200",
+        "Atari7800",
+        "Atari Jaguar",
+        "Atari Lynx",
+        "WonderSwan",
+        "WonderSwan Color",
+        "CasioLoopy",
+        "ColecoVision",
+        "Vectrex",
+        "J2ME",
+        "Intellivision",
+        "NeoGeo",
+        "NeoGeo64",
+        "Neo Geo Pocket",
+        "Neo Geo Pocket Color",
+        "Nintendo 3DS",
+        "N64",
+        "Nintendo DS",
+        "NES",
+        "Game Boy",
+        "Game Boy Advance",
+        "Game Boy Color",
+        "Pokemon Mini",
+        "Switch",
+        "Virtual Boy",
+        "NGage",
+        "Palm OS",
+        "Videopac",
+        "Sega 32X",
+        "GameGear",
+        "MasterSystem",
+        "MegaDrive",
+        "Sega Pico",
+        "PlayStation Vita",
+        "SNES",
+        "Watara Supervision",
+    ]
+    .contains(&id)
+}
+
 /// `name` with the indefinite article it is spoken with: "an Amstrad CPC",
 /// "an MSX", "a Sega Saturn". For sentences such as "this is {…} game"; a
 /// fixed "a" read "a Amstrad CPC game" (#753 acceptance at 3e641d7c).

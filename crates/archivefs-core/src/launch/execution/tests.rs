@@ -3738,3 +3738,47 @@ fn flatpak_acceptance_plans_real_multidisc_and_saturn_commands() {
     .unwrap();
     write_argv("saturn.argv", &command);
 }
+
+// --- a kept disk is not moved under a game, and a game not started into a move --------------
+
+/// Every way of starting RetroArch comes through the spawn. While a kept disk
+/// is being moved it is refused before anything is prepared or started.
+#[test]
+fn retroarch_is_not_started_from_a_kept_disk_while_one_is_being_moved() {
+    use crate::launch::{game_working_copy, kept_disk_turns};
+    let ready = build_ready_fixture("kept-disk-turn");
+    let mut command = preflight(&ready).unwrap();
+    // Never prepared: the refusal comes first, so this file need not exist.
+    command.selection.platform_id = "Commodore 64".into();
+    command.selection.content_path = ready.fixture.path("made-up/Game.d64");
+    // A root of this test's own: the turn is held for no other test's game,
+    // and never on the data folder of whoever runs the tests.
+    let root = ready.fixture.path("made-up-copies");
+    game_working_copy::TEST_ROOT.with(|slot| *slot.borrow_mut() = Some(root.clone()));
+    let moving = kept_disk_turns::Turn::action(&root).unwrap();
+    let result = spawn_retroarch(command);
+    game_working_copy::TEST_ROOT.with(|slot| *slot.borrow_mut() = None);
+    drop(moving);
+    let Err(LaunchSpawnError::Spawn(refused)) = result else {
+        panic!("RetroArch was started while a kept disk was being moved");
+    };
+    assert_eq!(refused.to_string(), kept_disk_turns::START_WAITS);
+    assert!(!root.exists(), "nothing was prepared");
+}
+
+/// The turn lasts until EmuWiz has seen the game end.
+#[test]
+fn a_running_game_keeps_its_turn_until_it_has_ended() {
+    use crate::launch::kept_disk_turns::Turn;
+    let ready = build_ready_fixture("kept-disk-turn-held");
+    let command = preflight(&ready).unwrap();
+    let mut process = spawn_retroarch(command).unwrap();
+    // This game has no kept disk, so it took no turn of its own.
+    assert!(process.kept_disk_turn.is_none());
+    let root = ready.fixture.path("made-up-copies");
+    process.kept_disk_turn = Some(Turn::start(&root).unwrap());
+    assert!(Turn::action(&root).is_err());
+    wait_for_exit(&mut process);
+    assert!(process.poll().is_some());
+    assert!(Turn::action(&root).is_ok());
+}

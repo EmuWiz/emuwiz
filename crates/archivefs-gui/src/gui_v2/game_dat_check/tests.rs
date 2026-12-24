@@ -55,6 +55,60 @@ fn inputs(f: &VerifiedGame) -> Inputs {
     }
 }
 
+/// A file a catalogue lists exactly, that was checked as an arcade set as well:
+/// no page may look at the arcade answer first.
+#[test]
+fn a_verified_file_that_is_also_an_arcade_set_is_verified_on_every_page() {
+    let f = VerifiedGame::new();
+    let id = game(&f).archive.id;
+    let catalogues = archivefs_core::dat::configured_catalogues::load_configured_catalogues(
+        &f.profile.join("dat_sources.toml"),
+    );
+    let name = || {
+        let database = Database::open_read_only(&f.database).unwrap();
+        database.dat_name_decision(id, &catalogues).unwrap()
+    };
+    let alone = name();
+    for state in ["complete", "incomplete"] {
+        let database = rusqlite::Connection::open(&f.database).unwrap();
+        database
+            .execute(
+                "INSERT OR REPLACE INTO dat_set_audit_results(archive_id,archive_path,source_id,game_name,ecosystem,set_state_json,dependency_state_json,audited_at) \
+                 VALUES(?1,x'01','arcade','A','\"m_a_m_e_arcade\"',?2,'\"not_applicable\"','now')",
+                rusqlite::params![id, format!("\"{state}\"")],
+            )
+            .unwrap();
+        drop(database);
+        let library = f.library();
+        assert!(library.identity_context.matched.contains(&id), "both");
+        let game = library.game(id).unwrap();
+        // Game Details and the library's lists.
+        assert_eq!(game.dat_identity_summary(), "Verified");
+        assert_eq!(Outcome::of(panel(&f, game).reason), Outcome::Verified);
+        // Identify Games.
+        let cards =
+            super::super::identity_review_page::summarize_platform(&library, &game.platform);
+        assert_eq!((cards.verified, cards.matched), (1, 0));
+        // Home, the catalogue page and Mr Wizzy.
+        assert_eq!(library.verification.verified, 1);
+        let facts = super::super::ask_wizzy_state::collection_summary(&library);
+        assert_eq!(facts.verified_games, Some(1));
+        let loaded = inputs(&f);
+        let counts = archivefs_core::dat::collection_counts::collection_counts(
+            &f.database,
+            loaded.inventory.inputs(),
+        )
+        .unwrap();
+        assert_eq!((counts.verified, counts.arcade_sets_checked), (1, 0));
+        assert_eq!(counts.by_game.get(&id), None, "nothing to explain");
+        // Problems & Repair.
+        let problems = super::super::problems::ProblemSummary::from_library(&library, None);
+        assert_eq!(problems.attention_count(), 0);
+        // Rename Games.
+        assert_eq!(name(), alone, "{state}");
+    }
+}
+
 /// The verification panel's decision exactly as its worker makes it.
 fn panel(f: &VerifiedGame, game: &Game) -> Guidance {
     let database = Database::open_read_only(&f.database).unwrap();
@@ -689,6 +743,59 @@ mod one_action_in_game_details {
         assert_eq!(app.router.current, Route::GameCheck(legacy.archive.id));
     }
 
+    /// The owner's words: "recommends repeating the unsuccessful check".
+    #[test]
+    fn a_game_in_no_catalogue_offers_a_catalogue_until_one_changes() {
+        let f = VerifiedGame::built(RomState::Mismatched);
+        let (_, finding) = super::check(&f, &super::game(&f));
+        assert_eq!(finding, Finding::NoMatch);
+        let game = super::game(&f);
+        let now = || {
+            let database = Database::open_read_only(&f.database).unwrap();
+            let loaded = super::inputs(&f);
+            let answered = archivefs_core::dat::reaudit::answered_before(
+                &database,
+                loaded.inventory.inputs(),
+                &game.archive,
+            )
+            .unwrap();
+            super::super::super::game_verification_guidance::unless_answered(
+                panel(&f, &game),
+                answered.as_ref(),
+            )
+        };
+        let card = now();
+        assert_eq!(card.action, Action::AddCatalogue, "{card:?}");
+        let context = egui::Context::default();
+        let mut app = details(&context, f.library(), game.archive.id, card);
+        let strings = shown(&context, &mut app);
+        assert_eq!(count(&strings, "Add a catalogue"), 1, "{strings:?}");
+        assert!(strings.iter().any(|line| line.starts_with("Checked on 2")));
+        assert!(!strings.iter().any(|line| line.starts_with("To check it")));
+        // Still there for whoever wants it, under "More for this game".
+        assert_eq!(count(&strings, "Re-check this game"), 1, "{strings:?}");
+        click(&context, &mut app, "Add a catalogue");
+        assert_eq!(app.router.current, Route::Section(Section::Dat));
+
+        // The catalogue is updated: now another check can find something.
+        let list = std::fs::read_to_string(&f.dat).unwrap();
+        std::fs::write(
+            &f.dat,
+            list.replace("</datafile>", "<!-- newer --></datafile>"),
+        )
+        .unwrap();
+        let card = now();
+        assert_eq!(card.action, Action::Recheck, "{card:?}");
+        let mut app = details(&context, f.library(), game.archive.id, card);
+        let strings = shown(&context, &mut app);
+        assert_eq!(count(&strings, "Add a catalogue"), 0, "{strings:?}");
+        assert!(
+            strings
+                .iter()
+                .any(|line| line.contains("Re-check this game under More"))
+        );
+    }
+
     #[test]
     fn a_saved_result_and_the_system_tally_are_two_differently_named_links() {
         let f = VerifiedGame::new();
@@ -713,7 +820,10 @@ mod one_action_in_game_details {
         let mut app = open(&context);
         let strings = shown(&context, &mut app);
         let summary = crate::gui_v2::pages::system_check_summary_label("SNES");
-        assert_eq!(summary, "View SNES check summary");
+        assert_eq!(
+            summary,
+            "View Super Nintendo Entertainment System check summary"
+        );
         assert_eq!(
             count(&strings, "View verification result"),
             1,

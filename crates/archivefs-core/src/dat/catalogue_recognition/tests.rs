@@ -811,3 +811,61 @@ fn different_or_extended_machines_get_no_system_by_themselves() {
         );
     }
 }
+
+/// Setting a system by itself stays strict; what counts as a system's normal
+/// list does not hang on how its dumps are stored or on a region.
+#[test]
+fn a_main_list_split_by_region_or_storage_is_no_special_list() {
+    use DatEcosystem::{NoIntro, Tosec};
+    for (name, from) in [
+        ("Nintendo - Nintendo 3DS (Decrypted)", NoIntro),
+        ("Nintendo - Nintendo 3DS (Encrypted)", NoIntro),
+        ("Nintendo - Game Boy", NoIntro),
+        ("Sony - PlayStation 3 (PSN) (Content)", NoIntro),
+        ("Sony - PlayStation Vita (PSN) (Content)", NoIntro),
+        ("Sega Dreamcast - Games - US", Tosec),
+        ("Sega Dreamcast - Games - PAL - [ISO]", Tosec),
+        ("Sega Dreamcast - Games - JP", Tosec),
+        ("Somebody's own list", NoIntro),
+    ] {
+        assert!(!is_special_list(Some(name), Some(from)), "{name}");
+    }
+    assert!(!is_special_list(None, None), "nothing is known of it");
+    assert!(matches!(
+        no_intro("Nintendo - Nintendo 3DS (Decrypted)"),
+        Extras { .. }
+    ));
+    for (name, from) in [
+        ("Nintendo - Nintendo 3DS (Digital) (SpotPass)", NoIntro),
+        (
+            "Unofficial - Nintendo - Nintendo 3DS (Digital) (Updates and DLC) (Decrypted)",
+            NoIntro,
+        ),
+        ("Nintendo - Game Boy Advance (e-Reader)", NoIntro),
+        ("Sony - PlayStation 3 (PSN) (DLC)", NoIntro),
+        ("Sony - PlayStation Portable (PSN) (Decrypted)", NoIntro),
+        ("Non-Redump - Sega - Dreamcast", NoIntro),
+        ("Sega Dreamcast - Applications", Tosec),
+        ("Sega Dreamcast - Demos", Tosec),
+    ] {
+        assert!(is_special_list(Some(name), Some(from)), "{name}");
+    }
+}
+
+#[test]
+fn a_checked_mame_software_list_is_its_systems_list_and_others_stay_unassigned() {
+    let list = |name| recognise_catalogue(Some(name), Some(DatEcosystem::MAMESoftwareList));
+    assert_eq!(list("gx4000").safe_platform(), Some("AmstradGX4000"));
+    // Systems with a No-Intro list keep the MAME list out of the way.
+    assert_eq!(list("vboy"), SeveralSystems);
+    assert_eq!(list("pce"), SeveralSystems);
+    // Lists that were not checked stay unassigned.
+    assert_eq!(list("nes"), SeveralSystems);
+    // A TOSEC catalogue that is called just "gx4000" never reaches the MAME
+    // branch: by the ordinary rule a name that is only a system's alias is
+    // that system's list, so it is the GX4000's, whoever published it.
+    assert_eq!(
+        recognise_catalogue(Some("gx4000"), Some(DatEcosystem::Tosec)),
+        games("AmstradGX4000")
+    );
+}

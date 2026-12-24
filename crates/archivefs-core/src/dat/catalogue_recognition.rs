@@ -291,6 +291,18 @@ pub fn recognise_catalogue(
     if ecosystem == Some(DatEcosystem::MAMEArcade) {
         return CatalogueRecognition::Games { platform: "Arcade" };
     }
+    // A MAME software list is one system's list: its root element names it
+    // (`<softwarelist name="gx4000">`) and a managed one is checked against
+    // that name when it is downloaded. Only the lists EmuWiz has checked
+    // against real files ([`super::managed_sources::MAME_LISTS_BY_SYSTEM`])
+    // are taken for their system; any other stays unassigned.
+    if ecosystem == Some(DatEcosystem::MAMESoftwareList)
+        && let Some(system) = header_name
+            .map(str::trim)
+            .and_then(super::managed_sources::mame_list_system)
+    {
+        return CatalogueRecognition::Games { platform: system };
+    }
     if matches!(
         ecosystem,
         Some(DatEcosystem::MAMESoftwareList | DatEcosystem::FBNeo)
@@ -317,6 +329,51 @@ pub fn recognise_catalogue(
     }
     recognise_no_intro_style(name)
 }
+
+/// Whether the list is known to hold only a side of its system: updates, demos,
+/// discs outside Redump and the like. Nothing is set by this. It is less strict
+/// than [`recognise_catalogue`], which asks before it uses a list whose name
+/// has one word it does not know: how the dumps are stored and which region
+/// they are from leave a list the normal one, and so does PSN for the systems
+/// whose games are sold there as packages.
+pub fn is_special_list(header_name: Option<&str>, ecosystem: Option<DatEcosystem>) -> bool {
+    use CatalogueRecognition as Is;
+    let special = |name: Option<&str>| {
+        matches!(
+            recognise_catalogue(name, ecosystem),
+            Is::Extras { .. } | Is::NeedsReview { .. }
+        )
+    };
+    if !special(header_name) {
+        return false;
+    }
+    let name = header_name.unwrap_or_default().trim();
+    if PSN_GAME_LISTS.contains(&name) {
+        return false;
+    }
+    let (system, labels) = split_labels(name);
+    let mut plain = system
+        .split(" - ")
+        .filter(|segment| !TOSEC_REGIONS.contains(&segment.trim()))
+        .collect::<Vec<_>>()
+        .join(" - ");
+    for label in labels {
+        if !matches!(label, "Decrypted" | "Encrypted") {
+            plain.push_str(&format!(" ({label})"));
+        }
+    }
+    special(Some(&plain))
+}
+
+/// Games as Sony sells them: the only list of Vita games there is, and of the
+/// PlayStation 3 games that never were on a disc.
+const PSN_GAME_LISTS: &[&str] = &[
+    "Sony - PlayStation 3 (PSN) (Content)",
+    "Sony - PlayStation Vita (PSN) (Content)",
+];
+
+/// How TOSEC splits the games of one system by region.
+const TOSEC_REGIONS: &[&str] = &["US", "PAL", "JP", "EU", "NTSC"];
 
 /// `name` is `prefix`, or `prefix` followed by a label or another segment.
 /// A prefix ending in a separator matches anything after it.

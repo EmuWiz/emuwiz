@@ -21,7 +21,8 @@ use crate::Database;
 use crate::dat::rename_apply::identity::capture_identity;
 use crate::dat::rename_apply::model::RenameTransaction;
 use crate::dat::rom_organisation::game_rename::{
-    RetroArchSaveLocations, claimed_by_another_game, find_retroarch_saves, other_library_stems,
+    RetroArchSaveLocations, claimed_by_another_game, find_retroarch_saves_for_move,
+    other_library_stems,
 };
 use crate::database::organisation_paths;
 use crate::retroarch_playlist_relink::RetroArchHas;
@@ -250,10 +251,16 @@ fn saved_progress(
     locations: &RetroArchSaveLocations,
     preview: &mut Preview,
 ) -> Vec<PathBuf> {
+    if let Err(why) =
+        crate::dat::rom_organisation::game_rename::refuse_move_while_save_drive_away(locations)
+    {
+        preview.blockers.push(why);
+        return Vec::new();
+    }
     let mut beside: Vec<PathBuf> = Vec::new();
     let mut elsewhere: Vec<PathBuf> = Vec::new();
     for p in picked {
-        let found = match find_retroarch_saves(&p.path, locations) {
+        let found = match find_retroarch_saves_for_move(&p.path, locations) {
             Ok(found) => found,
             Err(why) => {
                 preview.blockers.push(why);
@@ -342,16 +349,17 @@ fn save_conflicts(
 ) -> Result<Vec<String>, String> {
     let name = path.file_name().ok_or("the source has no file name")?;
     let here = destination_dir.join(name);
-    let mut why: Vec<String> = find_retroarch_saves(&here, &RetroArchSaveLocations::default())?
-        .into_iter()
-        .filter(|save| !moving.contains(&save.as_path()))
-        .map(|save| {
-            format!(
-                "{} is saved progress already at the destination that this game would use",
-                save.display()
-            )
-        })
-        .collect();
+    let mut why: Vec<String> =
+        find_retroarch_saves_for_move(&here, &RetroArchSaveLocations::default())?
+            .into_iter()
+            .filter(|save| !moving.contains(&save.as_path()))
+            .map(|save| {
+                format!(
+                    "{} is saved progress already at the destination that this game would use",
+                    save.display()
+                )
+            })
+            .collect();
     if let Some((other, save)) = other_owner(db, path, destination_dir, moving, brings)? {
         why.push(format!(
             "{} at the destination would share this game's saved progress ({})",
@@ -443,6 +451,9 @@ pub(crate) const FIRST_SAVE_MAYBE_UNDO: &str = "RetroArch was open. If you were 
 /// that cannot be done safely, with the reason.
 pub(crate) fn newer_saves_to_carry(plan: &Plan) -> Result<Vec<Companion>, String> {
     let locations = save_locations();
+    crate::dat::rom_organisation::game_rename::refuse_undo_while_save_drive_away(
+        &locations, false,
+    )?;
     let known: Vec<&Path> = plan
         .members()
         .flat_map(|m| [m.source_path.as_path(), m.destination_path.as_path()])
@@ -459,7 +470,7 @@ pub(crate) fn newer_saves_to_carry(plan: &Plan) -> Result<Vec<Companion>, String
         else {
             return Err("a file of the move has no folder".into());
         };
-        let since: Vec<PathBuf> = find_retroarch_saves(m.destination_path, &locations)?
+        let since: Vec<PathBuf> = find_retroarch_saves_for_move(m.destination_path, &locations)?
             .into_iter()
             .filter(|save| !known.contains(&save.as_path()))
             .filter(|save| {
@@ -544,6 +555,9 @@ pub(crate) fn newer_saves_to_carry(plan: &Plan) -> Result<Vec<Companion>, String
 /// `Ok(Some(notice))` when RetroArch is open and cannot be read.
 pub(crate) fn no_progress_made_since_move(plan: &Plan) -> Result<Option<&'static str>, String> {
     let locations = save_locations();
+    crate::dat::rom_organisation::game_rename::refuse_undo_while_save_drive_away(
+        &locations, false,
+    )?;
     let known: Vec<&Path> = plan
         .members()
         .flat_map(|m| [m.source_path.as_path(), m.destination_path.as_path()])
@@ -554,7 +568,7 @@ pub(crate) fn no_progress_made_since_move(plan: &Plan) -> Result<Option<&'static
         // while RetroArch may be writing them.
         let mut brings_saves = false;
         for m in plan.members() {
-            brings_saves |= find_retroarch_saves(m.destination_path, &locations)?
+            brings_saves |= find_retroarch_saves_for_move(m.destination_path, &locations)?
                 .iter()
                 .any(|save| known.contains(&save.as_path()));
         }
@@ -584,7 +598,7 @@ pub(crate) fn no_progress_made_since_move(plan: &Plan) -> Result<Option<&'static
         else {
             return Err("a file of the move has no folder".into());
         };
-        if let Some(save) = find_retroarch_saves(m.destination_path, &locations)?
+        if let Some(save) = find_retroarch_saves_for_move(m.destination_path, &locations)?
             .into_iter()
             .filter(|save| !known.contains(&save.as_path()))
             .find(|save| {
@@ -624,6 +638,7 @@ fn new_saved_progress(
     plan: &Plan,
     locations: &RetroArchSaveLocations,
 ) -> Result<Vec<Vec<PathBuf>>, String> {
+    crate::dat::rom_organisation::game_rename::refuse_move_while_save_drive_away(locations)?;
     let known: Vec<&Path> = plan
         .members()
         .flat_map(|m| [m.source_path.as_path(), m.destination_path.as_path()])
@@ -635,9 +650,10 @@ fn new_saved_progress(
         else {
             return Err("a file of the plan has no folder".into());
         };
-        let (moves, rest): (Vec<_>, Vec<_>) = find_retroarch_saves(m.source_path, locations)?
-            .into_iter()
-            .partition(|save| known.contains(&save.as_path()));
+        let (moves, rest): (Vec<_>, Vec<_>) =
+            find_retroarch_saves_for_move(m.source_path, locations)?
+                .into_iter()
+                .partition(|save| known.contains(&save.as_path()));
         if let Some(save) = rest
             .iter()
             .find(|save| save.starts_with(folder) || kept_by_folder_name(save, folder, destination))
@@ -793,7 +809,8 @@ fn build(
             .chain(beside.iter().map(PathBuf::as_path))
             .collect();
         for p in &picked {
-            let mut brings = find_retroarch_saves(&p.path, &RetroArchSaveLocations::default())?;
+            let mut brings =
+                find_retroarch_saves_for_move(&p.path, &RetroArchSaveLocations::default())?;
             brings.retain(|save| beside.contains(save));
             for why in save_conflicts(db, &p.path, destination_dir, &moving, &brings)? {
                 if !preview.blockers.contains(&why) {
