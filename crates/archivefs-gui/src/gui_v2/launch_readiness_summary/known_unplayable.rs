@@ -24,6 +24,9 @@ const XBOX_DISC_BYTES: u64 = 7_825_162_240;
 const XBOX_360_DISC_BYTES: [u64; 3] = [7_835_492_352, 7_838_695_424, 8_738_846_720];
 /// An archive with more entries than this is not a single zipped disc.
 const MAX_ZIP_ENTRIES: usize = 8;
+/// A disc kept as a CUE sheet and its tracks can have many audio tracks; the
+/// index is still bounded (this many entries, and [`MAX_ZIP_INDEX_BYTES`]).
+const MAX_DISC_SET_ENTRIES: usize = 200;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum KnownUnplayable {
@@ -92,6 +95,11 @@ fn read_at(file: &mut File, offset: u64, length: u64) -> Option<Vec<u8>> {
 /// small reads, whatever the archive's size - the general ZIP reader took
 /// about fifty seconds on an 8 GB archive on a USB drive.
 fn zip_index(path: &Path) -> Option<Vec<(String, u64)>> {
+    zip_index_up_to(path, MAX_ZIP_ENTRIES)
+}
+
+/// [`zip_index`] for an archive of up to `max_entries` members.
+fn zip_index_up_to(path: &Path, max_entries: usize) -> Option<Vec<(String, u64)>> {
     let mut file = File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
     let tail_start = length.saturating_sub(ZIP_TAIL_BYTES);
@@ -115,7 +123,7 @@ fn zip_index(path: &Path) -> Option<Vec<(String, u64)>> {
         index_bytes = le64(&record, 40)?;
         index_offset = le64(&record, 48)?;
     }
-    if entries > MAX_ZIP_ENTRIES as u64 || index_bytes > MAX_ZIP_INDEX_BYTES {
+    if entries > max_entries as u64 || index_bytes > MAX_ZIP_INDEX_BYTES {
         return None;
     }
     let index = read_at(&mut file, index_offset, index_bytes)?;
@@ -155,14 +163,17 @@ fn zip_index(path: &Path) -> Option<Vec<(String, u64)>> {
 /// index or eight bytes of a package; never the game data.
 pub(crate) fn inspect(path: &Path) -> Option<KnownUnplayable> {
     if has_extension(path, "zip") {
-        let discs: Vec<u64> = zip_index(path)?
-            .into_iter()
+        // A single zipped disc image is a small ZIP; a disc set (CUE sheet and
+        // tracks) may hold many tracks, so its index is read with a wider bound.
+        let members = zip_index_up_to(path, MAX_DISC_SET_ENTRIES)?;
+        let discs: Vec<u64> = members
+            .iter()
             .filter(|(name, _)| has_extension(Path::new(name), "iso"))
-            .map(|(_, bytes)| bytes)
+            .map(|(_, bytes)| *bytes)
             .collect();
         match discs.as_slice() {
-            [bytes] => disc_kind(*bytes),
-            [] if zip_index(path)?
+            [bytes] if members.len() <= MAX_ZIP_ENTRIES => disc_kind(*bytes),
+            [] if members
                 .iter()
                 .any(|(name, _)| has_extension(Path::new(name), "cue")) =>
             {
@@ -541,6 +552,39 @@ mod tests {
             "RPCS3 can't start an install package (.pkg) directly"
         );
         assert!(summary.explanation.contains("Install Packages/Raps/Edats"));
+    }
+
+    #[test]
+    fn a_disc_with_many_audio_tracks_is_offered_too_and_a_huge_index_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, tracks: usize| {
+            let path = dir.path().join(name);
+            let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+            let mut cue = String::new();
+            for track in 1..=tracks {
+                cue.push_str(&format!("FILE \"Made Up ({track}).bin\" BINARY\n"));
+            }
+            writer
+                .start_file("Made Up.cue", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(cue.as_bytes()).unwrap();
+            for track in 1..=tracks {
+                writer
+                    .start_file(
+                        format!("Made Up ({track}).bin"),
+                        zip::write::SimpleFileOptions::default(),
+                    )
+                    .unwrap();
+                writer.write_all(&[1; 16]).unwrap();
+            }
+            writer.finish().unwrap();
+            path
+        };
+        assert_eq!(
+            inspect(&make("many.zip", 40)),
+            Some(KnownUnplayable::DiscSetInZip)
+        );
+        assert_eq!(inspect(&make("too-many.zip", MAX_DISC_SET_ENTRIES)), None);
     }
 
     #[test]

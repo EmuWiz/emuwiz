@@ -185,3 +185,92 @@ fn a_zip_without_a_cue_says_so() {
         "the ZIP holds no .cue sheet"
     );
 }
+
+/// DuckStation names a game's memory card after what it is told to start: with
+/// "by file title" it is the file's own name, so a copy under another name would
+/// be a different game's card and the saves would seem gone. The unpacked sheet
+/// is therefore the very name the ZIP has, whatever the folder.
+#[test]
+fn the_unpacked_sheet_keeps_the_name_that_names_the_games_card() {
+    let temp = tempfile::tempdir().unwrap();
+    for (member, track) in [
+        (
+            "Made Up (Europe) (Disc 1).cue",
+            "Made Up (Europe) (Disc 1).bin",
+        ),
+        ("Folder/Made Up.cue", "Folder/Made Up.bin"),
+    ] {
+        let zip = zip_of(
+            temp.path(),
+            &[
+                (
+                    member,
+                    format!("FILE \"{}\" BINARY\n", track.rsplit('/').next().unwrap()).as_bytes(),
+                ),
+                (track, &[1; 32]),
+            ],
+        );
+        let work = temp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let set = disc_set_in_zip(&zip).unwrap();
+        let staged =
+            stage_set_for_play(&zip, &set, &work, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        let started = staged
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(started, member.rsplit('/').next().unwrap());
+        // The card DuckStation makes for it, "<file title>_1.mcd", is the one a
+        // loose copy of the same name already has.
+        let card = format!(
+            "{}_1.mcd",
+            staged.path().file_stem().unwrap().to_string_lossy()
+        );
+        assert_eq!(
+            card,
+            format!(
+                "{}_1.mcd",
+                Path::new(member).file_stem().unwrap().to_string_lossy()
+            )
+        );
+    }
+}
+
+fn play_folder(work: &Path, owner: &str) -> PathBuf {
+    let folder = work.join(format!("emuwiz-disc-play-{owner}-abc123"));
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("Made Up.cue"), b"x").unwrap();
+    folder
+}
+
+#[test]
+fn a_copy_left_by_a_crash_is_removed_and_nobody_elses_or_one_in_use_is() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path();
+    // Ours, its maker gone (no such process), nothing has a file in it.
+    let abandoned = play_folder(work, "4000000000");
+    // Its maker is alive (process 1 always is).
+    let alive = play_folder(work, "1");
+    // Not named like ours at all.
+    let stranger = work.join("somebody-elses-folder");
+    std::fs::create_dir(&stranger).unwrap();
+    // Maker gone, but a process is running inside it.
+    let in_use = play_folder(work, "4000000001");
+    // Like DuckStation, it was started with a file inside as its argument.
+    let mut child = std::process::Command::new("tail")
+        .arg("-f")
+        .arg(in_use.join("Made Up.cue"))
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    crate::disc_zip_stage::sweep_abandoned(work);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(!abandoned.exists(), "the abandoned copy is removed");
+    assert!(alive.exists(), "a copy whose maker is running stays");
+    assert!(stranger.exists(), "another folder stays");
+    assert!(in_use.exists(), "a copy a process is using stays");
+}
