@@ -196,7 +196,55 @@ pub(in crate::gui_v2) fn paint_hero(
 pub(in crate::gui_v2) struct Figure {
     pub label: &'static str,
     pub value: String,
+    /// A quiet line under the tile that explains the figure (games on a drive
+    /// that is not connected), never a different number.
+    pub note: Option<String>,
     pub route: Route,
+}
+
+/// What the Total and Verified tiles say about games on a drive that is not
+/// connected. `away` = such games; `checking` = storage is still being looked
+/// at after the start (then nothing is claimed either way).
+/// Returns (value to show instead of the figure, note under the tile).
+pub(super) fn drive_wording(
+    away: usize,
+    away_matched: usize,
+    verified: usize,
+    checking: bool,
+    note: Option<String>,
+) -> (Option<&'static str>, Option<String>) {
+    if checking || note.is_none() {
+        return (None, None);
+    }
+    if verified == 0 && away_matched > 0 && away > 0 {
+        // Games that had a saved match cannot be proven while their drive is
+        // away: said, never a bare 0. With no saved match among them the 0 is
+        // true and shown with the note.
+        (
+            Some("Waiting"),
+            Some(format!("for your drive ({})", grouped(away))),
+        )
+    } else {
+        (None, note)
+    }
+}
+
+/// The line under the Total and Verified tiles: games on a drive that is not
+/// connected "wait for a drive"; games on a drive that is there but does not
+/// answer (or cannot be checked) are on "a drive that isn't answering". Both
+/// can be said at once. Nothing when neither applies.
+pub(super) fn drive_note(disconnected: usize, silent: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    if disconnected > 0 {
+        parts.push(format!("{} waiting for a drive", grouped(disconnected)));
+    }
+    if silent > 0 {
+        parts.push(format!(
+            "{} on a drive that isn't answering",
+            grouped(silent)
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// 13829 as "13,829".
@@ -472,15 +520,33 @@ impl App {
             .keys()
             .filter(|name| name.as_str() != UNKNOWN_PLATFORM)
             .count();
+        // Kept sums, worked out where storage is set: only read per frame.
+        let away = self.library.verification.away;
+        let away_matched = self.library.verification.away_matched;
+        let checking = !self.loaded || self.library.checks_pending();
+        let note = drive_note(
+            self.library.verification.disconnected,
+            self.library.verification.silent,
+        );
+        let (verified_text, verified_note) = drive_wording(
+            away,
+            away_matched,
+            self.library.verification.verified,
+            checking,
+            note.clone(),
+        );
+        let total_note = if checking { None } else { note };
         vec![
             Figure {
                 label: "Total Games",
                 value: library(self.library.total()),
+                note: total_note,
                 route: Route::BrowsePlay,
             },
             Figure {
                 label: "Systems",
                 value: library(systems),
+                note: None,
                 route: Route::Section(Section::Platforms),
             },
             Figure {
@@ -488,8 +554,14 @@ impl App {
                 value: match self.verified_now() {
                     VerifiedNow::Reading => CHECKING.to_owned(),
                     VerifiedNow::NotRead => NOT_READ.to_owned(),
+                    // Games that were verified and wait for their drive: said,
+                    // never a bare 0.
+                    VerifiedNow::Waiting { verified: 0, .. } => {
+                        verified_text.unwrap_or("Waiting").to_owned()
+                    }
                     read => known(read.number()),
                 },
+                note: verified_note,
                 route: Route::Section(Section::Check),
             },
             Figure {
@@ -499,6 +571,7 @@ impl App {
                         .as_ref()
                         .map(|environment| environment.installed_emulator_count()),
                 ),
+                note: None,
                 route: Route::Section(Section::Emulators),
             },
             Figure {
@@ -508,6 +581,7 @@ impl App {
                     Some(summary) if summary.checks_pending => CHECKING.to_owned(),
                     summary => known(summary.as_ref().map(|summary| summary.attention_count())),
                 },
+                note: None,
                 route: Route::Section(Section::Problems),
             },
         ]
@@ -530,13 +604,24 @@ impl App {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_width(tile);
-                                neon::stat_tile(
+                                let tile_response = neon::stat_tile(
                                     ui,
                                     &|p, r, c| paint_icon(p, icon, r, c),
                                     &figure.value,
                                     figure.label,
                                     accent,
-                                )
+                                );
+                                if let Some(note) = &figure.note {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(note)
+                                                .size(page_kit::SMALL)
+                                                .color(blue::SECONDARY_TEXT),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                tile_response
                             },
                         )
                         .inner;

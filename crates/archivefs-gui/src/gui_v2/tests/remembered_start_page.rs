@@ -649,6 +649,30 @@ fn a_shelf_that_was_never_scrolled_stays_at_the_top_when_games_arrive_before_the
 }
 
 #[test]
+fn the_toolbar_count_says_so_far_while_games_arrive_and_nothing_once_whole() {
+    let _scope = archivefs_core::test_environment::isolate_test_data();
+    let temp = dat_fixture(&names(4));
+    audit_and_save(&temp);
+    let live = start_page::live(&temp.db).expect("a live first page");
+    assert_eq!(
+        crate::gui_v2::browse_play::count_marker(&live.library, false),
+        Some("so far…")
+    );
+    // The remembered page already shows the whole number: never "so far".
+    assert_eq!(
+        crate::gui_v2::browse_play::count_marker(&live.library, true),
+        live.library.checks_pending().then_some("Checking…"),
+        "a known total is not still rising"
+    );
+    let whole = load_library(&temp.db).unwrap();
+    assert_eq!(
+        crate::gui_v2::browse_play::count_marker(&whole, false),
+        whole.checks_pending().then_some("Checking…"),
+        "a whole library is final unless its storage checks are still out"
+    );
+}
+
+#[test]
 fn a_game_marked_missing_is_left_out_until_its_storage_answers_never_listed_and_taken_away() {
     let temp = dat_fixture(&names(1));
     let template = load_library(&temp.db).unwrap().games[0].archive.clone();
