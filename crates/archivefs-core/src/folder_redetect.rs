@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::confirmed_folders as folders;
 use crate::database::Database;
+use crate::database::confirmed_folders::{BATCH_PAUSE, WRITE_BATCH};
 
 const FILE_NAME: &str = "folder-name-systems.json";
 
@@ -41,6 +42,10 @@ pub struct Item {
     pub before: Option<(String, String)>,
 }
 
+/// Set when the window closes: the automatic passes stop between two write
+/// steps, never inside one.
+pub static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Record {
     /// The folder-name table the last look used.
@@ -54,6 +59,17 @@ struct Record {
     /// for: when both are as now, opening the app costs one small query.
     #[serde(default)]
     confirmed_for: String,
+    /// The last automatic confirmation was stopped between two steps: the
+    /// next one finishes the folders it had begun.
+    #[serde(default)]
+    unfinished: bool,
+    /// Folders the last automatic confirmation skipped because their drive
+    /// was away, and the version it saw: while the version is the same and
+    /// they are still away, opening the app costs one small query.
+    #[serde(default)]
+    away: Vec<PathBuf>,
+    #[serde(default)]
+    away_for: String,
 }
 
 fn record_path(database_path: &Path) -> PathBuf {
@@ -80,9 +96,111 @@ pub fn table_version() -> String {
     format!("{hash:016x}")
 }
 
+/// The steps a look wrote since the record was last saved: one line per step
+/// (a list of items), appended, so a look of many games does not rewrite the
+/// whole record 600 times. Undo and the next load read them all.
+fn steps_path(path: &Path) -> PathBuf {
+    path.with_extension("steps")
+}
+
+fn database_error(error: impl std::fmt::Display) -> crate::ArchiveFsError {
+    crate::ArchiveFsError::Database(error.to_string())
+}
+
+fn append_step(path: &Path, items: &[Item]) -> crate::Result<()> {
+    use std::io::Write;
+    let line = serde_json::to_string(items).map_err(database_error)?;
+    let steps = steps_path(path);
+    let created = !steps.exists();
+    if !created {
+        // A last line cut off by a crash was only planned (the library never
+        // followed): it is cut away before the next step is appended, so two
+        // steps never run together into one unreadable line. Only the file's
+        // last byte is looked at; the whole file is read only when that is
+        // not a line break (after a crash).
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&steps)
+            .map_err(database_error)?;
+        let length = file.metadata().map_err(database_error)?.len();
+        let mut last = *b"\n";
+        if length > 0 {
+            file.seek(SeekFrom::Start(length - 1))
+                .map_err(database_error)?;
+            file.read_exact(&mut last).map_err(database_error)?;
+        }
+        if last[0] != b'\n' {
+            file.seek(SeekFrom::Start(0)).map_err(database_error)?;
+            let mut text = Vec::new();
+            file.read_to_end(&mut text).map_err(database_error)?;
+            let keep = text
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |index| index + 1);
+            file.set_len(keep as u64).map_err(database_error)?;
+            file.sync_data().map_err(database_error)?;
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&steps)
+        .map_err(database_error)?;
+    writeln!(file, "{line}").map_err(database_error)?;
+    file.sync_data().map_err(database_error)?;
+    if created && let Some(folder) = steps.parent() {
+        // The new file's name is kept too, not only its content.
+        std::fs::File::open(folder)
+            .and_then(|folder| folder.sync_all())
+            .map_err(database_error)?;
+    }
+    Ok(())
+}
+
+/// The record with the steps appended since it was saved. A missing steps file
+/// is none, and so is a last line cut off by a crash (no line break at its
+/// end); anything else unreadable is an error: nothing is done and nothing is
+/// removed, as for an unreadable record.
+fn load(path: &Path) -> crate::Result<Record> {
+    let mut record = load_file(path)?;
+    let steps = steps_path(path);
+    let bytes = match std::fs::read(&steps) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(record),
+        Err(error) => {
+            return Err(database_error(format!(
+                "the folder-name steps ({}) cannot be read: {error}",
+                steps.display()
+            )));
+        }
+    };
+    // Judged line by line as bytes: a line cut in the middle of a character
+    // is only a cut line, never a reason to call the whole file unreadable.
+    let ends_cleanly = bytes.ends_with(b"\n");
+    let mut lines: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
+    if ends_cleanly {
+        lines.pop();
+    }
+    for (index, line) in lines.iter().enumerate() {
+        match serde_json::from_slice::<Vec<Item>>(line) {
+            Ok(items) => record.last.items.extend(items),
+            Err(_) if index + 1 == lines.len() && !ends_cleanly => {}
+            Err(error) => {
+                return Err(database_error(format!(
+                    "the folder-name steps ({}) have an unreadable line: {error}",
+                    steps.display()
+                )));
+            }
+        }
+    }
+    Ok(record)
+}
+
 /// The record, or nothing yet. A record that exists but cannot be read is an
 /// error: nothing is done then, never started again from empty.
-fn load(path: &Path) -> crate::Result<Record> {
+fn load_file(path: &Path) -> crate::Result<Record> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|error| {
             crate::ArchiveFsError::Database(format!(
@@ -110,22 +228,6 @@ fn fingerprint(database: &Database) -> crate::Result<String> {
     ))
 }
 
-/// Whether a folder name is one of the Apple IIGS's: until it is a system of
-/// its own, those stay out of the automatic passes.
-fn names_the_iigs(name: &str) -> bool {
-    let text: String = name
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    text.contains("iigs") || text.contains("apple2gs")
-}
-
-fn path_names_the_iigs(path: &Path) -> bool {
-    path.components()
-        .any(|part| names_the_iigs(&part.as_os_str().to_string_lossy()))
-}
-
 /// Whether a folder above `folder` is named for another system than
 /// `platform`: the two disagree, so a person is asked.
 fn above_names_another(folder: &Path, platform: &str) -> bool {
@@ -141,7 +243,14 @@ fn above_names_another(folder: &Path, platform: &str) -> bool {
 fn save(path: &Path, record: &Record) -> crate::Result<()> {
     let text = serde_json::to_string(record)
         .map_err(|error| crate::ArchiveFsError::Database(error.to_string()))?;
-    crate::atomic_write_text(path, &text)
+    crate::atomic_write_text(path, &text)?;
+    // The steps are in the record now.
+    match std::fs::remove_file(steps_path(path)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(crate::ArchiveFsError::Database(error.to_string()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// What a look found.
@@ -153,25 +262,99 @@ pub struct Looked {
     pub replaced_guess: usize,
 }
 
+/// What a game's folder names say about its system: the one answer Detect
+/// Systems and Identify Games both use. It reads no file. A name is a hint,
+/// never a verified identity.
+///
+/// [`system_from_folder_name`] knows nothing of a folder the person confirmed
+/// or of a stronger source (their choice, a header, a catalogue match): every
+/// caller must check those first, and never let a folder name win over them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderNameSays {
+    /// The nearest folder named for a system gives it (exact alias only).
+    System(String),
+    /// The names do not settle it; `reason` is one plain sentence.
+    Ask { reason: String },
+}
+
+/// Names that are a place, a format or a collection, not a system.
+const NOT_A_SYSTEM: &[&str] = &[
+    "roms",
+    "rom",
+    "games",
+    "game",
+    "hacks",
+    "hack",
+    "ipf",
+    "downloads",
+    "misc",
+    "other",
+    "new",
+    "backup",
+    "tosec",
+    "no-intro",
+    "nointro",
+];
+
+/// Folder name -> system, or ask with the reason. The single rule for the
+/// folder-name tier: exact alias in the platform list, nearest folder wins,
+/// never a file ending alone.
+#[must_use]
+pub fn system_from_folder_name(path: &Path, source_root: &Path) -> FolderNameSays {
+    if let Some((platform, _)) =
+        crate::detect_platform_from_folder_alias_with_match(path, source_root)
+    {
+        return FolderNameSays::System(platform.to_string());
+    }
+    let nearest = path
+        .parent()
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let reason = if NOT_A_SYSTEM.contains(&nearest.as_str()) || nearest.is_empty() {
+        "This name does not say a system."
+    } else {
+        "No system in the list goes by this folder's name."
+    };
+    FolderNameSays::Ask {
+        reason: reason.into(),
+    }
+}
+
 /// The games with no system, or a guess from the path, and the system their
 /// folder name gives. Read-only; reads no game file.
 pub fn from_folder_names(
     database: &Database,
+    beside: &Path,
     rules: &[folders::Rule],
 ) -> crate::Result<Vec<(i64, String)>> {
     let mut found = Vec::new();
-    for game in database.all_folder_games()? {
-        let open = match &game.current {
-            None => true,
-            Some((_, source)) => source == crate::unsystemed_folders::GUESS_SOURCE,
-        };
-        // A folder the person confirmed is theirs, whatever its name says.
-        if !open || folders::nearest(rules, &game.path).is_some() {
+    let all = database.all_folder_games()?;
+    // Old records of a removed folder are not games: the shared rule leaves
+    // them out here as it does everywhere else.
+    let old =
+        crate::unsystemed_folders::old_records(database, beside, &all.iter().collect::<Vec<_>>())?;
+    for game in all {
+        if old.contains(&game.archive_id) {
             continue;
         }
-        if let Some((platform, _)) =
-            crate::detect_platform_from_folder_alias_with_match(&game.path, &game.source_root)
-        {
+        // A folder the person confirmed is theirs, whatever its name says.
+        if folders::nearest(rules, &game.path).is_some() {
+            continue;
+        }
+        let FolderNameSays::System(platform) =
+            system_from_folder_name(&game.path, &game.source_root)
+        else {
+            continue;
+        };
+        let open = match &game.current {
+            None => true,
+            Some((current, source)) => {
+                source == crate::unsystemed_folders::GUESS_SOURCE
+                    || (source == "folder_alias" && *current != platform)
+            }
+        };
+        if open {
             found.push((game.archive_id, platform.to_string()));
         }
     }
@@ -185,6 +368,19 @@ pub fn look_again_if_due(
     database_path: &Path,
     store: &Path,
 ) -> crate::Result<Option<Looked>> {
+    look_again_stoppable(database, database_path, store, &|| false)
+}
+
+/// [`look_again_if_due`] in short steps of [`WRITE_BATCH`] games, each complete
+/// in itself and kept in the record before the next. `stop` is asked between
+/// two steps (the window closing): the rest follows at the next start, and a
+/// game already set is not written again.
+pub fn look_again_stoppable(
+    database: &mut Database,
+    database_path: &Path,
+    store: &Path,
+    stop: &dyn Fn() -> bool,
+) -> crate::Result<Option<Looked>> {
     let path = record_path(database_path);
     let mut record = load(&path)?;
     let version = fingerprint(database)?;
@@ -192,26 +388,47 @@ pub fn look_again_if_due(
         return Ok(None);
     }
     let rules = folders::load(store)?.rules;
-    let names = from_folder_names(database, &rules)?;
-    let done = database.set_from_folder_names(&names)?;
-    let looked = Looked {
-        set: done.len(),
-        replaced_guess: done
+    let names = from_folder_names(database, database_path, &rules)?;
+    let mut looked = Looked {
+        set: 0,
+        replaced_guess: 0,
+    };
+    let mut pending: Vec<Item> = Vec::new();
+    for (index, step) in names.chunks(WRITE_BATCH).enumerate() {
+        if stop() {
+            // What was set is in the record; the table stays as it was, so
+            // the next start looks again and only writes what is left.
+            return Ok(Some(looked));
+        }
+        if index > 0 {
+            std::thread::sleep(BATCH_PAUSE);
+        }
+        // The step is written to the record first, with what each game had,
+        // then to the library: a crash between the two leaves a record that
+        // names games not yet changed, and Undo only touches games that really
+        // have the planned system from this source now. The one Undo takes
+        // back everything set since the last Undo, so earlier runs are added
+        // to, never replaced.
+        let planned: Vec<Item> = database
+            .plan_from_folder_names(step)?
+            .into_iter()
+            .map(|(archive_id, platform, before)| Item {
+                archive_id,
+                platform,
+                before,
+            })
+            .collect();
+        append_step(&path, &planned)?;
+        pending.extend(planned);
+        let done = database.set_from_folder_names(step)?;
+        looked.set += done.len();
+        looked.replaced_guess += done
             .iter()
             .filter(|(_, _, before)| before.is_some())
-            .count(),
-    };
+            .count();
+    }
+    record.last.items.extend(pending);
     record.table = version;
-    // The one Undo takes back everything set since the last Undo, so earlier
-    // runs are added to, never replaced.
-    record
-        .last
-        .items
-        .extend(done.into_iter().map(|(archive_id, platform, before)| Item {
-            archive_id,
-            platform,
-            before,
-        }));
     save(&path, &record)?;
     Ok(Some(looked))
 }
@@ -250,10 +467,64 @@ pub fn confirm_named_folders(
     database_path: &Path,
     store: &Path,
 ) -> crate::Result<Option<AutoConfirmed>> {
+    confirm_named_stoppable(
+        database,
+        database_path,
+        store,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+/// [`confirm_named_folders`] that stops between two write steps when `stop` is
+/// set. What was written stays (and stays undoable); the next call finishes
+/// the folders it had begun and writes nothing twice.
+pub fn confirm_named_stoppable(
+    database: &mut Database,
+    database_path: &Path,
+    store: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+) -> crate::Result<Option<AutoConfirmed>> {
+    confirm_named_watched(database, database_path, store, stop, &mut |_| {})
+}
+
+/// [`confirm_named_stoppable`] that reports after every write step.
+pub fn confirm_named_watched(
+    database: &mut Database,
+    database_path: &Path,
+    store: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(folders::ConfirmProgress),
+) -> crate::Result<Option<AutoConfirmed>> {
     let path = record_path(database_path);
     let mut record = load(&path)?;
     let version = fingerprint(database)?;
+    if record.unfinished {
+        // Finish what a stopped run had begun: rows already set are skipped.
+        let rest = folders::apply_stoppable(database, store, stop)?;
+        if rest.cancelled {
+            return Ok(None);
+        }
+        // A folder that was away is not done: it comes again at the next start.
+        record.unfinished = rest
+            .inactive
+            .iter()
+            .any(|(away, _)| record.last.folders.iter().any(|(done, _)| done == away));
+        save(&path, &record)?;
+    }
     if record.confirmed_for == version {
+        return Ok(None);
+    }
+    // Nothing changed but folders whose drive was away: one small look at
+    // those drives instead of reading every folder again.
+    if !record.away.is_empty()
+        && record.away_for == version
+        && record.away.iter().all(|folder| {
+            !matches!(
+                folders::reach(&crate::source_availability::SourceProber::live(), folder),
+                folders::Reach::Reachable
+            )
+        })
+    {
         return Ok(None);
     }
     let mut wanted: Vec<(PathBuf, String)> = Vec::new();
@@ -261,6 +532,7 @@ pub fn confirm_named_folders(
     // A folder that was only skipped because its drive is away is looked at
     // again; the record is not marked done then.
     let mut away = false;
+    let mut skipped_away: Vec<PathBuf> = Vec::new();
     for candidate in folders::preview(database, store)? {
         let named_by_itself = candidate
             .folder
@@ -268,9 +540,7 @@ pub fn confirm_named_folders(
             .map(|name| name.to_string_lossy().into_owned())
             .and_then(|name| crate::platform::detect::platform_for_folder_name(&name))
             .is_some_and(|platform| platform.id == candidate.platform);
-        let iigs = candidate.platform == "Apple II" && path_names_the_iigs(&candidate.folder);
         if !named_by_itself
-            || iigs
             || candidate.games == 0
             || candidate.mixed > 0
             || candidate.own_folder > 0
@@ -284,6 +554,7 @@ pub fn confirm_named_folders(
         }
         if !candidate.reachable() {
             away = true;
+            skipped_away.push(candidate.folder);
             continue;
         }
         if !can_keep_a_rule_for(&candidate.folder) {
@@ -294,6 +565,10 @@ pub fn confirm_named_folders(
     }
     if !away {
         record.confirmed_for.clone_from(&version);
+        record.away.clear();
+    } else {
+        record.away = skipped_away.clone();
+        record.away_for.clone_from(&version);
     }
     // Folders EmuWiz cannot keep a rule for are named, even when they are the
     // only ones: never forgotten silently.
@@ -309,8 +584,17 @@ pub fn confirm_named_folders(
         return Ok(only_left_out());
     }
     // One write for all of them, in batches.
-    let applied = folders::confirm_by_name(database, store, &wanted)?;
+    let applied = folders::confirm_by_name_stoppable(database, store, &wanted, stop, progress)?;
     if applied.cancelled {
+        // Stopped between two steps: the folders are kept as begun (Undo
+        // covers them) and the next start finishes them.
+        record
+            .auto_seen
+            .extend(wanted.iter().map(|(folder, _)| folder.clone()));
+        record.last.folders.extend(wanted);
+        record.last.folder_games += applied.confirmed;
+        record.unfinished = true;
+        save(&path, &record)?;
         return Ok(None);
     }
     // A folder that was away is not done: it is looked at again later.

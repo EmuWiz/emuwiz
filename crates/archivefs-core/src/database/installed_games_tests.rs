@@ -507,6 +507,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/discovery_import.rs", 4),
     ("database/forget_missing.rs", 7),
     ("database/missing_cleanup.rs", 9),
+    // The listed games of one scanned, enabled game folder (an installed game belongs to its own
+    // `installed_games` source, never to one), split into those inside a folder just taken out.
+    ("database/new_folder.rs", 1),
     ("database/organisation_leftover.rs", 5),
     ("database/organisation_paths.rs", 10),
     ("database/platform_corrections.rs", 3),

@@ -184,6 +184,36 @@ pub(super) fn move_entry(source: &Path, destination: &Path) -> Result<(), Update
     a.sync().and_then(|_| b.sync()).map_err(|e| UpdateExecutionError::NeedsReconciliation(format!("entry moved but directory durability is uncertain ({e}); inspect/recover the recorded operation")))
 }
 
+/// Swaps two entries in ONE kernel step (`RENAME_EXCHANGE`): at no moment is
+/// either name missing. `Ok(true)` when swapped; `Ok(false)` when the file
+/// system cannot do it, with nothing changed.
+pub(super) fn exchange_entries(a: &Path, b: &Path) -> Result<bool, UpdateExecutionError> {
+    let first = Slot::open(a)?;
+    let second = Slot::open(b)?;
+    let from = CString::new(first.name.as_bytes()).map_err(io_err)?;
+    let to = CString::new(second.name.as_bytes()).map_err(io_err)?;
+    // SAFETY: both names are single components, and both directory FDs stay live.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            first.parent.as_raw_fd(),
+            from.as_ptr(),
+            second.parent.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => Ok(false),
+            _ => Err(io_err(error)),
+        };
+    }
+    first.sync().and_then(|_| second.sync()).map_err(|e| UpdateExecutionError::NeedsReconciliation(format!("entries swapped but directory durability is uncertain ({e}); inspect/recover the recorded operation")))?;
+    Ok(true)
+}
+
 /// Exclusion for one installation directory, held by the kernel.
 ///
 /// The lock is an advisory `flock` on the **pinned installation directory's own
@@ -247,7 +277,7 @@ pub(super) fn acquire(target: &Path) -> Result<TargetLock, UpdateExecutionError>
     let directory = pin_directory(parent)?;
     check_lock_storage(&directory)?;
     let m = directory.metadata().map_err(io_err)?;
-    if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o022 != 0 {
+    if !directory_is_private(&m) {
         return Err(bad("installation directory is not privately owned"));
     }
     // flock belongs to the open file description. A multi-threaded process that
@@ -338,7 +368,7 @@ impl Paths {
         }
         let root_file = pin_directory(root)?;
         let m = root_file.metadata().map_err(io_err)?;
-        if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o022 != 0 {
+        if !directory_is_private(&m) {
             return Err(bad("installation root is not privately owned"));
         }
         let binding = SourceRootBinding::inspect(root)
@@ -375,7 +405,7 @@ impl Paths {
         }
         let parent = pin_directory(self.target.parent().unwrap())?;
         let pm = parent.metadata().map_err(io_err)?;
-        if pm.uid() != unsafe { libc::geteuid() } || pm.mode() & 0o022 != 0 {
+        if !directory_is_private(&pm) {
             return Err(bad("target directory is not privately owned"));
         }
         if SourceRootBinding::inspect(self.target.parent().unwrap())
@@ -515,4 +545,72 @@ pub(super) fn persist(j: &UpdateJournal) -> Result<(), UpdateExecutionError> {
     } else {
         move_entry(&temp, &record)
     }
+}
+
+/// Whether a folder is the person's own to put programs in: theirs, not
+/// writable by everyone, and writable by its group only when that group is
+/// their own private group (the usual `umask 0002` makes folders 0775). EmuWiz
+/// never changes a folder's permissions.
+pub(crate) fn directory_is_private(m: &std::fs::Metadata) -> bool {
+    if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o002 != 0 {
+        return false;
+    }
+    m.mode() & 0o020 == 0 || group_is_private(m.gid())
+}
+
+/// The person's primary group, with nobody else in it (no member listed, and
+/// no other account has it as their primary group).
+fn group_is_private(gid: u32) -> bool {
+    // SAFETY: plain id lookups.
+    if gid != unsafe { libc::getegid() } {
+        return false;
+    }
+    let me = unsafe { libc::geteuid() };
+    let others_primary = std::fs::read_to_string("/etc/passwd")
+        .map(|passwd| {
+            passwd.lines().any(|line| {
+                let mut f = line.split(':');
+                let (_, _, uid, g) = (f.next(), f.next(), f.next(), f.next());
+                matches!((uid.and_then(|u| u.parse::<u32>().ok()), g.and_then(|g| g.parse::<u32>().ok())),
+                    (Some(u), Some(g)) if g == gid && u != me)
+            })
+        })
+        .unwrap_or(true);
+    if others_primary {
+        return false;
+    }
+    // The group's own line must exist (a missing line proves nothing) and list
+    // nobody but the person.
+    let me = own_name();
+    std::fs::read_to_string("/etc/group")
+        .map(|groups| {
+            let mut found = false;
+            let alone = groups.lines().all(|line| {
+                let mut f = line.split(':');
+                let (_, _, g, members) = (f.next(), f.next(), f.next(), f.next());
+                if g.and_then(|g| g.parse::<u32>().ok()) != Some(gid) {
+                    return true;
+                }
+                found = true;
+                members
+                    .unwrap_or("")
+                    .split(',')
+                    .all(|m| m.is_empty() || Some(m) == me.as_deref())
+            });
+            found && alone
+        })
+        .unwrap_or(false)
+}
+
+fn own_name() -> Option<String> {
+    let me = unsafe { libc::geteuid() };
+    std::fs::read_to_string("/etc/passwd")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let mut f = line.split(':');
+            let name = f.next()?;
+            let uid = f.nth(1)?.parse::<u32>().ok()?;
+            (uid == me).then(|| name.to_string())
+        })
 }

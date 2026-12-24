@@ -44,6 +44,10 @@ fn play_once_takes_the_card_state_for_its_route_too() {
     let (verified, _, _folder) =
         launch_readiness_page::tests::verified_and_choosing_inputs("c2-once");
     let mut workflows = pressed_on(verified);
-    workflows.take_shown_firmware(7);
+    assert_eq!(workflows.play_shown_firmware, None);
+    // Through the route a button press takes: if the "Play once using ..."
+    // route forgot to take the card's state, this would stay `None`.
+    let context = egui::Context::default();
+    let _ = workflows.readiness_action_route(&context, ReadinessAction::PlayOnceInstead, 7);
     assert_eq!(workflows.play_shown_firmware, Some((7, Expected::Verified)));
 }

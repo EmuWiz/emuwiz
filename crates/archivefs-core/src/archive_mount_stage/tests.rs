@@ -469,3 +469,31 @@ fn without_ratarmount_a_7z_cartridge_is_unpacked_by_the_staging_engine() {
         Err(StageZipError::NotAccepted)
     ));
 }
+
+#[test]
+fn a_disc_zip_that_cannot_be_opened_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Game.zip");
+    write_zip(&path, &[("readme.txt", b"no disc in here")]);
+    assert!(matches!(
+        mount_refusal(&path, "Saturn"),
+        Some(MountRefusal::Contents(why)) if why.contains("cue/bin")
+    ));
+    // These two list ZIP as their own type, so no disc ZIP of theirs is
+    // mounted, whatever it holds; that is said only of one that can be read.
+    for system in ["PSX", "PS2"] {
+        assert_eq!(
+            mount_refusal(&path, system),
+            Some(MountRefusal::NotFromZip),
+            "{system}"
+        );
+        let broken = dir.path().join("Broken.zip");
+        fs::write(&broken, b"not a zip").unwrap();
+        assert!(matches!(
+            mount_refusal(&broken, system),
+            Some(MountRefusal::Contents(_))
+        ));
+    }
+    // Another route's file, and a file that is not there.
+    assert_eq!(mount_refusal(&path, "NES"), None);
+}

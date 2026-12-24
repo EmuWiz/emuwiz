@@ -195,6 +195,10 @@ impl Database {
     /// them, plus every game whose system is a folder confirmed from its name.
     /// A game is counted once, however many runs set it.
     pub fn count_folder_name_changes(&self, items: &[(i64, String)]) -> Result<usize> {
+        // A game planned twice counts once.
+        let mut items = items.to_vec();
+        items.sort();
+        items.dedup();
         let mut statement = self
             .connection
             .prepare(
@@ -203,7 +207,7 @@ impl Database {
             )
             .map_err(|error| db_error("failed to prepare the Undo count", error))?;
         let mut looked = 0;
-        for (archive_id, platform) in items {
+        for (archive_id, platform) in &items {
             if statement
                 .exists(params![archive_id, platform])
                 .map_err(|error| db_error("failed to count the Undo", error))?
@@ -223,6 +227,19 @@ impl Database {
         Ok(looked + usize::try_from(confirmed).unwrap_or(0))
     }
 
+    /// What [`Self::set_from_folder_names`] would change for these games, read
+    /// only, so the record can hold it before the library is written.
+    pub fn plan_from_folder_names(&self, names: &[(i64, String)]) -> Result<Vec<FolderNameChange>> {
+        let mut planned = Vec::new();
+        for (archive_id, platform) in names {
+            let previous = self.current_platform_assignment(*archive_id)?;
+            if folder_name_may_set(&previous, platform) {
+                planned.push((*archive_id, platform.clone(), previous));
+            }
+        }
+        Ok(planned)
+    }
+
     /// Gives each game the system its folder name names, when it has none or
     /// only a guess from its path. Reads no game file. Returns what each game
     /// had before, so [`Self::restore_before_folder_names`] can put it back.
@@ -234,10 +251,7 @@ impl Database {
             let mut done = Vec::new();
             for (archive_id, platform) in names {
                 let previous = db.current_platform_assignment(*archive_id)?;
-                let open = match &previous {
-                    None => true,
-                    Some((_, source)) => source == crate::unsystemed_folders::GUESS_SOURCE,
-                };
+                let open = folder_name_may_set(&previous, platform);
                 if !open {
                     continue;
                 }
@@ -269,7 +283,10 @@ impl Database {
     pub fn restore_before_folder_names(&mut self, items: &[FolderNameChange]) -> Result<usize> {
         self.write_batch(|db| {
             let mut restored = 0;
-            for (archive_id, platform, previous) in items {
+            // Last to first: a game changed twice (none → Apple II, then
+            // Apple II → Apple IIGS) ends at the very first state, and a game
+            // planned twice after a crash goes back once.
+            for (archive_id, platform, previous) in items.iter().rev() {
                 let current = db.current_platform_assignment(*archive_id)?;
                 if current.as_ref() != Some(&(platform.clone(), "folder_alias".to_string())) {
                     continue;
@@ -448,6 +465,27 @@ fn path_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<PathBu
     }
 }
 
+/// Endings that hold games of any system (containers and plain disc or disk
+/// images): they say nothing about which system a file belongs to.
+const ANY_SYSTEM_ENDINGS: &[&str] = &[
+    "zip", "7z", "rar", "iso", "bin", "cue", "img", "chd", "rom", "dsk", "po", "do", "2mg", "woz",
+    "nib",
+];
+
+/// Whether a system other than `platform` claims `extension` (strongly, or
+/// weakly when the ending is not one every system uses): a `.nes` or a `.d64`
+/// clearly belongs to another system. The Apple IIGS shares its disk endings
+/// with the Apple II, so those do not count against it.
+fn another_system_owns_the_ending(platform: &str, extension: &str) -> bool {
+    crate::platform::PLATFORMS.iter().any(|other| {
+        other.id != platform
+            && !(platform == "Apple IIGS" && other.id == "Apple II")
+            && (other.strong_extensions.contains(&extension)
+                || (!ANY_SYSTEM_ENDINGS.contains(&extension)
+                    && other.weak_extensions.contains(&extension)))
+    })
+}
+
 /// Whether a file stored as it is uses a format the system's registry entry
 /// lists; games inside archives and systems the registry does not know are
 /// never second-guessed. The same rule as a source folder's default.
@@ -459,7 +497,27 @@ pub(crate) fn format_fits(direct: bool, path: &Path, platform: &str) -> bool {
         return false;
     };
     match crate::platform::platform_by_id(platform) {
+        // A system known only by its folder (no file ending of its own) takes
+        // whatever the folder holds: the folder is the only evidence there is.
+        // Files that clearly belong to another system (a `.nes`, a `.d64`)
+        // still do not: they stay out of this folder's system.
+        Some(known) if known.strong_extensions.is_empty() && known.weak_extensions.is_empty() => {
+            !another_system_owns_the_ending(platform, &extension.to_ascii_lowercase())
+        }
         Some(known) => known.accepts_extension(&extension.to_ascii_lowercase()),
         None => true,
+    }
+}
+
+/// No system, a path guess, or an earlier folder-name system the name now
+/// corrects (the alias list moved a system, as Apple IIGS left Apple II).
+/// Anything stronger stays.
+fn folder_name_may_set(previous: &Option<(String, String)>, platform: &str) -> bool {
+    match previous {
+        None => true,
+        Some((current, source)) => {
+            source == crate::unsystemed_folders::GUESS_SOURCE
+                || (source == "folder_alias" && current != platform)
+        }
     }
 }

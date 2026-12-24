@@ -78,6 +78,8 @@ enum Question {
     Identity,
     /// [`archivefs_core::archive_mount_stage::mounted_member_fits`].
     Mounted,
+    /// [`archivefs_core::archive_mount_stage::mount_refusal`].
+    MountRefusal,
     /// [`archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits`].
     Cartridge,
     /// [`known_unplayable::inspect`]; the platform is not part of it.
@@ -100,7 +102,12 @@ impl Question {
     fn refreshes(self) -> bool {
         matches!(
             self,
-            Self::Mounted | Self::Cartridge | Self::Cue | Self::Facts | Self::Confirmed
+            Self::Mounted
+                | Self::MountRefusal
+                | Self::Cartridge
+                | Self::Cue
+                | Self::Facts
+                | Self::Confirmed
         )
     }
 }
@@ -111,6 +118,7 @@ enum Answer {
     // Boxed: these two are far larger than the other answers.
     Identity(Option<Box<ResolvedIdentity>>),
     Fits(Option<bool>),
+    MountRefusal(Option<stage::MountRefusal>),
     Unplayable(Option<KnownUnplayable>),
     Content(Option<Box<LaunchContentRef>>),
     Whdload(Option<Box<ArchiveSlaveCandidate>>),
@@ -236,6 +244,25 @@ pub(crate) fn mounted(path: &Path, platform: &str) -> Checked<Option<bool>> {
     fits(path, platform, Question::Mounted)
 }
 
+/// Why Play could not mount this archive for `platform`.
+pub(crate) fn mount_refusal(path: &Path, platform: &str) -> Checked<Option<stage::MountRefusal>> {
+    if !stage::is_archive_mount_request(path, platform)
+        && !stage::is_unserved_disc_zip(path, platform)
+    {
+        return Checked::Known(None);
+    }
+    about(
+        path,
+        platform,
+        Question::MountRefusal,
+        None,
+        |answer| match answer {
+            Answer::MountRefusal(refusal) => Some(refusal),
+            _ => None,
+        },
+    )
+}
+
 /// Whether the folder confirmed for `platform` above `path` still counts: its
 /// rule names that system and the folder is on the storage it was confirmed
 /// on. Read again every few seconds, since another drive can be mounted at the
@@ -348,6 +375,7 @@ fn fits(path: &Path, platform: &str, question: Question) -> Checked<Option<bool>
 
 /// The person asked for `path` to be checked again.
 pub(crate) fn retry(path: &Path) {
+    stage::look_for_ratarmount_again();
     ANSWERS.with_borrow_mut(|answers| answers.retry(path));
 }
 
@@ -458,6 +486,7 @@ fn read(path: &Path, platform: &str, question: Question) -> Answer {
             Answer::Identity(platform_media_identity(path, platform).map(Box::new))
         }
         Question::Mounted => Answer::Fits(stage::mounted_member_fits(path, platform)),
+        Question::MountRefusal => Answer::MountRefusal(stage::mount_refusal(path, platform)),
         Question::Cartridge => Answer::Fits(zip_cartridge_stage::zip_cartridge_member_fits(
             path, platform,
         )),
@@ -522,6 +551,14 @@ impl Answers {
         self.known
             .retain(|key, (answer, _)| key.0.0 != path || *answer != Answer::Unread);
         let now = Instant::now();
+        // What can change by itself is read again now, not in a few seconds.
+        if let Some(due) = now.checked_sub(REFRESH) {
+            for (key, (_, read_at)) in &mut self.known {
+                if key.0.0 == path && key.2.refreshes() {
+                    *read_at = (*read_at).min(due);
+                }
+            }
+        }
         for (stamp, waiting) in &mut self.waiting {
             if stamp.0 == path {
                 (waiting.since, waiting.last_asked) = (now, now);

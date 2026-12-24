@@ -5519,6 +5519,7 @@ fn a_bulk_rename_with_a_save_drive_away_renames_nothing() {
             folder: PathBuf::from("/mnt/made-up/saves"),
             setting: "savefile_directory in /made-up/retroarch.cfg".into(),
             no_answer: false,
+            kind: super::game_rename::FolderKind::Saves,
         }],
         ..Default::default()
     };
@@ -5531,6 +5532,52 @@ fn a_bulk_rename_with_a_save_drive_away_renames_nothing() {
     );
     assert!(lib.game.exists());
     assert!(!lib.root.join("nes").join("Zelda (USA).nes").exists());
+}
+
+/// Follow-ups (ORACLE 2026-12-24): RetroArch's own settings folder is not
+/// called "your save folder"; a move's refusal says "Nothing was moved",
+/// also when a listed save folder is gone by the move.
+#[cfg(unix)]
+#[test]
+fn a_refused_folder_is_called_what_it_is_and_a_move_says_moved() {
+    use super::game_rename::{
+        AwayFor, FolderKind, UnavailableSaveFolder, find_retroarch_saves_for_move,
+        save_drive_away_refusal,
+    };
+    let settings = [UnavailableSaveFolder {
+        folder: PathBuf::from("/home/user/.config/retroarch"),
+        setting: "RetroArch's settings folder".into(),
+        no_answer: true,
+        kind: FolderKind::Settings,
+    }];
+    let why = save_drive_away_refusal(&settings, AwayFor::Rename);
+    assert!(
+        why.contains(
+            "could not look into RetroArch's settings folder /home/user/.config/retroarch"
+        ),
+        "{why}"
+    );
+    assert!(!why.contains("save folder"), "{why}");
+    let zelda = Path::new("/games/Zelda.nes");
+    let away = RetroArchSaveLocations {
+        unavailable: settings.to_vec(),
+        ..Default::default()
+    };
+    let moved = find_retroarch_saves_for_move(zelda, &away).unwrap_err();
+    assert!(moved.contains("Nothing was moved"), "{moved}");
+    let renamed = super::game_rename::find_retroarch_saves(zelda, &away).unwrap_err();
+    assert!(renamed.contains("Nothing was renamed"), "{renamed}");
+    // A listed save folder gone by the move.
+    let dir = tempfile::tempdir().unwrap();
+    let gone = RetroArchSaveLocations {
+        directories: vec![dir.path().join("gone")],
+        ..Default::default()
+    };
+    let moved = find_retroarch_saves_for_move(zelda, &gone).unwrap_err();
+    assert!(
+        moved.contains("is not available") && moved.contains("Nothing was moved"),
+        "{moved}"
+    );
 }
 
 /// ORACLE (2026-12-24): a folder simply never made on this computer's own
@@ -5635,6 +5682,14 @@ fn a_save_folder_not_there_and_one_that_cannot_be_read_are_told_apart() {
                 && refused.contains("Try again in a moment."),
             "{refused}"
         );
+        // Follow-up (a): a folder EmuWiz may never read is not "try again"
+        // for ever: the setting is named, with what to check.
+        assert!(
+            refused.contains(
+                "If this keeps happening, check that EmuWiz may read it, or change the folder in RetroArch (savefile_directory in "
+            ),
+            "{refused}"
+        );
         assert!(!refused.contains("drive connected"), "{refused}");
     }
 
@@ -5643,6 +5698,7 @@ fn a_save_folder_not_there_and_one_that_cannot_be_read_are_told_apart() {
         folder: PathBuf::from(path),
         setting: "savefile_directory in retroarch.cfg".into(),
         no_answer,
+        kind: super::game_rename::FolderKind::Saves,
     };
     let quiet = [folder("/home/user/saves", true)];
     let moved = save_drive_away_refusal(&quiet, AwayFor::Move);
@@ -5816,7 +5872,16 @@ fn retroarchs_other_folders_on_a_drive_that_is_away_refuse_and_all_are_named() {
     }
     let why = super::game_rename::find_retroarch_saves(Path::new("/games/Zelda.nes"), &found)
         .unwrap_err();
-    assert!(why.starts_with("Your save folders "), "{why}");
+    // Each folder is called what it is to RetroArch (follow-up (b)).
+    let lower = why.to_lowercase();
+    for named in [
+        "retroarch's folder of per-core and per-game settings /mnt/emuwiz-made-up-a/config",
+        "retroarch's cores folder /mnt/emuwiz-made-up-b/cores",
+        "your save folder /mnt/emuwiz-made-up-c/saves",
+    ] {
+        assert!(lower.contains(named), "{named}: {why}");
+    }
+    assert!(!why.contains("save folders"), "{why}");
     assert!(
         why.contains("are not available (are their drives connected?)"),
         "{why}"
@@ -5842,6 +5907,7 @@ fn undo_waits_for_a_save_drive_that_is_away_and_goes_through_after() {
                 folder: PathBuf::from("/mnt/made-up/saves"),
                 setting: "savefile_directory in /made-up/retroarch.cfg".into(),
                 no_answer: false,
+                kind: super::game_rename::FolderKind::Saves,
             }],
             ..Default::default()
         }
@@ -5906,6 +5972,7 @@ fn an_interrupted_undo_says_nothing_more_was_undone() {
         folder: PathBuf::from("/media/user/saves"),
         setting: "savefile_directory in retroarch.cfg".into(),
         no_answer: false,
+        kind: super::game_rename::FolderKind::Saves,
     }];
     assert!(save_drive_away_on_undo(&away, true).contains("Nothing more was undone"));
     let before = save_drive_away_on_undo(&away, false);

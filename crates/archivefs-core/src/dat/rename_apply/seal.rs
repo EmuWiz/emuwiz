@@ -944,6 +944,10 @@ pub fn history_evidence(sealed_dir: &Path, legacy_dirs: &[PathBuf]) -> Vec<Journ
                 Err(detail)
             });
             let (transaction, status) = match parsed {
+                // A drive that did not answer is not a damaged journal.
+                Err(detail) if super::journal::drive_did_not_answer(&detail) => {
+                    (None, EvidenceStatus::Unavailable(detail))
+                }
                 Err(detail) => (None, EvidenceStatus::Corrupt(detail)),
                 Ok(None) => continue,
                 Ok(Some(transaction)) if legacy => (Some(transaction), EvidenceStatus::Legacy),
@@ -951,13 +955,19 @@ pub fn history_evidence(sealed_dir: &Path, legacy_dirs: &[PathBuf]) -> Vec<Journ
                     // Sealed-folder records also pass the journal reader's own
                     // containment checks before they can be trusted.
                     if let Err(error) = super::journal::read_journal(&file) {
+                        let detail = error.to_string();
+                        let status = if super::journal::drive_did_not_answer(&detail) {
+                            EvidenceStatus::Unavailable(detail)
+                        } else {
+                            EvidenceStatus::Corrupt(detail)
+                        };
                         found.push(JournalEvidence {
                             journal_dir: dir.clone(),
                             file,
                             file_id,
                             legacy_namespace: false,
                             transaction: Some(transaction),
-                            status: EvidenceStatus::Corrupt(error.to_string()),
+                            status,
                         });
                         continue;
                     }

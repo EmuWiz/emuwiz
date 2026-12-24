@@ -872,7 +872,7 @@ impl super::App {
                             {
                                 (headline, sentence, button)
                             }
-                            _ => (card_headline(&check.why), check.sentence(), button),
+                            _ => (card_headline(&check.why), card_sentence(&check), button),
                         }
                     }
                 };
@@ -902,7 +902,7 @@ impl super::App {
                     _ if said => {}
                     // A reason with nothing to press (old location, no match).
                     Some(check) => {
-                        ui.add(eframe::egui::Label::new(check.sentence()).wrap());
+                        ui.add(eframe::egui::Label::new(card_sentence(check)).wrap());
                     }
                     // The reason is not known yet. If a running game is why,
                     // say so here, where the player is looking.
@@ -1008,6 +1008,21 @@ fn card_headline(why: &archivefs_core::dat::game_check::CheckWhy) -> &'static st
         CheckWhy::Waiting(WaitingFor::Catalogue) => "No catalogue yet",
         CheckWhy::Waiting(WaitingFor::FileAccess) => "File not reachable",
         CheckWhy::Waiting(WaitingFor::NetworkStorage) => "Waiting to be read",
+    }
+}
+
+/// The sentence under the card's heading. The heading already says "Not
+/// checked yet" or "No catalogue yet", so the sentence adds what the heading
+/// does not and says what to do, instead of repeating it.
+fn card_sentence(check: &archivefs_core::dat::game_check::GameCheck) -> String {
+    use archivefs_core::dat::collection_counts::WaitingFor;
+    use archivefs_core::dat::game_check::CheckWhy;
+    match &check.why {
+        CheckWhy::Ready => "A catalogue is ready, so it can be checked now.".into(),
+        CheckWhy::Waiting(WaitingFor::Catalogue) => {
+            "None of your catalogues covers this system yet.".into()
+        }
+        _ => check.sentence(),
     }
 }
 
@@ -1142,7 +1157,7 @@ fn why_unchecked_button(
         // not have to find the game again on a general page.
         CheckFix::SetSystem => ("Choose the system", Route::ReviewIdentity(game.archive.id)),
         CheckFix::SeeEvidence => ("See why", Route::ReviewIdentity(game.archive.id)),
-        CheckFix::AddCatalogue => ("Add a catalogue", Route::Section(Section::Dat)),
+        CheckFix::AddCatalogue => ("Get a catalogue", Route::Section(Section::Dat)),
         CheckFix::ReconnectStorage => ("Open game folders", Route::LibraryFolders),
     })
 }

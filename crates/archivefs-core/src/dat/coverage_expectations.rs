@@ -149,6 +149,7 @@ pub(crate) const TOSEC_PRIMARY_PLATFORMS: &[&str] = &[
     "Acorn Electron",
     "Amstrad CPC",
     "Apple II",
+    "Apple IIGS",
     "AtariST",
     "BBC Micro",
     "Commodore 128",
@@ -479,11 +480,12 @@ mod tests {
         );
     }
 
-    const REVIEWED_TOSEC_PLATFORMS: [&str; 10] = [
+    const REVIEWED_TOSEC_PLATFORMS: [&str; 11] = [
         "Amiga",
         "Acorn Electron",
         "Amstrad CPC",
         "Apple II",
+        "Apple IIGS",
         "AtariST",
         "BBC Micro",
         "Commodore 128",
