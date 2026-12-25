@@ -873,10 +873,11 @@ mod tests {
     fn a_long_name_without_spaces_stays_inside_the_card() {
         in_card_width(|ui| {
             let name = "1_The_Extremely_Long_Unbroken_File_Name_Of_A_Game_Nobody_Retitled_(1991)(Some_Publisher)(Europe)_disk_1_of_3";
+            let (available, max_rect) = (ui.available_width(), ui.max_rect());
             let shown = capped_label(ui, name, kit::BODY, blue::PRIMARY_TEXT, 3);
             assert!(
                 shown.rect.width() <= CARD_WIDTH - 20.0 + 1.0,
-                "{:?}",
+                "label {:?}; the ui offered width {available} inside {max_rect:?}",
                 shown.rect
             );
             // Three rows at most, whatever the length.
