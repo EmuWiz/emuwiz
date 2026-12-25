@@ -7887,6 +7887,155 @@ mod lifecycle_setup_journey_tests {
     /// mGBA chosen as a Flatpak that is there: its card says Play uses
     /// RetroArch for these games; not before anything is chosen, not for a
     /// gone choice, and not for PCSX2.
+    const OPEN_CONTROL: &str = "Copies found and settings";
+
+    fn find_text(shape: &egui::Shape, wanted: &str, found: &mut Option<egui::Pos2>) {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == wanted => {
+                found.get_or_insert(text.pos + egui::vec2(12.0, 6.0));
+            }
+            egui::Shape::Vec(nested) => nested.iter().for_each(|s| find_text(s, wanted, found)),
+            _ => {}
+        }
+    }
+
+    /// Draws the page the way a person meets it: every card as it starts
+    /// (no test switch), then, when `press` is set, a real click on the
+    /// first card's "Copies found and settings" control. Returns the text
+    /// of the first frame and of the last.
+    fn frames_as_a_person(
+        projections: &[EmulatorLifecycleProjection],
+        choices: &BTreeMap<String, Choice>,
+        play: &BTreeMap<String, super::super::environment::PlayState>,
+        press: bool,
+    ) -> (String, String) {
+        super::TEST_OPEN_ALL_CARDS.with(|open| open.set(false));
+        let context = egui::Context::default();
+        let mut app = crate::tests::app_for_operation_tests();
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 4000.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            context.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    lifecycle_setup_installations(
+                        ui,
+                        projections,
+                        choices,
+                        choices,
+                        &BTreeMap::new(),
+                        play,
+                        &mut app,
+                    );
+                });
+            })
+        };
+        let first = frame(Vec::new());
+        let before = crate::transaction_outcome::test_support::rendered_text(&first);
+        if !press {
+            return (before.clone(), before);
+        }
+        let mut at = None;
+        for clipped in &first.shapes {
+            find_text(&clipped.shape, OPEN_CONTROL, &mut at);
+        }
+        let at = at.expect("the shut card shows its open control");
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(at)]);
+        frame(vec![button(true)]);
+        frame(vec![button(false)]);
+        let last = frame(Vec::new());
+        (
+            before,
+            crate::transaction_outcome::test_support::rendered_text(&last),
+        )
+    }
+
+    /// A shut card says what Play will do and shows the control that opens
+    /// it; pressing that control opens the card (the person's own step,
+    /// without the test switch).
+    #[test]
+    fn a_shut_card_shows_what_play_does_and_opens_when_its_control_is_pressed() {
+        let (emulator_id, app_id) = ASSESSED[0];
+        let projections = [native_and_flatpak(emulator_id, app_id)];
+        // One copy chosen and found: nothing needs the person, so it starts shut.
+        let chosen = choices(
+            emulator_id,
+            Choice::Path {
+                path: native_path(emulator_id),
+            },
+        );
+        let play = BTreeMap::from([(
+            emulator_id.to_ascii_lowercase(),
+            super::super::environment::PlayState {
+                kind: super::super::environment::PlayStateKind::Ready,
+                sentence: String::new(),
+                starts: Some("the installed copy".into()),
+            },
+        )]);
+        let (shut, opened) = frames_as_a_person(&projections, &chosen, &play, true);
+        assert!(shut.contains("Starts: the installed copy"), "{shut}");
+        assert!(shut.contains(OPEN_CONTROL), "{shut}");
+        assert!(!shut.contains(USE_BUTTON), "starts shut:\n{shut}");
+        assert!(opened.contains(USE_BUTTON), "pressing opens it:\n{opened}");
+    }
+
+    /// A card that needs the person never hides that behind a shut face: a
+    /// chosen copy that has gone starts open, and one Play cannot start says
+    /// so in words on its shut face.
+    #[test]
+    fn a_card_that_needs_the_person_is_never_shut_on_a_silent_face() {
+        let (emulator_id, app_id) = ASSESSED[0];
+        let mut gone = native_and_flatpak(emulator_id, app_id);
+        gone.stale_selected = true;
+        let stale = choices(
+            emulator_id,
+            Choice::Path {
+                path: PathBuf::from("/nonexistent/emuwiz-journey-fixture/removed"),
+            },
+        );
+        let (face, _) = frames_as_a_person(&[gone], &stale, &BTreeMap::new(), false);
+        assert!(face.contains(GONE_NOTICE), "starts open:\n{face}");
+
+        let several = native_and_flatpak(emulator_id, app_id);
+        let (face, _) = frames_as_a_person(&[several], &BTreeMap::new(), &BTreeMap::new(), false);
+        assert!(
+            face.contains(USE_BUTTON),
+            "several copies and none chosen start open:\n{face}"
+        );
+
+        let chosen = choices(
+            emulator_id,
+            Choice::Path {
+                path: native_path(emulator_id),
+            },
+        );
+        let play = BTreeMap::from([(
+            emulator_id.to_ascii_lowercase(),
+            super::super::environment::PlayState {
+                kind: super::super::environment::PlayStateKind::NeedsAttention,
+                sentence: "Play cannot start this copy: its program file is missing.".into(),
+                starts: None,
+            },
+        )]);
+        let projections = [native_and_flatpak(emulator_id, app_id)];
+        let (face, _) = frames_as_a_person(&projections, &chosen, &play, false);
+        assert!(
+            face.contains("Play cannot start this copy: its program file is missing."),
+            "a problem is stated in words on the shut face:\n{face}"
+        );
+    }
+
     #[test]
     fn a_chosen_mgba_card_says_play_uses_retroarch() {
         const SAID: &str =
