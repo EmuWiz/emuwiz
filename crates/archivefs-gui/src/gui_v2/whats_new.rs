@@ -112,10 +112,10 @@ pub(super) fn entries() -> Vec<Entry> {
             card: Card {
                 title: "One page for your game lists, and each game says if it is checked",
                 icon: NavIcon::Book,
-                line: "DAT Catalogues shows one set of numbers and says what each list does; only Check for updates installs anything. A game's page says if it is checked and what step is missing.",
+                line: "DAT Catalogues shows one set of numbers and says what each list does. A game's page says if it is checked and what step is missing.",
                 button: "Open DAT Catalogues",
                 route: Route::Section(Section::Dat),
-                limit: "Get a catalogue always opens this page; EmuWiz does not yet know which list fits which system.",
+                limit: "Catalogues are also fetched without a press: updates for those set to Every week by itself, and the Sharp X68000 list when it fits your games, unless you switch that off.",
             },
             find: "DAT Catalogues, then Check for updates.",
             picture: None,
@@ -160,7 +160,7 @@ pub(super) fn smaller_improvements() -> &'static [&'static str] {
 /// Limits, plainly.
 pub(super) fn what_to_know() -> &'static [&'static str] {
     &[
-        "EmuWiz renames or moves files only when you confirm it, and Undo puts them back.",
+        "EmuWiz renames or moves files only when you confirm it, or when you have ticked Organise newly confirmed games automatically. Undo puts them back.",
         "7z and RAR files are never renamed by any tool.",
     ]
 }
@@ -253,7 +253,7 @@ pub(super) fn earlier_cards() -> Vec<Card> {
             icon: NavIcon::Palette,
             line: "Choose how an Amiga game looks, such as sharp pixels or a CRT screen.",
             button: "Open Graphics",
-            route: Route::Tool(ToolPage::ProfileSettings),
+            route: Route::Tool(ToolPage::Graphics),
             limit: "",
         },
         Card {
@@ -513,5 +513,19 @@ mod tests {
         titles.sort_unstable();
         titles.dedup();
         assert_eq!(titles.len(), cards.len(), "no two cards share a title");
+    }
+
+    /// "Open Graphics" once opened the page that explains pasted emulator
+    /// settings. The button's words and the page it opens are the same thing.
+    #[test]
+    fn the_amiga_picture_styles_card_opens_the_graphics_page() {
+        let cards = earlier_cards();
+        let card = cards
+            .iter()
+            .find(|card| card.title == "Amiga picture styles")
+            .expect("the Amiga picture styles card");
+        assert_eq!(card.button, "Open Graphics");
+        assert_eq!(card.route, Route::Tool(ToolPage::Graphics));
+        assert_eq!(ToolPage::Graphics.title(), "Graphics");
     }
 }
