@@ -2178,7 +2178,17 @@ fn emulator_for(candidate: &LaunchCandidate) -> Option<EmulatorSummary> {
             profile_id,
             ..
         } => Some(EmulatorSummary {
-            name: human_emulator_name(adapter_id),
+            // An emulator the player registered is named as they named it,
+            // never by its internal adapter id ("custom").
+            name: if *adapter_id == archivefs_core::launch::CUSTOM_STANDALONE_ADAPTER {
+                format!(
+                    "{} (an emulator you added)",
+                    archivefs_core::custom_emulator::display_name(profile_id)
+                        .unwrap_or_else(|| "An emulator you added".to_owned())
+                )
+            } else {
+                human_emulator_name(adapter_id)
+            },
             profile: profile_id.clone(),
         }),
         LaunchTarget::RetroArchCore { core_stem, .. } => Some(EmulatorSummary {
@@ -4814,6 +4824,66 @@ pub(crate) mod tests {
     /// ready, so "Default for PSX" was unreachable. Another choosable
     /// emulator now adds "Choose emulator" beside Play; a blocked or
     /// unavailable one never does.
+    fn custom_candidate(id: &str, preference: CandidatePreference) -> LaunchCandidate {
+        let mut custom = candidate(
+            LaunchReadiness::Ready,
+            FirmwareReadiness::NotRequired,
+            vec![],
+            vec![],
+            preference,
+            Some("/game.fds"),
+        );
+        custom.target = LaunchTarget::Standalone {
+            adapter_id: archivefs_core::launch::CUSTOM_STANDALONE_ADAPTER,
+            profile_id: format!("custom:{id}"),
+            profile_path: None,
+        };
+        custom
+    }
+
+    #[test]
+    fn two_ready_registered_emulators_ask_which_one_and_never_say_setup_is_incomplete() {
+        let blocked_other = candidate(
+            LaunchReadiness::Blocked,
+            FirmwareReadiness::NotRequired,
+            vec![LaunchBlocker {
+                kind: LaunchBlockerKind::ProfileIneligible,
+                detail: "Mesen is not set up for this game.".into(),
+            }],
+            vec![],
+            CandidatePreference::Undetermined,
+            Some("/game.fds"),
+        );
+        for extra in [vec![], vec![blocked_other]] {
+            let mut candidates = vec![
+                custom_candidate("a", CandidatePreference::Undetermined),
+                custom_candidate("b", CandidatePreference::Undetermined),
+            ];
+            candidates.extend(extra);
+            let summary = project(&plan(candidates), ReadinessFreshness::Current);
+            assert_eq!(summary.headline, "Choose how to play this game");
+            assert_eq!(
+                summary.primary_action,
+                Some(ReadinessAction::ChooseEmulator)
+            );
+            assert!(!summary.explanation.contains("setup is incomplete"));
+        }
+    }
+
+    #[test]
+    fn a_registered_emulator_is_named_as_its_owner_named_it_never_by_its_adapter_id() {
+        let summary = project(
+            &plan(vec![custom_candidate(
+                "a",
+                CandidatePreference::SoleEligible,
+            )]),
+            ReadinessFreshness::Current,
+        );
+        let name = summary.emulator.expect("an emulator").name;
+        assert!(name.ends_with("(an emulator you added)"), "{name}");
+        assert_ne!(name, "custom");
+    }
+
     #[test]
     fn a_ready_sole_pick_offers_choose_emulator_only_when_another_is_choosable() {
         let sole = candidate(
@@ -5703,7 +5773,14 @@ pub(crate) mod tests {
             ReadinessFreshness::Current,
         );
         let text = summary.warnings.join("\n");
-        assert!(text.contains("blocked by the shared resolver"), "{text}");
+        assert!(
+            text.contains("Your forced DuckStation choice is unavailable."),
+            "{text}"
+        );
+        assert!(
+            !text.contains("shared resolver") && !text.contains(" mode)"),
+            "{text}"
+        );
         assert!(
             text.contains("will not use any other installation"),
             "{text}"

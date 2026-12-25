@@ -230,10 +230,7 @@ pub(crate) fn launch_authority(view: &DuckStationResolutionView) -> DuckStationL
             notes: presentation.warnings,
         },
         _ => {
-            let mut reason = format!(
-                "{} ({} mode).",
-                presentation.headline, presentation.mode_label
-            );
+            let mut reason = format!("{}.", presentation.headline.trim_end_matches('.'));
             for line in presentation.why.iter().chain(presentation.warnings.iter()) {
                 reason.push(' ');
                 reason.push_str(line);
@@ -286,7 +283,7 @@ pub(crate) fn select_for_launch_from_view(
             if discovery.profiles.is_empty() {
                 authority = DuckStationLaunchAuthority::Refused {
                     reason: format!(
-                        "The shared resolver selected {} with settings in {}, but Launch cannot start exactly that pair, so nothing was substituted.",
+                        "EmuWiz found {} with settings in {}, but cannot start exactly that pair, so nothing else was used.",
                         executable.display(),
                         profile_root.display()
                     ),
@@ -309,7 +306,7 @@ impl DuckStationLaunchAuthority {
     pub(crate) fn launch_notices(&self) -> Vec<String> {
         match self {
             Self::Refused { reason } => vec![format!(
-                "DuckStation is blocked by the shared resolver: {reason} Launch will not use any other installation."
+                "{reason} EmuWiz will not use any other installation."
             )],
             Self::Authorised { notes, .. } => notes
                 .iter()
