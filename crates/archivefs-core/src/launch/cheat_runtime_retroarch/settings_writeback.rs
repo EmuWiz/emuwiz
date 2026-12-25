@@ -1100,6 +1100,116 @@ pub(crate) fn with_live_accounts(backup: &[u8], live: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What one pass over the old settings backups did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BackupClean {
+    /// Backups that held a sign-in and now do not.
+    pub cleaned: usize,
+    /// Backups left as they were because something was unclear (names only).
+    pub left: Vec<String>,
+}
+
+/// Old backups of dev.10.6 kept the player's sign-in. Once, and again harmlessly:
+/// every `retroarch-<secs>-<n>.cfg` EmuWiz made in `dir` (regular files only,
+/// never a link) that holds account lines is rewritten through
+/// [`without_accounts`]: the cleaned copy is written beside it, read back,
+/// checked to differ only in the account lines, and only then renamed over the
+/// original, keeping its date and mode 0600. Anything unclear is left as it is
+/// and named. A leftover temp file of an earlier cut-off run is removed.
+pub fn clean_old_backups(dir: &Path) -> BackupClean {
+    let mut report = BackupClean::default();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return report;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if let Some(stale) = name
+            .strip_prefix('.')
+            .and_then(|n| n.strip_suffix(".cleaning"))
+        {
+            if our_backup_name(stale) {
+                let _ = fs::remove_file(entry.path());
+            }
+            continue;
+        }
+        if !our_backup_name(&name) {
+            continue;
+        }
+        match clean_one(&entry.path(), &name) {
+            Ok(true) => report.cleaned += 1,
+            Ok(false) => {}
+            Err(()) => report.left.push(name),
+        }
+    }
+    report.left.sort();
+    report
+}
+
+fn our_backup_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("retroarch-")
+        .and_then(|n| n.strip_suffix(".cfg"))
+    else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let digits =
+        |s: Option<&str>| s.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+    digits(parts.next()) && digits(parts.next()) && parts.next().is_none()
+}
+
+/// `Ok(true)`: cleaned; `Ok(false)`: nothing to clean; `Err`: left, unclear.
+fn clean_one(path: &Path, name: &str) -> Result<bool, ()> {
+    let meta = fs::symlink_metadata(path).map_err(|_| ())?;
+    if !meta.file_type().is_file() || meta.len() > 8 * 1024 * 1024 {
+        return Err(());
+    }
+    let original = fs::read(path).map_err(|_| ())?;
+    let cleaned = without_accounts(&original);
+    if cleaned == original {
+        return Ok(false);
+    }
+    // Everything but the account lines must be unchanged.
+    let not_account = |bytes: &[u8]| -> Vec<Vec<u8>> {
+        bytes
+            .split_inclusive(|b| *b == b'\n')
+            .filter(|line| {
+                let text = String::from_utf8_lossy(line);
+                !key_of(&text).is_some_and(account_like)
+                    && !text.contains(": left out of this backup by EmuWiz")
+            })
+            .map(<[u8]>::to_vec)
+            .collect()
+    };
+    if not_account(&original) != not_account(&cleaned) {
+        return Err(());
+    }
+    let temp = path.with_file_name(format!(".{name}.cleaning"));
+    let _ = fs::remove_file(&temp);
+    let written = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temp)?;
+        f.write_all(&cleaned)?;
+        f.sync_all()?;
+        if let Ok(modified) = meta.modified() {
+            f.set_modified(modified)?;
+        }
+        Ok(())
+    })();
+    let verified = written.is_ok() && fs::read(&temp).is_ok_and(|back| back == cleaned);
+    if !verified || fs::rename(&temp, path).is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err(());
+    }
+    Ok(true)
+}
+
 fn keep_backup(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     let bytes = &without_accounts(bytes);
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
