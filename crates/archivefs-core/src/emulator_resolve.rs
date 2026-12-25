@@ -245,6 +245,7 @@ fn version_in_text(text: &str) -> Option<String> {
 /// missing, or the image declares no version.
 #[must_use]
 pub fn appimage_declared_version(path: &Path) -> Option<String> {
+    UNSETTLED.with(|flag| flag.set(false));
     let offset = appimage_squashfs_offset(path)?;
     let scratch = tempfile::Builder::new()
         .prefix("emuwiz-appimage-meta-")
@@ -253,6 +254,7 @@ pub fn appimage_declared_version(path: &Path) -> Option<String> {
     let root = scratch.path().join("squashfs-root");
     for pattern in ["*.desktop", "usr/share/metainfo/*", "usr/share/appdata/*"] {
         if !appimage_extract(path, offset, pattern, scratch.path()) {
+            mark_unsettled();
             continue;
         }
         let mut dirs = vec![root.clone()];
@@ -278,7 +280,80 @@ pub fn appimage_declared_version(path: &Path) -> Option<String> {
             }
         }
     }
-    None
+    duckstation_binary_version(path, offset, scratch.path(), &root)
+}
+
+/// The tokens a program file holds as text: runs of printable characters.
+fn printable_tokens(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split(|byte| !byte.is_ascii_graphic())
+        .filter(|token| !token.is_empty() && token.len() <= 40)
+}
+
+/// DuckStation's own version string, as the program file holds it twice: the
+/// release number alone (`0.1-13173`) and with the commit it was built from
+/// (`0.1-13173-gada626051`). Both must be there and agree; anything else is
+/// not a version EmuWiz reads (never a guess from a lone number).
+fn duckstation_version_in_bytes(bytes: &[u8]) -> Option<String> {
+    let tokens: std::collections::HashSet<&[u8]> = printable_tokens(bytes).collect();
+    tokens.iter().find_map(|token| {
+        let text = std::str::from_utf8(token).ok()?;
+        let (release, commit) = text.rsplit_once("-g")?;
+        let number = release.strip_prefix("0.1-")?;
+        let release_ok =
+            (3..=7).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit());
+        let commit_ok =
+            (7..=12).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit());
+        (release_ok && commit_ok && tokens.contains(release.as_bytes()))
+            .then(|| release.to_string())
+    })
+}
+
+/// DuckStation's AppImage declares no version in its desktop entry or
+/// metadata, so its version is read from its own program file inside the
+/// image: one file, extracted into `scratch` within the same time limit, never
+/// run. `None` for any other AppImage.
+fn duckstation_binary_version(
+    path: &Path,
+    offset: u64,
+    scratch: &Path,
+    root: &Path,
+) -> Option<String> {
+    const LIMIT: u64 = 128 * 1024 * 1024;
+    if !root.join("org.duckstation.DuckStation.desktop").is_file() {
+        return None;
+    }
+    // Not being able to look (time limit, size cap, unreadable) is "not known
+    // yet", never remembered as the final answer for the file.
+    if !appimage_extract(path, offset, "usr/bin/duckstation-qt", scratch) {
+        mark_unsettled();
+        return None;
+    }
+    let program = root.join("usr/bin/duckstation-qt");
+    let Ok(meta) = fs::symlink_metadata(&program) else {
+        mark_unsettled();
+        return None;
+    };
+    // A file over the cap stays over the cap: that is a final "not known".
+    if !meta.is_file() || meta.len() > LIMIT {
+        return None;
+    }
+    let Ok(bytes) = fs::read(&program) else {
+        mark_unsettled();
+        return None;
+    };
+    duckstation_version_in_bytes(&bytes)
+}
+
+std::thread_local! {
+    /// Set while a version is being looked up when the look itself failed
+    /// (a time limit, a size cap, an unreadable file), so "no version" is not
+    /// the file's final answer.
+    static UNSETTLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn mark_unsettled() {
+    UNSETTLED.with(|flag| flag.set(true));
 }
 
 fn flatpak_for<'a>(apps: &'a [FlatpakInstallation], id: &str) -> Option<&'a FlatpakInstallation> {
@@ -682,8 +757,10 @@ fn cached_version_with(
     {
         return hit.version.clone();
     }
+    UNSETTLED.with(|flag| flag.set(false));
     let version = compute(path);
-    if let (Some((size, mtime)), Some(file)) = (stamp, cache_file) {
+    let unsettled = version.is_none() && UNSETTLED.with(std::cell::Cell::get);
+    if !unsettled && let (Some((size, mtime)), Some(file)) = (stamp, cache_file) {
         cache.entries.insert(
             key,
             CacheEntry {
@@ -716,7 +793,47 @@ fn cached_appimage_version(path: &Path) -> Option<String> {
     let file = crate::app_dirs::data_dir()
         .ok()
         .map(|d| d.join(VERSION_CACHE_FILE));
-    cached_version_with(file.as_deref(), path, &appimage_declared_version)
+    cached_version_with(file.as_deref(), path, &gated_appimage_version)
+}
+
+/// Files whose version look could not finish in this session: they are not
+/// looked at again until EmuWiz is restarted.
+static UNFINISHED_THIS_SESSION: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> =
+    std::sync::Mutex::new(None);
+
+/// The look at an AppImage's version, asked through the path gate so storage
+/// that does not answer is not waited for. A look that did not answer or could
+/// not finish is not remembered as the file's answer and is not repeated at
+/// every refresh: once per session per file.
+fn gated_appimage_version(path: &Path) -> Option<String> {
+    let session = |change: &dyn Fn(&mut std::collections::HashSet<PathBuf>) -> bool| {
+        let mut held = UNFINISHED_THIS_SESSION
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        change(held.get_or_insert_with(Default::default))
+    };
+    if session(&|set| set.contains(path)) {
+        mark_unsettled();
+        return None;
+    }
+    let owned = path.to_path_buf();
+    let answer = crate::bounded_paths::PathGate::new().ask(path, move || {
+        let version = appimage_declared_version(&owned);
+        (version, UNSETTLED.with(std::cell::Cell::get))
+    });
+    match answer {
+        Some((version, false)) => version,
+        Some((version, true)) => {
+            session(&|set| set.insert(path.to_path_buf()));
+            mark_unsettled();
+            version
+        }
+        None => {
+            session(&|set| set.insert(path.to_path_buf()));
+            mark_unsettled();
+            None
+        }
+    }
 }
 
 /// A version carried by another name in the same folder that resolves to
@@ -1224,6 +1341,31 @@ mod tests {
     }
 
     #[test]
+    fn duckstation_version_is_read_only_when_the_release_and_its_commit_string_agree() {
+        let both = b"junk\x00v1.2\x000.1-13173\x00more\x000.1-13173-gada626051\x00end";
+        assert_eq!(
+            duckstation_version_in_bytes(both).as_deref(),
+            Some("0.1-13173")
+        );
+        // A lone number, or a commit string whose release is not also there,
+        // or a different program's text, is not a version EmuWiz reads.
+        assert_eq!(duckstation_version_in_bytes(b"x\x000.1-13173\x00y"), None);
+        assert_eq!(
+            duckstation_version_in_bytes(b"x\x000.1-13173-gada626051\x00y"),
+            None
+        );
+        assert_eq!(
+            duckstation_version_in_bytes(b"0.1-99999\x000.1-13173-gada626051\x00"),
+            None
+        );
+        assert_eq!(
+            duckstation_version_in_bytes(b"0.14.0\x00v2.9.237\x00"),
+            None
+        );
+        assert_eq!(duckstation_version_in_bytes(b""), None);
+    }
+
+    #[test]
     fn a_script_named_appimage_is_never_run_to_read_its_version() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ran");
@@ -1266,6 +1408,31 @@ mod tests {
             cached_version_with(Some(&cache), &image, &compute).as_deref(),
             Some("1.2.3")
         );
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn a_look_that_could_not_finish_is_not_remembered_as_no_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("X.AppImage");
+        fs::write(&image, b"one").unwrap();
+        let cache = dir.path().join("cache.json");
+        let calls = std::cell::Cell::new(0);
+        let timed_out = |_: &Path| {
+            calls.set(calls.get() + 1);
+            mark_unsettled();
+            None
+        };
+        assert_eq!(cached_version_with(Some(&cache), &image, &timed_out), None);
+        assert_eq!(cached_version_with(Some(&cache), &image, &timed_out), None);
+        assert_eq!(calls.get(), 2, "a look that failed is tried again");
+        // A finished look that found nothing IS remembered until the file changes.
+        let nothing = |_: &Path| {
+            calls.set(calls.get() + 1);
+            None
+        };
+        assert_eq!(cached_version_with(Some(&cache), &image, &nothing), None);
+        assert_eq!(cached_version_with(Some(&cache), &image, &nothing), None);
         assert_eq!(calls.get(), 3);
     }
 
