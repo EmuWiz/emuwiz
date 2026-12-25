@@ -698,6 +698,11 @@ pub(super) fn artwork_note(
 ) -> Option<String> {
     use archivefs_core::es_de_gamelist_relink as es_de;
     use archivefs_core::es_de_media_follow as media;
+    // Read on the window thread: ES-DE's folders are asked through the
+    // storage gate first, and a silent one gives no note rather than a freeze.
+    if archivefs_core::dat::rom_organisation::playlist_follow::home_lists_not_answering(home) {
+        return None;
+    }
     let moves =
         std::collections::BTreeMap::from([(source.to_path_buf(), destination.to_path_buf())]);
     let plan = media::plan(

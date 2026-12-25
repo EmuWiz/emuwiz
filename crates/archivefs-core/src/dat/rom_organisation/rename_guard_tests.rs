@@ -1958,3 +1958,980 @@ fn an_undo_that_starts_during_a_run_holds_the_games_still_to_come() {
             .contains("the disc set Disc loose.nes")
     );
 }
+
+/// Only bulk_rename_stop_finishes_a_renamed_games_saves_with_and_without_windows
+/// uses it (one test, so no other test races on it).
+static STOP: AtomicBool = AtomicBool::new(false);
+
+fn stop_at_b(source: &Path) {
+    if source.file_name().is_some_and(|n| n == "b.sfc") {
+        STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(stop_at_b));
+}
+
+/// ORACLE (2026-12-24): Bulk Rename appends every save after ALL games. A
+/// Stop after a game with saves was renamed finishes that game's saves (also
+/// when an open window had already marked them `Applying`), starts nothing
+/// new, and Undo brings everything back.
+fn stop_after_a_renamed_game_with_a_save(windows: bool) {
+    let mut lib = Lib::new();
+    let names = ["a", "b", "c", "d"];
+    let games: Vec<PathBuf> = names
+        .iter()
+        .map(|n| lib.game("snes", &format!("{n}.sfc"), "snes"))
+        .collect();
+    let folder = lib.root.join("snes");
+    for n in ["b", "c"] {
+        std::fs::write(folder.join(format!("{n}.srm")), format!("{n} progress")).unwrap();
+    }
+    let locations = RetroArchSaveLocations::default();
+    let renames: Vec<(PathBuf, String)> = games
+        .iter()
+        .zip(names)
+        .map(|(g, n)| (g.clone(), format!("{} (USA).sfc", n.to_uppercase())))
+        .collect();
+    let pairs: Vec<(&Path, &str)> = renames
+        .iter()
+        .map(|(g, n)| (g.as_path(), n.as_str()))
+        .collect();
+    let mut plan = lib.plan(OrganisationMode::RenameInPlace, &pairs);
+    assert_eq!(guard_bulk_rename_plan(&lib.db, &mut plan, &locations), 0);
+    let approved = approved_suggested(&plan);
+    let extra = bulk_save_entries(&lib.db, &plan, &approved, &locations).unwrap();
+    assert_eq!(extra.entries.len(), 2, "b's and c's saves");
+    prepare_organisation_catalogue(&mut plan, &lib.db).unwrap();
+    let mut transaction = build_organisation_transaction(&plan, &approved, 1).unwrap();
+    let mut all = approved.clone();
+    transaction.entries.extend(extra.entries);
+    all.extend(extra.approved);
+    let journal = lib.journal();
+    let _windows = windows.then(crate::dat::rename_apply::executor::WindowGuard::enter);
+    STOP.store(false, std::sync::atomic::Ordering::SeqCst);
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(stop_at_b));
+    let applied = apply_organisation_transaction(
+        &mut transaction,
+        &all,
+        1,
+        crate::safe_read::TrustedRoots::from_paths([lib.root.clone()]),
+        &journal,
+        &STOP,
+        OrganisationMode::RenameInPlace,
+        &lib.root,
+        &lib.db,
+    );
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(None);
+    applied.expect("a Stop is not an error");
+    let why = format!("windows {windows}");
+    // a and b renamed, b with its save; c and d not started, c's save untouched.
+    assert!(folder.join("A (USA).sfc").exists(), "{why}");
+    assert!(folder.join("B (USA).sfc").exists(), "{why}");
+    assert_eq!(
+        std::fs::read(folder.join("B (USA).srm")).ok().as_deref(),
+        Some(&b"b progress"[..]),
+        "{why}: b's save renamed with it"
+    );
+    assert!(!folder.join("b.srm").exists(), "{why}");
+    assert!(
+        folder.join("c.sfc").exists() && folder.join("d.sfc").exists(),
+        "{why}"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("c.srm")).ok().as_deref(),
+        Some(&b"c progress"[..]),
+        "{why}"
+    );
+    assert!(!folder.join("C (USA).srm").exists(), "{why}");
+    let undo = rollback_organisation_transaction(
+        &mut transaction,
+        &journal,
+        &AtomicBool::new(false),
+        &lib.root,
+    )
+    .unwrap();
+    assert_eq!(
+        undo.rollback.result,
+        RollbackResult::FullyRolledBack,
+        "{why}"
+    );
+    for n in names {
+        assert!(folder.join(format!("{n}.sfc")).exists(), "{why}: {n} back");
+    }
+    assert_eq!(
+        std::fs::read(folder.join("b.srm")).ok().as_deref(),
+        Some(&b"b progress"[..]),
+        "{why}"
+    );
+    assert!(!folder.join("B (USA).srm").exists(), "{why}");
+}
+
+/// Both cases in ONE test, one after the other: they share the static
+/// STOP, which two tests running side by side would race on.
+#[test]
+fn bulk_rename_stop_finishes_a_renamed_games_saves_with_and_without_windows() {
+    stop_after_a_renamed_game_with_a_save(true);
+    stop_after_a_renamed_game_with_a_save(false);
+}
+
+fn crash_at_b_save(source: &Path) {
+    if source.file_name().is_some_and(|n| n == "b.srm") {
+        panic!("EmuWiz ended here (test)");
+    }
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(crash_at_b_save));
+}
+
+/// ORACLE (2026-12-24): EmuWiz ends after a game was renamed but before its
+/// save followed. After the restart's settling the game is played, so a NEW
+/// save exists under the new name while the old save keeps the old one.
+/// Undo must keep both saves, overwrite nothing and say so.
+#[test]
+fn a_save_made_after_a_crash_split_a_game_from_its_save_is_kept_by_undo() {
+    let mut lib = Lib::new();
+    let names = ["a", "b", "c"];
+    let games: Vec<PathBuf> = names
+        .iter()
+        .map(|n| lib.game("snes", &format!("{n}.sfc"), "snes"))
+        .collect();
+    let folder = lib.root.join("snes");
+    std::fs::write(folder.join("b.srm"), b"b before").unwrap();
+    let locations = RetroArchSaveLocations::default();
+    let renames: Vec<(PathBuf, String)> = games
+        .iter()
+        .zip(names)
+        .map(|(g, n)| (g.clone(), format!("{} (USA).sfc", n.to_uppercase())))
+        .collect();
+    let pairs: Vec<(&Path, &str)> = renames
+        .iter()
+        .map(|(g, n)| (g.as_path(), n.as_str()))
+        .collect();
+    let mut plan = lib.plan(OrganisationMode::RenameInPlace, &pairs);
+    assert_eq!(guard_bulk_rename_plan(&lib.db, &mut plan, &locations), 0);
+    let approved = approved_suggested(&plan);
+    let extra = bulk_save_entries(&lib.db, &plan, &approved, &locations).unwrap();
+    assert_eq!(extra.entries.len(), 1, "b's save");
+    prepare_organisation_catalogue(&mut plan, &lib.db).unwrap();
+    let mut transaction = build_organisation_transaction(&plan, &approved, 1).unwrap();
+    let mut all = approved.clone();
+    transaction.entries.extend(extra.entries);
+    all.extend(extra.approved);
+    let journal = lib.journal();
+    let id = transaction.transaction_id.clone();
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(crash_at_b_save));
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        apply_organisation_transaction(
+            &mut transaction,
+            &all,
+            1,
+            crate::safe_read::TrustedRoots::from_paths([lib.root.clone()]),
+            &journal,
+            &AtomicBool::new(false),
+            OrganisationMode::RenameInPlace,
+            &lib.root,
+            &lib.db,
+        )
+    }));
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(None);
+    assert!(crashed.is_err(), "the run ended at b's save");
+    assert!(folder.join("B (USA).sfc").exists(), "b was renamed");
+    assert!(folder.join("b.srm").exists(), "its save was not yet");
+    // The restart: what is on disk settles the journal.
+    let path = crate::dat::rename_apply::journal_path(&journal, &id).unwrap();
+    let mut settled = crate::dat::rename_apply::read_journal(&path).unwrap();
+    crate::dat::rename_apply::reconcile_recovery(&mut settled, &journal).unwrap();
+    // Played since: a new save beside the game, under its new name.
+    std::fs::write(folder.join("B (USA).srm"), b"b played since").unwrap();
+    let (said, held) =
+        super::game_rename::undo_rename_by_id_with_held(&journal, &id, &AtomicBool::new(false));
+    let said = format!("{said:?} held {held:?}");
+    assert_eq!(
+        std::fs::read(folder.join("b.srm")).ok().as_deref(),
+        Some(&b"b before"[..]),
+        "the old save is kept: {said}"
+    );
+    // The game stays with its new save under the new name, and why is said.
+    assert_eq!(
+        std::fs::read(folder.join("B (USA).srm")).ok().as_deref(),
+        Some(&b"b played since"[..]),
+        "the new save is kept: {said}"
+    );
+    assert!(
+        folder.join("B (USA).sfc").exists(),
+        "b keeps its new name beside it: {said}"
+    );
+    assert!(
+        said.contains("B (USA).sfc"),
+        "the kept game is named: {said}"
+    );
+    // The games without a save made since are back.
+    assert!(
+        folder.join("a.sfc").exists() && folder.join("c.sfc").exists(),
+        "{said}"
+    );
+    assert!(
+        !said.contains("every name, save and sheet is back"),
+        "Undo must say a save was kept apart, not that everything is back: {said}"
+    );
+}
+
+fn b_save_changes_under_the_run(source: &Path) {
+    if source.file_name().is_some_and(|n| n == "b.srm") {
+        // RetroArch or a sync program wrote it after the preview check.
+        std::fs::write(source, b"b before, written again").unwrap();
+        return;
+    }
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(
+        b_save_changes_under_the_run,
+    ));
+}
+
+/// Review B1 (2026-12-24): the run stopped because b's save changed under
+/// it (its entry failed, nothing moved), then the game was played under its
+/// new name. That new save is a save made since, never the run's own: Undo
+/// keeps it with its game, names the game, and never says everything is back.
+#[test]
+fn a_save_made_after_a_failed_save_rename_is_kept_by_undo() {
+    let mut lib = Lib::new();
+    let names = ["a", "b", "c"];
+    let games: Vec<PathBuf> = names
+        .iter()
+        .map(|n| lib.game("snes", &format!("{n}.sfc"), "snes"))
+        .collect();
+    let folder = lib.root.join("snes");
+    std::fs::write(folder.join("b.srm"), b"b before").unwrap();
+    let locations = RetroArchSaveLocations::default();
+    let renames: Vec<(PathBuf, String)> = games
+        .iter()
+        .zip(names)
+        .map(|(g, n)| (g.clone(), format!("{} (USA).sfc", n.to_uppercase())))
+        .collect();
+    let pairs: Vec<(&Path, &str)> = renames
+        .iter()
+        .map(|(g, n)| (g.as_path(), n.as_str()))
+        .collect();
+    let mut plan = lib.plan(OrganisationMode::RenameInPlace, &pairs);
+    assert_eq!(guard_bulk_rename_plan(&lib.db, &mut plan, &locations), 0);
+    let approved = approved_suggested(&plan);
+    let extra = bulk_save_entries(&lib.db, &plan, &approved, &locations).unwrap();
+    prepare_organisation_catalogue(&mut plan, &lib.db).unwrap();
+    let mut transaction = build_organisation_transaction(&plan, &approved, 1).unwrap();
+    let mut all = approved.clone();
+    transaction.entries.extend(extra.entries);
+    all.extend(extra.approved);
+    let journal = lib.journal();
+    let id = transaction.transaction_id.clone();
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(
+        b_save_changes_under_the_run,
+    ));
+    let _ = apply_organisation_transaction(
+        &mut transaction,
+        &all,
+        1,
+        crate::safe_read::TrustedRoots::from_paths([lib.root.clone()]),
+        &journal,
+        &AtomicBool::new(false),
+        OrganisationMode::RenameInPlace,
+        &lib.root,
+        &lib.db,
+    );
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(None);
+    let path = crate::dat::rename_apply::journal_path(&journal, &id).unwrap();
+    let recorded = crate::dat::rename_apply::read_journal(&path).unwrap();
+    let save = recorded
+        .entries
+        .iter()
+        .find(|e| e.source_path.ends_with("b.srm"))
+        .unwrap();
+    assert_eq!(
+        save.state,
+        crate::dat::rename_apply::model::EntryState::ApplyFailed,
+        "{:?}",
+        recorded
+            .entries
+            .iter()
+            .map(|e| (&e.source_path, e.state))
+            .collect::<Vec<_>>()
+    );
+    assert!(folder.join("B (USA).sfc").exists(), "b was renamed");
+    assert!(folder.join("b.srm").exists(), "its save was not");
+    std::fs::write(folder.join("B (USA).srm"), b"b played since").unwrap();
+    let (said, held) =
+        super::game_rename::undo_rename_by_id_with_held(&journal, &id, &AtomicBool::new(false));
+    let said = format!("{said:?} held {held:?}");
+    assert_eq!(
+        std::fs::read(folder.join("b.srm")).ok().as_deref(),
+        Some(&b"b before, written again"[..]),
+        "the old save is kept: {said}"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("B (USA).srm")).ok().as_deref(),
+        Some(&b"b played since"[..]),
+        "the new save is kept: {said}"
+    );
+    assert!(
+        folder.join("B (USA).sfc").exists(),
+        "b stays beside it: {said}"
+    );
+    assert!(
+        said.contains("B (USA).sfc"),
+        "the kept game is named: {said}"
+    );
+    assert!(folder.join("a.sfc").exists(), "a is back: {said}");
+    assert!(
+        !said.contains("every name, save and sheet is back"),
+        "never claims everything is back: {said}"
+    );
+}
+
+fn crash_at_d_save(source: &Path) {
+    if source.file_name().is_some_and(|n| n == "d.srm") {
+        panic!("EmuWiz ended here (test)");
+    }
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(crash_at_d_save));
+}
+
+/// Review B2 (2026-12-24): EmuWiz ended mid-run and the games were played
+/// BEFORE any page settled the journal. (a) b's save had already moved and
+/// was then changed by playing; (b) d's save had not moved and playing made
+/// a new one under the new name. Undo holds only b and d, each named with
+/// why and both saves kept; a and c go back; "Partly undone", and Undo of
+/// the rest stays possible.
+#[test]
+fn games_played_before_settling_go_back_with_their_newest_save_or_hold_only_themselves() {
+    use crate::dat::rename_apply::model::EntryState;
+    let mut lib = Lib::new();
+    let names = ["a", "b", "c", "d"];
+    let games: Vec<PathBuf> = names
+        .iter()
+        .map(|n| lib.game("snes", &format!("{n}.sfc"), "snes"))
+        .collect();
+    let folder = lib.root.join("snes");
+    std::fs::write(folder.join("b.srm"), b"b before").unwrap();
+    std::fs::write(folder.join("d.srm"), b"d before").unwrap();
+    let locations = RetroArchSaveLocations::default();
+    let renames: Vec<(PathBuf, String)> = games
+        .iter()
+        .zip(names)
+        .map(|(g, n)| (g.clone(), format!("{} (USA).sfc", n.to_uppercase())))
+        .collect();
+    let pairs: Vec<(&Path, &str)> = renames
+        .iter()
+        .map(|(g, n)| (g.as_path(), n.as_str()))
+        .collect();
+    let mut plan = lib.plan(OrganisationMode::RenameInPlace, &pairs);
+    assert_eq!(guard_bulk_rename_plan(&lib.db, &mut plan, &locations), 0);
+    let approved = approved_suggested(&plan);
+    let extra = bulk_save_entries(&lib.db, &plan, &approved, &locations).unwrap();
+    assert_eq!(extra.entries.len(), 2, "b's and d's saves");
+    prepare_organisation_catalogue(&mut plan, &lib.db).unwrap();
+    let mut transaction = build_organisation_transaction(&plan, &approved, 1).unwrap();
+    let mut all = approved.clone();
+    transaction.entries.extend(extra.entries);
+    all.extend(extra.approved);
+    let journal = lib.journal();
+    let id = transaction.transaction_id.clone();
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(crash_at_d_save));
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        apply_organisation_transaction(
+            &mut transaction,
+            &all,
+            1,
+            crate::safe_read::TrustedRoots::from_paths([lib.root.clone()]),
+            &journal,
+            &AtomicBool::new(false),
+            OrganisationMode::RenameInPlace,
+            &lib.root,
+            &lib.db,
+        )
+    }));
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(None);
+    assert!(crashed.is_err(), "the run ended at d's save");
+    let path = crate::dat::rename_apply::journal_path(&journal, &id).unwrap();
+    // EmuWiz ended between b's save rename and its journal record (the
+    // executor records a window of entries as in flight before renaming
+    // them): b's save moved, its entry still says in flight.
+    let mut recorded = crate::dat::rename_apply::read_journal(&path).unwrap();
+    for entry in &mut recorded.entries {
+        if entry.source_path.ends_with("b.srm") {
+            entry.state = EntryState::Applying;
+            entry.applied_at_unix = None;
+        }
+    }
+    crate::dat::rename_apply::journal::write_journal(&journal, &recorded).unwrap();
+    let state_of = |name: &str| {
+        recorded
+            .entries
+            .iter()
+            .find(|e| e.source_path.ends_with(name))
+            .map(|e| e.state)
+    };
+    assert_eq!(state_of("b.srm"), Some(EntryState::Applying), "in flight");
+    assert_eq!(
+        state_of("d.srm"),
+        Some(EntryState::Applying),
+        "in flight, not moved"
+    );
+    assert!(folder.join("B (USA).srm").exists() && !folder.join("b.srm").exists());
+    assert!(folder.join("d.srm").exists() && folder.join("D (USA).sfc").exists());
+    // Played before EmuWiz settled anything.
+    std::fs::write(folder.join("B (USA).srm"), b"b played since, longer").unwrap();
+    std::fs::write(folder.join("D (USA).srm"), b"d played since").unwrap();
+
+    let (said, _) =
+        super::game_rename::undo_rename_by_id_with_held(&journal, &id, &AtomicBool::new(false));
+    // The text alone (never the separate held list) must say it all.
+    let said = match said {
+        Ok(text) | Err(text) => text,
+    };
+    assert!(folder.join("a.sfc").exists(), "a is back: {said}");
+    assert!(folder.join("c.sfc").exists(), "c is back: {said}");
+    // b's save moved with it and was played: settled from where both are,
+    // so b goes back with its newest save.
+    assert!(folder.join("b.sfc").exists(), "b is back: {said}");
+    assert_eq!(
+        std::fs::read(folder.join("b.srm")).ok().as_deref(),
+        Some(&b"b played since, longer"[..]),
+        "with its newest save: {said}"
+    );
+    assert!(!folder.join("B (USA).srm").exists(), "{said}");
+    // d has both saves: held, both named, with their dates.
+    assert_eq!(
+        std::fs::read(folder.join("d.srm")).ok().as_deref(),
+        Some(&b"d before"[..]),
+        "d's old save kept: {said}"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("D (USA).srm")).ok().as_deref(),
+        Some(&b"d played since"[..]),
+        "d's new save kept: {said}"
+    );
+    assert!(
+        folder.join("D (USA).sfc").exists(),
+        "d stays with it: {said}"
+    );
+    assert!(said.contains("Partly undone"), "{said}");
+    assert!(
+        said.contains("D (USA).sfc") && said.contains("d.srm") && said.contains("D (USA).srm"),
+        "{said}"
+    );
+    assert!(said.contains("newer one by date"), "{said}");
+    assert!(!said.contains("not reached yet"), "{said}");
+    assert!(
+        !said.contains("every name, save and sheet is back"),
+        "{said}"
+    );
+
+    // Undo again with nothing changed: the games already back stay, d is
+    // named again, nothing is overwritten.
+    let (second, _) =
+        super::game_rename::undo_rename_by_id_with_held(&journal, &id, &AtomicBool::new(false));
+    let second = match second {
+        Ok(text) | Err(text) => text,
+    };
+    assert!(
+        folder.join("a.sfc").exists() && folder.join("b.sfc").exists(),
+        "{second}"
+    );
+    assert!(second.contains("D (USA).sfc"), "{second}");
+    assert_eq!(
+        std::fs::read(folder.join("D (USA).srm")).ok().as_deref(),
+        Some(&b"d played since"[..])
+    );
+
+    // What the text asks: the save not wanted moved aside; Try Undo again.
+    std::fs::rename(folder.join("D (USA).srm"), lib.root.join("kept-d.srm")).unwrap();
+    let (again, _) =
+        super::game_rename::undo_rename_by_id_with_held(&journal, &id, &AtomicBool::new(false));
+    assert!(folder.join("d.sfc").exists(), "d goes back now: {again:?}");
+    assert_eq!(
+        std::fs::read(folder.join("d.srm")).ok().as_deref(),
+        Some(&b"d before"[..])
+    );
+    assert_eq!(
+        std::fs::read(lib.root.join("kept-d.srm")).ok().as_deref(),
+        Some(&b"d played since"[..])
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveSpot {
+    Old,
+    New,
+    Both,
+    Neither,
+}
+
+/// Every file's content under `dirs`, counted: Undo only renames, so this
+/// must never change (nothing overwritten, nothing lost).
+fn contents(dirs: &[&Path]) -> std::collections::BTreeMap<Vec<u8>, usize> {
+    let mut found = std::collections::BTreeMap::new();
+    for dir in dirs {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                *found
+                    .entry(std::fs::read(entry.path()).unwrap())
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+    found
+}
+
+/// A new file (new inode) with `bytes` at `path`, as a save program writes.
+fn replace(path: &Path, bytes: &[u8]) {
+    let fresh = path.with_extension("writing");
+    std::fs::write(&fresh, bytes).unwrap();
+    std::fs::rename(&fresh, path).unwrap();
+}
+
+/// One row of the table: game b (and with `many` also a and c) renamed with
+/// b's save; then EmuWiz ended with b's game and save in flight in
+/// `rolling_back` direction (an Undo killed part-way) or not (the rename
+/// killed part-way), b's game at its old or new name, its save at `spot`,
+/// `changed` by playing. Undo is pressed three times; when b is held, what
+/// the text asks is done and Undo pressed once more. Returns what went wrong.
+fn played_save_row(
+    spot: SaveSpot,
+    changed: bool,
+    rolling_back: bool,
+    game_new: bool,
+    many: bool,
+) -> Result<(), String> {
+    use crate::dat::rename_apply::model::{EntryState, TransactionState};
+    let mut lib = Lib::new();
+    let names: &[&str] = if many { &["a", "b", "c"] } else { &["b"] };
+    let games: Vec<PathBuf> = names
+        .iter()
+        .map(|n| lib.game("snes", &format!("{n}.sfc"), "snes"))
+        .collect();
+    let folder = lib.root.join("snes");
+    let aside = lib.root.join("aside");
+    std::fs::create_dir_all(&aside).unwrap();
+    std::fs::write(folder.join("b.srm"), b"b save").unwrap();
+    let locations = RetroArchSaveLocations::default();
+    let renames: Vec<(PathBuf, String)> = games
+        .iter()
+        .zip(names)
+        .map(|(g, n)| (g.clone(), format!("{} (USA).sfc", n.to_uppercase())))
+        .collect();
+    let pairs: Vec<(&Path, &str)> = renames
+        .iter()
+        .map(|(g, n)| (g.as_path(), n.as_str()))
+        .collect();
+    let mut plan = lib.plan(OrganisationMode::RenameInPlace, &pairs);
+    assert_eq!(guard_bulk_rename_plan(&lib.db, &mut plan, &locations), 0);
+    let approved = approved_suggested(&plan);
+    let extra = bulk_save_entries(&lib.db, &plan, &approved, &locations).unwrap();
+    prepare_organisation_catalogue(&mut plan, &lib.db).unwrap();
+    let mut transaction = build_organisation_transaction(&plan, &approved, 1).unwrap();
+    let mut all = approved.clone();
+    transaction.entries.extend(extra.entries);
+    all.extend(extra.approved);
+    let journal = lib.journal();
+    let id = transaction.transaction_id.clone();
+    apply_organisation_transaction(
+        &mut transaction,
+        &all,
+        1,
+        crate::safe_read::TrustedRoots::from_paths([lib.root.clone()]),
+        &journal,
+        &AtomicBool::new(false),
+        OrganisationMode::RenameInPlace,
+        &lib.root,
+        &lib.db,
+    )
+    .map_err(|e| format!("apply: {e:?}"))?;
+    let (old_game, new_game) = (folder.join("b.sfc"), folder.join("B (USA).sfc"));
+    let (old_save, new_save) = (folder.join("b.srm"), folder.join("B (USA).srm"));
+    if !new_game.exists() || !new_save.exists() {
+        return Err("b and its save were not renamed".into());
+    }
+    // Where EmuWiz ended, and what playing did since.
+    if !game_new {
+        std::fs::rename(&new_game, &old_game).unwrap();
+    }
+    let played: &[u8] = if changed { b"b played" } else { b"b save" };
+    match spot {
+        SaveSpot::New => {
+            if changed {
+                replace(&new_save, played);
+            }
+        }
+        SaveSpot::Old => {
+            std::fs::rename(&new_save, &old_save).unwrap();
+            if changed {
+                replace(&old_save, played);
+            }
+        }
+        SaveSpot::Both => {
+            std::fs::rename(&new_save, &old_save).unwrap();
+            if changed {
+                replace(&old_save, played);
+            }
+            replace(&new_save, b"b newer");
+        }
+        SaveSpot::Neither => {
+            std::fs::rename(&new_save, aside.join("b.srm")).unwrap();
+            if changed {
+                replace(&aside.join("b.srm"), played);
+            }
+        }
+    }
+    let path = crate::dat::rename_apply::journal_path(&journal, &id).unwrap();
+    let mut recorded = crate::dat::rename_apply::read_journal(&path).unwrap();
+    let flight = if rolling_back {
+        EntryState::RollingBack
+    } else {
+        EntryState::Applying
+    };
+    for entry in &mut recorded.entries {
+        if entry.source_path == games[names.iter().position(|n| *n == "b").unwrap()]
+            || entry.source_path.ends_with("b.srm")
+        {
+            entry.state = flight;
+        }
+    }
+    recorded.state = if rolling_back {
+        TransactionState::RollingBack
+    } else {
+        TransactionState::Applying
+    };
+    crate::dat::rename_apply::journal::write_journal(&journal, &recorded).unwrap();
+
+    let census = || contents(&[&folder, &aside]);
+    let before = census();
+    let back = |text: &str| -> Result<(), String> {
+        if !old_game.exists() || new_game.exists() {
+            return Err(format!("b not back: {text}"));
+        }
+        if !old_save.exists() || new_save.exists() {
+            return Err(format!("b's save not back with it: {text}"));
+        }
+        Ok(())
+    };
+    let settles = match spot {
+        SaveSpot::New | SaveSpot::Old => !changed || ((spot == SaveSpot::New) == game_new),
+        SaveSpot::Both | SaveSpot::Neither => false,
+    };
+    let undo = |round: usize| -> Result<String, String> {
+        let (said, _) =
+            super::game_rename::undo_rename_by_id_with_held(&journal, &id, &AtomicBool::new(false));
+        let text = match said {
+            Ok(text) | Err(text) => text,
+        };
+        if census() != before {
+            return Err(format!(
+                "undo {round}: a file's content was lost or overwritten: {text}"
+            ));
+        }
+        for wrong in ["0 file(s)", "not reached yet"] {
+            if text.contains(wrong) {
+                return Err(format!("undo {round}: says {wrong:?}: {text}"));
+            }
+        }
+        let now = crate::dat::rename_apply::read_journal(&path).unwrap();
+        if now.state == TransactionState::RolledBack
+            && now
+                .entries
+                .iter()
+                .any(|e| matches!(e.state, EntryState::Applying | EntryState::RollingBack))
+        {
+            return Err(format!(
+                "undo {round}: recorded as put back with an entry in flight"
+            ));
+        }
+        if many && !(folder.join("a.sfc").exists() && folder.join("c.sfc").exists()) {
+            return Err(format!("undo {round}: a and c not back: {text}"));
+        }
+        Ok(text)
+    };
+    let first = undo(1)?;
+    if settles {
+        back(&first)?;
+        if std::fs::read(&old_save).unwrap() != played {
+            return Err(format!("b's newest save is not the one beside it: {first}"));
+        }
+        undo(2)?;
+        back("after a second Undo")?;
+        return Ok(());
+    }
+    for (round, text) in [(1, first), (2, undo(2)?), (3, undo(3)?)] {
+        let head = if many {
+            "Partly undone"
+        } else {
+            "Not undone yet"
+        };
+        if !text.contains(head) || !text.contains("Try Undo again") {
+            return Err(format!("undo {round}: b held without a way on: {text}"));
+        }
+        let game_now = if game_new { "B (USA).sfc" } else { "b.sfc" };
+        if !text.contains(game_now) {
+            return Err(format!("undo {round}: the held game is not named: {text}"));
+        }
+        if spot == SaveSpot::Both && !(text.contains("b.srm") && text.contains("B (USA).srm")) {
+            return Err(format!("undo {round}: both saves not named: {text}"));
+        }
+    }
+    // What the text asks: the save beside its game, under the game's name.
+    let (keep_at, other) = if game_new {
+        (&new_save, &old_save)
+    } else {
+        (&old_save, &new_save)
+    };
+    match spot {
+        SaveSpot::Both => std::fs::rename(other, aside.join("moved aside.srm")).unwrap(),
+        SaveSpot::Neither => std::fs::rename(aside.join("b.srm"), keep_at).unwrap(),
+        _ => std::fs::rename(other, keep_at).unwrap(),
+    }
+    let (said, _) =
+        super::game_rename::undo_rename_by_id_with_held(&journal, &id, &AtomicBool::new(false));
+    let text = match said {
+        Ok(text) | Err(text) => text,
+    };
+    back(&text)?;
+    if census() != before {
+        return Err(format!("the last Undo lost or overwrote a file: {text}"));
+    }
+    Ok(())
+}
+
+/// ORACLE (2026-12-24), one table for the rule: an in-flight save is settled
+/// from where it and its game are; otherwise only its game is held, named
+/// with where everything is, and the advice leads to the end. Every row:
+/// end state, text, every file's content kept, Undo pressed repeatedly.
+#[test]
+fn every_place_a_played_save_can_be_after_an_interruption_ends_without_a_dead_end() {
+    let mut failed = Vec::new();
+    for spot in [
+        SaveSpot::Old,
+        SaveSpot::New,
+        SaveSpot::Both,
+        SaveSpot::Neither,
+    ] {
+        for changed in [false, true] {
+            for rolling_back in [false, true] {
+                for game_new in [false, true] {
+                    for many in [false, true] {
+                        if let Err(why) =
+                            played_save_row(spot, changed, rolling_back, game_new, many)
+                        {
+                            failed.push(format!(
+                                "{spot:?} changed={changed} rolling_back={rolling_back} game_new={game_new} many={many}: {why}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of 64 rows:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// Review D1: a sync program replaced b's save during the rename (its file
+/// number freed), so the save entry failed; the game was played and the new
+/// save may get the freed number. It is still a save made since: kept with
+/// its game, named, never "everything is back".
+#[test]
+fn a_save_made_after_a_replaced_save_failed_is_never_taken_for_the_runs_own() {
+    fn replace_b_save(source: &Path) {
+        if source.file_name().is_some_and(|n| n == "b.srm") {
+            replace(source, b"b replaced by sync");
+            return;
+        }
+        crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(replace_b_save));
+    }
+    let mut lib = Lib::new();
+    let names = ["a", "b"];
+    let games: Vec<PathBuf> = names
+        .iter()
+        .map(|n| lib.game("snes", &format!("{n}.sfc"), "snes"))
+        .collect();
+    let folder = lib.root.join("snes");
+    std::fs::write(folder.join("b.srm"), b"b before").unwrap();
+    let locations = RetroArchSaveLocations::default();
+    let renames: Vec<(PathBuf, String)> = games
+        .iter()
+        .zip(names)
+        .map(|(g, n)| (g.clone(), format!("{} (USA).sfc", n.to_uppercase())))
+        .collect();
+    let pairs: Vec<(&Path, &str)> = renames
+        .iter()
+        .map(|(g, n)| (g.as_path(), n.as_str()))
+        .collect();
+    let mut plan = lib.plan(OrganisationMode::RenameInPlace, &pairs);
+    assert_eq!(guard_bulk_rename_plan(&lib.db, &mut plan, &locations), 0);
+    let approved = approved_suggested(&plan);
+    let extra = bulk_save_entries(&lib.db, &plan, &approved, &locations).unwrap();
+    prepare_organisation_catalogue(&mut plan, &lib.db).unwrap();
+    let mut transaction = build_organisation_transaction(&plan, &approved, 1).unwrap();
+    let mut all = approved.clone();
+    transaction.entries.extend(extra.entries);
+    all.extend(extra.approved);
+    let journal = lib.journal();
+    let id = transaction.transaction_id.clone();
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(Some(replace_b_save));
+    let _ = apply_organisation_transaction(
+        &mut transaction,
+        &all,
+        1,
+        crate::safe_read::TrustedRoots::from_paths([lib.root.clone()]),
+        &journal,
+        &AtomicBool::new(false),
+        OrganisationMode::RenameInPlace,
+        &lib.root,
+        &lib.db,
+    );
+    crate::dat::rename_apply::executor::set_test_before_rename_hook(None);
+    assert!(folder.join("B (USA).sfc").exists() && folder.join("b.srm").exists());
+    // Played: the new save, possibly on the freed file number.
+    std::fs::write(folder.join("B (USA).srm"), b"b played since").unwrap();
+    let (said, _) =
+        super::game_rename::undo_rename_by_id_with_held(&journal, &id, &AtomicBool::new(false));
+    let text = match said {
+        Ok(text) | Err(text) => text,
+    };
+    assert_eq!(
+        std::fs::read(folder.join("B (USA).srm")).ok().as_deref(),
+        Some(&b"b played since"[..]),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("b.srm")).ok().as_deref(),
+        Some(&b"b replaced by sync"[..]),
+        "{text}"
+    );
+    assert!(
+        folder.join("B (USA).sfc").exists(),
+        "kept with its newest save: {text}"
+    );
+    assert!(folder.join("a.sfc").exists(), "{text}");
+    assert!(text.contains("B (USA).sfc"), "named: {text}");
+    assert!(
+        !text.contains("every name, save and sheet is back"),
+        "{text}"
+    );
+}
+
+/// a, b renamed in place, b with its save b.srm; applied in full.
+fn applied_pair(
+    lib: &mut Lib,
+) -> (
+    PathBuf,
+    String,
+    PathBuf,
+    crate::dat::rename_apply::RenameTransaction,
+) {
+    let names = ["a", "b"];
+    let games: Vec<PathBuf> = names
+        .iter()
+        .map(|n| lib.game("snes", &format!("{n}.sfc"), "snes"))
+        .collect();
+    let folder = lib.root.join("snes");
+    std::fs::write(folder.join("b.srm"), b"b save").unwrap();
+    let locations = RetroArchSaveLocations::default();
+    let renames: Vec<(PathBuf, String)> = games
+        .iter()
+        .zip(names)
+        .map(|(g, n)| (g.clone(), format!("{} (USA).sfc", n.to_uppercase())))
+        .collect();
+    let pairs: Vec<(&Path, &str)> = renames
+        .iter()
+        .map(|(g, n)| (g.as_path(), n.as_str()))
+        .collect();
+    let mut plan = lib.plan(OrganisationMode::RenameInPlace, &pairs);
+    assert_eq!(guard_bulk_rename_plan(&lib.db, &mut plan, &locations), 0);
+    let approved = approved_suggested(&plan);
+    let extra = bulk_save_entries(&lib.db, &plan, &approved, &locations).unwrap();
+    prepare_organisation_catalogue(&mut plan, &lib.db).unwrap();
+    let mut transaction = build_organisation_transaction(&plan, &approved, 1).unwrap();
+    let mut all = approved.clone();
+    transaction.entries.extend(extra.entries);
+    all.extend(extra.approved);
+    let journal = lib.journal();
+    let id = transaction.transaction_id.clone();
+    apply_organisation_transaction(
+        &mut transaction,
+        &all,
+        1,
+        crate::safe_read::TrustedRoots::from_paths([lib.root.clone()]),
+        &journal,
+        &AtomicBool::new(false),
+        OrganisationMode::RenameInPlace,
+        &lib.root,
+        &lib.db,
+    )
+    .unwrap();
+    assert!(folder.join("B (USA).srm").exists());
+    (journal, id, folder, transaction)
+}
+
+/// Review (2026-12-24) b: the automatic put-back after a failed step holds a
+/// copy that differs from the sealed journal (here the journal still says
+/// in flight). The journal is verified and taken as it is; the put-back is
+/// never refused for the difference.
+#[test]
+fn a_put_back_with_a_copy_that_differs_from_the_sealed_journal_goes_ahead() {
+    use crate::dat::rename_apply::model::TransactionState;
+    let mut lib = Lib::new();
+    let (journal, id, folder, memory) = applied_pair(&mut lib);
+    let path = crate::dat::rename_apply::journal_path(&journal, &id).unwrap();
+    let mut on_disk = crate::dat::rename_apply::read_journal(&path).unwrap();
+    on_disk.state = TransactionState::Applying;
+    crate::dat::rename_apply::journal::write_journal(&journal, &on_disk).unwrap();
+    let mut copy = memory.clone();
+    assert_ne!(copy, on_disk);
+    let done = super::rollback_organisation_transaction(
+        &mut copy,
+        &journal,
+        &AtomicBool::new(false),
+        &lib.root,
+    )
+    .expect("not refused for the difference");
+    assert_eq!(
+        done.rollback.result,
+        crate::dat::rename_apply::RollbackResult::FullyRolledBack
+    );
+    for name in ["a.sfc", "b.sfc", "b.srm"] {
+        assert!(folder.join(name).exists(), "{name} back");
+    }
+}
+
+/// Review (2026-12-24): a save changed by playing is recorded with its
+/// identity of now on the entry that moved it, never on a failed entry with
+/// the same new name (Undo would then be refused every time).
+#[test]
+fn a_played_save_is_recorded_on_the_entry_that_moved_it_not_a_failed_one() {
+    use crate::dat::rename_apply::model::EntryState;
+    let mut lib = Lib::new();
+    let (journal, id, folder, _) = applied_pair(&mut lib);
+    let path = crate::dat::rename_apply::journal_path(&journal, &id).unwrap();
+    let mut on_disk = crate::dat::rename_apply::read_journal(&path).unwrap();
+    let at = on_disk
+        .entries
+        .iter()
+        .position(|e| e.source_path.ends_with("b.srm"))
+        .unwrap();
+    let mut failed = on_disk.entries[at].clone();
+    failed.state = EntryState::ApplyFailed;
+    failed.failure_reason = Some("made-up earlier failure".into());
+    on_disk.entries.insert(at, failed);
+    crate::dat::rename_apply::journal::write_journal(&journal, &on_disk).unwrap();
+    // Played since: the save is changed in place.
+    std::fs::write(folder.join("B (USA).srm"), b"b save, played longer").unwrap();
+    let (said, _) =
+        super::game_rename::undo_rename_by_id_with_held(&journal, &id, &AtomicBool::new(false));
+    let text = match said {
+        Ok(text) | Err(text) => text,
+    };
+    assert!(folder.join("b.sfc").exists(), "{text}");
+    assert_eq!(
+        std::fs::read(folder.join("b.srm")).ok().as_deref(),
+        Some(&b"b save, played longer"[..]),
+        "the newest save went back with its game: {text}"
+    );
+}

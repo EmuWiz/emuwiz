@@ -90,7 +90,19 @@ pub(super) fn read_receipts(paths: &AttentionReceiptPaths) -> (AttentionSnapshot
                 continue;
             }
         };
-        for (index, entry) in entries.enumerate() {
+        for (index, entry) in entries
+            // Lock files beside rename journals (`<id>.live`) are not receipts
+            // and never count towards the bound.
+            .filter(|entry| {
+                !entry.as_ref().is_ok_and(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with(crate::dat::rename_apply::journal::LIVE_LOCK_SUFFIX)
+                })
+            })
+            .enumerate()
+        {
             if index == MAX_DIRECTORY_ENTRIES {
                 note(
                     &mut snapshot,
@@ -341,7 +353,19 @@ pub(super) fn receipt_stamps(paths: &AttentionReceiptPaths) -> Option<Vec<FileSt
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return None,
         };
-        for entry in entries.take(MAX_DIRECTORY_ENTRIES) {
+        for entry in entries
+            // Lock files beside rename journals (`<id>.live`) are not receipts
+            // and never count towards the bound.
+            .filter(|entry| {
+                !entry.as_ref().is_ok_and(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with(crate::dat::rename_apply::journal::LIVE_LOCK_SUFFIX)
+                })
+            })
+            .take(MAX_DIRECTORY_ENTRIES)
+        {
             let entry = entry.ok()?;
             let name = entry.file_name();
             let name = name.to_string_lossy();

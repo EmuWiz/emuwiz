@@ -820,8 +820,31 @@ pub fn retroarch_state_folder_in(
     profile: crate::emulator_environment::retroarch::ProfileRef,
     filesystem: &dyn crate::emulator_environment::ReadOnlyHostFilesystem,
 ) -> Result<PathBuf, String> {
+    retroarch_folder_in(
+        profile,
+        crate::emulator_environment::retroarch::PathPurpose::SaveStates,
+        filesystem,
+    )
+    .map_err(|error| {
+        if error == FOLDER_NOT_KNOWN {
+            "RetroArch's save-state folder is not known".into()
+        } else {
+            error
+        }
+    })
+}
+
+const FOLDER_NOT_KNOWN: &str = "RetroArch's folder for this is not known";
+
+/// The folder RetroArch's settings name for `purpose` (saves, save states),
+/// as configured: looked at only through `filesystem`.
+pub fn retroarch_folder_in(
+    profile: crate::emulator_environment::retroarch::ProfileRef,
+    purpose: crate::emulator_environment::retroarch::PathPurpose,
+    filesystem: &dyn crate::emulator_environment::ReadOnlyHostFilesystem,
+) -> Result<PathBuf, String> {
     use crate::emulator_environment::retroarch::{
-        DiscoveryEnvironment, PathPurpose, discover_retroarch_environment,
+        DiscoveryEnvironment, discover_retroarch_environment,
     };
     let env = DiscoveryEnvironment::from_process_environment();
     let report = discover_retroarch_environment(filesystem, &env).map_err(|e| format!("{e:?}"))?;
@@ -833,10 +856,10 @@ pub fn retroarch_state_folder_in(
     let path = found
         .paths
         .iter()
-        .find(|p| p.purpose == PathPurpose::SaveStates)
+        .find(|p| p.purpose == purpose)
         .and_then(|p| p.resolved_path.as_ref())
         .filter(|p| !p.lossy)
-        .ok_or("RetroArch's save-state folder is not known")?;
+        .ok_or(FOLDER_NOT_KNOWN)?;
     Ok(PathBuf::from(&path.display))
 }
 

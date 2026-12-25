@@ -403,3 +403,74 @@ fn a_card_is_named_in_the_players_words_never_by_its_file() {
         "PlayStation card 1"
     );
 }
+
+/// Review A2: listing program folders for card editors is one bounded job;
+/// one that does not answer is given up, and simply no editor is offered.
+#[test]
+fn a_card_editor_search_that_does_not_answer_offers_no_editor() {
+    let gate = std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new());
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let started = Instant::now();
+    let tools = archivefs_core::bounded_paths::with_gate(&gate, || {
+        card_editors_within(Duration::from_millis(300), move || {
+            let _ = held.recv();
+            Vec::new()
+        })
+    });
+    assert!(started.elapsed() < Duration::from_secs(2), "held up");
+    assert!(tools.is_empty());
+    assert_eq!(gate.jobs_not_answering(), [CARD_EDITORS_JOB.to_string()]);
+    let _ = release.send(());
+}
+
+/// Review A3: cards only a given-up emulator search found are kept, marked
+/// "not checked", and the page does not say no cards were found; GameCube
+/// cards and N64 paks are kept when their search was given up (A1).
+#[test]
+fn cards_of_a_given_up_emulator_search_are_kept_and_marked() {
+    use archivefs_core::memory_card_manager::CardFormat;
+    use archivefs_core::memory_card_manager::seen_cards::{SeenCard, SeenDevice};
+    use archivefs_core::persistent_state_inventory::StateEmulator;
+    let card = |path: &str, emulator: &str| FoundCard {
+        path: PathBuf::from(path),
+        emulator: Some(emulator.to_string()),
+        format: CardFormat::Ps1Raw,
+        size_bytes: 131_072,
+    };
+    let before = vec![
+        // The names the card search really gives (review: not made up).
+        card("/cards/ds/a.mcd", StateEmulator::DuckStation.as_str()),
+        card("/cards/pcsx2/b.mcd", StateEmulator::Pcsx2.as_str()),
+    ];
+    let gc = SeenCard {
+        path: PathBuf::from("/gc/Card A.raw"),
+        emulator: "Dolphin",
+        device: SeenDevice::GameCube { blocks: 59 },
+        size_bytes: 524_288,
+        contents: None,
+        lines: Vec::new(),
+    };
+    let mut cards = Vec::new();
+    let mut seen = Vec::new();
+    let not_checked = keep_from_last_search(
+        &mut cards,
+        before,
+        &mut seen,
+        vec![gc],
+        &[],
+        &[
+            // The name the DuckStation discovery job is given up under.
+            StateEmulator::DuckStation.as_str().to_string(),
+            discovery::SEEN_CARDS_JOB.to_string(),
+        ],
+    );
+    let kept: Vec<_> = cards.iter().map(|c| c.path.clone()).collect();
+    assert_eq!(
+        kept,
+        [PathBuf::from("/cards/ds/a.mcd")],
+        "PCSX2 answered: its card is gone"
+    );
+    assert_eq!(seen.len(), 1);
+    assert!(not_checked.contains(&PathBuf::from("/cards/ds/a.mcd")));
+    assert!(not_checked.contains(&PathBuf::from("/gc/Card A.raw")));
+}

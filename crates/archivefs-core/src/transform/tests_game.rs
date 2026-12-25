@@ -2408,3 +2408,37 @@ fn kept_originals_stay_while_an_unfinished_undo_needs_the_game() {
     finish_undo(&history, &mut undo);
     unfinished_renames(&catalogue, &ours).unwrap();
 }
+
+/// ORACLE (2026-12-24): Organise's save guard sends a game with saves beside
+/// it to "Move a game between library folders". That move takes the game
+/// into a system folder of the SAME library folder, with its save beside it.
+#[test]
+fn a_move_within_the_same_library_folder_takes_the_save_beside_the_game_along() {
+    let set = Set::new(false);
+    let system = set.fx.root_a.join("Sony - PlayStation");
+    std::fs::create_dir_all(&system).unwrap();
+    let p = plan::plan_relocation_scratch_of(
+        &set.fx.db,
+        std::slice::from_ref(&set.cue),
+        &system,
+        Some(&set.fx.auth),
+        &RetroArchSaveLocations::default(),
+    );
+    assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+    assert_eq!(
+        p.files.len(),
+        4,
+        "the game, its tracks and its save: {:?}",
+        p.files
+    );
+    let (plan, digest) = (p.plan.unwrap(), p.digest.unwrap());
+    assert_eq!(
+        apply(&set.fx.ctx(), &plan, &digest).unwrap(),
+        TxnState::Complete
+    );
+    for (file, content) in set.files.iter().zip(&set.content) {
+        let there = system.join(file.file_name().unwrap());
+        assert_eq!(read(&there).as_ref(), Some(content), "{}", there.display());
+        assert!(!exists(file), "{} left behind", file.display());
+    }
+}

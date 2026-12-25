@@ -1095,6 +1095,17 @@ const OBSERVER_DIR_PREFIX: &str = "emuwiz-sram-observer-";
 /// mapped go; when this user's own process list cannot be read, nothing
 /// goes. Off the window thread, once per start. Returns how many went.
 pub fn sweep_stale_observer_folders(tmp: &Path, min_age: std::time::Duration) -> usize {
+    sweep_stale_observer_folders_with(tmp, min_age, Path::new("/proc"))
+}
+
+/// [`sweep_stale_observer_folders`] with the process list read from
+/// `proc_root` (the system's `/proc`; tests pass a made-up one, so the result
+/// does not depend on what else runs on the machine).
+pub(crate) fn sweep_stale_observer_folders_with(
+    tmp: &Path,
+    min_age: std::time::Duration,
+    proc_root: &Path,
+) -> usize {
     use std::os::unix::fs::MetadataExt;
     let me = unsafe { libc::geteuid() };
     let Ok(entries) = fs::read_dir(tmp) else {
@@ -1140,12 +1151,28 @@ pub fn sweep_stale_observer_folders(tmp: &Path, min_age: std::time::Duration) ->
     if candidates.is_empty() {
         return 0;
     }
-    // A mapped observer means a running emulator uses it. A process of this
-    // user whose map cannot be read is unknown, and then nothing goes (other
-    // users' processes cannot open this user's private folder).
-    let Ok(procs) = fs::read_dir("/proc") else {
+    let Some(maps) = running_maps(proc_root, me) else {
         return 0;
     };
+    let mut removed = 0;
+    for path in candidates {
+        let in_use = maps.contains(path.to_string_lossy().as_ref());
+        if !in_use && fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Every running process's map under `proc_root`, or none when one of this
+/// user's live processes cannot be read: a mapped observer means a running
+/// emulator uses it, and one that cannot be looked at is unknown, so then
+/// nothing goes (other users' processes cannot open this user's private
+/// folder). A process that has ended (gone, or a zombie waiting to be
+/// reaped) uses no file and is passed over.
+fn running_maps(proc_root: &Path, me: u32) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let procs = fs::read_dir(proc_root).ok()?;
     let mut maps = String::new();
     for proc in procs.filter_map(Result::ok) {
         let numeric = proc
@@ -1157,22 +1184,32 @@ pub fn sweep_stale_observer_folders(tmp: &Path, min_age: std::time::Duration) ->
         }
         match fs::read_to_string(proc.path().join("maps")) {
             Ok(text) => maps.push_str(&text),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH)
+                    || has_ended(&proc.path()) => {}
             Err(_) => {
                 if fs::metadata(proc.path()).is_ok_and(|meta| meta.uid() == me) {
-                    return 0;
+                    return None;
                 }
             }
         }
     }
-    let mut removed = 0;
-    for path in candidates {
-        let in_use = maps.contains(path.to_string_lossy().as_ref());
-        if !in_use && fs::remove_dir_all(&path).is_ok() {
-            removed += 1;
-        }
+    Some(maps)
+}
+
+/// Whether the process at `proc` (a `/proc/<pid>` folder) has ended: its
+/// state is Z (zombie) or X (dead), or it is gone.
+fn has_ended(proc: &Path) -> bool {
+    match fs::read_to_string(proc.join("stat")) {
+        // The state is the first field after the name, which ends at the
+        // last ")" (a name may hold spaces and brackets).
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .is_some_and(|state| state == "Z" || state == "X"),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
-    removed
 }
 
 /// Whether save observation exists for this launch at all (owner scope):
