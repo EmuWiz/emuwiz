@@ -94,6 +94,16 @@ pub struct SettingsWriteback {
     /// a wrong value but also keeps a setting out of the main file that only
     /// another game overrides.
     pub override_paths: Option<Vec<PathBuf>>,
+    /// The person had no settings file when the launch started (RetroArch
+    /// writes one as it closes): the file is then created with what changed,
+    /// never over one that appeared meanwhile, and there is no earlier file
+    /// to restore (the backup is empty).
+    pub absent_at_launch: bool,
+    /// With no settings file at launch: the packaged settings RetroArch starts
+    /// a new file from (`/etc/retroarch.cfg` of a native install), which the
+    /// copy started from and the new file begins with; empty when there is
+    /// none (or it could not be used).
+    pub template: String,
 }
 
 /// The override files RetroArch applies to a start with this core (its
@@ -131,10 +141,15 @@ pub fn override_paths_for(
         Some(v) if v.is_empty() || v == "default" => fallback,
         Some(v) => expand_directory(&v, home).ok(),
     };
-    let config_dir = folder_of(
+    // Not named: the folder beside the player's own settings file is
+    // RetroArch's default for every installation EmuWiz picks (native under
+    // XDG_CONFIG_HOME, or the Flatpak's own config folder), so it is the only
+    // one looked at; another installation's folders never count.
+    let config_dirs = [folder_of(
         "rgui_config_directory",
         real.parent().map(|p| p.join("config")),
-    )?;
+    )?];
+    let config_dir = config_dirs[0].clone();
     let remap_dir = folder_of("input_remapping_directory", Some(config_dir.join("remaps")))?;
     let off = |key: &str| get(key).is_some_and(|v| v == "false");
     let names: Vec<String> = override_names(core, content)
@@ -148,8 +163,10 @@ pub fn override_paths_for(
     }
     let mut paths = Vec::new();
     if !off("auto_overrides_enable") {
-        for name in &names {
-            paths.push(config_dir.join(core).join(format!("{name}.cfg")));
+        for dir in &config_dirs {
+            for name in &names {
+                paths.push(dir.join(core).join(format!("{name}.cfg")));
+            }
         }
     }
     if !off("auto_remaps_enable") {
@@ -203,6 +220,10 @@ pub struct LeftOut {
     /// An account setting whose value in the file is another one than at
     /// launch: that value stayed, the one from play is never kept aside.
     pub newer_account: Vec<String>,
+    /// Account settings (a sign-in, a stream key) that are different in the
+    /// copy after play than in the person's file: never copied into it, only
+    /// named.
+    pub not_carried: Vec<String>,
     /// Settings an override (core, content folder, game, remap) lists whose
     /// value from play is not the override's: not guessed, the main file is
     /// left as it is.
@@ -216,6 +237,7 @@ impl LeftOut {
     pub fn is_empty(&self) -> bool {
         !self.include_held_back
             && self.newer_account.is_empty()
+            && self.not_carried.is_empty()
             && self.overridden.is_empty()
             && !self.override_unreadable
     }
@@ -235,6 +257,13 @@ impl LeftOut {
             said.push(format!(
                 "Your RetroArch settings had a different value for {}, so that value stayed.",
                 self.newer_account.join(", ")
+            ));
+        }
+        if !self.not_carried.is_empty() {
+            said.push(format!(
+                "An account setting changed in RetroArch ({}) was not copied into your settings \
+                 file. If you meant to keep it, sign in again in RetroArch itself.",
+                self.not_carried.join(", ")
             ));
         }
         if !self.overridden.is_empty() {
@@ -423,8 +452,24 @@ fn scan(w: &SettingsWriteback, copy_now: &str, real: &str) -> (Vec<(String, Stri
                 // own included: never written.
                 && (w.home.is_some() || !v.starts_with('~'))
                 && !v.contains('"')
-                && !v.contains('\n');
+                && !v.contains('\n')
+                // A value that was not valid text (read with a replacement
+                // character) would be written garbled: skipped.
+                && !v.contains('\u{fffd}');
             if !writable {
+                return false;
+            }
+            // An account value is never copied from the launch copy into the
+            // person's file, and the settings as launched do not hold it
+            // either: a difference is only named.
+            if account_like(k) {
+                let differs = match real_keys.iter().find(|(rk, _)| rk == k) {
+                    Some((_, rv)) => !same(w, rv, v),
+                    None => !v.is_empty(),
+                };
+                if differs && !left.not_carried.contains(k) {
+                    left.not_carried.push(k.clone());
+                }
                 return false;
             }
             let changed = before.iter().any(|(bk, bv)| bk == k && !same(w, bv, v))
@@ -634,6 +679,10 @@ fn account_like(key: &str) -> bool {
         "access_key",
         "login",
         "credential",
+        "passwd",
+        "passphrase",
+        "auth",
+        "private",
         // Addresses that can carry a key or an account (a streaming or
         // service address, the cloud sync settings).
         "_url",
@@ -837,7 +886,7 @@ fn write_back_core(w: &SettingsWriteback, left: &mut LeftOut) -> Writeback {
         return Writeback::NothingChanged;
     }
     for _ in 0..ATTEMPTS {
-        let real_bytes = match read_regular(&w.real) {
+        let real_bytes = match read_real(w) {
             Ok(b) => b,
             Err(why) => {
                 return Writeback::NotSaved(format!(
@@ -882,13 +931,27 @@ fn write_back_core(w: &SettingsWriteback, left: &mut LeftOut) -> Writeback {
                 }
             };
         }
-        let backup = match keep_backup(&w.backup_dir, &real_bytes) {
+        // A settings file the person made read-only is theirs to keep so:
+        // renaming over it would replace it anyway. Nothing is written and the
+        // change stays waiting.
+        if !is_absent(&w.real)
+            && fs::metadata(&w.real).is_ok_and(|m| m.permissions().mode() & 0o200 == 0)
+        {
+            return Writeback::NotSaved(
+                "your settings file is write-protected, so EmuWiz leaves it as it is; the change stays waiting until it can be written"
+                    .into(),
+            );
+        }
+        // A file that is not there has nothing to back up: the way back is
+        // an empty file.
+        let backed_up: &[u8] = if is_absent(&w.real) { &[] } else { &real_bytes };
+        let backup = match keep_backup(&w.backup_dir, backed_up) {
             Ok(p) => p,
             Err(why) => return Writeback::NotSaved(format!("no backup could be made ({why})")),
         };
         let text = with_values(&real, &write);
         // The last check: still exactly what was read, or read it again.
-        match read_regular(&w.real) {
+        match read_real(w) {
             Ok(b) if b == real_bytes => {}
             Ok(_) => continue,
             Err(why) => {
@@ -909,7 +972,12 @@ fn write_back_core(w: &SettingsWriteback, left: &mut LeftOut) -> Writeback {
                 }
             }
         };
-        if let Err(why) = replace(&w.real, text.as_bytes()) {
+        let written = if is_absent(&w.real) {
+            create_new(&w.real, text.as_bytes())
+        } else {
+            replace(&w.real, text.as_bytes())
+        };
+        if let Err(why) = written {
             return Writeback::NotSaved(format!("your settings file could not be written ({why})"));
         }
         let saved = write.into_iter().map(|(k, _)| k).collect();
@@ -962,7 +1030,78 @@ fn with_values(real: &str, keys: &[(String, String)]) -> String {
     text
 }
 
+/// The settings with every account line (password, token, user name, stream
+/// key, service address: [`account_like`]) taken out and replaced by a
+/// comment naming the key, so no sign-in is ever kept in a backup. Everything
+/// else is byte for byte as it was. The live file keeps its own values; a
+/// manual put-back of a backup must leave those lines of the live file alone.
+pub(crate) fn without_accounts(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let text = String::from_utf8_lossy(line);
+        match key_of(&text).filter(|key| account_like(key)) {
+            Some(key) => {
+                out.extend_from_slice(
+                    format!("# {key}: left out of this backup by EmuWiz (an account value)\n")
+                        .as_bytes(),
+                );
+            }
+            None => out.extend_from_slice(line),
+        }
+    }
+    out
+}
+
+/// A backup put back over the live file: each account line [`without_accounts`]
+/// left out comes back with the value the live file has now, and an account
+/// line only the live file has stays. Nobody is signed out or in by a restore.
+pub(crate) fn with_live_accounts(backup: &[u8], live: &[u8]) -> Vec<u8> {
+    let live_lines: Vec<(String, &[u8])> = live
+        .split_inclusive(|b| *b == b'\n')
+        .filter_map(|line| {
+            let text = String::from_utf8_lossy(line);
+            key_of(&text)
+                .filter(|key| account_like(key))
+                .map(|key| (key.to_string(), line))
+        })
+        .collect();
+    let mut out = Vec::with_capacity(backup.len());
+    let mut used: Vec<String> = Vec::new();
+    for line in backup.split_inclusive(|b| *b == b'\n') {
+        let text = String::from_utf8_lossy(line);
+        let left_out = text
+            .strip_prefix("# ")
+            .and_then(|rest| rest.split_once(": left out of this backup by EmuWiz"))
+            .map(|(key, _)| key.to_string());
+        match left_out {
+            Some(key) => {
+                if let Some((_, live_line)) = live_lines.iter().find(|(k, _)| *k == key) {
+                    out.extend_from_slice(live_line);
+                    if !live_line.ends_with(b"\n") {
+                        out.push(b'\n');
+                    }
+                    used.push(key);
+                }
+            }
+            None => out.extend_from_slice(line),
+        }
+    }
+    for (key, line) in &live_lines {
+        let already = out
+            .split(|b| *b == b'\n')
+            .any(|l| key_of(&String::from_utf8_lossy(l)) == Some(key.as_str()));
+        if !used.contains(key) && !already {
+            if !out.is_empty() && !out.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(line);
+        }
+    }
+    out
+}
+
 fn keep_backup(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let bytes = &without_accounts(bytes);
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     if fs::symlink_metadata(dir)
         .map_err(|e| e.to_string())?
@@ -997,6 +1136,44 @@ fn keep_backup(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
 }
 
 /// Temp file beside `path` (same permissions), then rename over it.
+/// The person's settings file as it is now. A file that is not there counts
+/// as empty only when it was not there at launch either.
+fn read_real(w: &SettingsWriteback) -> Result<Vec<u8>, String> {
+    if w.absent_at_launch && is_absent(&w.real) {
+        return Ok(w.template.clone().into_bytes());
+    }
+    read_regular(&w.real)
+}
+
+fn is_absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Creates `path` with `bytes`, and never replaces a file that is there (or
+/// appeared a moment ago): the new content is written beside it and linked
+/// into place, which fails when the name is taken.
+fn create_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path.parent().ok_or("no folder")?;
+    let name = path.file_name().ok_or("no name")?.to_string_lossy();
+    let temp = dir.join(format!(".{name}.emuwiz-new"));
+    if fs::symlink_metadata(&temp).is_ok_and(|m| m.file_type().is_file()) {
+        let _ = fs::remove_file(&temp);
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temp)
+        .map_err(|e| e.to_string())?;
+    let done = f
+        .write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| fs::hard_link(&temp, path));
+    let _ = fs::remove_file(&temp);
+    done.map_err(|e| e.to_string())
+}
+
 fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = path.parent().ok_or("no folder")?;
     let name = path.file_name().ok_or("no name")?.to_string_lossy();

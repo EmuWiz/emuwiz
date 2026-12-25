@@ -41,6 +41,9 @@ use crate::launch::cheat_runtime::{
 
 /// The settings as launched, in the launch folder (private).
 pub const AT_LAUNCH_FILE: &str = ".emuwiz-settings-at-launch.cfg";
+/// The packaged settings a new file was started from (only when there was no
+/// settings file at launch).
+pub const TEMPLATE_FILE: &str = ".emuwiz-settings-template.cfg";
 /// Held while one EmuWiz finishes a launch's settings.
 const LOCK_FILE: &str = ".emuwiz-settings.lock";
 
@@ -95,6 +98,11 @@ pub struct SettingsWaiting {
     /// settings journal at all and ignores this part of a marker.
     #[serde(default)]
     pub override_paths: Option<Vec<PathBuf>>,
+    /// There was no settings file at launch (see
+    /// [`SettingsWriteback::absent_at_launch`]); a journal from an earlier
+    /// build has none and reads as `false`.
+    #[serde(default)]
+    pub absent_at_launch: bool,
 }
 
 impl SettingsWaiting {
@@ -126,8 +134,11 @@ pub(crate) fn record(
         .launch_root
         .parent()
         .ok_or("the launch folder has no parent")?;
-    private_new(&w.launch_root.join(AT_LAUNCH_FILE), w.launched.as_bytes())
-        .map_err(|e| e.to_string())?;
+    private_new(
+        &w.launch_root.join(AT_LAUNCH_FILE),
+        &super::without_accounts(w.launched.as_bytes()),
+    )
+    .map_err(|e| e.to_string())?;
     let part = part_for(w, program, launched_at);
     update_settings_waiting(approved, &w.launch_root, |slot| *slot = Some(part))
         .map_err(|e| e.to_string())
@@ -155,6 +166,7 @@ fn part_for(
         reason: None,
         kept_file: None,
         override_paths: w.override_paths.clone(),
+        absent_at_launch: w.absent_at_launch,
     }
 }
 
@@ -228,8 +240,15 @@ pub fn record_style(
     program: Option<&Path>,
     launched_at: Option<LaunchMoment>,
 ) -> Result<(), String> {
-    private_new(&w.launch_root.join(AT_LAUNCH_FILE), w.launched.as_bytes())
-        .map_err(|e| e.to_string())?;
+    private_new(
+        &w.launch_root.join(AT_LAUNCH_FILE),
+        &super::without_accounts(w.launched.as_bytes()),
+    )
+    .map_err(|e| e.to_string())?;
+    if w.absent_at_launch && !w.template.is_empty() {
+        private_new(&w.launch_root.join(TEMPLATE_FILE), w.template.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
     let me = std::process::id();
     write_style(
         &w.launch_root,
@@ -762,6 +781,15 @@ pub(crate) fn resume_with(
             kept_dir: part.kept_dir.clone(),
             game: part.game.clone(),
             override_paths: part.override_paths.clone(),
+            absent_at_launch: part.absent_at_launch,
+            template: if part.absent_at_launch {
+                read_regular(&root.join(TEMPLATE_FILE))
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
         };
         // Checked again with the lock held (it may have waited): RetroArch
         // from this launch, or the player's own, may be open by now.

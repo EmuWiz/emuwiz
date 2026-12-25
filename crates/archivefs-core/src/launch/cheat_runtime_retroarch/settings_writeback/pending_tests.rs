@@ -69,6 +69,7 @@ fn launch(base: &Path, id: &str, created: u64, owner: (u32, Option<u64>)) -> Lau
             reason: None,
             kept_file: None,
             override_paths: None,
+            absent_at_launch: false,
         }),
     };
     fs::write(
@@ -441,6 +442,8 @@ fn the_journal_holds_no_value_and_the_copies_are_private() {
         kept_dir: l.data.join("kept"),
         game: "Game rec".into(),
         override_paths: None,
+        absent_at_launch: false,
+        template: String::new(),
     };
     record(&w, None, None).unwrap();
     let journal = fs::read_to_string(root.join(WORKSPACE_MARKER_NAME)).unwrap();
@@ -451,11 +454,11 @@ fn the_journal_holds_no_value_and_the_copies_are_private() {
         fs::metadata(&at_launch).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    assert!(
-        fs::read_to_string(at_launch)
-            .unwrap()
-            .contains("player-name")
-    );
+    // The settings as launched hold no account value, only the named gap.
+    let kept = fs::read_to_string(at_launch).unwrap();
+    assert!(!kept.contains("player-name"), "{kept}");
+    assert!(kept.contains("# cheevos_username: left out"), "{kept}");
+    assert!(kept.contains("video_fullscreen"), "{kept}");
 }
 
 /// A picture-style start (APOLLO) as it is left when EmuWiz closes while
@@ -481,6 +484,8 @@ fn style_launch(base: &Path, name: &str) -> (PathBuf, PathBuf, SettingsWriteback
         kept_dir: base.join("data/retroarch-settings-kept"),
         game: format!("Style {name}"),
         override_paths: None,
+        absent_at_launch: false,
+        template: String::new(),
     };
     record_style(&w, None, None).unwrap();
     (style_root, root, w)
@@ -865,7 +870,7 @@ fn a_dropped_account_setting_is_said_after_a_restart_by_name() {
     let done = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
     let said = done[0].words();
     assert!(
-        said.contains("cheevos_token") && said.contains("different value"),
+        said.contains("cheevos_token") && said.contains("not copied into your settings"),
         "{said}"
     );
     assert!(
