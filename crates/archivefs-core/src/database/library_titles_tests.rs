@@ -214,6 +214,7 @@ fn an_applying_receipt_is_settled_from_the_library() {
     // A second receipt that never reached the library.
     let mut never = left.clone();
     never.id = "titles-never".into();
+    never.changes[0].old_title = "Changed".into();
     never.changes[0].new_title = "Never written".into();
     save_receipt(&receipts, &never).unwrap();
     f.database
@@ -222,5 +223,6 @@ fn an_applying_receipt_is_settled_from_the_library() {
     let all = title_receipts(&receipts);
     let state = |id: &str| all.iter().find(|r| r.id == id).unwrap().state;
     assert_eq!(state(&id), TitleState::Applied);
-    assert_eq!(state("titles-never"), TitleState::Applying);
+    // Its title is verifiably still the old one: nothing to undo, so it goes.
+    assert!(all.iter().all(|r| r.id != "titles-never"), "{all:?}");
 }
