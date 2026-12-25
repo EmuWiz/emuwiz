@@ -356,6 +356,26 @@ fn mark_unsettled() {
     UNSETTLED.with(|flag| flag.set(true));
 }
 
+/// The launcher Flatpak itself exports for `app_id` (`exports/bin/<app id>`
+/// in the user's or the system's Flatpak folder), only when it really starts
+/// that application. `None` when there is none: nothing is guessed.
+fn flatpak_export_launcher(
+    app_id: &str,
+    scope: Option<&str>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let base = if scope == Some("system") {
+        PathBuf::from("/var/lib/flatpak")
+    } else if let Some(dir) = std::env::var_os("FLATPAK_USER_DIR") {
+        PathBuf::from(dir)
+    } else {
+        home?.join(".local/share/flatpak")
+    };
+    let launcher = base.join("exports/bin").join(app_id);
+    matches!(wrapper_target(&launcher), Some(WrapperTarget::Flatpak(id)) if id == app_id)
+        .then_some(launcher)
+}
+
 fn flatpak_for<'a>(apps: &'a [FlatpakInstallation], id: &str) -> Option<&'a FlatpakInstallation> {
     let mut hits = apps.iter().filter(|a| a.app_id == id);
     let first = hits.next()?;
@@ -478,6 +498,31 @@ pub fn enrich_with(
             InstallationType::Manual
         };
         inventory.installations.push(item);
+    }
+    // An ordinary Flatpak (installed with `flatpak install`, no launcher script
+    // of the player's own) is an installation too: its own export launcher
+    // names it, so it gets a version and an update status like any other.
+    for app in flatpaks {
+        let Some(emulator) =
+            crate::emulator_lifecycle::flatpak_emulator_id(&app.app_id).and_then(emulator_named)
+        else {
+            continue;
+        };
+        let already_listed = inventory.installations.iter().any(|i| {
+            i.emulator == emulator
+                && matches!(
+                    wrapper_target(&i.executable_path),
+                    Some(WrapperTarget::Flatpak(id)) if id == app.app_id
+                )
+        });
+        if already_listed {
+            continue;
+        }
+        if let Some(launcher) = flatpak_export_launcher(&app.app_id, app.scope.as_deref(), home) {
+            inventory
+                .installations
+                .push(new_installation(emulator, launcher));
+        }
     }
     let mut kept: Vec<EmulatorInstallation> = Vec::new();
     for mut i in std::mem::take(&mut inventory.installations) {
@@ -1220,6 +1265,66 @@ mod tests {
             shown.installation_root, apps,
             "config root is the program's own folder"
         );
+    }
+
+    /// An ordinary Flatpak (no launcher script of the player's own) is an
+    /// installation: found by the launcher Flatpak exports, with the version
+    /// `flatpak list` gives. One that exports no launcher is not guessed at.
+    #[test]
+    fn an_ordinary_flatpak_is_an_installation_with_its_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let exports = dir.path().join(".local/share/flatpak/exports/bin");
+        fs::create_dir_all(&exports).unwrap();
+        fs::write(
+            exports.join("org.ppsspp.PPSSPP"),
+            "#!/bin/sh\nexec /usr/bin/flatpak run --branch=stable --arch=x86_64 org.ppsspp.PPSSPP \"$@\"\n",
+        )
+        .unwrap();
+        let app = |id: &str, version: &str| FlatpakInstallation {
+            app_id: id.into(),
+            installed_ref: None,
+            version: Some(version.into()),
+            branch: Some("stable".into()),
+            scope: Some("user".into()),
+        };
+        let mut inv = EmulatorInventory::default();
+        enrich_with(
+            &mut inv,
+            Some(dir.path()),
+            &[
+                app("org.ppsspp.PPSSPP", "1.19.3"),
+                app("net.pcsx2.PCSX2", "2.0.0"),
+            ],
+            &|_| None,
+            &[],
+            &|_| None,
+        );
+        assert_eq!(inv.installations.len(), 1, "{:?}", inv.installations);
+        let i = &inv.installations[0];
+        assert_eq!(i.emulator, InventoryEmulator::Ppsspp);
+        assert_eq!(i.installation_type, InstallationType::Flatpak);
+        assert_eq!(i.update_capability, UpdateCapability::Flatpak);
+        assert_eq!(i.version.as_deref(), Some("1.19.3"));
+        // Listed once even when a launcher of the player's own names it too.
+        let own = dir.path().join("ppsspp");
+        fs::write(
+            &own,
+            "#!/bin/sh\nexec flatpak run org.ppsspp.PPSSPP \"$@\"\n",
+        )
+        .unwrap();
+        let mut inv = EmulatorInventory {
+            installations: vec![found(InventoryEmulator::Ppsspp, own.to_str().unwrap())],
+            ..Default::default()
+        };
+        enrich_with(
+            &mut inv,
+            Some(dir.path()),
+            &[app("org.ppsspp.PPSSPP", "1.19.3")],
+            &|_| None,
+            &[],
+            &|_| None,
+        );
+        assert_eq!(inv.installations.len(), 1, "{:?}", inv.installations);
     }
 
     #[test]
