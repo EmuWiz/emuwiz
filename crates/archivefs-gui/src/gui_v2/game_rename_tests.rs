@@ -505,3 +505,48 @@ fn the_artwork_note_with_es_de_on_a_silent_drive_is_left_out_without_waiting() {
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
     release.send(()).unwrap();
 }
+
+/// The card's own path: the preview and the rename run on workers (the
+/// window never waits on the game's drive) and arrive through poll_work; a
+/// preview made for a name that was changed meanwhile is not shown.
+#[test]
+fn the_card_previews_and_renames_on_workers() {
+    let temp = tempfile::tempdir().unwrap();
+    let (database, game, _) = library(temp.path());
+    let mut card = state(temp.path(), database);
+    let settle = |card: &mut State| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut renamed = false;
+        while card.working() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker never answered"
+            );
+            renamed |= card.poll_work();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        renamed
+    };
+
+    // A name changed while its preview is made: that preview is dropped.
+    card.typed = "First Try".into();
+    card.start_preview(&game);
+    assert!(card.working() && card.preview.is_none());
+    card.typed = "New Game (USA)".into();
+    card.forget_preview();
+    assert!(!settle(&mut card));
+    assert!(card.preview.is_none(), "not shown for the old name");
+
+    card.start_preview(&game);
+    assert!(!settle(&mut card));
+    assert!(
+        matches!(&card.preview, Some(Ok(preview)) if preview.new_file_name == "New Game (USA).nes"),
+        "{:?}",
+        card.preview.as_ref().map(|r| r.as_ref().err())
+    );
+    card.start_confirm();
+    assert!(card.working(), "renaming on its worker");
+    assert!(settle(&mut card), "renamed, so the list is reloaded");
+    assert!(game.with_file_name("New Game (USA).nes").exists() && !game.exists());
+    assert!(matches!(&card.outcome, Some(Ok(message)) if message.contains("Undo is in History")));
+}
