@@ -429,3 +429,50 @@ fn a_refused_undo_leaves_the_copy_an_ordinary_finished_one() {
     fs::remove_file(manifest.install_root.join("mine.txt")).unwrap();
     undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
 }
+
+#[test]
+fn a_separate_copy_gets_its_own_folder_outside_the_copy_and_undo_keeps_it() {
+    let (_d, root) = data_root();
+    let bytes = program();
+    let manifest = install_beside_with(
+        &root,
+        &plan(&bytes),
+        &Feed(bytes.clone()),
+        &EmulatorDownloadOptions::default(),
+        None,
+        BesideProfile::Separate,
+    )
+    .unwrap();
+    let id = manifest.install_id.0.clone();
+    let own = profile_dir(&root, "mgba", &id);
+    assert!(own.join(".config").is_dir() && own.join(".local/share").is_dir());
+    assert!(!own.starts_with(&manifest.install_root));
+    let journal = registered_beside(&root).pop().unwrap();
+    assert_eq!(journal.profile, BesideProfile::Separate);
+    // Something the copy saved there stays when the copy is undone.
+    fs::write(own.join(".local/share/save.dat"), b"progress").unwrap();
+    undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
+    assert!(!manifest.install_root.exists());
+    assert_eq!(
+        fs::read(own.join(".local/share/save.dat")).unwrap(),
+        b"progress"
+    );
+}
+
+#[test]
+fn a_shared_copy_makes_no_folder_of_its_own_and_an_old_record_reads_as_shared() {
+    let (_d, root) = data_root();
+    let manifest = install(&root, &program()).unwrap();
+    assert!(!profile_dir(&root, "mgba", &manifest.install_id.0).exists());
+    assert_eq!(registered_beside(&root)[0].profile, BesideProfile::Shared);
+    // A record written before the kind existed has no such field.
+    let path = journal_path(&installs(&root), &manifest.install_id.0);
+    let text = fs::read_to_string(&path).unwrap();
+    let old: String = text
+        .lines()
+        .filter(|l| !l.contains("\"profile\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, old).unwrap();
+    assert_eq!(load(&path).unwrap().profile, BesideProfile::Shared);
+}

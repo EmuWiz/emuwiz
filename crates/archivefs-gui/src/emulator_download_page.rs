@@ -29,6 +29,7 @@ use archivefs_core::managed_appimage_bootstrap::{
     ManagedAppImageBootstrapError, ManagedAppImageBootstrapReceipt, initialize_managed_appimage,
     managed_appimage_is_initialized,
 };
+use archivefs_core::managed_emulator_install::beside::BesideProfile;
 use eframe::egui;
 
 use crate::ui::{components as widgets, theme};
@@ -157,6 +158,7 @@ pub(crate) struct BesideCopy {
     pub(crate) emulator_id: String,
     pub(crate) install_id: String,
     pub(crate) version: String,
+    pub(crate) profile: BesideProfile,
     /// The program of that copy (what "use this version" chooses).
     pub(crate) program: PathBuf,
 }
@@ -452,7 +454,9 @@ impl EmulatorDownloadPageState {
                     cancellation.cancel();
                 }
             }
-            EmulatorDownloadPageAction::InstallBeside(id) => self.start_install_beside(id, context),
+            EmulatorDownloadPageAction::InstallBeside(id) => {
+                self.start_install_beside(id, BesideProfile::Shared, context)
+            }
             EmulatorDownloadPageAction::UndoBeside(id, install) => {
                 self.start_undo_beside(id, install, context)
             }

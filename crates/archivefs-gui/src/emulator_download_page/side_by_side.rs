@@ -2,7 +2,8 @@
 use super::*;
 use archivefs_core::emulator_update::{QuiescenceEvidence, probe_executable_quiescence};
 use archivefs_core::managed_emulator_install::beside::{
-    BesideRecovery, beside_program, install_beside, recover_beside, registered_beside, undo_beside,
+    BesideProfile, BesideRecovery, beside_program, install_beside_with, recover_beside,
+    registered_beside, undo_beside,
 };
 use archivefs_core::managed_emulator_install::review::{
     AppImageInstallReview, COMPATIBILITY, review_appimage_install,
@@ -83,7 +84,12 @@ impl EmulatorDownloadPageState {
             .unwrap_or_default();
     }
 
-    pub(super) fn start_install_beside(&mut self, id: String, context: egui::Context) {
+    pub(super) fn start_install_beside(
+        &mut self,
+        id: String,
+        profile: BesideProfile,
+        context: egui::Context,
+    ) {
         if self.task.is_some() {
             return;
         }
@@ -118,12 +124,13 @@ impl EmulatorDownloadPageState {
                 };
                 let plan = resolve_download_plan(&root, spec, &transport, &options)
                     .map_err(|e| e.to_string())?;
-                let manifest = install_beside(
+                let manifest = install_beside_with(
                     &root,
                     &plan,
                     &transport,
                     &options,
                     Some(env!("CARGO_PKG_VERSION").to_string()),
+                    profile,
                 )
                 .map_err(|e| {
                     format!("The installation did not finish ({e}). Your own copy was not touched. If a copy had already been put in place, EmuWiz finishes it or removes it the next time it starts.")
@@ -231,6 +238,7 @@ impl EmulatorDownloadPageState {
                     emulator_id: c.emulator_id.clone(),
                     install_id: c.install_id.clone(),
                     version: c.version.clone(),
+                    profile: c.profile,
                     program: managed_root()
                         .map(|root| beside_program(&root, c))
                         .unwrap_or_default(),
@@ -252,8 +260,13 @@ impl EmulatorDownloadPageState {
     /// Starts the install of the newest official release beside the player's
     /// own copy; progress, the result sentence and the list come from
     /// [`Self::beside_view`] as the worker advances (after [`Self::poll`]).
-    pub(crate) fn begin_install_beside(&mut self, emulator_id: &str, context: egui::Context) {
-        self.start_install_beside(emulator_id.to_string(), context);
+    pub(crate) fn begin_install_beside(
+        &mut self,
+        emulator_id: &str,
+        profile: BesideProfile,
+        context: egui::Context,
+    ) {
+        self.start_install_beside(emulator_id.to_string(), profile, context);
     }
 
     /// Removes one copy installed beside (refused when it is chosen, runs or

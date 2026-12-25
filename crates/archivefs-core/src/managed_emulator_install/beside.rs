@@ -29,8 +29,20 @@ pub enum BesideState {
     Removing,
 }
 
+/// Whether the copy plays with the ordinary settings and saves of the
+/// emulator (Shared) or with a folder of its own (Separate). Recorded with the
+/// copy so Play always knows it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum BesideProfile {
+    #[default]
+    Shared,
+    Separate,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BesideJournal {
+    #[serde(default)]
+    pub profile: BesideProfile,
     pub install_id: String,
     pub emulator_id: String,
     pub version: String,
@@ -209,6 +221,25 @@ pub fn install_beside(
     options: &EmulatorDownloadOptions,
     installing_emuwiz_version: Option<String>,
 ) -> Result<ManagedInstallManifest, ManagedInstallError> {
+    install_beside_with(
+        data_root,
+        plan,
+        transport,
+        options,
+        installing_emuwiz_version,
+        BesideProfile::Shared,
+    )
+}
+
+/// [`install_beside`] with the kind of settings-and-saves the copy plays with.
+pub fn install_beside_with(
+    data_root: &Path,
+    plan: &EmulatorDownloadPlan,
+    transport: &dyn EmulatorDownloadTransport,
+    options: &EmulatorDownloadOptions,
+    installing_emuwiz_version: Option<String>,
+    profile: BesideProfile,
+) -> Result<ManagedInstallManifest, ManagedInstallError> {
     let spec = emulator_download_spec(&plan.emulator_id)
         .ok_or_else(|| ManagedInstallError::Unsupported("unknown emulator".into()))?;
     let Some(expected) = plan.expected_sha256.clone() else {
@@ -240,6 +271,7 @@ pub fn install_beside(
         ));
     }
     let mut journal = BesideJournal {
+        profile,
         install_id: id.0.clone(),
         emulator_id: plan.emulator_id.clone(),
         version: plan.release_tag.clone(),
@@ -379,12 +411,48 @@ fn finish_registration(
             "the new program no longer matches what was verified".into(),
         ));
     }
+    // A separate copy's own folder lies OUTSIDE the copy's folder (Undo keeps
+    // it: it may hold new saves). Its two parents exist from the start, as in
+    // any home, because some emulators do not create them.
+    if journal.profile == BesideProfile::Separate {
+        make_profile_folder(&profile_dir_in(installs, &journal.install_id))?;
+    }
     let bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| ManagedInstallError::Manifest(e.to_string()))?;
     write_atomic(&manifest_path(&dir), &bytes)?;
     sync_dir(&dir)?;
     journal.state = BesideState::Registered;
     save(installs, journal)
+}
+
+fn profile_dir_in(installs: &Path, install_id: &str) -> PathBuf {
+    installs
+        .parent()
+        .unwrap_or(installs)
+        .join("profiles")
+        .join(install_id)
+}
+
+/// Where a separate copy's own settings and saves live (`HOME` for its
+/// starts); beside `installs/`, never inside the copy's folder.
+pub fn profile_dir(data_root: &Path, emulator_id: &str, install_id: &str) -> PathBuf {
+    data_root
+        .join("emulators")
+        .join(emulator_id)
+        .join("profiles")
+        .join(install_id)
+}
+
+fn make_profile_folder(dir: &Path) -> Result<(), ManagedInstallError> {
+    use std::os::unix::fs::DirBuilderExt;
+    for sub in [".config", ".local/share"] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir.join(sub))
+            .map_err(io)?;
+    }
+    Ok(())
 }
 
 fn installs_dirs(data_root: &Path) -> Vec<PathBuf> {
