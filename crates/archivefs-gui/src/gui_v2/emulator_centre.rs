@@ -177,6 +177,17 @@ impl App {
     /// version and game systems, and one clear action each. The full
     /// per-emulator setup stays on the existing emulator page.
     pub(super) fn emulator_centre(&mut self, ui: &mut egui::Ui) {
+        // The page that holds the installed versions is open: the engine's
+        // clean-up of an interrupted install runs now (not minutes later), and
+        // what it did is said here, at the very top, until it is closed.
+        let context = ui.ctx().clone();
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                context.clone(),
+            ))
+        });
+        workflows.app.emulator_download_page.poll(&context);
+        super::native_workflows::lifecycle_beside_recovery_notice(ui, &mut workflows.app);
         let all = match &self.environment {
             Some(environment) => tiles(&environment.lifecycle, &environment.play_states),
             None => Vec::new(),
@@ -531,6 +542,24 @@ pub(super) fn projection_status(
     }
 }
 
+/// Which copy Play uses, when there are several. "Using the AppImage" said
+/// nothing when both are AppImages.
+///
+/// `separate`: the choice in force is a version EmuWiz installed beside. Its
+/// program is an AppImage like any other, so the binding alone cannot say so.
+fn using_text(
+    binding: &archivefs_core::emulator_lifecycle::ExactBinding,
+    separate: bool,
+) -> String {
+    match binding {
+        archivefs_core::emulator_lifecycle::ExactBinding::ManagedInstall { .. } => {
+            "Using the version EmuWiz installed".to_owned()
+        }
+        _ if separate => "Using the version EmuWiz installed".to_owned(),
+        _ => "Using your own copy".to_owned(),
+    }
+}
+
 /// Tiles for every emulator, installed ones first, then by name.
 pub(super) fn tiles(
     projections: &[EmulatorLifecycleProjection],
@@ -549,13 +578,21 @@ pub(super) fn tiles(
             EmulatorTile {
                 id: p.emulator_id.clone(),
                 name: display_name(&p.emulator_id),
-                version: chosen.and_then(|i| i.version.version.clone()),
+                // With several copies, only the chosen one's own version is
+                // shown; another copy's version never stands in for it.
+                version: chosen
+                    .filter(|i| i.selected || installs <= 1)
+                    .and_then(|i| i.version.version.clone()),
                 status,
                 systems: systems_for(&p.emulator_id),
                 installs,
-                active: chosen
-                    .filter(|i| i.selected && installs > 1)
-                    .map(|i| format!("Using the {}", install_kind_label(i.installation_type))),
+                active: chosen.filter(|i| i.selected && installs > 1).map(|i| {
+                    // Laid over every other choice, so it is the one in force.
+                    let separate =
+                        archivefs_core::emulator_install_choice::separate_choice(&p.emulator_id)
+                            .is_some();
+                    using_text(&i.exact_binding, separate)
+                }),
                 primary: if matches!(status, TileStatus::Ready | TileStatus::UpdateAvailable) {
                     TileAction::Check
                 } else {
@@ -677,6 +714,21 @@ mod tests {
         assert_eq!(display_name("pcsx2"), "PCSX2");
         assert_eq!(display_name("fs-uae"), "FS-UAE");
         assert_eq!(display_name("flycast"), "Flycast");
+    }
+
+    /// Seen in the window: the chosen second version is an AppImage, and its
+    /// card said "Using your own copy".
+    #[test]
+    fn a_chosen_second_version_is_never_called_your_own_copy() {
+        use archivefs_core::emulator_lifecycle::ExactBinding;
+        let binding = ExactBinding::PortableExecutable {
+            path: "/games/emulators/second.AppImage".into(),
+        };
+        assert_eq!(
+            super::using_text(&binding, true),
+            "Using the version EmuWiz installed"
+        );
+        assert_eq!(super::using_text(&binding, false), "Using your own copy");
     }
 
     #[test]

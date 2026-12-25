@@ -205,3 +205,36 @@ fn assessing_the_records_hashes_each_file_once() {
     assert_eq!(assessment.attention, vec![false]);
     assert_eq!(assessment.undo_targets.len(), 1);
 }
+
+#[test]
+fn the_emulator_card_names_the_new_version_though_the_file_keeps_its_old_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let item = existing_appimage(dir.path(), "Cemu-1.0-x86_64.AppImage");
+    let real = item.executable_path.clone();
+    let card = || crate::emulator_lifecycle::appimage_version_evidence(&real).version;
+    assert_eq!(card().as_deref(), Some("1.0"));
+    let update = update_result(&item);
+    let plan = plan_staged_update(&item, &update, artifact(NEW), QuiescenceEvidence::Stopped);
+    let mut downloader = FixtureDownloader {
+        bytes: NEW.to_vec(),
+    };
+    let journal = execute_staged_update(&plan, &item, &update, stopped, &mut downloader).unwrap();
+    assert_eq!(card().as_deref(), Some("2.0"), "the update, not the name");
+    rollback_staged_update(&journal, stopped).unwrap();
+    assert_eq!(card().as_deref(), Some("1.0"), "Undo is seen as well");
+}
+
+#[test]
+fn a_cut_connection_is_said_in_plain_words() {
+    for (error, words) in [
+        ("io: Peer disconnected", "the connection was cut"),
+        ("timeout: receive body", "the server stopped answering"),
+        (
+            "io: failed to lookup address information",
+            "check your internet",
+        ),
+        ("HTTP 404", "HTTP 404"),
+    ] {
+        assert!(plain_download_words(error).contains(words), "{error}");
+    }
+}

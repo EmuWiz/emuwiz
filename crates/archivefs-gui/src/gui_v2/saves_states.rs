@@ -824,8 +824,9 @@ fn storage_note(ui: &mut egui::Ui, warnings: &[String], kept: usize) {
         ui.colored_label(
             theme::warning(ui),
             format!(
-                "{} not read now: it did not answer in time. {listed} The other locations were read. Your files are unchanged; Refresh tries again.",
-                locations(silent.len())
+                "{} not read now: {} did not answer in time. {listed} The other locations were read. Your files are unchanged; Refresh tries again.",
+                locations(silent.len()),
+                if silent.len() == 1 { "it" } else { "they" }
             ),
         );
         ui.collapsing("Which locations did not answer", |ui| {

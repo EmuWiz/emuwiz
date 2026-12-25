@@ -1460,6 +1460,28 @@ const MAME_UNDO_NOT_NOW: &str = "Undo could not be opened: another arcade job is
 const ORGANISATION_UNDO_RECHECK: &str = "Each file is checked again before it is moved back; anything that changed since is left alone and reported.";
 const ORGANISATION_UNDO_BUSY: &str = "Another organise or rename job is still running. Undo can start when it has finished; nothing was changed.";
 
+pub(super) const NO_OPERATIONS_BUT_OTHERS: &str =
+    "No renames, repairs or organise operations yet. Other changes are listed below.";
+
+/// What the sections below the operations list say, known before the
+/// "nothing yet" card is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OtherSections {
+    None,
+    HaveEntries,
+    NotKnownYet,
+}
+
+fn other_sections(versions_known: bool, versions: bool, titles: bool) -> OtherSections {
+    if titles || (versions_known && versions) {
+        OtherSections::HaveEntries
+    } else if !versions_known {
+        OtherSections::NotKnownYet
+    } else {
+        OtherSections::None
+    }
+}
+
 /// Why the row list is empty, so each cause gets its own words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EmptyCause {
@@ -2052,6 +2074,15 @@ impl super::App {
         }
 
         let result = filter_entries(&view.entries, &view, scoped_game);
+        let other_sections_say = if scoped_game.is_some() {
+            OtherSections::None
+        } else {
+            let (known, versions) = self
+                .review
+                .history_emulator_versions
+                .known_entries(ui.ctx());
+            other_sections(known, versions, self.title_history.has_entries())
+        };
         match result {
             Err(EmptyCause::NoGameHistory) if has_trainer_history || has_bezel_history => {}
             Err(EmptyCause::NoHistory)
@@ -2072,6 +2103,12 @@ impl super::App {
             // Not "no history" before the rename history has answered.
             Err(EmptyCause::NoHistory)
                 if !self.repair_history_read || self.repair_history_failed.is_some() => {}
+            // The card only when no section has anything: another section's
+            // entries (installed versions, title changes) are listed below.
+            Err(EmptyCause::NoHistory) if other_sections_say == OtherSections::NotKnownYet => {}
+            Err(EmptyCause::NoHistory) if other_sections_say == OtherSections::HaveEntries => {
+                ui.label(NO_OPERATIONS_BUT_OTHERS);
+            }
             Err(cause) => {
                 let (title, body) = empty_copy(cause);
                 super::imagery::empty_state(
@@ -2187,6 +2224,9 @@ impl super::App {
             // System choices: the library's own assignment history, undone
             // by the Review identity page's own actions.
             super::history_system_choices::show(ui, self);
+            if let Some(route) = super::history_emulator_versions::show(ui, self) {
+                go = Some(route);
+            }
             super::history_removed_catalogues::show(ui, self);
         }
 
@@ -3535,3 +3575,29 @@ fn show_preview(
 
 #[cfg(test)]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod other_sections_tests {
+    use super::*;
+
+    #[test]
+    fn the_empty_card_waits_for_and_yields_to_the_other_sections() {
+        assert_eq!(other_sections(true, false, false), OtherSections::None);
+        assert_eq!(
+            other_sections(true, true, false),
+            OtherSections::HaveEntries
+        );
+        assert_eq!(
+            other_sections(true, false, true),
+            OtherSections::HaveEntries
+        );
+        assert_eq!(
+            other_sections(false, false, false),
+            OtherSections::NotKnownYet
+        );
+        assert_eq!(
+            other_sections(false, false, true),
+            OtherSections::HaveEntries
+        );
+    }
+}

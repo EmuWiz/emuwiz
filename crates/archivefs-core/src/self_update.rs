@@ -130,7 +130,10 @@ fn fetch_latest_emuwiz_release(
         EMUWIZ_RELEASE_API_URL,
         MAX_RELEASE_METADATA_BYTES,
         &mut buffer,
-        EmulatorTransferContext { cancellation: None },
+        EmulatorTransferContext {
+            cancellation: None,
+            progress: None,
+        },
     );
     if buffer.exceeded {
         return Err(DownloadError::InvalidRelease(

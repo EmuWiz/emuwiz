@@ -8200,6 +8200,76 @@ fn failed_load_app(context: &egui::Context, error: &str) -> App {
     app
 }
 
+#[test]
+fn history_lists_other_emulator_versions_and_says_undo_is_on_the_emulators_page() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.router.current = Route::Section(Section::History);
+    app.review.history_emulator_versions.rows_for_tests(vec![
+        super::history_emulator_versions::Row {
+            at_unix: 1_798_194_660,
+            emulator_id: "ppsspp".into(),
+            sentence: "Version 1.18 was installed beside yours.".into(),
+        },
+    ]);
+    let strings = text(&scroll_to_text(
+        &context,
+        &mut app,
+        [1280.0, 820.0],
+        "Version 1.18 was installed beside yours.",
+    ));
+    assert!(has(&strings, "Emulator versions"), "{strings:?}");
+    assert!(
+        has(&strings, "Version 1.18 was installed beside yours."),
+        "{strings:?}"
+    );
+    assert!(has(&strings, "Open Emulators"), "{strings:?}");
+    assert!(has(&strings, "undone on the Emulators page"), "{strings:?}");
+}
+
+#[test]
+fn the_emulators_page_prepares_the_install_records_as_soon_as_it_is_shown() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    assert!(app.native_workflows.is_none());
+    let _ = page_text(&context, &mut app, Route::Section(Section::EmulatorsFamily));
+    assert!(
+        app.native_workflows.is_some(),
+        "the Emulators page must create the workflows that clean up an interrupted install"
+    );
+}
+
+#[test]
+fn history_says_no_history_only_when_no_section_has_an_entry() {
+    use super::history_view::NO_OPERATIONS_BUT_OTHERS;
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    // Tall enough for the whole page: the card stands below the import and
+    // conversion sections, and only what is inside the window is painted.
+    let history = |app: &mut App| {
+        app.router.current = Route::Section(Section::History);
+        let strings = text(&frame(&context, app, [1280.0, 2600.0]));
+        assert!(
+            has(&strings, "It is history, not the current state"),
+            "{strings:?}"
+        );
+        strings
+    };
+    let none = history(&mut app);
+    assert!(has(&none, "No history yet"), "{none:?}");
+    assert!(!has(&none, NO_OPERATIONS_BUT_OTHERS), "{none:?}");
+    app.review.history_emulator_versions.rows_for_tests(vec![
+        super::history_emulator_versions::Row {
+            at_unix: 1_798_194_660,
+            emulator_id: "ppsspp".into(),
+            sentence: "Version 1.18 was installed beside yours.".into(),
+        },
+    ]);
+    let some = history(&mut app);
+    assert!(!has(&some, "No history yet"), "{some:?}");
+    assert!(has(&some, NO_OPERATIONS_BUT_OTHERS), "{some:?}");
+}
+
 fn page_text(context: &egui::Context, app: &mut App, route: Route) -> Vec<String> {
     app.router.current = route;
     text(&frame(context, app, [1280.0, 720.0]))

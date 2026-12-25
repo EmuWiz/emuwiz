@@ -172,7 +172,21 @@ impl PpssppProfileDiscoveryRoots {
     pub fn from_environment() -> Result<Self, PpssppDiscoveryError> {
         // A chosen copy installed beside with its own settings is judged by
         // its own folder, never by the ordinary one.
-        let own = crate::managed_emulator_install::beside::separate_profile_roots("ppsspp");
+        Self::from_environment_with(
+            crate::managed_emulator_install::beside::separate_profile_roots("ppsspp"),
+        )
+    }
+
+    /// [`Self::from_environment`] for the ordinary folders, also while a copy
+    /// with its own settings is chosen: every other copy keeps its settings
+    /// there, and is judged by them.
+    pub fn ordinary_from_environment() -> Result<Self, PpssppDiscoveryError> {
+        Self::from_environment_with(None)
+    }
+
+    fn from_environment_with(
+        own: Option<(PathBuf, PathBuf, PathBuf)>,
+    ) -> Result<Self, PpssppDiscoveryError> {
         let home = match &own {
             Some((home, _, _)) => home.clone(),
             None => env::var_os("HOME")

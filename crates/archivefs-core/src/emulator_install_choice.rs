@@ -1097,20 +1097,31 @@ pub fn found_by_launch<'a>(
 /// does a separate-copy choice for the same emulator go (choosing another
 /// version replaces it).
 pub fn set(emulator_id: &str, choice: Option<Choice>) {
-    change(emulator_id, |layers, id| {
+    let _ = set_checked(emulator_id, choice);
+}
+
+/// [`set`], saying whether the choice was written. `Err`: it holds for this
+/// run only ([`CHOICE_NOT_SAVED_SENTENCE`]); never reported as saved.
+pub fn set_checked(emulator_id: &str, choice: Option<Choice>) -> Result<(), ChoiceNotSaved> {
+    let saved = change(emulator_id, |layers, id| {
         match choice {
             Some(choice) => layers.old.insert(id.to_string(), choice),
             None => layers.old.remove(id),
         };
         layers.separate.remove(id);
     });
+    if saved { Ok(()) } else { Err(ChoiceNotSaved) }
 }
 
 /// Saves (or clears) a choice that is a copy installed beside with its OWN
 /// settings and saves. It goes into the separate file only: the old file is
 /// not touched (dev.10.6 would not know the separation).
-pub fn set_separate(emulator_id: &str, choice: Option<Choice>) {
-    change(emulator_id, |layers, id| match choice {
+/// Says whether the choice was written (as [`set_checked`]).
+pub fn set_separate_checked(
+    emulator_id: &str,
+    choice: Option<Choice>,
+) -> Result<(), ChoiceNotSaved> {
+    let saved = change(emulator_id, |layers, id| match choice {
         Some(choice) => {
             layers.separate.insert(id.to_string(), choice);
         }
@@ -1118,26 +1129,37 @@ pub fn set_separate(emulator_id: &str, choice: Option<Choice>) {
             layers.separate.remove(id);
         }
     });
+    if saved { Ok(()) } else { Err(ChoiceNotSaved) }
 }
 
-/// Sets or clears the OLD layer only, leaving a separate choice as it is (the
-/// Undo of an ordinary copy that lies hidden under a chosen separate one).
-pub fn set_old_only(emulator_id: &str, choice: Option<Choice>) {
-    change(emulator_id, |layers, id| match choice {
-        Some(choice) => {
-            layers.old.insert(id.to_string(), choice);
+/// One emulator's choice in both layers: the old one and the separate one.
+pub type LayerPair = (Option<Choice>, Option<Choice>);
+
+/// Puts `new` in place of `seen`, both layers in one step, and only while they
+/// still say what was seen (the Undo of a copy beside). `false`: a person
+/// chose something meanwhile; their press stays and nothing was changed.
+pub fn replace_layers_if_unchanged(emulator_id: &str, seen: &LayerPair, new: LayerPair) -> bool {
+    let mut replaced = false;
+    let _ = change(emulator_id, |layers, id| {
+        if layers.old.get(id) != seen.0.as_ref() || layers.separate.get(id) != seen.1.as_ref() {
+            return;
         }
-        None => {
-            layers.old.remove(id);
+        replaced = true;
+        for (layer, choice) in [(&mut layers.old, new.0), (&mut layers.separate, new.1)] {
+            match choice {
+                Some(choice) => layer.insert(id.to_string(), choice),
+                None => layer.remove(id),
+            };
         }
     });
+    replaced
 }
 
 /// One change to the layers, saved old file first, then the separate file.
-fn change(emulator_id: &str, edit: impl FnOnce(&mut Layers, &str)) {
+fn change(emulator_id: &str, edit: impl FnOnce(&mut Layers, &str)) -> bool {
     let id = key(emulator_id);
     let edit = match change_in_memory(&id, edit) {
-        Ok(()) => return,
+        Ok(()) => return !save_fails_for_test(),
         Err(edit) => edit,
     };
     let mut cache = CACHE
@@ -1147,17 +1169,29 @@ fn change(emulator_id: &str, edit: impl FnOnce(&mut Layers, &str)) {
     let before = layers.clone();
     edit(&mut layers, &id);
     // An unreadable file is never saved over: the choice holds for this run.
-    if unreadable_choices_file().is_none()
-        && let (Ok(old), Ok(separate)) = (
+    let saved = unreadable_choices_file().is_none()
+        && match (
             crate::app_dirs::config_path(FILE_NAME),
             crate::app_dirs::config_path(SEPARATE_FILE_NAME),
-        )
-    {
-        let _ = save_layers_changed(&old, &separate, &before, &layers);
-    }
+        ) {
+            (Ok(old), Ok(separate)) => {
+                save_layers_changed(&old, &separate, &before, &layers).is_ok()
+            }
+            _ => false,
+        };
     *cache = Some(layers);
     choices_changed();
+    saved
 }
+
+/// The choice was not written to the choices file: it holds only until
+/// EmuWiz is closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChoiceNotSaved;
+
+/// What a page says when [`set_checked`] returns `Err`.
+pub const CHOICE_NOT_SAVED_SENTENCE: &str =
+    "This choice could not be saved. It holds only until you close EmuWiz.";
 
 /// Forgets which copy of `emulator_id` the player chose: removes that one
 /// entry from the choices files (the old file first, then the separate-copy
@@ -1292,6 +1326,29 @@ fn change_in_memory<F: FnOnce(&mut Layers, &str)>(id: &str, edit: F) -> Result<(
 #[cfg(not(any(test, feature = "test-support")))]
 fn change_in_memory<F: FnOnce(&mut Layers, &str)>(_id: &str, edit: F) -> Result<(), F> {
     Err(edit)
+}
+
+// A test's "the choices file cannot be written", on its own thread only.
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_SAVE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// From here on no choice of this test's thread can be written (or it can
+/// again): for the tests of what a page then says.
+#[cfg(any(test, feature = "test-support"))]
+pub fn choices_cannot_be_saved_for_test(fails: bool) {
+    TEST_SAVE_FAILS.with(|kept| kept.set(fails));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn save_fails_for_test() -> bool {
+    TEST_SAVE_FAILS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn save_fails_for_test() -> bool {
+    false
 }
 
 #[cfg(any(test, feature = "test-support"))]

@@ -1507,6 +1507,19 @@ fn bounded_discovery<T: Send + 'static>(
     }
 }
 
+/// The PPSSPP profiles in the ordinary folders `roots` names, whatever copy is
+/// chosen; `beside` (the chosen version with its own settings) is not one of
+/// their programs.
+fn ordinary_ppsspp_profiles(
+    mut roots: PpssppProfileDiscoveryRoots,
+    beside: &Path,
+) -> PpssppProfileDiscovery {
+    roots
+        .explicit_executables
+        .retain(|path| !crate::emulator_install_choice::same_program(path, beside));
+    crate::emulator_install_choice::without_choice(|| discover_ppsspp_profiles(&roots))
+}
+
 impl DiscoveredProfiles {
     /// Discovers Dolphin, PCSX2, PPSSPP, DuckStation, xemu and RPCS3
     /// profiles from their documented paths, plus Xenia from the supplied
@@ -1519,6 +1532,31 @@ impl DiscoveredProfiles {
             explicit_xenia_roots,
             &DiscoveredProfilesOverrides::default(),
         )
+    }
+
+    /// As [`Self::from_environment`], for the inventories of SAVES: PPSSPP is
+    /// always looked for in the player's ordinary folders. While a version
+    /// installed beside with its own settings is chosen, the ordinary discovery
+    /// names that version's own folder, so the save places Save Centre's card
+    /// search and the saves report look in would follow the chosen copy, not
+    /// the player's folders.
+    pub fn for_saves() -> Self {
+        let mut profiles = Self::from_environment(Vec::new());
+        let own = crate::managed_emulator_install::beside::separate_profile_roots("ppsspp")
+            .and(crate::emulator_install_choice::chosen_program("ppsspp"));
+        if let Some(program) = own {
+            profiles.ppsspp = bounded_discovery(
+                crate::persistent_state_inventory::StateEmulator::Ppsspp.as_str(),
+                move || {
+                    PpssppProfileDiscoveryRoots::ordinary_from_environment()
+                        .map_err(|error| {
+                            format!("PPSSPP profiles could not be discovered: {error}")
+                        })
+                        .map(|roots| ordinary_ppsspp_profiles(roots, &program))
+                },
+            );
+        }
+        profiles
     }
 
     /// Like [`Self::from_environment`], but also folds in any
@@ -4709,6 +4747,50 @@ mod tests {
                 .evidence
                 .iter()
                 .any(|line| line.contains("some titles may require it"))
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod ordinary_saves_tests {
+    use super::*;
+
+    /// A version installed beside with its own settings is chosen: the saves
+    /// of the player's own PPSSPP are still the ones Save Centre lists.
+    #[test]
+    fn a_chosen_separate_ppsspp_never_hides_the_ordinary_saves() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = test_guard();
+        let folder = tempfile::tempdir().unwrap();
+        let config = folder.path().join("home/.config");
+        let saves = config.join("ppsspp/PSP/SAVEDATA");
+        std::fs::create_dir_all(saves.join("ULUS00001DATA")).unwrap();
+        let beside = folder.path().join("beside.AppImage");
+        std::fs::write(&beside, b"x").unwrap();
+        std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        set_in_memory_for_test(
+            "ppsspp",
+            Some(Choice::Path {
+                path: beside.clone(),
+            }),
+        );
+        let mut roots = PpssppProfileDiscoveryRoots::ordinary_from_environment().unwrap();
+        roots.home = folder.path().join("home");
+        roots.xdg_config_home = config;
+        roots.xdg_data_home = folder.path().join("home/.local/share");
+        roots.path_override = Some(Vec::new());
+        roots.explicit_executables = vec![beside.clone()];
+        let found = ordinary_ppsspp_profiles(roots, &beside);
+        set_in_memory_for_test("ppsspp", None);
+        assert!(found.profiles.iter().any(|p| p.savedata_path == saves));
+        assert!(
+            found
+                .profiles
+                .iter()
+                .flat_map(|p| &p.executable_candidates)
+                .all(|program| program.path != beside),
+            "the version beside does not own these saves"
         );
     }
 }

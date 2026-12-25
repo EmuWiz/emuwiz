@@ -473,6 +473,14 @@ pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
     }
 }
 
+/// The receipts History lists: one still Applying is never shown as done.
+fn listed_receipts(receipts: Vec<TitleReceipt>) -> Vec<TitleReceipt> {
+    receipts
+        .into_iter()
+        .filter(|receipt| receipt.state != TitleState::Applying)
+        .collect()
+}
+
 /// The title changes listed on the History page.
 #[derive(Default)]
 pub(in crate::gui_v2) struct TitleHistory {
@@ -484,6 +492,31 @@ pub(in crate::gui_v2) struct TitleHistory {
 }
 
 impl TitleHistory {
+    /// Reads the receipts again when they are older than five seconds. Not
+    /// under test: the folder is the person's real data folder.
+    fn refresh(&mut self, dir: &Path) {
+        if !cfg!(test)
+            && self
+                .read_at
+                .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
+        {
+            // A receipt still Applying is never shown as done (its change may
+            // not have reached the library; the next title change settles it
+            // on the worker).
+            self.receipts = listed_receipts(title_receipts(dir));
+            self.read_at = Some(Instant::now());
+        }
+    }
+
+    /// Whether the section has anything to list (History decides its
+    /// "nothing yet" card from this before the section is drawn).
+    pub(in crate::gui_v2) fn has_entries(&mut self) -> bool {
+        if let Ok(dir) = default_title_receipt_dir() {
+            self.refresh(&dir);
+        }
+        !self.receipts.is_empty()
+    }
+
     /// Draws the section; true once an Undo has changed the library.
     pub(in crate::gui_v2) fn show(&mut self, ui: &mut egui::Ui, database: Option<&Path>) -> bool {
         let Ok(dir) = default_title_receipt_dir() else {
@@ -498,15 +531,7 @@ impl TitleHistory {
             self.undoing = None;
             self.read_at = None;
         }
-        // Not under test: the folder is the person's real data folder.
-        if !cfg!(test)
-            && self
-                .read_at
-                .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
-        {
-            self.receipts = title_receipts(&dir);
-            self.read_at = Some(Instant::now());
-        }
+        self.refresh(&dir);
         if self.receipts.is_empty() {
             return changed;
         }
@@ -584,6 +609,23 @@ impl TitleHistory {
 
 #[cfg(test)]
 mod own_title_tests {
+    #[test]
+    fn a_receipt_still_applying_is_not_listed() {
+        let receipt = |id: &str, state| TitleReceipt {
+            id: id.to_owned(),
+            created_at_unix: 1,
+            state,
+            changes: Vec::new(),
+        };
+        let listed = listed_receipts(vec![
+            receipt("a", TitleState::Applying),
+            receipt("b", TitleState::Applied),
+            receipt("c", TitleState::Undone),
+        ]);
+        let ids: Vec<&str> = listed.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["b", "c"]);
+    }
+
     use super::*;
 
     #[test]

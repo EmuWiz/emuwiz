@@ -122,6 +122,7 @@ pub(super) struct ReviewUi {
     pub assign_job: Option<(u64, i64)>,
     /// The system choices History lists (its page state is taken while it draws).
     pub history_choices: super::history_system_choices::State,
+    pub history_emulator_versions: super::history_emulator_versions::State,
     pub removed_catalogues: super::history_removed_catalogues::State,
     /// "Get the catalogue and check this game", and what it last said.
     pub get_catalogue: get_catalogue::State,

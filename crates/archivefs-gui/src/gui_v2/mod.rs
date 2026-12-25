@@ -78,6 +78,7 @@ mod hex_workshop;
 mod hex_workshop_large;
 mod history_discovery_import;
 mod history_duckstation;
+mod history_emulator_versions;
 mod history_link_repair;
 mod history_removed_catalogues;
 mod history_retroarch_cheats;
@@ -4759,7 +4760,14 @@ impl eframe::App for App {
         archivefs_core::identity_source::hashing::mark_interface_thread();
         // The Emulators card asks for the installations to be read again after
         // a copy was installed beside, undone or chosen.
-        if native_workflows::take_installations_changed(ui.ctx()) {
+        let updated = self.native_workflows.as_mut().is_some_and(|workflows| {
+            workflows
+                .app
+                .emulator_readiness
+                .emulator_inventory_page
+                .take_installations_changed()
+        });
+        if native_workflows::take_installations_changed(ui.ctx()) | updated {
             self.refresh_environment(ui.ctx());
         }
         if std::mem::take(&mut self.pcsx2_controller.open_setup)

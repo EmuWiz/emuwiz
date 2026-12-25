@@ -32,7 +32,7 @@ pub struct ConfiguredStateInventory {
 /// Build an inventory from the existing, read-only profile discovery surfaces.
 /// Missing configured paths are reported as unavailable rather than empty.
 pub fn inventory_configured_state() -> ConfiguredStateInventory {
-    let profiles = DiscoveredProfiles::from_environment(Vec::new());
+    let profiles = DiscoveredProfiles::for_saves();
     inventory_discovered_profiles(&profiles)
 }
 
@@ -42,7 +42,7 @@ pub fn inventory_configured_state() -> ConfiguredStateInventory {
 /// emulator's version and took ~4.5 s of each Save Centre check on the owner's
 /// computer copy (2026-12-23), while no save location depends on it.
 pub fn inventory_configured_save_locations() -> ConfiguredStateInventory {
-    let profiles = DiscoveredProfiles::from_environment(Vec::new());
+    let profiles = DiscoveredProfiles::for_saves();
     inventory_profiles(&profiles, 0)
 }
 

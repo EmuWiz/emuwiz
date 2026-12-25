@@ -38,6 +38,7 @@ fn gui_fixture_update(
         save_state_warning: false,
     };
     let artifact = UpdateArtifact {
+        size: None,
         version: "2.0".into(),
         channel: BuildChannel::Stable,
         url: "https://example.invalid/synthetic".into(),
@@ -359,6 +360,7 @@ fn unknown_process_visibility_is_labelled_differently_from_a_running_emulator() 
     let root = tempfile::tempdir().unwrap();
     let (install, update, _) = gui_fixture_update(root.path());
     let artifact = UpdateArtifact {
+        size: None,
         version: "2.0".into(),
         channel: BuildChannel::Stable,
         url: "https://example.invalid/synthetic".into(),

@@ -58,6 +58,7 @@ impl UpdateBackend for Fixture {
             return Err(error.into());
         }
         Ok(UpdateArtifact {
+            size: None,
             version: "2.0".into(),
             channel: BuildChannel::Stable,
             url: "https://example.invalid/synthetic".into(),
@@ -842,6 +843,56 @@ fn updated_is_said_from_the_fresh_read_also_for_a_linked_program() {
         ..Default::default()
     });
     page.blue.updated_claim = Some(claim("2.0"));
+    page.confirm_updated_claim();
+    let said = page.feedback.unwrap();
+    assert!(said.contains("Updated Cemu from 1.0 to 2.0"), "{said}");
+}
+
+#[test]
+fn the_newest_file_with_another_number_of_its_own_is_no_missing_update() {
+    let mut result = result_with(UpdateStatus::UpToDate);
+    result.available_version = Some("2.6".into());
+    result.installed_version = Some("2.0".into());
+    let said = versions_sentence(&result);
+    assert!(said.contains("newest official release, 2.6"), "{said}");
+    assert!(!said.contains("You have"), "{said}");
+    result.installed_version = Some("v2.6".into());
+    assert_eq!(versions_sentence(&result), "You have v2.6; newest is 2.6");
+    result.status = UpdateStatus::UpdateAvailable;
+    result.installed_version = Some("2.0".into());
+    assert_eq!(versions_sentence(&result), "You have 2.0; newest is 2.6");
+}
+
+#[test]
+fn the_review_names_the_size_or_says_that_it_is_not_known() {
+    assert_eq!(download_size_words(Some(61_331_557)), "61.3 MB");
+    assert_eq!(
+        download_size_words(None),
+        "size not stated by the publisher"
+    );
+}
+
+/// An update of a program the list does not find again (in a folder of its
+/// own) is still said with both versions, from the record of exactly this file.
+#[test]
+fn an_update_the_list_misses_is_said_from_its_own_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut page, installation) = fixture_page(dir.path(), Fixture::ok());
+    review(&mut page, &installation);
+    let ctx = egui::Context::default();
+    page.confirmation = "UPDATE CEMU".into();
+    page.start_apply(&ctx);
+    settle(&mut page);
+    assert!(page.take_installations_changed(), "the cards are told");
+    let journal = page.review_journal.clone().expect("Undo is offered");
+    page.inventory = Some(EmulatorInventory::default());
+    page.blue.updated_claim = Some(UpdatedClaim {
+        target: journal.target_path.clone(),
+        label: "Cemu".into(),
+        old_version: journal.old_version.clone(),
+        new_version: journal.new_version.clone(),
+        rollback: journal.rollback_path.clone(),
+    });
     page.confirm_updated_claim();
     let said = page.feedback.unwrap();
     assert!(said.contains("Updated Cemu from 1.0 to 2.0"), "{said}");

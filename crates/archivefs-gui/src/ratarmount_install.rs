@@ -349,6 +349,7 @@ mod tests {
     fn offer(size: Option<u64>) -> tool::Offer {
         tool::Offer {
             plan: EmulatorDownloadPlan {
+                asset_size: None,
                 emulator_id: "ratarmount".into(),
                 display_name: "Ratarmount".into(),
                 distribution: EmulatorDistribution::GithubAppImage,

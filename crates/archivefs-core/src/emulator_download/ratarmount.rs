@@ -139,6 +139,7 @@ pub fn resolve_plan(
         .find(|sized| sized.name == asset.name)
         .and_then(|sized| sized.size);
     let plan = EmulatorDownloadPlan {
+        asset_size: None,
         emulator_id: ID.into(),
         display_name: SPEC.display_name.into(),
         distribution: EmulatorDistribution::GithubAppImage,
@@ -466,6 +467,7 @@ mod tests {
 
     fn asset(name: &str, digest: Option<String>) -> ReleaseAsset {
         ReleaseAsset {
+            size: None,
             name: name.into(),
             download_url: format!(
                 "https://github.com/mxmlnkn/ratarmount/releases/download/v1.3.0/{name}"

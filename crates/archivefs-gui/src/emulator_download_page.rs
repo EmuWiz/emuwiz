@@ -10,6 +10,7 @@
 //! means "Ready to play".
 
 mod side_by_side;
+use archivefs_core::managed_emulator_install::beside::BesideRecovery;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -120,9 +121,6 @@ pub(crate) enum EmulatorDownloadPageAction {
     Cancel(String),
     /// Dismiss a terminal (Complete / Failed / Cancelled) card for `id`.
     Dismiss(String),
-    /// Download the newest official release and put it beside the current
-    /// copy, changing nothing that starts.
-    InstallBeside(String),
     /// Undo one copy installed beside: (emulator id, install id).
     UndoBeside(String, String),
 }
@@ -169,6 +167,8 @@ pub(crate) struct BesideCopy {
     pub(crate) undo_note: String,
     /// The program of that copy (what "use this version" chooses).
     pub(crate) program: PathBuf,
+    /// The program file is not there any more (found when the list was read).
+    pub(crate) program_missing: bool,
 }
 
 /// Everything a page needs to draw the feature; nothing here draws.
@@ -179,6 +179,27 @@ pub(crate) struct BesideView {
     pub(crate) received: u64,
     pub(crate) total: Option<u64>,
     pub(crate) copies: Vec<BesideCopy>,
+    /// What the start-up recovery did, one note per copy, until the person
+    /// closes it ([`EmulatorDownloadPageState::dismiss_beside_recovered`]).
+    pub(crate) recovered: Vec<BesideRecoveryNote>,
+}
+
+/// One thing the recovery at start did for a copy installed beside.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BesideRecoveryNote {
+    /// The emulator whose folder it was found in.
+    pub(crate) emulator_id: String,
+    pub(crate) outcome: BesideRecoveryKind,
+    /// Plain words, ready to show.
+    pub(crate) sentence: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BesideRecoveryKind {
+    InstallFinished,
+    InstallRemoved,
+    UndoFinished,
+    LeftAsItWas,
 }
 
 /// The emulator whose plan should be scrolled into view once it appears.
@@ -196,8 +217,16 @@ pub(crate) struct EmulatorDownloadPageState {
     beside_message: Option<String>,
     /// Finished copies beside the player's own (from EmuWiz's own records).
     beside_copies: Vec<archivefs_core::managed_emulator_install::beside::BesideJournal>,
+    /// What the page shows for each copy, worked out when the list is read
+    /// and after every choice (never per frame: it reads the saved choices).
+    beside_listed: Vec<BesideCopy>,
     /// Unfinished installs were looked at once, at the app's start.
     beside_recovered: bool,
+    /// The worker of that look (it may check, finish or remove a copy); no
+    /// install or Undo beside starts until it is done.
+    beside_recovery: Option<Receiver<Vec<(String, String, BesideRecovery)>>>,
+    /// Notes from the recovery at start, kept until the person closes them.
+    beside_recovery_notes: Vec<BesideRecoveryNote>,
     beside_finished: Option<BesideFinished>,
     side_by_side_reviews: BTreeMap<
         &'static str,
@@ -300,8 +329,9 @@ impl EmulatorDownloadPageState {
             self.refresh();
         }
         if !self.beside_recovered {
-            self.recover_beside_at_start();
+            self.recover_beside_at_start(context);
         }
+        self.poll_beside_recovery(context);
         // Live progress for whatever operation is running.
         if let Some((id, _)) = &self.task {
             let key = catalogue_id(id);
@@ -352,7 +382,7 @@ impl EmulatorDownloadPageState {
                 ok: false,
                 profile_folder: None,
                 choice_change: archivefs_core::managed_emulator_install::beside::BesideChoiceChange::Unchanged,
-                sentence: "The worker stopped before it finished. If a copy was being installed, EmuWiz finishes or removes it the next time it starts.".into(),
+                sentence: "The worker stopped before it finished. If a copy was being installed, EmuWiz finishes or removes it when you next start EmuWiz and open Emulators.".into(),
             }),
             Err(TryRecvError::Disconnected) if self.side_by_side_busy => {
                 TaskResult::SideBySide(Box::new(Err(
@@ -463,9 +493,6 @@ impl EmulatorDownloadPageState {
                 if let Some(cancellation) = &self.cancellation {
                     cancellation.cancel();
                 }
-            }
-            EmulatorDownloadPageAction::InstallBeside(id) => {
-                self.start_install_beside(id, BesideProfile::Shared, context)
             }
             EmulatorDownloadPageAction::UndoBeside(id, install) => {
                 self.start_undo_beside(id, install, context)
@@ -816,8 +843,17 @@ impl EmulatorDownloadPageState {
                 }
             }
             EmulatorDownloadEntryState::NotInstalled => {
+                let beside = self
+                    .beside_listed
+                    .iter()
+                    .any(|copy| copy.emulator_id == spec.id);
                 ui.label(format!(
-                    "Not installed by EmuWiz. Download the official {} AppImage from {}.",
+                    "{} Download the official {} AppImage from {}.",
+                    if beside {
+                        "EmuWiz has installed another version beside yours (see Emulators); no main copy was installed by EmuWiz."
+                    } else {
+                        "Not installed by EmuWiz."
+                    },
                     spec.official_project, spec.project_url
                 ));
             }
@@ -949,8 +985,6 @@ impl EmulatorDownloadPageState {
             ),
         );
 
-        show_side_by_side_assessment(ui, plan);
-
         let confirmed = matches!(state, EmulatorDownloadEntryState::AwaitingConfirmation(_));
         if plan.replaces_existing_managed {
             widgets::banner(
@@ -984,20 +1018,6 @@ impl EmulatorDownloadPageState {
         });
         action
     }
-}
-
-/// Read-only recovery slice; this cannot dispatch an installation action.
-fn show_side_by_side_assessment(ui: &mut egui::Ui, plan: &EmulatorDownloadPlan) {
-    use archivefs_core::emulator_download::side_by_side;
-    ui.group(|ui| {
-        ui.strong("Side-by-side AppImage readiness");
-        match side_by_side::assess_metadata(plan) {
-            Ok(()) => { ui.label("Declared release metadata is consistent with the configured source and published SHA-256. Publisher authenticity and executable bytes have not been verified by this assessment."); }
-            Err(reason) => { ui.label(format!("Metadata refused: {}", reason.explanation())); }
-        }
-        ui.label(side_by_side::DISABLED_REASON);
-        ui.label("Installing from this review is not available yet. Download emulator offers PCSX2 and PPSSPP; for the others, use the project's official page, then EmuWiz finds the program.");
-    });
 }
 
 /// Resolve a possibly-arbitrary id string to a `'static` catalogue id, or
@@ -1081,7 +1101,7 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn side_by_side_assessment_is_reachable_in_bootstrap_confirmation() {
+    fn the_old_side_by_side_readiness_group_is_gone_from_bootstrap_confirmation() {
         fn text(shape: &egui::epaint::Shape, lines: &mut Vec<String>) {
             match shape {
                 egui::epaint::Shape::Text(t) => lines.push(t.galley.text().to_string()),
@@ -1115,17 +1135,20 @@ mod tests {
             text(&shape.shape, &mut lines);
         }
         let text = lines.join("\n");
-        assert!(text.contains("Side-by-side AppImage readiness"), "{text}");
+        // The developer-language readiness group is gone; the plan itself is shown.
+        assert!(!text.contains("Side-by-side AppImage readiness"), "{text}");
         assert!(
-            text.contains("Side-by-side installation is disabled"),
+            !text.contains("Side-by-side installation is disabled"),
             "{text}"
         );
-        assert!(text.contains("Metadata refused:"), "{text}");
+        assert!(!text.contains("Metadata refused:"), "{text}");
+        assert!(text.contains("Checksum"), "{text}");
         assert!(state.task.is_none());
     }
 
     fn plan(id: &str, replaces: bool, dest: PathBuf) -> EmulatorDownloadPlan {
         EmulatorDownloadPlan {
+            asset_size: None,
             emulator_id: id.to_string(),
             display_name: "PCSX2".into(),
             distribution: EmulatorDistribution::GithubAppImage,

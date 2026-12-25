@@ -188,6 +188,7 @@ fn review_metadata(
         return Err("Source identity does not match the curated publisher catalogue.".into());
     }
     let asset = ReleaseAsset {
+        size: None,
         name: plan.asset_name.clone(),
         download_url: plan.asset_url.clone(),
         digest: plan.upstream_digest.clone(),
@@ -500,6 +501,7 @@ mod tests {
             .collect::<String>();
         let spec = emulator_download_spec("pcsx2").unwrap();
         let plan = EmulatorDownloadPlan {
+            asset_size: None,
             emulator_id: spec.id.into(),
             display_name: spec.display_name.into(),
             distribution: spec.distribution,

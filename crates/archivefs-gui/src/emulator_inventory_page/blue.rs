@@ -216,6 +216,8 @@ pub(super) struct BlueUpdateState {
     /// An update the route reports as done: "Updated" is said only after the
     /// next fresh read of that installation shows the new version.
     pub(super) updated_claim: Option<UpdatedClaim>,
+    /// An update or Undo changed a program and the emulator cards do not know.
+    pub(super) installations_changed: bool,
     /// Saved update records have been read once for this page.
     pub(super) records_loaded: bool,
     /// The review's file facts, read once per review (never per frame):
@@ -726,7 +728,13 @@ impl EmulatorInventoryPageState {
                 self.error = Some("Still checking earlier updates. Try again in a moment.".into());
             }
             Some(Intent::Apply) => self.start_apply(&ctx),
-            Some(Intent::ReviewUndo(target)) => self.review_undo_for(&target),
+            Some(Intent::ReviewUndo(target)) => {
+                self.review_undo_for(&target);
+                if self.review_journal.is_some() {
+                    ctx.data_mut(|data| data.insert_temp(undo_review_opened(), true));
+                    ctx.request_repaint();
+                }
+            }
             Some(Intent::Undo) => self.start_undo(&ctx),
             Some(Intent::Recover(record, journal)) => self.start_recover(&ctx, record, *journal),
             Some(Intent::Maint(action)) => self.start_maintenance(&ctx, action),
@@ -767,10 +775,6 @@ impl EmulatorInventoryPageState {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(result.emulator.label());
-                        if let Some(row) = &row {
-                            // Two installs of one emulator stay clearly apart.
-                            ui.label(format!("({})", row.install_label));
-                        }
                         if installation.is_some_and(|i| i.preferred == Some(true)) {
                             ui.colored_label(egui::Color32::from_rgb(110, 190, 120), "Your preferred install");
                         }
@@ -783,11 +787,12 @@ impl EmulatorInventoryPageState {
                             },
                         );
                     });
-                    ui.label(format!(
-                        "You have {}; newest is {}",
-                        result.installed_version.as_deref().unwrap_or("a version EmuWiz cannot read"),
-                        result.available_version.as_deref().unwrap_or("not known yet")
-                    ));
+                    if let Some(row) = &row {
+                        // Two installs of one emulator stay clearly apart. On
+                        // its own line, because it can hold a long folder.
+                        ui.label(row.install_label.as_str());
+                    }
+                    ui.label(versions_sentence(result));
                     // Where the file is and why a check was uncertain are
                     // for troubleshooting, not for the first glance.
                     egui::CollapsingHeader::new("Advanced Details")
@@ -955,6 +960,7 @@ impl EmulatorInventoryPageState {
         for (label, value) in [
             ("Installed version", plan.installed_version.clone()),
             ("New version", plan.new_version.clone()),
+            ("Download", download_size_words(plan.artifact.size)),
             ("Installed at", plan.target_path.display().to_string()),
             (
                 "How it is installed",
@@ -1153,8 +1159,8 @@ impl EmulatorInventoryPageState {
                 ui.heading("Undo an update");
                 heading = true;
             }
-            ui.horizontal_wrapped(|ui| {
-                ui.label(target.display().to_string());
+            ui.label(target.display().to_string());
+            ui.push_id(&target, |ui| {
                 if ui
                     .add_enabled(!busy, egui::Button::new("Review Undo"))
                     .clicked()
@@ -1164,7 +1170,7 @@ impl EmulatorInventoryPageState {
             });
         }
         if let Some(journal) = self.review_journal.clone() {
-            ui.group(|ui| {
+            let review = ui.group(|ui| {
                 ui.strong(format!("Undo {} update", journal.emulator.label()));
                 let earlier = if journal.old_version == archivefs_core::emulator_update::UNKNOWN_VERSION {
                     "the earlier".to_string()
@@ -1200,6 +1206,14 @@ impl EmulatorInventoryPageState {
                     self.blue.confirm_undo = true;
                 }
             });
+            // It opens below the list, often out of view: brought into view
+            // once, so the button never seems to do nothing.
+            if ui
+                .data_mut(|data| data.remove_temp::<bool>(undo_review_opened()))
+                .is_some()
+            {
+                review.response.scroll_to_me(Some(egui::Align::Center));
+            }
         }
     }
 
@@ -1250,15 +1264,15 @@ impl EmulatorInventoryPageState {
         for entry in attention {
             match &entry.journal {
                 Ok(journal) => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!(
-                            "{} {} to {}: {:?} — {}",
-                            journal.emulator.label(),
-                            journal.old_version,
-                            journal.new_version,
-                            journal.state,
-                            journal.target_path.display()
-                        ));
+                    ui.label(format!(
+                        "{} {} to {}: {:?} — {}",
+                        journal.emulator.label(),
+                        journal.old_version,
+                        journal.new_version,
+                        journal.state,
+                        journal.target_path.display()
+                    ));
+                    ui.push_id(&entry.path, |ui| {
                         if ui
                             .add_enabled(!busy, egui::Button::new("Recover"))
                             .clicked()
@@ -1286,6 +1300,11 @@ impl EmulatorInventoryPageState {
 
 #[cfg(test)]
 mod tests;
+
+/// Set by "Review Undo" until the review it opened has been drawn once.
+fn undo_review_opened() -> egui::Id {
+    egui::Id::new("emulator_undo_review_opened")
+}
 
 /// The one sentence above the results. "Up to date" is said only when every
 /// emulator was really checked: one that could not be checked is counted and
@@ -1340,6 +1359,34 @@ fn check_summary(results: &[UpdateResult]) -> String {
 
 /// A "newer release" claim with no known installed version is not a confirmed
 /// update: the file only differs from the newest official release.
+/// Which version is installed and which is newest. The newest official file may
+/// call itself something else (Cemu 2.6 says 2.0): then both numbers together
+/// would look like an update that is missing.
+fn versions_sentence(result: &UpdateResult) -> String {
+    let plain = |v: &str| v.trim().trim_start_matches('v').to_owned();
+    match (&result.installed_version, &result.available_version) {
+        (Some(own), Some(newest))
+            if result.status == UpdateStatus::UpToDate && plain(own) != plain(newest) =>
+        {
+            format!(
+                "This is the newest official release, {newest}. The program only calls itself {own}."
+            )
+        }
+        (own, newest) => format!(
+            "You have {}; newest is {}",
+            own.as_deref().unwrap_or("a version EmuWiz cannot read"),
+            newest.as_deref().unwrap_or("not known yet")
+        ),
+    }
+}
+
+fn download_size_words(size: Option<u64>) -> String {
+    size.filter(|bytes| *bytes > 0).map_or_else(
+        || "size not stated by the publisher".into(),
+        |bytes| format!("{:.1} MB", bytes as f64 / 1_000_000.0),
+    )
+}
+
 fn r_unknown(result: &UpdateResult) -> bool {
     result.status == UpdateStatus::UpdateAvailable && result.installed_version.is_none()
 }
