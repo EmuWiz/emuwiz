@@ -137,9 +137,15 @@ impl PlayState {
             sentence: copy.sentence(emulator).unwrap_or_else(|| {
                 copy.same_copy()
                     .and_then(|same| {
+                        use archivefs_core::emulator_install_choice::Found;
+                        use archivefs_core::launch::installation::LaunchInstallation;
+                        let started = match &same.launch {
+                            LaunchInstallation::Flatpak { app_id } => Found::Flatpak(app_id),
+                            _ => Found::Program(&same.program),
+                        };
                         archivefs_core::emulator_install_choice::auto_pick_reason(
                             &emulator.to_ascii_lowercase(),
-                            &same.program,
+                            started,
                         )
                     })
                     .unwrap_or_default()
