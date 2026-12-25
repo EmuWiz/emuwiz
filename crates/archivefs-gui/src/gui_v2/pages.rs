@@ -4461,11 +4461,11 @@ impl App {
                     "Catalogues for {}",
                     archivefs_core::platform::display_name_for(&platform)
                 ));
-                let (label, back) = self
+                let (back, label) = self
                     .review
                     .dat_back
                     .clone()
-                    .unwrap_or(("Back to the game", Route::ReviewIdentity(game)));
+                    .unwrap_or((Route::ReviewIdentity(game), "Back to the game"));
                 if ui.button(label).clicked() {
                     self.review.dat_context = None;
                     self.review.dat_back = None;
