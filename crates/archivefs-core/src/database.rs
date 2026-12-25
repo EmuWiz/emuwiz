@@ -94,6 +94,9 @@ mod newer_schema;
 #[cfg(test)]
 #[path = "database/newer_schema_tests.rs"]
 mod newer_schema_tests;
+#[cfg(test)]
+#[path = "database/page_cache_tests.rs"]
+mod page_cache_tests;
 mod skip_counts;
 #[cfg(test)]
 #[path = "database/skip_counts_tests.rs"]
@@ -1698,6 +1701,15 @@ impl Database {
                 requirements: Vec::new(),
             },
         }))
+    }
+
+    /// Sets this connection's page cache (see [`LIBRARY_PAGE_CACHE`]). The
+    /// setting is memory of this connection only, so a refusal changes
+    /// nothing in the library: the work goes on with the cache it had.
+    fn set_page_cache(&self, size: i64) {
+        if let Err(error) = set_page_cache(&self.connection, size) {
+            log::warn!("library page cache not set to {size}: {error}");
+        }
     }
 
     fn begin_catalogue_refresh(&mut self) -> Result<()> {
@@ -3621,6 +3633,91 @@ fn sqlite_diagnostic(error: &rusqlite::Error) -> DatabaseDiagnostic {
     }
 }
 
+/// The page cache of every library connection, as `PRAGMA cache_size` takes
+/// it: a negative number is KiB, so this is 64 MiB. SQLite's own default,
+/// which every library connection had before, is about 2 MB.
+///
+/// Why it matters: a write transaction that changes more pages than its cache
+/// holds has to write changed pages into the library file before the commit
+/// (it "spills"). Spilling starts when the changed pages reach about nine
+/// tenths of the cache, and from the first spill SQLite holds the exclusive
+/// lock until COMMIT. That is what locked readers out, and it turns each
+/// further row into scattered disk writes.
+///
+/// Measured on 2026-12-25 on a copy of a 1.2 GB library (rollback journal,
+/// synchronous FULL): one write transaction doing a scan's three writes for
+/// 60,000 files, while a reader tried ten times a second.
+///
+/// | page cache | the writes took | readers were refused |
+/// |---|---|---|
+/// | about 2 MB (the default) | 52.2 s | from 0.7 s to the end, 51.6 s |
+/// | 64 MiB (this constant) | 15.1 s | from 8.3 s, when the cache was full, for 7.0 s |
+/// | 512 MiB ([`SCAN_PAGE_CACHE`]) | 15.0 s | only during the commit, 0.5 s |
+///
+/// This is memory of one connection only, used as it is needed and given back
+/// when the connection closes. Nothing about it is stored in the library
+/// file, and the journal, the sync setting, rollback and crash safety are
+/// exactly as before.
+const LIBRARY_PAGE_CACHE: i64 = -65_536;
+
+/// The page cache of the one connection that runs "Search for Games", for as
+/// long as its transaction lasts: 512 MiB, in the same `PRAGMA cache_size`
+/// form as [`LIBRARY_PAGE_CACHE`].
+///
+/// The scan saves all its folders in one transaction, so it changes far more
+/// pages than any other task. With the everyday 64 MiB its changed pages
+/// reached nine tenths of the cache part-way through, SQLite spilled, and
+/// from then until COMMIT it held the exclusive lock: in the measurement
+/// under [`LIBRARY_PAGE_CACHE`], readers were refused for 7.0 s, against
+/// 0.5 s (the commit itself) with 512 MiB. With room for its changed pages
+/// the scan keeps only the lock that lets other tasks go on reading the
+/// library while it works. [`ScanPageCache`] sets this and puts
+/// [`LIBRARY_PAGE_CACHE`] back.
+const SCAN_PAGE_CACHE: i64 = -524_288;
+
+/// Sets `connection`'s page cache to `size` (see [`LIBRARY_PAGE_CACHE`]).
+fn set_page_cache(connection: &Connection, size: i64) -> rusqlite::Result<()> {
+    connection.pragma_update(None, "cache_size", size)
+}
+
+/// Gives a library connection that was just opened [`LIBRARY_PAGE_CACHE`].
+///
+/// SQLite reads the library's table list before it takes this setting, which
+/// needs a moment of shared access to the file. So it is asked without
+/// waiting and its answer is not a reason to refuse the connection: a library
+/// that is locked at this instant, or cannot be read at all, is reported by
+/// the caller's own first statement in the caller's own words and after the
+/// caller's own bounded wait, exactly as before this setting existed. Such a
+/// connection keeps SQLite's default cache; nothing else about it differs.
+fn give_page_cache_at_open(connection: &Connection) {
+    if connection.busy_timeout(Duration::ZERO).is_ok() {
+        let _ = set_page_cache(connection, LIBRARY_PAGE_CACHE);
+    }
+}
+
+/// Holds [`SCAN_PAGE_CACHE`] on a library connection for the length of a scan
+/// and puts [`LIBRARY_PAGE_CACHE`] back when dropped, so every way out of the
+/// scan restores it: saved, failed, refused before it began, or a panic.
+/// Raised before the scan's transaction begins and dropped after it has ended.
+struct ScanPageCache<'d>(&'d mut Database);
+
+impl<'d> ScanPageCache<'d> {
+    fn raise(database: &'d mut Database) -> Self {
+        database.set_page_cache(SCAN_PAGE_CACHE);
+        Self(database)
+    }
+
+    fn database(&mut self) -> &mut Database {
+        self.0
+    }
+}
+
+impl Drop for ScanPageCache<'_> {
+    fn drop(&mut self) {
+        self.0.set_page_cache(LIBRARY_PAGE_CACHE);
+    }
+}
+
 fn open_connection(path: &Path) -> Result<Connection> {
     open_connection_with(path, true)
 }
@@ -3636,6 +3733,7 @@ fn open_connection_with(path: &Path, create: bool) -> Result<Connection> {
     let connection = Connection::open_with_flags(path, flags).map_err(|error| {
         ArchiveFsError::Database(format!("failed to open {}: {error}", path.display()))
     })?;
+    give_page_cache_at_open(&connection);
     connection
         .busy_timeout(Duration::from_secs(5))
         .map_err(|error| {
@@ -3662,6 +3760,7 @@ pub(crate) fn open_read_only_connection(path: &Path) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|error| read_only_database_error(path, "open database", &error))?;
+    give_page_cache_at_open(&connection);
     // Read-only callers share the writer's bounded wait policy. Without a
     // busy handler SQLite can report SQLITE_BUSY immediately while a normal
     // catalogue refresh briefly owns the database lock, making Sources and
@@ -12442,6 +12541,11 @@ pub(crate) fn scan_and_persist_folders_controlled(
         folders.iter().map(|folder| folder.path.as_path()),
     )
     .map_err(ArchiveFsError::Database)?;
+    // The scan's larger page cache, from before its transaction begins. The
+    // guard puts the everyday one back on every way out of this function,
+    // which is always after the commit or rollback below.
+    let mut scan_cache = ScanPageCache::raise(database);
+    let database = scan_cache.database();
     database.begin_catalogue_refresh()?;
     // From here until the commit or rollback below: a closing EmuWiz does
     // not end the process once this transaction has written into the
