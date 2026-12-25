@@ -2457,8 +2457,13 @@ impl NativeWorkflows {
         } else {
             roots
         };
+        let claim = zip_once_claim(
+            self.app.emulator_readiness.launch_choices.once.as_ref(),
+            &system,
+        );
         self.app.launch_standalone.start_disc_zip(
             launch_readiness_page::disc_zip::DiscZipRequest::new(zip, roots),
+            claim,
         );
         self.app.launch_system_trial = None;
         PlayOutcome::Started
@@ -8838,6 +8843,22 @@ const PLAY_WAIT_REPAINT: std::time::Duration = std::time::Duration::from_millis(
 fn still_checking(kind: launch_readiness_page::GamerBlockerKind) -> bool {
     use launch_readiness_page::GamerBlockerKind::{CheckingGame, EmulatorNotChecked};
     matches!(kind, CheckingGame | EmulatorNotChecked)
+}
+
+/// The claim an Xbox ZIP start makes with a one-time xemu choice: only a choice
+/// for the Xbox's own xemu, which the start uses up when it has started.
+fn zip_once_claim(
+    once: Option<&archivefs_core::launch::launch_choice::LaunchOnceChoice>,
+    system: &str,
+) -> Option<launch_readiness_page::launch_choice::UseClaim> {
+    let once = once?;
+    (system.eq_ignore_ascii_case("Xbox")
+        && once.platform_id.eq_ignore_ascii_case("Xbox")
+        && once.option_id.starts_with("standalone/xemu/"))
+    .then(|| launch_readiness_page::launch_choice::UseClaim {
+        game_key: once.game_key.clone(),
+        option_id: once.option_id.clone(),
+    })
 }
 
 /// A pending Play is live for its own game while its Launch page is drawn

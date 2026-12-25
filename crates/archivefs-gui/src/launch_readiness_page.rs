@@ -2427,11 +2427,19 @@ impl StandaloneLaunchState {
     }
 
     /// Starts a disc from its ZIP, unless something is already running.
-    pub(crate) fn start_disc_zip(&mut self, request: disc_zip::DiscZipRequest) {
+    pub(crate) fn start_disc_zip(
+        &mut self,
+        request: disc_zip::DiscZipRequest,
+        claim: Option<launch_choice::UseClaim>,
+    ) {
         if self.is_active() {
             return;
         }
         self.disc_progress = Some(request.progress.clone());
+        // The one-time choice the start was made with (an Xbox ZIP's game is
+        // known only after unpacking, so the choice itself names it): it is
+        // used up when this start has started, and left when it is refused.
+        launch_choice::ClaimedStart::offer_claim(self, claim);
         self.start(StandaloneLaunchRequest::DiscZip(request));
     }
 
