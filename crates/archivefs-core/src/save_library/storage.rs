@@ -292,6 +292,55 @@ impl Mounts {
         }
     }
 
+    /// As [`place_remembering`](Self::place_remembering) for a memo that
+    /// several threads share. The memo is locked only to read or to store one
+    /// folder, never while a drive is being looked at, so a drive that is slow
+    /// to answer holds up the thread that asked about it and nobody else.
+    pub fn place_remembering_shared(
+        &self,
+        path: &Path,
+        folders: &std::sync::Mutex<FolderMemo>,
+    ) -> Place {
+        self.follow_remembering_shared(path, folders).0
+    }
+
+    fn follow_remembering_shared(
+        &self,
+        path: &Path,
+        folders: &std::sync::Mutex<FolderMemo>,
+    ) -> Followed {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            let (place, resolved) = self.follow(path);
+            return (place, resolved, 0);
+        };
+        if !path.is_absolute() {
+            return (UNKNOWN_PLACE, path.to_path_buf(), 0);
+        }
+        let known = folders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+            .get(parent)
+            .cloned();
+        let (above, resolved, links) = match known {
+            Some(known) => known,
+            None => {
+                let found = self.follow_remembering_shared(parent, folders);
+                folders
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0
+                    .insert(parent.to_path_buf(), found.clone());
+                found
+            }
+        };
+        if above.storage == Storage::Local {
+            self.walk(resolved, vec![name.to_os_string()], links)
+        } else {
+            (above, resolved.join(name), links)
+        }
+    }
+
     /// The walk from `at` through `left` (names in reverse order), with
     /// `links` links followed already.
     fn walk(&self, mut at: PathBuf, mut left: Vec<OsString>, mut links: usize) -> Followed {

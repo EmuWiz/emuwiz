@@ -201,26 +201,43 @@ struct Shared {
 #[derive(Clone)]
 pub struct StorageWatch(Arc<Shared>);
 
+/// The mount table read at most every [`PLACE_LASTS`], with the folders that
+/// were resolved against it.
+type LiveTable = (Arc<Mounts>, Instant, Arc<Mutex<FolderMemo>>);
+
+/// Where `path` is kept, by the table in `table` (read again when older than
+/// [`PLACE_LASTS`], by `read`). The lock on `table` is held only to take the
+/// table and its folder memo: never while a link is read or a name looked at,
+/// so a drive that is slow to answer cannot hold every other caller up.
+fn classify_with(table: &Mutex<Option<LiveTable>>, read: fn() -> Mounts, path: &Path) -> Place {
+    let (mounts, folders) = {
+        let mut table = table.lock().unwrap_or_else(PoisonError::into_inner);
+        if !table
+            .as_ref()
+            .is_some_and(|(_, at, _)| at.elapsed() < PLACE_LASTS)
+        {
+            *table = Some((
+                Arc::new(read()),
+                Instant::now(),
+                Arc::new(Mutex::new(FolderMemo::default())),
+            ));
+        }
+        let (mounts, _, folders) = table.as_ref().expect("just read");
+        (mounts.clone(), folders.clone())
+    };
+    mounts.place_remembering_shared(path, &folders)
+}
+
 static SHARED: LazyLock<StorageWatch> = LazyLock::new(|| {
     // The mount table is read at most every couple of seconds, however
     // many paths are asked about.
     // What each folder resolved to is kept only with the table it came from:
     // a library's games share a few thousand folders, and looking at every
     // folder above every game again made 1.7 million lookups on a first start.
-    let table: Mutex<Option<(Mounts, Instant, FolderMemo)>> = Mutex::new(None);
+    let table: Mutex<Option<LiveTable>> = Mutex::new(None);
     StorageWatch::new(
         SourceProber::live(),
-        Arc::new(move |path: &Path| {
-            let mut table = table.lock().unwrap_or_else(PoisonError::into_inner);
-            if !table
-                .as_ref()
-                .is_some_and(|(_, at, _)| at.elapsed() < PLACE_LASTS)
-            {
-                *table = Some((Mounts::live(), Instant::now(), FolderMemo::default()));
-            }
-            let (mounts, _, folders) = table.as_mut().expect("just read");
-            mounts.place_remembering(path, folders)
-        }),
+        Arc::new(move |path: &Path| classify_with(&table, Mounts::live, path)),
     )
 });
 
