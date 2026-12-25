@@ -179,7 +179,10 @@ pub(super) fn picture(
 ) {
     let size = egui::vec2(ui.available_width(), height);
     let (frame, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect_filled(frame, 8, egui::Color32::BLACK);
+    // Behind a picture that does not fill the frame: the picture's own tint
+    // (from its title), dark, never black bars; the picture is fitted whole,
+    // not cropped, so the part that shows the game is never cut off.
+    ui.painter().rect_filled(frame, 8, backdrop(caption));
     if !ui.is_rect_visible(frame) {
         return;
     }
@@ -366,6 +369,14 @@ fn caption_job(caption: &str, frame_width: f32) -> egui::text::LayoutJob {
 /// start at zero, so the galley's rectangle is centred, not its size.
 fn caption_origin(frame: egui::Rect, galley: egui::Rect) -> egui::Pos2 {
     frame.center() - galley.center().to_vec2() - egui::vec2(0.0, 8.0)
+}
+
+/// A dark colour from the title, the same hue as its picture-less panel.
+fn backdrop(caption: &str) -> egui::Color32 {
+    let hue = caption.bytes().fold(0u32, |sum, byte| {
+        sum.wrapping_mul(31).wrapping_add(u32::from(byte))
+    }) % 360;
+    egui::Color32::from(egui::ecolor::Hsva::new(hue as f32 / 360.0, 0.45, 0.14, 1.0))
 }
 
 /// What stands in for a missing picture: a panel tinted from the title, so
@@ -749,13 +760,18 @@ impl KnownView {
                 let label = if one {
                     word.to_string()
                 } else {
-                    format!("{word}: choose a copy ({})", copies.len())
+                    format!("{word}…")
                 };
-                if ui
+                let mut button = ui
                     .add_enabled_ui(!self.explore.busy(), |ui| kit::primary_button(ui, &label))
-                    .inner
-                    .clicked()
-                {
+                    .inner;
+                if !one {
+                    button = button.on_hover_text(format!(
+                        "You have {} copies: choose which one.",
+                        copies.len()
+                    ));
+                }
+                if button.clicked() {
                     if one {
                         *play = Some((entry.clone(), Some(copies[0].path.clone())));
                     }
