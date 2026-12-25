@@ -69,6 +69,13 @@ pub(crate) fn plain_during_scan(raw: &str, saved: Saved, files_looked_at: u64) -
     })
 }
 
+/// Whether `shown` is the message of [`plain_during_scan`]. It names a scan
+/// of this EmuWiz and offers to cancel it, so it is only true while that scan
+/// runs.
+pub(crate) fn names_a_scan(shown: &str) -> bool {
+    shown.starts_with(SCANNING)
+}
+
 /// 38421 -> "38,421".
 fn grouped(value: u64) -> String {
     let digits = value.to_string();
@@ -113,6 +120,10 @@ const LOAD_BUSY: &str = "EmuWiz could not read its saved game list because the l
 pub(crate) fn load_busy() -> String {
     format!("{LOAD_BUSY} {ADVICE}")
 }
+
+/// In place of [`load_busy`] when it was a search that could not save what it
+/// had found (`archivefs_core::says_scan_was_not_saved`): no reading failed.
+pub(crate) const SEARCH_NOT_SAVED: &str = "The search could not save what it found because the library stayed busy. Nothing was changed. Search again.";
 
 /// The process holding a write lock on the file with this device and
 /// inode, read off the kernel's lock table (`/proc/locks`) given as

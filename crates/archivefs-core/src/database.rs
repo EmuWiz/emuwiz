@@ -1718,10 +1718,33 @@ impl Database {
             .map_err(|error| db_error("failed to acquire catalogue refresh transaction", error))
     }
 
+    /// Commits the scan. A "busy" answer (a read that began before the commit
+    /// is still running) leaves the transaction as it is, and the same COMMIT
+    /// is tried again until it succeeds or [`SCAN_COMMIT_WAIT`] has passed.
+    /// Every other error, and "busy" after that wait, is returned for the
+    /// caller to roll the scan back, exactly as before.
     fn commit_catalogue_refresh(&mut self) -> Result<()> {
-        self.connection
-            .execute_batch("COMMIT")
-            .map_err(|error| db_error("failed to commit catalogue refresh", error))
+        let started = Instant::now();
+        let wait = scan_commit_wait();
+        let mut refused = 0_u32;
+        loop {
+            match self.connection.execute_batch("COMMIT") {
+                Ok(()) => {
+                    if refused > 0 {
+                        info!(
+                            "scan commit waited {} ms for reads still running ({refused} tries refused)",
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(error) if is_sqlite_busy(&error) && started.elapsed() < wait => {
+                    refused += 1;
+                    std::thread::sleep(SCAN_COMMIT_PAUSE);
+                }
+                Err(error) => return Err(db_error(SCAN_COMMIT_FAILED, error)),
+            }
+        }
     }
 
     fn rollback_catalogue_refresh(&mut self) {
@@ -3644,7 +3667,7 @@ fn sqlite_diagnostic(error: &rusqlite::Error) -> DatabaseDiagnostic {
 /// lock until COMMIT. That is what locked readers out, and it turns each
 /// further row into scattered disk writes.
 ///
-/// Measured on 2026-12-25 on a copy of a 1.2 GB library (rollback journal,
+/// Measured on 2026-12-25 on a copy of a large library (rollback journal,
 /// synchronous FULL): one write transaction doing a scan's three writes for
 /// 60,000 files, while a reader tried ten times a second.
 ///
@@ -3674,6 +3697,50 @@ const LIBRARY_PAGE_CACHE: i64 = -65_536;
 /// library while it works. [`ScanPageCache`] sets this and puts
 /// [`LIBRARY_PAGE_CACHE`] back.
 const SCAN_PAGE_CACHE: i64 = -524_288;
+
+/// How long in all "Search for Games" goes on trying to commit while SQLite
+/// answers "busy".
+///
+/// With [`SCAN_PAGE_CACHE`] other tasks go on reading the library while the
+/// scan works, so a read can still be running when the scan comes to its
+/// COMMIT: a page being filled, or identification reading in the background.
+/// SQLite then answers "busy" and leaves the transaction open, with all the
+/// scan found in it. One try waits only the connection's own busy timeout
+/// (five seconds), and giving up after it threw the whole scan away whenever
+/// a read took longer than that.
+///
+/// From the first try on SQLite lets no new read begin (each is refused after
+/// its own busy timeout), so the wait ends when the reads already running
+/// end, and the COMMIT tried again then succeeds. Two minutes, because with
+/// the earlier page cache a scan shut readers out for most of its length:
+/// keeping new reads out for at most two minutes at its end is the smaller
+/// evil. After that the scan is rolled back and the error returned, as a
+/// "busy" COMMIT always was. The last try may end one busy timeout later.
+const SCAN_COMMIT_WAIT: Duration = Duration::from_secs(120);
+
+/// The pause between two tries of the scan's COMMIT. Each try has already
+/// waited the connection's busy timeout; this only keeps a "busy" that is
+/// answered at once from turning the wait into a spin.
+const SCAN_COMMIT_PAUSE: Duration = Duration::from_millis(25);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own [`SCAN_COMMIT_WAIT`], for the scans it runs on its thread.
+    static SCAN_COMMIT_WAIT_IN_TEST: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`SCAN_COMMIT_WAIT`], or the one a test set for its own thread.
+#[cfg(test)]
+fn scan_commit_wait() -> Duration {
+    SCAN_COMMIT_WAIT_IN_TEST.get().unwrap_or(SCAN_COMMIT_WAIT)
+}
+
+/// [`SCAN_COMMIT_WAIT`].
+#[cfg(not(test))]
+fn scan_commit_wait() -> Duration {
+    SCAN_COMMIT_WAIT
+}
 
 /// Sets `connection`'s page cache to `size` (see [`LIBRARY_PAGE_CACHE`]).
 fn set_page_cache(connection: &Connection, size: i64) -> rusqlite::Result<()> {
@@ -5072,6 +5139,25 @@ fn busy_message(context: &str, error: &rusqlite::Error) -> Option<String> {
 /// saving, and the same read works again in a moment.
 pub fn says_library_is_busy(message: &str) -> bool {
     message.contains("your library is busy right now") || message.contains("database is locked")
+}
+
+/// Whether SQLite answered "busy" (its primary code `SQLITE_BUSY`): another
+/// connection holds a lock this statement needs. "Locked" and every other
+/// failure are not this.
+fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
+    error
+        .sqlite_error()
+        .is_some_and(|sqlite| matches!(sqlite.code, rusqlite::ErrorCode::DatabaseBusy))
+}
+
+/// What a scan's COMMIT that failed is called in its error.
+const SCAN_COMMIT_FAILED: &str = "failed to commit catalogue refresh";
+
+/// Whether `message` is a scan that could not save what it had found because
+/// the library stayed busy to the end of its wait (see [`SCAN_COMMIT_WAIT`]).
+/// That scan was rolled back: nothing of it is in the library.
+pub fn says_scan_was_not_saved(message: &str) -> bool {
+    message.contains(SCAN_COMMIT_FAILED) && says_library_is_busy(message)
 }
 
 fn db_error(context: &str, error: rusqlite::Error) -> ArchiveFsError {
@@ -12829,6 +12915,19 @@ fn scan_and_persist_folders_transaction(
         // The walk of this folder has ended: its final count, told once.
         files_looked_at += discovery.timings.candidates;
         control.report(reading(files_looked_at));
+        // From here until the saving of this folder begins, what the walk
+        // found is recorded with no report of its own, and for a very large
+        // folder that takes minutes. The person watching is told that the
+        // reading is over, so the card does not go on saying "Reading". A
+        // walk that was stopped has not read the folder: it is not said then.
+        if !discovery.stopped {
+            control.report(crate::job_progress::JobProgress::recording_folder(
+                index + 1,
+                folders.len(),
+                &folder_name,
+                discovery.timings.candidates,
+            ));
+        }
         #[cfg(test)]
         nested_scan::test_hook::run();
         // Every nested mount is its own ownership boundary, settled against

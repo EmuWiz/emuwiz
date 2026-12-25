@@ -74,6 +74,11 @@ impl LibraryLoadFailure {
     }
 
     fn explanation(&self) -> String {
+        // A search that could not save what it found did not fail to read
+        // the game list: it has its own words.
+        if archivefs_core::says_scan_was_not_saved(&self.technical) {
+            return crate::library_busy::SEARCH_NOT_SAVED.to_string();
+        }
         match self.kind {
             LibraryLoadFailureKind::HeldByAnotherEmuWiz => {
                 return crate::library_busy::LOAD_HELD.to_string();
@@ -357,5 +362,28 @@ mod busy_tests {
         let other = LibraryLoadFailure::from_parts("disk I/O error", true);
         assert_eq!(other.kind, LibraryLoadFailureKind::Other);
         assert_eq!(other.heading(), "Your game library could not be loaded");
+    }
+
+    #[test]
+    fn a_search_that_could_not_save_is_not_said_to_have_failed_to_read_the_game_list() {
+        let not_saved = LibraryLoadFailure::from_parts(
+            "database error: failed to commit catalogue refresh: your library is busy right now \
+             because another task is saving to it. Nothing was changed and nothing is damaged. \
+             Wait a moment and try again. (database is locked)",
+            false,
+        );
+        assert_eq!(not_saved.kind, LibraryLoadFailureKind::Busy);
+        assert_eq!(
+            not_saved.explanation(),
+            "The search could not save what it found because the library stayed busy. \
+             Nothing was changed. Search again."
+        );
+        // A game list that could not be read keeps its own sentence.
+        let not_read = LibraryLoadFailure::from_parts(BUSY, false);
+        assert!(
+            not_read
+                .explanation()
+                .contains("could not read its saved game list")
+        );
     }
 }

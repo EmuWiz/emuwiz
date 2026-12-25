@@ -200,6 +200,29 @@ fn a_long_scan_says_how_many_files_it_has_looked_at_and_how_many_games_it_has_sa
             .all(|p| p.total.is_none() && p.percent().is_none())
     );
 
+    // Between the two: the folder has been read, with its three files, told
+    // once, after the last reading report and before the first saving one.
+    let recording: Vec<_> = seen
+        .iter()
+        .enumerate()
+        .filter_map(|(at, p)| p.recording_folder_now().map(|now| (at, now)))
+        .collect();
+    let [(told_at, told)] = recording.as_slice() else {
+        panic!("{recording:?}");
+    };
+    assert_eq!(*told, ("Folder 1 of 1: snes", 3));
+    assert!(seen[*told_at].total.is_none() && seen[*told_at].percent().is_none());
+    assert!(
+        seen[..*told_at]
+            .iter()
+            .all(|p| p.saving_folder_now().is_none())
+    );
+    assert!(
+        seen[*told_at..]
+            .iter()
+            .all(|p| p.reading_folder_now().is_none())
+    );
+
     // Saving: how many of the three games found are saved so far.
     let saving: Vec<_> = seen.iter().filter_map(|p| p.saving_folder_now()).collect();
     assert_eq!(
@@ -257,7 +280,8 @@ fn a_scan_paused_inside_a_source_saves_what_it_reached_and_resume_finishes_it() 
     crate::scan_test_hook::on_archive_found(|| {
         cancel.store(true, std::sync::atomic::Ordering::Relaxed)
     });
-    let mut sink = |_: crate::job_progress::JobProgress| {};
+    let mut seen = Vec::new();
+    let mut sink = |progress: crate::job_progress::JobProgress| seen.push(progress);
     let mut control = crate::ScanControl::new(cancel, &mut sink);
     let scan = scan_and_persist_folders_controlled(
         &mut db,
@@ -271,6 +295,11 @@ fn a_scan_paused_inside_a_source_saves_what_it_reached_and_resume_finishes_it() 
     let scan = scan.unwrap();
     let stopped_at = control.stopped_at.clone().unwrap();
     drop(control);
+    // The walk was stopped part-way, so nothing says the folder was read.
+    assert!(
+        seen.iter().all(|p| p.recording_folder_now().is_none()),
+        "{seen:?}"
+    );
     let crate::ScanStoppedAt::WithinSource {
         source,
         entries_checked,

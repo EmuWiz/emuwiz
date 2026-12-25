@@ -30,6 +30,12 @@ pub const READING_GAME_FOLDERS: &str = "Reading game folders";
 /// folder. How many games it found there is known, so this phase has a total.
 pub const SAVING_GAME_FOLDERS: &str = "Saving game folders";
 
+/// The phase of a library scan between reading a game folder and saving it:
+/// the folder has been read to its end and what was found there is being
+/// recorded. That work is not counted as it goes, so this phase carries no
+/// total and no number that moves.
+pub const RECORDING_GAME_FOLDERS: &str = "Recording what was found";
+
 impl JobProgress {
     pub fn new(phase: impl Into<String>, unit: &'static str) -> Self {
         Self {
@@ -59,6 +65,28 @@ impl JobProgress {
             .with_total(games)
             .at(saved)
             .with_message(format!("Saving folder {position} of {of}: {folder}"))
+    }
+
+    /// A library scan that has read game folder `position` of `of` (counted
+    /// from one), named `folder`, to its end and is recording what it found
+    /// there before it saves the games. `files` is how many files it looked
+    /// at in that folder: a final number, which does not move in this phase.
+    pub fn recording_folder(position: usize, of: usize, folder: &str, files: u64) -> Self {
+        Self::new(RECORDING_GAME_FOLDERS, "files")
+            .at(files)
+            .with_message(format!("Folder {position} of {of}: {folder}"))
+    }
+
+    /// For a scan that has read a game folder and is recording what it found
+    /// (see [`JobProgress::recording_folder`]): which folder it is, and how
+    /// many files were looked at in it. `None` in every other phase.
+    pub fn recording_folder_now(&self) -> Option<(&str, u64)> {
+        if self.phase != RECORDING_GAME_FOLDERS {
+            return None;
+        }
+        self.message
+            .as_deref()
+            .map(|folder| (folder, self.completed))
     }
 
     /// For a scan that is saving a game folder (see
@@ -413,5 +441,33 @@ mod tests {
             JobProgress::new("Saving the library", "steps").saving_folder_now(),
             None
         );
+    }
+
+    #[test]
+    fn recording_a_folder_gives_the_files_of_that_folder_and_nothing_that_moves() {
+        let recording = JobProgress::recording_folder(1, 5, "Nintendo", 12_831);
+        assert_eq!(recording.phase, RECORDING_GAME_FOLDERS);
+        assert_eq!((recording.completed, recording.unit), (12_831, "files"));
+        assert_eq!(recording.total, None);
+        assert_eq!(recording.percent(), None);
+        assert_eq!(
+            recording.recording_folder_now(),
+            Some(("Folder 1 of 5: Nintendo", 12_831))
+        );
+        // It is neither reading nor saving.
+        assert_eq!(recording.reading_folder_now(), None);
+        assert_eq!(recording.saving_folder_now(), None);
+        // It follows the reading of the same folder, whose count is of the
+        // whole scan so far and so may be the larger one.
+        let reading = JobProgress::reading_folder(2, 5, "Sega", 40_000);
+        let next = reading
+            .advanced_by(&JobProgress::recording_folder(2, 5, "Sega", 27_169))
+            .unwrap();
+        assert_eq!(
+            next.recording_folder_now(),
+            Some(("Folder 2 of 5: Sega", 27_169))
+        );
+        // No other phase is taken for it.
+        assert_eq!(reading.recording_folder_now(), None);
     }
 }

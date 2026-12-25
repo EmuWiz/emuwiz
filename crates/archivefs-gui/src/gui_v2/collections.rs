@@ -580,6 +580,18 @@ impl State {
 
     /// Collect finished work. Called every frame; does nothing when idle.
     pub(super) fn poll(&mut self, library: &Arc<Library>) {
+        // A change refused during a scan was said to wait for that scan, with
+        // the offer to cancel it. Once no scan runs that is no longer true,
+        // so the sentence goes.
+        if self.scanning.is_none()
+            && self
+                .message
+                .as_deref()
+                .is_some_and(crate::library_busy::names_a_scan)
+        {
+            self.message = None;
+            self.details = None;
+        }
         let mut newest = None;
         while let Some((_, answers)) = &self.worker {
             let answer = match answers.try_recv() {
