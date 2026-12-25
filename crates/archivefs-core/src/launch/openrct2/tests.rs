@@ -455,9 +455,11 @@ fn files_that_are_writable_or_setuid_are_not_pinned() {
     let bin = elf(&t.path().join("bin"), "true");
     let path = fs::canonicalize(&bin).unwrap();
     assert!(PinnedOpenRct2::open(&path).is_ok());
+    // 0775 is not listed: with the person's own private group it is theirs
+    // alone (the shared rule), whatever the machine's account files say.
     for (mode, why) in [
-        (0o775, "writable"),
-        (0o757, "writable"),
+        (0o757, "other users"),
+        (0o777, "other users"),
         (0o4755, "setuid"),
         (0o2755, "setuid"),
     ] {
@@ -466,7 +468,7 @@ fn files_that_are_writable_or_setuid_are_not_pinned() {
         assert!(error.contains(why), "{mode:o}: {error}");
     }
     // Refusals reach the check as Refused, without running anything.
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o757)).unwrap();
     let dirs = vec![path.parent().unwrap().to_path_buf()];
     let candidate = discover_openrct2(&dirs).remove(0);
     let calls = AtomicUsize::new(0);
