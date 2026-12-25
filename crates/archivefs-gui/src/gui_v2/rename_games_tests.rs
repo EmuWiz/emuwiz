@@ -177,3 +177,10 @@ fn use_the_whole_library_scopes_every_game_of_every_system() {
         other => panic!("expected a whole-library scope, got {other:?}"),
     }
 }
+
+#[test]
+fn the_page_says_before_any_choice_which_files_keep_their_names() {
+    assert!(KEEP_NAMES_NOTE.contains("7z and RAR"));
+    assert!(KEEP_NAMES_NOTE.contains("collection archives"));
+    assert!(KEEP_NAMES_NOTE.contains("library title"));
+}

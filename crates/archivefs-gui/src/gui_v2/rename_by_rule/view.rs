@@ -220,7 +220,7 @@ fn names_panel(
     });
     ui.horizontal(|ui| {
         ui.add_enabled_ui(!busy && has_games, |ui| {
-            if page_kit::secondary_button(ui, "Preview names").clicked() {
+            if page_kit::secondary_button(ui, "Check names").clicked() {
                 actions.preview = true;
                 set_setup_open(ui, false);
             }
@@ -545,12 +545,12 @@ fn rename_reason(ui: &mut egui::Ui, ready: usize, busy: bool) {
     }
 }
 
-/// Why "Preview names" cannot be pressed, and what to do, or `None`.
+/// Why "Check names" cannot be pressed, and what to do, or `None`.
 fn preview_blocked_reason(busy: bool, has_games: bool) -> Option<&'static str> {
     if busy {
         Some("EmuWiz is still working. When it finishes (or you cancel it), you can preview.")
     } else if !has_games {
-        Some("Choose games or a platform first, then press Preview names.")
+        Some("Choose games or a platform first, then press Check names.")
     } else {
         None
     }
@@ -603,8 +603,8 @@ fn rename_blocked_reason(ready: usize, busy: bool) -> Option<&'static str> {
         Some("EmuWiz is still working. Rename is available again when it finishes.")
     } else if ready == 0 {
         Some(
-            "Nothing is ready yet. Press Preview names, then tick the games you want \
-             (a game that cannot be renamed says why in its row).",
+            "Nothing is ready yet. Press Check names: every game with one exact verified name is \
+             ticked for you, and a game that cannot be renamed says why in its row.",
         )
     } else {
         None
@@ -1269,7 +1269,12 @@ fn row_facts(row: &RuleRow, keep_title: bool) -> Vec<String> {
     };
     let mut lines = Vec::new();
     if let Some(name) = &row.proposed {
-        lines.push(format!("Name from: {}", name.label));
+        // "catalogue No-Intro" is the name of a list, not a sentence.
+        let source = match name.label.strip_prefix("catalogue ") {
+            Some(list) => format!("the {list} catalogue (a list of exact game names)"),
+            None => name.label.clone(),
+        };
+        lines.push(format!("Name from: {source}"));
     }
     lines.push(format!("Library title shown: {}", row.title));
     lines.extend(preview_details(preview, keep_title));
@@ -1423,6 +1428,11 @@ fn advice(ui: &mut egui::Ui, state: &RuleState, actions: &mut CardActions) {
     {
         actions.check_games = true;
     }
+    if matches!(state.kind, super::RuleKind::Catalogue)
+        && super::check_games::show_no_catalogue(ui, state)
+    {
+        actions.open_catalogues = true;
+    }
 }
 
 #[cfg(test)]
@@ -1445,7 +1455,7 @@ mod explain_tests {
         assert!(
             rename_blocked_reason(0, false)
                 .unwrap()
-                .contains("Preview names")
+                .contains("Check names")
         );
         assert!(
             rename_blocked_reason(5, true)

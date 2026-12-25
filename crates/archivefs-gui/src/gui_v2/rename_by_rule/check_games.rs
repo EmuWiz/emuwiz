@@ -416,6 +416,58 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, unchecked: usize, busy:
     pressed
 }
 
+/// The systems whose games a finished check could not name because no
+/// installed catalogue covers them, in the words a person uses.
+pub(super) fn systems_without_catalogue(state: &RuleState) -> Vec<String> {
+    let Some(summary) = &state.check_games.summary else {
+        return Vec::new();
+    };
+    let mut systems: Vec<String> = summary
+        .per_game
+        .iter()
+        .filter(|(_, outcome)| matches!(outcome, GameOutcome::NeedsCatalogue(_)))
+        .map(|(path, _)| state.platform_of(path))
+        .filter(|platform| !platform.is_empty())
+        .map(|platform| archivefs_core::platform::display_name_for(platform).to_owned())
+        .collect();
+    systems.sort();
+    systems.dedup();
+    systems
+}
+
+/// One sentence for a dead end (no catalogue for these games' system) and the
+/// way out: the page where catalogues are added. The rename choices stay
+/// here, so the way back is the sidebar's Rename Games.
+pub(super) fn no_catalogue_sentence(systems: &[String]) -> String {
+    let which = match systems {
+        [] => "these games' systems".to_owned(),
+        [one] => one.clone(),
+        several => several.join(", "),
+    };
+    format!(
+        "EmuWiz needs a list of exact game names for {which} to name these games. Add it in DAT Catalogues, then come back to Rename Games; your choices here are kept."
+    )
+}
+
+/// Shows that sentence with the button; true when the button is pressed.
+pub(super) fn show_no_catalogue(ui: &mut egui::Ui, state: &RuleState) -> bool {
+    let systems = systems_without_catalogue(state);
+    if systems.is_empty() && !state_has_needs_catalogue(state) {
+        return false;
+    }
+    ui.label(no_catalogue_sentence(&systems));
+    page_kit::primary_button(ui, "Open DAT Catalogues").clicked()
+}
+
+fn state_has_needs_catalogue(state: &RuleState) -> bool {
+    state.check_games.summary.as_ref().is_some_and(|summary| {
+        summary
+            .per_game
+            .iter()
+            .any(|(_, outcome)| matches!(outcome, GameOutcome::NeedsCatalogue(_)))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,5 +603,28 @@ mod tests {
         );
         assert!(line.contains("Check them now, then rename."), "{line}");
         assert!(wizzy_line(1, None).starts_with("This game isn't checked"));
+    }
+}
+
+#[cfg(test)]
+mod no_catalogue_tests {
+    use super::*;
+
+    #[test]
+    fn the_dead_end_sentence_names_the_system_and_the_way_back() {
+        let said = no_catalogue_sentence(&["Game Boy".to_owned()]);
+        assert!(said.contains("Game Boy"), "{said}");
+        assert!(said.contains("DAT Catalogues"), "{said}");
+        assert!(said.contains("come back to Rename Games"), "{said}");
+        assert!(no_catalogue_sentence(&[]).contains("these games' systems"));
+        let several = no_catalogue_sentence(&["Game Boy".into(), "NES".into()]);
+        assert!(several.contains("Game Boy, NES"), "{several}");
+    }
+
+    #[test]
+    fn nothing_is_said_before_a_check_found_a_missing_catalogue() {
+        let state = RuleState::default();
+        assert!(systems_without_catalogue(&state).is_empty());
+        assert!(!state_has_needs_catalogue(&state));
     }
 }

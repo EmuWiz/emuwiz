@@ -74,18 +74,21 @@ pub(super) fn show_rename_games(
     action
 }
 
-/// The older rename views and DAT management, below the page's own work.
+/// What is true of every rename, shown before the first choice.
+pub(super) const KEEP_NAMES_NOTE: &str = "7z and RAR files, and games inside collection archives, keep their file names; only their library title can change.";
+
+/// The older rename views and DAT Catalogues, below the page's own work.
 fn show_advanced(ui: &mut egui::Ui) -> Option<RenameAction> {
     let mut action = None;
     page_kit::advanced_section(ui, "rename-games-advanced", |ui| {
         ui.label(
             egui::RichText::new(
-                "DAT management and naming policy live here. The older rename views are unchanged.",
+                "DAT Catalogues and naming policy live here. The older rename views are unchanged.",
             )
             .size(page_kit::SMALL),
         );
         let choices = [
-            ("DAT management", RenameAction::OpenDatManagement),
+            ("DAT Catalogues", RenameAction::OpenDatManagement),
             (
                 "Naming policy and full rename options",
                 RenameAction::OpenAdvancedRename,
@@ -134,6 +137,8 @@ fn scope_card(
                 .size(page_kit::BODY),
             );
         }
+        // Said before anything is chosen, so nobody finds out at the end.
+        ui.label(egui::RichText::new(KEEP_NAMES_NOTE).size(page_kit::SMALL));
         // On its own line: a disabled button cannot move to the next line,
         // so this row must stay short enough at 150%.
         match state.scope() {
