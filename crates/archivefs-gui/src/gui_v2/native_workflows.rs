@@ -8498,7 +8498,7 @@ fn lifecycle_use_button(
 }
 
 const BESIDE_SHARED_TEXT: &str = "Use my existing settings and saves. Your games continue in either version. EmuWiz makes a backup before the new version starts for the first time. A different version can change settings or saves so that the other one can no longer read them.";
-const BESIDE_SEPARATE_TEXT: &str = "Keep this version separate. It starts with its own empty settings and saves, so controllers and BIOS files may need setting up again. Your existing version is not affected. This works only when you start it from EmuWiz.";
+const BESIDE_SEPARATE_TEXT: &str = "Keep this version separate. It starts with its own empty settings and saves, so controllers and BIOS files may need setting up again. Your existing version is not affected. This works only when you start it from EmuWiz. Saves made in this version stay in its own folder; Save Centre does not list them or keep copies of them yet.";
 
 fn beside_kind_text(
     profile: archivefs_core::managed_emulator_install::beside::BesideProfile,
@@ -8576,22 +8576,10 @@ fn take_cancel_mark(context: &egui::Context, undo: bool, ok: bool) -> bool {
 
 fn lifecycle_beside_finished(app: &mut ArchiveFsApp, context: &egui::Context) {
     use crate::activity_history::{ActivityAction, ActivityOutcome, HistoryEntry};
-    use archivefs_core::managed_emulator_install::beside::BesideChoiceChange;
     let Some(finished) = app.emulator_download_page.take_beside_finished() else {
         return;
     };
-    let mut message = finished.sentence.clone();
-    if finished.undo && finished.ok {
-        match &finished.choice_change {
-            BesideChoiceChange::Unchanged => {}
-            BesideChoiceChange::WentBack(to) => {
-                message.push_str(&format!(" Play went back to {to}."));
-            }
-            BesideChoiceChange::Cleared => {
-                message.push_str(" Play follows its usual rule again.");
-            }
-        }
-    }
+    let message = finished.sentence.clone();
     // Cancel was pressed in this run: a failure after it is a cancellation.
     // The mark is removed at every end of an install (success too), so a late
     // Cancel never turns a later, real failure into "cancelled".
@@ -8799,6 +8787,13 @@ fn lifecycle_shared_summary(ui: &mut egui::Ui, emulator_id: &str) {
     }
 }
 
+/// The width the installation cards may use.
+fn installation_cards_width(available: f32, visible: f32) -> f32 {
+    available.min(visible).max(1.0)
+}
+
+const PROGRAM_GONE: &str = "Its program can't be found, so Play can't start it. Choose your own copy above, or undo this installation.";
+
 fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_id: &str) {
     use archivefs_core::managed_emulator_install::beside::BesideProfile;
     let id = emulator_id.to_ascii_lowercase();
@@ -8834,6 +8829,9 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
         let chosen = archivefs_core::emulator_install_choice::chosen_program(&id);
         let has_settings = !separate || copy_has_own_settings(ui, copy);
         match beside_choose_state(chosen.as_deref(), &copy.program, separate, has_settings) {
+            _ if copy.program_missing => {
+                ui.label(PROGRAM_GONE);
+            }
             BesideChoose::PlayUsesThis => {
                 ui.label("Play uses this version.");
             }
@@ -8851,7 +8849,12 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
             }
         }
         if !copy.undo_note.is_empty() {
-            ui.label(format!("If you undo this installation: {}", copy.undo_note));
+            let kept = if separate {
+                " Its own settings and saves are kept in EmuWiz's folder, but a version you install later starts with new, empty ones."
+            } else {
+                ""
+            };
+            ui.label(format!("If you undo this installation: {}{kept}", copy.undo_note));
         }
         // Undo is not offered while the copy is open (the engine refuses it too).
         let is_open = OPEN_ONCE.lock().is_ok_and(|map| {
@@ -9051,10 +9054,18 @@ fn lifecycle_setup_installations(
     // Installed emulators first, then the ones not found here.
     let mut view_order: Vec<&archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection> =
         view.iter().collect();
-    view_order.sort_by_key(|projection| projection.installations.is_empty());
+    // A card stays for a found copy, a selected one, or a saved choice (also
+    // one whose program is gone: the reason and "Forget" live on the card).
+    let has_card = |projection: &archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection| {
+        !projection.installations.is_empty()
+            || projection.selected.is_some()
+            || projection.stale_selected
+            || choices.contains_key(&projection.emulator_id.to_ascii_lowercase())
+    };
+    view_order.sort_by_key(|projection| !has_card(projection));
     // Emulators nothing was found for are one line each in one shut section at
     // the bottom, so the page stays as long as what the person actually has.
-    let split = view_order.partition_point(|projection| !projection.installations.is_empty());
+    let split = view_order.partition_point(|projection| has_card(projection));
     let (found, addable) = view_order.split_at(split);
     for projection in found.iter().copied() {
         ui.push_id(("emulator", &projection.emulator_id), |ui| {
@@ -9196,10 +9207,16 @@ fn lifecycle_setup_installations(
                 }
                 _ => Vec::new(),
             };
-            crate::ui::page_kit::card_grid(
+            // Never wider than what the window shows: a long path elsewhere on
+            // the page must not push two cards past the edge (one then goes
+            // below the other).
+            let cards_width = installation_cards_width(ui.available_width(), ui.clip_rect().width());
+            ui.set_max_width(cards_width);
+            crate::ui::page_kit::card_grid_within(
                 ui,
                 ("installations", &projection.emulator_id),
                 340.0,
+                cards_width,
                 installations.len(),
                 |ui, index| {
                     let installation = &installations[index];
@@ -9548,6 +9565,7 @@ fn choose_beside_copy(
     ) {
         Ok(()) => {
             context.data_mut(|data| data.remove::<String>(key));
+            app.emulator_download_page.clear_beside_message();
             // The earlier choice is now in the record on disk: read the list
             // again so the Undo sentence is not out of date.
             app.emulator_download_page.refresh_beside_copies();
@@ -9681,6 +9699,10 @@ fn choose_binding(
     crate::emulator_install_choice::set(emulator_id, Some(choice));
     app.emulator_readiness
         .installation_choice_changed(emulator_id);
+    // The Undo sentences and the tile depend on what is chosen.
+    app.emulator_download_page.clear_beside_message();
+    app.emulator_download_page.refresh_beside_copies();
+    note_installations_changed(&context);
     let path = lifecycle_executable_path(binding).map(|path| path.to_path_buf());
     if emulator_id == "RetroArch" {
         if let Some(path) = path {
@@ -9838,6 +9860,22 @@ fn cheat_activity_state(
 
 #[cfg(test)]
 mod lifecycle_selection_tests {
+    #[test]
+    fn two_installation_cards_never_use_more_than_the_window_shows() {
+        assert_eq!(super::installation_cards_width(1400.0, 1000.0), 1000.0);
+        assert_eq!(super::installation_cards_width(900.0, 1000.0), 900.0);
+        // Two 340 px cards fit 1000 px side by side; at 600 px they stack.
+        assert!(crate::ui::page_kit::columns_for(1000.0, 340.0) <= 2);
+        assert_eq!(crate::ui::page_kit::columns_for(600.0, 340.0), 1);
+    }
+
+    #[test]
+    fn a_version_whose_program_is_gone_says_so_and_undo_says_what_is_kept() {
+        assert!(super::PROGRAM_GONE.contains("Play can't start it"));
+        assert!(super::PROGRAM_GONE.contains("undo this installation"));
+        assert!(super::BESIDE_SEPARATE_TEXT.contains("Save Centre does not list them"));
+    }
+
     use super::*;
     use archivefs_core::emulator_lifecycle::{ExactBinding, LifecycleState};
     use std::path::{Path, PathBuf};

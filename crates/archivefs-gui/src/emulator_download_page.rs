@@ -166,6 +166,8 @@ pub(crate) struct BesideCopy {
     pub(crate) undo_note: String,
     /// The program of that copy (what "use this version" chooses).
     pub(crate) program: PathBuf,
+    /// The program file is not there any more (found when the list was read).
+    pub(crate) program_missing: bool,
 }
 
 /// Everything a page needs to draw the feature; nothing here draws.
@@ -214,6 +216,9 @@ pub(crate) struct EmulatorDownloadPageState {
     beside_message: Option<String>,
     /// Finished copies beside the player's own (from EmuWiz's own records).
     beside_copies: Vec<archivefs_core::managed_emulator_install::beside::BesideJournal>,
+    /// What the page shows for each copy, worked out when the list is read
+    /// and after every choice (never per frame: it reads the saved choices).
+    beside_listed: Vec<BesideCopy>,
     /// Unfinished installs were looked at once, at the app's start.
     beside_recovered: bool,
     /// Notes from the recovery at start, kept until the person closes them.

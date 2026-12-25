@@ -98,10 +98,35 @@ impl EmulatorDownloadPageState {
         self.refresh_beside_copies();
     }
 
+    /// The last sentence about a copy beside is out of date once something
+    /// else is done on the page.
+    pub(crate) fn clear_beside_message(&mut self) {
+        self.beside_message = None;
+    }
+
     pub(crate) fn refresh_beside_copies(&mut self) {
         self.beside_copies = managed_root()
             .map(|root| registered_beside(&root))
             .unwrap_or_default();
+        self.beside_listed = match managed_root() {
+            Some(root) => self
+                .beside_copies
+                .iter()
+                .map(|c| {
+                    let program = beside_program(&root, c);
+                    BesideCopy {
+                        emulator_id: c.emulator_id.clone(),
+                        install_id: c.install_id.clone(),
+                        version: c.version.clone(),
+                        profile: c.profile,
+                        undo_note: undo_preview(c, &root),
+                        program_missing: !program.exists(),
+                        program,
+                    }
+                })
+                .collect(),
+            None => Vec::new(),
+        };
     }
 
     pub(super) fn start_install_beside(
@@ -323,22 +348,7 @@ impl EmulatorDownloadPageState {
             received: progress.as_ref().map_or(0, |p| p.bytes_received),
             total: progress.as_ref().and_then(|p| p.total_bytes),
             recovered: self.beside_recovery_notes.clone(),
-            copies: self
-                .beside_copies
-                .iter()
-                .map(|c| BesideCopy {
-                    emulator_id: c.emulator_id.clone(),
-                    install_id: c.install_id.clone(),
-                    version: c.version.clone(),
-                    profile: c.profile,
-                    undo_note: managed_root()
-                        .map(|root| undo_preview(c, &root))
-                        .unwrap_or_default(),
-                    program: managed_root()
-                        .map(|root| beside_program(&root, c))
-                        .unwrap_or_default(),
-                })
-                .collect(),
+            copies: self.beside_listed.clone(),
         }
     }
 

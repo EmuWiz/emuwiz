@@ -542,6 +542,17 @@ pub(super) fn projection_status(
     }
 }
 
+/// Which copy Play uses, when there are several. "Using the AppImage" said
+/// nothing when both are AppImages.
+fn using_text(binding: &archivefs_core::emulator_lifecycle::ExactBinding) -> String {
+    match binding {
+        archivefs_core::emulator_lifecycle::ExactBinding::ManagedInstall { .. } => {
+            "Using the version EmuWiz installed".to_owned()
+        }
+        _ => "Using your own copy".to_owned(),
+    }
+}
+
 /// Tiles for every emulator, installed ones first, then by name.
 pub(super) fn tiles(
     projections: &[EmulatorLifecycleProjection],
@@ -560,13 +571,17 @@ pub(super) fn tiles(
             EmulatorTile {
                 id: p.emulator_id.clone(),
                 name: display_name(&p.emulator_id),
-                version: chosen.and_then(|i| i.version.version.clone()),
+                // With several copies, only the chosen one's own version is
+                // shown; another copy's version never stands in for it.
+                version: chosen
+                    .filter(|i| i.selected || installs <= 1)
+                    .and_then(|i| i.version.version.clone()),
                 status,
                 systems: systems_for(&p.emulator_id),
                 installs,
                 active: chosen
                     .filter(|i| i.selected && installs > 1)
-                    .map(|i| format!("Using the {}", install_kind_label(i.installation_type))),
+                    .map(|i| using_text(&i.exact_binding)),
                 primary: if matches!(status, TileStatus::Ready | TileStatus::UpdateAvailable) {
                     TileAction::Check
                 } else {
