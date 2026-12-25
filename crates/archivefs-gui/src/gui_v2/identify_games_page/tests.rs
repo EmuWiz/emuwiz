@@ -484,3 +484,19 @@ fn undo_takes_back_the_chosen_titles_and_keeps_one_changed_since() {
     assert_eq!(chosen(1), None);
     assert_eq!(chosen(2).as_deref(), Some("Other Title"));
 }
+
+/// Every opened list is a named level of the breadcrumb, each with its own
+/// name (the trail replaces the old second "Back" button).
+#[test]
+fn every_opened_list_has_its_own_name_in_the_trail() {
+    let all = [
+        Listed::Titles,
+        Listed::Folders,
+        Listed::NotConfirmed,
+        Listed::InNoCatalogue,
+        Listed::SpecialListsOnly,
+    ];
+    let names: std::collections::BTreeSet<_> = all.iter().map(|listed| listed.crumb()).collect();
+    assert_eq!(names.len(), all.len());
+    assert!(names.iter().all(|name| !name.trim().is_empty()));
+}
