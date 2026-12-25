@@ -8171,6 +8171,22 @@ fn lifecycle_setup_installations(
                 ui.label("Not installed");
             }
             let installations = &projection.installations;
+            // Dolphin AppImages that fit one settings folder, none chosen:
+            // EmuWiz used to start the first by name. Said once, here, where
+            // one click chooses it (nothing is saved before that click).
+            let started_so_far: Vec<std::path::PathBuf> = match (
+                projection.emulator_id.as_str(),
+                &app.emulator_readiness.dolphin_local_profiles,
+            ) {
+                ("Dolphin", crate::DolphinLocalProfilesState::Ready(ready))
+                    if !choices.contains_key("dolphin") =>
+                {
+                    archivefs_core::patch_manager::dolphin_appimages_started_so_far(
+                        &ready.discovery.profiles,
+                    )
+                }
+                _ => Vec::new(),
+            };
             crate::ui::page_kit::card_grid(
                 ui,
                 ("installations", &projection.emulator_id),
@@ -8225,6 +8241,14 @@ fn lifecycle_setup_installations(
                     }
                     if projection.emulator_id == "xemu" {
                         ui.label(xemu_drive_note(&installation.exact_binding));
+                    }
+                    if lifecycle_executable_path(&installation.exact_binding)
+                        .is_some_and(|path| started_so_far.iter().any(|known| known == path))
+                    {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(235, 178, 76),
+                            STARTED_SO_FAR,
+                        );
                     }
                     if let Some(launchable) = lifecycle_use_button(installation)
                         && ui
@@ -8409,6 +8433,10 @@ fn update_status_label(status: archivefs_core::emulator_update::UpdateStatus) ->
         Offline => "Offline",
     }
 }
+
+/// Beside the Dolphin AppImage EmuWiz has started so far, when several fit
+/// one settings folder and none is chosen yet.
+const STARTED_SO_FAR: &str = "EmuWiz has started this one so far. More than one Dolphin fits this settings folder, so choose which one to use: Use this installation.";
 
 /// Each xemu setup has its own virtual hard drive, and Xbox saves are inside
 /// it, so the card says which drive this installation uses.
