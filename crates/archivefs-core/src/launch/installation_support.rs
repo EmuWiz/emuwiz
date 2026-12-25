@@ -107,6 +107,20 @@ impl LaunchAssessment {
     /// Support for one detected installation of `emulator_id`.
     #[must_use]
     pub fn support_for(&self, emulator_id: &str, binding: &ExactBinding) -> LaunchSupport {
+        let chosen = crate::emulator_install_choice::chosen_program(emulator_id);
+        self.support_for_chosen(emulator_id, binding, chosen.as_deref())
+    }
+
+    /// [`Self::support_for`] with the program the player chose given, so the
+    /// answer does not depend on the saved choices (tests, and callers that
+    /// already read them).
+    #[must_use]
+    pub fn support_for_chosen(
+        &self,
+        emulator_id: &str,
+        binding: &ExactBinding,
+        chosen: Option<&std::path::Path>,
+    ) -> LaunchSupport {
         if !self
             .assessed
             .iter()
@@ -147,6 +161,9 @@ impl LaunchAssessment {
             && self.appimages.iter().any(|known| {
                 known.emulator_id.eq_ignore_ascii_case(emulator_id) && &known.path == path
             })
+            // A program the player already chose is never told to "choose it":
+            // when it still does not launch, the real blocker is said instead.
+            && !chosen.is_some_and(|c| crate::emulator_install_choice::same_program(c, path))
         {
             return LaunchSupport::AwaitingConfirmation { path: path.clone() };
         }
@@ -651,6 +668,34 @@ mod tests {
                 .label()
                 .starts_with("Installed, but this installation type is not launchable yet")
         );
+    }
+
+    #[test]
+    fn a_chosen_appimage_that_still_cannot_launch_gets_the_real_reason_not_choose_it() {
+        let mut a = LaunchAssessment::default();
+        a.assessed.push("PPSSPP");
+        a.add_blocker(
+            "PPSSPP",
+            "no usable settings folder was found for it".into(),
+        );
+        a.appimages.push(KnownAppImage {
+            emulator_id: "PPSSPP",
+            path: "/a/PPSSPP.AppImage".into(),
+            portable_marker: None,
+        });
+        let b = binding("/a/PPSSPP.AppImage");
+        // Not chosen: still asked to choose it.
+        assert!(matches!(
+            a.support_for_chosen("PPSSPP", &b, None),
+            LaunchSupport::AwaitingConfirmation { .. }
+        ));
+        // Chosen: the real reason, never "choose it" again.
+        match a.support_for_chosen("PPSSPP", &b, Some(Path::new("/a/PPSSPP.AppImage"))) {
+            LaunchSupport::NotLaunchableYet { reason } => {
+                assert!(reason.contains("settings folder"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

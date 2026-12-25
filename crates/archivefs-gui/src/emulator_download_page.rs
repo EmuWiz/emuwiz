@@ -966,8 +966,6 @@ impl EmulatorDownloadPageState {
             ),
         );
 
-        show_side_by_side_assessment(ui, plan);
-
         let confirmed = matches!(state, EmulatorDownloadEntryState::AwaitingConfirmation(_));
         if plan.replaces_existing_managed {
             widgets::banner(
@@ -1001,20 +999,6 @@ impl EmulatorDownloadPageState {
         });
         action
     }
-}
-
-/// Read-only recovery slice; this cannot dispatch an installation action.
-fn show_side_by_side_assessment(ui: &mut egui::Ui, plan: &EmulatorDownloadPlan) {
-    use archivefs_core::emulator_download::side_by_side;
-    ui.group(|ui| {
-        ui.strong("Side-by-side AppImage readiness");
-        match side_by_side::assess_metadata(plan) {
-            Ok(()) => { ui.label("Declared release metadata is consistent with the configured source and published SHA-256. Publisher authenticity and executable bytes have not been verified by this assessment."); }
-            Err(reason) => { ui.label(format!("Metadata refused: {}", reason.explanation())); }
-        }
-        ui.label(side_by_side::DISABLED_REASON);
-        ui.label("Installing from this review is not available yet. Download emulator offers PCSX2 and PPSSPP; for the others, use the project's official page, then EmuWiz finds the program.");
-    });
 }
 
 /// Resolve a possibly-arbitrary id string to a `'static` catalogue id, or
@@ -1098,7 +1082,7 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn side_by_side_assessment_is_reachable_in_bootstrap_confirmation() {
+    fn the_old_side_by_side_readiness_group_is_gone_from_bootstrap_confirmation() {
         fn text(shape: &egui::epaint::Shape, lines: &mut Vec<String>) {
             match shape {
                 egui::epaint::Shape::Text(t) => lines.push(t.galley.text().to_string()),
@@ -1132,12 +1116,14 @@ mod tests {
             text(&shape.shape, &mut lines);
         }
         let text = lines.join("\n");
-        assert!(text.contains("Side-by-side AppImage readiness"), "{text}");
+        // The developer-language readiness group is gone; the plan itself is shown.
+        assert!(!text.contains("Side-by-side AppImage readiness"), "{text}");
         assert!(
-            text.contains("Side-by-side installation is disabled"),
+            !text.contains("Side-by-side installation is disabled"),
             "{text}"
         );
-        assert!(text.contains("Metadata refused:"), "{text}");
+        assert!(!text.contains("Metadata refused:"), "{text}");
+        assert!(text.contains("Checksum"), "{text}");
         assert!(state.task.is_none());
     }
 

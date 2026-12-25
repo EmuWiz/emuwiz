@@ -8121,6 +8121,37 @@ mod lifecycle_setup_journey_tests {
     }
 
     #[test]
+    fn a_version_installed_beside_is_chosen_by_its_own_button_when_it_may_be() {
+        use std::path::Path;
+        let copy = Path::new("/data/emulators/ppsspp/installs/2/PPSSPP.AppImage");
+        let other = Path::new("/home/user/Applications/PPSSPP.AppImage");
+        // Set up (or shared): the button is there.
+        assert_eq!(
+            super::beside_choose_state(Some(other), copy, true, true),
+            super::BesideChoose::CanChoose
+        );
+        assert_eq!(
+            super::beside_choose_state(None, copy, false, false),
+            super::BesideChoose::CanChoose
+        );
+        // Chosen: the card says Play uses it, no button.
+        assert_eq!(
+            super::beside_choose_state(Some(copy), copy, true, true),
+            super::BesideChoose::PlayUsesThis
+        );
+        // Going back: the other program chosen again, the button is back.
+        assert_eq!(
+            super::beside_choose_state(Some(other), copy, true, true),
+            super::BesideChoose::CanChoose
+        );
+        // A separate copy with no settings yet is never offered.
+        assert_eq!(
+            super::beside_choose_state(Some(other), copy, true, false),
+            super::BesideChoose::OpenItOnceFirst
+        );
+    }
+
+    #[test]
     fn a_program_in_the_installs_folder_is_never_chosen_without_the_list() {
         let root = std::path::Path::new("/home/user/.local/share/emuwiz");
         let beside = root.join("emulators/cemu/installs/abc123/Cemu.AppImage");
@@ -8609,16 +8640,16 @@ fn profile_has_settings(profile: &std::path::Path) -> bool {
     })
 }
 
-/// "Open this version once to set it up" for a copy with its own settings: the
-/// start goes through the one common start (never a plain command), on a worker.
-fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::BesideCopy) {
+fn own_settings_id(key: &str) -> egui::Id {
+    egui::Id::new(("beside-own-settings", key))
+}
+
+/// Whether a copy's own profile folder holds settings, looked at once per copy
+/// (not on every redraw; dropped again after the copy was closed).
+fn copy_has_own_settings(ui: &egui::Ui, copy: &crate::emulator_download_page::BesideCopy) -> bool {
     let key = format!("{}/{}", copy.emulator_id, copy.install_id);
-    // The "empty settings" sentence is for a copy that has none yet: not after
-    // it was opened once or already holds its own settings. Looked at once per
-    // copy (then again after it was opened), never on every redraw.
-    let own_settings_key = egui::Id::new(("beside-own-settings", key.as_str()));
-    let has_own_settings = ui.data_mut(|data| {
-        *data.get_temp_mut_or_insert_with(own_settings_key, || {
+    ui.data_mut(|data| {
+        *data.get_temp_mut_or_insert_with(own_settings_id(&key), || {
             archivefs_core::app_dirs::data_dir().is_ok_and(|root| {
                 profile_has_settings(
                     &archivefs_core::managed_emulator_install::beside::profile_dir(
@@ -8629,7 +8660,18 @@ fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::
                 )
             })
         })
-    });
+    })
+}
+
+/// "Open this version once to set it up" for a copy with its own settings: the
+/// start goes through the one common start (never a plain command), on a worker.
+fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::BesideCopy) {
+    let key = format!("{}/{}", copy.emulator_id, copy.install_id);
+    // The "empty settings" sentence is for a copy that has none yet: not after
+    // it was opened once or already holds its own settings. Looked at once per
+    // copy (then again after it was opened), never on every redraw.
+    let own_settings_key = own_settings_id(&key);
+    let has_own_settings = copy_has_own_settings(ui, copy);
     let first_time = !has_own_settings;
     if first_time {
         ui.label("This version starts with its own empty settings. Open it once, then Play works.");
@@ -8784,12 +8826,32 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
             copy.version,
             beside_kind_text(copy.profile)
         ));
-        if !copy.undo_note.is_empty() {
-            ui.label(&copy.undo_note);
-        }
-        if copy.profile == archivefs_core::managed_emulator_install::beside::BesideProfile::Separate
-        {
+        let separate = copy.profile
+            == archivefs_core::managed_emulator_install::beside::BesideProfile::Separate;
+        if separate {
             lifecycle_open_once(ui, copy);
+        }
+        let chosen = archivefs_core::emulator_install_choice::chosen_program(&id);
+        let has_settings = !separate || copy_has_own_settings(ui, copy);
+        match beside_choose_state(chosen.as_deref(), &copy.program, separate, has_settings) {
+            BesideChoose::PlayUsesThis => {
+                ui.label("Play uses this version.");
+            }
+            BesideChoose::OpenItOnceFirst => {
+                ui.add_enabled(false, egui::Button::new("Use this version"));
+                ui.label("Open it once first, then you can choose it.");
+            }
+            BesideChoose::CanChoose => {
+                if ui
+                    .add_enabled(!view.busy, egui::Button::new("Use this version"))
+                    .clicked()
+                {
+                    choose_beside_copy(app, ui.ctx(), &id, &copy.emulator_id, &copy.install_id);
+                }
+            }
+        }
+        if !copy.undo_note.is_empty() {
+            ui.label(format!("If you undo this installation: {}", copy.undo_note));
         }
         // Undo is not offered while the copy is open (the engine refuses it too).
         let is_open = OPEN_ONCE.lock().is_ok_and(|map| {
@@ -8837,6 +8899,10 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
                     view.received / 1_000_000,
                     total / 1_000_000
                 )),
+                _ if view.received >= 1_000_000 => ui.label(format!(
+                    "Working on {name}: {} MB so far",
+                    view.received / 1_000_000
+                )),
                 _ => ui.label(format!("Working on {name}…")),
             };
             if ui.button("Cancel").clicked() {
@@ -8846,6 +8912,11 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
         });
     } else if let Some(message) = view.message.as_ref().filter(|_| mine_last) {
         ui.label(message);
+    }
+    // This card's own task is running: the progress line above is the answer,
+    // not "busy with another task".
+    if view.busy && mine_last {
+        return;
     }
     let offers = [
         (
@@ -9455,6 +9526,71 @@ fn xemu_drive_note(binding: &archivefs_core::emulator_lifecycle::ExactBinding) -
 /// Records the player's choice of installation. One click: the choice is saved
 /// in the shared installation file every page reads, and for emulators that
 /// already had their own program setting that setting follows it.
+/// Chooses one copy installed beside as the program Play uses, the one way for
+/// both places that offer it (the list of found installations and the copy's
+/// own "Use this version"): its own function, then the list read again, then
+/// the readiness code and the page told. A refusal is shown as a line.
+fn choose_beside_copy(
+    app: &mut ArchiveFsApp,
+    context: &egui::Context,
+    emulator_id: &str,
+    copy_emulator_id: &str,
+    install_id: &str,
+) {
+    let Ok(root) = archivefs_core::app_dirs::data_dir() else {
+        return;
+    };
+    let key = egui::Id::new(("beside-choose-error", emulator_id.to_owned()));
+    match archivefs_core::managed_emulator_install::beside::choose_beside(
+        &root,
+        copy_emulator_id,
+        install_id,
+    ) {
+        Ok(()) => {
+            context.data_mut(|data| data.remove::<String>(key));
+            // The earlier choice is now in the record on disk: read the list
+            // again so the Undo sentence is not out of date.
+            app.emulator_download_page.refresh_beside_copies();
+            app.emulator_readiness
+                .installation_choice_changed(emulator_id);
+            note_installations_changed(context);
+        }
+        Err(error) => {
+            context.data_mut(|data| {
+                data.insert_temp(key, format!("This version was not chosen ({error})."));
+            });
+        }
+    }
+}
+
+/// What a copy installed beside shows for choosing it.
+#[derive(Debug, PartialEq, Eq)]
+enum BesideChoose {
+    /// It is the program Play uses now.
+    PlayUsesThis,
+    /// A copy with its own settings that has none yet: not offered, or Play
+    /// would refuse it.
+    OpenItOnceFirst,
+    CanChoose,
+}
+
+fn beside_choose_state(
+    chosen: Option<&std::path::Path>,
+    copy_program: &std::path::Path,
+    separate: bool,
+    has_settings: bool,
+) -> BesideChoose {
+    if chosen
+        .is_some_and(|c| archivefs_core::emulator_install_choice::same_program(c, copy_program))
+    {
+        BesideChoose::PlayUsesThis
+    } else if separate && !has_settings {
+        BesideChoose::OpenItOnceFirst
+    } else {
+        BesideChoose::CanChoose
+    }
+}
+
 fn choose_installation(
     app: &mut ArchiveFsApp,
     context: egui::Context,
@@ -9472,27 +9608,13 @@ fn choose_installation(
             .find(|copy| copy.program == program)
         && let Ok(root) = archivefs_core::app_dirs::data_dir()
     {
-        let key = egui::Id::new(("beside-choose-error", emulator_id.to_owned()));
-        match archivefs_core::managed_emulator_install::beside::choose_beside(
-            &root,
+        choose_beside_copy(
+            app,
+            &context,
+            emulator_id,
             &copy.emulator_id,
             &copy.install_id,
-        ) {
-            Ok(()) => {
-                context.data_mut(|data| data.remove::<String>(key));
-                // The earlier choice is now in the record on disk: read the
-                // list again so the Undo sentence is not out of date.
-                app.emulator_download_page.refresh_beside_copies();
-                app.emulator_readiness
-                    .installation_choice_changed(emulator_id);
-                note_installations_changed(&context);
-            }
-            Err(error) => {
-                context.data_mut(|data| {
-                    data.insert_temp(key, format!("This version was not chosen ({error})."));
-                });
-            }
-        }
+        );
         return;
     }
     // A program in EmuWiz's own folder for installed versions that the list of
