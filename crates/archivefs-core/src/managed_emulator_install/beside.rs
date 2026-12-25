@@ -52,6 +52,12 @@ pub struct BesideJournal {
     /// there means nothing had been chosen); `false` when never recorded.
     #[serde(default)]
     pub choice_recorded: bool,
+    /// What the SEPARATE-copy layer of the saved choices said when this copy
+    /// was chosen (`earlier_choice` is the OLD layer's). The two layers are
+    /// kept in two files so that dev.10.6, which knows only the old one, acts
+    /// on nothing it does not understand.
+    #[serde(default)]
+    pub earlier_separate: Option<crate::emulator_install_choice::Choice>,
     pub install_id: String,
     pub emulator_id: String,
     pub version: String,
@@ -332,6 +338,7 @@ pub(crate) fn install_beside_unchecked(
         profile,
         earlier_choice: None,
         choice_recorded: false,
+        earlier_separate: None,
         install_id: id.0.clone(),
         emulator_id: plan.emulator_id.clone(),
         version: plan.release_tag.clone(),
@@ -589,7 +596,10 @@ pub fn choose_beside(
     emulator_id: &str,
     install_id: &str,
 ) -> Result<(), ManagedInstallError> {
-    use crate::emulator_install_choice::{Choice, choices_unreadable, get, same_program, set};
+    use crate::emulator_install_choice::{
+        Choice, choices_unreadable, get, old_layer_choice, same_program, separate_choice, set,
+        set_separate,
+    };
     validate_component(install_id)?;
     let installs = install_base(&managed_install_root(data_root, emulator_id)?);
     check_tree(data_root, &installs)?;
@@ -611,11 +621,20 @@ pub fn choose_beside(
     let now = get(emulator_id);
     let already = matches!(&now, Some(Choice::Path { path }) if same_program(path, &program));
     if !already {
-        journal.earlier_choice = now;
+        journal.earlier_choice = old_layer_choice(emulator_id);
+        journal.earlier_separate = separate_choice(emulator_id);
         journal.choice_recorded = true;
         save(&installs, &journal)?;
     }
-    set(emulator_id, Some(Choice::Path { path: program }));
+    // A copy with its OWN settings and saves goes into the second file only
+    // (the old file, which dev.10.6 acts on, is not touched); any other copy
+    // is an ordinary choice, which also replaces a separate one.
+    let chosen = Some(Choice::Path { path: program });
+    if journal.profile == BesideProfile::Separate {
+        set_separate(emulator_id, chosen);
+    } else {
+        set(emulator_id, chosen);
+    }
     Ok(())
 }
 
@@ -652,7 +671,12 @@ fn undo_choice_outcome(journal: &BesideJournal) -> ChoiceAfterUndo {
     if !journal.choice_recorded {
         return ChoiceAfterUndo::Unknown;
     }
-    match journal.earlier_choice.clone() {
+    // What Play used before: a separate choice wins over the old one.
+    match journal
+        .earlier_separate
+        .clone()
+        .or_else(|| journal.earlier_choice.clone())
+    {
         None => ChoiceAfterUndo::NothingBefore,
         Some(Choice::Path { path }) if path.is_file() => {
             ChoiceAfterUndo::Back(Choice::Path { path })
@@ -672,17 +696,59 @@ fn is_chosen(emulator_id: &str, program: &Path) -> bool {
 /// the earlier choice; otherwise the choice is cleared (Play's usual rule
 /// again). Never an automatic pick made here.
 fn restore_choice(installs: &Path, journal: &BesideJournal) {
-    use crate::emulator_install_choice::{forget, set};
+    use crate::emulator_install_choice::{
+        Choice, old_layer_choice, same_program, separate_choice, set_old_only, set_separate,
+    };
+    let emulator = journal.emulator_id.as_str();
     let program = installs
         .join(&journal.install_id)
         .join(&journal.binary_name);
-    if !is_chosen(&journal.emulator_id, &program) {
+    let is_it = |layer: Option<Choice>| matches!(layer, Some(Choice::Path { path }) if same_program(&path, &program));
+    let in_separate = is_it(separate_choice(emulator));
+    let in_old = is_it(old_layer_choice(emulator));
+    if !in_separate && !in_old {
         return;
     }
-    match undo_choice_outcome(journal) {
-        ChoiceAfterUndo::Back(choice) => set(&journal.emulator_id, Some(choice)),
-        _ => {
-            let _ = forget(&journal.emulator_id);
+    // A choice that still names something that exists (a program that is
+    // gone is never put back).
+    let usable = |choice: &Option<Choice>| match choice {
+        Some(Choice::Path { path }) if !path.is_file() => None,
+        other => other.clone(),
+    };
+    let outcome = undo_choice_outcome(journal);
+    if in_separate {
+        // Only the second file changes: the earlier separate choice goes back,
+        // or the entry goes. The old file is left as it is, except that an
+        // earlier ordinary choice that is gone is not left behind.
+        set_separate(
+            emulator,
+            journal
+                .earlier_separate
+                .as_ref()
+                .and_then(|c| usable(&Some(c.clone()))),
+        );
+        if matches!(outcome, ChoiceAfterUndo::Gone) && journal.earlier_separate.is_none() {
+            set_old_only(emulator, None);
+        }
+    }
+    if in_old {
+        // An ordinary copy: the old file goes back to what it said (a copy
+        // chosen over it later, a separate one, stays chosen).
+        set_old_only(
+            emulator,
+            if journal.choice_recorded {
+                usable(&journal.earlier_choice)
+            } else {
+                None
+            },
+        );
+        if separate_choice(emulator).is_none()
+            && let Some(earlier) = journal
+                .earlier_separate
+                .as_ref()
+                .and_then(|c| usable(&Some(c.clone())))
+        {
+            set_separate(emulator, Some(earlier));
         }
     }
 }
