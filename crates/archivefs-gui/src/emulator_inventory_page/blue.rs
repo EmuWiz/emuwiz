@@ -728,7 +728,13 @@ impl EmulatorInventoryPageState {
                 self.error = Some("Still checking earlier updates. Try again in a moment.".into());
             }
             Some(Intent::Apply) => self.start_apply(&ctx),
-            Some(Intent::ReviewUndo(target)) => self.review_undo_for(&target),
+            Some(Intent::ReviewUndo(target)) => {
+                self.review_undo_for(&target);
+                if self.review_journal.is_some() {
+                    ctx.data_mut(|data| data.insert_temp(undo_review_opened(), true));
+                    ctx.request_repaint();
+                }
+            }
             Some(Intent::Undo) => self.start_undo(&ctx),
             Some(Intent::Recover(record, journal)) => self.start_recover(&ctx, record, *journal),
             Some(Intent::Maint(action)) => self.start_maintenance(&ctx, action),
@@ -1164,7 +1170,7 @@ impl EmulatorInventoryPageState {
             });
         }
         if let Some(journal) = self.review_journal.clone() {
-            ui.group(|ui| {
+            let review = ui.group(|ui| {
                 ui.strong(format!("Undo {} update", journal.emulator.label()));
                 let earlier = if journal.old_version == archivefs_core::emulator_update::UNKNOWN_VERSION {
                     "the earlier".to_string()
@@ -1200,6 +1206,14 @@ impl EmulatorInventoryPageState {
                     self.blue.confirm_undo = true;
                 }
             });
+            // It opens below the list, often out of view: brought into view
+            // once, so the button never seems to do nothing.
+            if ui
+                .data_mut(|data| data.remove_temp::<bool>(undo_review_opened()))
+                .is_some()
+            {
+                review.response.scroll_to_me(Some(egui::Align::Center));
+            }
         }
     }
 
@@ -1286,6 +1300,11 @@ impl EmulatorInventoryPageState {
 
 #[cfg(test)]
 mod tests;
+
+/// Set by "Review Undo" until the review it opened has been drawn once.
+fn undo_review_opened() -> egui::Id {
+    egui::Id::new("emulator_undo_review_opened")
+}
 
 /// The one sentence above the results. "Up to date" is said only when every
 /// emulator was really checked: one that could not be checked is counted and
