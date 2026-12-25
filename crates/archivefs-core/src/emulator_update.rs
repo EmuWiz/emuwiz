@@ -2486,11 +2486,7 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
                 } else {
                     "user"
                 };
-                let version = crate::emulator_resolve::flatpak_remote_version_in(
-                    &app_id,
-                    Some(scope),
-                )
-                .map_err(|e| match e {
+                let remote_error = |e: crate::emulator_resolve::FlatpakRemoteError| match e {
                     crate::emulator_resolve::FlatpakRemoteError::Unreachable(m) => {
                         MetadataError::Offline(m)
                     }
@@ -2505,8 +2501,10 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
                             "This Flatpak is not installed in a way EmuWiz can query".into(),
                         )
                     }
-                }
-                        })?;
+                };
+                let version =
+                    crate::emulator_resolve::flatpak_remote_version_in(&app_id, Some(scope))
+                        .map_err(remote_error)?;
                 let note = upstream(self);
                 Ok(AvailableVersion {
                     version,
