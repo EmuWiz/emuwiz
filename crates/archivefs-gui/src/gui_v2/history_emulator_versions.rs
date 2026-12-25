@@ -47,9 +47,19 @@ pub(super) struct State {
     loaded: bool,
     loading: Option<Receiver<Result<Vec<Row>, String>>>,
     error: Option<String>,
+    /// The pass this section was last drawn in: a gap means History was left
+    /// and opened again.
+    drawn_in: Option<u64>,
 }
 
 impl State {
+    /// Whether the section has just been opened: the record is read again each
+    /// time, so an install made since the last look is never missing.
+    fn just_opened(&mut self, pass: u64) -> bool {
+        let before = self.drawn_in.replace(pass);
+        before.is_none_or(|before| pass > before.saturating_add(1))
+    }
+
     #[cfg(test)]
     pub(super) fn rows_for_tests(&mut self, rows: Vec<Row>) {
         self.rows = rows;
@@ -111,7 +121,7 @@ fn read_rows() -> Result<Vec<Row>, String> {
 pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App) -> Option<super::routes::Route> {
     let mut state = std::mem::take(&mut app.review.history_emulator_versions);
     state.poll();
-    let mut reload = !state.loaded;
+    let mut reload = state.just_opened(ui.ctx().cumulative_pass_nr()) || !state.loaded;
     let mut go = None;
 
     ui.separator();
@@ -178,6 +188,16 @@ mod tests {
             text.ends_with("Version 1.18 was installed beside yours."),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_record_is_read_again_each_time_history_is_opened() {
+        let mut state = State::default();
+        assert!(state.just_opened(10), "the first look");
+        assert!(!state.just_opened(11), "still open");
+        assert!(!state.just_opened(12), "still open");
+        assert!(state.just_opened(40), "left and opened again");
+        assert!(!state.just_opened(41));
     }
 
     #[test]
