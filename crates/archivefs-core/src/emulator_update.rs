@@ -2505,7 +2505,8 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
                             "This Flatpak is not installed in a way EmuWiz can query".into(),
                         )
                     }
-                })?;
+                }
+                        })?;
                 let note = upstream(self);
                 Ok(AvailableVersion {
                     version,
