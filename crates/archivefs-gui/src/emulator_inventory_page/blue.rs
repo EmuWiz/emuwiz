@@ -769,10 +769,6 @@ impl EmulatorInventoryPageState {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(result.emulator.label());
-                        if let Some(row) = &row {
-                            // Two installs of one emulator stay clearly apart.
-                            ui.label(format!("({})", row.install_label));
-                        }
                         if installation.is_some_and(|i| i.preferred == Some(true)) {
                             ui.colored_label(egui::Color32::from_rgb(110, 190, 120), "Your preferred install");
                         }
@@ -785,6 +781,11 @@ impl EmulatorInventoryPageState {
                             },
                         );
                     });
+                    if let Some(row) = &row {
+                        // Two installs of one emulator stay clearly apart. On
+                        // its own line, because it can hold a long folder.
+                        ui.label(row.install_label.as_str());
+                    }
                     ui.label(versions_sentence(result));
                     // Where the file is and why a check was uncertain are
                     // for troubleshooting, not for the first glance.
@@ -1152,8 +1153,8 @@ impl EmulatorInventoryPageState {
                 ui.heading("Undo an update");
                 heading = true;
             }
-            ui.horizontal_wrapped(|ui| {
-                ui.label(target.display().to_string());
+            ui.label(target.display().to_string());
+            ui.push_id(&target, |ui| {
                 if ui
                     .add_enabled(!busy, egui::Button::new("Review Undo"))
                     .clicked()
@@ -1249,15 +1250,15 @@ impl EmulatorInventoryPageState {
         for entry in attention {
             match &entry.journal {
                 Ok(journal) => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!(
-                            "{} {} to {}: {:?} — {}",
-                            journal.emulator.label(),
-                            journal.old_version,
-                            journal.new_version,
-                            journal.state,
-                            journal.target_path.display()
-                        ));
+                    ui.label(format!(
+                        "{} {} to {}: {:?} — {}",
+                        journal.emulator.label(),
+                        journal.old_version,
+                        journal.new_version,
+                        journal.state,
+                        journal.target_path.display()
+                    ));
+                    ui.push_id(&entry.path, |ui| {
                         if ui
                             .add_enabled(!busy, egui::Button::new("Recover"))
                             .clicked()

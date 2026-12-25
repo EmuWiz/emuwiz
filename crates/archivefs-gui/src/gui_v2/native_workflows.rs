@@ -8027,6 +8027,63 @@ mod lifecycle_setup_journey_tests {
         assert!(opened.contains(USE_BUTTON), "pressing opens it:\n{opened}");
     }
 
+    /// Seen in the window: the path of a version EmuWiz installed is long,
+    /// and from its card on the page was moved off its left edge.
+    #[test]
+    fn a_long_program_path_does_not_move_the_page_off_its_left_edge() {
+        super::TEST_OPEN_ALL_CARDS.with(|open| open.set(false));
+        let (emulator_id, app_id) = ASSESSED[0];
+        let projections = [native_and_flatpak(emulator_id, app_id)];
+        let chosen = choices(
+            emulator_id,
+            Choice::Path {
+                path: native_path(emulator_id),
+            },
+        );
+        let left_edge = |starts: &str| {
+            let play = BTreeMap::from([(
+                emulator_id.to_ascii_lowercase(),
+                super::super::environment::PlayState {
+                    kind: super::super::environment::PlayStateKind::Ready,
+                    sentence: String::new(),
+                    starts: Some(starts.into()),
+                },
+            )]);
+            let context = egui::Context::default();
+            let mut app = crate::tests::app_for_operation_tests();
+            let mut at = None;
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(700.0, 4000.0),
+                    )),
+                    ..Default::default()
+                };
+                let output = context.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        lifecycle_setup_installations(
+                            ui,
+                            &projections,
+                            &chosen,
+                            &chosen,
+                            &BTreeMap::new(),
+                            &play,
+                            &mut app,
+                        );
+                    });
+                });
+                at = None;
+                for clipped in &output.shapes {
+                    find_text(&clipped.shape, OPEN_CONTROL, &mut at);
+                }
+            }
+            at.expect("the card's own control is drawn").x
+        };
+        let long = format!("/home/user/{}/second.AppImage", "installs-".repeat(14));
+        assert_eq!(left_edge(&long), left_edge("/a.AppImage"));
+    }
+
     /// A card that needs the person never hides that behind a shut face: a
     /// chosen copy that has gone starts open, and one Play cannot start says
     /// so in words on its shut face.
@@ -8507,6 +8564,14 @@ fn lifecycle_use_button(
 }
 
 const BESIDE_SHARED_TEXT: &str = "Use my existing settings and saves. Your games continue in either version. EmuWiz makes a backup before the new version starts for the first time. A different version can change settings or saves so that the other one can no longer read them.";
+/// What happens to the saves of a second version. No Restore is mentioned:
+/// PSP saves have none, for either version.
+fn beside_saves_sentence(name: &str) -> String {
+    format!(
+        "Saves this version keeps in its own folder are not listed in Save Centre. EmuWiz does not keep copies of {name} saves before play, for this version or the usual one."
+    )
+}
+
 const BESIDE_SEPARATE_TEXT: &str = "Keep this version separate. It starts with its own empty settings and saves, so controllers and BIOS files may need setting up again. Your existing version is not affected. This works only when you start it from EmuWiz. Opened another way, such as from your file manager or a shortcut of your own, it uses your normal settings and saves instead, and a newer version could change them.";
 
 fn beside_kind_text(
@@ -9011,9 +9076,7 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
                     ui.separator();
                     ui.label(text);
                     if kind == BesideProfile::Separate {
-                        ui.label(format!(
-                            "Saves this version keeps in its own folder are not listed in Save Centre. EmuWiz does not keep copies of {name} saves before play, for this version or the usual one."
-                        ));
+                        ui.label(beside_saves_sentence(&name));
                     }
                     match offer {
                         Ok(()) => {
@@ -9118,8 +9181,8 @@ fn lifecycle_setup_installations(
                 ui.strong(&projection.emulator_id);
                 let play = play_states.get(&projection.emulator_id.to_lowercase());
                 ui.label(super::emulator_centre::projection_status(projection, play).label());
-                if let Some(starts) = play.and_then(|play| play.starts.as_deref()) {
-                    ui.label(format!("Starts: {starts}"));
+                if play.and_then(|play| play.starts.as_deref()).is_some() {
+                    // Said on its own line below.
                 } else if let Some(chosen) = projection.installations.iter().find(|i| i.selected) {
                     ui.label(format!(
                         "Starts the {} copy · version {}",
@@ -9128,6 +9191,14 @@ fn lifecycle_setup_installations(
                     ));
                 }
             });
+            // On its own line: a long path that wraps inside the row above
+            // moved the rest of the page off its left edge.
+            if let Some(starts) = play_states
+                .get(&projection.emulator_id.to_lowercase())
+                .and_then(|play| play.starts.as_deref())
+            {
+                ui.label(format!("Starts: {starts}"));
+            }
             // What Play really finds wrong, in plain words, even when shut.
             if let Some(play) = play_states.get(&projection.emulator_id.to_lowercase())
                 && !play.sentence.is_empty()
@@ -9951,6 +10022,14 @@ mod lifecycle_selection_tests {
         // Two 340 px cards fit 1000 px side by side; at 600 px they stack.
         assert!(crate::ui::page_kit::columns_for(1000.0, 340.0) <= 2);
         assert_eq!(crate::ui::page_kit::columns_for(600.0, 340.0), 1);
+    }
+
+    #[test]
+    fn the_saves_sentence_promises_no_copy_and_no_restore() {
+        let sentence = super::beside_saves_sentence("PPSSPP");
+        assert!(sentence.contains("does not keep copies of PPSSPP saves before play"));
+        assert!(sentence.contains("for this version or the usual one"));
+        assert!(!sentence.contains("Restore"));
     }
 
     #[test]
