@@ -574,7 +574,10 @@ fn show_list(ui: &mut egui::Ui, status: &WorkflowStatus, step: &Step) -> Option<
             Step::ShowCatalogueProblems => {
                 for problem in catalogues.iter().flat_map(|c| &c.problems) {
                     ui.horizontal_wrapped(|ui| {
-                        ui.strong(&problem.name);
+                        // The file's place is on hover: a long path in the line
+                        // ran across the page and showed private folders.
+                        ui.strong(&problem.name)
+                            .on_hover_text(problem.path.display().to_string());
                         ui.label(match problem.what {
                             ProblemKind::Missing => "Its file is not there.",
                             ProblemKind::Unusable => "Its file could not be read as a catalogue.",
@@ -597,7 +600,6 @@ fn show_list(ui: &mut egui::Ui, status: &WorkflowStatus, step: &Step) -> Option<
                         } else if ui.button("Open it").clicked() {
                             ask = Some(Ask::FindCatalogue(problem.id.clone()));
                         }
-                        ui.weak(problem.path.display().to_string());
                     });
                 }
             }
