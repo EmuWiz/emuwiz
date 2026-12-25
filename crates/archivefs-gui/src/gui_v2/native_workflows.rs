@@ -7949,8 +7949,8 @@ fn lifecycle_setup_panel(
     environment: &EnvironmentSnapshot,
     app: &mut ArchiveFsApp,
 ) -> bool {
-    ui.heading("Emulator lifecycle health");
-    ui.label("Each emulator shows every installation EmuWiz found and which one is in use. Press Use this installation to change it; EmuWiz never runs package-manager updates here.");
+    ui.heading("Your emulators");
+    ui.label("Each emulator shows every copy EmuWiz found and which one starts your games. Press Use this installation to change it. EmuWiz never installs or updates an emulator without asking you.");
     if let Some(copy) = crate::emulator_install_choice::unreadable_choices_file() {
         ui.colored_label(
             egui::Color32::from_rgb(235, 120, 100),
@@ -8202,13 +8202,30 @@ fn lifecycle_setup_installations(
             let card = egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&projection.emulator_id);
-                ui.label(lifecycle_primary_state_label(
-                    projection.state,
-                    projection.installations.len(),
-                    projection.selected.is_some(),
-                    projection.stale_selected,
-                ));
+                ui.label(super::emulator_centre::projection_status(projection).label());
+                if let Some(chosen) = projection.installations.iter().find(|i| i.selected) {
+                    ui.label(format!(
+                        "Starts the {} copy · version {}",
+                        installation_type_label(chosen.installation_type).to_lowercase(),
+                        chosen.version.version.as_deref().unwrap_or("not known"),
+                    ));
+                }
             });
+            // One card per emulator, shut to its name and one state word; it
+            // opens on its own for the emulator a button asked for, one that
+            // needs a choice, and one whose chosen copy has gone.
+            // With a button's request only that emulator opens (the others stay
+            // one line each); without one, those that need a choice open.
+            let open_at_first = if super::setup_target::any_requested(ui) {
+                super::setup_target::is_requested(ui, &projection.emulator_id)
+            } else {
+                projection.stale_selected
+                    || (projection.installations.len() > 1 && projection.selected.is_none())
+            };
+            egui::CollapsingHeader::new("Copies found and settings")
+                .id_salt(("emulator-card-open", &projection.emulator_id))
+                .default_open(open_at_first)
+                .show(ui, |ui| {
             if pending.contains(&projection.emulator_id) {
                 ui.label(LIFECYCLE_CHECKING_CHOICE);
             }
@@ -8309,7 +8326,7 @@ fn lifecycle_setup_installations(
                     });
                     ui.label(format!(
                         "Version: {} · Updates: {}",
-                        installation.version.version.as_deref().unwrap_or("unknown"),
+                        installation.version.version.as_deref().unwrap_or("not known"),
                         update_authority_label(installation.update_authority)
                     ));
                     if let Some(path) = lifecycle_executable_path(&installation.exact_binding) {
@@ -8320,21 +8337,6 @@ fn lifecycle_setup_installations(
                     {
                         ui.label(format!("Flatpak app: {app_id}"));
                     }
-                    ui.label(format!(
-                        "Health: {} · Launch: {}",
-                        local_health_label(installation.local_health),
-                        installation
-                            .launch_readiness
-                            .map(launch_readiness_label)
-                            .unwrap_or("Not checked")
-                    ));
-                    ui.label(format!(
-                        "Update status: {}",
-                        installation
-                            .update_status
-                            .map(update_status_label)
-                            .unwrap_or("Latest version unknown")
-                    ));
                     ui.label(installation.launch_support.label());
                     // Said before the choice is saved; the button stays, so
                     // the player may still choose it.
@@ -8365,6 +8367,21 @@ fn lifecycle_setup_installations(
                         choose_installation(app, ui.ctx().clone(), &projection.emulator_id, installation);
                     }
                     ui.collapsing("Advanced details", |ui| {
+                        ui.label(format!(
+                            "Condition: {} · Start check: {}",
+                            local_health_label(installation.local_health),
+                            installation
+                                .launch_readiness
+                                .map(launch_readiness_label)
+                                .unwrap_or("Not checked")
+                        ));
+                        ui.label(format!(
+                            "Newest version: {}",
+                            installation
+                                .update_status
+                                .map(update_status_label)
+                                .unwrap_or("not known")
+                        ));
                         ui.label(format!("Ownership: {}", ownership_label(installation.ownership_category)));
                         ui.label(format!("Channel: {:?} · Version source: {:?}", installation.channel, installation.version.source));
                         match &installation.exact_binding {
@@ -8379,6 +8396,7 @@ fn lifecycle_setup_installations(
                     });
                 },
             );
+                });
             });
             super::setup_target::reveal(ui, &projection.emulator_id, card.response.rect);
         });
@@ -8389,6 +8407,7 @@ fn lifecycle_setup_installations(
     !pending.is_empty()
 }
 
+#[cfg(test)]
 fn lifecycle_state_label(
     state: archivefs_core::emulator_lifecycle::LifecycleState,
 ) -> &'static str {
@@ -8405,6 +8424,7 @@ fn lifecycle_state_label(
     }
 }
 
+#[cfg(test)]
 fn lifecycle_primary_state_label(
     state: archivefs_core::emulator_lifecycle::LifecycleState,
     installation_count: usize,
