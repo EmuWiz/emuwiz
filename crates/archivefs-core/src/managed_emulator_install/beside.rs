@@ -297,6 +297,10 @@ pub fn beside_offer_at(
     match profile {
         BesideProfile::Shared => match shared_root {
             Some(root) => shared_offer_at(spec.id, root),
+            None if !SHARED_READY => Err(
+                "A second version that shares your existing settings and saves is not available yet: EmuWiz must first be able to back them up safely."
+                    .into(),
+            ),
             None => {
                 shared_version_check(spec.id)?;
                 shared_offer_at(spec.id, &shared_profile_root(spec.id)?)
@@ -322,6 +326,10 @@ const SEPARATE_MEASURED: &[&str] = &["ppsspp", "cemu"];
 /// Every EmuWiz feature that writes an emulator's settings or saves asks the
 /// shared question first (R4). Flip only when that is in.
 const SEPARATE_PROTECTED: bool = true;
+/// The SHARED kind is reachable from the app only when this is true: the backup
+/// of the ordinary settings and saves must first be safe and its page must
+/// exist. Tests that give the ordinary folder are not affected.
+const SHARED_READY: bool = false;
 
 /// The installer without the offer check: the tests use it, and
 /// [`install_beside_with`] runs it once the offer allows.
