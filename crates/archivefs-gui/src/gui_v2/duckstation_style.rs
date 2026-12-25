@@ -19,7 +19,7 @@ use archivefs_core::apollo::duckstation::graphics::{
 use archivefs_core::apollo::duckstation::{duckstation_run_state, installation};
 use eframe::egui;
 
-use crate::ui::components::{StatusTone, banner};
+use crate::ui::components::{StatusTone, banner, technical_details};
 
 const LOOKS: [VisualPreset; 3] = [
     VisualPreset::Original,
@@ -174,39 +174,37 @@ pub(super) fn show(
         }
     }
 
-    ui.label(format!(
-        "Saved in {}'s own settings for this disc ({}). Other discs of a set have their own settings.",
-        setup.label, setup.serial
-    ));
+    ui.small("The style is for this disc only; other discs of a set have their own settings.");
     let mut changed = false;
     if ui
-        .radio(
-            state.look.is_none(),
-            "Leave this disc's DuckStation settings alone",
-        )
+        .radio(state.look.is_none(), "DuckStation's own settings")
+        .on_hover_text("Play with your own emulator settings, unchanged.")
         .clicked()
     {
         state.look = None;
         changed = true;
     }
     for look in LOOKS {
-        ui.horizontal_wrapped(|ui| {
-            if ui.radio(state.look == Some(look), look.label()).clicked() {
-                state.look = Some(look);
-                changed = true;
-            }
+        if ui.radio(state.look == Some(look), look.label()).clicked() {
+            state.look = Some(look);
+            changed = true;
+        }
+        // Under its name, so it wraps inside a narrow side panel.
+        ui.indent(look.label(), |ui| {
             ui.label(egui::RichText::new(look.summary()).weak());
         });
     }
-    changed |= ui
-        .checkbox(
-            &mut state.replace_mine,
-            "Replace values I have already set for this disc",
-        )
+    let mut keep_mine = !state.replace_mine;
+    if ui
+        .checkbox(&mut keep_mine, "Keep my own settings for this game")
         .on_hover_text(
-            "Off: any setting this disc's DuckStation file already has is kept as you set it.",
+            "Leaves any setting this game's DuckStation file already has exactly as you set it.",
         )
-        .changed();
+        .changed()
+    {
+        state.replace_mine = !keep_mine;
+        changed = true;
+    }
     let plan = state.look.and_then(graphics::plan).unwrap_or_default();
     // The file is looked at on a worker thread, once per change, never in the
     // redraw.
@@ -237,45 +235,19 @@ pub(super) fn show(
         }
     }
 
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new("Preview").strong());
-    match &state.preview {
-        Some(Ok(rows)) if rows.is_empty() => {
-            ui.label("Nothing would change.");
-        }
-        Some(Ok(rows)) => {
-            ui.push_id(("apollo_duckstation_preview", game_id), |ui| {
-                for row in rows {
-                    let now = row.current.as_deref().unwrap_or("DuckStation's own");
-                    let new = if row.unchanged {
-                        format!("{} (same)", row.new)
-                    } else if row.overrides_yours && state.replace_mine {
-                        format!("{} (replaces your value)", row.new)
-                    } else if row.overrides_yours {
-                        format!("{} (skipped: yours kept)", row.new)
-                    } else {
-                        row.new.to_string()
-                    };
-                    ui.label(egui::RichText::new(row.label).strong());
-                    ui.add(egui::Label::new(format!("Now: {now}    New: {new}")).wrap());
-                    ui.add_space(2.0);
-                }
-                if !state.replace_mine
-                    && let Some(note) = kept_note(rows)
-                {
-                    ui.label(note);
-                }
-            });
-        }
-        Some(Err(error)) => {
-            ui.label(
-                egui::RichText::new(format!(
-                    "This disc's settings file can't be changed safely: {error}"
-                ))
-                .color(ui.visuals().warn_fg_color),
-            );
-        }
-        None => {}
+    if let Some(Ok(rows)) = &state.preview
+        && !state.replace_mine
+        && let Some(note) = kept_note(rows)
+    {
+        ui.label(note);
+    }
+    if let Some(Err(error)) = &state.preview {
+        ui.label(
+            egui::RichText::new(format!(
+                "This game's settings file can't be changed safely: {error}"
+            ))
+            .color(ui.visuals().warn_fg_color),
+        );
     }
 
     let blocked =
@@ -285,7 +257,7 @@ pub(super) fn show(
     ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(!blocked && !plan.is_empty(), egui::Button::new("Apply"))
-            .on_hover_text("Backs up this disc's DuckStation settings file, then saves the changes above.")
+            .on_hover_text("Saves the style into this game's DuckStation settings, after backing them up. Press Play to see it.")
             .clicked()
             && let Some(look) = state.look
         {
@@ -304,11 +276,11 @@ pub(super) fn show(
                         ),
                         Ok(r) if r.written == 0 => (
                             StatusTone::Info,
-                            "Nothing needed changing: DuckStation already has these settings.".to_string(),
+                            "Nothing needed changing: DuckStation already has this style.".to_string(),
                         ),
                         Ok(r) => (
                             StatusTone::Success,
-                            format!("{} setting(s) saved for this disc. Press Play to see them.", r.written),
+                            format!("{} applied to this game. Press Play to see it.", look.label()),
                         ),
                         Err(e) => (StatusTone::Blocked, format!("Nothing was changed: {e}")),
                     };
@@ -371,6 +343,35 @@ pub(super) fn show(
         };
         ui.label(egui::RichText::new(text).color(colour));
     }
+
+    technical_details(ui, ("apollo_duckstation_details", game_id), |ui| {
+        ui.label(format!(
+            "Saved in {}'s own settings for this game (disc {}).",
+            setup.label, setup.serial
+        ));
+        match &state.preview {
+            Some(Ok(rows)) if rows.is_empty() => {
+                ui.label("Nothing would change.");
+            }
+            Some(Ok(rows)) => {
+                for row in rows {
+                    let now = row.current.as_deref().unwrap_or("DuckStation's own");
+                    let new = if row.unchanged {
+                        format!("{} (same)", row.new)
+                    } else if row.overrides_yours && state.replace_mine {
+                        format!("{} (replaces your value)", row.new)
+                    } else if row.overrides_yours {
+                        format!("{} (skipped: yours kept)", row.new)
+                    } else {
+                        row.new.to_string()
+                    };
+                    ui.label(egui::RichText::new(row.label).strong());
+                    ui.add(egui::Label::new(format!("Now: {now}    New: {new}")).wrap());
+                }
+            }
+            _ => {}
+        }
+    });
 }
 
 #[cfg(test)]

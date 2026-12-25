@@ -3150,7 +3150,7 @@ impl App {
         }
         if super::duckstation_style::applies_to_platform(&game.platform) {
             ui.add_space(theme::SPACE_SM);
-            egui::CollapsingHeader::new("Picture style (DuckStation)")
+            egui::CollapsingHeader::new("Picture style")
                 .id_salt(("v2_duckstation_style", id))
                 .default_open(false)
                 .show(ui, |ui| {
