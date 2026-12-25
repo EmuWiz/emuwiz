@@ -16,7 +16,7 @@ pub(super) enum StartedHere {
     /// Nobody has started it on this computer.
     NotTried,
     /// The session opened (the person then plays it).
-    Opened { days_ago: u64 },
+    Opened { days_ago: u64, other_build: bool },
     /// It would not start, and why, in the words the person was shown.
     DidNotStart { why: String, days_ago: u64 },
 }
@@ -26,7 +26,14 @@ impl StartedHere {
     pub(super) fn label(&self) -> String {
         match self {
             Self::NotTried => "Starts here: not tried yet".into(),
-            Self::Opened { days_ago } => format!("Starts here: yes, {}", when(*days_ago)),
+            Self::Opened {
+                days_ago,
+                other_build: true,
+            } => format!("Starts here: yes, {}, with another build", when(*days_ago)),
+            Self::Opened { days_ago, .. } => format!("Starts here: yes, {}", when(*days_ago)),
+            Self::DidNotStart { days_ago, why, .. } if why.starts_with(OTHER_BUILD_FAILED) => {
+                format!("Starts here: no, {}, with another build", when(*days_ago))
+            }
             Self::DidNotStart { days_ago, .. } => {
                 format!("Starts here: no, {}", when(*days_ago))
             }
@@ -66,6 +73,10 @@ struct Record {
     opened: bool,
     why: String,
 }
+
+/// Kept in the reason field of a start (older notes read unchanged).
+const OTHER_BUILD: &str = "with another build";
+const OTHER_BUILD_FAILED: &str = "With another build: ";
 
 static LAST: Mutex<Option<BTreeMap<String, Record>>> = Mutex::new(None);
 
@@ -118,13 +129,25 @@ fn with_kept<T>(use_it: impl FnOnce(&mut BTreeMap<String, Record>) -> T) -> T {
 
 /// Notes that `entry` opened (`None`) or did not start (`Some(why)`) just now.
 pub(super) fn note(entry: &str, did_not_start: Option<&str>) {
+    note_build(entry, did_not_start, false);
+}
+
+/// The same, saying the start used the core installed here and not the
+/// build the exhibit was tested with. It is today's fact about this
+/// computer; it never says the research was wrong.
+pub(super) fn note_build(entry: &str, did_not_start: Option<&str>, other_build: bool) {
     let kept = with_kept(|kept| {
         kept.insert(
             entry.to_string(),
             Record {
                 at: now(),
                 opened: did_not_start.is_none(),
-                why: did_not_start.unwrap_or("").to_string(),
+                why: match (did_not_start, other_build) {
+                    (None, true) => OTHER_BUILD.to_string(),
+                    (Some(why), true) => format!("{OTHER_BUILD_FAILED}{why}"),
+                    (Some(why), false) => why.to_string(),
+                    (None, false) => String::new(),
+                },
             },
         );
         write(kept)
@@ -154,7 +177,10 @@ pub(super) fn of(entry: &KnownDiscovery) -> StartedHere {
         Some(record) => {
             let days_ago = now().saturating_sub(record.at) / 86_400;
             if record.opened {
-                StartedHere::Opened { days_ago }
+                StartedHere::Opened {
+                    days_ago,
+                    other_build: record.why == OTHER_BUILD,
+                }
             } else {
                 StartedHere::DidNotStart {
                     why: record.why.clone(),
@@ -200,7 +226,11 @@ mod tests {
     fn the_words_say_how_long_ago_and_never_claim_more_than_was_seen() {
         assert_eq!(StartedHere::NotTried.label(), "Starts here: not tried yet");
         assert_eq!(
-            StartedHere::Opened { days_ago: 0 }.label(),
+            StartedHere::Opened {
+                days_ago: 0,
+                other_build: false
+            }
+            .label(),
             "Starts here: yes, today"
         );
         let failed = StartedHere::DidNotStart {
@@ -210,5 +240,30 @@ mod tests {
         assert_eq!(failed.label(), "Starts here: no, 3 days ago");
         assert_eq!(failed.reason(), Some("no core"));
         assert_eq!(StartedHere::NotTried.reason(), None);
+        let other = StartedHere::Opened {
+            days_ago: 0,
+            other_build: true,
+        };
+        assert_eq!(other.label(), "Starts here: yes, today, with another build");
+        let failed = StartedHere::DidNotStart {
+            why: format!("{OTHER_BUILD_FAILED}it did not open"),
+            days_ago: 0,
+        };
+        assert_eq!(failed.label(), "Starts here: no, today, with another build");
+    }
+
+    #[test]
+    fn a_start_with_another_build_is_kept_as_that_and_reads_back() {
+        let mut kept = BTreeMap::new();
+        kept.insert(
+            "a".to_string(),
+            Record {
+                at: 1,
+                opened: true,
+                why: OTHER_BUILD.into(),
+            },
+        );
+        let back = read(&write(&kept));
+        assert!(back["a"].opened && back["a"].why == OTHER_BUILD);
     }
 }
