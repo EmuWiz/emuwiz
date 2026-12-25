@@ -2761,8 +2761,26 @@ pub fn inspect_memory_card(path: &Path) -> Result<MemoryCardInventory, String> {
     if metadata.len() > PS2_MAX_CARD_BYTES as u64 {
         return Err("memory card exceeds inspection bound".into());
     }
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = read_saying_progress(path).map_err(|e| e.to_string())?;
     Ok(inspect_memory_card_bytes(path, &bytes))
+}
+
+/// The whole file, block by block, saying after each block that the read
+/// is still getting on (a long look through a check's gate is given up only
+/// when it stops: a slow but healthy drive reads to the end).
+fn read_saying_progress(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    let mut block = vec![0u8; 256 * 1024];
+    loop {
+        crate::bounded_paths::still_going();
+        let read = file.read(&mut block)?;
+        if read == 0 {
+            return Ok(bytes);
+        }
+        bytes.extend_from_slice(&block[..read]);
+    }
 }
 
 /// As [`inspect_memory_card`], for bytes the caller has already read from

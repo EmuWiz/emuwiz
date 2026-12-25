@@ -377,6 +377,37 @@ pub(super) fn history_report_in(
             ..SnapshotReport::default()
         };
     }
+    let mut unreadable_saves = unreadable_saves;
+    // Each save's own storage, through the history's gate: a drive that
+    // stopped answering after its folder's look is named for that save and
+    // holds up nothing (the looks below then run only where it answered).
+    for target in targets {
+        let path = &target.location.path;
+        if unreadable_saves.contains_key(path) {
+            continue;
+        }
+        match archivefs_core::bounded_paths::storage_of(path) {
+            archivefs_core::bounded_paths::Storage::NotAnswering => {
+                unreadable_saves.insert(
+                    path.clone(),
+                    format!(
+                        "the drive with {} is not answering. If it is disconnected, connect it",
+                        path.display()
+                    ),
+                );
+            }
+            archivefs_core::bounded_paths::Storage::Disconnected => {
+                unreadable_saves.insert(
+                    path.clone(),
+                    format!(
+                        "the drive with {} is disconnected. Connect it and look again",
+                        path.display()
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
     let readable: Vec<SnapshotTarget> = targets
         .iter()
         .filter(|target| !unreadable_saves.contains_key(&target.location.path))
@@ -529,22 +560,26 @@ pub(super) fn load_history(
         .map(|target| {
             // The same observation the writers make (`observe_card_now`), so
             // "cannot change here" is said exactly when they would refuse.
-            let emulator_use = snapshot_emulator_use_within(
+            let emulator_use = emulator_use_through_gate(
                 target.emulator,
                 &target.location.path,
                 observer,
                 &patience,
             );
-            let working_copies = archivefs_core::save_storage_guard::working_copies_of(
-                &archivefs_core::save_storage_guard::working_copy_root_beside(root),
-                &target.location.path,
-            )
+            // Each look through the history's gate (review F3): the copies
+            // where EmuWiz keeps them, the receipts by the save's own bytes.
+            let copies_root = archivefs_core::save_storage_guard::working_copy_root_beside(root);
+            let save = target.location.path.clone();
+            let working_copies = gated(&copies_root.clone(), move || {
+                archivefs_core::save_storage_guard::working_copies_of(&copies_root, &save)
+            })
+            .unwrap_or_default()
             .into_iter()
             .map(|copy| CopyEntry {
                 undoable: receipt_roots
                     .filter(|_| super::single_file_restore::restorable(target))
                     .and_then(|(receipts, backups)| {
-                        super::single_file_restore::undoable_receipt(receipts, backups, &copy.copy)
+                        receipt_through_gate(receipts, backups, &copy.copy, false)
                     }),
                 copy,
             })
@@ -559,7 +594,7 @@ pub(super) fn load_history(
                     ),
                     emulator_use: Some(emulator_use),
                     working_copies,
-                    unwatchable: archivefs_core::save_storage_guard::unwatchable_given(
+                    unwatchable: unwatchable_through_gate(
                         target.emulator,
                         &target.location.path,
                         emulator_use == EmulatorUseStatus::Unknown,
@@ -567,20 +602,12 @@ pub(super) fn load_history(
                     undoable: receipt_roots
                         .filter(|_| super::single_file_restore::restorable(target))
                         .and_then(|(receipts, backups)| {
-                            super::single_file_restore::undoable_receipt(
-                                receipts,
-                                backups,
-                                &target.location.path,
-                            )
+                            receipt_through_gate(receipts, backups, &target.location.path, false)
                         }),
                     played_since: receipt_roots
                         .filter(|_| super::single_file_restore::restorable(target))
                         .and_then(|(receipts, backups)| {
-                            super::single_file_restore::played_since_receipt(
-                                receipts,
-                                backups,
-                                &target.location.path,
-                            )
+                            receipt_through_gate(receipts, backups, &target.location.path, true)
                         }),
                 },
             )
@@ -594,6 +621,82 @@ pub(super) fn load_history(
         unreadable: None,
         unreadable_saves: BTreeMap::new(),
     }
+}
+
+/// `look` at `path` through the gate of the reading check on this thread
+/// (directly outside one); `None` when its drive did not answer.
+fn gated<T: Send + 'static>(
+    path: &std::path::Path,
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    archivefs_core::bounded_paths::look(path, look).answered()
+}
+
+/// The restore receipt that can be undone (or, `played`, the one played
+/// since) for the save at `save`: it hashes the save, so through the gate.
+/// A drive that does not answer offers no Undo now.
+fn receipt_through_gate(
+    receipts: &std::path::Path,
+    backups: &std::path::Path,
+    save: &std::path::Path,
+    played: bool,
+) -> Option<Box<archivefs_core::save_snapshots::SaveRestoreReceipt>> {
+    let (receipts, backups, asked) = (
+        receipts.to_path_buf(),
+        backups.to_path_buf(),
+        save.to_path_buf(),
+    );
+    gated(save, move || {
+        if played {
+            super::single_file_restore::played_since_receipt(&receipts, &backups, &asked)
+        } else {
+            super::single_file_restore::undoable_receipt(&receipts, &backups, &asked)
+        }
+    })
+    .flatten()
+}
+
+/// Whether the save's emulator is using it now: the check opens the save
+/// (its lease), so in EmuWiz it is made through the reading check's gate,
+/// and a drive that does not answer gives `Unknown`, which offers no change.
+/// Tests keep their own observer.
+fn emulator_use_through_gate(
+    emulator: StateEmulator,
+    path: &std::path::Path,
+    observer: &dyn QuiescenceProvider,
+    patience: &LeasePatience,
+) -> EmulatorUseStatus {
+    if cfg!(test) || archivefs_core::bounded_paths::current_gate().is_none() {
+        return snapshot_emulator_use_within(emulator, path, observer, patience);
+    }
+    let asked = path.to_path_buf();
+    archivefs_core::bounded_paths::look(path, move || {
+        snapshot_emulator_use_within(
+            emulator,
+            &asked,
+            &archivefs_core::save_snapshots::history::default_closure_observer(),
+            &LeasePatience::whole_job(),
+        )
+    })
+    .answered()
+    .unwrap_or(EmulatorUseStatus::Unknown)
+}
+
+/// [`archivefs_core::save_storage_guard::unwatchable_given`] through the
+/// gate of the reading check on this thread (directly outside one). Storage
+/// that does not answer gives no answer here; the save is named as not
+/// answering where its storage was looked at.
+fn unwatchable_through_gate(
+    emulator: StateEmulator,
+    path: &std::path::Path,
+    closure_unknown: bool,
+) -> Option<archivefs_core::save_storage_guard::UnwatchableSave> {
+    let asked = path.to_path_buf();
+    archivefs_core::bounded_paths::look(path, move || {
+        archivefs_core::save_storage_guard::unwatchable_given(emulator, &asked, closure_unknown)
+    })
+    .answered()
+    .flatten()
 }
 
 /// Tests: lets a drive check stuck on a save named `hang-forever.srm` end.
@@ -624,10 +727,10 @@ pub(super) fn untied_storage(
     saves
         .iter()
         .map(|(emulator, path)| {
-            let emulator_use = snapshot_emulator_use_within(*emulator, path, observer, &patience);
+            let emulator_use = emulator_use_through_gate(*emulator, path, observer, &patience);
             (
                 path.clone(),
-                archivefs_core::save_storage_guard::unwatchable_given(
+                unwatchable_through_gate(
                     *emulator,
                     path,
                     emulator_use == EmulatorUseStatus::Unknown,
@@ -644,6 +747,9 @@ pub(super) fn create(
     target: &SnapshotTarget,
     observer: &dyn QuiescenceProvider,
 ) -> Result<String, String> {
+    // A backup first looks afresh, with a time limit, at the save's drive.
+    archivefs_core::bounded_paths::refuse_unless_answering(&target.location.path)?;
+    archivefs_core::bounded_paths::refuse_unless_answering(root)?;
     let mut location = target.location.clone();
     if location.artifact_type == SaveArtifactType::Other
         && std::fs::symlink_metadata(&location.path).is_ok_and(|metadata| metadata.is_dir())

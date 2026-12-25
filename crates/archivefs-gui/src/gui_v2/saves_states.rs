@@ -425,120 +425,19 @@ pub(super) fn memory_card_roots(
     }
 }
 
-/// The host's read-only filesystem with every look made through the check's
-/// gate. A look that gets no answer is an I/O error (nothing waits); the
-/// folder is still named as configured, and then as not answering.
-pub(super) struct GatedFilesystem<'a>(pub(super) &'a archivefs_core::bounded_paths::PathGate);
-
-impl GatedFilesystem<'_> {
-    fn ask<T: Send + 'static>(
-        &self,
-        path: &std::path::Path,
-        look: impl FnOnce(&std::path::Path) -> T + Send + 'static,
-        no_answer: T,
-    ) -> T {
-        let asked = path.to_path_buf();
-        self.0.ask(path, move || look(&asked)).unwrap_or(no_answer)
-    }
-}
-
-impl archivefs_core::emulator_environment::ReadOnlyHostFilesystem for GatedFilesystem<'_> {
-    fn probe(&self, path: &std::path::Path) -> archivefs_core::emulator_environment::FsProbe {
-        use archivefs_core::emulator_environment::{FsProbe, HostReadOnlyFilesystem};
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.probe(path),
-            FsProbe::IoError,
-        )
-    }
-    fn directory_writable(&self, path: &std::path::Path) -> Option<bool> {
-        use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.directory_writable(path),
-            None,
-        )
-    }
-    fn size_no_follow(&self, path: &std::path::Path) -> Option<u64> {
-        use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.size_no_follow(path),
-            None,
-        )
-    }
-    fn probe_executable(
-        &self,
-        path: &std::path::Path,
-    ) -> archivefs_core::emulator_environment::ExecutableProbe {
-        use archivefs_core::emulator_environment::{ExecutableProbe, HostReadOnlyFilesystem};
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.probe_executable(path),
-            ExecutableProbe::IoError,
-        )
-    }
-    fn resolve_executable(&self, path: &std::path::Path) -> Option<std::path::PathBuf> {
-        use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.resolve_executable(path),
-            None,
-        )
-    }
-    fn probe_firmware_candidate(
-        &self,
-        path: &std::path::Path,
-    ) -> archivefs_core::emulator_environment::FsProbe {
-        use archivefs_core::emulator_environment::{FsProbe, HostReadOnlyFilesystem};
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.probe_firmware_candidate(path),
-            FsProbe::IoError,
-        )
-    }
-    fn read_bounded(
-        &self,
-        path: &std::path::Path,
-        max_bytes: usize,
-    ) -> archivefs_core::emulator_environment::BoundedReadResult {
-        use archivefs_core::emulator_environment::{BoundedReadResult, HostReadOnlyFilesystem};
-        self.ask(
-            path,
-            move |path| HostReadOnlyFilesystem.read_bounded(path, max_bytes),
-            BoundedReadResult::IoError,
-        )
-    }
-    fn executable_header(
-        &self,
-        path: &std::path::Path,
-    ) -> archivefs_core::emulator_environment::BoundedReadResult {
-        use archivefs_core::emulator_environment::{BoundedReadResult, HostReadOnlyFilesystem};
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.executable_header(path),
-            BoundedReadResult::IoError,
-        )
-    }
-    fn probe_regular_file_executable_bit(&self, path: &std::path::Path) -> Option<bool> {
-        use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
-        self.ask(
-            path,
-            |path| HostReadOnlyFilesystem.probe_regular_file_executable_bit(path),
-            None,
-        )
-    }
-    fn list_dir_bounded(
-        &self,
-        path: &std::path::Path,
-        max_entries: usize,
-    ) -> archivefs_core::emulator_environment::BoundedListResult {
-        use archivefs_core::emulator_environment::{BoundedListResult, HostReadOnlyFilesystem};
-        self.ask(
-            path,
-            move |path| HostReadOnlyFilesystem.list_dir_bounded(path, max_entries),
-            BoundedListResult::IoError,
-        )
+/// Adds RetroArch's save folder `folder` (its real path where it answered)
+/// unless a RetroArch root already names it.
+#[cfg_attr(test, allow(dead_code))]
+fn add_save_folder(roots: &mut Vec<PersistentStateRoot>, folder: std::path::PathBuf) {
+    if !roots
+        .iter()
+        .any(|root| root.emulator == StateEmulator::RetroArch && root.path == folder)
+    {
+        roots.push(PersistentStateRoot::configured(
+            StateEmulator::RetroArch,
+            folder,
+            Some(PersistentStateType::NativeSave),
+        ));
     }
 }
 
@@ -560,7 +459,20 @@ pub(super) fn real_path_through(
 }
 
 /// The end of a warning for a save folder whose storage did not answer.
-pub(super) const DID_NOT_ANSWER: &str = "did not answer in time, so it was not read. Its saves are not listed here; nothing was changed.";
+pub(super) const DID_NOT_ANSWER: &str =
+    "did not answer in time, so it was not read now; nothing was changed.";
+
+/// The end of a warning naming a save folder whose storage is disconnected
+/// (a share or FUSE mount whose connection ended): kept apart from one that
+/// does not answer, and from one that is missing.
+pub(super) const DISCONNECTED: &str =
+    "is on storage that is disconnected, so it was not read now; nothing was changed.";
+
+/// Whether `warning` names a save place that was not read because its
+/// storage was not there to answer (not answering, or disconnected).
+pub(super) fn unreachable_note(warning: &str) -> bool {
+    warning.ends_with(DID_NOT_ANSWER) || warning.ends_with(DISCONNECTED)
+}
 
 /// The save folders whose storage answers, and a warning naming each that
 /// did not: a network share or other mount that hangs holds up neither the
@@ -571,36 +483,132 @@ pub(super) const DID_NOT_ANSWER: &str = "did not answer in time, so it was not r
 pub(super) fn roots_that_answer(
     roots: Vec<PersistentStateRoot>,
     gate: &archivefs_core::bounded_paths::PathGate,
-    look: impl Fn(std::path::PathBuf) + Clone + Send + 'static,
+    look: impl Fn(std::path::PathBuf) -> archivefs_core::bounded_paths::Storage + Clone + Send + 'static,
 ) -> (Vec<PersistentStateRoot>, Silent) {
+    // Judged with the mount each folder was on when it last answered
+    // (`gate.remember_mounts`): one gone with its whole drive (a USB drive
+    // pulled out, the folder missing or the empty folder it was mounted on)
+    // is disconnected, its saves kept, marked and named; with the drive
+    // there and the folder not, it is missing, as before.
     let mut silent = Silent::default();
     let answering = roots
         .into_iter()
         .filter(|root| {
             let path = root.path.clone();
             let look = look.clone();
-            let answered = gate.ask(&root.path, move || look(path)).is_some();
-            if !answered {
-                silent.warnings.push(format!(
-                    "{}: {} {DID_NOT_ANSWER}",
-                    root.emulator.as_str(),
-                    root.path.display()
-                ));
-                silent.folders.push(root.path.clone());
-            }
-            answered
+            let said = match gate
+                .ask(&root.path, move || look(path))
+                .map(|found| gate.judged(&root.path, found))
+            {
+                None => DID_NOT_ANSWER,
+                Some(archivefs_core::bounded_paths::Storage::Disconnected) => DISCONNECTED,
+                Some(_) => return true,
+            };
+            silent.warnings.push(format!(
+                "{}: {} {said}",
+                root.emulator.as_str(),
+                root.path.display()
+            ));
+            silent.folders.push(root.path.clone());
+            false
         })
         .collect();
     (answering, silent)
+}
+
+/// Which mount each save folder was on when it last answered, kept in
+/// EmuWiz's own small file between checks (see `PathGate::remember_mounts`).
+pub(super) mod folder_mounts {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub(in super::super) fn default_path() -> Option<PathBuf> {
+        archivefs_core::app_dirs::data_path("save-folder-mounts.json").ok()
+    }
+
+    /// The file's folders, or none (missing, unreadable or too large).
+    pub(in super::super) fn read(path: &Path) -> BTreeMap<PathBuf, PathBuf> {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|meta| meta.is_file() && meta.len() < 4 * 1024 * 1024)
+            .and_then(|_| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Gives `gate` what was remembered in `file` (none when it is unset or
+    /// unreadable). Every page that reads save or card folders does this
+    /// (review L1): a pulled-out drive is then disconnected there too.
+    pub(in super::super) fn remember_into(
+        gate: &archivefs_core::bounded_paths::PathGate,
+        file: Option<&Path>,
+    ) {
+        if let Some(file) = file {
+            gate.remember_mounts(read(file));
+        }
+    }
+
+    /// [`remember_into`] with EmuWiz's own file (none in tests).
+    pub(in super::super) fn remember_saved(gate: &archivefs_core::bounded_paths::PathGate) {
+        #[cfg(not(test))]
+        remember_into(gate, default_path().as_deref());
+        #[cfg(test)]
+        let _ = gate;
+    }
+
+    pub(in super::super) fn write(
+        path: &Path,
+        known: &BTreeMap<PathBuf, PathBuf>,
+    ) -> Result<(), String> {
+        archivefs_core::save_library::state_origin::save_json(path, known)
+    }
 }
 
 /// The save folders a check left out because their storage did not answer.
 #[derive(Debug, Default, Clone)]
 pub(super) struct Silent {
     pub(super) folders: Vec<std::path::PathBuf>,
+    /// Emulators whose settings discovery was given up (a look inside it
+    /// waited on a drive that does not answer): named, their saves kept.
+    pub(super) emulators: Vec<String>,
     /// One warning per folder, ending in [`DID_NOT_ANSWER`].
     pub(super) warnings: Vec<String>,
 }
+
+impl Silent {
+    pub(super) fn add_emulators(&mut self, names: Vec<String>) {
+        for name in names {
+            if !self.emulators.contains(&name) {
+                self.warnings
+                    .push(format!("{name}: {EMULATOR_DID_NOT_ANSWER}"));
+                self.emulators.push(name);
+            }
+        }
+    }
+
+    /// Adds the save folders the check's later reading gave up on (their
+    /// storage stopped answering after the first look), each once.
+    pub(super) fn add_noted(
+        &mut self,
+        noted: Vec<(std::path::PathBuf, archivefs_core::bounded_paths::Storage)>,
+    ) {
+        for (folder, why) in noted {
+            if !self.folders.contains(&folder) {
+                let said = match why {
+                    archivefs_core::bounded_paths::Storage::Disconnected => DISCONNECTED,
+                    _ => DID_NOT_ANSWER,
+                };
+                self.warnings
+                    .push(format!("Save folder {} {said}", folder.display()));
+                self.folders.push(folder);
+            }
+        }
+    }
+}
+
+/// Said of an emulator whose settings could not be read in time.
+pub(super) const EMULATOR_DID_NOT_ANSWER: &str = "its settings name a drive that did not answer in time, so its saves were not read now. The ones found last time stay listed, marked, and cannot be changed until it answers; nothing was changed.";
 
 /// The note on a save kept from the last check because its folder did not
 /// answer this time.
@@ -639,11 +647,12 @@ pub(super) fn keep_unanswered_saves(
         &NameMatches,
     )>,
     silent: &[std::path::PathBuf],
+    silent_emulators: &[String],
 ) {
     let Some((before, before_modified, before_matches)) = before else {
         return;
     };
-    if silent.is_empty() {
+    if silent.is_empty() && silent_emulators.is_empty() {
         return;
     }
     let listed: std::collections::BTreeSet<std::path::PathBuf> = fresh
@@ -654,7 +663,10 @@ pub(super) fn keep_unanswered_saves(
     let mut kept = false;
     for record in &before.records {
         if listed.contains(&record.path)
-            || !silent.iter().any(|folder| record.path.starts_with(folder))
+            || !(silent.iter().any(|folder| record.path.starts_with(folder))
+                || silent_emulators
+                    .iter()
+                    .any(|name| name == record.emulator.as_str()))
         {
             continue;
         }
@@ -682,15 +694,49 @@ pub(super) fn keep_unanswered_saves(
 
 /// The first look at a save folder: its own entry and, for a folder, its
 /// first item. Nothing is opened for reading.
-pub(super) fn first_look(path: std::path::PathBuf) {
-    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
-        let _ = std::fs::read_dir(&path).map(|mut items| items.next());
-    }
+/// What it found: a drive whose connection ended answers with an error,
+/// kept apart from a folder that is not there.
+pub(super) fn first_look(path: std::path::PathBuf) -> archivefs_core::bounded_paths::Storage {
+    use archivefs_core::bounded_paths::Storage;
+    let found = std::fs::metadata(&path).and_then(|meta| {
+        if meta.is_dir() {
+            std::fs::read_dir(&path).map(|mut items| {
+                if let Some(Err(error)) = items.next() {
+                    return Storage::from_error(&error);
+                }
+                Storage::Present
+            })
+        } else {
+            Ok(Storage::Present)
+        }
+    });
+    found.unwrap_or_else(|error| Storage::from_error(&error))
 }
 
 /// Says, above the list, that storage protections left places unread, so a
 /// shorter list is not mistaken for missing saves.
-fn storage_note(ui: &mut egui::Ui, warnings: &[String]) {
+/// `kept`: saves listed from the last check because their location was not
+/// read now. Only with none is a location's saves said to be not listed.
+fn storage_note(ui: &mut egui::Ui, warnings: &[String], kept: usize) {
+    let listed = if kept > 0 {
+        format!(
+            "The {kept} save(s) EmuWiz last found there stay listed, marked, and cannot be changed until the drive answers."
+        )
+    } else {
+        "So any saves there are not listed.".to_string()
+    };
+    let disconnected = warnings
+        .iter()
+        .filter(|line| line.ends_with(DISCONNECTED))
+        .count();
+    if disconnected > 0 {
+        ui.colored_label(
+            theme::warning(ui),
+            format!(
+                "{disconnected} save location(s) are on storage that is disconnected and were not read now. {listed} Your files are unchanged; reconnect it and Refresh."
+            ),
+        );
+    }
     let silent: Vec<&String> = warnings
         .iter()
         .filter(|line| line.ends_with(DID_NOT_ANSWER))
@@ -699,7 +745,7 @@ fn storage_note(ui: &mut egui::Ui, warnings: &[String]) {
         ui.colored_label(
             theme::warning(ui),
             format!(
-                "{} save location(s) did not answer in time and were not read, so any saves there are not listed. The others are. Your files are unchanged; Refresh tries again.",
+                "{} save location(s) did not answer in time and were not read now. {listed} The other locations were read. Your files are unchanged; Refresh tries again.",
                 silent.len()
             ),
         );
@@ -897,13 +943,53 @@ fn configured_roots_from_environment(
     // Its settings name folders that are looked at (each exists, is a
     // folder): those looks go through the gate too (real window 2026-12-24:
     // a look at the save-state folder held the check).
-    if let Ok(folder) = archivefs_core::save_library::state_origin::retroarch_state_folder_in(
-        native,
-        &GatedFilesystem(gate),
-    ) {
-        add_state_folder_with(&mut roots, folder, &|path| {
-            real_path_through(gate, path, |path| std::fs::canonicalize(path).ok())
+    // RetroArch's settings are read inside the check's gate (the host
+    // filesystem looks through it), so a folder they name on storage that
+    // does not answer holds up nothing.
+    // RetroArch's settings, read as one bounded job (review backstop): a
+    // look inside that was missed holds up only RetroArch, which is named;
+    // its saves found last time stay listed.
+    let read =
+        archivefs_core::bounded_paths::bounded_job(StateEmulator::RetroArch.as_str(), move || {
+            let states = archivefs_core::save_library::state_origin::retroarch_state_folder_in(
+                native,
+                &archivefs_core::emulator_environment::HostReadOnlyFilesystem,
+            )
+            .ok();
+            let saves: Vec<std::path::PathBuf> = [
+                archivefs_core::emulator_environment::retroarch::ProfileKind::Native,
+                archivefs_core::emulator_environment::retroarch::ProfileKind::Flatpak,
+            ]
+            .into_iter()
+            .filter_map(|kind| {
+                archivefs_core::save_library::state_origin::retroarch_folder_in(
+                    archivefs_core::emulator_environment::retroarch::ProfileRef {
+                        profile_kind: kind,
+                        scope: archivefs_core::emulator_environment::retroarch::ProfileScope::User,
+                    },
+                    archivefs_core::emulator_environment::retroarch::PathPurpose::Saves,
+                    &archivefs_core::emulator_environment::HostReadOnlyFilesystem,
+                )
+                .ok()
+            })
+            .collect();
+            (states, saves)
         });
+    if let archivefs_core::bounded_paths::Looked::Answered((states, saves)) = read {
+        if let Some(folder) = states {
+            add_state_folder_with(&mut roots, folder, &|path| {
+                real_path_through(gate, path, |path| std::fs::canonicalize(path).ok())
+            });
+        }
+        // RetroArch's save folders (its own and the Flatpak's), named here so
+        // that one on storage that does not answer is named and its saves kept
+        // (the inventory adds them too, but only once they answer).
+        for folder in saves {
+            add_save_folder(
+                &mut roots,
+                real_path_through(gate, &folder, |path| std::fs::canonicalize(path).ok()),
+            );
+        }
     }
     if let Some(card) = crate::pcsx2_page::load_saved_ps2_card_path() {
         roots.push(PersistentStateRoot::configured(
@@ -1596,7 +1682,12 @@ fn show_records(
         })
         .collect();
     ui.separator();
-    storage_note(ui, &inventory.warnings);
+    let kept = inventory
+        .records
+        .iter()
+        .filter(|record| not_checked_now(record))
+        .count();
+    storage_note(ui, &inventory.warnings, kept);
     ui.horizontal_wrapped(|ui| {
         for (filter, label) in [
             (Filter::All, "All"),
@@ -1674,7 +1765,7 @@ fn show_records(
         } else if inventory
             .warnings
             .iter()
-            .any(|warning| warning.ends_with(DID_NOT_ANSWER))
+            .any(|warning| unreachable_note(warning))
         {
             (
                 "Some save locations were not checked",
@@ -1727,7 +1818,7 @@ fn show_records(
     // location warnings.
     let (_, mut inventory_warnings) = split_cheat_tracking(&inventory.warnings);
     // Said above the list already (storage_note), with what it means.
-    inventory_warnings.retain(|warning| !warning.ends_with(DID_NOT_ANSWER));
+    inventory_warnings.retain(|warning| !unreachable_note(warning));
     if selected_game.is_none() {
         // Every eligible card in the inventory, not only the ones the current
         // search/filter shows: history is loaded once per inventory, so a
@@ -4517,6 +4608,7 @@ mod tests {
             if path.starts_with("/net-hang-saves") {
                 std::thread::sleep(std::time::Duration::from_secs(30));
             }
+            archivefs_core::bounded_paths::Storage::Present
         };
         let started = std::time::Instant::now();
         let (answering, silent) = roots_that_answer(roots, &gate, look);
@@ -4532,39 +4624,6 @@ mod tests {
         assert_eq!(silent.warnings.len(), 1);
         assert!(silent.warnings[0].contains(&hanging.display().to_string()));
         assert!(silent.warnings[0].ends_with(DID_NOT_ANSWER));
-    }
-
-    /// Real window 2026-12-24 (second look): RetroArch's settings discovery
-    /// looked at each configured folder directly. Through the gated
-    /// filesystem, a folder whose storage is set aside gets an I/O error at
-    /// once; local storage answers as the host does.
-    #[test]
-    fn retroarch_settings_look_at_folders_only_through_the_gate() {
-        use archivefs_core::bounded_paths::PathGate;
-        use archivefs_core::emulator_environment::{
-            BoundedListResult, FsProbe, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
-        };
-        use archivefs_core::repair::StorageMap;
-        // No time at all for the share: as after a look that did not answer.
-        let gate = PathGate::with(
-            StorageMap::from_mountinfo(
-                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /net-hang-saves rw - nfs4 server:/x rw\n",
-            ),
-            std::time::Duration::from_millis(100),
-            std::time::Duration::ZERO,
-        );
-        let gated = GatedFilesystem(&gate);
-        let started = std::time::Instant::now();
-        let share = std::path::Path::new("/net-hang-saves/states");
-        assert_eq!(gated.probe(share), FsProbe::IoError);
-        assert!(matches!(
-            gated.list_dir_bounded(share, 10),
-            BoundedListResult::IoError
-        ));
-        assert_eq!(gated.directory_writable(share), None);
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        let local = std::env::temp_dir();
-        assert_eq!(gated.probe(&local), HostReadOnlyFilesystem.probe(&local));
     }
 
     /// Real window 2026-12-24: a RetroArch save-state folder on storage that
@@ -4602,6 +4661,7 @@ mod tests {
         );
         let (answering, silent) = roots_that_answer(roots, &gate, |_| {
             std::thread::sleep(std::time::Duration::from_secs(30));
+            archivefs_core::bounded_paths::Storage::Present
         });
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
@@ -4670,6 +4730,7 @@ mod tests {
             &mut matches,
             Some((&before, &before_modified, &NameMatches::default())),
             std::slice::from_ref(&share),
+            &[],
         );
         let paths: Vec<_> = fresh.records.iter().map(|r| r.path.clone()).collect();
         assert_eq!(
@@ -4700,8 +4761,297 @@ mod tests {
             &mut matches,
             Some((&before, &before_modified, &NameMatches::default())),
             &[],
+            &[],
         );
         assert_eq!(alone.records.len(), count);
+    }
+
+    /// ORACLE 2026-12-24, the check as a whole over made-up save folders:
+    /// three on a drive already set aside as not answering, one on a drive
+    /// that answers. The check ends at once; the answering saves are all
+    /// there; the others are kept from the last check, marked, named, none
+    /// missing or deleted, and offer no actions.
+    ///
+    /// It cannot catch a raw `std::fs` call made outside the gate (only a
+    /// genuinely hung drive shows that: the FUSE window test is that guard);
+    /// it does catch wrong conclusions drawn from a drive that does not
+    /// answer.
+    #[test]
+    fn a_check_with_three_folders_on_a_silent_drive_keeps_and_names_them() {
+        use archivefs_core::bounded_paths::{PathGate, with_gate};
+        use archivefs_core::persistent_state_inventory::{
+            PersistentStateInventory, PersistentStateRoot, PersistentStateType, StateEmulator,
+            inventory_persistent_state,
+        };
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        use std::time::{Duration, Instant};
+        let base = tempfile::tempdir().unwrap();
+        let working = base.path().join("working/saves");
+        let silent = base.path().join("silent-drive");
+        let silent_folders: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|name| silent.join(name).join("saves"))
+            .collect();
+        std::fs::create_dir_all(&working).unwrap();
+        std::fs::write(working.join("mario.srm"), [1u8; 8192]).unwrap();
+        for folder in &silent_folders {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("zelda.srm"), [2u8; 8192]).unwrap();
+        }
+        let table = format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:77 / {} rw - nfs4 s:/x rw\n",
+            silent.display()
+        );
+        let gate = || {
+            std::sync::Arc::new(PathGate::with(
+                StorageMap::from_mountinfo(&table),
+                Duration::from_millis(100),
+                Duration::MAX,
+            ))
+        };
+        // The drive stops answering: one look is left hanging, and the drive
+        // is set aside for every later gate until that look comes back.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert_eq!(
+            gate().ask(&silent_folders[0], move || held.recv().is_ok()),
+            None
+        );
+        let roots: Vec<_> = std::iter::once(&working)
+            .chain(&silent_folders)
+            .map(|folder| {
+                PersistentStateRoot::configured(
+                    StateEmulator::RetroArch,
+                    folder.clone(),
+                    Some(PersistentStateType::NativeSave),
+                )
+            })
+            .collect();
+        let check = gate();
+        let started = Instant::now();
+        let mut fresh = with_gate(&check, || inventory_persistent_state(&roots));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        let mut silent_found = Silent::default();
+        silent_found.add_noted(check.not_answering());
+        assert_eq!(silent_found.folders, silent_folders, "each named once");
+        fresh.warnings.extend(silent_found.warnings.iter().cloned());
+        // The list before: the same saves, all answering then.
+        let saves_then = |folder: &std::path::Path, name: &str| {
+            let mut record = record_at(&folder.join(name).display().to_string());
+            record.warnings.clear();
+            record
+        };
+        let before = PersistentStateInventory {
+            records: std::iter::once(saves_then(&working, "mario.srm"))
+                .chain(silent_folders.iter().map(|f| saves_then(f, "zelda.srm")))
+                .collect(),
+            warnings: vec![],
+            roots_inspected: 4,
+            read_only: true,
+        };
+        let mut modified = super::super::save_centre_rows::Modified::default();
+        keep_unanswered_saves(
+            &mut fresh,
+            &mut modified,
+            &mut NameMatches::default(),
+            Some((
+                &before,
+                &super::super::save_centre_rows::Modified::default(),
+                &NameMatches::default(),
+            )),
+            &silent_found.folders,
+            &[],
+        );
+        let answered: Vec<_> = fresh
+            .records
+            .iter()
+            .filter(|r| !not_checked_now(r))
+            .collect();
+        assert_eq!(answered.len(), 1, "the working drive's save, as found now");
+        assert_eq!(answered[0].path, working.join("mario.srm"));
+        for folder in &silent_folders {
+            let kept: Vec<_> = fresh
+                .records
+                .iter()
+                .filter(|record| record.path.starts_with(folder))
+                .collect();
+            assert_eq!(kept.len(), 1, "kept, never missing: {}", folder.display());
+            assert!(not_checked_now(kept[0]), "marked: actions off");
+            assert!(
+                fresh
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains(&folder.display().to_string()) && unreachable_note(w)),
+                "named"
+            );
+            assert!(folder.join("zelda.srm").exists(), "nothing deleted");
+        }
+        let _ = release.send(());
+    }
+
+    /// Review B2: a save folder on a drive whose connection ended answers
+    /// with an error: named as disconnected (not "did not answer", not
+    /// missing), left out of the reading, and its saves kept, marked.
+    #[test]
+    fn a_disconnected_save_folder_is_named_and_its_saves_kept() {
+        use archivefs_core::bounded_paths::{PathGate, Storage};
+        use archivefs_core::persistent_state_inventory::{
+            PersistentStateInventory, PersistentStateRoot, StateEmulator,
+        };
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        let table =
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:93 / /net-gone-test rw - fuse.sshfs s:/x rw\n";
+        let gate = PathGate::with(
+            StorageMap::from_mountinfo(table),
+            std::time::Duration::from_millis(300),
+            std::time::Duration::MAX,
+        );
+        let gone = std::path::PathBuf::from("/net-gone-test/saves");
+        let here = std::path::PathBuf::from("/tmp/here-saves");
+        let roots = vec![
+            PersistentStateRoot::configured(StateEmulator::RetroArch, gone.clone(), None),
+            PersistentStateRoot::configured(StateEmulator::RetroArch, here.clone(), None),
+        ];
+        let (answering, silent) = roots_that_answer(roots, &gate, |path| {
+            if path.starts_with("/net-gone-test") {
+                Storage::from_error(&std::io::Error::from_raw_os_error(libc::ENOTCONN))
+            } else {
+                Storage::Present
+            }
+        });
+        assert_eq!(answering.len(), 1);
+        assert_eq!(silent.folders, std::slice::from_ref(&gone));
+        assert!(
+            silent.warnings[0].ends_with(DISCONNECTED),
+            "{:?}",
+            silent.warnings
+        );
+        assert!(unreachable_note(&silent.warnings[0]));
+        let record = |path: &str| {
+            let mut record = record_at(path);
+            record.warnings.clear();
+            record
+        };
+        let before = PersistentStateInventory {
+            records: vec![record("/net-gone-test/saves/zelda.srm")],
+            warnings: vec![],
+            roots_inspected: 1,
+            read_only: true,
+        };
+        let mut fresh = PersistentStateInventory {
+            records: vec![],
+            warnings: silent.warnings.clone(),
+            roots_inspected: 1,
+            read_only: true,
+        };
+        keep_unanswered_saves(
+            &mut fresh,
+            &mut Default::default(),
+            &mut NameMatches::default(),
+            Some((&before, &Default::default(), &NameMatches::default())),
+            &silent.folders,
+            &[],
+        );
+        assert_eq!(fresh.records.len(), 1, "kept");
+        assert!(not_checked_now(&fresh.records[0]), "marked: actions off");
+    }
+
+    /// ORACLE 2026-12-24, a drive pulled out: its mount is gone and the
+    /// folder is not there. Remembered on that mount: disconnected, named,
+    /// left out of the reading (its saves are then kept). The drive there but
+    /// the folder not: missing, as before. Never remembered: as before.
+    #[test]
+    fn a_folder_whose_whole_mount_has_gone_is_disconnected_not_missing() {
+        use archivefs_core::bounded_paths::{PathGate, Storage};
+        use archivefs_core::persistent_state_inventory::{PersistentStateRoot, StateEmulator};
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        let with_usb =
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 8:49 / /media-usb-test rw - vfat /dev/d rw\n";
+        let without_usb = "1 1 8:1 / / rw - ext4 /dev/a rw\n";
+        let gate = |table: &str| {
+            PathGate::with(
+                StorageMap::from_mountinfo(table),
+                std::time::Duration::from_millis(300),
+                std::time::Duration::MAX,
+            )
+        };
+        let folder = std::path::PathBuf::from("/media-usb-test/retroarch/saves");
+        let roots = || {
+            vec![PersistentStateRoot::configured(
+                StateEmulator::RetroArch,
+                folder.clone(),
+                None,
+            )]
+        };
+        // It answered once, on the USB drive's mount: remembered.
+        let first = gate(with_usb);
+        first.note_answered(&folder);
+        let known = first.remembered_mounts();
+        assert!(!known.is_empty());
+        let missing = |_: std::path::PathBuf| Storage::Missing;
+        // Pulled out: the mount has gone and the folder is not there.
+        let pulled = gate(without_usb);
+        pulled.remember_mounts(known.clone());
+        let (answering, silent) = roots_that_answer(roots(), &pulled, missing);
+        assert!(answering.is_empty());
+        assert_eq!(silent.folders, std::slice::from_ref(&folder));
+        assert!(
+            silent.warnings[0].ends_with(DISCONNECTED),
+            "{:?}",
+            silent.warnings
+        );
+        // The drive is there, the folder is not: missing, read as before.
+        let there = gate(with_usb);
+        there.remember_mounts(known);
+        let (answering, silent) = roots_that_answer(roots(), &there, missing);
+        assert_eq!(answering.len(), 1);
+        assert!(silent.folders.is_empty());
+        // Never remembered (an older kept list): as before.
+        let (answering, silent) = roots_that_answer(roots(), &gate(without_usb), missing);
+        assert_eq!(answering.len(), 1);
+        assert!(silent.folders.is_empty());
+    }
+
+    /// Review L1: a page other than the Save Centre (Memory cards, Save
+    /// manager) given the remembered mounts finds a card folder on a
+    /// pulled-out drive disconnected, never "no memory cards".
+    #[test]
+    fn the_memory_cards_page_knows_a_pulled_out_drive_from_the_saved_record() {
+        use archivefs_core::bounded_paths::{PathGate, Storage, with_gate};
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("save-folder-mounts.json");
+        let folder = std::path::PathBuf::from("/media-l1-test/pcsx2/memcards");
+        let mut known = std::collections::BTreeMap::new();
+        known.insert(folder.clone(), std::path::PathBuf::from("/media-l1-test"));
+        folder_mounts::write(&file, &known).unwrap();
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo("1 1 8:1 / / rw - ext4 /dev/a rw\n"),
+            std::time::Duration::from_millis(200),
+            std::time::Duration::MAX,
+        ));
+        folder_mounts::remember_into(&gate, Some(&file));
+        let cards = with_gate(&gate, || {
+            archivefs_core::memory_card_manager::discovery::find_cards_in(&folder, None)
+        });
+        assert!(cards.is_empty());
+        assert_eq!(gate.not_answering(), [(folder, Storage::Disconnected)]);
+    }
+
+    /// The remembered mounts survive a restart (written and read back); a
+    /// missing file is none.
+    #[test]
+    fn remembered_folder_mounts_are_kept_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("save-folder-mounts.json");
+        assert!(folder_mounts::read(&file).is_empty());
+        let mut known = std::collections::BTreeMap::new();
+        known.insert("/media-usb/saves".into(), "/media-usb".into());
+        folder_mounts::write(&file, &known).unwrap();
+        assert_eq!(folder_mounts::read(&file), known);
     }
 
     /// R6 (review C): a PS2 Save Vault restore or a Save Editor Apply/Undo

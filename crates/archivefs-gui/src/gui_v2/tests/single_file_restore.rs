@@ -2210,3 +2210,78 @@ fn a_damaged_record_of_this_save_is_named_and_can_be_set_aside_from_the_page() {
     result.expect("undone once the record is set aside");
     assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-TWO-LATER");
 }
+
+/// Owner 2026-12-24 / review: each write first looks afresh at the save's
+/// drive and at the backup's, and is refused at once, nothing changed, while
+/// one does not answer. (A drive that really hangs cannot be made in a test
+/// container: the place is made to act as one.)
+#[test]
+fn writes_to_a_save_or_backup_on_a_silent_drive_are_refused_and_change_nothing() {
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    // A snapshot while everything answers, and a restore prepared from it.
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    std::fs::write(&world.save, b"CHECKPOINT-TWO").unwrap();
+    let snapshot =
+        save_snapshots::history_report(&world.root(), std::slice::from_ref(&target), None, &CLOSED)
+            .records[&world.save]
+            .entries[0]
+            .snapshot
+            .clone();
+    let Outcome::Prepared(Ok(preview)) = sfr::run_with(
+        Job::Prepare {
+            snapshot: Box::new(snapshot),
+            target: Box::new(target.clone()),
+            records: world.dirs().record_root,
+            working_copy: None,
+        },
+        &CLOSED,
+    ) else {
+        panic!("prepared");
+    };
+    let backups_before = walk(&world.root());
+    // The save's drive stops answering.
+    archivefs_core::bounded_paths::pretend_not_answering_for_tests(world.save.parent().unwrap());
+    // Backup (snapshot).
+    let why = save_snapshots::create(&world.root(), &target, &CLOSED).unwrap_err();
+    assert!(
+        why.contains("not answering, so nothing was changed"),
+        "{why}"
+    );
+    assert_eq!(walk(&world.root()), backups_before, "no backup made");
+    // Restore.
+    let Outcome::Applied { result, .. } = sfr::run_with(
+        Job::Apply {
+            preview,
+            dirs: world.dirs(),
+        },
+        &CLOSED,
+    ) else {
+        panic!("applied");
+    };
+    assert!(result.unwrap_err().contains("not answering"));
+    assert!(!world.dirs().backup_root.exists(), "nothing written");
+    // Confirming a save as the game's (it backs the save up first).
+    let why = super::super::save_tracking::run(super::super::save_tracking::Job::Confirm {
+        session: "a-session".into(),
+        save: world.save.clone(),
+    })
+    .unwrap_err();
+    assert!(why.contains("not answering"), "{why}");
+    assert_eq!(
+        std::fs::read(&world.save).unwrap(),
+        b"CHECKPOINT-TWO",
+        "save as it was"
+    );
+}
+
+/// The backup's own drive is looked at too.
+#[test]
+fn a_backup_to_a_silent_drive_is_refused() {
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    archivefs_core::bounded_paths::pretend_not_answering_for_tests(&world.root());
+    let why = save_snapshots::create(&world.root(), &target, &CLOSED).unwrap_err();
+    assert!(why.contains("not answering"), "{why}");
+    assert!(!world.root().exists());
+}

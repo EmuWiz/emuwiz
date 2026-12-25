@@ -467,3 +467,41 @@ fn the_rename_preview_predicts_what_rom_m_does() {
         .is_none()
     );
 }
+
+/// Preview of a single rename asks ES-DE's folders through the storage gate
+/// on the window thread: with ES-DE's ROM folder on a silent drive there is
+/// no artwork note, at once, instead of a frozen window.
+#[test]
+fn the_artwork_note_with_es_de_on_a_silent_drive_is_left_out_without_waiting() {
+    use archivefs_core::bounded_paths::{PathGate, with_gate};
+    use archivefs_core::repair::duplicate_storage::StorageMap;
+    let mounted = "/artwork-note-silent-drive-test";
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let settings = home.join("ES-DE/settings");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("es_settings.xml"),
+        format!(
+            "<?xml version=\"1.0\"?>\n<string name=\"ROMDirectory\" value=\"{mounted}/ROMs\" />\n"
+        ),
+    )
+    .unwrap();
+    let gate = std::sync::Arc::new(PathGate::with(
+        StorageMap::from_mountinfo(&format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+        )),
+        std::time::Duration::from_millis(150),
+        std::time::Duration::from_secs(30),
+    ));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let roms = PathBuf::from(format!("{mounted}/ROMs"));
+    assert_eq!(gate.ask(&roms, move || held.recv().is_ok()), None);
+    let started = std::time::Instant::now();
+    let note = with_gate(&gate, || {
+        super::artwork_note(&home, &roms.join("nes/Old.nes"), &roms.join("nes/New.nes"))
+    });
+    assert_eq!(note, None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    release.send(()).unwrap();
+}

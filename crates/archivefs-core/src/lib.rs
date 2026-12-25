@@ -1751,7 +1751,51 @@ impl PathInspection {
     }
 }
 
+/// `op` (a look at `path`) through the caller's storage gate, or a gate of its
+/// own: `None` when the drive does not answer (a mount already known not to
+/// answer is not waited on again).
+pub fn look_through_a_gate<T: Send + 'static>(
+    path: &Path,
+    op: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    use crate::bounded_paths::{Looked, PathGate, current_gate, look, with_gate};
+    let gate = current_gate().unwrap_or_else(|| std::sync::Arc::new(PathGate::new()));
+    match with_gate(&gate, || look(path, op)) {
+        Looked::Answered(found) => Some(found),
+        Looked::NotAnswering => None,
+    }
+}
+
+fn resolve_answering(path: &Path) -> io::Result<PathBuf> {
+    let asked = path.to_path_buf();
+    look_through_a_gate(path, move || {
+        resolve_through_nearest_existing_ancestor(&asked)
+    })
+    .unwrap_or_else(|| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("the drive with {} did not answer", path.display()),
+        ))
+    })
+}
+
+/// Looks at a configured folder through the storage gate: a folder on a
+/// drive that does not answer is reported as not checked (never as missing),
+/// instead of holding the setup check (and the Home summary waiting on it)
+/// for as long as the drive is silent. A gate of its own when the caller has
+/// none; a mount already known not to answer is not waited on again.
 fn inspect_path(path: &Path) -> PathInspection {
+    let asked = path.to_path_buf();
+    match look_through_a_gate(path, move || inspect_path_directly(&asked)) {
+        Some(found) => found,
+        None => PathInspection::MetadataError(
+            "its drive did not answer, so it was not checked; it is checked again on the next refresh"
+                .to_string(),
+        ),
+    }
+}
+
+fn inspect_path_directly(path: &Path) -> PathInspection {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => PathInspection::Directory,
         Ok(_) => PathInspection::Other,
@@ -3432,8 +3476,10 @@ pub fn mount_root_source_overlap(
     if let Some(overlap) = classify_mount_root_overlap(&lexical_mount, &lexical_source) {
         return Ok(Some(overlap));
     }
-    let resolved_mount = resolve_through_nearest_existing_ancestor(mount_root)?;
-    let resolved_source = resolve_through_nearest_existing_ancestor(source)?;
+    // Through the storage gate: a source on a drive that does not answer
+    // fails the comparison (closed), never holds the caller.
+    let resolved_mount = resolve_answering(mount_root)?;
+    let resolved_source = resolve_answering(source)?;
     Ok(classify_mount_root_overlap(
         &resolved_mount,
         &resolved_source,
@@ -11848,6 +11894,63 @@ fn read_bounded_output(mut reader: impl Read) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mount_root_comparison_with_a_silent_source_fails_closed_without_waiting() {
+        use crate::bounded_paths::{PathGate, with_gate};
+        use crate::repair::duplicate_storage::StorageMap;
+        let mounted = "/overlap-check-silent-drive-test";
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_secs(30),
+        ));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let source = PathBuf::from(format!("{mounted}/games"));
+        assert_eq!(gate.ask(&source, move || held.recv().is_ok()), None);
+        let here = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let compared = with_gate(&gate, || {
+            mount_root_source_overlap(&here.path().join("mnt"), &source)
+        });
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let error = compared.expect_err("cannot be compared: fails closed");
+        assert!(error.to_string().contains("did not answer"), "{error}");
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn the_setup_check_names_a_folder_on_a_silent_drive_and_does_not_wait_for_it() {
+        use crate::bounded_paths::{PathGate, with_gate};
+        use crate::repair::duplicate_storage::StorageMap;
+        let mounted = "/setup-check-silent-drive-test";
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_secs(30),
+        ));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let folder = PathBuf::from(format!("{mounted}/games"));
+        assert_eq!(gate.ask(&folder, move || held.recv().is_ok()), None);
+        let started = std::time::Instant::now();
+        let found = with_gate(&gate, || inspect_path(&folder));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(!found.is_confirmed_missing(), "never reported as missing");
+        assert!(
+            found
+                .error_detail()
+                .is_some_and(|detail| detail.contains("did not answer")),
+            "{found:?}"
+        );
+        // A healthy folder is still seen as it is.
+        let here = tempfile::tempdir().unwrap();
+        assert!(inspect_path(here.path()).is_directory());
+        release.send(()).unwrap();
+    }
 
     #[test]
     fn central_error_display_preserves_selection_messages() {

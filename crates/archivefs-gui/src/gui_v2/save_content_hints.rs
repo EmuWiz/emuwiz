@@ -46,7 +46,12 @@ pub(super) fn content_hints(records: &[PersistentStateRecord]) -> ContentHints {
         .filter(|record| wants_hint(record))
         .take(MAX_READS)
         .filter_map(|record| {
-            hint_for(&file_content_evidence(&record.path)).map(|hint| (record.path.clone(), hint))
+            let asked = record.path.clone();
+            let evidence = archivefs_core::bounded_paths::look(&record.path, move || {
+                file_content_evidence(&asked)
+            })
+            .answered()?;
+            hint_for(&evidence).map(|hint| (record.path.clone(), hint))
         })
         .collect()
 }

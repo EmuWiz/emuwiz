@@ -40,6 +40,8 @@ pub(super) enum Job {
 pub(super) fn run(job: Job) -> Result<String, String> {
     match job {
         Job::Confirm { session, save } => {
+            // Confirming backs the save up first: one fresh look at its drive.
+            archivefs_core::bounded_paths::refuse_unless_answering(&save)?;
             archivefs_core::sram_provenance::adopt_existing_save(&session, &save).map(|done| {
                 format!(
                     "{} is tracked from now on. It was backed up first (backup {}). Its earlier history was not observed.",

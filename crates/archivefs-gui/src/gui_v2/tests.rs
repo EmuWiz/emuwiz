@@ -95,6 +95,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         library: Arc::new(Library::default()),
         moved_game: None,
         library_reload_wanted: false,
+        storage_return: Default::default(),
         active_game: None,
         review: Default::default(),
         game_dat_check: Default::default(),
@@ -223,6 +224,10 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         play_history: Default::default(),
         canonical_organisation_generation: 0,
         canonical_organisation_history: Vec::new(),
+        history_settled_seen: (0, 0),
+        interrupted_renames: Vec::new(),
+        interrupted_rename_told: false,
+        interrupted_rename_undoing: false,
         mods: super::mods::ModsPageState::default(),
         finder_leave: None,
         native_workflows: None,
@@ -12686,6 +12691,7 @@ mod history_page {
                     organisations: vec![replacement],
                     mame_reconstructions: vec![],
                     evidence: vec![],
+                    interrupted_renames: vec![],
                 }),
             })
             .unwrap();
@@ -14345,6 +14351,31 @@ fn gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280() {
     );
 }
 
+/// EmuWiz ended mid-run; at the next start recovery review settled the
+/// journal after History had read it. History must read again once (or its
+/// Undo is refused as "no longer matches" until a second restart), and only
+/// for a settle in EmuWiz's own journal folder.
+#[test]
+fn history_reads_again_once_a_journal_it_holds_was_settled() {
+    let mut seen = (0, 0);
+    assert!(!super::history_reload_due(&mut seen, 0, || unreachable!(
+        "cheap check first"
+    )));
+    assert!(
+        !super::history_reload_due(&mut seen, 1, || 0),
+        "a settle in another folder (a test, another library) is not ours"
+    );
+    assert!(
+        super::history_reload_due(&mut seen, 2, || 1),
+        "ours: read again"
+    );
+    assert!(!super::history_reload_due(&mut seen, 2, || 1), "once");
+    assert!(
+        super::history_reload_due(&mut seen, 3, || 2),
+        "and after the next"
+    );
+}
+
 /// The owner's 1280 px window (2026-12-23 pictures): the small Refresh
 /// button lay on "Emulator Setup", and a past list being checked again
 /// showed two spinner lines saying the same thing.
@@ -14504,6 +14535,37 @@ fn a_save_location_that_did_not_answer_is_named_never_shown_as_no_saves() {
             .iter()
             .any(|value| value.contains("No saves found yet")),
         "never 'no saves' for a location that was not read"
+    );
+}
+
+/// ORACLE 2026-12-24: when saves from the last check are kept for a
+/// location that did not answer, the note says they stay listed and marked,
+/// never that they are not listed.
+#[test]
+fn a_location_that_did_not_answer_with_kept_saves_says_they_stay_listed() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut record = state_record(PersistentStateType::NativeSave, StateEmulator::RetroArch);
+    record
+        .warnings
+        .push(super::saves_states::KEPT_FROM_LAST_CHECK.into());
+    let mut inventory = saves_inventory(vec![record]);
+    inventory.warnings.push(format!(
+        "RetroArch: /net-share/retroarch/saves {}",
+        super::saves_states::DID_NOT_ANSWER
+    ));
+    app.saves_states.inventory = Some(inventory);
+    app.router.current = Route::Section(Section::Saves);
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("EmuWiz last found there stay listed, marked")),
+        "{strings:?}"
+    );
+    assert!(
+        !strings.iter().any(|value| value.contains("not listed")),
+        "never 'not listed' while they are"
     );
 }
 

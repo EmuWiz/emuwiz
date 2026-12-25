@@ -1918,7 +1918,8 @@ impl super::App {
             .r2
             .show(ui, self.canonical_organisation.r2_selection(), true);
         if std::mem::take(&mut self.organisation.r2.refresh_list) {
-            self.canonical_organisation.scan_sources();
+            // Read again by the next Preview, on its worker: never here.
+            self.canonical_organisation.mark_sources_not_scanned();
         }
         self.refresh_history_model();
         let game_path = self

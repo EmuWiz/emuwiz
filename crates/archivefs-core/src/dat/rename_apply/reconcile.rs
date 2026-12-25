@@ -114,12 +114,98 @@ pub fn reconcile_recovery(
                 .into(),
         );
     }
-    reconcile_owned(transaction, journal_dir)
+    let before = transaction.clone();
+    let issues = reconcile_owned(transaction, journal_dir)?;
+    if *transaction != before {
+        *SETTLED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(journal_dir.to_path_buf())
+            .or_insert(0) += 1;
+        SETTLED_ANY.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(issues)
+}
+
+/// Counts, per journal folder, the journals recovery review settled
+/// (rewrote) in this process. A page holding a copy read before (History)
+/// reads them again when it changes, so its Undo is offered on the journal as
+/// it is now instead of being refused as changed.
+static SETTLED: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+static SETTLED_ANY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many journals [`reconcile_recovery`] has settled in this process, in
+/// any folder: cheap enough to look at every frame.
+pub fn settled_anywhere() -> u64 {
+    SETTLED_ANY.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// How many journals in `journal_dir` [`reconcile_recovery`] has settled in
+/// this process.
+pub fn settled_generation(journal_dir: &Path) -> u64 {
+    SETTLED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(journal_dir)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Where a save entry's file and its game are on disk, for a save whose
+/// recorded identity no longer matches (played since). `Some` only when that
+/// settles it: no file at the old name, a plain file at the new name and the
+/// game at its new name (moved, then played); or a file at the old name,
+/// none at the new and the game at its old name (back, or never moved).
+fn save_by_place(
+    transaction: &RenameTransaction,
+    index: usize,
+) -> Option<(RecoveryIssueKind, String)> {
+    let entry = &transaction.entries[index];
+    let game = std::path::Path::new(
+        entry
+            .unknown
+            .get(crate::database::organisation_paths::SAVE_KEY)?
+            .get("game")?
+            .as_str()?,
+    );
+    let game_entry = transaction.entries.iter().find(|other| {
+        other.source_path == game
+            && !other
+                .unknown
+                .contains_key(crate::database::organisation_paths::SAVE_KEY)
+    })?;
+    let absent = |path: &std::path::Path| {
+        std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    let file = |path: &std::path::Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+    };
+    let present = |path: &std::path::Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink())
+    };
+    let game_new = present(&game_entry.destination_path) && absent(&game_entry.source_path);
+    let game_old = present(&game_entry.source_path) && absent(&game_entry.destination_path);
+    if absent(&entry.source_path) && file(&entry.destination_path) && game_new {
+        Some((
+            RecoveryIssueKind::RenameConfirmed,
+            "the save moved with its game and was played since".into(),
+        ))
+    } else if file(&entry.source_path) && absent(&entry.destination_path) && game_old {
+        Some((
+            RecoveryIssueKind::RenameDidNotHappen,
+            "the save is at its old name with its game and was played since".into(),
+        ))
+    } else {
+        None
+    }
 }
 
 /// [`reconcile_recovery`] for the operation that owns the live transaction
 /// (rollback reconciles its own in-flight entries before reversing them).
-pub(super) fn reconcile_owned(
+pub(crate) fn reconcile_owned(
     transaction: &mut RenameTransaction,
     journal_dir: &Path,
 ) -> Result<Vec<RecoveryIssue>, String> {
@@ -210,6 +296,26 @@ pub(super) fn reconcile_owned(
                 None => classify_entry(&transaction.entries[index], index),
             }
         };
+        // A save played since (EmuWiz ended mid-run, then the game was played)
+        // no longer has the identity the journal recorded, so it is judged by
+        // where it is and where its game is (ORACLE 2026-12-24): with its game
+        // at the new name it moved (and was played since); with its game at
+        // the old name it is back, or never moved. Anything else stays
+        // unsettled and holds only that game.
+        if rename_move
+            && matches!(
+                issue.kind,
+                RecoveryIssueKind::DestinationIdentityChanged
+                    | RecoveryIssueKind::SourceIdentityChanged
+            )
+            && let Some((kind, detail)) = save_by_place(transaction, index)
+        {
+            issue = RecoveryIssue {
+                entry_index: index,
+                kind,
+                detail,
+            };
+        }
         // A rename's directories that could not be bound (redirected or moved
         // ancestor, symlink substitution, outside the anchor) never promote an
         // entry: "the object looks right" through an unverified path proves

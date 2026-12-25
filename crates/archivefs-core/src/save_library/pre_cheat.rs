@@ -509,6 +509,10 @@ fn protect_as(
     guard: &Guard,
     observer: &dyn QuiescenceProvider,
 ) -> Result<Protection, String> {
+    // One fresh look with a time limit at the save's drive and at the drive
+    // the backup goes to: one that does not answer is refused at once.
+    crate::bounded_paths::refuse_unless_answering(&location.path)?;
+    crate::bounded_paths::refuse_unless_answering(root)?;
     // Decided from the mount table before the save itself is touched.
     let place = guard.place(&location.path);
     if place.absent && !place.through_link && place.storage != Storage::Remote {
