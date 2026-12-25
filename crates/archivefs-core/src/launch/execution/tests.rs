@@ -3027,6 +3027,18 @@ fn zip_preflight_refuses_overrides_in_the_configured_rgui_config_directory() {
 /// `overrides` (path below `config/`, text) and a core that names itself
 /// `Genesis Plus GX`; `None` in the second place: the core cannot be asked.
 fn with_overrides(label: &str, overrides: &[(&str, &str)], core_answers: bool) -> Vec<String> {
+    let copy = "/tmp/emuwiz-zip-rom-abc/content/Game (USA).md";
+    with_overrides_at(copy, label, overrides, core_answers)
+}
+
+/// [`with_overrides`] for the file `given` to RetroArch; the archive itself is
+/// in a folder called `content`.
+fn with_overrides_at(
+    given: &str,
+    label: &str,
+    overrides: &[(&str, &str)],
+    core_answers: bool,
+) -> Vec<String> {
     let (ready, _, _) = zipped_ready(label, &[("a.md", b"synthetic mega drive rom bytes")]);
     for (path, text) in overrides {
         let path = format!("config/retroarch/config/{path}");
@@ -3034,7 +3046,7 @@ fn with_overrides(label: &str, overrides: &[(&str, &str)], core_answers: bool) -
     }
     staged_launch_findings(
         &ready.request,
-        Path::new("/tmp/emuwiz-zip-rom-abc/Game (USA).md"),
+        Path::new(given),
         &HostReadOnlyFilesystem,
         &ready.environment,
         &|_| {
@@ -3078,7 +3090,7 @@ fn a_zipped_game_starts_whatever_overrides_that_do_not_touch_its_saves_exist() {
 fn a_zipped_game_goes_by_the_last_override_that_applies_to_it() {
     fs::create_dir_all("/var/tmp/emuwiz-zip-test-other-saves").unwrap();
     let core = "Genesis Plus GX/Genesis Plus GX.cfg";
-    let folder = "Genesis Plus GX/emuwiz-zip-rom-abc.cfg";
+    let folder = "Genesis Plus GX/content.cfg";
     let game = "Genesis Plus GX/Game (USA).cfg";
     // Another safe folder is respected, not refused.
     let safe = with_overrides("zip-ovr-safe", &[(core, OTHER_SAVES)], true);
@@ -3130,6 +3142,8 @@ fn a_zipped_game_is_refused_when_its_saves_cannot_be_proven_safe() {
             "zip-ovr-missing",
             "savefile_directory = \"/var/tmp/emuwiz-no-such-folder\"\n",
         ),
+        ("zip-ovr-empty", "savefile_directory = \"\"\n"),
+        ("zip-ovr-relative", "savestate_directory = \"my states\"\n"),
         ("zip-ovr-default", "savefile_directory = \"default\"\n"),
         (
             "zip-ovr-sorted",
@@ -3171,8 +3185,117 @@ fn a_zipped_game_is_refused_when_its_saves_cannot_be_proven_safe() {
             &|_| Ok(name.to_string()),
         )
     };
-    assert_eq!(ask("Genesis Plus GX").len(), 1);
+    let refused = ask("Genesis Plus GX");
+    assert!(
+        refused.len() == 1 && refused[0].contains("Genesis Plus GX.cfg"),
+        "{refused:?}"
+    );
     assert_eq!(ask("Snes9x"), Vec::<String>::new());
+    // Nor is one that cannot be read as a file.
+    fs::remove_file(folder.join("Genesis Plus GX.cfg")).unwrap();
+    fs::create_dir(folder.join("Genesis Plus GX.cfg")).unwrap();
+    assert_eq!(ask("Genesis Plus GX").len(), 1);
+}
+
+/// A game in a mount cannot be put in a folder of the archive's name
+/// (`content` here), so the settings for that folder do not reach it.
+#[test]
+fn a_mounted_game_never_silently_gets_other_saves_than_the_unpacked_one() {
+    fs::create_dir_all("/var/tmp/emuwiz-zip-test-other-saves").unwrap();
+    let folder = "Genesis Plus GX/content.cfg";
+    let game = "Genesis Plus GX/Game (USA).cfg";
+    let mounted = |label: &str, files: &[(&str, &str)]| {
+        let given = "/tmp/emuwiz-play-mount-1-abc/Game (USA).md";
+        with_overrides_at(given, label, files, true)
+    };
+    let other = mounted("zip-ovr-own-folder", &[(folder, OTHER_SAVES)]);
+    assert!(
+        other.len() == 1 && other[0].contains("content.cfg"),
+        "{other:?}"
+    );
+    let pictures = "video_smooth = \"true\"\n";
+    for (label, files) in [
+        ("zip-ovr-own-pictures", vec![(folder, pictures)]),
+        // It says what holds anyway, or the game's own file decides.
+        ("zip-ovr-own-same", vec![(folder, NOT_BESIDE)]),
+        (
+            "zip-ovr-own-game",
+            vec![(folder, OTHER_SAVES), (game, OTHER_SAVES)],
+        ),
+    ] {
+        assert_eq!(mounted(label, &files), Vec::<String>::new(), "{label}");
+    }
+}
+
+/// The heart of it: with settings for the core, the folder and the game, the
+/// zipped game keeps its saves exactly where the unpacked one does.
+#[test]
+fn a_zipped_game_and_the_unpacked_one_keep_their_saves_in_the_same_place() {
+    let _serial = STAGING_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let place = |level: &str| {
+        let folder = PathBuf::from(format!("/var/tmp/emuwiz-zip-test-{level}-saves"));
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    };
+    let files = [
+        ("core", "Genesis Plus GX.cfg"),
+        ("folder", "content.cfg"),
+        ("game", "a.cfg"),
+    ];
+    // Every combination of the three, the later one deciding.
+    for levels in 0..8 {
+        let (ready, zip, _) = zipped_ready(
+            &format!("zip-same-{levels}"),
+            &[("a.md", b"synthetic mega drive rom bytes")],
+        );
+        let mut expected = PathBuf::from("/var/tmp/emuwiz-zip-test-saves");
+        for (index, (level, file)) in files.iter().enumerate() {
+            if levels & (1 << index) != 0 {
+                expected = place(level);
+                ready.fixture.write(
+                    &format!("config/retroarch/config/Genesis Plus GX/{file}"),
+                    format!("savefile_directory = \"{}\"\n", expected.display()).as_bytes(),
+                );
+            }
+        }
+        let prepared = prepare_retroarch_launch_with_playlist(
+            &ready.request,
+            &HostReadOnlyFilesystem,
+            &ready.environment,
+            None,
+        )
+        .expect("starts");
+        let copy = prepared.staged_content_path().expect("a copy");
+        assert!(crate::zip_cartridge_stage::is_staged_copy(copy));
+        assert!(
+            prepared.command.arguments.iter().any(|a| a == copy),
+            "RetroArch is given the very file that was checked"
+        );
+        let report =
+            discover_retroarch_environment(&HostReadOnlyFilesystem, &ready.environment).unwrap();
+        let check = zipped_cartridge_save_findings(
+            Some(&report),
+            &ready.request.profile,
+            &ready.environment,
+        );
+        let saves = |content: &Path| {
+            let layers = check.layers("Genesis Plus GX", content).unwrap();
+            check.folder(&check.settings(&layers), "savefile_directory")
+        };
+        let unpacked = zip.with_file_name("a.md");
+        assert_eq!(saves(&unpacked), Some(expected.clone()), "{levels}");
+        assert_eq!(saves(copy), Some(expected), "{levels}");
+    }
+}
+
+/// A game named like the core: its file is loaded again after the folder's.
+#[test]
+fn a_name_that_comes_twice_counts_at_its_last_place() {
+    use crate::launch::retroarch_overrides::override_names;
+    let names = |content: &str| override_names("Core", Path::new(content));
+    assert_eq!(names("/games/Folder/Core.md"), ["Folder", "Core"]);
+    assert_eq!(names("/games/Core/Game.md"), ["Core", "Game"]);
+    assert_eq!(names("/games/Folder/Game.md"), ["Core", "Folder", "Game"]);
 }
 
 #[test]
@@ -3204,6 +3327,7 @@ fn zipped_save_readiness_follows_the_override_of_the_core_and_the_game() {
         ("Genesis Plus GX/Pictures.cfg", "video_smooth = \"true\"\n"),
         ("Snes9x/Snes9x.cfg", BESIDE),
         ("Snes9x/Kept.cfg", NOT_BESIDE),
+        ("mGBA/Handheld.cfg", OTHER_SAVES),
     ] {
         let path = format!("config/retroarch/config/{path}");
         ready.fixture.write(&path, text.as_bytes());
@@ -3220,16 +3344,27 @@ fn zipped_save_readiness_follows_the_override_of_the_core_and_the_game() {
         ("snes9x".into(), "Snes9x".into()),
         ("mgba".into(), "mGBA".into()),
     ];
-    let lost = |core: &str, game: &str| {
-        let archive = PathBuf::from(format!("/games/{game}.zip"));
-        !check.for_game(core, Some(&archive)).is_empty()
+    fs::create_dir_all("/var/tmp/emuwiz-zip-test-other-saves").unwrap();
+    let ask = |core: &str, archive: &str, member: Option<&str>, mounted: bool| {
+        check.for_archive(core, Some(Path::new(archive)), member, mounted)
     };
+    let lost =
+        |core: &str, game: &str| !ask(core, &format!("/games/{game}.zip"), None, false).is_empty();
     assert!(lost("genesis_plus_gx", "Lost"));
     assert!(!lost("genesis_plus_gx", "Pictures"));
     assert!(!lost("genesis_plus_gx", "Any"));
     assert!(lost("snes9x", "Any"));
     assert!(!lost("snes9x", "Kept"));
     assert!(!lost("mgba", "Lost"));
+    // The name of the file inside counts, not the archive's.
+    let named = |member| ask("genesis_plus_gx", "/games/Lost.zip", Some(member), false);
+    assert!(named("Any.gg").is_empty());
+    assert!(!named("Lost.gg").is_empty());
+    // Settings for the folder the archive is in reach a copy, not a mount.
+    let in_folder = "/games/Handheld/Any.zip";
+    assert!(ask("mgba", in_folder, None, false).is_empty());
+    assert!(!ask("mgba", in_folder, None, true).is_empty());
+    assert!(ask("genesis_plus_gx", in_folder, None, true).is_empty());
 }
 
 #[test]
@@ -3400,7 +3535,7 @@ fn zipped_save_refusal_is_shown_at_readiness_and_matches_launch() {
             ),
         )];
         let mut plan = build_launch_plan(&identity, content, &[], &environment, &[]);
-        apply_zipped_cartridge_save_safety(&mut plan, &findings);
+        apply_zipped_cartridge_save_safety(&mut plan, &findings, None);
         plan
     };
     let retroarch = |plan: &crate::launch::planning::LaunchPlan| {
@@ -3512,12 +3647,12 @@ fn zipped_save_readiness_is_pure_across_repeated_frames_and_launch_rechecks() {
             &ready.environment,
         ),
     )];
-    assert!(!findings[0].1.for_game("any", None).is_empty());
+    assert!(!findings[0].1.findings(&[]).is_empty());
 
     fs::remove_file(&config).unwrap();
     let frame = || {
         let mut plan = build_launch_plan(&identity, &content, &[], &environment, &[]);
-        apply_zipped_cartridge_save_safety(&mut plan, &findings);
+        apply_zipped_cartridge_save_safety(&mut plan, &findings, None);
         plan.candidates
             .into_iter()
             .find(|c| matches!(c.target, LaunchTarget::RetroArchCore { .. }))

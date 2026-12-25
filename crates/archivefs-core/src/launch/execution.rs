@@ -2191,33 +2191,27 @@ fn staged_launch_findings(
             Err(error) => return vec![format!("RetroArch could not be inspected: {error}")],
         }
     };
-    let setup = match SaveSetup::read(report.as_ref(), &request.profile, environment) {
-        Ok(setup) => setup,
-        Err(finding) => return vec![finding],
-    };
-    let without = setup.findings(&[]);
-    let (root, cores) = match setup.override_cores() {
-        Ok(found) => found,
-        Err(finding) => return without.into_iter().chain([finding]).collect(),
-    };
-    // What each core folder's files would make of this game's saves, where
-    // they have a say. Which of them applies depends on the core's own name.
-    let by_core: Vec<(String, Vec<String>)> = cores
-        .into_iter()
-        .filter_map(|core| {
-            let findings = setup.overridden_findings(&root, &core, content)?;
-            Some((core, findings))
-        })
+    let check = zipped_cartridge_save_findings(report.as_ref(), &request.profile, environment);
+    let without = check.findings(&[]);
+    let folder = folder_name(&request.selected_content_path);
+    // What each core folder's files make of this game's saves. Which of them
+    // applies depends on the core's own name, asked only when that matters.
+    let by_core: Vec<(&str, Vec<String>)> = check
+        .overrides
+        .iter()
+        .map(|(core, _)| (core.as_str(), check.for_start(core, content, folder)))
         .collect();
-    if by_core.is_empty()
-        || (without.is_empty() && by_core.iter().all(|(_, findings)| findings.is_empty()))
-    {
+    if by_core.iter().all(|(_, findings)| *findings == without) {
         return without;
     }
-    let core_file = setup
-        .profile
-        .cores
+    let core_file = report
         .iter()
+        .flat_map(|report| &report.profiles)
+        .filter(|profile| {
+            profile.profile_kind == request.profile.profile_kind
+                && profile.scope == request.profile.scope
+        })
+        .flat_map(|profile| &profile.cores)
         .find(|core| core.core_stem == request.core_stem && !core.full_path.lossy)
         .map(|core| PathBuf::from(&core.full_path.display));
     match core_file.map(|file| own_name(&file)) {
@@ -2237,15 +2231,57 @@ fn staged_launch_findings(
     }
 }
 
+/// Puts a game copied out of its archive into a folder named like the one the
+/// archive is in, when RetroArch keeps settings for a folder of that name:
+/// RetroArch goes by the name of the folder, so the player's settings for it
+/// reach the game exactly as they reach an unpacked one.
+fn with_folder_settings(
+    request: &RetroArchLaunchRequest,
+    staged: crate::zip_cartridge_stage::StagedCartridge,
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    environment: &DiscoveryEnvironment,
+) -> crate::zip_cartridge_stage::StagedCartridge {
+    let Some(folder) =
+        folder_name(&request.selected_content_path).filter(|name| can_name_the_copys_folder(name))
+    else {
+        return staged;
+    };
+    if request.profile.profile_kind == ProfileKind::AppImage {
+        return staged;
+    }
+    let Ok(report) = discover_retroarch_environment(filesystem, environment) else {
+        return staged;
+    };
+    let check = zipped_cartridge_save_findings(Some(&report), &request.profile, environment);
+    if check.folder_files.iter().any(|name| name == folder) {
+        staged.in_folder_named(folder)
+    } else {
+        staged
+    }
+}
+
+/// Names that mean something else to RetroArch (`#` before a file in an
+/// archive) or in a Flatpak folder permission are not used; the save check
+/// then says so where it matters.
+fn can_name_the_copys_folder(name: &str) -> bool {
+    !name.starts_with('.')
+        && !name.contains(['#', ':', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
 /// Readiness projection of the launch-time zipped-cartridge refusal: every
 /// RetroArch candidate for zipped content is blocked with exactly the
 /// findings [`staged_launch_is_safe`] would refuse the launch with (computed
 /// by [`zipped_cartridge_save_findings`] for the same RetroArch scan the
-/// plan was built from), so readiness and Play agree. Pure: no file access,
-/// safe to call every frame. Other content is untouched.
+/// plan was built from), so readiness and Play agree. `member` is the name of
+/// the game file inside the archive ([`zipped_member_name`]), which RetroArch
+/// goes by; when it is not known, the archive's name stands in and the launch
+/// decides. Pure: no file access, safe to call every frame. Other content is
+/// untouched.
 pub fn apply_zipped_cartridge_save_safety(
     plan: &mut super::planning::LaunchPlan,
     findings_by_profile: &[(ProfileRef, ZippedSaveCheck)],
+    member: Option<&str>,
 ) {
     for candidate in &mut plan.candidates {
         if !super::is_staged_provenance(&candidate.content.provenance) {
@@ -2262,7 +2298,12 @@ pub fn apply_zipped_cartridge_save_safety(
         let Some((_, check)) = findings_by_profile.iter().find(|(p, _)| p == profile) else {
             continue;
         };
-        let findings = check.for_game(core_stem, candidate.content.resolved_path.as_deref());
+        let findings = check.for_archive(
+            core_stem,
+            candidate.content.resolved_path.as_deref(),
+            member,
+            candidate.content.provenance == super::MOUNTED_ARCHIVE_PROVENANCE,
+        );
         if findings.is_empty() {
             continue;
         }
@@ -2294,138 +2335,83 @@ const SAVE_PLACE_KEYS: [&str; 6] = [
     "sort_savestates_by_content_enable",
 ];
 
-/// Whether games in archives keep their saves, for one RetroArch profile, as
-/// its settings and override files stood when RetroArch was scanned. Only
-/// what readiness shows: the launch checks again for the very file it starts.
+/// Where one RetroArch profile keeps the saves of a game in an archive: its
+/// settings and all its override files that have a say in it, read once. The
+/// questions asked of it read no file, so readiness may ask on every frame.
+/// The launch reads anew and asks the same questions for the very file it
+/// starts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ZippedSaveCheck {
-    /// The findings where no override file has a say; empty means safe.
-    without_overrides: Vec<String>,
+    /// Set when nothing else could be looked at.
+    refused: Option<String>,
+    main: super::retroarch_overrides::SettingsLayer,
+    config: PathBuf,
+    /// Whether discovery resolved the main file's save and state folders.
+    established: [bool; 2],
+    /// The home RetroArch expands a leading `~` to.
+    home: Option<PathBuf>,
+    legacy_settings: bool,
+    /// Why the override files could not be found.
+    overrides_unknown: Option<String>,
+    /// Core name, and its override files by name (or why there is no list).
+    overrides: Vec<(String, Result<OverrideFiles, String>)>,
+    /// The names of all override files: any may be a folder's.
+    folder_files: Vec<String>,
     /// Core file stem and the core name its `.info` gives.
     cores: Vec<(String, String)>,
-    /// Core name, game name (`None`: every game with the core), findings.
-    overridden: Vec<(String, Option<String>, Vec<String>)>,
+    /// Save and state folders named by any of the files that do not exist.
+    missing: Vec<PathBuf>,
 }
 
-impl ZippedSaveCheck {
-    fn refused(finding: String) -> Self {
-        Self {
-            without_overrides: vec![finding],
-            ..Self::default()
-        }
-    }
+/// Override files that have a say in where saves go, or cannot be read.
+type OverrideFiles = Vec<(
+    String,
+    Result<super::retroarch_overrides::SettingsLayer, String>,
+)>;
 
-    /// The findings for `archive` played with the core `core_stem`. The game
-    /// is known here by the archive's name, which a zipped game normally
-    /// shares; the launch goes by the name inside. No file access.
-    pub fn for_game(&self, core_stem: &str, archive: Option<&Path>) -> &[String] {
-        let core = self.cores.iter().find(|(stem, _)| stem == core_stem);
-        let game = archive
-            .and_then(Path::file_stem)
-            .and_then(|name| name.to_str());
-        let of = |wanted: Option<&str>| {
-            self.overridden.iter().find(|(name, game, _)| {
-                core.is_some_and(|(_, core)| core == name) && game.as_deref() == wanted
-            })
-        };
-        game.and_then(|game| of(Some(game)))
-            .or_else(|| of(None))
-            .map_or(&self.without_overrides, |(_, _, findings)| findings)
-    }
+/// The name of the folder `file` is in, which RetroArch names a folder's
+/// override file after.
+fn folder_name(file: &Path) -> Option<&str> {
+    file.parent()?.file_name()?.to_str()
 }
 
-/// The zipped-cartridge save-safety findings for one RetroArch profile of an
+/// The name of the one game file inside the ZIP `report` is about.
+pub fn zipped_member_name(report: &crate::game_identity::GameIdentityReport) -> Option<&str> {
+    let member = report
+        .evidence
+        .iter()
+        .find_map(|evidence| evidence.provenance.member_path.as_deref())?;
+    std::str::from_utf8(member).ok()?.rsplit('/').next()
+}
+
+/// Reads what [`ZippedSaveCheck`] holds for one RetroArch profile of an
 /// already-discovered `report`. Blue calls it once per profile on its
-/// RetroArch scan thread and reuses the result for readiness, never per frame;
-/// the launch-time refusal ([`staged_launch_is_safe`]) discovers fresh and
-/// asks the same questions for the one game it starts. `report` may be `None`
-/// only for an AppImage profile, which is refused without inspection. Reads
-/// the settings file and override files; never writes.
+/// RetroArch scan thread, never per frame. `report` may be `None` only for an
+/// AppImage profile, which is refused without inspection. Reads the settings
+/// file and override files; never writes.
 pub fn zipped_cartridge_save_findings(
     report: Option<&RetroArchEnvironmentReport>,
     request_profile: &ProfileRef,
     environment: &DiscoveryEnvironment,
 ) -> ZippedSaveCheck {
-    use crate::emulator_environment::retroarch::CoreInfoFinding;
-
-    let setup = match SaveSetup::read(report, request_profile, environment) {
-        Ok(setup) => setup,
-        Err(finding) => return ZippedSaveCheck::refused(finding),
-    };
-    let mut check = ZippedSaveCheck {
-        without_overrides: setup.findings(&[]),
-        ..Default::default()
-    };
-    let (root, cores) = match setup.override_cores() {
-        Ok(found) => found,
-        Err(finding) => {
-            check.without_overrides.push(finding);
-            return check;
+    ZippedSaveCheck::read(report, request_profile, environment).unwrap_or_else(|finding| {
+        ZippedSaveCheck {
+            refused: Some(finding),
+            ..Default::default()
         }
-    };
-    for core in cores {
-        if let Some(findings) = setup.overridden_findings(&root, &core, Path::new("")) {
-            check.overridden.push((core.clone(), None, findings));
-        }
-        for game in cfg_names(&root.join(&core)).unwrap_or_default() {
-            // Its name with any ending is the game it applies to.
-            let content = PathBuf::from(format!("{game}.cfg"));
-            if game != core
-                && let Some(findings) = setup.overridden_findings(&root, &core, &content)
-            {
-                check.overridden.push((core.clone(), Some(game), findings));
-            }
-        }
-    }
-    if !check.overridden.is_empty() {
-        check.cores = setup
-            .profile
-            .cores
-            .iter()
-            .filter_map(|core| match &core.info {
-                CoreInfoFinding::Found {
-                    core_name: Some(name),
-                    ..
-                } => Some((core.core_stem.clone(), name.clone())),
-                _ => None,
-            })
-            .collect();
-    }
-    check
+    })
 }
 
-/// The names of the `.cfg` files in `folder`, without the ending.
-fn cfg_names(folder: &Path) -> std::io::Result<Vec<String>> {
-    let mut names = Vec::new();
-    for entry in fs::read_dir(folder)? {
-        if let Some(name) = entry?.file_name().to_str()
-            && let Some(name) = name.strip_suffix(".cfg")
-        {
-            names.push(name.to_string());
-        }
-    }
-    names.sort();
-    Ok(names)
-}
-
-/// One RetroArch profile's settings, read once to work out where a game in an
-/// archive would keep its saves.
-struct SaveSetup<'a> {
-    profile: &'a crate::emulator_environment::retroarch::RetroArchProfile,
-    config: PathBuf,
-    text: String,
-    /// The home RetroArch expands a leading `~` to.
-    home: Option<PathBuf>,
-    /// The home folder as given, for the legacy settings file.
-    given_home: Option<PathBuf>,
-}
-
-impl<'a> SaveSetup<'a> {
+impl ZippedSaveCheck {
     fn read(
-        report: Option<&'a RetroArchEnvironmentReport>,
+        report: Option<&RetroArchEnvironmentReport>,
         request_profile: &ProfileRef,
         environment: &DiscoveryEnvironment,
     ) -> Result<Self, String> {
+        use super::retroarch_overrides::SettingsLayer;
+        use crate::emulator_environment::retroarch::{
+            CoreInfoFinding, PathPurpose, ResolutionState,
+        };
         use std::io::Read as _;
         // The temporary copy (or read-only mount) is removed when the started
         // program exits. A native RetroArch is that program. So is `flatpak run`
@@ -2456,82 +2442,248 @@ impl<'a> SaveSetup<'a> {
             .and_then(|file| file.take(1024 * 1024).read_to_string(&mut text))
             .map_err(|error| format!("RetroArch settings could not be read: {error}"))?;
         let given_home = environment.home.as_ref().map(PathBuf::from);
-        Ok(Self {
-            profile,
-            config,
-            text,
+        let keys: Vec<&str> = SAVE_PLACE_KEYS
+            .into_iter()
+            .chain(["rgui_config_directory", "auto_overrides_enable"])
+            .collect();
+        let mut check = Self {
+            main: SettingsLayer::read(&config, &text, &keys),
+            established: [PathPurpose::Saves, PathPurpose::SaveStates].map(|purpose| {
+                profile.paths.iter().any(|finding| {
+                    finding.purpose == purpose
+                        && finding.resolution == ResolutionState::ConfiguredResolved
+                        && finding
+                            .resolved_path
+                            .as_ref()
+                            .is_some_and(|path| Path::new(&path.display).is_absolute())
+                })
+            }),
             home: given_home.clone().filter(|home| home.is_absolute()),
-            given_home,
-        })
+            // A legacy `~/.retroarch.cfg` beside the settings above is ambiguous
+            // and refused. The packaged system-wide `/etc/retroarch.cfg` is not:
+            // RetroArch only uses it as the template when it has to create a new
+            // settings file, never once the user's own file (read above) exists.
+            legacy_settings: given_home.is_some_and(|home| {
+                let legacy = home.join(".retroarch.cfg");
+                legacy != config && fs::symlink_metadata(&legacy).is_ok()
+            }),
+            config,
+            cores: profile
+                .cores
+                .iter()
+                .filter_map(|core| match &core.info {
+                    CoreInfoFinding::Found {
+                        core_name: Some(name),
+                        ..
+                    } => Some((core.core_stem.clone(), name.clone())),
+                    _ => None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        if let Err(finding) = check.read_overrides() {
+            check.overrides_unknown = Some(finding);
+        }
+        // RetroArch ignores a configured directory that does not exist ("is not
+        // a directory, ignoring") and then writes beside the content.
+        let layers = check.overrides.iter().flat_map(|(_, files)| files);
+        let layers = layers
+            .flatten()
+            .filter_map(|(_, layer)| layer.as_ref().ok());
+        let folders: Vec<PathBuf> = std::iter::once(&check.main)
+            .chain(layers)
+            .flat_map(|layer| {
+                let one = super::retroarch_overrides::EffectiveSettings(vec![layer]);
+                let of = |key| check.folder(&one, key);
+                [of("savefile_directory"), of("savestate_directory")]
+            })
+            .flatten()
+            .collect();
+        for folder in folders {
+            if !check.missing.contains(&folder)
+                && !fs::metadata(&folder).is_ok_and(|meta| meta.is_dir())
+            {
+                check.missing.push(folder);
+            }
+        }
+        Ok(check)
     }
 
-    /// The folder RetroArch reads override files from for this profile, and
-    /// the core names it has a folder for. No core when RetroArch is set not
-    /// to load override files, or has none.
-    fn override_cores(&self) -> Result<(PathBuf, Vec<String>), String> {
-        use super::retroarch_overrides::{EffectiveSettings, override_root};
-        let settings = EffectiveSettings::new(&self.config, &self.text, &[]);
-        let of = |key: &str| settings.get(key).map(|(value, _)| value);
-        let none = Ok((PathBuf::new(), Vec::new()));
+    /// Reads the override files of every core, from the folder RetroArch keeps
+    /// them in. None when RetroArch is set not to load any.
+    fn read_overrides(&mut self) -> Result<(), String> {
+        use super::retroarch_overrides::{
+            EffectiveSettings, SettingsLayer, override_files, override_root,
+        };
+        let main = EffectiveSettings(vec![&self.main]);
+        let of = |key: &str| main.get(key).map(|(value, _)| value);
         if of("auto_overrides_enable")
             .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "false" | "0"))
         {
-            return none;
+            return Ok(());
         }
-        let root = override_root(
-            &self.config,
-            of("rgui_config_directory"),
-            self.home.as_deref(),
-        )
-        .map_err(|_| {
+        let configured = of("rgui_config_directory");
+        let root = override_root(&self.config, configured, self.home.as_deref()).map_err(|_| {
             "RetroArch's `rgui_config_directory` could not be read, so per-game \
              override settings cannot be checked"
                 .to_string()
         })?;
-        let Some(root) = root else { return none };
+        let Some(root) = root else { return Ok(()) };
         let unreadable = |error: std::io::Error| {
             format!("RetroArch override settings could not be read: {error}")
         };
         let entries = match fs::read_dir(&root) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return none,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(unreadable(error)),
         };
-        let mut cores = Vec::new();
         for entry in entries {
+            let path = entry.map_err(unreadable)?.path();
             // A name that is not text is no core's: cores give theirs as text.
-            if let Some(name) = entry.map_err(unreadable)?.file_name().to_str()
-                && !root.join(name).is_file()
-            {
-                cores.push(name.to_string());
+            let Some(core) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if path.is_file() {
+                continue;
+            }
+            let files = override_files(&path).map(|files| {
+                files
+                    .into_iter()
+                    .filter_map(|(name, path, text)| {
+                        self.folder_files.push(name.clone());
+                        let layer =
+                            text.map(|text| SettingsLayer::read(&path, &text, &SAVE_PLACE_KEYS));
+                        let counts = layer.as_ref().map_or(true, SettingsLayer::has_a_say);
+                        counts.then_some((name, layer))
+                    })
+                    .collect::<OverrideFiles>()
+            });
+            if !files.as_ref().is_ok_and(Vec::is_empty) {
+                self.overrides.push((core.to_string(), files));
             }
         }
-        cores.sort();
-        Ok((root, cores))
+        self.overrides.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(())
     }
 
-    /// The findings for `content` started with `core`, when one of the
-    /// override files RetroArch would load for it has a say in where saves
-    /// go, or cannot be read. `None`: they change nothing about that.
-    fn overridden_findings(&self, root: &Path, core: &str, content: &Path) -> Option<Vec<String>> {
-        use super::retroarch_overrides::{EffectiveSettings, override_layers};
-        match override_layers(&root.join(core), core, content) {
-            Err(why) => Some(vec![format!(
-                "{why}, so where saves go for a game in an archive cannot be proven"
-            )]),
-            Ok(layers) => EffectiveSettings::new(&self.config, &self.text, &layers)
-                .overridden(&SAVE_PLACE_KEYS)
-                .then(|| self.findings(&layers)),
+    /// The findings for `archive` played with the core `core_stem`, before
+    /// Play: `member` is the game file inside it, `mounted` whether it is
+    /// played from a mount instead of a copy.
+    fn for_archive(
+        &self,
+        core_stem: &str,
+        archive: Option<&Path>,
+        member: Option<&str>,
+        mounted: bool,
+    ) -> Vec<String> {
+        let core = self.cores.iter().find(|(stem, _)| stem == core_stem);
+        let (Some((_, core)), Some(archive)) = (core, archive) else {
+            return self.findings(&[]);
+        };
+        let game = match member {
+            Some(member) => PathBuf::from(member),
+            None => PathBuf::from(archive.file_name().unwrap_or_default()),
+        };
+        let folder = folder_name(archive);
+        // A copy is put in a folder of the same name ([`with_folder_settings`]).
+        match folder.filter(|name| !mounted && can_name_the_copys_folder(name)) {
+            Some(same) => self.for_start(core, &Path::new(same).join(game), folder),
+            None => self.for_start(core, &game, folder),
         }
+    }
+
+    /// The override files RetroArch loads for `content` with `core`, in order.
+    fn layers(
+        &self,
+        core: &str,
+        content: &Path,
+    ) -> Result<Vec<&super::retroarch_overrides::SettingsLayer>, String> {
+        let Some((_, files)) = self.overrides.iter().find(|(name, _)| name == core) else {
+            return Ok(Vec::new());
+        };
+        let files = files.as_ref().map_err(String::clone)?;
+        super::retroarch_overrides::override_names(core, content)
+            .iter()
+            .filter_map(|name| files.iter().find(|(file, _)| file == name))
+            .map(|(_, layer)| layer.as_ref().map_err(String::clone))
+            .collect()
+    }
+
+    /// The settings in use with the override files `layers` over the main file.
+    fn settings<'a>(
+        &'a self,
+        layers: &[&'a super::retroarch_overrides::SettingsLayer],
+    ) -> super::retroarch_overrides::EffectiveSettings<'a> {
+        let mut all = vec![&self.main];
+        all.extend_from_slice(layers);
+        super::retroarch_overrides::EffectiveSettings(all)
+    }
+
+    /// The findings for `content`, as RetroArch is given it, started with the
+    /// core that names itself `core`.
+    ///
+    /// `folder` names the folder the archive itself is in. Where the game
+    /// could not be put in a folder of that name (it is in a mount), an
+    /// override file for that folder does not reach it. When that file would
+    /// send the saves elsewhere, the unpacked game and this one would have
+    /// different saves: that is a finding too.
+    fn for_start(&self, core: &str, content: &Path, folder: Option<&str>) -> Vec<String> {
+        let unreadable = |why: String| {
+            vec![format!(
+                "{why}, so where saves go for a game in an archive cannot be proven"
+            )]
+        };
+        let layers = match self.layers(core, content) {
+            Ok(layers) => layers,
+            Err(why) => return unreadable(why),
+        };
+        let mut findings = self.findings(&layers);
+        if let (Some(folder), Some(name)) = (folder, content.file_name()) {
+            let own = match self.layers(core, &Path::new(folder).join(name)) {
+                Ok(own) => own,
+                Err(why) => return unreadable(why),
+            };
+            let (given, own) = (self.settings(&layers), self.settings(&own));
+            if save_place(&own) != save_place(&given)
+                || own.with_includes().count() != given.with_includes().count()
+            {
+                findings.push(format!(
+                    "RetroArch's settings for the folder this game is in ({folder}.cfg for {core}) \
+                     keep saves in a different place, and they do not reach a game played from \
+                     this archive, so it would not use the same saves"
+                ));
+            }
+        }
+        findings
+    }
+
+    /// A save folder as RetroArch resolves it: a leading `~` (`~` or `~/...`)
+    /// is the user's home directory, read with the same resolver and home the
+    /// environment discovery used for this profile. Anything else that is not
+    /// absolute (`~user`, `:/` aliases, relative values) is refused, as is a
+    /// missing home directory.
+    fn folder(
+        &self,
+        settings: &super::retroarch_overrides::EffectiveSettings,
+        key: &str,
+    ) -> Option<PathBuf> {
+        let (raw, _) = settings.get(key)?;
+        let resolved = match &self.home {
+            Some(home) => {
+                crate::emulator_environment::retroarch::resolve_configured_value(raw, home)?
+            }
+            None => PathBuf::from(raw),
+        };
+        Some(resolved).filter(|path| path.is_absolute())
     }
 
     /// Every reason saves of a game in an archive would be lost with these
     /// settings and `overrides` over them; empty means safe.
-    fn findings(&self, overrides: &[(PathBuf, Option<String>)]) -> Vec<String> {
-        use crate::emulator_environment::retroarch::{PathPurpose, ResolutionState};
-
-        let settings =
-            super::retroarch_overrides::EffectiveSettings::new(&self.config, &self.text, overrides);
+    fn findings(&self, overrides: &[&super::retroarch_overrides::SettingsLayer]) -> Vec<String> {
+        if let Some(refused) = &self.refused {
+            return vec![refused.clone()];
+        }
+        let settings = self.settings(overrides);
         // Named only when it is not RetroArch's own settings file.
         let place = |from: &Path| {
             if from == self.config {
@@ -2541,22 +2693,16 @@ impl<'a> SaveSetup<'a> {
             }
         };
         let mut findings = Vec::new();
-        for (purpose, key) in [
-            (PathPurpose::Saves, "savefile_directory"),
-            (PathPurpose::SaveStates, "savestate_directory"),
-        ] {
+        for (established, key) in self
+            .established
+            .into_iter()
+            .zip(["savefile_directory", "savestate_directory"])
+        {
             // An override's own value is resolved with the folders below.
-            let established = settings
-                .get(key)
-                .is_some_and(|(_, from)| from != self.config)
-                || self.profile.paths.iter().any(|finding| {
-                    finding.purpose == purpose
-                        && finding.resolution == ResolutionState::ConfiguredResolved
-                        && finding
-                            .resolved_path
-                            .as_ref()
-                            .is_some_and(|path| Path::new(&path.display).is_absolute())
-                });
+            let established = established
+                || settings
+                    .get(key)
+                    .is_some_and(|(_, from)| from != self.config);
             if !established {
                 findings.push(format!(
                     "RetroArch has no explicit absolute `{key}` set, so saves for a game \
@@ -2614,21 +2760,7 @@ impl<'a> SaveSetup<'a> {
                 ));
             }
         }
-        // RetroArch expands a leading `~` (`~` or `~/...`) to the user's home
-        // directory, so the same values are read here with the same resolver and
-        // home the environment discovery used for this native profile. Anything
-        // else that is not absolute (`~user`, `:/` aliases, relative values) is
-        // still refused, as is a missing home directory.
-        let dir_of = |key: &str| -> Option<PathBuf> {
-            let (raw, _) = settings.get(key)?;
-            let resolved = match &self.home {
-                Some(home) => {
-                    crate::emulator_environment::retroarch::resolve_configured_value(raw, home)?
-                }
-                None => PathBuf::from(raw),
-            };
-            Some(resolved).filter(|path| path.is_absolute())
-        };
+        let dir_of = |key: &str| self.folder(&settings, key);
         match (dir_of("savefile_directory"), dir_of("savestate_directory")) {
             (Some(saves), Some(states)) => {
                 if saves == states {
@@ -2649,7 +2781,7 @@ impl<'a> SaveSetup<'a> {
                     ("savefile_directory", &saves),
                     ("savestate_directory", &states),
                 ] {
-                    if !fs::metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+                    if self.missing.contains(dir) {
                         findings.push(format!(
                             "RetroArch's `{key}` folder {}{} does not exist, so RetroArch would \
                              ignore it and saves for a game in an archive would be lost; create \
@@ -2666,20 +2798,27 @@ impl<'a> SaveSetup<'a> {
                 "RetroArch save and state directories could not be read from its settings".into(),
             ),
         }
-        // A legacy `~/.retroarch.cfg` beside the settings above is ambiguous and
-        // refused. The packaged system-wide `/etc/retroarch.cfg` is not: RetroArch
-        // only uses it as the template when it has to create a new settings file,
-        // never once the user's own settings file (read above) exists.
-        if let Some(home) = &self.given_home {
-            let legacy = home.join(".retroarch.cfg");
-            if legacy != self.config && fs::symlink_metadata(&legacy).is_ok() {
-                findings.push(
-                    "a legacy RetroArch settings file exists and might take precedence".into(),
-                );
-            }
+        findings.extend(self.overrides_unknown.clone());
+        if self.legacy_settings {
+            findings
+                .push("a legacy RetroArch settings file exists and might take precedence".into());
         }
         findings
     }
+}
+
+/// What `settings` say about where saves go, in one spelling: a switch that is
+/// not set is off.
+fn save_place(settings: &super::retroarch_overrides::EffectiveSettings) -> Vec<Option<String>> {
+    let of = |key: &&str| {
+        let value = settings.get(key).map(|(value, _)| value);
+        if key.ends_with("_directory") {
+            return value.map(str::to_string);
+        }
+        let value = value.unwrap_or("false").to_ascii_lowercase();
+        Some(if value == "0" { "false".into() } else { value })
+    };
+    SAVE_PLACE_KEYS.iter().map(of).collect()
 }
 
 /// A launch fully checked and ready to start: the command, and, for a zipped
@@ -2794,6 +2933,7 @@ pub fn prepare_retroarch_launch_with_playlist(
             .ok_or(crate::zip_cartridge_stage::StageZipError::NotApplicable)
         }
         other => other.map(|staged| {
+            let staged = with_folder_settings(request, staged, filesystem, environment);
             crate::pico_storyware::add_to_staged(
                 &request.selected_content_path,
                 &request.expected_platform_id,

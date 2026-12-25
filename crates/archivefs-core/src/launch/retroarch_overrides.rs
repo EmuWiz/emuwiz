@@ -262,8 +262,8 @@ fn can_be_file_name(name: &str) -> bool {
 /// The names of the override files RetroArch applies over `retroarch.cfg`
 /// for `content_path` started with `core_library_name`, in the order it
 /// applies them, each later one over the earlier: the core's, the content
-/// folder's, the game's. A name that comes twice is read once, where it
-/// first comes.
+/// folder's, the game's. RetroArch loads a name that comes twice at both
+/// places, so its last place counts: it is listed once, there.
 pub(crate) fn override_names(core_library_name: &str, content_path: &Path) -> Vec<String> {
     let content_folder = content_path
         .parent()
@@ -275,9 +275,8 @@ pub(crate) fn override_names(core_library_name: &str, content_path: &Path) -> Ve
         .and_then(|n| n.rsplit_once('.').map(|(stem, _)| stem).or(Some(n)));
     let mut names = vec![core_library_name.to_string()];
     for name in [content_folder, content_stem].into_iter().flatten() {
-        if !names.iter().any(|known| known == name) {
-            names.push(name.to_string());
-        }
+        names.retain(|known| known != name);
+        names.push(name.to_string());
     }
     names
 }
@@ -341,7 +340,8 @@ fn setting_value(raw: &str) -> String {
 }
 
 /// One RetroArch settings file's text, read into its settings.
-struct SettingsLayer {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SettingsLayer {
     from: PathBuf,
     values: std::collections::HashMap<String, String>,
     /// Settings it gives two different values.
@@ -351,12 +351,11 @@ struct SettingsLayer {
 }
 
 impl SettingsLayer {
-    fn read(from: &Path, text: &str) -> Self {
+    /// Reads `text` of the file `from`, keeping only the settings in `keys`.
+    pub(crate) fn read(from: &Path, text: &str, keys: &[&str]) -> Self {
         let mut layer = Self {
             from: from.to_path_buf(),
-            values: Default::default(),
-            contradicted: Vec::new(),
-            includes: false,
+            ..Self::default()
         };
         // A leading UTF-8 byte-order mark must not hide the first line's key.
         for line in text.strip_prefix('\u{feff}').unwrap_or(text).lines() {
@@ -369,6 +368,9 @@ impl SettingsLayer {
                 continue;
             };
             let (key, value) = (key.trim().to_string(), setting_value(value));
+            if !keys.contains(&key.as_str()) {
+                continue;
+            }
             if let Some(previous) = layer.values.insert(key.clone(), value.clone())
                 && previous != value
                 && !layer.contradicted.contains(&key)
@@ -378,28 +380,20 @@ impl SettingsLayer {
         }
         layer
     }
+
+    /// Whether the file says anything about the settings it was read for, or
+    /// takes in files that could.
+    pub(crate) fn has_a_say(&self) -> bool {
+        self.includes || !self.values.is_empty()
+    }
 }
 
-/// The settings RetroArch uses for one start: its settings file with the
-/// override files of that start over it, in the order [`override_layers`]
+/// The settings RetroArch uses for one start: its settings file, then the
+/// override files of that start over it, in the order [`override_names`]
 /// gives them. The last file that sets something wins.
-pub(crate) struct EffectiveSettings(Vec<SettingsLayer>);
+pub(crate) struct EffectiveSettings<'a>(pub(crate) Vec<&'a SettingsLayer>);
 
-impl EffectiveSettings {
-    pub(crate) fn new(
-        settings_file: &Path,
-        text: &str,
-        overrides: &[(PathBuf, Option<String>)],
-    ) -> Self {
-        let mut layers = vec![SettingsLayer::read(settings_file, text)];
-        layers.extend(
-            overrides
-                .iter()
-                .filter_map(|(path, text)| Some(SettingsLayer::read(path, text.as_deref()?))),
-        );
-        Self(layers)
-    }
-
+impl EffectiveSettings<'_> {
     /// The value in use and the file it comes from; `None` when no file sets it.
     pub(crate) fn get(&self, key: &str) -> Option<(&str, &Path)> {
         self.0.iter().rev().find_map(|layer| {
@@ -421,13 +415,40 @@ impl EffectiveSettings {
             keys.map(move |key| (key.as_str(), layer.from.as_path()))
         })
     }
+}
 
-    /// Whether an override file has a say in one of `keys` (sets it, or takes
-    /// in files that could).
-    pub(crate) fn overridden(&self, keys: &[&str]) -> bool {
-        let mut overrides = self.0.iter().skip(1);
-        overrides.any(|l| l.includes || keys.iter().any(|key| l.values.contains_key(*key)))
+/// Every override file in the core's folder `core_dir`: the name RetroArch
+/// finds it by, and its text or why it cannot be read safely.
+#[allow(clippy::type_complexity)]
+pub(crate) fn override_files(
+    core_dir: &Path,
+) -> Result<Vec<(String, PathBuf, Result<String, String>)>, String> {
+    let unreadable = |error: std::io::Error| {
+        format!(
+            "RetroArch's settings folder {} could not be read ({error})",
+            core_dir.display()
+        )
+    };
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(core_dir).map_err(unreadable)? {
+        let path = entry.map_err(unreadable)?.path();
+        // A game whose name is not text is never matched to a file by name.
+        let name = path.file_name().and_then(|name| name.to_str());
+        let Some(name) = name.and_then(|name| name.strip_suffix(".cfg")) else {
+            continue;
+        };
+        let text = match examine(&path) {
+            Ok(Some(text)) => Ok(text),
+            Ok(None) => continue,
+            Err(reason) => Err(format!(
+                "RetroArch's settings file {} could not be read safely ({reason})",
+                path.display()
+            )),
+        };
+        files.push((name.to_string(), path.clone(), text));
     }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
 }
 
 /// Expands RetroArch's `~` for a directory value. Other shortcuts (`:` is the
