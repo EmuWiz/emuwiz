@@ -1216,6 +1216,45 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
     action
 }
 
+/// The BIOS answer a PlayStation 2 game played from its ZIP carries: exactly the
+/// one an ordinary Play of the same game would (verified, or PCSX2 choosing a BIOS
+/// itself with its note), read from the same PCSX2 route. Anything else is a
+/// refusal in plain words: no start is made on a BIOS nobody has checked.
+pub(crate) fn zip_pcsx2_firmware(
+    input: &LaunchReadinessInput,
+) -> Result<Pcsx2ExpectedFirmware, String> {
+    let LaunchReadinessInput::Plan { plan, .. } = input else {
+        return Err("The game is still being checked. Press Play again in a moment.".into());
+    };
+    let candidate = plan.candidates.iter().find(|candidate| {
+        matches!(
+            &candidate.target,
+            LaunchTarget::Standalone { adapter_id, .. } if *adapter_id == "pcsx2"
+        )
+    });
+    match candidate.map(|candidate| candidate.firmware) {
+        Some(FirmwareReadiness::Verified) => Ok(Pcsx2ExpectedFirmware::Verified),
+        Some(FirmwareReadiness::EmulatorChooses) => Ok(Pcsx2ExpectedFirmware::EmulatorChooses),
+        _ => Err("The PS2 BIOS has not been checked, so PCSX2 is not started on this game. Open Emulator Setup, check the PS2 BIOS, then press Play again. Nothing was unpacked.".into()),
+    }
+}
+
+/// The serial the library knows for the game on screen, from the same card
+/// the ordinary Play reads (PlayStation 2 when `ps2`, else PlayStation).
+pub(crate) fn known_zip_serial(input: &LaunchReadinessInput, ps2: bool) -> Option<String> {
+    let LaunchReadinessInput::Plan {
+        pcsx2, duckstation, ..
+    } = input
+    else {
+        return None;
+    };
+    if ps2 {
+        pcsx2.as_ref()?.verified_ps2_serial.clone()
+    } else {
+        duckstation.as_ref()?.verified_ps1_serial.clone()
+    }
+}
+
 /// What the PS2 card showed about the BIOS when Play was pressed: `Some` only
 /// when it offered a PCSX2 start. A start built after the press must not turn
 /// a verified BIOS into "PCSX2 chooses" without the person being asked.
@@ -2039,6 +2078,8 @@ pub(crate) enum StandaloneProcess {
         >,
     ),
     DuckStation(LaunchedDuckStationProcess),
+    /// PCSX2 on a disc unpacked from a ZIP.
+    Pcsx2(LaunchedPcsx2Process),
     Ppsspp(LaunchedPpssppProcess),
     FsUae(archivefs_core::launch::process_spawn::WatchedProcess),
     FsUaeIpfZip(archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipSession),
@@ -2369,6 +2410,15 @@ pub(crate) struct StandaloneLaunchState {
 }
 
 impl StandaloneLaunchState {
+    /// Shows why a disc from a ZIP was not started, where a refused launch is
+    /// shown, without unpacking anything.
+    pub(crate) fn refuse_disc_zip(&mut self, zip: PathBuf, adapter: &str, why: String) {
+        if self.is_active() {
+            return;
+        }
+        self.tracked = Some((zip, adapter.into(), StandaloneLaunchStage::Failed(why)));
+    }
+
     /// Starts a disc from its ZIP, unless something is already running.
     pub(crate) fn start_disc_zip(&mut self, request: disc_zip::DiscZipRequest) {
         if self.is_active() {
@@ -2636,6 +2686,7 @@ impl StandaloneLaunchState {
                         session.is_finished()
                     }
                     StandaloneProcess::DuckStation(p) => p.poll().is_some(),
+                    StandaloneProcess::Pcsx2(p) => p.poll().is_some(),
                     StandaloneProcess::Ppsspp(p) => p.poll().is_some(),
                     StandaloneProcess::MelonDs(p) => p.poll().is_some(),
                     StandaloneProcess::MelonDsCheats(session) => {
@@ -3163,6 +3214,8 @@ impl StandaloneLaunchRequest {
             Self::Xenia(_, _) => "Xenia",
             Self::DiscZip(request) => match request.adapter() {
                 "xemu" => "xemu",
+                "duckstation" => "DuckStation",
+                "pcsx2" => "PCSX2",
                 _ => "Xenia",
             },
             Self::FsUaeAdf(_) | Self::FsUaeIpfZip(_) => "FS-UAE",
@@ -9181,6 +9234,11 @@ pub(crate) fn show_standalone_launch_action(
                     && let Some(report) = process.poll()
                 {
                     ui.label(exit_line("DuckStation", report));
+                }
+                if let StandaloneProcess::Pcsx2(process) = process
+                    && let Some(report) = process.poll()
+                {
+                    ui.label(exit_line("PCSX2", report));
                 }
                 if let StandaloneProcess::MelonDs(process) = process
                     && let Some(report) = process.poll()

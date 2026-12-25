@@ -394,7 +394,8 @@ pub use duckstation_command::{
 pub use duckstation_execution::{
     DuckStationLaunchCommandFacts, DuckStationLaunchExecutionError, DuckStationLaunchExitReport,
     DuckStationLaunchPreflightError, DuckStationLaunchPreflightErrorKind, DuckStationLaunchRequest,
-    DuckStationLaunchSpawnError, LaunchedDuckStationProcess, preflight_and_launch_duckstation,
+    DuckStationLaunchSpawnError, LaunchedDuckStationProcess, duckstation_zip_request,
+    launch_duckstation_from_zip, preflight_and_launch_duckstation,
     preflight_and_launch_duckstation_with_playlist, preflight_duckstation_launch,
     preflight_duckstation_launch_with_playlist, spawn_duckstation,
 };
@@ -532,7 +533,8 @@ pub use pcsx2_execution::{
     LaunchedPcsx2Process, Pcsx2ExpectedFirmware, Pcsx2LaunchCommandFacts,
     Pcsx2LaunchExecutionError, Pcsx2LaunchExitReport, Pcsx2LaunchPreflightError,
     Pcsx2LaunchPreflightErrorKind, Pcsx2LaunchRequest, Pcsx2LaunchSpawnError,
-    preflight_and_launch_pcsx2, preflight_pcsx2_launch, spawn_pcsx2,
+    launch_pcsx2_from_zip, pcsx2_zip_request, preflight_and_launch_pcsx2, preflight_pcsx2_launch,
+    spawn_pcsx2,
 };
 pub use planning::{
     CandidatePreference, CanonicalIdentityStatus, LaunchCandidate, LaunchContainerKind,

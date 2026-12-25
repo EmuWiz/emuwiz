@@ -1,4 +1,5 @@
-//! Play an Xbox or Xbox 360 disc that is inside a ZIP. The disc is mounted or
+//! Play an Xbox or Xbox 360 disc, or a PlayStation disc kept as a CUE sheet and its
+//! tracks, that is inside a ZIP. The disc is mounted or
 //! unpacked on the launch's own worker thread, with progress and a Cancel.
 
 use std::path::PathBuf;
@@ -28,6 +29,93 @@ pub(crate) enum DiscZipRoots {
         Box<XemuZipChoices>,
     ),
     Xbox360(XeniaProfileDiscoveryRoots),
+    /// A PlayStation disc (CUE sheet and tracks): the DuckStation the shared
+    /// resolver authorised, chosen when Play was pressed.
+    Ps1(Box<Ps1ZipSetup>),
+    /// A PlayStation 2 disc image: the PCSX2 profile that can be started.
+    Ps2(Box<Ps2ZipSetup>),
+}
+
+/// What starts PCSX2 on a disc unpacked from a ZIP.
+#[derive(Clone, Debug)]
+pub(crate) struct Ps2ZipSetup {
+    pub(crate) roots: archivefs_core::patch_manager::Pcsx2ProfileDiscoveryRoots,
+    pub(crate) profile: archivefs_core::patch_manager::Pcsx2Profile,
+    pub(crate) firmware_evidence:
+        Vec<archivefs_core::dat::firmware_evidence::FirmwareIdentityRecord>,
+    /// What the card said about the BIOS when Play was pressed: the same
+    /// answer an ordinary PS2 Play carries.
+    pub(crate) expected_firmware: archivefs_core::launch::Pcsx2ExpectedFirmware,
+    /// The serial the library knows for this game, if any: the unpacked disc
+    /// must be that game.
+    pub(crate) known_serial: Option<String>,
+}
+
+impl DiscZipRoots {
+    /// Sets the BIOS answer shown at the press (PlayStation 2 only).
+    pub(crate) fn with_pcsx2_firmware(
+        mut self,
+        firmware: archivefs_core::launch::Pcsx2ExpectedFirmware,
+    ) -> Self {
+        if let Self::Ps2(setup) = &mut self {
+            setup.expected_firmware = firmware;
+        }
+        self
+    }
+
+    /// Sets the serial the library knows for the game (PlayStation only).
+    pub(crate) fn with_known_serial(mut self, serial: Option<String>) -> Self {
+        match &mut self {
+            Self::Ps1(setup) => setup.known_serial = serial,
+            Self::Ps2(setup) => setup.known_serial = serial,
+            _ => {}
+        }
+        self
+    }
+}
+
+/// Turned-on PlayStation 2 cheats are started by a path a ZIP copy does not
+/// take yet: said, and nothing is started, rather than starting without them.
+const PS2_CHEATS_FROM_ZIP: &str = "This game has cheats turned on in Game Details, and they cannot be started from a ZIP yet. Turn them off, or unpack the game, then press Play again. Nothing was started.";
+
+/// A PlayStation 2 disc is refused before anything is unpacked when the copy
+/// would leave too little free; only a copy into the temporary folder counts.
+fn check_room_for_iso(
+    zip: &std::path::Path,
+    folder: &std::path::Path,
+    settings: &archivefs_core::disc_keep::DiscPlaySettings,
+) -> Result<(), String> {
+    use archivefs_core::disc_keep::DiscPlayMode;
+    let disc = disc_zip_stage::disc_in_zip(zip, "PS2")?;
+    // Before a single byte is unpacked: a game with saved cheats of its size.
+    if super::library_cheats::ps2_cheats_may_be_on_for_size(disc.size) {
+        return Err(PS2_CHEATS_FROM_ZIP.into());
+    }
+    let copies = match settings.mode {
+        DiscPlayMode::Temporary => true,
+        DiscPlayMode::Automatic => disc.needs_copy(),
+        _ => false,
+    };
+    if !copies {
+        return Ok(());
+    }
+    archivefs_core::zip_disc_set::check_room_after_unpacking(
+        folder,
+        disc.copy_bytes(),
+        archivefs_core::zip_disc_set::FLOOR_AFTER_UNPACKING_BYTES,
+        settings.keep_folder.as_deref(),
+    )
+}
+
+/// What starts DuckStation on a disc unpacked from a ZIP.
+#[derive(Clone, Debug)]
+pub(crate) struct Ps1ZipSetup {
+    pub(crate) roots: archivefs_core::patch_manager::DuckStationProfileDiscoveryRoots,
+    pub(crate) profile: archivefs_core::patch_manager::DuckStationProfile,
+    pub(crate) firmware_evidence:
+        Vec<archivefs_core::dat::firmware_evidence::FirmwareIdentityRecord>,
+    /// The serial the library knows for this game, if any.
+    pub(crate) known_serial: Option<String>,
 }
 
 /// The saved xemu choices as they were when Play was pressed. A ZIP's game is
@@ -135,6 +223,8 @@ impl DiscZipRoots {
                 .map(drop)
             }
             DiscZipRoots::Xbox360(roots) => archivefs_core::launch::xenia_for_disc(roots).map(drop),
+            // The profile was resolved when Play was pressed; the start checks it again.
+            DiscZipRoots::Ps1(_) | DiscZipRoots::Ps2(_) => Ok(()),
         }
     }
 }
@@ -159,6 +249,8 @@ impl DiscZipRequest {
         match self.roots {
             DiscZipRoots::Xbox(..) => "xemu",
             DiscZipRoots::Xbox360(_) => "xenia",
+            DiscZipRoots::Ps1(_) => "duckstation",
+            DiscZipRoots::Ps2(_) => "pcsx2",
         }
     }
 
@@ -168,12 +260,20 @@ impl DiscZipRequest {
 
     pub(super) fn execute(self) -> Result<StandaloneProcess, String> {
         self.roots.hold_before_unpacking()?;
+        if let DiscZipRoots::Ps1(setup) = &self.roots {
+            return self.execute_ps1(setup);
+        }
         let platform = match self.roots {
             DiscZipRoots::Xbox(..) => "Xbox",
             DiscZipRoots::Xbox360(_) => "Xbox360",
+            DiscZipRoots::Ps1(_) => unreachable!("a PlayStation disc is started by execute_ps1"),
+            DiscZipRoots::Ps2(_) => "PS2",
         };
         let folder = disc_zip_stage::disc_play_folder()?;
         let settings = archivefs_core::disc_keep::DiscPlaySettings::load();
+        if matches!(self.roots, DiscZipRoots::Ps2(_)) {
+            check_room_for_iso(&self.zip, &folder, &settings)?;
+        }
         let progress = &self.progress;
         let staged = disc_zip_stage::stage_disc_for_play(
             &self.zip,
@@ -211,7 +311,62 @@ impl DiscZipRequest {
                 archivefs_core::launch::launch_xenia_from_zip(staged, &roots)
                     .map(StandaloneProcess::Xenia)
             }
+            DiscZipRoots::Ps1(_) => unreachable!("a PlayStation disc is started by execute_ps1"),
+            DiscZipRoots::Ps2(setup) => archivefs_core::launch::launch_pcsx2_from_zip(
+                staged,
+                &setup.profile,
+                &setup.roots,
+                &setup.firmware_evidence,
+                setup.expected_firmware,
+                setup.known_serial.as_deref(),
+                &|request| {
+                    super::library_cheats::has_ps2_cheats_on(request)
+                        .then(|| PS2_CHEATS_FROM_ZIP.to_string())
+                },
+            )
+            .map(StandaloneProcess::Pcsx2),
         }
+    }
+
+    /// A PlayStation disc: the CUE sheet and every track it names are checked
+    /// in the ZIP first (a missing or differently capitalised name is refused
+    /// by name, nothing is unpacked), then only the disc is unpacked and
+    /// DuckStation is started on it through its ordinary launch checks.
+    fn execute_ps1(&self, setup: &Ps1ZipSetup) -> Result<StandaloneProcess, String> {
+        let set = archivefs_core::zip_disc_set::disc_set_in_zip(&self.zip)?;
+        let folder = disc_zip_stage::disc_play_folder()?;
+        archivefs_core::zip_disc_set::check_room_after_unpacking(
+            &folder,
+            set.copy_bytes(),
+            archivefs_core::zip_disc_set::FLOOR_AFTER_UNPACKING_BYTES,
+            // A PlayStation disc set is never kept: its refusal must not
+            // point at the Keep setting.
+            None,
+        )?;
+        let progress = &self.progress;
+        progress.total.store(set.copy_bytes(), Ordering::Relaxed);
+        let staged = archivefs_core::zip_disc_set::stage_set_for_play(
+            &self.zip,
+            &set,
+            &folder,
+            &progress.cancel,
+            &mut |done, total| {
+                progress.total.store(total, Ordering::Relaxed);
+                progress.done.store(done, Ordering::Relaxed);
+            },
+        )?;
+        // Cancel pressed as the disc became ready: start nothing.
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        archivefs_core::launch::launch_duckstation_from_zip(
+            staged,
+            &setup.profile,
+            &setup.roots,
+            &setup.firmware_evidence,
+            setup.known_serial.as_deref(),
+        )
+        .map(StandaloneProcess::DuckStation)
     }
 }
 
