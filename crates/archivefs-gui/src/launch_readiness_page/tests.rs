@@ -5409,12 +5409,30 @@ fn the_choice_is_used_up_only_by_a_started_play_on_every_route() {
     let by_play = |once: Option<&LaunchOnceChoice>| use_claim(&input, once);
     let by_button = |once: Option<&LaunchOnceChoice>| card_claim(&plan, &candidate, once);
     type ClaimOf<'a> = &'a dyn Fn(Option<&LaunchOnceChoice>) -> Option<launch_choice::UseClaim>;
-    let routes: [(&str, ClaimOf); 2] = [
+    // The cheat starts offer the same claim to their real launch state,
+    // which adopts it at the start entry; what it then holds is the claim.
+    let by_retroarch_cheats = |once: Option<&LaunchOnceChoice>| {
+        use launch_choice::ClaimedStart;
+        let mut state = RetroArchLaunchState::default();
+        state.offer_claim(use_claim(&input, once));
+        state.adopt_offer();
+        state.claim.take()
+    };
+    let by_pcsx2_cheats = |once: Option<&LaunchOnceChoice>| {
+        use launch_choice::ClaimedStart;
+        let mut state = Pcsx2LaunchState::default();
+        state.offer_claim(use_claim(&input, once));
+        state.adopt_offer();
+        state.claim.take()
+    };
+    let routes: [(&str, ClaimOf); 4] = [
         (
             "Play (Library, Game Details, Big Picture, Gamer View)",
             &by_play,
         ),
         ("Launch page button", &by_button),
+        ("RetroArch start with cheats", &by_retroarch_cheats),
+        ("PCSX2 start with cheats", &by_pcsx2_cheats),
     ];
     for (route, claim_of) in routes {
         for which in [

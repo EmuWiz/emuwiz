@@ -192,3 +192,40 @@ fn the_real_states_report_starting_and_a_vanished_worker_as_failed() {
         )
     );
 }
+
+/// What a person sees when a PCSX2 start runs up beside a RetroArch that is
+/// already running: the PCSX2 start uses the one-time choice up, and the
+/// RetroArch that was running before does not (both states at once, as the
+/// frame sees them).
+#[test]
+fn a_start_beside_a_running_one_uses_the_choice_up_alone() {
+    let mut choices = state_with_once("A", "standalone/pcsx2/x");
+    // RetroArch started earlier without this choice and is still running.
+    let mut retroarch = Scripted::new();
+    retroarch.press(None);
+    retroarch.phase = StartPhase::Started;
+    // PCSX2 is started with the choice's claim.
+    let mut pcsx2 = Scripted::new();
+    pcsx2.press(Some(claim("A", "standalone/pcsx2/x")));
+    pcsx2.phase = StartPhase::Starting;
+    // Frame 1: the PCSX2 start is still preparing: nothing is used up.
+    for success in [retroarch.take_success(), pcsx2.take_success()]
+        .into_iter()
+        .flatten()
+    {
+        choices.used_by_success(&success);
+    }
+    assert!(
+        choices.once.is_some(),
+        "still preparing, RetroArch has none"
+    );
+    // Frame 2: PCSX2 has started while RetroArch still runs.
+    pcsx2.phase = StartPhase::Started;
+    for success in [retroarch.take_success(), pcsx2.take_success()]
+        .into_iter()
+        .flatten()
+    {
+        choices.used_by_success(&success);
+    }
+    assert!(choices.once.is_none(), "the PCSX2 start used it up");
+}
