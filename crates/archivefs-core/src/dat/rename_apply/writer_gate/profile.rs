@@ -333,10 +333,25 @@ fn isolated_in_context(
     for handle in handles {
         let target = std::fs::read_link(&handle).ok()?;
         if target.is_absolute() {
-            let canonical = std::fs::canonicalize(&handle).ok()?;
-            if our_state.paths.iter().any(|p| canonical.starts_with(p))
-                || our_state.identities.contains(&identity(&handle)?)
-            {
+            match std::fs::canonicalize(&handle) {
+                Ok(canonical) => {
+                    if our_state.paths.iter().any(|p| canonical.starts_with(p)) {
+                        return None;
+                    }
+                }
+                // A deleted file or an anonymous memory file (a software
+                // graphics driver keeps "/memfd:... (deleted)" open) has no
+                // path to compare. It counts only when the kernel shows, from
+                // the open handle itself, that it has no name at all (link
+                // count 0): a real file cannot hide behind such a name.
+                // Anything else that cannot be resolved stays unknown.
+                Err(_) => {
+                    if std::fs::metadata(&handle).ok()?.nlink() != 0 {
+                        return None;
+                    }
+                }
+            }
+            if our_state.identities.contains(&identity(&handle)?) {
                 return None;
             }
         }

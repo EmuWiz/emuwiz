@@ -397,3 +397,33 @@ fn a_listed_bulky_folder_is_not_walked() {
     symlink(f.peer.path(), covers.join("link")).unwrap();
     assert!(f.isolated());
 }
+
+/// An anonymous memory file kept open by a software graphics driver (kernel
+/// name "/memfd:... (deleted)", link count 0) has no path to compare: it is not
+/// a shared file, so it does not make a separate profile look shared.
+#[test]
+fn an_open_deleted_memory_file_does_not_stop_a_separate_profile_being_proven() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let f = Fixture::new();
+    // SAFETY: a plain syscall; the result is a descriptor owned here.
+    let raw = unsafe { libc::memfd_create(c"allocation fd".as_ptr(), 0) };
+    assert!(raw >= 0, "memfd_create");
+    let memory = unsafe { OwnedFd::from_raw_fd(raw) };
+    let handle = format!("/proc/self/fd/{raw}");
+    symlink(&handle, f.process().join("fd/4")).unwrap();
+    assert!(std::fs::canonicalize(f.process().join("fd/4")).is_err());
+    assert!(f.isolated(), "a nameless memory file is not a shared file");
+    // A real file with a name that cannot be placed under our folders but
+    // is still linked is not excused: it is unknown.
+    let named = f.peer.path().join("named");
+    std::fs::write(&named, b"x").unwrap();
+    let link = f.peer.path().join("dangling-target");
+    symlink("/definitely/not/here (deleted)", &link).unwrap();
+    std::fs::remove_file(f.process().join("fd/4")).unwrap();
+    symlink(&link, f.process().join("fd/5")).unwrap();
+    assert!(
+        !f.isolated(),
+        "an unresolvable name with no open file is unknown"
+    );
+    drop(memory);
+}
