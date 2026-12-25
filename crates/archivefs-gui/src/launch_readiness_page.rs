@@ -1012,8 +1012,6 @@ pub(crate) enum GamerPlayAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GamerResolverNoticeKind {
-    /// The preferred DuckStation was bypassed; a healthy alternative is used.
-    PreferredFallback,
     /// The resolver refused: the pinned (or only) choice is unavailable and
     /// nothing else is substituted.
     Blocked,
@@ -1035,29 +1033,9 @@ pub(crate) struct GamerResolverNotice {
     pub(crate) lines: Vec<String>,
 }
 
-/// The last two path components, so a deep path stays recognisable in one row.
-fn compact_path(path: &std::path::Path) -> String {
-    let parts: Vec<_> = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    let tail = &parts[parts.len().saturating_sub(2)..];
-    if tail.is_empty() {
-        path.display().to_string()
-    } else {
-        tail.join("/")
-    }
-}
-
 impl GamerResolverNotice {
     pub(crate) fn heading(&self) -> &'static str {
         match self.kind {
-            GamerResolverNoticeKind::PreferredFallback => {
-                "Using a different DuckStation than you preferred"
-            }
             GamerResolverNoticeKind::Blocked => {
                 "DuckStation is blocked: your choice is unavailable"
             }
@@ -1078,7 +1056,7 @@ fn plan_targets_duckstation(plan: &LaunchPlan) -> bool {
     })
 }
 
-/// The resolver's fallback or refusal for the game on screen, or `None` when
+/// The resolver's refusal or warning for the game on screen, or `None` when
 /// the selection was exactly what the user chose (or AUTO found), when the
 /// plan has no DuckStation candidate, or when a different emulator is what
 /// Play would actually start.
@@ -1117,33 +1095,9 @@ pub(crate) fn gamer_resolver_notice(
                 "EmuWiz will not use any other DuckStation installation.".into(),
             ],
         },
-        Authority::Authorised {
-            executable,
-            profile_root,
-            fallback,
-            why,
-            notes,
-            ..
-        } => {
+        Authority::Authorised { notes, .. } => {
             let mut lines = Vec::new();
             let mut summary = Vec::new();
-            if *fallback {
-                summary.push(format!(
-                    "Your preferred DuckStation is unavailable, so EmuWiz is using {}.",
-                    compact_path(executable)
-                ));
-                summary.push(format!(
-                    "{} Your saved preference was not changed.",
-                    why.join(" ")
-                ));
-                lines.push(format!(
-                    "Your preferred DuckStation is unavailable, so EmuWiz is using {} with settings in {}.",
-                    executable.display(),
-                    profile_root.display()
-                ));
-                lines.extend(why.iter().cloned());
-                lines.push("Your saved preference was not changed.".into());
-            }
             let notes: Vec<String> = notes
                 .iter()
                 .filter(|note| note.contains("preferred") || note.contains("could not be read"))
@@ -1156,11 +1110,7 @@ pub(crate) fn gamer_resolver_notice(
             }
             GamerResolverNotice {
                 summary,
-                kind: if *fallback {
-                    GamerResolverNoticeKind::PreferredFallback
-                } else {
-                    GamerResolverNoticeKind::Warning
-                },
+                kind: GamerResolverNoticeKind::Warning,
                 lines,
             }
         }
