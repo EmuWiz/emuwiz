@@ -205,7 +205,9 @@ fn form(
         let wanted = state.system_filter.to_lowercase();
         egui::ScrollArea::vertical()
             .id_salt("custom_emulator_systems")
-            .max_height(150.0)
+            .max_height(160.0)
+            .min_scrolled_height(160.0)
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (id, name) in systems() {
                     if !wanted.is_empty() && !name.to_lowercase().contains(&wanted) {
