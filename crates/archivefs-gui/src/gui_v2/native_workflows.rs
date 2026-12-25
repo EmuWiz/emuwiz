@@ -2373,7 +2373,9 @@ impl NativeWorkflows {
                 .as_deref()
                 .and_then(|zip| self.filed_system(zip))
                 .is_some_and(|system| {
-                    system.eq_ignore_ascii_case("PSX") || system.eq_ignore_ascii_case("PS2")
+                    system.eq_ignore_ascii_case("PSX")
+                        || system.eq_ignore_ascii_case("PS2")
+                        || system.eq_ignore_ascii_case("PSP")
                 })
     }
 
@@ -2425,6 +2427,8 @@ impl NativeWorkflows {
         let ps2 = system.eq_ignore_ascii_case("PS2");
         let (emulator, adapter) = if ps2 {
             ("PCSX2", "pcsx2")
+        } else if system.eq_ignore_ascii_case("PSP") {
+            ("PPSSPP", "ppsspp")
         } else {
             ("DuckStation", "duckstation")
         };
@@ -2452,7 +2456,8 @@ impl NativeWorkflows {
                 }
             }
         }
-        let roots = roots.with_known_serial(launch_readiness_page::known_zip_serial(input, ps2));
+        let roots =
+            roots.with_known_serial(launch_readiness_page::known_zip_serial(input, &system));
         self.app.launch_standalone.start_disc_zip(
             launch_readiness_page::disc_zip::DiscZipRequest::new(zip, roots),
         );

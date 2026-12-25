@@ -65,6 +65,29 @@ pub(crate) struct ReadinessSources<'a> {
     pub(crate) firmware_use: super::firmware_answers::FirmwareUse,
 }
 
+/// The PSP emulator a zipped PSP disc is started with: the one profile of the
+/// scanned setup that can be started, never a guess between two.
+fn psp_zip_setup(
+    readiness: &crate::emulator_readiness_state::EmulatorReadinessState,
+) -> Option<launch_readiness_page::disc_zip::PspZipSetup> {
+    let managed =
+        managed_appimage_explicit_executables(&discover_managed_appimage_installations(), "PPSSPP");
+    let roots = super::play_copy::ppsspp_play_roots(&readiness.emulator_setup_overrides, &managed)?;
+    let discovery = archivefs_core::patch_manager::discover_ppsspp_profiles(&roots);
+    let mut startable = discovery.profiles.iter().filter(|profile| {
+        archivefs_core::patch_manager::resolve_ppsspp_native_launch_binding(profile).is_ok()
+    });
+    let profile = startable.next()?.clone();
+    if startable.next().is_some() {
+        return None;
+    }
+    Some(launch_readiness_page::disc_zip::PspZipSetup {
+        roots,
+        profile,
+        known_disc_id: None,
+    })
+}
+
 /// The DuckStation a zipped PlayStation disc is started with: the one the
 /// shared resolver authorises (the same answer Play and every page use), and
 /// only when exactly one of its profiles can be started. Never a guess between
@@ -189,6 +212,11 @@ pub(crate) fn disc_zip_roots(
         .eq_ignore_ascii_case(archivefs_core::launch::pcsx2_command::PCSX2_SUPPORTED_PLATFORM_ID)
     {
         return ps2_zip_setup(readiness).map(|setup| DiscZipRoots::Ps2(Box::new(setup)));
+    }
+    if system
+        .eq_ignore_ascii_case(archivefs_core::launch::ppsspp_command::PPSSPP_SUPPORTED_PLATFORM_ID)
+    {
+        return psp_zip_setup(readiness).map(|setup| DiscZipRoots::Psp(Box::new(setup)));
     }
     None
 }

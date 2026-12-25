@@ -39,8 +39,8 @@ pub(crate) enum KnownUnplayable {
     /// A ZIP holding a disc as a CUE sheet and its tracks. Only a PlayStation
     /// game is played from it (the game must be filed as PlayStation).
     DiscSetInZip,
-    /// A ZIP holding one disc image (.iso). Only a PlayStation 2 game is played
-    /// from it (the game must be filed as PlayStation 2).
+    /// A ZIP holding one disc image (.iso). Only a PlayStation 2 or PSP game is
+    /// played from it (the game must be filed as one of those).
     IsoInZip,
     /// A ZIP whose file list could not be used to decide (more files than are
     /// looked at, or unreadable). Said only for a PlayStation or PlayStation 2
@@ -235,7 +235,7 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
         KnownUnplayable::IsoInZip => (
             Cause::FormatUnsupported,
             "Play this disc from its ZIP",
-            "PCSX2 cannot open a ZIP, so EmuWiz unpacks the disc image to a temporary copy (several GB; the space needed and free is checked first), plays it, and removes the copy when you close PCSX2. Your file is fine and nothing was changed.",
+            "The emulator cannot open a ZIP, so EmuWiz unpacks the disc image to a temporary copy (several GB; the space needed and free is checked first), plays it, and removes the copy when you close the emulator. Your file is fine and nothing was changed.",
         ),
         KnownUnplayable::ZipNotLookedAt => (
             Cause::FormatUnsupported,
@@ -310,13 +310,22 @@ pub(crate) fn note_known_unplayable(
             archivefs_core::launch::pcsx2_command::PCSX2_SUPPORTED_PLATFORM_ID,
         )
     });
+    let filed_psp = filed_system.is_some_and(|system| {
+        system.eq_ignore_ascii_case(
+            archivefs_core::launch::ppsspp_command::PPSSPP_SUPPORTED_PLATFORM_ID,
+        )
+    });
     let answer = match media_checks::unplayable(path) {
         // A CUE-and-tracks ZIP is a PlayStation game only when it is filed as one.
         Checked::Known(Some(KnownUnplayable::DiscSetInZip)) if !filed_ps1 => Checked::Known(None),
-        // A single .iso is played from its ZIP for PlayStation 2 only.
-        Checked::Known(Some(KnownUnplayable::IsoInZip)) if !filed_ps2 => Checked::Known(None),
-        // A ZIP that was not looked at is only a reason for a PlayStation game.
-        Checked::Known(Some(KnownUnplayable::ZipNotLookedAt)) if !filed_ps1 && !filed_ps2 => {
+        // A single .iso is played from its ZIP for PlayStation 2 and PSP only.
+        Checked::Known(Some(KnownUnplayable::IsoInZip)) if !filed_ps2 && !filed_psp => {
+            Checked::Known(None)
+        }
+        // A ZIP that was not looked at is only a reason for a PlayStation or PSP game.
+        Checked::Known(Some(KnownUnplayable::ZipNotLookedAt))
+            if !filed_ps1 && !filed_ps2 && !filed_psp =>
+        {
             Checked::Known(None)
         }
         Checked::Known(Some(KnownUnplayable::Xbox360DiscInZip)) if filed_360 => {
@@ -653,6 +662,13 @@ mod tests {
         let before = other.clone();
         note_known_unplayable(&mut other, &path, Some("PSX"));
         assert_eq!(other, before);
+        // A PSP game is played from its ZIP the same way.
+        let mut psp = super::super::not_started_summary();
+        note_known_unplayable(&mut psp, &path, Some("PSP"));
+        assert_eq!(
+            psp.primary_action,
+            Some(super::super::ReadinessAction::PlayFromZip)
+        );
     }
 
     #[test]
