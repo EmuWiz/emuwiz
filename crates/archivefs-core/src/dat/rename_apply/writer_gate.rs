@@ -775,10 +775,10 @@ fn parent_pid(process: &Path) -> Option<u32> {
 
 /// Whether `pid` is a helper this process started from its own program file
 /// (the core probe, the storage probe, a manual's pages, a disc's check).
-/// Such a child is this build at work and registers nothing by design: it is
-/// this process's child and runs the very file this process runs, so it can
-/// be neither an older EmuWiz nor a second copy. Another program file, or
-/// another parent, is judged exactly as before.
+/// Such a child is this build at work: it is this process's child and runs the
+/// very file this process runs, so it cannot be an older EmuWiz. (The window
+/// EmuWiz opens with `--legacy` is such a child too, until it registers.)
+/// Another program file, or another parent, is judged exactly as before.
 fn own_helper(root: &Path, own: u32, pid: u32) -> bool {
     let own_program = executable_identity(root, own);
     own_program.is_some()

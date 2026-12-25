@@ -9093,11 +9093,11 @@ pub(crate) fn revalidate_archive_for_catalogue(archive: &Archive) -> Result<()> 
 
 /// Revalidates an archive before it is saved, resolving the archive from the
 /// pinned root of the nested mount that owns it (`area`: its path,
-/// device/inode and unique mount ID) when it lies inside one. The source
-/// root is still checked.
+/// device/inode, unique mount ID and whether it is an archive mount) when it
+/// lies inside one. The source root is still checked.
 pub(crate) fn revalidate_archive_within(
     archive: &Archive,
-    area: Option<(&Path, (u64, u64), u64)>,
+    area: Option<(&Path, (u64, u64), u64, bool)>,
 ) -> Result<()> {
     let source_identity = validate_source_root(&archive.identity.source_root)?;
     if archive.identity.source_filesystem_device != Some(source_identity.device)
@@ -9117,7 +9117,7 @@ pub(crate) fn revalidate_archive_within(
     // One descriptor-relative resolution (no symlinks, beneath, no xdev): a
     // component swapped after the scan cannot redirect to outside content.
     let (owner, owner_identity, owner_mount) = match area {
-        Some((path, identity, mount_id)) if archive.path.starts_with(path) => {
+        Some((path, identity, mount_id, _)) if archive.path.starts_with(path) => {
             (path, identity, Some(mount_id))
         }
         _ => (
@@ -9172,13 +9172,15 @@ pub(crate) fn revalidate_archive_within(
     } else {
         metadata.is_file()
     };
-    // Inside a nested mount (an archive mount: the only kind that is ever
-    // settled, and pinned above by its unique mount ID) the mount hands out
-    // file numbers as it goes and gives a file a new one once the kernel has
-    // forgotten it, which on a long search is ordinary. There the number says
-    // nothing about whether the file changed, so it is not asked; device,
-    // size, time and shape still must match.
-    let number_can_change = owner_mount.is_some();
+    // An archive mount hands out file numbers as it goes and gives a file a new
+    // one once the kernel has forgotten it, which on a long search is ordinary.
+    // There (pinned above by its unique mount ID) the number says nothing about
+    // whether the file changed, so it is not asked; device, size, time and
+    // shape still must match. Any other mount, a writable one above all, keeps
+    // the whole check: a file replaced by one of the same size and time shows
+    // only by its number.
+    let number_can_change = area
+        .is_some_and(|(path, _, _, archive_mount)| archive_mount && archive.path.starts_with(path));
     if !expected_shape
         || archive.identity.filesystem_device != Some(identity.device)
         || (!number_can_change && archive.identity.filesystem_inode != Some(identity.inode))

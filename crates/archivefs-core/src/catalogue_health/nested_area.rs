@@ -70,6 +70,14 @@ impl LiveArea {
     pub(crate) fn path(&self) -> &Path {
         self.root.root_path()
     }
+    /// Whether an archive-mounting program made this mount, by the type and
+    /// source name the kernel's mount table gives for it. Any other mount, or
+    /// one the table does not name clearly, is not.
+    pub(crate) fn is_archive_mount(&self) -> bool {
+        mount_table_entry(self.binding().device, self.path()).is_ok_and(|(fs_type, source)| {
+            crate::dat::archive_mounts::is_archive_mount(&fs_type, &source)
+        })
+    }
     /// Still the same mount instance, still reached from the source the same
     /// way (no symlink, still a mount root, same kernel mount ID).
     pub(crate) fn current(&self, source: &BoundRoot) -> bool {

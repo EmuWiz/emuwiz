@@ -13978,7 +13978,14 @@ fn persist_one_folder(
         }
         crate::revalidate_archive_within(
             archive,
-            owner.map(|owner| (owner.root.as_path(), owner.identity, owner.mount_id)),
+            owner.map(|owner| {
+                (
+                    owner.root.as_path(),
+                    owner.identity,
+                    owner.mount_id,
+                    owner.archive_mount,
+                )
+            }),
         )?;
         let outcome = database.upsert_archive(folder.id, &folder.path, archive)?;
         let incomplete = !archive.identity.inspection_problems.is_empty();

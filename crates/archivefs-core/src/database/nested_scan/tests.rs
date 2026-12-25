@@ -429,8 +429,11 @@ fn real_area_owner_is_pinned_to_its_mount_instance() {
         root: fx.mount_point.clone(),
         identity: (live.binding().device, live.binding().inode),
         mount_id: live.mount_id,
+        archive_mount: live.is_archive_mount(),
     };
     assert!(owner.is_current());
+    // The kernel's own words for a real archive mount.
+    assert!(owner.archive_mount);
     let other_instance = super::AreaOwner {
         mount_id: live.mount_id + 1,
         ..owner.clone()
@@ -449,7 +452,7 @@ fn real_area_owner_is_pinned_to_its_mount_instance() {
     let within = |mount_id| {
         crate::revalidate_archive_within(
             game,
-            Some((fx.mount_point.as_path(), owner.identity, mount_id)),
+            Some((fx.mount_point.as_path(), owner.identity, mount_id, false)),
         )
     };
     within(owner.mount_id).unwrap();
@@ -490,14 +493,48 @@ fn with_another_file_number(game: &Archive) -> Archive {
 }
 
 /// Runs everywhere. An archive mount gives a file a new number once the
-/// kernel has forgotten it; inside the pinned area that alone is no change.
+/// kernel has forgotten it; inside the pinned mount that alone is no change.
 #[test]
-fn a_new_file_number_inside_a_nested_area_is_not_a_changed_file() {
+fn a_new_file_number_inside_an_archive_mount_is_not_a_changed_file() {
     let (fx, game, identity, mount_id) = game_in_a_stand_in_area("area-file-number");
-    let area = Some((fx.mount_point.as_path(), identity, mount_id));
+    let area = Some((fx.mount_point.as_path(), identity, mount_id, true));
     crate::revalidate_archive_within(&game, area).unwrap();
     crate::revalidate_archive_within(&with_another_file_number(&game), area).unwrap();
     let _ = fs::remove_dir_all(&fx.root);
+}
+
+/// A nested mount that shows no archive (mergerfs, sshfs, ...) can be written
+/// to: a file replaced there by one of the same size and time shows only by
+/// its number, so the number is still asked.
+#[test]
+fn a_new_file_number_inside_a_nested_mount_that_is_no_archive_is_still_a_changed_file() {
+    let (fx, game, identity, mount_id) = game_in_a_stand_in_area("writable-file-number");
+    let area = Some((fx.mount_point.as_path(), identity, mount_id, false));
+    crate::revalidate_archive_within(&game, area).unwrap();
+    let error = crate::revalidate_archive_within(&with_another_file_number(&game), area)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("archive changed after scan"), "{error}");
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+/// Which mounts count as archive mounts, by what the kernel's table says.
+#[test]
+fn only_the_known_archive_programs_make_an_archive_mount() {
+    use crate::dat::archive_mounts::is_archive_mount;
+    for source in ["FuseMount", "ratarmount", "archivemount", "fuse-zip"] {
+        assert!(is_archive_mount("fuse", source), "{source}");
+    }
+    for (fs_type, source) in [
+        ("fuse.mergerfs", "a:b"),
+        ("fuse.sshfs", "host:/games"),
+        ("fuse.rclone", "remote:"),
+        ("fuseblk", "/dev/sdb1"),
+        ("fuse", "bindfs"),
+        ("ext4", "FuseMount"),
+    ] {
+        assert!(!is_archive_mount(fs_type, source), "{fs_type} {source}");
+    }
 }
 
 #[test]
@@ -514,7 +551,7 @@ fn a_new_file_number_outside_a_nested_area_is_still_a_changed_file() {
 #[test]
 fn another_size_or_time_inside_a_nested_area_is_still_a_changed_file() {
     let (fx, game, identity, mount_id) = game_in_a_stand_in_area("area-size-time");
-    let area = Some((fx.mount_point.as_path(), identity, mount_id));
+    let area = Some((fx.mount_point.as_path(), identity, mount_id, true));
     let mut resized = with_another_file_number(&game);
     resized.identity.size_bytes = game.identity.size_bytes.map(|size| size + 1);
     let mut retimed = with_another_file_number(&game);
