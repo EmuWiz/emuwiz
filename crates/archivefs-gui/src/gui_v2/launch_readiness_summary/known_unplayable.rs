@@ -46,6 +46,10 @@ pub(crate) enum KnownUnplayable {
     /// looked at, or unreadable). Said only for a PlayStation or PlayStation 2
     /// game, so the person knows why no "Play from ZIP" is offered.
     ZipNotLookedAt,
+    /// A Nintendo DS game inside a ZIP, 7z or RAR. melonDS and DeSmuME keep a
+    /// game's save next to the game file, so a copy removed at the end would
+    /// take the save with it: nothing is started.
+    NintendoDsInArchive,
     /// A PlayStation 3 install package.
     Ps3Package,
     /// A PSP or PS Vita install package.
@@ -242,6 +246,11 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
             "This ZIP cannot be played from directly",
             "This ZIP holds more files than EmuWiz looks at for playing from a ZIP, or its file list could not be read. Unpack it to play. Your file is fine and nothing was changed.",
         ),
+        KnownUnplayable::NintendoDsInArchive => (
+            Cause::FormatUnsupported,
+            "A Nintendo DS game inside a ZIP, 7z or RAR is not started from there",
+            "melonDS and DeSmuME keep a game's save next to the game file. A temporary copy of the game would be removed when you close the emulator, and your save would go with it, so EmuWiz does not start it. Unpack the game yourself and play the unpacked .nds file. Your file is fine and nothing was changed.",
+        ),
         KnownUnplayable::Ps3Package => (
             Cause::FormatUnsupported,
             "RPCS3 can't start an install package (.pkg) directly",
@@ -296,6 +305,15 @@ pub(crate) fn note_known_unplayable(
     filed_system: Option<&str>,
 ) {
     if matches!(summary.status, State::Ready | State::ReadyWithWarnings) {
+        return;
+    }
+    // Decided from the system and the extension alone: nothing is read.
+    if filed_system.is_some_and(|system| system.eq_ignore_ascii_case("Nintendo DS"))
+        && ["zip", "7z", "rar"]
+            .iter()
+            .any(|extension| has_extension(path, extension))
+    {
+        apply(summary, KnownUnplayable::NintendoDsInArchive);
         return;
     }
     if !has_extension(path, "zip") && !has_extension(path, "pkg") {
@@ -530,6 +548,36 @@ mod tests {
         // Damaged or cut-off archives prove nothing and are never read further.
         std::fs::write(dir.path().join("cut.zip"), b"PK\x05\x06 short").unwrap();
         assert_eq!(inspect(&dir.path().join("cut.zip")), None);
+    }
+
+    #[test]
+    fn a_nintendo_ds_game_in_an_archive_says_why_its_save_is_the_reason() {
+        for name in ["Made Up.zip", "Made Up.7z", "Made Up.rar"] {
+            let path = std::path::PathBuf::from(format!("/made-up/{name}"));
+            let mut summary = super::super::not_started_summary();
+            note_known_unplayable(&mut summary, &path, Some("Nintendo DS"));
+            assert_eq!(summary.status, State::Blocked, "{name}");
+            assert!(summary.explanation.contains("save"), "{name}");
+            assert!(summary.explanation.contains("Unpack the game yourself"));
+            assert_eq!(summary.primary_action, None);
+        }
+        // A loose game, or another system's archive, is not touched.
+        let mut loose = super::super::not_started_summary();
+        let before = loose.clone();
+        note_known_unplayable(
+            &mut loose,
+            std::path::Path::new("/made-up/Made Up.nds"),
+            Some("Nintendo DS"),
+        );
+        assert_eq!(loose, before);
+        let mut other = super::super::not_started_summary();
+        let before = other.clone();
+        note_known_unplayable(
+            &mut other,
+            std::path::Path::new("/made-up/Made Up.7z"),
+            Some("Sega Saturn"),
+        );
+        assert_eq!(other, before);
     }
 
     #[test]
