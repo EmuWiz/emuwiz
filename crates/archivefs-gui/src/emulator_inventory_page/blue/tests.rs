@@ -153,9 +153,15 @@ fn render(page: &mut EmulatorInventoryPageState) -> String {
         }
     }
     let ctx = egui::Context::default();
-    let output = ctx.run(egui::RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| page.show_blue(ui, false));
-    });
+    let mut frame = || {
+        ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| page.show_blue(ui, false));
+        })
+    };
+    // A window shown for the first time needs one settling frame before its
+    // contents are painted.
+    let _ = frame();
+    let output = frame();
     let mut rendered = String::new();
     output
         .shapes

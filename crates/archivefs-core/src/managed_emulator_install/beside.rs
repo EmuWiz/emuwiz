@@ -244,8 +244,10 @@ pub fn install_beside(
         let receipt = download_and_install_resolved(&staging, &staged_plan, transport, options)
             .map_err(|e| ManagedInstallError::Io(e.to_string()))?;
         // The downloader keeps its own layout (<root>/emulators/<id>/<file>):
-        // the one file moves up and its empty folders go, so the staged folder
-        // is exactly what will be published.
+        // the one file moves up, the downloader's own record goes (the manifest
+        // written at the end replaces it) and then its empty folders, so the
+        // staged folder is exactly what will be published. Anything else left
+        // there keeps the folder from being removed and stops the install.
         let binary = staging.join(spec.installed_binary);
         if receipt.installed_path != staged_plan.destination_path {
             return Err(ManagedInstallError::Verification(
@@ -254,6 +256,7 @@ pub fn install_beside(
         }
         fs::rename(&receipt.installed_path, &binary).map_err(io)?;
         let inner = staging.join("emulators").join(spec.id);
+        fs::remove_file(inner.join("install.json")).map_err(io)?;
         fs::remove_dir(&inner).map_err(io)?;
         fs::remove_dir(staging.join("emulators")).map_err(io)?;
         let (size, hash) = executable_hash(&binary)?;
