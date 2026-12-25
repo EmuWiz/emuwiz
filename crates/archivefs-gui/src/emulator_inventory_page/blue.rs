@@ -474,7 +474,7 @@ impl EmulatorInventoryPageState {
         }) else {
             return Err("This program is no longer in the emulator list.".into());
         };
-        if self.blue_busy() {
+        if self.blue.job.is_some() {
             return Err("EmuWiz is busy with another emulator task.".into());
         }
         self.start_review(ctx, installation, update);
@@ -898,7 +898,7 @@ impl EmulatorInventoryPageState {
     /// What an update or Undo ended with, where the player is looking: the
     /// page's own lines sit far up a long page.
     fn blue_result_window(&mut self, ui: &mut egui::Ui) {
-        if self.review.is_some() || self.blue_busy() {
+        if self.review.is_some() || self.blue.job.is_some() {
             return;
         }
         let (words, good) = match (&self.error, &self.feedback) {
