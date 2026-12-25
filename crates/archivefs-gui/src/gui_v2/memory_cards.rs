@@ -477,9 +477,11 @@ impl State {
         let (Some(card), Ok(folders)) = (self.selected.clone(), self.folders()) else {
             return;
         };
-        self.start(ctx, "Backing up and verifying…", move || {
-            backup_job(&card, &folders)
-        });
+        self.start(
+            ctx,
+            "Checking the card\u{2019}s drive, then backing up and verifying…",
+            move || backup_job(&card, &folders),
+        );
     }
 
     pub(super) fn export(&mut self, ctx: &egui::Context, save_name: String, extension: &str) {
@@ -487,9 +489,11 @@ impl State {
             return;
         };
         let extension = extension.to_string();
-        self.start(ctx, "Exporting the save…", move || {
-            export_job(&card, &folders, &save_name, &extension)
-        });
+        self.start(
+            ctx,
+            "Checking the card\u{2019}s drive, then exporting the save…",
+            move || export_job(&card, &folders, &save_name, &extension),
+        );
     }
 
     pub(super) fn import(&mut self, ctx: &egui::Context) {
@@ -499,9 +503,11 @@ impl State {
         let save_file = PathBuf::from(self.import_file.trim());
         let ps1 = matches!(&self.report, Some(Ok(report)) if report.format.platform()
             == Some(manager::CardPlatform::PlayStation));
-        self.start(ctx, "Building and checking the new card…", move || {
-            import_job(&card, &folders, &save_file, ps1)
-        });
+        self.start(
+            ctx,
+            "Checking the card\u{2019}s drive, then building and checking the new card…",
+            move || import_job(&card, &folders, &save_file, ps1),
+        );
     }
 
     fn check(&mut self, ctx: &egui::Context, record: PathBuf) {
@@ -627,6 +633,9 @@ pub(super) fn show(
         state.refresh(ui.ctx());
     }
     let idle = state.job.is_none();
+    // Said beside the card's own buttons too: the line at the top of the page
+    // is out of sight once the person has scrolled down to the card.
+    let busy_now = state.busy;
     use crate::ui::page_kit;
     page_kit::page_header(ui, "Memory Cards", INTRO, None);
     ui.collapsing("About this page", |ui| {
@@ -975,6 +984,12 @@ pub(super) fn show(
                 {
                     back_up = true;
                 }
+                if let Some(busy) = busy_now {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(busy);
+                    });
+                }
                 ui.add_space(6.0);
                 ui.strong(format!("Saves ({})", report.saves.len()));
                 // A long title is shortened (the whole is on hover) so the
@@ -1088,6 +1103,12 @@ pub(super) fn show(
                             import = true;
                         }
                     });
+                    if let Some(busy) = busy_now {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(busy);
+                        });
+                    }
                 }
                 if !report.unsupported.is_empty() {
                     ui.collapsing("What EmuWiz cannot do with this card", |ui| {
@@ -1253,7 +1274,11 @@ fn tile_art(
         ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::hover());
     let icons = &facts.icons[..facts.icons.len().min(SAVE_PICTURES)];
     let mut pictures = Vec::new();
+    // A game's cover stands for a save of it: an empty card (a per-game card
+    // is named after its game) shows the card alone, never a game it does not
+    // hold (owner 2026-12-25: artwork on cards marked Empty).
     if let Some(artwork) = artwork
+        && facts.saves > 0
         && ui.is_rect_visible(row)
     {
         for cover in covers.iter().take(SAVE_PICTURES - icons.len()) {
@@ -1394,6 +1419,13 @@ fn card_heading(
         if by_game { covers } else { &[] },
         ordinal,
     )
+}
+
+/// For an empty card named after a game: which game it was made for, said in
+/// words (its cover is not shown: that would look like a save).
+fn empty_card_for(saves: usize, read: bool, covers: &[super::card_art::Match]) -> Option<String> {
+    let game = covers.first().filter(|_| read && saves == 0)?;
+    Some(format!("Card for {} · nothing saved on it yet", game.title))
 }
 
 /// How a tile is wrapped: what it needs besides the card itself.
@@ -1547,7 +1579,7 @@ fn card_tile(
         // The heading is always the card; the game on it is named beneath.
         super::title_fit::title_label(ui, &generic, crate::ui::theme::TextRole::CardTitle, 2);
         if heading != generic {
-            ui.add(egui::Label::new(egui::RichText::new(&heading).small()).truncate())
+            ui.add(egui::Label::new(egui::RichText::new(&heading).small()).wrap())
                 .on_hover_text("The game this card is for");
         }
         let line = format!(
@@ -1568,11 +1600,15 @@ fn card_tile(
         }
         ui.add(egui::Label::new(egui::RichText::new(line).small().weak()))
             .on_hover_text(hover);
+        if let Some(made_for) = empty_card_for(count, gist.is_some(), covers) {
+            ui.add(egui::Label::new(egui::RichText::new(made_for).small().weak()).wrap())
+                .on_hover_text("The card is named after this game; nothing is saved on it yet.");
+        }
         // Under a one-save heading the console line says all; for several
         // saves the first game is named beneath.
         if let (Some(first), true) = (&title, count > 1) {
             let more = format!("{first} + {} more", count - 1);
-            ui.add(egui::Label::new(egui::RichText::new(more).small().weak()).truncate());
+            ui.add(egui::Label::new(egui::RichText::new(more).small().weak()).wrap());
         }
         ui.add_space(14.0);
         if tile_button(ui, &heading, state.selected) {

@@ -26,6 +26,16 @@ pub mod single_file_guard;
 /// One large file (an emulator's hard-disk image) replaced behind a verified
 /// backup, with the same receipt and Undo.
 pub mod large_file_swap;
+// Shared side-by-side mode (owner 2026-12-25): one emulator's settings and
+// saves backed up as one verified whole before a second version runs on them.
+pub mod emulator_backup;
+pub use emulator_backup::{
+    BackedUpPlace, BackupPurpose, BackupSummary, EmulatorBackup, EmulatorBackupError,
+    EmulatorBackupRequest, EmulatorPlace, EmulatorPlaces, EmulatorRestore, FolderChoice,
+    FolderFacts, KeepFolder, PlaceKind, RecoveryReport, RestoreScope, back_up_emulator_for_shared,
+    backup_summary, default_emulator_backup_root, emulator_places, list_emulator_backups,
+    newer_save_files, recover_interrupted_restores, restore_emulator_backup, settle_choice,
+};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
