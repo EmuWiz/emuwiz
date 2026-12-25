@@ -1266,3 +1266,24 @@ fn the_number_in_the_headline_is_the_number_of_lines_under_it() {
         "the offer is not one of the two things that need you"
     );
 }
+
+/// With no family row working, the first summary line must not say that no
+/// catalogue is in use while the list holds one that is valid, on and set to
+/// a system.
+#[test]
+fn the_summary_does_not_deny_a_catalogue_that_is_in_use() {
+    use front::in_use_line;
+    assert_eq!(
+        in_use_line(true, 0).as_deref(),
+        Some("No catalogue is in use yet.")
+    );
+    assert_eq!(
+        in_use_line(true, 1).as_deref(),
+        Some("1 catalogue is in use (see the list of catalogues below).")
+    );
+    assert_eq!(
+        in_use_line(true, 3).as_deref(),
+        Some("3 catalogues are in use (see the list of catalogues below).")
+    );
+    assert_eq!(in_use_line(false, 2), None, "a working row says it itself");
+}

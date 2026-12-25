@@ -323,6 +323,20 @@ pub(super) fn summary(view: &DatSourcesPageView) -> Summary {
     summary
 }
 
+/// The first line of the summary when no family row is working: a catalogue in
+/// the list that is valid, switched on and set to a system is in use, so the
+/// line must not say none is. `None` when a family row says what works.
+pub(super) fn in_use_line(no_family_working: bool, in_use_in_list: usize) -> Option<String> {
+    match (no_family_working, in_use_in_list) {
+        (false, _) => None,
+        (true, 0) => Some("No catalogue is in use yet.".to_string()),
+        (true, 1) => Some("1 catalogue is in use (see the list of catalogues below).".to_string()),
+        (true, n) => Some(format!(
+            "{n} catalogues are in use (see the list of catalogues below)."
+        )),
+    }
+}
+
 fn show_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
     let mut action = None;
     let summary = summary(view);
@@ -336,7 +350,7 @@ fn show_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
     // contradiction: with nothing in use the line is plain words.
     // A catalogue added as a single file is in use too, though no family
     // row counts it: the list below says so, so this line must not deny it.
-    let single_files = view
+    let in_use_in_list = view
         .rows
         .iter()
         .filter(|row| {
@@ -348,17 +362,8 @@ fn show_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
                 )
         })
         .count();
-    if summary.working.is_empty() && single_files > 0 {
-        ui.label(format!(
-            "{} in use (see the list of catalogues below).",
-            if single_files == 1 {
-                "1 catalogue you added is".to_string()
-            } else {
-                format!("{single_files} catalogues you added are")
-            }
-        ));
-    } else if summary.working.is_empty() {
-        ui.label("No catalogue is in use yet.");
+    if let Some(said) = in_use_line(summary.working.is_empty(), in_use_in_list) {
+        ui.label(said);
     } else {
         line(
             ui,
