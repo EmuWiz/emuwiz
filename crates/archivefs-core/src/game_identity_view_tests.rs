@@ -83,6 +83,7 @@ fn dat(
     name: &str,
 ) -> LibraryDatIdentitySummary {
     LibraryDatIdentitySummary {
+        cue_sheet_differs: false,
         person_choice: None,
         verification_state: state,
         source: DatSourceProvenance {
