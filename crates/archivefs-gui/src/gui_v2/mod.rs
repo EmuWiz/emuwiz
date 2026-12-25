@@ -1564,6 +1564,8 @@ impl App {
     /// saving, so none starts until it has finished.
     fn catalogue_being_changed(&self) -> bool {
         self.rename_rule.writing()
+            // One game's rename from Game Details.
+            || self.game_rename.applying()
             // The Organise Library page is moving games or putting them back.
             || self.folder_check.organise.changing()
             || self.canonical_organisation_job.as_ref().is_some_and(|job| {
@@ -2812,6 +2814,10 @@ impl App {
         // change the same files. Said on the page, not dropped quietly.
         if self.folder_check.organise.changing() {
             self.organisation.busy_notice = Some(rename_scope::ORGANISE_RUNNING_NOTICE.into());
+            return;
+        }
+        if self.game_rename.applying() {
+            self.organisation.busy_notice = Some(game_rename::RENAME_STILL_FINISHING.into());
             return;
         }
         self.organisation.busy_notice = None;
@@ -4688,6 +4694,7 @@ impl eframe::App for App {
                 .begin(|| format!("{section:?}"), action);
         }
         self.mods.poll();
+        self.poll_game_rename_apply(ui.ctx());
         copy_button::deliver_pending(ui.ctx());
         // The Museum's cheat-list card: straight to this game's codes in
         // Cheats & Mods (the route the Cheats Centre's "Find codes" card

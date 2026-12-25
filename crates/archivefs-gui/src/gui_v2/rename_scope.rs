@@ -50,7 +50,7 @@ impl App {
     pub(super) fn other_change_reason(&self) -> Option<&'static str> {
         if self.load_job.is_some() {
             Some("a library scan")
-        } else if self.rename_rule.busy() {
+        } else if self.rename_rule.busy() || self.game_rename.applying() {
             Some("a rename")
         } else if self.canonical_organisation_job.is_some() {
             Some("a rename or an Undo in History")

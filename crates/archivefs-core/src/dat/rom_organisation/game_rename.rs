@@ -2536,7 +2536,6 @@ pub fn rename_group_of(transaction: &RenameTransaction) -> Option<RenameGroup> {
         .and_then(|value| serde_json::from_value(value.clone()).ok())
 }
 
-/// [`apply_game_rename_batch`] stamping the step's group on its journal.
 /// The first of `folders` whose drive does not answer, asked through the
 /// caller's storage gate or one gate for all of them, so a silent drive is
 /// asked once only.
@@ -2553,6 +2552,7 @@ fn first_silent_folder<'a>(mut folders: impl Iterator<Item = &'a PathBuf>) -> Op
     })
 }
 
+/// [`apply_game_rename_batch`] stamping the step's group on its journal.
 pub fn apply_game_rename_batch_in_group(
     previews: &[&GameRenamePreview],
     approval: &RenameApproval,

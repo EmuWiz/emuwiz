@@ -3785,11 +3785,14 @@ impl App {
         // rows (and the facts stay on a short window's first screen).
         ui.horizontal(|ui| {
             ui.label(RichText::new("More for this game").color(theme::muted(ui)));
+            // One rename at a time: its result stays with its own game.
+            let finishing = self.game_rename.applying() && !self.game_rename.is_open_for(game.archive.id);
             if ui
-                .button("Rename this game\u{2026}")
+                .add_enabled(!finishing, egui::Button::new("Rename this game\u{2026}"))
                 .on_hover_text(
                     "Rename this game's file. You see exactly what changes first; Undo is in History.",
                 )
+                .on_disabled_hover_text(super::game_rename::RENAME_STILL_FINISHING)
                 .clicked()
             {
                 self.game_rename.open(game);

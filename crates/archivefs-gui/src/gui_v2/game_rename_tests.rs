@@ -507,7 +507,7 @@ fn the_artwork_note_with_es_de_on_a_silent_drive_is_left_out_without_waiting() {
 }
 
 /// The card's own path: the preview and the rename run on workers (the
-/// window never waits on the game's drive) and arrive through poll_work; a
+/// window never waits on the game's drive) and arrive through poll_preview / poll_apply; a
 /// preview made for a name that was changed meanwhile is not shown.
 #[test]
 fn the_card_previews_and_renames_on_workers() {
@@ -522,7 +522,8 @@ fn the_card_previews_and_renames_on_workers() {
                 std::time::Instant::now() < deadline,
                 "the worker never answered"
             );
-            renamed |= card.poll_work();
+            card.poll_preview();
+            renamed |= card.poll_apply().is_some();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         renamed
@@ -549,4 +550,55 @@ fn the_card_previews_and_renames_on_workers() {
     assert!(settle(&mut card), "renamed, so the list is reloaded");
     assert!(game.with_file_name("New Game (USA).nes").exists() && !game.exists());
     assert!(matches!(&card.outcome, Some(Ok(message)) if message.contains("Undo is in History")));
+}
+
+/// Review (2026-12-25): while one game's rename runs on its worker, nothing
+/// else that changes the library's files starts beside it (Organise, Bulk
+/// Rename, a rename or Undo in History, a library load), and its result is
+/// taken whichever page is shown, for the game it was started for.
+#[test]
+fn a_running_single_rename_keeps_other_changes_out_and_its_result_with_its_game() {
+    let context = eframe::egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    assert_eq!(app.other_change_reason(), None);
+    assert!(!app.catalogue_being_changed());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.game_rename.open_for = Some(7);
+    app.game_rename.applying = Some(receiver);
+    app.game_rename.applying_for = Some((Some(7), std::time::Instant::now()));
+    assert!(app.game_rename.applying());
+    assert_eq!(
+        app.other_change_reason(),
+        Some("a rename"),
+        "Organise refuses"
+    );
+    assert!(app.catalogue_being_changed(), "no library load beside it");
+    // Another game opened meanwhile cannot take this rename's result: its
+    // card does not open while the rename runs, and the result is still
+    // tagged with game 7.
+    drop(sender);
+    app.game_rename.open_for = Some(8);
+    assert_eq!(
+        app.game_rename.poll_apply(),
+        None,
+        "stopped without a result"
+    );
+    assert!(!app.game_rename.applying());
+    assert_eq!(app.other_change_reason(), None);
+}
+
+/// Review (2026-12-25): a rename that waits on a silent drive says so after
+/// a few seconds, and that nothing is lost.
+#[test]
+fn a_long_rename_says_it_is_waiting_for_the_drive() {
+    assert_eq!(
+        super::renaming_line(std::time::Duration::from_secs(1)),
+        "Renaming…"
+    );
+    let long = super::renaming_line(std::time::Duration::from_secs(12));
+    assert!(
+        long.contains("still waiting for the game's drive to answer (12 s)"),
+        "{long}"
+    );
+    assert!(long.contains("Nothing is lost"), "{long}");
 }

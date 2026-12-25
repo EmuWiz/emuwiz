@@ -31,6 +31,14 @@ pub(super) struct State {
     previewing: Option<std::sync::mpsc::Receiver<(u64, Result<GameRenamePreview, String>)>>,
     /// The rename running on a worker, for the reviewed preview.
     applying: Option<std::sync::mpsc::Receiver<Applied>>,
+    /// The game that rename is for, and when it started: its result belongs
+    /// to that game, and a long wait is said on the card.
+    applying_for: Option<(Option<i64>, std::time::Instant)>,
+    /// The person closed EmuWiz while that rename ran: the window closes by
+    /// itself once it has finished, or at once with "Close anyway".
+    close_when_done: bool,
+    /// "Close anyway" was pressed: the next close is let through.
+    close_anyway: bool,
     outcome: Option<Result<String, String>>,
     generation: u64,
     /// Test seam: library database and History folder (default: the user's).
@@ -479,9 +487,15 @@ impl State {
         self.previewing.is_some() || self.applying.is_some()
     }
 
-    /// Takes a finished preview or rename. Returns true when the file was
-    /// renamed, so the caller reloads the game list.
-    pub(super) fn poll_work(&mut self) -> bool {
+    /// A rename is changing the library's files right now: nothing else that
+    /// changes them (Organise, Bulk Rename, Undo, a library load) starts
+    /// beside it, and no other game's card opens until it has finished.
+    pub(super) fn applying(&self) -> bool {
+        self.applying.is_some()
+    }
+
+    /// Takes a finished preview.
+    pub(super) fn poll_preview(&mut self) {
         use std::sync::mpsc::TryRecvError;
         if let Some(receiver) = &self.previewing {
             match receiver.try_recv() {
@@ -495,21 +509,29 @@ impl State {
                 Err(TryRecvError::Disconnected) => self.previewing = None,
             }
         }
-        let Some(receiver) = &self.applying else {
-            return false;
-        };
+    }
+
+    /// Takes a finished rename, whichever page is shown. Returns the game it
+    /// was for when the file was renamed, so the caller reloads the list.
+    pub(super) fn poll_apply(&mut self) -> Option<Option<i64>> {
+        use std::sync::mpsc::TryRecvError;
+        let receiver = self.applying.as_ref()?;
+        let game = self.applying_for.map(|(game, _)| game).unwrap_or(None);
         match receiver.try_recv() {
             Ok((preview, result, playlists)) => {
                 self.applying = None;
+                self.applying_for = None;
                 self.finish_rename(&preview, result, playlists)
+                    .then_some(game)
             }
-            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
                 self.applying = None;
+                self.applying_for = None;
                 self.outcome = Some(Err(
                     "The rename stopped unexpectedly. Check History before trying again.".into(),
                 ));
-                false
+                None
             }
         }
     }
@@ -548,6 +570,7 @@ impl State {
             let _ = sender.send(job.run());
         });
         self.applying = Some(receiver);
+        self.applying_for = Some((self.open_for, std::time::Instant::now()));
     }
 
     /// Shows what a finished rename did. Returns true when the file was
@@ -677,8 +700,9 @@ impl App {
             return;
         }
         self.game_rename.poll_suggestion();
-        // A preview or rename that finished on its worker since last frame.
-        let renamed = self.game_rename.poll_work();
+        // A preview that finished on its worker since last frame (a rename's
+        // result is taken every frame, see `poll_game_rename_apply`).
+        self.game_rename.poll_preview();
         if self.game_rename.suggestion.is_some() || self.game_rename.working() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
@@ -742,15 +766,19 @@ impl App {
                 // not be read again, so the old name could stay on screen.
                 let loading = self.load_job.is_some();
                 let organising = self.folder_check.organise.changing();
+                // Bulk Rename, or a rename or Undo in History, changes files too.
+                let other = self.rename_rule.busy() || self.canonical_organisation_job.is_some();
                 if ui
                     .add_enabled(
-                        ready && !loading && !organising && !self.game_rename.working(),
+                        ready && !loading && !organising && !other && !self.game_rename.working(),
                         egui::Button::new("Rename"),
                     )
                     .on_disabled_hover_text(if loading {
                         super::library::APPLY_AFTER_LOADING
                     } else if organising {
                         super::rename_scope::ORGANISE_RUNNING_NOTICE
+                    } else if other {
+                        OTHER_CHANGE_RUNNING
                     } else {
                         "Preview first."
                     })
@@ -769,8 +797,10 @@ impl App {
             });
             if self.game_rename.previewing.is_some() {
                 ui.label("Checking the new name…");
-            } else if self.game_rename.applying.is_some() {
-                ui.label("Renaming…");
+            } else if let Some((_, since)) = self.game_rename.applying_for
+                && self.game_rename.applying.is_some()
+            {
+                ui.label(renaming_line(since.elapsed()));
             }
             if self.load_job.is_some() {
                 ui.label(super::library::APPLY_AFTER_LOADING);
@@ -827,18 +857,6 @@ impl App {
                     ui.colored_label(theme::warning(ui), reason);
                 }
                 None => {}
-            }
-            if renamed {
-                // The library row keeps its id; only real settings run it.
-                if self.game_rename.paths.is_none() {
-                    self.start_rename_recheck(RecheckTarget::Id(game.archive.id));
-                    if let Some(action) = self.game_rename.renamed.take() {
-                        self.start_romm_title(action);
-                    }
-                }
-                self.load(false);
-                // History lists the new rename (and its Undo) without a restart.
-                self.send(0, super::Command::LoadRepairHistory);
             }
         });
         if std::mem::take(&mut self.game_rename.scroll_pending) {
@@ -940,4 +958,89 @@ pub(super) fn artwork_preview_line(
         ));
     }
     Some(line)
+}
+
+/// Said on the card while Bulk Rename, or a rename or Undo in History, runs.
+pub(super) const OTHER_CHANGE_RUNNING: &str =
+    "Another rename or Undo is running. Wait for it to finish, then rename this game.";
+
+/// What "Close anyway" means, before it is pressed.
+pub(super) const CLOSE_ANYWAY_HOVER: &str = "The rename is cut short. Its History record is kept, \
+     and History can undo it. No file is lost.";
+
+/// Said on another game's card while a rename is still finishing.
+pub(super) const RENAME_STILL_FINISHING: &str =
+    "A game is still being renamed. You can rename this one once it has finished.";
+
+/// Said on the card while a rename runs: after a few seconds without an
+/// answer the person learns why, and that nothing is lost by waiting or by
+/// closing EmuWiz.
+pub(super) fn renaming_line(waited: std::time::Duration) -> String {
+    if waited < std::time::Duration::from_secs(5) {
+        return "Renaming…".into();
+    }
+    format!(
+        "Renaming… still waiting for the game's drive to answer ({} s). Nothing is lost: \
+         the rename finishes when the drive answers. If you close EmuWiz first, History \
+         keeps the rename's record and can undo it.",
+        waited.as_secs()
+    )
+}
+
+impl App {
+    /// Every frame, whichever page is shown: takes a finished single rename
+    /// and reloads what it changed, for the game it was started for.
+    pub(super) fn poll_game_rename_apply(&mut self, context: &egui::Context) {
+        if self.game_rename.applying() {
+            context.request_repaint_after(std::time::Duration::from_millis(250));
+            // Closing never cuts a rename short: the window waits for it.
+            if !self.game_rename.close_anyway
+                && context.input(|input| input.viewport().close_requested())
+            {
+                context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.game_rename.close_when_done = true;
+            }
+            if self.game_rename.close_when_done {
+                let waited = self
+                    .game_rename
+                    .applying_for
+                    .map(|(_, since)| since.elapsed())
+                    .unwrap_or_default();
+                egui::Window::new("Finishing the rename")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(context, |ui| {
+                        ui.label(renaming_line(waited));
+                        ui.label("EmuWiz closes by itself once the rename has finished.");
+                        if ui
+                            .button("Close anyway")
+                            .on_hover_text(CLOSE_ANYWAY_HOVER)
+                            .clicked()
+                        {
+                            self.game_rename.close_when_done = false;
+                            self.game_rename.close_anyway = true;
+                            context.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+            }
+        }
+        let Some(game) = self.game_rename.poll_apply() else {
+            return;
+        };
+        if std::mem::take(&mut self.game_rename.close_when_done) {
+            context.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // The library row keeps its id; only real settings run it.
+        if self.game_rename.paths.is_none() {
+            if let Some(id) = game {
+                self.start_rename_recheck(RecheckTarget::Id(id));
+            }
+            if let Some(action) = self.game_rename.renamed.take() {
+                self.start_romm_title(action);
+            }
+        }
+        self.load(false);
+        // History lists the new rename (and its Undo) without a restart.
+        self.send(0, super::Command::LoadRepairHistory);
+    }
 }

@@ -1200,7 +1200,9 @@ impl App {
         let busy = self.rename_rule.busy()
             || self.canonical_organisation_job.is_some()
             // The Organise Library page is moving games or putting them back.
-            || self.folder_check.organise.changing();
+            || self.folder_check.organise.changing()
+            // One game's rename from Game Details.
+            || self.game_rename.applying();
         if self.rename_rule.recount_pending() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs(1));
@@ -1237,6 +1239,8 @@ impl App {
                 // Said on screen, never dropped quietly.
                 self.rename_rule.message =
                     Some(super::rename_scope::ORGANISE_RUNNING_NOTICE.into());
+            } else if self.game_rename.applying() {
+                self.rename_rule.message = Some(super::game_rename::RENAME_STILL_FINISHING.into());
             } else {
                 self.rename_rule.start_apply();
                 self.track_rename_activity();
