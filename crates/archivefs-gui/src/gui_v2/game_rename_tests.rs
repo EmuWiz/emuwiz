@@ -594,3 +594,29 @@ fn a_locked_library_is_explained_in_plain_words() {
     assert!(!unsure.contains("database is locked"));
     assert!(super::plain_failure("some other problem", true).is_none());
 }
+
+/// Editing the name (or the folder box) while a preview is being worked out
+/// drops that answer: Rename never applies a name the person has changed.
+#[test]
+fn a_name_changed_while_the_preview_is_worked_out_drops_its_answer() {
+    let temp = tempfile::tempdir().unwrap();
+    let (database, game, _) = library(temp.path());
+    let mut card = state(temp.path(), database);
+    card.typed = "New Game (USA)".into();
+    let gate = gated(&mut card);
+    card.start_preview(&game);
+    // What the card does when the text or the folder box changes.
+    card.typed = "Another Name".into();
+    card.generation += 1;
+    card.preview = None;
+    gate.release();
+    card.wait_for_worker();
+    assert!(
+        card.preview.is_none(),
+        "the old name's preview is not shown"
+    );
+    assert!(
+        !matches!(card.preview, Some(Ok(_))),
+        "so Rename is not ready"
+    );
+}

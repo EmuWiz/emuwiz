@@ -142,3 +142,58 @@ fn renaming_is_refused_with_a_reason_while_organise_undoes_games() {
         "the reason is shown, not dropped quietly"
     );
 }
+
+/// A one-game rename being applied on its worker holds the close (files and
+/// library are changed together); with none running a close goes through,
+/// and the window closes by itself once the apply has answered.
+#[test]
+fn closing_during_a_game_rename_is_held_and_closes_when_it_is_done() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    frame(&context, &mut app, SIZE);
+    let keep = app.game_rename.pretend_apply_running();
+    let output = frame_asking_to_close(&context, &mut app);
+    assert!(
+        commands(&output)
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
+        "the close is held while a rename is applying"
+    );
+    let shown = frame(&context, &mut app, SIZE);
+    assert!(
+        !text_bounds(&shown, "Keep EmuWiz open").is_empty(),
+        "the person is told why the window waits"
+    );
+    // The apply answers (its worker ends without a result here): the close
+    // asked for earlier now goes through.
+    drop(keep);
+    let output = frame(&context, &mut app, SIZE);
+    let output = if commands(&output)
+        .iter()
+        .any(|command| matches!(command, egui::ViewportCommand::Close))
+    {
+        output
+    } else {
+        frame(&context, &mut app, SIZE)
+    };
+    assert!(
+        commands(&output)
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::Close)),
+        "the window closes once the rename has answered"
+    );
+}
+
+#[test]
+fn closing_with_no_game_rename_running_is_not_held() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    frame(&context, &mut app, SIZE);
+    let output = frame_asking_to_close(&context, &mut app);
+    assert!(
+        !commands(&output)
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
+        "no rename is applying, so nothing holds the close"
+    );
+}

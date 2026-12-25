@@ -324,6 +324,7 @@ impl App {
         // tests alike), so the tests reach the real guard.
         self.hold_exit_during_apt(context);
         self.hold_exit_during_undo(context);
+        self.hold_exit_during_game_rename(context);
         self.recording_integrity.retain_route(&self.router.current);
         self.game_enhancements.retain_route(&self.router.current);
         // Presentation only: a no-op unless the Simple v1 preference changed.

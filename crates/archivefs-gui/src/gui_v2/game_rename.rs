@@ -35,6 +35,9 @@ pub(super) struct State {
     /// thread: opening the library can wait for its write lock, the commit
     /// for minutes, and a drive can be slow or remote).
     working: Option<Working>,
+    /// The person asked to close the window while a rename was applying:
+    /// the window closes as soon as the apply has answered.
+    close_when_done: bool,
     /// Test seam: the worker waits here before it starts, standing in for a
     /// held library lock or a slow drive.
     #[cfg(test)]
@@ -84,7 +87,8 @@ pub(super) struct State {
 /// words (owner's wording); the raw text goes under Technical details.
 /// `nothing_changed` is true only where the code knows nothing was written.
 fn plain_failure(raw: &str, nothing_changed: bool) -> Option<String> {
-    raw.contains("database is locked").then(|| {
+    // Only raw text: a message the core already made plain stays as it is.
+    (raw.contains("database is locked") && !raw.contains("Technical details:")).then(|| {
         let tail = if nothing_changed {
             " Nothing was changed."
         } else {
@@ -110,7 +114,7 @@ enum Working {
 
 /// What an apply worker found: the preview it applied, the result, and the
 /// RetroArch playlist line.
-struct Applied {
+pub(super) struct Applied {
     preview: GameRenamePreview,
     result: Result<ApplyOutcome, String>,
     playlists: Option<String>,
@@ -461,6 +465,7 @@ impl State {
             // A running step is not lost by closing the card: a rename that
             // was started still finishes and reloads the list.
             working: self.working.take(),
+            close_when_done: self.close_when_done,
             #[cfg(test)]
             gate: self.gate.take(),
             ..Self::default()
@@ -558,6 +563,23 @@ impl State {
                 Some("Renaming. The window stays usable; this can take a moment.")
             }
         }
+    }
+
+    /// Whether a rename is being applied right now (closing the window now
+    /// would leave files moved and the library not yet updated).
+    pub(super) fn applying(&self) -> bool {
+        matches!(self.working, Some(Working::Apply { .. }))
+    }
+
+    /// Test seam: pretend an apply is running; keep the sender to keep it so.
+    #[cfg(test)]
+    pub(super) fn pretend_apply_running(&mut self) -> std::sync::mpsc::Sender<Applied> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.working = Some(Working::Apply {
+            archive_id: 0,
+            receiver,
+        });
+        sender
     }
 
     /// Whether a preview or an apply is running (the card shows "working" and
@@ -712,6 +734,37 @@ impl State {
 }
 
 impl App {
+    /// While a one-game rename is being applied, closing the window waits for
+    /// it: the files and the library are changed together, never cut in half.
+    /// A small window says why; the window closes by itself when it is done.
+    /// Logging out or shutting down is never blocked by this.
+    pub(super) fn hold_exit_during_game_rename(&mut self, context: &egui::Context) {
+        if !self.game_rename.applying() {
+            if std::mem::take(&mut self.game_rename.close_when_done) {
+                context.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+        if context.input(|i| i.viewport().close_requested()) {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.game_rename.close_when_done = true;
+        }
+        if self.game_rename.close_when_done {
+            crate::ui::components::centered_window("EmuWiz is renaming a game")
+                .collapsible(false)
+                .resizable(false)
+                .show(context, |ui| {
+                    ui.label(
+                        "A rename is finishing: the file and your library are changed together. EmuWiz closes as soon as it is done.",
+                    );
+                    if ui.button("Keep EmuWiz open").clicked() {
+                        self.game_rename.close_when_done = false;
+                    }
+                });
+            context.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
     /// Collects a finished preview or rename from its worker. After a rename
     /// the game list reloads exactly as before: the re-check, the optional
     /// RomM title, the list and History.
@@ -844,6 +897,9 @@ impl App {
                     .desired_width(f32::INFINITY),
             );
             if edit.changed() {
+                // A preview still being worked out was for the old name: its
+                // answer is dropped (the generation moves on).
+                self.game_rename.generation += 1;
                 self.game_rename.preview = None;
                 self.game_rename.suggested_from = None;
             }
@@ -865,6 +921,7 @@ impl App {
                 )
                 .changed()
             {
+                self.game_rename.generation += 1;
                 self.game_rename.preview = None;
             }
             let working = self.game_rename.is_working();
