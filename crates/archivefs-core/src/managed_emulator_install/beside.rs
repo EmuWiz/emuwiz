@@ -955,11 +955,63 @@ pub fn undo_choice_change(journal: &BesideJournal, data_root: &Path) -> BesideCh
     }
 }
 
+/// "Open this version once to set it up": starts the copy installed beside
+/// WITHOUT a game and without arguments, so its first start creates its own
+/// settings. It goes through the one common start, so a copy with its OWN
+/// settings and saves gets its own folder (`HOME` and the XDG folders), and an
+/// unsafe or missing folder means no start. Only a finished copy EmuWiz made
+/// beside, never any other program. The caller owns the returned process
+/// (EmuWiz neither waits for it nor stops it).
+pub fn open_beside_once(
+    data_root: &Path,
+    emulator_id: &str,
+    install_id: &str,
+) -> Result<crate::launch::process_spawn::WatchedProcess, String> {
+    validate_component(install_id).map_err(|e| e.to_string())?;
+    let installs =
+        install_base(&managed_install_root(data_root, emulator_id).map_err(|e| e.to_string())?);
+    check_tree(data_root, &installs).map_err(|e| e.to_string())?;
+    let journal = load(&journal_path(&installs, install_id)).map_err(|e| e.to_string())?;
+    if journal.emulator_id != emulator_id
+        || journal.install_id != install_id
+        || journal.state != BesideState::Registered
+    {
+        return Err("This is not a finished copy EmuWiz installed beside yours.".into());
+    }
+    let program = beside_program(data_root, &journal);
+    let regular = fs::symlink_metadata(&program).is_ok_and(|m| m.is_file());
+    if !regular {
+        return Err("The copy's program is missing, so it was not started.".into());
+    }
+    crate::launch::process_spawn::spawn_watched_process(
+        &crate::launch::process_spawn::PreparedProcessCommand {
+            executable: program,
+            arguments: Vec::new(),
+            working_directory: None,
+        },
+    )
+    .map_err(|e| format!("The copy could not be started: {e}"))
+}
+
 /// Run at start only (never while an install is running in this process: it
 /// would roll back that install's own journal): every unfinished beside install is finished or rolled back.
 pub fn recover_beside(data_root: &Path) -> Vec<(String, BesideRecovery)> {
-    let mut report = Vec::new();
+    recover_beside_by_emulator(data_root)
+        .into_iter()
+        .map(|(_, name, what)| (name, what))
+        .collect()
+}
+
+/// [`recover_beside`], each result with the emulator whose folder it was found
+/// in (the folder's name), so a page can show it beside that emulator.
+pub fn recover_beside_by_emulator(data_root: &Path) -> Vec<(String, String, BesideRecovery)> {
+    let mut report: Vec<(String, String, BesideRecovery)> = Vec::new();
     for installs in installs_dirs(data_root) {
+        let emulator = installs
+            .parent()
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         if check_tree(data_root, &installs).is_err() {
             continue;
         }
@@ -973,6 +1025,7 @@ pub fn recover_beside(data_root: &Path) -> Vec<(String, BesideRecovery)> {
                 Ok(j) if validate_component(&j.install_id).is_ok() => j,
                 Ok(_) | Err(_) => {
                     report.push((
+                        emulator.clone(),
                         name,
                         BesideRecovery::NeedsAttention("the record cannot be read".into()),
                     ));
@@ -982,7 +1035,7 @@ pub fn recover_beside(data_root: &Path) -> Vec<(String, BesideRecovery)> {
             let id = journal.install_id.clone();
             let outcome = recover_one(&installs, &mut journal);
             if let Some(outcome) = outcome {
-                report.push((id, outcome));
+                report.push((emulator.clone(), id, outcome));
             }
         }
     }

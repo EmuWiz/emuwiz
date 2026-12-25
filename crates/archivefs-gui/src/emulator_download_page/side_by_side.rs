@@ -3,7 +3,7 @@ use super::*;
 use archivefs_core::emulator_update::{QuiescenceEvidence, probe_executable_quiescence};
 use archivefs_core::managed_emulator_install::beside::{
     BesideChoiceChange, BesideProfile, BesideRecovery, beside_program, install_beside_with,
-    recover_beside, registered_beside, undo_beside, undo_choice_change, undo_preview,
+    recover_beside_by_emulator, registered_beside, undo_beside, undo_choice_change, undo_preview,
 };
 use archivefs_core::managed_emulator_install::review::{
     AppImageInstallReview, COMPATIBILITY, review_appimage_install,
@@ -55,25 +55,32 @@ impl EmulatorDownloadPageState {
         let Ok(root) = managed_root() else {
             return;
         };
-        let mut said = Vec::new();
-        for (name, what) in recover_beside(&root) {
-            match what {
-                BesideRecovery::Finished => said.push(
-                    "An installation beside your emulator that was interrupted has been finished.".to_string(),
+        for (emulator_id, name, what) in recover_beside_by_emulator(&root) {
+            let (outcome, sentence) = match what {
+                BesideRecovery::Finished => (
+                    BesideRecoveryKind::InstallFinished,
+                    "An installation beside your emulator that was interrupted has been finished."
+                        .to_string(),
                 ),
-                BesideRecovery::RolledBack => said.push(
-                    "An installation beside your emulator that was interrupted has been removed. Nothing of yours was changed.".to_string(),
+                BesideRecovery::RolledBack => (
+                    BesideRecoveryKind::InstallRemoved,
+                    "An installation beside your emulator that was interrupted has been removed. Nothing of yours was changed."
+                        .to_string(),
                 ),
-                BesideRecovery::UndoFinished => said.push(
+                BesideRecovery::UndoFinished => (
+                    BesideRecoveryKind::UndoFinished,
                     "An undo that was interrupted has been finished.".to_string(),
                 ),
-                BesideRecovery::NeedsAttention(why) => said.push(format!(
-                    "EmuWiz left {name} as it is: {why}."
-                )),
-            }
-        }
-        if !said.is_empty() {
-            self.beside_message = Some(said.join(" "));
+                BesideRecovery::NeedsAttention(why) => (
+                    BesideRecoveryKind::LeftAsItWas,
+                    format!("EmuWiz left {name} as it is: {why}."),
+                ),
+            };
+            self.beside_recovery_notes.push(BesideRecoveryNote {
+                emulator_id,
+                outcome,
+                sentence,
+            });
         }
         self.refresh_beside_copies();
     }
@@ -257,6 +264,10 @@ impl EmulatorDownloadPageState {
 
     /// What another page needs to draw the "another version" feature: nothing
     /// is drawn here. Cheap; call it every frame.
+    pub(crate) fn dismiss_beside_recovered(&mut self) {
+        self.beside_recovery_notes.clear();
+    }
+
     pub(crate) fn beside_view(&self) -> BesideView {
         let progress = self.progress.lock().ok().and_then(|p| p.clone());
         BesideView {
@@ -264,6 +275,7 @@ impl EmulatorDownloadPageState {
             message: self.beside_message.clone(),
             received: progress.as_ref().map_or(0, |p| p.bytes_received),
             total: progress.as_ref().and_then(|p| p.total_bytes),
+            recovered: self.beside_recovery_notes.clone(),
             copies: self
                 .beside_copies
                 .iter()
