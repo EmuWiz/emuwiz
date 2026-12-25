@@ -1009,9 +1009,10 @@ pub fn set_old_only(emulator_id: &str, choice: Option<Choice>) {
 /// One change to the layers, saved old file first, then the separate file.
 fn change(emulator_id: &str, edit: impl FnOnce(&mut Layers, &str)) {
     let id = key(emulator_id);
-    if change_in_memory(&id, edit) {
-        return;
-    }
+    let edit = match change_in_memory(&id, edit) {
+        Ok(()) => return,
+        Err(edit) => edit,
+    };
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1145,9 +1146,11 @@ fn in_memory_choices_old() -> Option<BTreeMap<String, Choice>> {
     Some(TEST_CHOICES.with(|choices| choices.borrow().clone().unwrap_or_default()))
 }
 
-/// This thread's test choices, as two layers, edited and read back.
+/// This thread's test choices, as two layers, edited and read back. Hands the
+/// edit back when this build keeps its choices in the real files.
 #[cfg(any(test, feature = "test-support"))]
-fn change_in_memory(id: &str, edit: impl FnOnce(&mut Layers, &str)) -> bool {
+#[allow(clippy::unnecessary_wraps)]
+fn change_in_memory<F: FnOnce(&mut Layers, &str)>(id: &str, edit: F) -> Result<(), F> {
     let mut layers = Layers {
         old: in_memory_choices_old().unwrap_or_default(),
         separate: TEST_SEPARATE.with(|choices| choices.borrow().clone()),
@@ -1156,12 +1159,12 @@ fn change_in_memory(id: &str, edit: impl FnOnce(&mut Layers, &str)) -> bool {
     choices_changed();
     TEST_CHOICES.with(|choices| *choices.borrow_mut() = Some(layers.old));
     TEST_SEPARATE.with(|choices| *choices.borrow_mut() = layers.separate);
-    true
+    Ok(())
 }
 
 #[cfg(not(any(test, feature = "test-support")))]
-fn change_in_memory(_id: &str, _edit: impl FnOnce(&mut Layers, &str)) -> bool {
-    false
+fn change_in_memory<F: FnOnce(&mut Layers, &str)>(_id: &str, edit: F) -> Result<(), F> {
+    Err(edit)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1170,6 +1173,7 @@ fn forget_in_memory(id: &str) -> bool {
         layers.old.remove(id);
         layers.separate.remove(id);
     })
+    .is_ok()
 }
 
 #[cfg(not(any(test, feature = "test-support")))]
