@@ -8245,11 +8245,13 @@ fn history_says_no_history_only_when_no_section_has_an_entry() {
     use super::history_view::NO_OPERATIONS_BUT_OTHERS;
     let context = egui::Context::default();
     let mut app = fixture(&context);
-    // Tall enough for the whole page: the card stands below the import and
-    // conversion sections, and only what is inside the window is painted.
+    // The page says nothing about "no history" until its background reads
+    // have answered, so one frame is too early wherever those reads start:
+    // draw until the page has settled and gather the whole page, as the
+    // other History tests do.
     let history = |app: &mut App| {
         app.router.current = Route::Section(Section::History);
-        let strings = text(&frame(&context, app, [1280.0, 2600.0]));
+        let strings = scrolled_text(&context, app, [1280.0, 900.0]);
         assert!(
             has(&strings, "It is history, not the current state"),
             "{strings:?}"
