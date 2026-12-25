@@ -2165,11 +2165,7 @@ impl NativeWorkflows {
             return self.play_without_cheats(context, game_id);
         }
         if action == ReadinessAction::PlayFromZip {
-            if self.playstation_zip(game_id) {
-                self.press_play_from_zip(context, game_id);
-            } else {
-                self.play_from_zip(game_id);
-            }
+            self.press_play_from_zip(context, game_id);
             return None;
         }
         if action == ReadinessAction::InstallRatarmount {
@@ -2289,10 +2285,10 @@ impl NativeWorkflows {
             self.play_check_failed = None;
             self.choice_cancelled = None;
             self.source_refused = false;
+            // "Play once" is not ended here: only a start that has started
+            // ends the one-time choice, in the application's frame; a refused
+            // or blocked Play leaves it standing.
             let outcome = self.try_play(game_id);
-            if outcome != PlayOutcome::Waiting {
-                self.end_play_once();
-            }
             match outcome {
                 PlayOutcome::Started => {
                     self.pending_play = None;
@@ -2318,9 +2314,6 @@ impl NativeWorkflows {
                     return None;
                 }
                 PlayOutcome::Waiting | PlayOutcome::Blocked => {}
-            }
-            if self.pending_play.is_none() {
-                self.end_play_once();
             }
         }
         if action == ReadinessAction::SetUpArcadeVerification {
@@ -2378,24 +2371,26 @@ impl NativeWorkflows {
         }
     }
 
-    /// Whether the selected game's ZIP is a PlayStation or PlayStation 2 one:
-    /// these go through the ordinary Play questions.
-    fn playstation_zip(&self, game_id: i64) -> bool {
-        self.selected_game == Some(game_id)
-            && self
-                .selected
-                .as_deref()
-                .and_then(|zip| self.filed_system(zip))
-                .is_some_and(|system| {
-                    system.eq_ignore_ascii_case("PSX") || system.eq_ignore_ascii_case("PS2")
-                })
+    /// Whether the selected game is filed under `system` (case-insensitive).
+    fn filed_as(&self, system: &str) -> bool {
+        self.selected
+            .as_deref()
+            .and_then(|zip| self.filed_system(zip))
+            .is_some_and(|filed| filed.eq_ignore_ascii_case(system))
     }
 
-    /// Play pressed on a PlayStation game kept in a ZIP: the same storage check,
-    /// BIOS check and "already running" answer as an ordinary Play, then the
-    /// unpacked disc takes the place of the file.
+    /// Play pressed on a disc game kept in a ZIP (PlayStation, PlayStation 2,
+    /// Xbox, Xbox 360): the same storage check, BIOS check and "already running"
+    /// answer as an ordinary Play, then the unpacked disc takes the place of the
+    /// file. A one-time Xbox choice is never used up here: only a start that
+    /// succeeded ends it (the application's frame does that).
     fn press_play_from_zip(&mut self, context: &egui::Context, game_id: i64) {
-        self.end_play_once();
+        if self.selected_game != Some(game_id) {
+            return;
+        }
+        if self.filed_as("PSX") || self.filed_as("PS2") {
+            self.end_play_once();
+        }
         self.zip_play = Some(game_id);
         self.play_shown_firmware = self
             .launch_input_memo
@@ -2437,10 +2432,15 @@ impl NativeWorkflows {
             return PlayOutcome::Blocked;
         };
         let ps2 = system.eq_ignore_ascii_case("PS2");
+        let playstation = ps2 || system.eq_ignore_ascii_case("PSX");
         let (emulator, adapter) = if ps2 {
             ("PCSX2", "pcsx2")
-        } else {
+        } else if playstation {
             ("DuckStation", "duckstation")
+        } else if system.eq_ignore_ascii_case("Xbox360") {
+            ("Xenia", "xenia")
+        } else {
+            ("xemu", "xemu")
         };
         let Some(mut roots) = crate::emulator_setup::readiness_input::disc_zip_roots(
             &self.app.emulator_readiness,
@@ -2466,35 +2466,21 @@ impl NativeWorkflows {
                 }
             }
         }
-        let roots = roots.with_known_serial(launch_readiness_page::known_zip_serial(input, ps2));
+        let roots = if playstation {
+            roots.with_known_serial(launch_readiness_page::known_zip_serial(input, ps2))
+        } else {
+            roots
+        };
+        let claim = zip_once_claim(
+            self.app.emulator_readiness.launch_choices.once.as_ref(),
+            &system,
+        );
         self.app.launch_standalone.start_disc_zip(
             launch_readiness_page::disc_zip::DiscZipRequest::new(zip, roots),
+            claim,
         );
         self.app.launch_system_trial = None;
         PlayOutcome::Started
-    }
-
-    /// Mounts or unpacks the disc in the selected game's ZIP and starts it.
-    fn play_from_zip(&mut self, game_id: i64) {
-        if self.selected_game != Some(game_id) || self.launch_active() {
-            return;
-        }
-        let Some(zip) = self.selected.clone() else {
-            return;
-        };
-        let Some(roots) = self.filed_system(&zip).and_then(|system| {
-            crate::emulator_setup::readiness_input::disc_zip_roots(
-                &self.app.emulator_readiness,
-                system,
-            )
-        }) else {
-            return;
-        };
-        self.app.launch_standalone.start_disc_zip(
-            launch_readiness_page::disc_zip::DiscZipRequest::new(zip, roots),
-        );
-        // A one-time xemu was in the roots of this one start: gone with it.
-        self.end_play_once();
     }
 
     /// Stage B: Play once without the cheats turned on in Game Details
@@ -2736,9 +2722,6 @@ impl NativeWorkflows {
             return None;
         }
         let outcome = self.try_play(game_id);
-        if outcome != PlayOutcome::Waiting {
-            self.end_play_once();
-        }
         match outcome {
             PlayOutcome::Started | PlayOutcome::Blocked => self.pending_play = None,
             PlayOutcome::Waiting => {
@@ -8287,6 +8270,22 @@ fn lifecycle_setup_installations(
                 ui.label("Not installed");
             }
             let installations = &projection.installations;
+            // Dolphin AppImages that fit one settings folder, none chosen:
+            // EmuWiz used to start the first by name. Said once, here, where
+            // one click chooses it (nothing is saved before that click).
+            let started_so_far: Vec<std::path::PathBuf> = match (
+                projection.emulator_id.as_str(),
+                &app.emulator_readiness.dolphin_local_profiles,
+            ) {
+                ("Dolphin", crate::DolphinLocalProfilesState::Ready(ready))
+                    if !choices.contains_key("dolphin") =>
+                {
+                    archivefs_core::patch_manager::dolphin_appimages_started_so_far(
+                        &ready.discovery.profiles,
+                    )
+                }
+                _ => Vec::new(),
+            };
             crate::ui::page_kit::card_grid(
                 ui,
                 ("installations", &projection.emulator_id),
@@ -8341,6 +8340,14 @@ fn lifecycle_setup_installations(
                     }
                     if projection.emulator_id == "xemu" {
                         ui.label(xemu_drive_note(&installation.exact_binding));
+                    }
+                    if lifecycle_executable_path(&installation.exact_binding)
+                        .is_some_and(|path| started_so_far.iter().any(|known| known == path))
+                    {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(235, 178, 76),
+                            STARTED_SO_FAR,
+                        );
                     }
                     if let Some(launchable) = lifecycle_use_button(installation)
                         && ui
@@ -8525,6 +8532,10 @@ fn update_status_label(status: archivefs_core::emulator_update::UpdateStatus) ->
         Offline => "Offline",
     }
 }
+
+/// Beside the Dolphin AppImage EmuWiz has started so far, when several fit
+/// one settings folder and none is chosen yet.
+const STARTED_SO_FAR: &str = "EmuWiz has started this one so far. More than one Dolphin fits this settings folder, so choose which one to use: Use this installation.";
 
 /// Each xemu setup has its own virtual hard drive, and Xbox saves are inside
 /// it, so the card says which drive this installation uses.
@@ -8851,6 +8862,22 @@ const PLAY_WAIT_REPAINT: std::time::Duration = std::time::Duration::from_millis(
 fn still_checking(kind: launch_readiness_page::GamerBlockerKind) -> bool {
     use launch_readiness_page::GamerBlockerKind::{CheckingGame, EmulatorNotChecked};
     matches!(kind, CheckingGame | EmulatorNotChecked)
+}
+
+/// The claim an Xbox ZIP start makes with a one-time xemu choice: only a choice
+/// for the Xbox's own xemu, which the start uses up when it has started.
+fn zip_once_claim(
+    once: Option<&archivefs_core::launch::launch_choice::LaunchOnceChoice>,
+    system: &str,
+) -> Option<launch_readiness_page::launch_choice::UseClaim> {
+    let once = once?;
+    (system.eq_ignore_ascii_case("Xbox")
+        && once.platform_id.eq_ignore_ascii_case("Xbox")
+        && once.option_id.starts_with("standalone/xemu/"))
+    .then(|| launch_readiness_page::launch_choice::UseClaim {
+        game_key: once.game_key.clone(),
+        option_id: once.option_id.clone(),
+    })
 }
 
 /// A pending Play is live for its own game while its Launch page is drawn

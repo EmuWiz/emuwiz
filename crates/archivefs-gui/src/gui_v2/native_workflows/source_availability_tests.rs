@@ -789,3 +789,71 @@ fn what_the_card_showed_at_the_press_is_kept_for_every_attempt_and_ends_with_the
     assert_eq!(outcome, PlayOutcome::Blocked);
     assert_eq!(workflows.play_shown_firmware, None);
 }
+
+/// "Play from ZIP" on an Xbox game goes through the same storage check as any
+/// Play: a ZIP its storage lists but does not deliver starts nothing, and the
+/// card it was pressed on says so.
+#[test]
+fn play_from_zip_on_an_aged_out_xbox_zip_asks_the_storage_first_and_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = stalling(dir.path());
+    let mut workflows = selected(&path, Duration::from_millis(600));
+    workflows.app.catalogued_platform_hint = Some((path.clone(), "Xbox".to_string()));
+    let context = egui::Context::default();
+    let route = workflows.readiness_action_route(&context, ReadinessAction::PlayFromZip, 7);
+    assert_eq!(route, None);
+    // Waiting on the storage, not unpacking: nothing is active.
+    assert!(workflows.play_waits_for_source());
+    assert!(!workflows.app.launch_standalone.is_active());
+    let until = Instant::now() + Duration::from_secs(8);
+    while workflows.play_pending() == Some(7) && Instant::now() < until {
+        workflows.continue_card_play(&context, 7);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(workflows.play_pending(), None);
+    assert!(!workflows.app.launch_standalone.is_active());
+    assert!(!workflows.launch_was_requested(7));
+}
+
+/// A one-time xemu choice stands when its ZIP start is refused (here: the storage
+/// does not deliver the ZIP), and the claim a ZIP start makes is only that of an
+/// Xbox xemu choice.
+#[test]
+fn a_refused_xbox_zip_start_leaves_the_one_time_choice_and_only_xemu_makes_a_claim() {
+    use archivefs_core::launch::launch_choice::LaunchOnceChoice;
+    let once = LaunchOnceChoice {
+        platform_id: "Xbox".into(),
+        game_key: "made-up-game".into(),
+        option_id: "standalone/xemu/made-up-program".into(),
+    };
+    let claim = zip_once_claim(Some(&once), "Xbox").expect("an xemu choice claims");
+    assert_eq!(claim.game_key, "made-up-game");
+    assert_eq!(claim.option_id, "standalone/xemu/made-up-program");
+    assert!(zip_once_claim(Some(&once), "Xbox360").is_none());
+    assert!(zip_once_claim(None, "Xbox").is_none());
+    let other = LaunchOnceChoice {
+        option_id: "retroarch/made-up".into(),
+        ..once.clone()
+    };
+    assert!(zip_once_claim(Some(&other), "Xbox").is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = stalling(dir.path());
+    let mut workflows = selected(&path, Duration::from_millis(300));
+    workflows.app.catalogued_platform_hint = Some((path.clone(), "Xbox".to_string()));
+    workflows.app.emulator_readiness.launch_choices.once = Some(once.clone());
+    let context = egui::Context::default();
+    workflows.readiness_action_route(&context, ReadinessAction::PlayFromZip, 7);
+    let until = Instant::now() + Duration::from_secs(8);
+    while workflows.play_pending() == Some(7) && Instant::now() < until {
+        workflows.continue_card_play(&context, 7);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(workflows.play_pending(), None);
+    assert!(!workflows.app.launch_standalone.is_active());
+    assert_eq!(
+        workflows.app.emulator_readiness.launch_choices.once,
+        Some(once),
+        "a refused start leaves the one-time choice"
+    );
+}

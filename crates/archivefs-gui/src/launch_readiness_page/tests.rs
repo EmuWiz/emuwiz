@@ -5032,6 +5032,91 @@ pub(crate) fn verified_and_choosing_inputs(
     )
 }
 
+/// A PlayStation 2 game played from its ZIP carries the very BIOS answer a
+/// normal Play of the same game does, and a BIOS nobody checked starts nothing.
+#[test]
+fn a_zip_start_asks_the_same_bios_question_as_a_normal_play() {
+    let (verified, chooses, _kept) = verified_and_choosing_inputs("zip-same-bios");
+    for input in [&verified, &chooses] {
+        assert_eq!(
+            zip_pcsx2_firmware(input).ok(),
+            pcsx2_firmware_shown(input),
+            "the ZIP start and the normal Play must read the same card"
+        );
+    }
+    assert_eq!(
+        zip_pcsx2_firmware(&verified),
+        Ok(Pcsx2ExpectedFirmware::Verified)
+    );
+    assert_eq!(
+        zip_pcsx2_firmware(&chooses),
+        Ok(Pcsx2ExpectedFirmware::EmulatorChooses)
+    );
+    // A BIOS that is missing: refused in words, and Emulator Setup is named.
+    let ready = build_ready_pcsx2_fixture("zip-no-bios");
+    let mut missing = pcsx2_candidate(&ready.profile_id, &ready.content_path);
+    missing.firmware = FirmwareReadiness::Missing;
+    let input = pcsx2_plan_input(pcsx2_plan_with(vec![missing]), ready.context.clone());
+    let refused = zip_pcsx2_firmware(&input).unwrap_err();
+    assert!(refused.contains("Emulator Setup"), "{refused}");
+    assert!(refused.contains("Nothing was unpacked"), "{refused}");
+}
+
+/// The plan the real planner builds for a PS2 game kept in a ZIP carries its
+/// PCSX2 candidate with the BIOS state, so a ZIP start can read it; the ordinary
+/// Play is not offered from the same plan.
+#[test]
+fn the_plan_for_a_ps2_zip_carries_the_pcsx2_candidate_with_its_bios_state() {
+    use archivefs_core::launch::{
+        CanonicalIdentityStatus, ResolvedIdentity, StandaloneProfileInput, build_launch_plan,
+    };
+    let ready = build_ready_pcsx2_fixture("zip-plan");
+    let content = LaunchContentRef {
+        kind: None,
+        container: Some(LaunchContainerKind::Archive),
+        resolved_path: Some(PathBuf::from("/made-up/Made Up.zip")),
+        requires_mount: true,
+        provenance: "a ZIP".into(),
+    };
+    let identity = CanonicalIdentityStatus::Resolved(ResolvedIdentity {
+        platform_id: PCSX2_SUPPORTED_PLATFORM_ID.to_string(),
+        game_key: PS2_SERIAL.to_string(),
+    });
+    let environment = RetroArchEnvironmentReport {
+        format_version: 1,
+        profiles: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    for (bios, expected) in [
+        (FirmwareReadiness::Verified, Pcsx2ExpectedFirmware::Verified),
+        (
+            FirmwareReadiness::EmulatorChooses,
+            Pcsx2ExpectedFirmware::EmulatorChooses,
+        ),
+    ] {
+        let plan = build_launch_plan(
+            &identity,
+            &content,
+            &[StandaloneProfileInput {
+                adapter_id: "pcsx2",
+                profile_id: ready.profile_id.clone(),
+                profile_path: None,
+                eligible: true,
+                firmware: bios,
+            }],
+            &environment,
+            &[],
+        );
+        let input = pcsx2_plan_input(plan, ready.context.clone());
+        assert_eq!(zip_pcsx2_firmware(&input), Ok(expected));
+        assert_eq!(
+            pcsx2_firmware_shown(&input),
+            None,
+            "an ordinary Play is not offered for a ZIP"
+        );
+    }
+}
+
 /// The claim of a Play comes only from the plan the start is built from:
 /// the same game and a candidate of the chosen program. A plan for another
 /// game, another program, or no plan at all takes no claim, so such a start
@@ -5555,4 +5640,117 @@ fn the_choice_is_used_up_only_by_a_started_play_on_every_route() {
             }
         }
     }
+}
+
+/// A card names the emulator the way a person knows it, and two copies of
+/// one emulator say which is which (never an internal id as the name).
+#[test]
+fn a_card_names_the_emulator_and_tells_two_copies_apart() {
+    let standalone =
+        |adapter: &'static str, id: &str, path: Option<&str>| LaunchTarget::Standalone {
+            adapter_id: adapter,
+            profile_id: id.into(),
+            profile_path: path.map(PathBuf::from),
+        };
+    let name = |target: &LaunchTarget| target_labels(target).0;
+    assert_eq!(
+        name(&standalone("duckstation", "duckstation-native", None)),
+        "DuckStation"
+    );
+    assert_eq!(
+        name(&standalone(
+            "pcsx2",
+            "pcsx2-flatpak-1",
+            Some("/home/user/.var/app/x")
+        )),
+        "PCSX2 (Flatpak, settings in /home/user/.var/app/x)"
+    );
+    assert_eq!(
+        name(&standalone("vice", "vice:native:/opt/vice/x64sc", None)),
+        "VICE (program at /opt/vice/x64sc)"
+    );
+    // Two AppImages are two different names.
+    assert_ne!(
+        name(&standalone(
+            "dolphin",
+            "dolphin-appimage:/a/Dolphin.AppImage",
+            None
+        )),
+        name(&standalone(
+            "dolphin",
+            "dolphin-appimage:/b/Dolphin.AppImage",
+            None
+        ))
+    );
+    // An unknown adapter is shown as it is, never hidden.
+    assert_eq!(name(&standalone("brandnew", "x", None)), "brandnew");
+}
+
+/// A PCSX2 start with cheats runs through its own state: it reports its phase
+/// (preparing, then refused) and its claim goes with it; a refused one never
+/// uses the one-time choice up, and the plain start's old stage does not count.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pcsx2_cheat_start_takes_the_offered_claim_and_a_refusal_drops_it() {
+    use launch_choice::{ClaimedStart, StartPhase};
+    let ready = build_ready_pcsx2_fixture("cheat-claim");
+    let request = Pcsx2LaunchRequest {
+        selected_content_path: PathBuf::from("/nonexistent/cheat.iso"),
+        expected_platform_id: PCSX2_SUPPORTED_PLATFORM_ID.to_string(),
+        expected_game_key: PS2_SERIAL.to_string(),
+        expected_ps2_serial: PS2_SERIAL.to_string(),
+        profile_id: ready.profile_id.clone(),
+        expected_executable: ready.executable.clone(),
+        expected_user_directory_mode: Pcsx2UserDirectoryMode::DefaultNative,
+        expected_firmware: archivefs_core::launch::Pcsx2ExpectedFirmware::EmulatorChooses,
+        expected_installation: archivefs_core::launch::installation::LaunchInstallation::Native,
+    };
+    let mut state = Pcsx2LaunchState::default();
+    assert_eq!(state.start_phase(), StartPhase::Idle);
+    // The offer is taken at the start of the cheat start, as a plain start does.
+    state.offer_claim(Some(claim_a()));
+    state.adopt_offer();
+    state.offer_claim(None);
+    let (_keep, receiver) = mpsc::channel();
+    state.cheats.set_for_test(request.clone(), Some(receiver));
+    assert_eq!(state.start_phase(), StartPhase::Starting);
+    assert!(state.take_success().is_none(), "still preparing");
+    assert_eq!(state.claim, Some(claim_a()), "kept while preparing");
+    // Refused: no success, and the claim goes; the choice stays.
+    state.cheats.set_for_test(request, None);
+    assert_eq!(state.start_phase(), StartPhase::Failed);
+    assert!(state.take_success().is_none());
+    assert!(state.claim.is_none());
+}
+
+/// The Playing Library's MAME start takes the claim its page offered (and a
+/// start with nothing on offer clears an older one); a refusal drops it and
+/// the choice stands.
+#[test]
+fn a_mame_library_start_takes_the_offered_claim_and_a_refusal_drops_it() {
+    use launch_choice::{ClaimedStart, StartPhase};
+    let mut state = StandaloneLaunchState::default();
+    state.offer_claim(Some(claim_a()));
+    state.start_mame_revalidated(PathBuf::from("/nonexistent/mame-claim.zip"), || {
+        Err("refused".into())
+    });
+    assert_eq!(state.claim, Some(claim_a()), "adopted at the start");
+    let mut frames = 0;
+    while state.start_phase() == StartPhase::Starting && frames < 600 {
+        state.poll();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        frames += 1;
+    }
+    assert_eq!(state.start_phase(), StartPhase::Failed);
+    assert!(state.take_success().is_none());
+    assert!(state.claim.is_none(), "a refused start drops its claim");
+    // Nothing on offer: the next start inherits nothing.
+    let mut second = StandaloneLaunchState {
+        claim: Some(claim_a()),
+        ..Default::default()
+    };
+    second.start_mame_revalidated(PathBuf::from("/nonexistent/mame-claim2.zip"), || {
+        Err("refused".into())
+    });
+    assert!(second.claim.is_none());
 }

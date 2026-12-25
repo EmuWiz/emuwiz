@@ -6,6 +6,7 @@ use super::{
     catalogue::{self, CatalogueBinding},
     cheats::{self, CheatChoice},
 };
+use crate::launch_readiness_page::launch_choice::ClaimedStart;
 use crate::{
     emulator_setup_overrides::EmulatorPathOverrides, launch_readiness_page::StandaloneLaunchState,
 };
@@ -539,6 +540,11 @@ impl Panel {
     }
     pub(super) fn poll(&mut self) {
         self.launch.poll();
+        // A start that has started ends the one-time choice it was made with,
+        // in the one place every start does (the application's frame).
+        if let Some(claim) = ClaimedStart::take_success(&mut self.launch) {
+            crate::launch_readiness_page::launch_choice::report_success(claim);
+        }
         if let Some(receiver) = &self.job {
             match receiver.try_recv() {
                 Ok(result) => {
@@ -725,6 +731,15 @@ impl Panel {
                     let machine = self.selected.clone();
                     let content = review.unwrap().selected_content;
                     let selection = self.cheat.as_ref().map(CheatChoice::selection);
+                    // This start's own claim: the machine with this MAME. It
+                    // only ends a one-time choice that names the same game and
+                    // program.
+                    self.launch.offer_claim(executable.as_ref().map(|path| {
+                        crate::launch_readiness_page::launch_choice::UseClaim {
+                            game_key: machine.clone(),
+                            option_id: format!("standalone/mame/mame:{}", path.display()),
+                        }
+                    }));
                     match selection {
                         Some(Err(error)) => self.cheat_message = Some(error),
                         Some(Ok(cheat)) => self.launch.start_mame_revalidated_with_cheats(
