@@ -634,8 +634,12 @@ fn an_override_value_is_never_added_to_a_short_file() {
         override_file(&c, core, name, &format!("{line} = \"61.000000\"\n"));
         played(&c, &[(line, "61.000000"), ("fps_show", "true")]);
         let r = write_back(&c.w);
+        // Said short and first: a long debug text is cut in a CI report, and
+        // the reason is what is needed. Names and reasons only, never values.
         let Writeback::Saved { keys, .. } = &r else {
-            panic!("{name}: {r:?}");
+            let kind = format!("{r:?}");
+            let kind = kind.split(['{', '(']).next().unwrap_or("");
+            panic!("{name}: not Saved but {kind}: {}", r.words());
         };
         assert_eq!(keys, &["fps_show"], "{name}");
         let now = fs::read_to_string(&c.w.real).unwrap();
