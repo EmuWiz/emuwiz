@@ -535,10 +535,10 @@ pub use pcsx2_execution::{
     preflight_and_launch_pcsx2, preflight_pcsx2_launch, spawn_pcsx2,
 };
 pub use planning::{
-    CandidatePreference, CanonicalIdentityStatus, LaunchCandidate, LaunchContainerKind,
-    LaunchContentKind, LaunchContentRef, LaunchPlan, LaunchPlanSummary, LaunchTarget,
-    RETROARCH_RECHECK_HINT, RememberedPreference, ResolvedIdentity, StandaloneProfileInput,
-    VerifiedWHDLoadContent, build_launch_plan,
+    CUSTOM_STANDALONE_ADAPTER, CandidatePreference, CanonicalIdentityStatus, LaunchCandidate,
+    LaunchContainerKind, LaunchContentKind, LaunchContentRef, LaunchPlan, LaunchPlanSummary,
+    LaunchTarget, RETROARCH_RECHECK_HINT, RememberedPreference, ResolvedIdentity,
+    StandaloneProfileInput, VerifiedWHDLoadContent, build_launch_plan,
 };
 pub use platform_map::{
     LAUNCH_COMPATIBILITY, LaunchCompatibility, MappingConfidence, extension_narrows_candidate,
