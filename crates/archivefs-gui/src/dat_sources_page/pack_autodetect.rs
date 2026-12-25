@@ -447,12 +447,12 @@ impl Reconciled {
             });
         }
         if self.systems_set > 0 {
-            let which = match self.systems_set {
-                1 => "1 catalogue that names".to_string(),
-                n => format!("{n} catalogues that name"),
+            let (which, beside) = match self.systems_set {
+                1 => ("1 catalogue that names".to_string(), "that catalogue"),
+                n => (format!("{n} catalogues that name"), "a catalogue"),
             };
             parts.push(format!(
-                "EmuWiz set the system for {which} it clearly. To take it back, press Clear beside its system in the list of catalogues, then Save."
+                "EmuWiz set the system for {which} it clearly. To choose another system, press Change\u{2026} beside {beside} in the list below."
             ));
         }
         (!parts.is_empty()).then(|| parts.join(" "))
