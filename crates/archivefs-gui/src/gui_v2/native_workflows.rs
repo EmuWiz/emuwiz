@@ -2260,10 +2260,10 @@ impl NativeWorkflows {
             self.play_check_failed = None;
             self.choice_cancelled = None;
             self.source_refused = false;
+            // "Play once" is not ended here: only a start that has started
+            // ends the one-time choice, in the application's frame; a refused
+            // or blocked Play leaves it standing.
             let outcome = self.try_play(game_id);
-            if outcome != PlayOutcome::Waiting {
-                self.end_play_once();
-            }
             match outcome {
                 PlayOutcome::Started => {
                     self.pending_play = None;
@@ -2289,9 +2289,6 @@ impl NativeWorkflows {
                     return None;
                 }
                 PlayOutcome::Waiting | PlayOutcome::Blocked => {}
-            }
-            if self.pending_play.is_none() {
-                self.end_play_once();
             }
         }
         if action == ReadinessAction::SetUpArcadeVerification {
@@ -2606,9 +2603,6 @@ impl NativeWorkflows {
             return None;
         }
         let outcome = self.try_play(game_id);
-        if outcome != PlayOutcome::Waiting {
-            self.end_play_once();
-        }
         match outcome {
             PlayOutcome::Started | PlayOutcome::Blocked => self.pending_play = None,
             PlayOutcome::Waiting => {
