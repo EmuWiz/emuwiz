@@ -12915,6 +12915,19 @@ fn scan_and_persist_folders_transaction(
         // The walk of this folder has ended: its final count, told once.
         files_looked_at += discovery.timings.candidates;
         control.report(reading(files_looked_at));
+        // From here until the saving of this folder begins, what the walk
+        // found is recorded with no report of its own, and for a very large
+        // folder that takes minutes. The person watching is told that the
+        // reading is over, so the card does not go on saying "Reading". A
+        // walk that was stopped has not read the folder: it is not said then.
+        if !discovery.stopped {
+            control.report(crate::job_progress::JobProgress::recording_folder(
+                index + 1,
+                folders.len(),
+                &folder_name,
+                discovery.timings.candidates,
+            ));
+        }
         #[cfg(test)]
         nested_scan::test_hook::run();
         // Every nested mount is its own ownership boundary, settled against
