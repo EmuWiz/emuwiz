@@ -1762,11 +1762,23 @@ fn a_list_without_comparable_checksums_is_not_in_use() {
 mod refiling {
     use super::*;
 
+    /// What an older build left: the header is the one the system was applied
+    /// from, but its mapping then gave another system (Game Boy).
+    fn filed_by_an_older_reading() -> Setup {
+        let setup = Setup::new(&[("gb", "gb.dat", "Nintendo - Game Boy Color")]);
+        setup.edit(|registry| {
+            let entry = registry.get_mut("gb").unwrap();
+            entry.platform = Some("Game Boy".into());
+            entry.platform_recognised_from = Some("Nintendo - Game Boy Color".into());
+        });
+        setup
+    }
+
     #[test]
     fn a_system_set_from_an_older_reading_is_filed_again_when_the_header_names_another() {
         // Filed under Game Boy by EmuWiz; the header now says Game Boy Color
         // for certain (an older version filed Apple IIGS lists under Apple II).
-        let setup = applied_then_replaced("Nintendo - Game Boy Color");
+        let setup = filed_by_an_older_reading();
         let registry = setup.registry();
         assert_eq!(group_of(&registry, "gb"), RecognitionGroup::Conflict);
         let preview = safe_matches(&registry);
@@ -1804,7 +1816,7 @@ mod refiling {
 
     #[test]
     fn a_persons_undo_of_a_refile_is_not_applied_again_at_the_next_start() {
-        let setup = applied_then_replaced("Nintendo - Game Boy Color");
+        let setup = filed_by_an_older_reading();
         let registry = setup.registry();
         let preview = safe_matches(&registry);
         apply_safe_matches(&setup.config, &setup.revision(), &registry, &preview).unwrap();

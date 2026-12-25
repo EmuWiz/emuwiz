@@ -478,8 +478,18 @@ pub fn apply_automatic_match_for(
 
 /// The system was applied by EmuWiz from a recognised header, not chosen by a
 /// person and not left by an unknown older build.
+///
+/// Only when the header is the very one the system was applied from: a header
+/// that changed since is a disagreement, left for the person.
 fn refilable(entry: &DatSourceEntry) -> bool {
-    entry.platform.is_some() && assigned_by_recognition(entry)
+    let header = entry
+        .health
+        .current_header()
+        .and_then(|header| header.name.as_deref());
+    entry.platform.is_some()
+        && assigned_by_recognition(entry)
+        && header.is_some()
+        && header == entry.platform_recognised_from.as_deref()
 }
 
 fn safe_match(entry: &DatSourceEntry, state: &RecognitionState) -> Option<SafeMatch> {
