@@ -102,7 +102,7 @@ impl UpdateBackend for LiveBackend {
         update_artifact(installation, update)
     }
     fn downloader(&self) -> Box<dyn UpdateDownloader + Send> {
-        Box::new(HttpsUpdateDownloader)
+        Box::new(HttpsUpdateDownloader::default())
     }
     fn apply_quiescence(&self, tracked: bool, executable: &Path) -> QuiescenceEvidence {
         QuiescenceEvidence::from_tracked_flag(tracked)
@@ -119,6 +119,7 @@ type Phase = Arc<Mutex<&'static str>>;
 struct PhaseDownloader {
     inner: Box<dyn UpdateDownloader + Send>,
     phase: Phase,
+    watch: archivefs_core::emulator_update::DownloadWatch,
 }
 
 impl UpdateDownloader for PhaseDownloader {
@@ -131,6 +132,7 @@ impl UpdateDownloader for PhaseDownloader {
             &self.phase,
             "Downloading the update from its published source…",
         );
+        self.inner.watch(self.watch.clone());
         let result = self.inner.download(url, destination);
         set_phase(
             &self.phase,
@@ -209,6 +211,10 @@ pub(super) struct BlueUpdateState {
     review_notes: Option<(String, String, Option<String>)>,
     /// The second step of an update / Undo: the plain question is showing.
     confirm_update: bool,
+    /// The last result sentence the player pressed OK on.
+    result_seen: Option<String>,
+    /// Progress of, and the stop switch for, the running download.
+    watch: archivefs_core::emulator_update::DownloadWatch,
     confirm_undo: bool,
     /// Automatic-maintenance preferences, read once and rewritten on change.
     prefs: Option<MaintenancePrefs>,
@@ -522,6 +528,8 @@ impl EmulatorInventoryPageState {
         }
         let backend = self.backend();
         let tracked = self.blue.tracked.clone();
+        let watch = archivefs_core::emulator_update::DownloadWatch::default();
+        self.blue.watch = watch.clone();
         // The record lives beside the REAL file (a link's own folder is not
         // where Recover looks for it).
         let root = review.plan.target_path.parent().map_or_else(
@@ -544,6 +552,7 @@ impl EmulatorInventoryPageState {
                 let mut downloader = PhaseDownloader {
                     inner: backend.downloader(),
                     phase,
+                    watch,
                 };
                 JobDone::Applied(Box::new(execute_staged_update(
                     &review.plan,
@@ -661,6 +670,7 @@ impl EmulatorInventoryPageState {
         self.blue_maintenance(ui, busy, &mut intent);
         self.blue_availability(ui, busy, &mut intent);
         self.blue_review(ui, busy, &mut intent);
+        self.blue_result_window(ui);
         self.blue_undo(ui, busy, &mut intent);
         self.blue_recovery(ui, busy, &mut intent);
 
@@ -889,6 +899,41 @@ impl EmulatorInventoryPageState {
         }
     }
 
+    /// What an update or Undo ended with, where the player is looking: the
+    /// page's own lines sit far up a long page.
+    fn blue_result_window(&mut self, ui: &mut egui::Ui) {
+        if self.review.is_some() || self.blue_busy() {
+            return;
+        }
+        let (words, good) = match (&self.error, &self.feedback) {
+            (Some(e), _) => (e.clone(), false),
+            (None, Some(f)) => (f.clone(), true),
+            _ => return,
+        };
+        if self.blue.result_seen.as_deref() == Some(words.as_str()) {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let mut dismissed = false;
+        crate::ui::components::centered_window(if good {
+            "Done"
+        } else {
+            "The update did not finish"
+        })
+        .id(egui::Id::new("blue_update_result_window"))
+        .resizable(false)
+        .fixed_size(egui::vec2(480.0, 0.0))
+        .show(&ctx, |ui| {
+            ui.label(&words);
+            if ui.button("OK").clicked() {
+                dismissed = true;
+            }
+        });
+        if dismissed || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.blue.result_seen = Some(words);
+        }
+    }
+
     fn blue_review_body(&mut self, ui: &mut egui::Ui) {
         let Some(review) = self.review.clone() else {
             return;
@@ -1000,6 +1045,54 @@ impl EmulatorInventoryPageState {
             return;
         };
         let plan = &review.plan;
+        if busy {
+            let phase = self
+                .blue
+                .job
+                .as_ref()
+                .and_then(|job| job.phase.lock().ok().map(|p| *p))
+                .unwrap_or("Working…");
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(phase);
+            });
+            let got = self
+                .blue
+                .watch
+                .received
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let all = self
+                .blue
+                .watch
+                .total
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if got > 0 {
+                let mib = |n: u64| format!("{:.1} MB", n as f64 / 1_048_576.0);
+                if all > 0 {
+                    ui.add(
+                        egui::ProgressBar::new((got as f32 / all as f32).clamp(0.0, 1.0))
+                            .text(format!("{} of {}", mib(got), mib(all))),
+                    );
+                } else {
+                    ui.label(format!("{} downloaded", mib(got)));
+                }
+            }
+            if ui
+                .button("Cancel")
+                .on_hover_text(
+                    "Stops the download. The old version stays installed and keeps working.",
+                )
+                .clicked()
+            {
+                self.blue
+                    .watch
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(150));
+            return;
+        }
         if plan.eligibility == UpdateExecutionEligibility::Ready {
             ui.label("What will happen: the file is downloaded and checked against its published checksum; the emulator is checked again to be stopped; the current program is moved aside and kept; the new program takes its place. If anything looks wrong, nothing is replaced.");
             if ui
