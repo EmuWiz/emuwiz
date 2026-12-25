@@ -3851,6 +3851,7 @@ impl App {
                 let route = check.route(game);
                 if super::game_verification_guidance::opens_catalogues_for(&route, game) {
                     self.review.dat_context = Some((id, game.platform.clone()));
+                self.review.dat_back = None;
                 }
                 self.go_verification(route);
             }
@@ -4460,9 +4461,15 @@ impl App {
                     "Catalogues for {}",
                     archivefs_core::platform::display_name_for(&platform)
                 ));
-                if ui.button("Back to the game").clicked() {
+                let (label, back) = self
+                    .review
+                    .dat_back
+                    .clone()
+                    .unwrap_or(("Back to the game", Route::ReviewIdentity(game)));
+                if ui.button(label).clicked() {
                     self.review.dat_context = None;
-                    self.go(Route::ReviewIdentity(game));
+                    self.review.dat_back = None;
+                    self.go(back);
                 }
             });
             self.dat_page_part(ui, DatPagePart::System);

@@ -435,6 +435,21 @@ pub(super) fn systems_without_catalogue(state: &RuleState) -> Vec<String> {
     systems
 }
 
+/// The first such system as the library stores it, to open the catalogue page
+/// on exactly that system.
+pub(super) fn first_system_without_catalogue(state: &RuleState) -> Option<String> {
+    let summary = state.check_games.summary.as_ref()?;
+    let mut systems: Vec<&str> = summary
+        .per_game
+        .iter()
+        .filter(|(_, outcome)| matches!(outcome, GameOutcome::NeedsCatalogue(_)))
+        .map(|(path, _)| state.platform_of(path))
+        .filter(|platform| !platform.is_empty())
+        .collect();
+    systems.sort_unstable();
+    systems.first().map(|system| (*system).to_owned())
+}
+
 /// One sentence for a dead end (no catalogue for these games' system) and the
 /// way out: the page where catalogues are added. The rename choices stay
 /// here, so the way back is the sidebar's Rename Games.
@@ -456,7 +471,11 @@ pub(super) fn show_no_catalogue(ui: &mut egui::Ui, state: &RuleState) -> bool {
         return false;
     }
     ui.label(no_catalogue_sentence(&systems));
-    page_kit::primary_button(ui, "Open DAT Catalogues").clicked()
+    let label = match systems.as_slice() {
+        [one] => format!("Open DAT Catalogues for {one}"),
+        _ => "Open DAT Catalogues".to_owned(),
+    };
+    page_kit::primary_button(ui, &label).clicked()
 }
 
 fn state_has_needs_catalogue(state: &RuleState) -> bool {
@@ -626,5 +645,15 @@ mod no_catalogue_tests {
         let state = RuleState::default();
         assert!(systems_without_catalogue(&state).is_empty());
         assert!(!state_has_needs_catalogue(&state));
+    }
+}
+
+#[cfg(test)]
+mod first_system_tests {
+    use super::*;
+
+    #[test]
+    fn no_system_is_named_before_a_check_found_a_missing_catalogue() {
+        assert_eq!(first_system_without_catalogue(&RuleState::default()), None);
     }
 }
