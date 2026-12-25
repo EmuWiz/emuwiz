@@ -32,6 +32,9 @@ const KEPT_MARK: &str = "\u{1f}kept:";
 /// A game its step renamed before the step stopped part-way (the step's
 /// account follows the marker, said once).
 const PART_RENAMED: &str = "\u{1f}part-renamed:";
+/// How the start notice about an interrupted rename ends: it is cleared by
+/// this once nothing is left to undo.
+const INTERRUPTED_NOTICE_TAIL: &str = "Open Rename Games to undo it, or look at it in History.";
 /// A part that stopped as a whole: its one account is told once, never once
 /// per game.
 const PART_STOPPED: &str = "\u{1f}part-stopped:";
@@ -1455,6 +1458,17 @@ impl super::App {
         &mut self,
         found: Vec<super::organise::InterruptedRename>,
     ) {
+        // Once nothing is left to undo, the message that sent the person
+        // here goes too (window demonstration 2026-12-25: it stayed after
+        // the card's Undo had put every name back).
+        if found.is_empty()
+            && self
+                .notice
+                .as_ref()
+                .is_some_and(|notice| notice.message.ends_with(INTERRUPTED_NOTICE_TAIL))
+        {
+            self.notice = None;
+        }
         if let Some(first) = found.first()
             && !self.interrupted_rename_told
             && !self.rename_rule.busy()
@@ -1462,10 +1476,7 @@ impl super::App {
         {
             self.interrupted_rename_told = true;
             self.notice = Some(super::Notice {
-                message: format!(
-                    "{} Open Rename Games to undo it, or look at it in History.",
-                    first.line
-                ),
+                message: format!("{} {INTERRUPTED_NOTICE_TAIL}", first.line),
                 done: false,
                 technical: format!("Transaction {}", first.transaction_id),
             });

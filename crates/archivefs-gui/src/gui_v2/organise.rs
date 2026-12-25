@@ -2384,6 +2384,26 @@ mod tests {
     /// Owner point 4 (2026-12-25): an interrupted bulk rename left in two
     /// steps is ONE card; its words say how many games have new names, how
     /// many were not reached, and what Undo does.
+    /// Window demonstration 2026-12-25: the start notice that sends the
+    /// person to the card goes once History shows nothing left to undo.
+    #[test]
+    fn the_interrupted_rename_notice_goes_when_nothing_is_left() {
+        let journal = tempfile::tempdir().unwrap();
+        write(
+            journal.path(),
+            &interrupted_rename_in("1766000000080-notice", false),
+        );
+        let found = interrupted_renames_in(journal.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        let context = eframe::egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.notice = None;
+        app.interrupted_renames_read(found);
+        assert!(app.notice.is_some(), "told once at start");
+        app.interrupted_renames_read(Vec::new());
+        assert!(app.notice.is_none(), "gone once nothing is left");
+    }
+
     /// Window demonstration 2026-12-25: a game the record shows in flight is
     /// counted on its own, never as renamed or not reached.
     #[test]
