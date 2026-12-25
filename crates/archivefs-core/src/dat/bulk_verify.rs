@@ -271,10 +271,10 @@ pub fn verify_games(
                 reason: "no catalogue result was produced for it".into(),
             }
         };
-        if let GameVerdict::Verified { .. } = &verdict {
-            if cue_sheet_differs_for(database_path, *id, rows) {
-                result.cue_sheet_differs.insert(*id);
-            }
+        if matches!(verdict, GameVerdict::Verified { .. })
+            && cue_sheet_differs_for(database_path, *id, rows)
+        {
+            result.cue_sheet_differs.insert(*id);
         }
         result.games.insert(*id, verdict);
     }
