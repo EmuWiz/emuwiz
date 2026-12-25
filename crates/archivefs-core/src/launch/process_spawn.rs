@@ -922,6 +922,44 @@ pub(crate) fn spawn_watched_process_observed(
     )
 }
 
+/// The caller's environment with a separate copy's own-folder values LAST, so
+/// they win (the child's `envs` keeps the last value of a name): a caller that
+/// passes `HOME` or an XDG folder itself cannot undo the separation.
+fn with_own_folder(
+    caller: &[(std::ffi::OsString, std::ffi::OsString)],
+    own_folder: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    caller.iter().cloned().chain(own_folder).collect()
+}
+
+#[cfg(test)]
+mod own_folder_tests {
+    use super::with_own_folder;
+    use std::ffi::OsString;
+
+    #[test]
+    fn a_caller_that_passes_home_cannot_undo_the_separation() {
+        let pair = |k: &str, v: &str| (OsString::from(k), OsString::from(v));
+        let merged = with_own_folder(
+            &[pair("HOME", "/ordinary"), pair("OTHER", "x")],
+            vec![pair("HOME", "/own")],
+        );
+        let last = |k: &str| {
+            merged
+                .iter()
+                .rev()
+                .find(|(key, _)| key == k)
+                .unwrap()
+                .1
+                .clone()
+        };
+        assert_eq!(last("HOME"), OsString::from("/own"));
+        assert_eq!(last("OTHER"), OsString::from("x"));
+        // Nothing to add: the caller's environment is unchanged.
+        assert_eq!(with_own_folder(&merged, Vec::new()), merged);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_watched_process_inner(
     command: &PreparedProcessCommand,
@@ -958,10 +996,7 @@ fn spawn_watched_process_inner(
     } else {
         Vec::new()
     };
-    let environment: Vec<(std::ffi::OsString, std::ffi::OsString)> = own_folder
-        .into_iter()
-        .chain(environment.iter().cloned())
-        .collect();
+    let environment = with_own_folder(environment, own_folder);
     let environment = environment.as_slice();
     // The read end of the shared output pipe of a diagnostic capture. Set
     // (and reset) by each spawn attempt below, so a retried spawn can never

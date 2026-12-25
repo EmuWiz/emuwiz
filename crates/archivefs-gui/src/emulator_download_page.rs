@@ -179,6 +179,27 @@ pub(crate) struct BesideView {
     pub(crate) received: u64,
     pub(crate) total: Option<u64>,
     pub(crate) copies: Vec<BesideCopy>,
+    /// What the start-up recovery did, one note per copy, until the person
+    /// closes it ([`EmulatorDownloadPageState::dismiss_beside_recovered`]).
+    pub(crate) recovered: Vec<BesideRecoveryNote>,
+}
+
+/// One thing the recovery at start did for a copy installed beside.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BesideRecoveryNote {
+    /// The emulator whose folder it was found in.
+    pub(crate) emulator_id: String,
+    pub(crate) outcome: BesideRecoveryKind,
+    /// Plain words, ready to show.
+    pub(crate) sentence: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BesideRecoveryKind {
+    InstallFinished,
+    InstallRemoved,
+    UndoFinished,
+    LeftAsItWas,
 }
 
 /// The emulator whose plan should be scrolled into view once it appears.
@@ -198,6 +219,8 @@ pub(crate) struct EmulatorDownloadPageState {
     beside_copies: Vec<archivefs_core::managed_emulator_install::beside::BesideJournal>,
     /// Unfinished installs were looked at once, at the app's start.
     beside_recovered: bool,
+    /// Notes from the recovery at start, kept until the person closes them.
+    beside_recovery_notes: Vec<BesideRecoveryNote>,
     beside_finished: Option<BesideFinished>,
     side_by_side_reviews: BTreeMap<
         &'static str,
