@@ -948,6 +948,21 @@ fn spawn_watched_process_inner(
             ),
         ));
     }
+    // R4, the one common start: a copy installed beside with its OWN settings
+    // and saves starts in its own folder (HOME and the XDG folders), whoever
+    // starts it (Play, "open the emulator once", any setup); if that folder
+    // is missing or unsafe, nothing starts. Any other program is unchanged.
+    let own_folder = if pinned_executable.is_none() {
+        crate::managed_emulator_install::beside::separate_start_environment(&command.executable)
+            .map_err(std::io::Error::other)?
+    } else {
+        Vec::new()
+    };
+    let environment: Vec<(std::ffi::OsString, std::ffi::OsString)> = own_folder
+        .into_iter()
+        .chain(environment.iter().cloned())
+        .collect();
+    let environment = environment.as_slice();
     // The read end of the shared output pipe of a diagnostic capture. Set
     // (and reset) by each spawn attempt below, so a retried spawn can never
     // read an earlier attempt's pipe.
