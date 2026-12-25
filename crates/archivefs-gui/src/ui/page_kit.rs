@@ -319,6 +319,24 @@ pub(crate) fn card_frame<R>(
         })
 }
 
+/// A card that is much taller than its neighbours (one opened to show its
+/// details) is not a reason to stretch the neighbours.
+const OPENED_CARD_RATIO: f32 = 1.5;
+
+/// The height the cards of one row share, from what each measured last frame
+/// (0 when not measured yet). Cards of similar height are made equal; a card
+/// more than [`OPENED_CARD_RATIO`] times the shortest is left to grow alone,
+/// so one opened card never makes the whole row tall.
+pub(crate) fn common_row_height(measured: &[f32]) -> f32 {
+    let known = || measured.iter().copied().filter(|height| *height > 0.0);
+    let Some(shortest) = known().reduce(f32::min) else {
+        return 0.0;
+    };
+    known()
+        .filter(|height| *height <= shortest * OPENED_CARD_RATIO)
+        .fold(0.0_f32, f32::max)
+}
+
 /// How many columns of at least `min_width` fit in `width`.
 pub(crate) fn columns_for(width: f32, min_width: f32) -> usize {
     (((width + GAP) / (min_width + GAP)).floor() as usize).max(1)
@@ -357,13 +375,14 @@ pub(crate) fn card_grid_within(
         // Every card in a row is as tall as the tallest, from each card's own
         // content measured on the previous frame (so a shorter card shrinks
         // the row back).
-        let row_height = (0..columns)
+        let measured: Vec<f32> = (0..columns)
             .map(|column| {
                 ui.ctx()
                     .data(|d| d.get_temp::<f32>(id.with(("card-height", index + column))))
                     .unwrap_or(0.0)
             })
-            .fold(0.0_f32, f32::max);
+            .collect();
+        let row_height = common_row_height(&measured);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
             for column in 0..columns {
@@ -580,6 +599,19 @@ pub(crate) fn status_chip(ui: &mut egui::Ui, text: &str, tone: Chip) -> egui::Re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_opened_card_does_not_make_the_whole_row_tall() {
+        // Three closed cards of about 140 px and one opened to 520 px.
+        assert_eq!(common_row_height(&[140.0, 520.0, 150.0, 140.0]), 150.0);
+        // Similar cards still share the tallest height, so a row looks even.
+        assert_eq!(common_row_height(&[140.0, 170.0, 150.0]), 170.0);
+        // Nothing measured yet: no minimum.
+        assert_eq!(common_row_height(&[0.0, 0.0]), 0.0);
+        assert_eq!(common_row_height(&[]), 0.0);
+        // Unmeasured neighbours are ignored.
+        assert_eq!(common_row_height(&[0.0, 200.0]), 200.0);
+    }
+
     use super::*;
 
     #[test]
