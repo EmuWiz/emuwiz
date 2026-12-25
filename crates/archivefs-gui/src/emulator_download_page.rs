@@ -29,6 +29,7 @@ use archivefs_core::managed_appimage_bootstrap::{
     ManagedAppImageBootstrapError, ManagedAppImageBootstrapReceipt, initialize_managed_appimage,
     managed_appimage_is_initialized,
 };
+use archivefs_core::managed_emulator_install::beside::BesideProfile;
 use eframe::egui;
 
 use crate::ui::{components as widgets, theme};
@@ -136,7 +137,48 @@ enum TaskResult {
     Installed(Result<EmulatorDownloadReceipt, DownloadError>),
     Initialized(Result<ManagedAppImageBootstrapReceipt, ManagedAppImageBootstrapError>),
     /// A copy beside finished or undone: what to tell the player, or why not.
-    Beside(Result<String, String>),
+    Beside(BesideFinished),
+}
+
+/// What an install beside or an Undo came to: what History records and the
+/// page says. Plain words, never a path or a value of the player's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BesideFinished {
+    pub(crate) undo: bool,
+    pub(crate) emulator_id: String,
+    /// The version installed beside (an install that worked).
+    pub(crate) version: Option<String>,
+    pub(crate) ok: bool,
+    pub(crate) sentence: String,
+    /// The settings-and-saves folder of a separate copy that Undo kept, or
+    /// that a new separate copy plays with (History names it).
+    pub(crate) profile_folder: Option<PathBuf>,
+    /// For an Undo: how the saved choice changed (History records it). Always
+    /// `Unchanged` for an install.
+    pub(crate) choice_change: archivefs_core::managed_emulator_install::beside::BesideChoiceChange,
+}
+
+/// One finished copy beside the player's own, for a page to list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BesideCopy {
+    pub(crate) emulator_id: String,
+    pub(crate) install_id: String,
+    pub(crate) version: String,
+    pub(crate) profile: BesideProfile,
+    /// Said before the Undo press: what Play uses afterwards.
+    pub(crate) undo_note: String,
+    /// The program of that copy (what "use this version" chooses).
+    pub(crate) program: PathBuf,
+}
+
+/// Everything a page needs to draw the feature; nothing here draws.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BesideView {
+    pub(crate) busy: bool,
+    pub(crate) message: Option<String>,
+    pub(crate) received: u64,
+    pub(crate) total: Option<u64>,
+    pub(crate) copies: Vec<BesideCopy>,
 }
 
 /// The emulator whose plan should be scrolled into view once it appears.
@@ -156,6 +198,7 @@ pub(crate) struct EmulatorDownloadPageState {
     beside_copies: Vec<archivefs_core::managed_emulator_install::beside::BesideJournal>,
     /// Unfinished installs were looked at once, at the app's start.
     beside_recovered: bool,
+    beside_finished: Option<BesideFinished>,
     side_by_side_reviews: BTreeMap<
         &'static str,
         Result<archivefs_core::managed_emulator_install::review::AppImageInstallReview, String>,
@@ -302,9 +345,15 @@ impl EmulatorDownloadPageState {
                 context.request_repaint_after(Duration::from_millis(120));
                 return;
             }
-            Err(TryRecvError::Disconnected) if self.beside_busy => TaskResult::Beside(Err(
-                "The worker stopped before it finished. If a copy was being installed, EmuWiz finishes or removes it the next time it starts.".into(),
-            )),
+            Err(TryRecvError::Disconnected) if self.beside_busy => TaskResult::Beside(BesideFinished {
+                undo: false,
+                emulator_id: id.clone(),
+                version: None,
+                ok: false,
+                profile_folder: None,
+                choice_change: archivefs_core::managed_emulator_install::beside::BesideChoiceChange::Unchanged,
+                sentence: "The worker stopped before it finished. If a copy was being installed, EmuWiz finishes or removes it the next time it starts.".into(),
+            }),
             Err(TryRecvError::Disconnected) if self.side_by_side_busy => {
                 TaskResult::SideBySide(Box::new(Err(
                     "The side-by-side review worker stopped; retry review. Nothing was installed."
@@ -336,11 +385,10 @@ impl EmulatorDownloadPageState {
                 self.side_by_side_busy = false;
                 self.side_by_side_reviews.insert(key, *result);
             }
-            TaskResult::Beside(result) => {
+            TaskResult::Beside(done) => {
                 self.beside_busy = false;
-                self.beside_message = Some(match result {
-                    Ok(said) | Err(said) => said,
-                });
+                self.beside_message = Some(done.sentence.clone());
+                self.beside_finished = Some(done);
                 self.refresh_beside_copies();
             }
             TaskResult::Resolved(Ok(plan)) => {
@@ -416,7 +464,9 @@ impl EmulatorDownloadPageState {
                     cancellation.cancel();
                 }
             }
-            EmulatorDownloadPageAction::InstallBeside(id) => self.start_install_beside(id, context),
+            EmulatorDownloadPageAction::InstallBeside(id) => {
+                self.start_install_beside(id, BesideProfile::Shared, context)
+            }
             EmulatorDownloadPageAction::UndoBeside(id, install) => {
                 self.start_undo_beside(id, install, context)
             }

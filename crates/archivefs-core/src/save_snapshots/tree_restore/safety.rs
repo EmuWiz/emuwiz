@@ -598,6 +598,14 @@ fn apply_reviewed(
     options: &TreeRestoreOptions,
     hook: Hook<'_>,
 ) -> Result<TreeRestoreJournal, TreeRestoreError> {
+    // R4: nothing is put back into the ordinary folder while the version
+    // installed beside, with its own saves, is the one Play uses.
+    if crate::managed_emulator_install::beside::separate_copy_chosen_for(
+        snapshot.manifest.emulator.as_deref(),
+        &snapshot.manifest.original_save_path,
+    ) {
+        return Err(refused(TreeRestoreRefusal::SeparateVersionChosen));
+    }
     if !preview.plan.ready() {
         return Err(TreeRestoreError::Refused(preview.plan.refusals.clone()));
     }
@@ -843,6 +851,14 @@ pub fn undo_directory_restore_marking(
     mark: bool,
 ) -> Result<TreeRestoreJournal, TreeRestoreError> {
     let j = journal_gate(path, provider)?;
+    // R4: undoing an earlier restore into the ordinary folder is a write too.
+    // (Recovery of a restore already begun is not gated: it must finish.)
+    if crate::managed_emulator_install::beside::separate_copy_chosen_for(
+        j.safety.as_ref().map(|r| r.binding.emulator.as_str()),
+        &j.destination_root,
+    ) {
+        return Err(refused(TreeRestoreRefusal::SeparateVersionChosen));
+    }
     let gate = |phase| {
         if phase == Phase::BeforeUndo {
             check_quiescence(provider.observe(&j.safety.as_ref().unwrap().binding))

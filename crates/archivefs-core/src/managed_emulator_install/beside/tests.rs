@@ -96,6 +96,24 @@ fn stop_after(state: Option<BesideState>) {
     STOP_AFTER.with(|c| c.set(state));
 }
 
+/// The installer without the offer check (what these tests are about).
+fn install_beside(
+    data_root: &Path,
+    plan: &EmulatorDownloadPlan,
+    transport: &dyn EmulatorDownloadTransport,
+    options: &EmulatorDownloadOptions,
+    version: Option<String>,
+) -> Result<ManagedInstallManifest, ManagedInstallError> {
+    install_beside_unchecked(
+        data_root,
+        plan,
+        transport,
+        options,
+        version,
+        BesideProfile::Shared,
+    )
+}
+
 fn install(root: &Path, bytes: &[u8]) -> Result<ManagedInstallManifest, ManagedInstallError> {
     install_beside(
         root,
@@ -428,4 +446,328 @@ fn a_refused_undo_leaves_the_copy_an_ordinary_finished_one() {
     );
     fs::remove_file(manifest.install_root.join("mine.txt")).unwrap();
     undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
+}
+
+#[test]
+fn a_separate_copy_gets_its_own_folder_outside_the_copy_and_undo_keeps_it() {
+    let (_d, root) = data_root();
+    let bytes = program();
+    let manifest = install_beside_unchecked(
+        &root,
+        &plan(&bytes),
+        &Feed(bytes.clone()),
+        &EmulatorDownloadOptions::default(),
+        None,
+        BesideProfile::Separate,
+    )
+    .unwrap();
+    let id = manifest.install_id.0.clone();
+    let own = profile_dir(&root, "mgba", &id);
+    assert!(own.join(".config").is_dir() && own.join(".local/share").is_dir());
+    assert!(!own.starts_with(&manifest.install_root));
+    let journal = registered_beside(&root).pop().unwrap();
+    assert_eq!(journal.profile, BesideProfile::Separate);
+    // Something the copy saved there stays when the copy is undone.
+    fs::write(own.join(".local/share/save.dat"), b"progress").unwrap();
+    undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
+    assert!(!manifest.install_root.exists());
+    assert_eq!(
+        fs::read(own.join(".local/share/save.dat")).unwrap(),
+        b"progress"
+    );
+}
+
+#[test]
+fn a_shared_copy_makes_no_folder_of_its_own_and_an_old_record_reads_as_shared() {
+    let (_d, root) = data_root();
+    let manifest = install(&root, &program()).unwrap();
+    assert!(!profile_dir(&root, "mgba", &manifest.install_id.0).exists());
+    assert_eq!(registered_beside(&root)[0].profile, BesideProfile::Shared);
+    // A record written before the kind existed has no such field.
+    let path = journal_path(&installs(&root), &manifest.install_id.0);
+    let text = fs::read_to_string(&path).unwrap();
+    let old: String = text
+        .lines()
+        .filter(|l| !l.contains("\"profile\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, old).unwrap();
+    assert_eq!(load(&path).unwrap().profile, BesideProfile::Shared);
+}
+
+#[test]
+fn the_offer_is_one_answer_and_the_installer_obeys_it() {
+    // Nothing is offered yet: shared waits for its backup, separate for the
+    // checks at each feature. Each says why, in words.
+    for (id, kind) in [
+        ("cemu", BesideProfile::Shared),
+        ("ppsspp", BesideProfile::Separate),
+        ("cemu", BesideProfile::Separate),
+        ("duckstation", BesideProfile::Separate),
+        ("mgba", BesideProfile::Separate),
+    ] {
+        let why = beside_offer(id, kind).unwrap_err();
+        assert!(why.len() > 30 && !why.contains("SEPARATE_"), "{id}: {why}");
+    }
+    assert!(
+        beside_offer("duckstation", BesideProfile::Separate)
+            .unwrap_err()
+            .contains("has not shown")
+    );
+    assert!(beside_offer("nonsense", BesideProfile::Shared).is_err());
+    // The installer refuses what the offer refuses, before anything is made.
+    let (_d, root) = data_root();
+    let bytes = program();
+    let before = left_over(&root);
+    let refused = install_beside_with(
+        &root,
+        &plan(&bytes),
+        &Feed(bytes.clone()),
+        &EmulatorDownloadOptions::default(),
+        None,
+        BesideProfile::Shared,
+    );
+    assert!(matches!(refused, Err(ManagedInstallError::Unsupported(_))));
+    assert_eq!(left_over(&root), before);
+}
+
+#[test]
+fn choosing_a_copy_keeps_the_earlier_choice_and_undo_goes_back_to_it() {
+    use crate::emulator_install_choice::{Choice, get, set_in_memory_for_test};
+    let (_d, root) = data_root();
+    let (old_exe, _) = existing_copy(&root);
+    set_in_memory_for_test(
+        "mgba",
+        Some(Choice::Path {
+            path: old_exe.clone(),
+        }),
+    );
+    let manifest = install(&root, &program()).unwrap();
+    let id = manifest.install_id.0.clone();
+    // Installing changes no choice.
+    assert_eq!(
+        get("mgba"),
+        Some(Choice::Path {
+            path: old_exe.clone()
+        })
+    );
+    let journal = registered_beside(&root).pop().unwrap();
+    assert_eq!(
+        undo_preview(&journal, &root),
+        "Play keeps using what it uses now."
+    );
+    choose_beside(&root, "mgba", &id).unwrap();
+    assert_eq!(
+        get("mgba"),
+        Some(Choice::Path {
+            path: manifest.executable_path.clone()
+        })
+    );
+    let journal = registered_beside(&root).pop().unwrap();
+    assert_eq!(
+        journal.earlier_choice,
+        Some(Choice::Path {
+            path: old_exe.clone()
+        })
+    );
+    let said = undo_preview(&journal, &root);
+    assert!(
+        said.contains("goes back to") && said.contains("mgba"),
+        "{said}"
+    );
+    // Undo, then the choice goes back; nothing automatic.
+    undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
+    assert_eq!(get("mgba"), Some(Choice::Path { path: old_exe }));
+}
+
+#[test]
+fn when_the_earlier_choice_is_gone_the_choice_is_cleared_and_the_usual_rule_is_said() {
+    use crate::emulator_install_choice::{Choice, get, set_in_memory_for_test};
+    let (_d, root) = data_root();
+    let (old_exe, _) = existing_copy(&root);
+    set_in_memory_for_test(
+        "mgba",
+        Some(Choice::Path {
+            path: old_exe.clone(),
+        }),
+    );
+    let manifest = install(&root, &program()).unwrap();
+    let id = manifest.install_id.0.clone();
+    choose_beside(&root, "mgba", &id).unwrap();
+    let journal = registered_beside(&root).pop().unwrap();
+    fs::remove_file(&old_exe).unwrap();
+    assert!(undo_preview(&journal, &root).contains("the version you used before is gone"));
+    undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
+    assert_eq!(get("mgba"), None, "cleared, never an automatic pick");
+}
+
+#[test]
+fn nothing_chosen_before_is_said_apart_and_an_interrupted_undo_still_restores_the_choice() {
+    use crate::emulator_install_choice::{Choice, get, set_in_memory_for_test};
+    let (_d, root) = data_root();
+    let (old_exe, _) = existing_copy(&root);
+    // Nothing was chosen before: Play works as it did, said so.
+    let manifest = install(&root, &program()).unwrap();
+    let id = manifest.install_id.0.clone();
+    choose_beside(&root, "mgba", &id).unwrap();
+    let journal = registered_beside(&root).pop().unwrap();
+    assert!(journal.choice_recorded && journal.earlier_choice.is_none());
+    let said = undo_preview(&journal, &root);
+    assert!(said.contains("works again as it did before"), "{said}");
+    undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
+    assert_eq!(get("mgba"), None);
+    // A choice made before, and an Undo cut off after it started: the next
+    // start finishes it AND puts the choice back.
+    set_in_memory_for_test(
+        "mgba",
+        Some(Choice::Path {
+            path: old_exe.clone(),
+        }),
+    );
+    let manifest = install(&root, &program()).unwrap();
+    let id = manifest.install_id.0.clone();
+    choose_beside(&root, "mgba", &id).unwrap();
+    let path = journal_path(&installs(&root), &id);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"Registered\""));
+    fs::write(&path, text.replace("\"Registered\"", "\"Removing\"")).unwrap();
+    let report = recover_beside(&root);
+    assert!(
+        report
+            .iter()
+            .any(|(_, r)| *r == BesideRecovery::UndoFinished),
+        "{report:?}"
+    );
+    assert!(!manifest.install_root.exists());
+    assert_eq!(get("mgba"), Some(Choice::Path { path: old_exe }));
+}
+
+#[test]
+fn the_shared_question_is_yes_only_for_a_chosen_copy_with_its_own_settings() {
+    use crate::emulator_install_choice::{Choice, set_in_memory_for_test, set_unreadable_for_test};
+    let (_d, root) = data_root();
+    let (old_exe, _) = existing_copy(&root);
+    let bytes = program();
+    // Nobody installed a copy: silent no, whatever the choices say.
+    assert!(!separate_copy_chosen_in(&root, "mgba"));
+    // A shared copy never stops a feature (it uses the ordinary folder).
+    let shared = install(&root, &bytes).unwrap();
+    set_in_memory_for_test(
+        "mgba",
+        Some(Choice::Path {
+            path: shared.executable_path.clone(),
+        }),
+    );
+    assert!(!separate_copy_chosen_in(&root, "mgba"));
+    // A separate copy: yes while it is the one Play uses, no after going back.
+    let own = install_beside_unchecked(
+        &root,
+        &plan(&bytes),
+        &Feed(bytes.clone()),
+        &EmulatorDownloadOptions::default(),
+        None,
+        BesideProfile::Separate,
+    )
+    .unwrap();
+    assert!(!separate_copy_chosen_in(&root, "mgba"));
+    set_in_memory_for_test(
+        "mgba",
+        Some(Choice::Path {
+            path: own.executable_path.clone(),
+        }),
+    );
+    assert!(separate_copy_chosen_in(&root, "mgba"));
+    assert!(separate_copy_chosen_in(&root, "MGBA"));
+    set_in_memory_for_test("mgba", Some(Choice::Path { path: old_exe }));
+    assert!(!separate_copy_chosen_in(&root, "mgba"));
+    // Choices that cannot be read: with such a copy present, fail closed.
+    set_unreadable_for_test(Some(root.join("kept-copy")));
+    assert!(separate_copy_chosen_in(&root, "mgba"));
+    set_unreadable_for_test(None);
+}
+
+#[test]
+fn a_separate_copy_starts_in_its_own_folder_only_and_never_falls_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_d, root) = data_root();
+    let bytes = program();
+    let shared = install(&root, &bytes).unwrap();
+    // Any other program: nothing is added to its environment.
+    assert!(
+        separate_start_environment_in(&root, &shared.executable_path)
+            .unwrap()
+            .is_empty()
+    );
+    let own = install_beside_unchecked(
+        &root,
+        &plan(&bytes),
+        &Feed(bytes.clone()),
+        &EmulatorDownloadOptions::default(),
+        None,
+        BesideProfile::Separate,
+    )
+    .unwrap();
+    let dir = profile_dir(&root, "mgba", &own.install_id.0);
+    let env = separate_start_environment_in(&root, &own.executable_path).unwrap();
+    let get = |k: &str| {
+        env.iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| PathBuf::from(v))
+    };
+    assert_eq!(get("HOME"), Some(dir.clone()));
+    assert_eq!(get("XDG_CONFIG_HOME"), Some(dir.join(".config")));
+    assert_eq!(get("XDG_DATA_HOME"), Some(dir.join(".local/share")));
+    assert_eq!(get("XDG_CACHE_HOME"), Some(dir.join(".cache")));
+    assert_eq!(get("XDG_STATE_HOME"), Some(dir.join(".local/state")));
+    // Unsafe (writable by others): no start.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(separate_start_environment_in(&root, &own.executable_path).is_err());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    // Missing: no start, and it does not fall back to anything else.
+    fs::remove_dir_all(dir.join(".config")).unwrap();
+    assert!(separate_start_environment_in(&root, &own.executable_path).is_err());
+}
+
+#[test]
+fn an_unknown_emulator_is_decided_by_the_folder_a_write_lands_in() {
+    use crate::emulator_install_choice::{Choice, set_in_memory_for_test};
+    let (_d, root) = data_root();
+    let bytes = program();
+    let own = install_beside_unchecked(
+        &root,
+        &plan(&bytes),
+        &Feed(bytes.clone()),
+        &EmulatorDownloadOptions::default(),
+        None,
+        BesideProfile::Separate,
+    )
+    .unwrap();
+    let ordinary = Path::new("/home/p/.config/mgba/saves/a.sav");
+    let elsewhere = Path::new("/home/p/Documents/a.sav");
+    // Not chosen: never refuses.
+    assert!(!separate_copy_chosen_among(&["mgba"], None, ordinary));
+    set_in_memory_for_test(
+        "mgba",
+        Some(Choice::Path {
+            path: own.executable_path.clone(),
+        }),
+    );
+    // Chosen: the name in any case, a longer label, or (unknown) the folder.
+    assert!(separate_copy_chosen_among(
+        &["mgba"],
+        Some("MGBA"),
+        elsewhere
+    ));
+    assert!(separate_copy_chosen_among(
+        &["mgba"],
+        Some("MgbaGraphic"),
+        elsewhere
+    ));
+    assert!(separate_copy_chosen_among(&["mgba"], None, ordinary));
+    assert!(!separate_copy_chosen_among(&["mgba"], None, elsewhere));
+    assert!(!separate_copy_chosen_among(
+        &["mgba"],
+        Some("retroarch"),
+        ordinary
+    ));
 }

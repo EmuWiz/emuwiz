@@ -294,7 +294,9 @@ pub fn preflight_ppsspp_launch(
         .ok_or_else(|| {
             preflight_error(
                 PpssppLaunchPreflightErrorKind::ProfileNotFound,
-                "no freshly discovered PPSSPP profile matches the requested profile id",
+                crate::managed_emulator_install::beside::first_start_sentence("ppsspp").unwrap_or(
+                    "no freshly discovered PPSSPP profile matches the requested profile id",
+                ),
             )
         })?;
 

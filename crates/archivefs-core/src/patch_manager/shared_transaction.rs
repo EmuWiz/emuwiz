@@ -1265,6 +1265,31 @@ fn execute_shared_apply_internal(
         status: SharedApplyStatus::DryRun,
         rollback_operation_id: None,
     };
+    // R4: while the version installed beside (own settings and saves) is the
+    // one Play uses, nothing is written for that emulator: it would change
+    // the ordinary folder. Said in the entries' own words.
+    if !effective_dry_run
+        && let Some(emulator) = emulator_of_adapter(plan.context.adapter)
+        && crate::managed_emulator_install::beside::separate_copy_chosen(emulator)
+    {
+        journal.entries = plan
+            .entries
+            .iter()
+            .map(|entry| {
+                failed_entry(
+                    entry,
+                    SharedApplyFailureKind::UnsupportedAdapter,
+                    crate::managed_emulator_install::beside::SEPARATE_CHOSEN_SENTENCE,
+                )
+            })
+            .collect();
+        journal.status = SharedApplyStatus::Failed;
+        return SharedApplyResult {
+            journal,
+            journal_path: None,
+            journal_failure: None,
+        };
+    }
     let confirmation = options.confirmation.as_ref();
     let context_valid = options.current_context == plan.context;
     let plan_valid = plan_digest(plan).ok().as_deref() == Some(plan.plan_id.as_str());
@@ -2693,9 +2718,25 @@ fn rollback_preview_of(
             recorded_rolled_back.get(index).copied().unwrap_or(false),
         ));
     }
-    let available = entries
-        .iter()
-        .any(|entry| entry.outcome == SharedRollbackOutcome::Available)
+    // R4: while the version installed beside (own settings and saves) is the
+    // one Play uses, this Undo would change the ordinary folder: the review
+    // says so itself, so every page shows the reason instead of a bare failure.
+    let separate_chosen = emulator_of_adapter(journal.context.adapter)
+        .is_some_and(crate::managed_emulator_install::beside::separate_copy_chosen);
+    if separate_chosen {
+        for entry in &mut entries {
+            entry.outcome = SharedRollbackOutcome::Failed;
+            entry.failure = Some(SharedApplyFailure {
+                kind: SharedApplyFailureKind::UnsupportedAdapter,
+                path: None,
+                detail: crate::managed_emulator_install::beside::SEPARATE_CHOSEN_SENTENCE.into(),
+            });
+        }
+    }
+    let available = !separate_chosen
+        && entries
+            .iter()
+            .any(|entry| entry.outcome == SharedRollbackOutcome::Available)
         && entries.iter().all(|entry| {
             matches!(
                 entry.outcome,
@@ -2732,6 +2773,18 @@ pub fn execute_shared_rollback(
         || options.confirmation.preview_id != preview.preview_id
         || rollback_preview_digest(preview) != preview.preview_id
         || !preview.available
+    {
+        return SharedRollbackResult {
+            preview: preview.clone(),
+            journal_path: None,
+            status: SharedApplyStatus::Failed,
+        };
+    }
+    // R4: undoing an earlier change to the ordinary folder is a write too.
+    if let Ok(path) = preview.journal_path.to_path_buf()
+        && let Ok(journal) = read_journal(&path)
+        && let Some(emulator) = emulator_of_adapter(journal.context.adapter)
+        && crate::managed_emulator_install::beside::separate_copy_chosen(emulator)
     {
         return SharedRollbackResult {
             preview: preview.clone(),
@@ -6285,6 +6338,16 @@ fn derive_status(entries: &[SharedApplyEntry], dry_run: bool) -> SharedApplyStat
         SharedApplyStatus::PartialFailure
     } else {
         SharedApplyStatus::Failed
+    }
+}
+
+/// The emulator whose own folder an adapter writes into, where a version
+/// installed beside can take its place.
+fn emulator_of_adapter(adapter: PreviewAdapter) -> Option<&'static str> {
+    match adapter {
+        PreviewAdapter::Ppsspp => Some("ppsspp"),
+        PreviewAdapter::CemuGraphicPack => Some("cemu"),
+        _ => None,
     }
 }
 
