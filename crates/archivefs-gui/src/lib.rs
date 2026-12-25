@@ -352,6 +352,7 @@ pub(crate) mod optical_conversion_page;
 pub(crate) mod pcsx2_page;
 pub(crate) mod plan_preview_page;
 mod platform_source_actions;
+mod ratarmount_install;
 pub(crate) mod ready_to_play_page;
 pub(crate) mod rpcs3_ordinary_mod_page;
 pub(crate) mod save_writes;
