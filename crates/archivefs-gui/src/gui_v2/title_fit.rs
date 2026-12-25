@@ -39,6 +39,32 @@ pub(super) fn fit(ui: &egui::Ui, text: &str, font: &egui::FontId, max_width: f32
     cut
 }
 
+/// [`fit`] that never ends in the middle of a word: the cut falls on the last
+/// whole word that fits (a single word wider than the room is still cut).
+pub(super) fn fit_words(ui: &egui::Ui, text: &str, font: &egui::FontId, max_width: f32) -> String {
+    let cut = fit(ui, text, font, max_width);
+    cut_at_word(text, &cut)
+}
+
+/// `cut` is `text` shortened by [`fit`] (ending in "…"): back it up to a word
+/// boundary of `text` when it ends inside a word.
+pub(super) fn cut_at_word(text: &str, cut: &str) -> String {
+    let Some(kept) = cut.strip_suffix('…') else {
+        return cut.to_owned();
+    };
+    let ends_inside_word = text
+        .get(kept.len()..)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|next| !next.is_whitespace());
+    if !ends_inside_word {
+        return cut.to_owned();
+    }
+    match kept.rfind(char::is_whitespace) {
+        Some(space) => format!("{}…", kept[..space].trim_end()),
+        None => cut.to_owned(),
+    }
+}
+
 /// A title in `role`, wrapped to at most `rows` rows at the width the parent
 /// has left and ended with an ellipsis. Hovering shows the whole title.
 pub(super) fn title_label(
@@ -78,6 +104,28 @@ pub(super) fn title_label(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cut that fell inside a word backs up to the last whole word.
+    #[test]
+    fn a_cut_never_ends_in_the_middle_of_a_word() {
+        let text = "Identifying games in the background";
+        assert_eq!(
+            cut_at_word(text, "Identifying games in the bac…"),
+            "Identifying games in the…"
+        );
+        // Already on a word boundary: unchanged.
+        assert_eq!(
+            cut_at_word(text, "Identifying games in the…"),
+            "Identifying games in the…"
+        );
+        // Text that was not cut is unchanged.
+        assert_eq!(cut_at_word("Done", "Done"), "Done");
+        // One long word cannot be split on a space: it is still cut.
+        assert_eq!(
+            cut_at_word("Supercalifragilistic", "Supercali…"),
+            "Supercali…"
+        );
+    }
 
     fn with_ui(test: impl FnOnce(&mut egui::Ui)) {
         let context = egui::Context::default();

@@ -598,6 +598,15 @@ impl DatSourcesPageState {
             && self.suggested_view().undo > 0
     }
 
+    /// Uses the system the header of a catalogue set to the wrong one names.
+    pub(crate) fn use_system_named_in_header(&mut self, id: &str, system: &str) {
+        self.status_counts.said = None;
+        self.status_counts.pack_just_used = false;
+        self.use_named_system_for_wrong(id, system);
+        self.status_counts.named_systems_just_used = matches!(self.suggested.answer(), Some(Ok(_)));
+        self.status_counts.said = self.take_suggested_answer();
+    }
+
     pub(crate) fn undo_named_systems(&mut self) {
         self.undo_suggested_systems();
         self.status_counts.said = self.take_suggested_answer();

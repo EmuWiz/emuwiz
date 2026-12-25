@@ -2468,12 +2468,17 @@ mod tests {
         ("sameboy", "/g/a.gb", StandIn::ReviewedCore),
         ("snes9x", "/g/a.sfc", StandIn::ReviewedCore),
         ("stella", "/g/a.a26", StandIn::ReviewedCore),
+        // Opt-in beside RetroArch (never the automatic route): nothing is held.
+        ("caprice32", "/g/a.dsk", StandIn::ReviewedCore),
         ("vice", "/g/a.d64", StandIn::ReviewedCore),
         // A working copy and an unreviewed core: Play asks. Gone, the core
         // would be the only route and start silently, so the game is held.
         ("pcsx2", "/g/a.iso", StandIn::UnreviewedCore),
         ("azahar", "/g/a.3ds", StandIn::UnreviewedCore),
         ("openmsx", "/g/a.mx1", StandIn::UnreviewedCore),
+        // Atari 8-bit's core is a cheat route only, so it is an unreviewed
+        // stand-in for launching; native Atari800 is opt-in: nothing is held.
+        ("atari800", "/g/a.atr", StandIn::UnreviewedCore),
         ("snes9x", "/g/a.sfc", StandIn::UnreviewedCore),
         // The same with the other DS emulator and no core at all.
         ("melonds", "/g/a.nds", StandIn::Standalone("desmume")),
@@ -2611,7 +2616,14 @@ mod tests {
 
     /// Systems no RetroArch core plays at all (no libretro core exists for
     /// them), so not even an unreviewed core can stand in there.
-    const NO_LIBRETRO_CORE: &[&str] = &["PS3", "PS4", "WiiU", "PlayStation Vita", "Xbox"];
+    const NO_LIBRETRO_CORE: &[&str] = &[
+        "PS3",
+        "PS4",
+        "WiiU",
+        "PlayStation Vita",
+        "Xbox",
+        "BBC Micro",
+    ];
 
     /// Chosen emulators with no stand-in route of any kind: every system
     /// they play is in [`NO_LIBRETRO_CORE`] and offers no other standalone,
@@ -2636,6 +2648,10 @@ mod tests {
         (
             "xemu",
             "Xbox: no RetroArch core exists, reviewed or not, and no other standalone",
+        ),
+        (
+            "beebjit",
+            "BBC Micro: no RetroArch core is reviewed for it and no other standalone plays it",
         ),
     ];
 

@@ -45,7 +45,8 @@ pub(super) const WHILE_RUNNING: Duration = Duration::from_millis(500);
 pub(super) const NEXT_PASS: Duration = Duration::from_secs(2);
 /// After other work held or stopped a pass.
 pub(super) const AFTER_OTHER_WORK: Duration = Duration::from_secs(30);
-/// After the journal-writer gate was closed, or a pass could not run.
+/// After a library backup could not be made, or a pass could not run (the
+/// closed gate looks again after [`AFTER_OTHER_WORK`]).
 pub(super) const AFTER_REFUSAL: Duration = Duration::from_secs(300);
 
 /// How often the running programs are looked at for a game or a stream.
@@ -716,6 +717,14 @@ impl State {
                 self.counts_error = None;
                 self.counts_receiver = None;
             }
+            // A save held the library while it was read: not an unreadable library.
+            // What was counted before stays shown, as "counting again".
+            Ok(Err(error))
+                if error.contains(archivefs_core::dat::collection_counts::STILL_BEING_UPDATED) =>
+            {
+                self.counts_stale = true;
+                self.counts_receiver = None;
+            }
             Ok(Err(error)) => {
                 self.nothing_scanned = is_never_scanned(&error);
                 if !self.nothing_scanned {
@@ -1001,7 +1010,10 @@ impl State {
                                 self.problem_details = None;
                             }
                         }
-                        self.ask(now + AFTER_REFUSAL);
+                        // A closed gate is looked at again soon: the look is
+                        // cheap, a closed gate is never remembered, and it
+                        // opens as soon as the other program is gone.
+                        self.ask(now + AFTER_OTHER_WORK);
                     }
                 }
             }
@@ -1263,12 +1275,39 @@ impl State {
 /// The plain sentence for a closed journal-writer gate. The gate's own wording
 /// names a process and an operating-system error, which belongs under Advanced.
 fn gate_plain_text(why: &str) -> Option<String> {
-    if why.contains(archivefs_core::dat::rename_apply::writer_gate::HIDDEN_WRITER_RUNNING) {
-        return Some("Another copy of EmuWiz seems to be running. Close that EmuWiz window or terminal copy, then try again. Nothing was changed.".to_string());
+    use archivefs_core::dat::rename_apply::writer_gate::{
+        HIDDEN_WRITER_RUNNING, OLDER_WRITER_RUNNING,
+    };
+    if why.contains(HIDDEN_WRITER_RUNNING)
+        || (why.contains(OLDER_WRITER_RUNNING) && why.contains("(PID "))
+    {
+        return Some(format!(
+            "Another copy of EmuWiz seems to be running{}. Close that EmuWiz window or terminal copy, then try again. Nothing was changed.",
+            running_process_words(why)
+        ));
     }
     why.contains("cannot inspect running process").then(|| {
         "EmuWiz cannot check whether another copy of it is running from here (this often happens inside a restricted test sandbox). It is waiting rather than risk your library. Nothing was changed.".to_string()
     })
+}
+
+/// " (process 123, named emuwiz)" for the first process the gate's own wording
+/// names ("PID 123"), so the person can find the copy that is in the way. The
+/// name is read from the live process table when it is still readable.
+fn running_process_words(why: &str) -> String {
+    let Some(rest) = why.split("PID ").nth(1) else {
+        return String::new();
+    };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let Ok(pid) = digits.parse::<u32>() else {
+        return String::new();
+    };
+    match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        Ok(name) if !name.trim().is_empty() => {
+            format!(" (process {pid}, named {})", name.trim())
+        }
+        _ => format!(" (process {pid})"),
+    }
 }
 
 /// One plain sentence of the counts, each game in exactly one part.

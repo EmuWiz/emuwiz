@@ -228,7 +228,7 @@ fn stores(target: Target) -> Result<Pcsx2Stores, String> {
     })
 }
 
-fn flatpak_roots() -> Vec<PathBuf> {
+pub(super) fn flatpak_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(dir) = std::env::var_os("FLATPAK_USER_DIR") {
         roots.push(PathBuf::from(dir));

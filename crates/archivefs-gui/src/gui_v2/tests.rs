@@ -253,6 +253,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         bezel: super::bezel::BezelPanelState::default(),
         picture_style: super::picture_style::PictureStyleState::default(),
         ps2_style: super::ps2_style::Ps2StyleState::default(),
+        duckstation_style: super::duckstation_style::DuckStationStyleState::default(),
         enhancements: super::enhancements_panel::EnhancementsState::default(),
         pcsx2_controller: super::controller_panel::ControllerState::default(),
         hackhash: super::hackhash::HackHashPageState::default(),
@@ -13200,7 +13201,7 @@ mod duckstation_profile_resolution {
         assert!(
             strings
                 .iter()
-                .any(|text| text.contains("shared resolver selection"))
+                .any(|text| text.contains("copies EmuWiz looked at"))
         );
         assert!(
             strings
@@ -13211,8 +13212,7 @@ mod duckstation_profile_resolution {
         assert!(
             strings
                 .iter()
-                .any(|text| text.contains("not connected to it yet")
-                    && text.contains("Changing saved preferences is not supported"))
+                .any(|text| text.contains("Use the card above to change which copy starts"))
         );
         // Rendering does not restart the scan for a current answer.
         assert_eq!(readiness(&mut app).duckstation_resolution_generation, 7);
@@ -13344,7 +13344,7 @@ mod ppsspp_profile_resolution {
         assert!(
             strings
                 .iter()
-                .any(|t| t == "PPSSPP: shared resolver recommendation (preview)")
+                .any(|t| t == "PPSSPP: copies EmuWiz looked at")
         );
         assert!(
             strings
@@ -13355,13 +13355,13 @@ mod ppsspp_profile_resolution {
         assert!(
             strings
                 .iter()
-                .any(|t| t.contains("not connected to it yet"))
+                .any(|t| t.contains("Use the card above to change which copy starts"))
         );
         // The DuckStation card is still present (Launch now consumes its result, so it is no longer labelled a preview).
         assert!(
             strings
                 .iter()
-                .any(|t| t == "DuckStation: shared resolver selection")
+                .any(|t| t == "DuckStation: copies EmuWiz looked at")
         );
         assert!(
             strings
@@ -13393,8 +13393,8 @@ mod ppsspp_profile_resolution {
             .any(|shape| is_visible(&shape.shape, shape.clip_rect, needle))
     }
 
-    const DUCK_TITLE: &str = "DuckStation: shared resolver selection";
-    const PPSSPP_TITLE: &str = "PPSSPP: shared resolver recommendation (preview)";
+    const DUCK_TITLE: &str = "DuckStation: copies EmuWiz looked at";
+    const PPSSPP_TITLE: &str = "PPSSPP: copies EmuWiz looked at";
 
     /// Real frame rendering with real mouse-wheel input: scrolls the actual
     /// Emulators route until `needle` is fully visible inside its clip.
@@ -14528,7 +14528,8 @@ fn a_save_location_that_did_not_answer_is_named_never_shown_as_no_saves() {
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("did not answer in time and were not read")),
+            .any(|value| value
+                .contains("1 save location was not read now: it did not answer in time.")),
         "the note above the list"
     );
     assert!(
@@ -14564,9 +14565,9 @@ fn a_location_that_did_not_answer_with_kept_saves_says_they_stay_listed() {
     app.router.current = Route::Section(Section::Saves);
     let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
     assert!(
-        strings
-            .iter()
-            .any(|value| value.contains("EmuWiz last found there stay listed, marked")),
+        strings.iter().any(|value| value.contains(
+            "The 1 save, save state or memory card EmuWiz last found there stays listed, marked"
+        )),
         "{strings:?}"
     );
     assert!(

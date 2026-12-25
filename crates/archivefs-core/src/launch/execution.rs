@@ -1956,7 +1956,7 @@ pub(super) fn spawn_with_style(
     style: Option<crate::apollo::retroarch::PendingStyleWriteback>,
 ) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
     let mut style = style;
-    if let Some(style) = style.as_mut() {
+    let recorded = style.as_mut().map(|style| {
         // The RetroArch program itself; the Flatpak launcher names every
         // Flatpak app, so then the launch folder alone tells.
         let program = Some(command.executable.clone())
@@ -1964,7 +1964,19 @@ pub(super) fn spawn_with_style(
         style.record(
             program.as_deref(),
             crate::cheat_finder::running_guard::LaunchMoment::now(),
-        );
+        )
+    });
+    // No record, no copy: nothing would remember a copy that holds the
+    // player's sign-in and the changes they make, so the styled start is not
+    // made (the person can start once without the style).
+    if recorded.is_some_and(|result| result.is_err()) {
+        if let Some(style) = style.take() {
+            style.discard();
+        }
+        return Err(LaunchSpawnError::Spawn(std::io::Error::other(
+            "The picture style could not be prepared safely, so the game was not started. \
+             Start it once without the style; nothing of your settings was changed.",
+        )));
     }
     match spawn_retroarch(command) {
         Ok(process) => {
@@ -2043,7 +2055,15 @@ pub(super) fn add_picture_style(
     environment: &DiscoveryEnvironment,
 ) -> Option<crate::apollo::retroarch::PendingStyleWriteback> {
     let places = style_places(command, filesystem, environment)?;
-    crate::apollo::retroarch::apply_remembered_retroarch_style(
+    // A native RetroArch starts a new settings file from the packaged one;
+    // Flatpak and AppImage builds have their own.
+    let native = command
+        .executable
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name != "flatpak" && !name.to_ascii_lowercase().contains("appimage"));
+    let packaged = Path::new("/etc/retroarch.cfg");
+    crate::apollo::retroarch::apply_remembered_retroarch_style_with_packaged(
         &places.store,
         &places.output_dir,
         &places.backup_dir,
@@ -2052,6 +2072,7 @@ pub(super) fn add_picture_style(
         &places.config,
         places.shaders.as_deref(),
         &mut command.arguments,
+        native.then_some(packaged),
     )
     .and_then(|applied| applied.writeback)
     .map(|style| {
@@ -2059,7 +2080,21 @@ pub(super) fn add_picture_style(
             .selected_content_path
             .file_stem()
             .map_or_else(|| "this game".into(), |stem| stem.to_string_lossy());
-        style.for_game(&game)
+        let style = style.for_game(&game);
+        // The override files this start applies need the core's own name
+        // (asked once per core file, in the isolated helper and within a
+        // time limit). When it cannot be had, no override is looked at and
+        // the settings are kept as before.
+        match crate::cheat_finder::native_export::core_own_name(
+            &command.selection.core_library,
+            &super::libretro_probe::CurrentExecutableLauncher,
+        ) {
+            Ok(core) => style.with_start(&core, &command.selection.content_path),
+            Err(why) => {
+                log::warn!("APOLLO: the core's name is not known, so its overrides are not looked at: {why}");
+                style
+            }
+        }
     })
 }
 

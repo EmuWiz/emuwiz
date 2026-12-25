@@ -375,6 +375,76 @@ fn parent_representative_member<'a>(
     (!partial_set).then_some(member)
 }
 
+/// A disc archive whose every track is exactly a track of ONE catalogue game
+/// and whose only difference from that game is the cue sheet (text written by
+/// whatever tool made the copy). Fails closed: every other member must be
+/// exact for that same game (one candidate only), empty, or ancillary; the
+/// game must have no track unmatched except cue sheets; no bad or borrowed
+/// member; the archive holds no other data file. Returns the first exact track.
+fn cue_sheet_only_difference<'a>(
+    outcome: &DatAuditOutcome,
+    archive: &'a DatArchiveAudit,
+) -> Option<&'a DatArchiveMemberAudit> {
+    if !matches!(archive.completion, ArchivePassCompletion::Complete)
+        || archive.outer_identity.is_none()
+        || !matches!(archive.format.as_str(), "zip" | "7z" | "rar")
+    {
+        return None;
+    }
+    let mut representative: Option<(&DatArchiveMemberAudit, &str)> = None;
+    let (mut tracks, mut cues) = (0_usize, 0_usize);
+    for member in &archive.members {
+        let name = &member.evidence.member_name_display;
+        if member.evidence.is_nested_archive || !safe_archive_member_name(name) {
+            return None;
+        }
+        match (&member.evidence.status, &member.verdict) {
+            (ArchiveMemberStatus::EmptyFile, _) => {}
+            (ArchiveMemberStatus::HashComplete, Some(AuditVerdict::Exact { game_name, .. })) => {
+                match representative {
+                    Some((_, known)) if known != game_name => return None,
+                    Some(_) => {}
+                    None => representative = Some((member, game_name)),
+                }
+                tracks += 1;
+            }
+            (
+                ArchiveMemberStatus::HashComplete,
+                Some(AuditVerdict::NotInDat | AuditVerdict::NoUsableEvidence),
+            ) if is_cue_path(name) => cues += 1,
+            (
+                ArchiveMemberStatus::HashComplete,
+                Some(AuditVerdict::NotInDat | AuditVerdict::NoUsableEvidence),
+            ) if is_ancillary_name(name) => {}
+            _ => return None,
+        }
+    }
+    let (member, game) = representative?;
+    if cues == 0 {
+        return None;
+    }
+    let set = outcome
+        .sets
+        .iter()
+        .find(|set| set.archive_path == archive.archive_path && set.identity.game_name == game)?;
+    let missing: Vec<&String> = set
+        .members_required
+        .iter()
+        .filter(|name| !set.members_verified.contains(name))
+        .collect();
+    let only_cue_sheets_missing =
+        !missing.is_empty() && missing.iter().all(|name| is_cue_path(name));
+    // Every track of the archive is one distinct verified entry of the game.
+    let all_tracks_distinct = set.members_verified.len() == tracks;
+    (set.state == SetState::Incomplete
+        && only_cue_sheets_missing
+        && all_tracks_distinct
+        && set.members_bad.is_empty()
+        && set.members_borrowed.is_empty()
+        && set.disks_required.is_empty())
+    .then_some(member)
+}
+
 /// Projects a safe exact member result onto the outer archive's own row.
 /// `audited_hashes` is the *outer* archive's, so the existing freshness
 /// comparison (archive hash vs library hash) invalidates it if the container
@@ -399,10 +469,16 @@ fn project_archive_members_onto_parents(
             Some((member, Some(verdict))) => Some((member, verdict)),
             None => None,
         };
+        let mut cue_sheet_differs = false;
         let Some(member) = judged
             .as_ref()
             .map(|(member, _)| *member)
             .or_else(|| parent_representative_member(outcome, archive))
+            .or_else(|| {
+                let member = cue_sheet_only_difference(outcome, archive)?;
+                cue_sheet_differs = true;
+                Some(member)
+            })
         else {
             continue;
         };
@@ -467,6 +543,7 @@ fn project_archive_members_onto_parents(
             member_index: member.evidence.index,
             archive_format: archive.format.clone(),
             algorithm,
+            cue_sheet_differs,
         });
         identity.audited_hashes = outer;
         identity.raw_disks_as_dim = super::dim_contents::is_x68000(outcome.platform.as_deref());

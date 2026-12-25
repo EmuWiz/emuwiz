@@ -1919,3 +1919,125 @@ fn a_complete_mame_clone_set_with_merge_rows_verifies_the_clone() {
     );
     assert!(is_verified(&Some(row)), "{seen}");
 }
+
+// ---- a disc whose tracks match and whose cue sheet differs ---------------
+
+const DISC_ISO: &[u8] = b"disc track one: the same bytes as the catalogue's";
+const DISC_WAV: &[u8] = b"disc track two: audio";
+const CUE_CATALOGUE: &[u8] =
+    b"FILE \"Disc.iso\" BINARY\r\n  TRACK 01 MODE1/2048\r\n    INDEX 01 00:00:00\r\n";
+const CUE_OWN: &[u8] = b"FILE \"Disc.iso\" BINARY\n TRACK 01 MODE1/2048\n INDEX 01 00:00:00\n";
+
+fn disc_game(roms: Vec<(&'static str, &'static [u8])>) -> Dat<'static> {
+    Dat::Set("Disc (1994)(Maker)[!]", roms)
+}
+
+fn disc_members(own_cue: &'static [u8], iso: &'static [u8]) -> Vec<(&'static str, &'static [u8])> {
+    vec![("Disc.cue", own_cue), ("Disc.iso", iso)]
+}
+
+#[test]
+fn a_disc_with_exact_tracks_and_another_cue_sheet_is_verified_and_says_so() {
+    let mut fx = Fixture::new(
+        Format::Zip,
+        &disc_members(CUE_OWN, DISC_ISO),
+        &[disc_game(vec![
+            ("Disc.cue", CUE_CATALOGUE),
+            ("Disc.iso", DISC_ISO),
+        ])],
+    );
+    let (_, row) = fx.run();
+    let row = row.expect("parent row");
+    assert!(row.carries_identity(), "{:?}", row.verification_state);
+    assert!(
+        row.archive_member
+            .as_ref()
+            .is_some_and(|m| m.cue_sheet_differs),
+        "{:?}",
+        row.archive_member
+    );
+}
+
+#[test]
+fn a_disc_whose_cue_sheet_is_the_catalogues_is_a_whole_match_without_the_note() {
+    let mut fx = Fixture::new(
+        Format::Zip,
+        &disc_members(CUE_CATALOGUE, DISC_ISO),
+        &[disc_game(vec![
+            ("Disc.cue", CUE_CATALOGUE),
+            ("Disc.iso", DISC_ISO),
+        ])],
+    );
+    let (_, row) = fx.run();
+    let row = row.expect("parent row");
+    assert!(row.carries_identity());
+    assert!(
+        row.archive_member
+            .as_ref()
+            .is_none_or(|m| !m.cue_sheet_differs)
+    );
+}
+
+#[test]
+fn one_track_that_differs_is_still_only_in_part() {
+    let mut fx = Fixture::new(
+        Format::Zip,
+        &disc_members(CUE_OWN, b"another disc image"),
+        &[disc_game(vec![
+            ("Disc.cue", CUE_CATALOGUE),
+            ("Disc.iso", DISC_ISO),
+        ])],
+    );
+    let (_, row) = fx.run();
+    assert!(!is_verified(&row));
+}
+
+#[test]
+fn an_extra_data_file_beside_the_tracks_is_still_only_in_part() {
+    let mut fx = Fixture::new(
+        Format::Zip,
+        &[
+            ("Disc.cue", CUE_OWN),
+            ("Disc.iso", DISC_ISO),
+            ("Extra.bin", DISC_WAV),
+        ],
+        &[disc_game(vec![
+            ("Disc.cue", CUE_CATALOGUE),
+            ("Disc.iso", DISC_ISO),
+        ])],
+    );
+    let (_, row) = fx.run();
+    assert!(!is_verified(&row));
+}
+
+#[test]
+fn a_track_the_catalogue_lists_but_the_archive_lacks_is_still_only_in_part() {
+    let mut fx = Fixture::new(
+        Format::Zip,
+        &disc_members(CUE_OWN, DISC_ISO),
+        &[disc_game(vec![
+            ("Disc.cue", CUE_CATALOGUE),
+            ("Disc.iso", DISC_ISO),
+            ("Disc (Track 2).wav", DISC_WAV),
+        ])],
+    );
+    let (_, row) = fx.run();
+    assert!(!is_verified(&row));
+}
+
+#[test]
+fn two_games_with_the_same_tracks_are_never_chosen_automatically() {
+    let mut fx = Fixture::new(
+        Format::Zip,
+        &disc_members(CUE_OWN, DISC_ISO),
+        &[
+            disc_game(vec![("Disc.cue", CUE_CATALOGUE), ("Disc.iso", DISC_ISO)]),
+            Dat::Set(
+                "Disc (1994)(Maker)[a]",
+                vec![("Disc.cue", CUE_CATALOGUE), ("Disc.iso", DISC_ISO)],
+            ),
+        ],
+    );
+    let (_, row) = fx.run();
+    assert!(!is_verified(&row));
+}

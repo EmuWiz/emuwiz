@@ -356,9 +356,19 @@ fn status(choices: &[Choice], selected: Option<&CatalogueRef>, supported: bool) 
     }
 }
 
-/// One plain sentence about where this platform's verification data stands.
+/// The name people know a system by ("Amiga CD32"), as every other page
+/// writes it; the stored id ("AmigaCD32") is never shown.
+fn shown_name(platform: &str) -> &str {
+    archivefs_core::platform::display_name_for(platform)
+}
+
+/// On the button that adds a catalogue file the person already has.
+const IMPORT: &str = "Import verification data…";
+
+/// One plain sentence about where this system's verification data stands.
+/// `system` is the name people see ([`shown_name`]), not the stored id.
 fn state_guidance(
-    platform: &str,
+    system: &str,
     status: Status,
     has_choices: bool,
     installed_unused: bool,
@@ -366,19 +376,39 @@ fn state_guidance(
     match status {
         Status::Ready => "Verification data is ready. You can now check these games.".to_string(),
         Status::NeedsAttention if has_choices => {
-            format!("Choose which {platform} verification data to use.")
+            format!("Choose which {system} verification data to use.")
         }
         Status::NeedsAttention | Status::NeedsSetup if installed_unused => {
-            format!("{platform} verification data is installed but not enabled yet.")
+            format!("{system} verification data is installed but not enabled yet.")
         }
         Status::NeedsAttention => {
-            format!("{platform} verification data needs checking before it can be used.")
+            format!("{system} verification data needs checking before it can be used.")
         }
-        Status::NeedsSetup => format!("{platform} identification data is not set up yet."),
+        Status::NeedsSetup => format!("{system} identification data is not set up yet."),
         Status::NotSupported => {
-            format!("EmuWiz has no recommended identification data for {platform} yet.")
+            format!("EmuWiz has no recommended identification data for {system} yet.")
         }
     }
+}
+
+/// What the import button does, in one sentence, for a system that has no
+/// catalogue yet.
+fn import_sentence(system: &str) -> String {
+    format!(
+        "Choose a catalogue file (.dat or .xml) that you have downloaded for {system}: EmuWiz reads and checks it, then uses it to identify these games, and your game files are not changed."
+    )
+}
+
+/// The provider's own page for a system's catalogue and who publishes it,
+/// when the page knows one. Nothing is fetched: the person opens the page
+/// and downloads the file themselves.
+fn download_page(view: &DatSourcesPageView, platform: &str) -> Option<(&'static str, String)> {
+    let row = view.catalogue_coverage.iter().find(|row| {
+        archivefs_core::dat::catalogue_recognition::same_platform(&row.support.platform, platform)
+    })?;
+    let link = row.support.source_link?;
+    let publisher = row.support.ecosystems.first()?.label().to_string();
+    Some((link, publisher))
 }
 
 pub(super) fn assignment_prompt(
@@ -559,10 +589,10 @@ pub(super) fn show_with_inputs(
                 .and_then(archivefs_core::canonical_platform_for_alias)
                 .map(str::to_string)
         }));
-        for platform in platforms
-            .into_iter()
-            .filter(|p| p.to_lowercase().contains(&state.query.to_lowercase()))
-        {
+        let wanted = state.query.to_lowercase();
+        for platform in platforms.into_iter().filter(|p| {
+            p.to_lowercase().contains(&wanted) || shown_name(p).to_lowercase().contains(&wanted)
+        }) {
             let candidates = choices(view, managed, &platform);
             let supported = view
                 .authority_rows
@@ -570,15 +600,16 @@ pub(super) fn show_with_inputs(
                 .find(|row| row.platform == platform)
                 .is_none_or(|row| !row.expected_sources.is_empty());
             let status = status(&candidates, state.selected.get(&platform), supported);
+            let shown = shown_name(&platform);
             widgets::full_width_card(ui, |ui| {
-                ui.heading(&platform);
+                ui.heading(shown);
                 ui.strong(status.label());
                 let label = if status == Status::NeedsSetup {
-                    format!("Set up {platform}")
+                    format!("Set up {shown}")
                 } else if status == Status::NotSupported {
-                    format!("See options for {platform}")
+                    format!("See options for {shown}")
                 } else {
-                    format!("Check {platform} games")
+                    format!("Check {shown} games")
                 };
                 if primary_button(ui, &label, true).clicked() {
                     state.platform = Some(platform.clone());
@@ -619,19 +650,44 @@ pub(super) fn show_with_inputs(
     if std::mem::take(&mut state.open_setup_if_not_ready) {
         state.setup = !ready && supported;
     }
-    ui.label(format!("Check My Games › {platform}"));
+    // The name every other page writes, never the stored id.
+    let shown = shown_name(&platform).to_string();
+    ui.label(format!("Check My Games › {shown}"));
     if ui.button("‹ Back to platforms").clicked() {
         state.platform = None;
         return action;
     }
+    let current = status(&candidates, state.selected.get(&platform), supported);
+    // Nothing is installed for this system: adding a catalogue is the one
+    // thing that helps, so it comes first, before any explanation.
+    let import_first = current == Status::NeedsSetup && !installed_unused;
     widgets::full_width_card(ui, |ui| {
         ui.heading(if platform == "Arcade" {
             "MAME / Arcade"
         } else {
-            &platform
+            shown.as_str()
         });
-        let current = status(&candidates, state.selected.get(&platform), supported);
         ui.strong(current.label());
+        if import_first {
+            ui.label(state_guidance(&shown, current, false, false));
+            let clicked = primary_button(ui, IMPORT, !view.background_busy).clicked();
+            if let Some(path) =
+                choose_local_dat_file(ui.ctx(), clicked, "Import a catalogue file (DAT or XML)")
+            {
+                action = Some(DatSourcesPageAction::ImportVerificationData { path });
+            }
+            ui.label(import_sentence(&shown));
+            if let Some((link, publisher)) = download_page(view, &platform) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "No file yet? {publisher} publishes this catalogue on its own page."
+                    ));
+                    if ui.button("Open its download page").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(link));
+                    }
+                });
+            }
+        }
         ui.label("Catalogue installed › compatible catalogue selected › Preview › confirm verification. Games remain Not checked until a content check has completed; catalogue counts are not verified-game counts.");
         if current == Status::NotSupported {
             ui.label("EmuWiz has no recommended verification data for this platform yet. You can still View games and play them. Change setup lets you import compatible data you already have.");
@@ -644,9 +700,10 @@ pub(super) fn show_with_inputs(
         if !ready || chosen.is_some_and(|choice| !choice.compatible) || platform == "Arcade" {
             if chosen.is_some_and(|choice| !choice.compatible) {
                 ui.label("Catalogue selected; platform compatibility is not established yet. Preview must prove compatibility before verification can be confirmed.");
-            } else {
+            } else if !import_first {
+                // Said at the top, above its button, when nothing is installed.
                 ui.label(state_guidance(
-                    &platform,
+                    &shown,
                     current,
                     !candidates.is_empty(),
                     installed_unused,
@@ -806,7 +863,11 @@ pub(super) fn show_with_inputs(
                     action = Some(assign);
                 }
             }
-        } else if primary_button(ui, "Set up verification", !view.background_busy).clicked() {
+        } else if !import_first
+            && primary_button(ui, "Set up verification", !view.background_busy).clicked()
+        {
+            // With nothing installed the import button above is the next
+            // step; "Change setup" below still opens the same card.
             state.setup = true;
         }
         if ui
@@ -827,10 +888,17 @@ pub(super) fn show_with_inputs(
     });
     if state.setup {
         widgets::full_width_card(ui, |ui| {
-            ui.heading(format!("Set up {platform}"));
+            ui.heading(format!("Set up {shown}"));
             ui.label("Import verification data you trust, check it, then save the setup. Installing an emulator is a separate task.");
-            let clicked =
-                primary_button(ui, "Import verification data…", !view.background_busy).clicked();
+            // The same import is the first button of the card above when
+            // nothing is installed for this system; here it stays beside the
+            // list of what is installed.
+            let clicked = if import_first {
+                ui.add_enabled(!view.background_busy, egui::Button::new(IMPORT))
+                    .clicked()
+            } else {
+                primary_button(ui, IMPORT, !view.background_busy).clicked()
+            };
             if let Some(path) =
                 choose_local_dat_file(ui.ctx(), clicked, "Import verification data (DAT or XML)")
             {
@@ -846,7 +914,7 @@ pub(super) fn show_with_inputs(
     if let Some(audit) = view.audit.as_deref()
         && state.result_for.as_ref().is_some_and(|(p, reference, _)| p == &platform &&
             (reference.token() == audit.source_id || matches!(reference, CatalogueRef::Local {source_id, ..} if source_id == &audit.source_id))) {
-        ui.label(format!("Check My Games › {platform} › Verification results"));
+        ui.label(format!("Check My Games › {shown} › Verification results"));
         widgets::full_width_card(ui, |ui| {
             ui.heading("Verification results");
             ui.label(format!("Last check: {} · {}", audit.source_display_name, audit.scan_root_short));

@@ -3,9 +3,12 @@
 //!
 //! The database gives up after its busy wait and reports "database is
 //! locked". That is true but says nothing a player can act on. Only the
-//! wording is decided here: nothing is retried and no lock is looked at. The
-//! cause is not known at this point (another EmuWiz window, or an earlier
-//! task held up by a drive that is not answering), so neither is claimed.
+//! wording is decided here: nothing is retried and no lock is looked at.
+//! What keeps the library busy is not known at this point (another EmuWiz
+//! window, or an earlier task held up by a drive that is not answering), so
+//! neither is claimed. The one exception is a scan of this EmuWiz: it holds
+//! the library from its start to its end, the window knows that it is
+//! running, and [`plain_during_scan`] then names it.
 
 /// What a failed save left behind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,10 +19,15 @@ pub(crate) enum Saved {
     Earlier,
 }
 
-const BUSY: &str = "EmuWiz could not save this because the library is busy with another task.";
-const ADVICE: &str = "Try again shortly. If it keeps happening, close any other EmuWiz window; a \
-                      drive that is not responding can also keep the library busy until it \
+/// The first sentence for a busy library. The same words are used wherever
+/// EmuWiz says this, so keep them in step.
+const BUSY: &str = "EmuWiz is saving something else in your library right now.";
+const ADVICE: &str = "Try again in a moment. If it keeps happening, close any other EmuWiz window; \
+                      a drive that is not responding can also keep the library busy until it \
                       answers.";
+const KEPT_EARLIER: &str = "What was saved before this stays; the rest was not saved.";
+/// The first sentence while a scan of this EmuWiz keeps the library busy.
+const SCANNING: &str = "EmuWiz is scanning your game folders and can't save this yet.";
 
 /// Whether this error text is the database giving up on a busy library.
 pub(crate) fn is_busy(raw: &str) -> bool {
@@ -33,10 +41,45 @@ pub(crate) fn plain(raw: &str, saved: Saved) -> Option<String> {
     is_busy(raw).then(|| {
         let kept = match saved {
             Saved::Nothing => "Nothing was changed, so your change was not saved.",
-            Saved::Earlier => "What was saved before this stays; the rest was not saved.",
+            Saved::Earlier => KEPT_EARLIER,
         };
         format!("{BUSY} {kept} {ADVICE}")
     })
+}
+
+/// The plain message for a library that is busy while a scan of this EmuWiz
+/// is running, or `None` for any other error. The scan is what holds the
+/// library then, so it is named, with the number of files it has looked at
+/// so far, and what can be done about it: wait for it, or cancel it. Closing
+/// other windows would not help, so that advice is not given.
+pub(crate) fn plain_during_scan(raw: &str, saved: Saved, files_looked_at: u64) -> Option<String> {
+    is_busy(raw).then(|| {
+        let files = match files_looked_at {
+            1 => "1 file".to_string(),
+            files => format!("{} files", grouped(files)),
+        };
+        let scanning = format!(
+            "{SCANNING} It will work when the scan finishes ({files} looked at so far); you can \
+             also Cancel the scan."
+        );
+        match saved {
+            Saved::Nothing => scanning,
+            Saved::Earlier => format!("{scanning} {KEPT_EARLIER}"),
+        }
+    })
+}
+
+/// 38421 -> "38,421".
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// The feedback for a failed action: the plain message with the error's
@@ -133,7 +176,7 @@ fn own_process_name() -> Option<String> {
 
 /// Whether this text is already the plain message.
 pub(crate) fn is_plain(message: &str) -> bool {
-    message.starts_with(BUSY)
+    message.starts_with(BUSY) || message.starts_with(SCANNING)
 }
 
 #[cfg(test)]
@@ -169,12 +212,59 @@ mod tests {
         assert_eq!(
             plain(RAW, Saved::Nothing).as_deref(),
             Some(
-                "EmuWiz could not save this because the library is busy with another task. \
-                 Nothing was changed, so your change was not saved. Try again shortly. If it \
-                 keeps happening, close any other EmuWiz window; a drive that is not responding \
-                 can also keep the library busy until it answers."
+                "EmuWiz is saving something else in your library right now. Nothing was \
+                 changed, so your change was not saved. Try again in a moment. If it keeps \
+                 happening, close any other EmuWiz window; a drive that is not responding can \
+                 also keep the library busy until it answers."
             )
         );
+    }
+
+    #[test]
+    fn a_save_refused_while_this_emuwiz_scans_names_the_scan_and_no_other_window() {
+        let shown = plain_during_scan(RAW, Saved::Nothing, 38_421).unwrap();
+        assert_eq!(
+            shown,
+            "EmuWiz is scanning your game folders and can't save this yet. It will work when \
+             the scan finishes (38,421 files looked at so far); you can also Cancel the scan."
+        );
+        assert!(!shown.contains("close any other EmuWiz window"));
+        assert!(!shown.contains("database is locked"));
+        assert!(is_plain(&shown));
+        // One file is "1 file", and a scan that has looked at none yet says so.
+        assert!(
+            plain_during_scan(RAW, Saved::Nothing, 1)
+                .unwrap()
+                .contains("(1 file looked at so far)")
+        );
+        assert!(
+            plain_during_scan(RAW, Saved::Nothing, 0)
+                .unwrap()
+                .contains("(0 files looked at so far)")
+        );
+        // Work saved in steps still says what stayed.
+        let stepped = plain_during_scan(RAW, Saved::Earlier, 7).unwrap();
+        assert!(stepped.ends_with(
+            "(7 files looked at so far); you can also Cancel the scan. What was saved before \
+             this stays; the rest was not saved."
+        ));
+        assert!(!stepped.contains("close any other EmuWiz window"));
+        assert!(is_plain(&stepped));
+        // Any other error keeps its own text, scan or no scan.
+        assert_eq!(
+            plain_during_scan("database error: disk I/O error", Saved::Nothing, 7),
+            None
+        );
+    }
+
+    #[test]
+    fn the_game_list_that_cannot_be_read_gives_the_same_advice() {
+        let shown = load_busy();
+        assert!(shown.starts_with("EmuWiz could not read its saved game list"));
+        assert!(shown.ends_with(
+            "Try again in a moment. If it keeps happening, close any other EmuWiz window; a \
+             drive that is not responding can also keep the library busy until it answers."
+        ));
     }
 
     #[test]

@@ -41,6 +41,9 @@ use crate::launch::cheat_runtime::{
 
 /// The settings as launched, in the launch folder (private).
 pub const AT_LAUNCH_FILE: &str = ".emuwiz-settings-at-launch.cfg";
+/// The packaged settings a new file was started from (only when there was no
+/// settings file at launch).
+pub const TEMPLATE_FILE: &str = ".emuwiz-settings-template.cfg";
 /// Held while one EmuWiz finishes a launch's settings.
 const LOCK_FILE: &str = ".emuwiz-settings.lock";
 
@@ -95,6 +98,11 @@ pub struct SettingsWaiting {
     /// settings journal at all and ignores this part of a marker.
     #[serde(default)]
     pub override_paths: Option<Vec<PathBuf>>,
+    /// There was no settings file at launch (see
+    /// [`SettingsWriteback::absent_at_launch`]); a journal from an earlier
+    /// build has none and reads as `false`.
+    #[serde(default)]
+    pub absent_at_launch: bool,
 }
 
 impl SettingsWaiting {
@@ -126,8 +134,11 @@ pub(crate) fn record(
         .launch_root
         .parent()
         .ok_or("the launch folder has no parent")?;
-    private_new(&w.launch_root.join(AT_LAUNCH_FILE), w.launched.as_bytes())
-        .map_err(|e| e.to_string())?;
+    private_new(
+        &w.launch_root.join(AT_LAUNCH_FILE),
+        &super::without_accounts(w.launched.as_bytes()),
+    )
+    .map_err(|e| e.to_string())?;
     let part = part_for(w, program, launched_at);
     update_settings_waiting(approved, &w.launch_root, |slot| *slot = Some(part))
         .map_err(|e| e.to_string())
@@ -155,6 +166,7 @@ fn part_for(
         reason: None,
         kept_file: None,
         override_paths: w.override_paths.clone(),
+        absent_at_launch: w.absent_at_launch,
     }
 }
 
@@ -228,8 +240,15 @@ pub fn record_style(
     program: Option<&Path>,
     launched_at: Option<LaunchMoment>,
 ) -> Result<(), String> {
-    private_new(&w.launch_root.join(AT_LAUNCH_FILE), w.launched.as_bytes())
-        .map_err(|e| e.to_string())?;
+    private_new(
+        &w.launch_root.join(AT_LAUNCH_FILE),
+        &super::without_accounts(w.launched.as_bytes()),
+    )
+    .map_err(|e| e.to_string())?;
+    if w.absent_at_launch && !w.template.is_empty() {
+        private_new(&w.launch_root.join(TEMPLATE_FILE), w.template.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
     let me = std::process::id();
     write_style(
         &w.launch_root,
@@ -396,6 +415,18 @@ fn state_of(outcome: &Writeback) -> (WaitingState, Option<String>, Option<PathBu
     }
 }
 
+/// The launch copy of the settings holds the player's whole settings, sign-ins
+/// included, so it goes as soon as the result is saved or put aside (never
+/// while the change waits): only a regular file inside the launch's own folder,
+/// never a link or anything else.
+fn remove_launch_copy(copy: &Path, launch_root: &Path) {
+    if copy.starts_with(launch_root)
+        && fs::symlink_metadata(copy).is_ok_and(|m| m.file_type().is_file())
+    {
+        let _ = fs::remove_file(copy);
+    }
+}
+
 /// The launch's own EmuWiz, after its write-back ran (or could not run):
 /// records the outcome; a launch still waiting is handed over to the next
 /// look, which may then finish it while this EmuWiz still runs.
@@ -407,6 +438,7 @@ pub(crate) fn finish_in_session(
     let Some(approved) = launch_root.parent() else {
         return;
     };
+    let mut settled_copy: Option<PathBuf> = None;
     let result = update_settings_waiting(approved, launch_root, |slot| {
         let Some(part) = slot.as_mut() else {
             return;
@@ -421,9 +453,19 @@ pub(crate) fn finish_in_session(
             None => part.reason = why.map(str::to_string),
         }
         part.handed_over = part.waiting();
+        if outcome.is_some() && !part.waiting() {
+            settled_copy = Some(part.copy.clone());
+        }
     });
-    if let Err(error) = result {
-        log::warn!("Cheat launch: the settings journal could not be updated: {error}");
+    match result {
+        Ok(()) => {
+            if let Some(copy) = settled_copy {
+                remove_launch_copy(&copy, launch_root);
+            }
+        }
+        Err(error) => {
+            log::warn!("Cheat launch: the settings journal could not be updated: {error}");
+        }
     }
 }
 
@@ -720,7 +762,10 @@ pub(crate) fn resume_with(
                         true,
                     );
                 }
-                Ok(()) if state != WaitingState::Waiting => place.finished(&root),
+                Ok(()) if state != WaitingState::Waiting => {
+                    place.finished(&root);
+                    remove_launch_copy(&part.copy, &root);
+                }
                 Ok(()) => {}
             }
             item(state, reason, kept, true)
@@ -762,6 +807,15 @@ pub(crate) fn resume_with(
             kept_dir: part.kept_dir.clone(),
             game: part.game.clone(),
             override_paths: part.override_paths.clone(),
+            absent_at_launch: part.absent_at_launch,
+            template: if part.absent_at_launch {
+                read_regular(&root.join(TEMPLATE_FILE))
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
         };
         // Checked again with the lock held (it may have waited): RetroArch
         // from this launch, or the player's own, may be open by now.

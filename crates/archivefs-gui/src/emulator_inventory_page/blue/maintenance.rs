@@ -65,6 +65,42 @@ fn prefs_file() -> Option<PathBuf> {
     MaintenancePrefs::default_path()
 }
 
+/// What one Flatpak update is reported as: "updated" only when the installed
+/// build really changed.
+fn one_flatpak_words(emulator: &str, changed: bool) -> String {
+    if changed {
+        format!("{emulator} updated. Undo is available.")
+    } else {
+        format!("{emulator} already is the newest version. Nothing was changed.")
+    }
+}
+
+/// The result of "Update all": each group is named only when it has members.
+fn all_flatpaks_words(
+    done: &[String],
+    current: &[String],
+    failed: &[String],
+) -> Result<String, String> {
+    let mut words = Vec::new();
+    if !done.is_empty() {
+        words.push(format!("Updated: {}.", done.join(", ")));
+    }
+    if !current.is_empty() {
+        words.push(format!(
+            "Already the newest version: {}.",
+            current.join(", ")
+        ));
+    }
+    if failed.is_empty() {
+        if words.is_empty() {
+            words.push("Nothing needed an update.".into());
+        }
+        return Ok(words.join(" "));
+    }
+    words.push(format!("Not updated: {}", failed.join("; ")));
+    Err(words.join(" "))
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -400,7 +436,7 @@ impl EmulatorInventoryPageState {
                                 &dir,
                                 UpdateTrigger::User,
                             )
-                            .map(|_| format!("{emulator} updated. Undo is available."))
+                            .map(|record| one_flatpak_words(&emulator, record.changed()))
                             .map_err(|e| format!("{emulator} was not updated: {e}")),
                         )
                     },
@@ -430,6 +466,7 @@ impl EmulatorInventoryPageState {
                     "Updating your Flatpak emulators…",
                     move |_| {
                         let mut done = Vec::new();
+                        let mut current = Vec::new();
                         let mut failed = Vec::new();
                         for (app_id, emulator) in jobs {
                             match maint::flatpak_update_user(
@@ -438,19 +475,12 @@ impl EmulatorInventoryPageState {
                                 &dir,
                                 UpdateTrigger::User,
                             ) {
-                                Ok(_) => done.push(emulator),
+                                Ok(record) if record.changed() => done.push(emulator),
+                                Ok(_) => current.push(emulator),
                                 Err(e) => failed.push(format!("{emulator}: {e}")),
                             }
                         }
-                        if failed.is_empty() {
-                            JobDone::Maintenance(Ok(format!("Updated: {}.", done.join(", "))))
-                        } else {
-                            JobDone::Maintenance(Err(format!(
-                                "Updated: {}. Not updated: {}",
-                                done.join(", "),
-                                failed.join("; ")
-                            )))
-                        }
+                        JobDone::Maintenance(all_flatpaks_words(&done, &current, &failed))
                     },
                 );
             }
@@ -768,5 +798,31 @@ impl EmulatorInventoryPageState {
         // What was planned is out of date after any action.
         self.blue.plan.clear();
         self.refresh_maintenance_records();
+        // The card's version comes from a fresh read made after the action.
+        self.read_installations_again();
+    }
+}
+
+#[cfg(test)]
+mod words_tests {
+    use super::{all_flatpaks_words, one_flatpak_words};
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    #[test]
+    fn a_flatpak_is_called_updated_only_when_its_build_changed() {
+        assert!(one_flatpak_words("Stella", true).contains("updated. Undo"));
+        let same = one_flatpak_words("Stella", false);
+        assert!(
+            !same.contains("updated") && !same.contains("Undo"),
+            "{same}"
+        );
+
+        let all = all_flatpaks_words(&names(&["A"]), &names(&["B"]), &[]).unwrap();
+        assert_eq!(all, "Updated: A. Already the newest version: B.");
+        let none = all_flatpaks_words(&[], &[], &names(&["C: no connection"])).unwrap_err();
+        assert_eq!(none, "Not updated: C: no connection");
     }
 }

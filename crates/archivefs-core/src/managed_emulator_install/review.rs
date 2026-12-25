@@ -283,6 +283,7 @@ fn inspect_destination(
     parent: &Path,
     destination: &Path,
 ) -> Result<(PathBuf, u64), String> {
+    use crate::emulator_update::directory_is_private;
     use std::os::unix::fs::MetadataExt;
     if !root.is_absolute()
         || root
@@ -294,7 +295,6 @@ fn inspect_destination(
     let mut path = PathBuf::new();
     let mut ancestor = PathBuf::new();
     let mut root_device = None;
-    let uid = unsafe { libc::geteuid() };
     for component in parent.components() {
         path.push(component.as_os_str());
         match fs::symlink_metadata(&path) {
@@ -308,11 +308,12 @@ fn inspect_destination(
                 // A private root below an attacker-writable ancestor is not
                 // stable. Root-owned sticky shared roots (e.g. /tmp) protect
                 // user-owned children; other shared/unowned ancestors refuse.
-                if !path.starts_with(root)
-                    && ((meta.uid() != uid && meta.uid() != 0)
-                        || (meta.mode() & 0o022 != 0
-                            && !(meta.uid() == 0 && meta.mode() & 0o1000 != 0)))
-                {
+                // A person's own folder follows the update path's rule: 0775
+                // (the usual `umask 0002`) is theirs alone when their group
+                // has nobody else in it.
+                let system_folder =
+                    meta.uid() == 0 && (meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0);
+                if !path.starts_with(root) && !system_folder && !directory_is_private(&path) {
                     return Err(format!(
                         "Destination ancestor ownership or shared write permissions are unsafe: {}",
                         path.display()
@@ -320,7 +321,7 @@ fn inspect_destination(
                 }
                 // The chosen root and its descendants must be privately owned.
                 if path.starts_with(root) {
-                    if meta.uid() != uid || meta.mode() & 0o022 != 0 {
+                    if !directory_is_private(&path) {
                         return Err(format!(
                             "Destination must be owned by this user and not writable by other users: {}",
                             path.display()
@@ -649,6 +650,51 @@ mod tests {
         let review = review_appimage_install(&root, &plan, None);
         assert!(review.refusals.iter().any(|s| s.contains("already exists")));
         assert_eq!(fs::read(saved).unwrap(), b"config");
+    }
+    /// Independent of the account's group: 0755 is accepted, 0777 is not,
+    /// for the folder itself and for the one above it.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_only_i_can_write_is_accepted_and_one_anyone_can_write_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, plan, _) = fixture();
+        let root = dir.path().join("data");
+        fs::create_dir(&root).unwrap();
+        for (above, own, accepted) in [
+            (0o755, 0o755, true),
+            (0o777, 0o755, false),
+            (0o755, 0o777, false),
+        ] {
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(above)).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(own)).unwrap();
+            let refusals = review_appimage_install(&root, &plan, None).refusals;
+            let refused = refusals
+                .iter()
+                .any(|s| s.contains("ancestor ownership") || s.contains("owned by this user"));
+            assert_eq!(refused, !accepted, "{above:o}/{own:o}: {refusals:?}");
+        }
+    }
+    /// The owner's home folder is 0775 with a group of its own: the review
+    /// refused it, the update path did not (found in the window, 2026-12-25).
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_only_the_persons_own_group_can_write_is_accepted_like_an_update() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, plan, _) = fixture();
+        let root = dir.path().join("data");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o775)).unwrap();
+        let private = crate::emulator_update::directory_is_private(dir.path());
+        let refused = review_appimage_install(&root, &plan, None)
+            .refusals
+            .iter()
+            .any(|s| s.contains("ancestor ownership") || s.contains("owned by this user"));
+        // Both answers must agree, whatever this account's group is.
+        assert_eq!(refused, !private);
+        if !private {
+            eprintln!("SKIPPED: this account's group is not private, so 0775 is refused");
+        }
     }
     #[cfg(unix)]
     #[test]

@@ -31,6 +31,7 @@ mod collection_reconcile;
 mod collections;
 mod confirmed_folders_page;
 mod copy_button;
+mod custom_emulators;
 mod dat_auto_update;
 #[cfg(test)]
 mod dat_exact_tests;
@@ -125,6 +126,7 @@ mod media_sets;
 mod museum_copies;
 mod museum_explore;
 mod museum_library;
+mod museum_starts;
 mod page_reads;
 #[cfg(test)]
 pub(crate) use media_sets::{
@@ -132,6 +134,7 @@ pub(crate) use media_sets::{
     remove_as_the_page_does, shown_after_library_load,
 };
 mod controller_panel;
+mod duckstation_style;
 mod enhancements_panel;
 mod media_sets_tool;
 mod media_sources;
@@ -237,6 +240,7 @@ mod save_tracking;
 mod saves_states;
 mod scan_history;
 mod scan_pause;
+mod scan_stopped;
 #[cfg(test)]
 mod scummvm_journey_tests;
 mod session_tracking;
@@ -826,6 +830,7 @@ pub(super) struct App {
     bezel: bezel::BezelPanelState,
     picture_style: picture_style::PictureStyleState,
     ps2_style: ps2_style::Ps2StyleState,
+    duckstation_style: duckstation_style::DuckStationStyleState,
     enhancements: enhancements_panel::EnhancementsState,
     pcsx2_controller: controller_panel::ControllerState,
     hackhash: hackhash::HackHashPageState,
@@ -1040,6 +1045,7 @@ impl App {
             bezel: bezel::BezelPanelState::default(),
             picture_style: picture_style::PictureStyleState::default(),
             ps2_style: ps2_style::Ps2StyleState::default(),
+            duckstation_style: duckstation_style::DuckStationStyleState::default(),
             enhancements: enhancements_panel::EnhancementsState::default(),
             pcsx2_controller: controller_panel::ControllerState::default(),
             hackhash: hackhash::HackHashPageState::new(),
@@ -1443,11 +1449,18 @@ impl App {
         self.reading_succeeded(LOADING_LIBRARY);
         self.scan_pause
             .library_arrived(library.scan_stopped_at.as_ref());
+        // A scan stopped with Cancel says so, and what it had already saved.
+        // A paused scan has its own line with Resume instead.
+        let stopped = scan_stopped::said(library.scan_stopped, self.scan_pause.paused().is_some());
         // One settle per job: a scan that skipped
         // unreadable folders is "Needs attention",
         // never a plain success (Night Watch S06-06).
         let loaded = format!(
-            "{} games available to browse. Original game files were not changed.{}{}",
+            "{}{} games available to browse. Original game files were not changed.{}{}",
+            stopped
+                .as_deref()
+                .map(|stopped| format!("{stopped} "))
+                .unwrap_or_default(),
             browse_play::thousands(library.total()),
             library
                 .scan_note
@@ -1478,6 +1491,9 @@ impl App {
                 });
             }
             None => self.activity.finish(id, loaded, None),
+        }
+        if let Some(stopped) = stopped {
+            add_to_notice(&mut self.notice, scan_stopped::notice(stopped));
         }
         // Verdicts this library was read with need no second load.
         self.catalogue_verdicts_seen = self.catalogue_verdicts_seen.max(library.catalogue_verdicts);
@@ -3696,6 +3712,8 @@ impl App {
         self.artwork.begin_frame(context);
         self.imagery.begin_frame(context);
         let library = self.library.clone();
+        // While a scan of this EmuWiz runs, a save the library refuses says so.
+        self.collections.scanning = self.scan_job.map(|_| self.scan_pause.files_looked_at());
         self.collections.poll(&library);
         self.one_per_game.poll(&library);
         for taken in 1..=EVENTS_A_FRAME {
@@ -3708,7 +3726,12 @@ impl App {
             }
             match event {
                 Event::Started(id) => self.activity.start(id),
-                Event::Progress { id, progress } => self.activity.update_progress(id, progress),
+                Event::Progress { id, progress } => {
+                    if self.scan_job == Some(id) {
+                        self.scan_pause.scan_said(&progress);
+                    }
+                    self.activity.update_progress(id, progress)
+                }
                 // Only for the load still wanted (an older load's part is
                 // dropped), and only while no library is shown: a reload keeps
                 // the rows and verdicts on screen until the whole one is read,
@@ -4737,10 +4760,19 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         archivefs_core::identity_source::hashing::mark_interface_thread();
+        // The Emulators card asks for the installations to be read again after
+        // a copy was installed beside, undone or chosen.
+        if native_workflows::take_installations_changed(ui.ctx()) {
+            self.refresh_environment(ui.ctx());
+        }
         if std::mem::take(&mut self.pcsx2_controller.open_setup)
             | std::mem::take(&mut self.ps2_style.open_setup)
         {
             setup_target::request(ui.ctx(), "PCSX2");
+            self.go(Route::Section(Section::Emulators));
+        }
+        if std::mem::take(&mut self.duckstation_style.open_setup) {
+            setup_target::request(ui.ctx(), "DuckStation");
             self.go(Route::Section(Section::Emulators));
         }
         // A frame that stalls says where it was (never in tests).

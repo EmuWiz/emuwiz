@@ -55,49 +55,51 @@ viewer, your emulators, Flatpak or AppImage emulators, RomM, and online DAT or
 artwork services. A missing optional tool does not stop EmuWiz starting; the
 related feature just reports what is missing.
 
-## 2. Follow Setup & Doctor
+## 2. Follow the first steps
 
-On a fresh install, open **Setup & Doctor** from the sidebar. It explains what
-is set up and what still needs attention, and it is useful even with an empty
-library.
+On a fresh install EmuWiz opens on a **Welcome** page with one first step:
+**Choose my games folder**. EmuWiz adds the folder and looks through it, then
+shows what to do next. Adding a folder does not move or rename anything in it.
 
-A sensible order:
+**Setup & Doctor** explains what is set up and what still needs attention, and
+it is useful even with an empty library. Open it from the **Setup status** card
+on **Home**. It shows five steps:
 
-1. Open **Sources** and add the folder or folders that contain your games.
-   Adding a folder does not move or rename anything in it.
-2. Let EmuWiz scan. It builds its own catalogue and leaves your files alone.
-3. Open **Emulator Setup** and choose the emulator you want to use. Finding a
-   program is not proof that a game will start.
-4. Add the system software the emulator needs on **BIOS / Firmware**. EmuWiz
-   reports what it finds, but it does not download BIOS or firmware. Get those
-   from a source you are allowed to use.
-5. Use **Check Games** to review unknown, damaged or mismatched items.
-6. Select a game and use **Launch**. EmuWiz re-checks the game, its files, the
-   emulator and the required firmware first.
+1. **Games folder**: the folder or folders that contain your games. EmuWiz
+   builds its own catalogue from them and leaves your files alone.
+2. **Emulators**: the emulators EmuWiz found and what they still need. Finding
+   a program is not proof that a game will start.
+3. **Game identification data**: the catalogues in **DAT Catalogues** that
+   EmuWiz checks your games against.
+4. **System software**: the BIOS or firmware an emulator needs. EmuWiz reports
+   what it finds, but it does not download BIOS or firmware. Get those from a
+   source you are allowed to use.
+5. **Ready to play**: open a game in **Game Library** and press **Play**.
+   EmuWiz re-checks the game, its files, the emulator and the required firmware
+   first.
 
 ## 3. Find your way around
 
-The sidebar groups the main areas:
+The sidebar has four groups:
 
-- **Home**, **Games**, **Platforms** and **Museum** to browse your library.
-- **Setup & Doctor**, **Emulator Setup** and **BIOS / Firmware** for setup.
-- **Check Games** and **Problems & Repair** to find and fix problems. Repairs
-  show a preview first, and **Problems & Repair** also has a review of games
-  that EmuWiz can no longer find.
-- **Duplicates** for exact duplicates and for the same game stored in two
-  formats (for example CUE/BIN and CHD, or different N64 byte orders). Extra
-  copies go to a recoverable holding folder, never straight to deletion.
-- **Multi-disc games** shows which disc sets look complete. It only reads;
-  nothing is changed or launched from it.
-- **Storage** shows where your space is going. It only looks.
-- **Organisation** plans a separate, tidy library (see below).
-- **Converter**, **Tape Inspector** and **Mods & Cheats** are specialist tools.
-- **Sources**, **DAT Catalogues** and **RomM Library** manage where information
-  comes from. **RomM Library** is a read-only browser for a RomM server you
-  already run.
-- **Saves & States**, **Activity**, **History** and **Settings**. **Advanced**
-  holds specialist tools and opens the specialist interface in a separate
-  window; opening it changes nothing.
+- **Home**: **Home**, **What's New** and **Recently Played**.
+- **Your collection**: **Game Library** to browse, search and open your games;
+  **Identify Games** to check games against trusted catalogues; **Detect
+  Systems** to work out which system each game belongs to; **Rename Games** to
+  preview verified file names and rename, with Undo; **Organise Library** to
+  arrange your collection into tidy folders; **Duplicates** for exact copies
+  (extra copies go to a recoverable holding folder, never straight to
+  deletion); **Game Collections**; **Library Views**, which show your library as
+  folders of links without moving your games; and **Artwork**.
+- **Play & customise**: **Emulators**, **Cheats Centre**, **Save Centre**,
+  **Memory Cards**, **Mods & Patches**, **ROSETTA Museum**, **Research Centre**
+  and **Graphics**.
+- **Manage & maintain**: **DAT Catalogues**, **Storage**, **Import & Export**,
+  **Repair & Recovery**, **History & Undo**, **Settings** and **All Tools**.
+
+**All Tools** searches every tool and page, including those without a sidebar
+entry of their own, such as **Emulator Setup**, **BIOS / Firmware** and **Tape
+Inspector**.
 
 Mr Wiz tips and plain-language messages explain results as you go. Technical
 detail is kept under **Details** or **Why** sections.
@@ -108,7 +110,7 @@ EmuWiz keeps your original collection separate from any output library:
 
 - **Rename** changes names in the folder you chose, so it changes your
   originals. Preview it first. It is journaled so it can be reviewed in
-  **History**.
+  **History & Undo**.
 - **Move** changes where original files live. Treat it as a real filesystem
   change.
 - **Linked library** makes a separate view using links. Originals are not moved
@@ -130,8 +132,8 @@ result can be reviewed in **History & Undo**.
 
 ## Mods and cheats
 
-In **Mods & Cheats**, pick a game, look at the compatibility notes and preview
-the proposed change. Apply it only when the preview shows the exact files and
+In **Mods & Patches** or **Cheats Centre**, pick a game, look at the
+compatibility notes and preview the proposed change. Apply it only when the preview shows the exact files and
 action. Changes use the same history and rollback paths as other operations
 where the emulator supports them. A mod that only matches by file name is never
 treated as proof it fits your game.
@@ -146,10 +148,16 @@ Keep these apart:
 - **system storage** is emulator configuration or virtual storage.
 
 Savestates can depend on the emulator, its version and settings, so they are not
-guaranteed to work after an emulator update or in a different emulator. The
-**Saves & States** page looks and explains; it does not change saves. Export and
-restore for supported PS1/PS2 memory cards live in the PS1/PS2 Save Vault in the
-specialist interface. EmuWiz does not offer a universal save restore.
+guaranteed to work after an emulator update or in a different emulator.
+
+**Save Centre** in the sidebar lists your saves, and restoring is done in the
+main window. On a game's **Saves & States** page, **Preview restore…** on a
+snapshot shows what would change before anything is written, and a restore can
+be undone afterwards. Memory cards are backed up and exported in **Memory
+Cards**, and a card's backup is put back with **Restore…** in the **Save
+Manager**. EmuWiz does not offer a universal save restore: save states can be
+restored only for RetroArch, FS-UAE and Snes9x, and where a save cannot be
+restored the page says so.
 
 ## MAME and arcade data
 
@@ -160,15 +168,15 @@ verification data**.
 
 ## If something is not ready
 
-Trust the wording in **Problems & Repair**, **Setup & Doctor** and **Emulator
+Trust the wording in **Repair & Recovery**, **Setup & Doctor** and **Emulator
 Setup**. In particular:
 
 - **BIOS needed** means get and add the required system software;
 - **selected path missing** means reconnect the drive or choose the emulator
   again;
 - **DAT path missing** means restore or reselect the DAT, not rescan blindly;
-- an interrupted operation should be reviewed in **History** before you start
-  another one.
+- an interrupted operation should be reviewed in **History & Undo** before you
+  start another one.
 
 Your files are not changed just because a check reports a problem.
 

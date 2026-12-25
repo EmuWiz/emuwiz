@@ -685,6 +685,7 @@ fn a_persons_chosen_title_does_not_back_a_saved_disk_order() {
     let names = ["Orbit (USA) (Disc 1)", "Orbit (USA) (Disc 2)"];
     let (set, paths) = catalogue_set(&root, MediaFamily::Optical, &names, Some(2));
     let summary_for = |name: &str| LibraryDatIdentitySummary {
+        cue_sheet_differs: false,
         person_choice: None,
         verification_state: DatVerificationState::VerifiedSingleMatch {
             algorithm: "SHA-1".into(),

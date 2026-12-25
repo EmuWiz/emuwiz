@@ -491,10 +491,20 @@ impl ArchiveFsApp {
             self.invalidate_duckstation_resolution();
             self.invalidate_ppsspp_resolution();
         }
-        // Below the main controls on purpose: neither resolver panel may push
-        // the page's primary actions further down.
-        self.show_duckstation_profile_resolution(ui, context);
-        self.show_ppsspp_profile_resolution(ui, context);
+        // Below the main controls on purpose, and shut: these two read-outs are
+        // technical detail; the card above is what Play really does.
+        egui::CollapsingHeader::new("Advanced details")
+            .id_salt("emulator-setup-advanced-details")
+            // Tests read the panels inside, so they start open there.
+            .default_open(cfg!(test))
+            .show(ui, |ui| {
+                ui.label(
+                    "How EmuWiz looked at DuckStation and PPSSPP. For your information only: \
+                     the cards above show what happens when you press Play.",
+                );
+                self.show_duckstation_profile_resolution(ui, context);
+                self.show_ppsspp_profile_resolution(ui, context);
+            });
         ui.add_space(theme::SECTION_GAP);
         // The managed-emulator download catalogue is always shown: a beginner
         // must be able to see whether an emulator is installed, available to
@@ -1699,12 +1709,12 @@ impl ArchiveFsApp {
         let mut recheck = false;
         widgets::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong("DuckStation: shared resolver selection");
+                ui.strong("DuckStation: copies EmuWiz looked at");
                 recheck = ui.button("Re-check").clicked();
             });
             ui.label(
                 egui::RichText::new(
-                    "This is EmuWiz's shared resolver selection. Launch uses this result for DuckStation; Cheats & Mods is not connected to it yet. Changing saved preferences is not supported here yet.",
+                    "What EmuWiz found for DuckStation. Use the card above to change which copy starts.",
                 )
                 .small()
                 .color(theme::muted(ui)),
@@ -1803,12 +1813,12 @@ impl ArchiveFsApp {
         let mut recheck = false;
         widgets::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong("PPSSPP: shared resolver recommendation (preview)");
+                ui.strong("PPSSPP: copies EmuWiz looked at");
                 recheck = ui.button("Re-check PPSSPP").clicked();
             });
             ui.label(
                 egui::RichText::new(
-                    "This is what EmuWiz's shared resolver recommends. Launch and Cheats & Mods are not connected to it yet, so it does not guarantee which installation they use. Changing saved preferences is not supported here yet.",
+                    "What EmuWiz found for PPSSPP. Use the card above to change which copy starts.",
                 )
                 .small()
                 .color(theme::muted(ui)),

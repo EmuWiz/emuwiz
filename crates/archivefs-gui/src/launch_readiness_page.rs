@@ -80,6 +80,7 @@ pub(crate) mod cemu;
 mod cemu_stop;
 mod classic_pokes;
 pub(crate) mod controller_readiness;
+mod custom;
 pub(crate) mod desmume;
 pub(crate) mod dosbox;
 #[path = "launch_readiness_page/flycast.rs"]
@@ -828,6 +829,7 @@ impl TypedLaunchRequest {
             Self::Standalone(StandaloneLaunchRequest::Desmume(_)) => vec![desmume::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::SameBoy(_)) => vec![sameboy::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Mgba(_)) => vec![mgba::LIMITATION],
+            Self::Standalone(StandaloneLaunchRequest::Custom(_)) => vec![custom::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Rmg(_)) => vec![rmg::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Stella(_)) => vec![stella::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Hatari(request)) => request.caveats(),
@@ -873,6 +875,7 @@ impl TypedLaunchRequest {
             Self::Standalone(StandaloneLaunchRequest::Ryujinx(request)) => request.status_label(),
             Self::Standalone(
                 StandaloneLaunchRequest::Mgba(_)
+                | StandaloneLaunchRequest::Custom(_)
                 | StandaloneLaunchRequest::Rmg(_)
                 | StandaloneLaunchRequest::Stella(_)
                 | StandaloneLaunchRequest::Snes9x(_),
@@ -1014,8 +1017,6 @@ pub(crate) enum GamerPlayAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GamerResolverNoticeKind {
-    /// The preferred DuckStation was bypassed; a healthy alternative is used.
-    PreferredFallback,
     /// The resolver refused: the pinned (or only) choice is unavailable and
     /// nothing else is substituted.
     Blocked,
@@ -1037,29 +1038,9 @@ pub(crate) struct GamerResolverNotice {
     pub(crate) lines: Vec<String>,
 }
 
-/// The last two path components, so a deep path stays recognisable in one row.
-fn compact_path(path: &std::path::Path) -> String {
-    let parts: Vec<_> = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    let tail = &parts[parts.len().saturating_sub(2)..];
-    if tail.is_empty() {
-        path.display().to_string()
-    } else {
-        tail.join("/")
-    }
-}
-
 impl GamerResolverNotice {
     pub(crate) fn heading(&self) -> &'static str {
         match self.kind {
-            GamerResolverNoticeKind::PreferredFallback => {
-                "Using a different DuckStation than you preferred"
-            }
             GamerResolverNoticeKind::Blocked => {
                 "DuckStation is blocked: your choice is unavailable"
             }
@@ -1080,7 +1061,7 @@ fn plan_targets_duckstation(plan: &LaunchPlan) -> bool {
     })
 }
 
-/// The resolver's fallback or refusal for the game on screen, or `None` when
+/// The resolver's refusal or warning for the game on screen, or `None` when
 /// the selection was exactly what the user chose (or AUTO found), when the
 /// plan has no DuckStation candidate, or when a different emulator is what
 /// Play would actually start.
@@ -1119,33 +1100,9 @@ pub(crate) fn gamer_resolver_notice(
                 "EmuWiz will not use any other DuckStation installation.".into(),
             ],
         },
-        Authority::Authorised {
-            executable,
-            profile_root,
-            fallback,
-            why,
-            notes,
-            ..
-        } => {
+        Authority::Authorised { notes, .. } => {
             let mut lines = Vec::new();
             let mut summary = Vec::new();
-            if *fallback {
-                summary.push(format!(
-                    "Your preferred DuckStation is unavailable, so EmuWiz is using {}.",
-                    compact_path(executable)
-                ));
-                summary.push(format!(
-                    "{} Your saved preference was not changed.",
-                    why.join(" ")
-                ));
-                lines.push(format!(
-                    "Your preferred DuckStation is unavailable, so EmuWiz is using {} with settings in {}.",
-                    executable.display(),
-                    profile_root.display()
-                ));
-                lines.extend(why.iter().cloned());
-                lines.push("Your saved preference was not changed.".into());
-            }
             let notes: Vec<String> = notes
                 .iter()
                 .filter(|note| note.contains("preferred") || note.contains("could not be read"))
@@ -1158,11 +1115,7 @@ pub(crate) fn gamer_resolver_notice(
             }
             GamerResolverNotice {
                 summary,
-                kind: if *fallback {
-                    GamerResolverNoticeKind::PreferredFallback
-                } else {
-                    GamerResolverNoticeKind::Warning
-                },
+                kind: GamerResolverNoticeKind::Warning,
                 lines,
             }
         }
@@ -1242,15 +1195,20 @@ pub(crate) fn zip_pcsx2_firmware(
 
 /// The serial the library knows for the game on screen, from the same card
 /// the ordinary Play reads (PlayStation 2 when `ps2`, else PlayStation).
-pub(crate) fn known_zip_serial(input: &LaunchReadinessInput, ps2: bool) -> Option<String> {
+pub(crate) fn known_zip_serial(input: &LaunchReadinessInput, system: &str) -> Option<String> {
     let LaunchReadinessInput::Plan {
-        pcsx2, duckstation, ..
+        pcsx2,
+        duckstation,
+        ppsspp,
+        ..
     } = input
     else {
         return None;
     };
-    if ps2 {
+    if system.eq_ignore_ascii_case("PS2") {
         pcsx2.as_ref()?.verified_ps2_serial.clone()
+    } else if system.eq_ignore_ascii_case("PSP") {
+        ppsspp.as_ref()?.verified_psp_disc_id.clone()
     } else {
         duckstation.as_ref()?.verified_ps1_serial.clone()
     }
@@ -1696,6 +1654,11 @@ fn candidate_launch_request(
             StandaloneLaunchRequest::Mgba(request),
         ));
     }
+    if let Some(Ok(request)) = custom::offer_for(plan, candidate) {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Custom(request),
+        ));
+    }
     if let Some(Ok(request)) = rmg::offer_for(plan, candidate) {
         return Some(TypedLaunchRequest::Standalone(
             StandaloneLaunchRequest::Rmg(request),
@@ -2046,6 +2009,7 @@ pub(crate) enum StandaloneProcess {
     Mame(archivefs_core::launch::process_spawn::WatchedProcess),
     Tsugaru(archivefs_core::launch::process_spawn::WatchedProcess),
     Mgba(archivefs_core::launch::process_spawn::WatchedProcess),
+    Custom(archivefs_core::launch::process_spawn::WatchedProcess),
     Desmume(archivefs_core::launch::process_spawn::WatchedProcess),
     Stella(archivefs_core::launch::process_spawn::WatchedProcess),
     /// Atari800 in its private scratch workspace; the sandbox owns cleanup.
@@ -2692,7 +2656,7 @@ impl StandaloneLaunchState {
                     StandaloneProcess::ShadPs4(p) => p.poll().is_some(),
                     StandaloneProcess::Mame(p) => p.poll().is_some(),
                     StandaloneProcess::Tsugaru(p) => p.poll().is_some(),
-                    StandaloneProcess::Mgba(p) => p.poll().is_some(),
+                    StandaloneProcess::Mgba(p) | StandaloneProcess::Custom(p) => p.poll().is_some(),
                     StandaloneProcess::Desmume(p) => p.poll().is_some(),
                     StandaloneProcess::Stella(p) => p.poll().is_some(),
                     #[cfg(target_os = "linux")]
@@ -2793,7 +2757,9 @@ impl StandaloneLaunchState {
             return None;
         };
         let report = match process {
-            StandaloneProcess::Mgba(p) | StandaloneProcess::Tsugaru(p) => p.exit_report(),
+            StandaloneProcess::Mgba(p)
+            | StandaloneProcess::Custom(p)
+            | StandaloneProcess::Tsugaru(p) => p.exit_report(),
             StandaloneProcess::Desmume(p) => p.exit_report(),
             StandaloneProcess::Stella(p) => p.exit_report(),
             StandaloneProcess::Hatari(p) => p.exit_report(),
@@ -2822,6 +2788,9 @@ impl StandaloneLaunchState {
                 process
                     .stopped_early_report()
                     .and_then(|report| exit_failure_text("Xenia", report))
+            }
+            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Custom(process)))) => {
+                process.exit_report().and_then(custom::exit_failure)
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Mgba(process)))) => {
                 process.exit_report().and_then(mgba::exit_failure)
@@ -3131,6 +3100,7 @@ pub(crate) enum StandaloneLaunchRequest {
     MameSoftware(mame_software::Request),
     Tsugaru(tsugaru::Request),
     Mgba(mgba::Request),
+    Custom(custom::Request),
     Desmume(desmume::Request),
     Stella(stella::Request),
     #[cfg(target_os = "linux")]
@@ -3218,6 +3188,7 @@ impl StandaloneLaunchRequest {
             Self::Mame(_) | Self::MameSoftware(_) => "MAME",
             Self::Tsugaru(_) => "Tsugaru",
             Self::Mgba(_) => "mGBA",
+            Self::Custom(_) => "Your emulator",
             Self::Desmume(_) => "DeSmuME",
             Self::Stella(_) => "Stella",
             #[cfg(target_os = "linux")]
@@ -3245,6 +3216,7 @@ impl StandaloneLaunchRequest {
                 "xemu" => "xemu",
                 "duckstation" => "DuckStation",
                 "pcsx2" => "PCSX2",
+                "ppsspp" => "PPSSPP",
                 _ => "Xenia",
             },
             Self::FsUaeAdf(_) | Self::FsUaeIpfZip(_) => "FS-UAE",
@@ -3269,6 +3241,7 @@ impl StandaloneLaunchRequest {
             Self::MameSoftware(r) => r.key(),
             Self::Tsugaru(r) => r.key(),
             Self::Mgba(r) => r.key(),
+            Self::Custom(r) => r.key(),
             Self::Desmume(r) => r.key(),
             Self::Stella(r) => r.key(),
             #[cfg(target_os = "linux")]
@@ -3329,6 +3302,7 @@ impl StandaloneLaunchRequest {
                 .map_err(|e| format!("{:?}: {}", e.kind, e.detail)),
             Self::Tsugaru(r) => r.execute().map(StandaloneProcess::Tsugaru),
             Self::Mgba(r) => r.execute().map(StandaloneProcess::Mgba),
+            Self::Custom(r) => r.execute().map(StandaloneProcess::Custom),
             Self::Desmume(r) => r.execute().map(StandaloneProcess::Desmume),
             Self::Stella(r) => r.execute().map(StandaloneProcess::Stella),
             #[cfg(target_os = "linux")]
@@ -6062,7 +6036,7 @@ fn launch_error_message(error: &LaunchExecutionError) -> (&'static str, String) 
                     "This game's file is no longer available where it was last seen."
                 }
                 LaunchPreflightErrorKind::ContentRequiresMount => {
-                    "This game's content needs to be mounted before it can launch."
+                    "EmuWiz could not start this game from inside its archive. Technical details say why. An unpacked copy of the game may work. Nothing was started."
                 }
                 LaunchPreflightErrorKind::IdentityUnresolved
                 | LaunchPreflightErrorKind::IdentityMismatch => {
@@ -7169,6 +7143,7 @@ fn emulator_display_name(adapter_id: &str) -> &str {
         "azahar" => "Azahar",
         "beebjit" => "beebjit",
         "caprice32" => "Caprice32",
+        "custom" => "An emulator you added",
         "cemu" => "Cemu",
         "desmume" => "DeSmuME",
         "dolphin" => "Dolphin",
@@ -7244,6 +7219,14 @@ fn target_labels(target: &LaunchTarget) -> (String, String) {
             profile_id,
             profile_path,
         } => {
+            if *adapter_id == archivefs_core::launch::CUSTOM_STANDALONE_ADAPTER {
+                let name = archivefs_core::custom_emulator::display_name(profile_id)
+                    .unwrap_or_else(|| "An emulator you added".to_owned());
+                return (
+                    format!("{name} (an emulator you added)"),
+                    format!("Profile {profile_id}"),
+                );
+            }
             let name = emulator_display_name(adapter_id);
             (
                 match copy_words(profile_id, profile_path.as_deref()) {
@@ -8708,6 +8691,8 @@ fn show_candidate(
         );
         let mgba_offer = mgba::offer_for(plan, candidate);
         let mgba_blocked = matches!(mgba_offer, Some(Err(_)));
+        let custom_offer = custom::offer_for(plan, candidate);
+        let custom_blocked = matches!(custom_offer, Some(Err(_)));
         let desmume_offer = desmume::offer_for(plan, candidate);
         let desmume_blocked = matches!(desmume_offer, Some(Err(_)));
         let stella_offer = stella::offer_for(plan, candidate);
@@ -8735,6 +8720,7 @@ fn show_candidate(
         let readiness_override = (strict_mame_blocked
             || installation_blocked
             || mgba_blocked
+            || custom_blocked
             || desmume_blocked
             || stella_blocked
             || atari800_blocked
@@ -8904,6 +8890,9 @@ fn show_candidate(
         }
         if let Some(offer) = mgba_offer {
             mgba::show_offer(ui, standalone_launch_state, offer);
+        }
+        if let Some(offer) = custom_offer {
+            custom::show_offer(ui, standalone_launch_state, offer);
         }
         if let Some(offer) = desmume_offer {
             desmume::show_offer(ui, standalone_launch_state, offer);
@@ -9116,6 +9105,13 @@ pub(crate) fn show_standalone_launch_action(
                 | StandaloneLaunchStage::Exited(StandaloneProcess::ViceTrainers(session)),
             ) => vice::trainers::phase_label(session),
             Some(StandaloneLaunchStage::Running(_)) => "Running",
+            Some(StandaloneLaunchStage::Exited(StandaloneProcess::Custom(p))) => {
+                if p.exit_report().and_then(custom::exit_failure).is_some() {
+                    "Failed"
+                } else {
+                    "Exited"
+                }
+            }
             Some(StandaloneLaunchStage::Exited(StandaloneProcess::Mgba(p))) => {
                 if p.exit_report().and_then(mgba::exit_failure).is_some() {
                     "Failed"
@@ -9276,6 +9272,9 @@ pub(crate) fn show_standalone_launch_action(
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Mgba(p)))) => {
                 mgba::show_running(ui, p);
             }
+            Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Custom(p)))) => {
+                custom::show_running(ui, p);
+            }
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Desmume(p)))) => {
                 desmume::show_running(ui, p);
             }
@@ -9356,6 +9355,9 @@ pub(crate) fn show_standalone_launch_action(
                 }
                 if let StandaloneProcess::Mgba(p) = process {
                     mgba::show_exited(ui, p);
+                }
+                if let StandaloneProcess::Custom(p) = process {
+                    custom::show_exited(ui, p);
                 }
                 if let StandaloneProcess::Desmume(p) = process {
                     desmume::show_exited(ui, p);

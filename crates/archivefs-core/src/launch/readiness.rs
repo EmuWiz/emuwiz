@@ -632,6 +632,10 @@ pub enum LaunchWarningKind {
     /// until the user explicitly chooses again - see
     /// [`crate::launch::launch_choice`].
     PreferredLaunchChoiceUnavailable,
+    /// The same emulator's program is named twice, differently: by a path the
+    /// player set by hand and by the installation they chose in Emulator
+    /// Setup. Nothing starts until they say which; the words name both.
+    ProgramNamedTwice,
     /// The selected Cemu extracted title has no `meta.xml`, or `meta.xml`
     /// could not be read - the layout is still launched from its `.rpx`,
     /// but with no self-reported title identity to show.

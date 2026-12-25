@@ -205,7 +205,10 @@ pub(crate) fn adapter_name(adapter_id: &str) -> &'static str {
 }
 
 fn finding_for<'a>(findings: &'a [Finding], adapter_id: &str, name: &str) -> Option<&'a Finding> {
-    findings.iter().find(|finding| {
+    // Doctor states one finding per discovered profile (a native one, a
+    // Flatpak one, an AppImage one...). The emulator is as ready as its best
+    // profile: a ready profile is never hidden behind another one's warning.
+    let mut matching = findings.iter().filter(|finding| {
         matches!(
             finding.category,
             DoctorCategory::Emulators | DoctorCategory::EmulatorProfiles
@@ -214,7 +217,16 @@ fn finding_for<'a>(findings: &'a [Finding], adapter_id: &str, name: &str) -> Opt
                 || finding.explanation.contains(needle)
                 || finding.evidence.iter().any(|line| line.contains(needle))
         })
-    })
+    });
+    let first = matching.next()?;
+    if finding_is_ready(first) {
+        return Some(first);
+    }
+    Some(
+        matching
+            .find(|finding| finding_is_ready(finding))
+            .unwrap_or(first),
+    )
 }
 
 /// Read the readiness verdict produced by Doctor's existing adapter-specific
@@ -647,6 +659,45 @@ fn show_path_override_controls(
     action
 }
 
+/// What is wrong with the copy the player saved for this emulator, in the
+/// sentence Play uses ("The copy of DuckStation you chose can't be found…"),
+/// so this card never reads "not checked" while the saved choice is gone.
+/// `None` when nothing is saved, the copy is fine, or the answer is not known
+/// yet (the disk is read on a worker, never here).
+fn saved_choice_problem(candidate: &EmulatorSetupCandidate) -> Option<String> {
+    use crate::emulator_setup::chosen_copy;
+    use crate::emulator_setup::program_facts::Facts;
+    let choice_id = chosen_copy::choice_id_for(candidate.name, candidate.adapter_id)?;
+    let display_name = chosen_copy::display_name_of(candidate.adapter_id)?;
+    archivefs_core::emulator_install_choice::get(choice_id)?;
+    let Facts::Known(facts) = chosen_copy::copies_known(choice_id, candidate.platform_id) else {
+        return None;
+    };
+    problem_sentence(display_name, facts.as_ref())
+}
+
+/// The sentence for one emulator's saved-copy facts; `None` when the copy is fine.
+fn problem_sentence(
+    display_name: &str,
+    facts: &crate::emulator_setup::program_facts::ProgramFacts,
+) -> Option<String> {
+    use crate::emulator_setup::chosen_copy;
+    let crate::emulator_setup::program_facts::ProgramFacts::Copies {
+        chosen,
+        problem: Some(problem),
+        ..
+    } = facts
+    else {
+        return None;
+    };
+    let chosen = chosen.as_ref().map(|path| path.display().to_string());
+    Some(chosen_copy::sentence(
+        display_name,
+        problem,
+        chosen.as_deref(),
+    ))
+}
+
 pub(crate) fn show(
     ui: &mut egui::Ui,
     state: &mut EmulatorSetupPageState,
@@ -735,6 +786,22 @@ pub(crate) fn show(
         );
         return action;
     }
+    // One card per emulator: systems whose card would say exactly the same
+    // (same emulator, state and reason) share it, with the systems in one line.
+    let mut groups: Vec<(EmulatorSetupCandidate, Vec<&'static str>)> = Vec::new();
+    for candidate in candidates {
+        match groups.iter_mut().find(|(first, _)| {
+            first.adapter_id == candidate.adapter_id
+                && first.state == candidate.state
+                && first.reason == candidate.reason
+        }) {
+            Some((_, systems)) => systems.push(candidate.platform_id),
+            None => {
+                let platform = candidate.platform_id;
+                groups.push((candidate, vec![platform]));
+            }
+        }
+    }
     let grid = if simple {
         CandidateGridLayout {
             columns: 1,
@@ -742,13 +809,13 @@ pub(crate) fn show(
             row_width: ui.available_width().min(900.0),
         }
     } else {
-        candidate_grid_layout(ui.available_width(), candidates.len())
+        candidate_grid_layout(ui.available_width(), groups.len())
     };
     // The opened emulator is brought into view once, at its first card: an
     // emulator with a card per system (Amiberry: Amiga, CD32, CDTV) must not
     // end with the view on the last of them.
     let focus_scrolled = std::cell::Cell::new(false);
-    for row in candidates.chunks(grid.columns) {
+    for row in groups.chunks(grid.columns) {
         // `ui.horizontal` centres its children on the cross (vertical) axis
         // by default - with cards of differing heights (a "Ready" card's
         // extra "Technical details" line, a longer reason, ...) that made
@@ -762,7 +829,7 @@ pub(crate) fn show(
         // grows the row and collapsing it shrinks the row again).
         let row_key = egui::Id::new((
             "emulator-card-row",
-            row.first().map(|c| (c.adapter_id, c.platform_id)),
+            row.first().map(|(c, _)| (c.adapter_id, c.platform_id)),
         ));
         let row_height: f32 = (0..row.len())
             .map(|i| {
@@ -779,7 +846,7 @@ pub(crate) fn show(
             // column past the right edge.
             let card_spacing = ui.spacing().item_spacing.x;
             ui.spacing_mut().item_spacing.x = 0.0;
-            for (index, candidate) in row.iter().enumerate() {
+            for (index, (candidate, systems)) in row.iter().enumerate() {
                 ui.allocate_ui_with_layout(
                     egui::vec2(grid.card_width, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
@@ -813,9 +880,20 @@ pub(crate) fn show(
                                 else { widgets::status_badge(ui, label, candidate.state.tone()); }
                             });
                             ui.label(
-                                egui::RichText::new(archivefs_core::platform::display_name_for(
-                                    candidate.platform_id,
-                                ))
+                                egui::RichText::new(
+                                    {
+                                        let names: Vec<_> = systems
+                                            .iter()
+                                            .map(|id| archivefs_core::platform::display_name_for(id))
+                                            .collect();
+                                        match names.len().checked_sub(4) {
+                                            Some(more) if more > 0 => {
+                                                format!("{} +{more} more", names[..4].join(", "))
+                                            }
+                                            _ => names.join(", "),
+                                        }
+                                    },
+                                )
                                 .color(theme::muted(ui)),
                             );
                             if simple { ui.label("Open Change setup to see what is configured and what to do next. Your games are unchanged."); }
@@ -824,6 +902,9 @@ pub(crate) fn show(
                                 .open(focused.then_some(true))
                                 .show(ui, |ui| {
                             ui.label(&candidate.reason);
+                            if let Some(line) = saved_choice_problem(candidate) {
+                                ui.colored_label(egui::Color32::from_rgb(235, 178, 76), line);
+                            }
                             if (candidate.reason == NOT_LOOKED_FOR || candidate.reason == NOT_FOUND)
                                 && ui
                                     .add_enabled(
@@ -1064,6 +1145,29 @@ mod tests {
     use super::*;
     use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
 
+    #[test]
+    fn a_gone_saved_copy_is_said_on_the_setup_card_in_plays_words() {
+        use crate::emulator_setup::program_facts::ProgramFacts;
+        use archivefs_core::emulator_install_choice::ChosenCopyProblem;
+        let gone = ProgramFacts::Copies {
+            chosen: Some("/apps/DuckStation/duck.AppImage".into()),
+            problem: Some(ChosenCopyProblem::Gone),
+            others: vec![],
+        };
+        let said = problem_sentence("DuckStation", &gone).expect("a sentence");
+        assert!(
+            said.contains("DuckStation you chose can't be found"),
+            "{said}"
+        );
+        assert!(said.contains("/apps/DuckStation/duck.AppImage"), "{said}");
+        let fine = ProgramFacts::Copies {
+            chosen: None,
+            problem: None,
+            others: vec![],
+        };
+        assert_eq!(problem_sentence("DuckStation", &fine), None);
+    }
+
     fn finding(name: &str, severity: DoctorSeverity, title: &str) -> Finding {
         Finding {
             id: format!("test.{name}"),
@@ -1104,6 +1208,35 @@ mod tests {
             state_and_reason(other),
             (CandidateState::Warnings, other.to_string())
         );
+    }
+
+    /// One finding per profile: a ready Flatpak profile must not be hidden
+    /// behind the warning of an empty native profile listed before it.
+    #[test]
+    fn an_emulator_with_one_ready_profile_is_ready_whatever_the_others_say() {
+        let mut empty = finding(
+            "PPSSPP",
+            DoctorSeverity::Warning,
+            "PPSSPP is not ready to launch",
+        );
+        empty.explanation = "PPSSPP cannot launch a game yet: no PPSSPP program was found.".into();
+        let mut ready = finding("PPSSPP", DoctorSeverity::Info, "PPSSPP is ready to launch");
+        ready
+            .measurements
+            .insert("ready".into(), Measurement::Flag(true));
+        let state_of = |findings: &[Finding]| {
+            build_candidates(Some(findings), RetroArchSetupStatus::NotChecked, None, "")
+                .into_iter()
+                .find(|c| c.adapter_id == "ppsspp")
+                .map(|c| c.state)
+                .expect("the PPSSPP card")
+        };
+        assert_eq!(
+            state_of(&[empty.clone(), ready.clone()]),
+            CandidateState::Ready
+        );
+        assert_eq!(state_of(&[ready, empty.clone()]), CandidateState::Ready);
+        assert_eq!(state_of(&[empty]), CandidateState::Warnings);
     }
 
     #[test]

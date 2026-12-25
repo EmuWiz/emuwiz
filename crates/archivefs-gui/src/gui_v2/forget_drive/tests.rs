@@ -242,3 +242,27 @@ fn a_drive_that_does_not_answer_is_not_offered() {
     assert_eq!(silent.folders.len(), 1);
     assert!(silent.disconnected.is_empty());
 }
+
+#[test]
+fn the_forgotten_sentence_counts_in_plain_words() {
+    let drive = Path::new("/media/user/Old drive");
+    assert_eq!(
+        forgotten(drive, 1),
+        "Forgot /media/user/Old drive: 1 save, save state or memory card from it is no longer listed. No file was deleted."
+    );
+    assert_eq!(
+        forgotten(drive, 222),
+        "Forgot /media/user/Old drive: 222 saves, save states and memory cards from it are no longer listed. No file was deleted."
+    );
+    assert!(!forgotten(drive, 0).contains("(s)"));
+}
+
+/// The Save Centre tiles count game saves, save states and memory cards
+/// apart; the drive's own lines give one total of all three, so they say so
+/// (outside read 2026-12-25: "217 game saves" beside "222 saves").
+#[test]
+fn a_drives_total_names_every_kind_it_counts() {
+    assert_eq!(kept_items(1), "1 save, save state or memory card");
+    assert_eq!(kept_items(222), "222 saves, save states and memory cards");
+    assert!(!kept_items(5).starts_with("5 saves listed"));
+}

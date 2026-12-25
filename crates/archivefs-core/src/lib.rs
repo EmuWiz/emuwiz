@@ -85,6 +85,7 @@ pub mod catalogue_supersession;
 pub mod cheat_finder;
 pub mod cheat_placement;
 pub mod collection_intelligence;
+pub mod custom_emulator;
 /// Daedalus: evidence-driven diagnosis of emulator launch problems.
 pub mod daedalus;
 mod database;
@@ -100,6 +101,7 @@ pub mod emulator_coverage;
 pub mod emulator_download;
 pub mod emulator_install_choice;
 pub mod emulator_inventory;
+pub mod emulator_last_started;
 /// Provider-neutral, read-only emulator installation lifecycle projection.
 pub mod emulator_lifecycle;
 pub mod emulator_maintenance;
@@ -136,6 +138,7 @@ pub mod homebrew_library;
 pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
+pub(crate) mod only_owner_writes;
 pub mod research_launch;
 pub mod research_launch_mame;
 pub mod retroarch_game_options;
@@ -6979,6 +6982,40 @@ enum Followed {
     No,
 }
 
+/// Tells whoever watches a scan a number the scan counts anyway (files looked
+/// at, games saved), at most once every [`ScanWatch::INTERVAL`]. Only the
+/// clock is read for it, so being watched adds no file system call.
+struct ScanWatch<'w> {
+    tell: &'w mut dyn FnMut(u64),
+    last: Instant,
+}
+
+impl<'w> ScanWatch<'w> {
+    /// At most twice a second.
+    const INTERVAL: Duration = Duration::from_millis(500);
+
+    fn new(tell: &'w mut dyn FnMut(u64)) -> Self {
+        Self {
+            tell,
+            last: Instant::now(),
+        }
+    }
+
+    /// Whether a report is due, this long after the last one.
+    fn due(since_last: Duration) -> bool {
+        since_last >= Self::INTERVAL
+    }
+
+    /// Called for every file or game with the count so far: cheap enough for
+    /// the scan's inner loops.
+    fn count(&mut self, so_far: u64) {
+        if Self::due(self.last.elapsed()) {
+            self.last = Instant::now();
+            (self.tell)(so_far);
+        }
+    }
+}
+
 pub struct ArchiveScanner<'a> {
     config: &'a Config,
     /// Nested mounts whose cached observations may be reused (see
@@ -7509,6 +7546,22 @@ impl<'a> ArchiveScanner<'a> {
         fingerprints: &[(i64, ScanFingerprint)],
         additional_excluded_roots: &[PathBuf],
     ) -> Result<ArchiveScanDiscovery> {
+        self.scan_archives_watched(fingerprints, additional_excluded_roots, &mut |_: u64| {})
+    }
+
+    /// [`Self::scan_archives_with_cache_excluding`] that also tells
+    /// `looked_at`, at most twice a second, how many files the walk has
+    /// looked at so far. The number is the one the walk counts anyway
+    /// ([`ScanPhaseTimings::candidates`]) and only the clock is read for it,
+    /// so watching a walk adds no file system call. A walk shorter than half
+    /// a second may tell nothing: the discovery it returns has the final
+    /// count.
+    pub fn scan_archives_watched(
+        &self,
+        fingerprints: &[(i64, ScanFingerprint)],
+        additional_excluded_roots: &[PathBuf],
+        looked_at: &mut dyn FnMut(u64),
+    ) -> Result<ArchiveScanDiscovery> {
         info!(
             "starting archive scan across {} source folder(s)",
             self.config.source_folders.len()
@@ -7527,6 +7580,7 @@ impl<'a> ArchiveScanner<'a> {
                 links.trust_mount_of(source);
             }
         }
+        let mut watch = ScanWatch::new(looked_at);
         for (source_index, source) in self.config.source_folders.iter().enumerate() {
             if discovery.stopped {
                 break;
@@ -7543,13 +7597,14 @@ impl<'a> ArchiveScanner<'a> {
             excluded_roots.extend(mount_root_scan_exclusions(source, &self.config.mount_root));
             excluded_roots.sort();
             excluded_roots.dedup();
-            self.scan_source(
+            self.scan_source_watched(
                 source,
                 source,
                 &mut discovery,
                 source_id,
                 &fingerprint_map,
                 &excluded_roots,
+                &mut watch,
             )?;
         }
         self.fold_linked_rows(&mut discovery);
@@ -7746,6 +7801,29 @@ impl<'a> ArchiveScanner<'a> {
         fingerprints: &HashMap<(i64, PathBuf), &ScanFingerprint>,
         excluded_roots: &[PathBuf],
     ) -> Result<()> {
+        self.scan_source_watched(
+            source_root,
+            source,
+            discovery,
+            source_id,
+            fingerprints,
+            excluded_roots,
+            &mut ScanWatch::new(&mut |_: u64| {}),
+        )
+    }
+
+    /// [`Self::scan_source`] that tells `watch` how far the walk has got.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_source_watched(
+        &self,
+        source_root: &Path,
+        source: &Path,
+        discovery: &mut ArchiveScanDiscovery,
+        source_id: Option<i64>,
+        fingerprints: &HashMap<(i64, PathBuf), &ScanFingerprint>,
+        excluded_roots: &[PathBuf],
+        watch: &mut ScanWatch<'_>,
+    ) -> Result<()> {
         const MAX_SCAN_DEPTH: usize = 128;
 
         let source_identity = validate_source_root(source_root)?;
@@ -7893,6 +7971,7 @@ impl<'a> ArchiveScanner<'a> {
                     return Ok(());
                 }
                 discovery.entries_seen = discovery.entries_seen.saturating_add(1);
+                watch.count(discovery.timings.candidates);
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {
@@ -16402,6 +16481,20 @@ mod tests {
             ratarmount_bin: "ratarmount".to_string(),
             master_rom_root: None,
         }
+    }
+
+    #[test]
+    fn a_scan_tells_its_watcher_at_most_twice_a_second() {
+        assert!(!ScanWatch::due(Duration::from_millis(499)));
+        assert!(ScanWatch::due(Duration::from_millis(500)));
+
+        let mut told = Vec::new();
+        let mut tell = |count: u64| told.push(count);
+        let mut watch = ScanWatch::new(&mut tell);
+        // Half a second after the last report the count is passed on as it is.
+        watch.last = Instant::now() - ScanWatch::INTERVAL;
+        watch.count(7);
+        assert_eq!(told, [7]);
     }
 
     #[test]

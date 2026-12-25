@@ -293,3 +293,32 @@ fn a_flatpak_content_folder_that_would_be_a_broad_host_grant_blocks_the_plan() {
         LaunchBlockerKind::PpssppBindingUnavailable
     ));
 }
+
+/// Saves and save states live in the emulator's own folder, by the game's disc
+/// ID (not by where the file is): so the same game started from a loose file and
+/// from an unpacked copy in another folder is told nothing but the path. Any
+/// extra argument (a save or state location) would show here.
+#[test]
+fn the_same_game_from_two_places_differs_only_in_the_path_it_is_given() {
+    let loose = PathBuf::from("/games/PSP titles/Made Up.iso");
+    let copy = PathBuf::from("/tmp/emuwiz-disc-play-1-abc/Made Up.iso");
+    let plan_of = |path: &PathBuf| {
+        build_ppsspp_command_plan(
+            &resolved(),
+            Some("ULUS-10000"),
+            &candidate(Some(path.clone())),
+            &binding(),
+        )
+        .command
+        .expect("a direct ISO launches")
+    };
+    let (from_loose, from_copy) = (plan_of(&loose), plan_of(&copy));
+    assert_eq!(from_loose.arguments, vec![OsString::from(&loose)]);
+    assert_eq!(from_copy.arguments, vec![OsString::from(&copy)]);
+    assert_eq!(from_loose.executable, from_copy.executable);
+    assert_eq!(from_loose.working_directory, from_copy.working_directory);
+    assert_eq!(
+        from_loose.selection.verified_psp_disc_id,
+        from_copy.selection.verified_psp_disc_id
+    );
+}

@@ -1544,8 +1544,8 @@ fn a_busy_library_says_nothing_changed_only_for_a_change_saved_in_one_step() {
     assert!(add.saved_whole());
     let (shown, details) = super::not_saved(LIBRARY_BUSY, add.saved_whole());
     assert!(shown.starts_with(
-        "EmuWiz could not save this because the library is busy with another task. Nothing \
-         was changed, so your change was not saved."
+        "EmuWiz is saving something else in your library right now. Nothing was changed, so \
+         your change was not saved. Try again in a moment."
     ));
     assert!(!shown.contains("database is locked"));
     assert_eq!(details.as_deref(), Some(LIBRARY_BUSY));
@@ -1567,6 +1567,41 @@ fn a_busy_library_says_nothing_changed_only_for_a_change_saved_in_one_step() {
         assert!(shown.contains("What was saved before this stays; the rest was not saved."));
         assert!(!shown.contains("Nothing was changed"));
     }
+}
+
+#[test]
+fn a_change_refused_while_this_emuwiz_scans_says_the_scan_is_why_and_names_no_other_window() {
+    let (shown, details) = super::not_saved_while(LIBRARY_BUSY, true, Some(12_831));
+    assert_eq!(
+        shown,
+        "EmuWiz is scanning your game folders and can't save this yet. It will work when the \
+         scan finishes (12,831 files looked at so far); you can also Cancel the scan."
+    );
+    assert!(!shown.contains("close any other EmuWiz window"));
+    // The database's own words stay available as the details.
+    assert_eq!(details.as_deref(), Some(LIBRARY_BUSY));
+    assert!(crate::library_busy::is_plain(&shown));
+
+    // A change saved in steps also says what stayed.
+    let (stepped, _) = super::not_saved_while(LIBRARY_BUSY, false, Some(1));
+    assert!(stepped.starts_with(
+        "EmuWiz is scanning your game folders and can't save this yet. It will work when the \
+         scan finishes (1 file looked at so far); you can also Cancel the scan."
+    ));
+    assert!(stepped.ends_with("What was saved before this stays; the rest was not saved."));
+
+    // With no scan running the general sentence stays as it is.
+    let (general, _) = super::not_saved_while(LIBRARY_BUSY, true, None);
+    assert_eq!(general, super::not_saved(LIBRARY_BUSY, true).0);
+    assert!(general.starts_with("EmuWiz is saving something else in your library right now."));
+    assert!(general.contains("close any other EmuWiz window"));
+
+    // An error that is not a busy library is never put down to the scan.
+    let raw = "database error: failed to add the game: FOREIGN KEY constraint failed";
+    assert_eq!(
+        super::not_saved_while(raw, true, Some(12_831)),
+        (format!("That change was not saved: {raw}"), None)
+    );
 }
 
 #[test]

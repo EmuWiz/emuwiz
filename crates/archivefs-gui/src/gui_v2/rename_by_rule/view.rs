@@ -396,7 +396,7 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
         for (filter, word) in [
             (RowFilter::All, "All"),
             (RowFilter::Ready, "Ready"),
-            (RowFilter::Review, "Needs review"),
+            (RowFilter::Review, review_word(state)),
             (RowFilter::LeftOut, "Left out"),
         ] {
             let text = format!("{word} ({})", count(state, filter));
@@ -477,7 +477,7 @@ fn side_panel(ui: &mut egui::Ui, state: &mut RuleState) {
             (RowFilter::Catalogue, "Catalogue match"),
             (RowFilter::Yours, "Your rule or name"),
             (RowFilter::Suggested, "Names on offer"),
-            (RowFilter::Review, "Needs review"),
+            (RowFilter::Review, review_word(state)),
         ] {
             if side_entry(ui, word, count(state, filter), state.filter == filter) {
                 set_filter(state, filter);
@@ -772,7 +772,12 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
         let kept = kept_names(state);
         let nothing_waits = kept.is_some() && count(state, RowFilter::Review) == 0;
         if busy || !nothing_waits {
-            rename_reason(ui, state.ready_count(), busy);
+            // With no catalogue for the system there is no Check button, so
+            // "check the games first" would be an instruction nobody can follow:
+            // the catalogue sentence below is the only one shown.
+            if busy || !super::check_games::needs_a_catalogue(state) {
+                rename_reason(ui, state.ready_count(), busy);
+            }
         }
         for line in kept.into_iter().flatten() {
             ui.label(
@@ -961,6 +966,24 @@ fn wrap_before(ui: &mut egui::Ui, width: f32) {
     }
 }
 
+/// The row's chip: a game that waits only for a catalogue says so.
+fn chip_for(row: &RuleRow, left_out: bool, no_catalogue: bool) -> (&'static str, Chip) {
+    match row_chip(row, left_out) {
+        ("Needs review", tone) if no_catalogue => ("Needs a catalogue", tone),
+        chip => chip,
+    }
+}
+
+/// What the list of games the person must look at is called: when the only
+/// thing missing is a catalogue, that is what it says.
+fn review_word(state: &RuleState) -> &'static str {
+    if super::check_games::needs_a_catalogue(state) {
+        "Needs a catalogue"
+    } else {
+        "Needs review"
+    }
+}
+
 /// The row's state in words.
 fn row_chip(row: &RuleRow, left_out: bool) -> (&'static str, Chip) {
     if unchanged(row) {
@@ -1135,11 +1158,25 @@ fn row(
         .check_games
         .outcome_of(&row.source)
         .map(|outcome| outcome.row_text());
+    // No installed catalogue covers this game's system: said on the row
+    // before any check, which could only say the same.
+    let no_catalogue = checked.is_none() && state.no_catalogue_for.contains(&platform);
+    let checked = if no_catalogue {
+        Some("Needs a catalogue: none is installed for this game's system".to_string())
+    } else {
+        checked
+    };
     let checked = checked.as_deref();
-    let not_in_any_list = matches!(
-        state.check_games.outcome_of(&row.source),
-        Some(super::check_games::GameOutcome::NotInCatalogue)
-    );
+    let no_catalogue = no_catalogue
+        || matches!(
+            state.check_games.outcome_of(&row.source),
+            Some(super::check_games::GameOutcome::NeedsCatalogue(_))
+        );
+    let not_in_any_list = no_catalogue
+        || matches!(
+            state.check_games.outcome_of(&row.source),
+            Some(super::check_games::GameOutcome::NotInCatalogue)
+        );
     // A game in a collection archive offers a new title, never a new file name.
     let collection = super::titles::title_only(&row.source);
     let title = super::titles::new_title(row, state.kind, &state.titles);
@@ -1193,7 +1230,7 @@ fn row(
                             }
                         });
                         middle(ui, STATUS, |ui| {
-                            let (word, tone) = row_chip(row, left_out);
+                            let (word, tone) = chip_for(row, left_out, no_catalogue);
                             page_kit::status_chip(ui, word, tone);
                         });
                         toggle =
@@ -1203,7 +1240,7 @@ fn row(
                             current_name(ui, row, size);
                             new_name(ui, asks);
                             ui.horizontal_wrapped(|ui| {
-                                let (word, tone) = row_chip(row, left_out);
+                                let (word, tone) = chip_for(row, left_out, no_catalogue);
                                 page_kit::status_chip(ui, word, tone);
                                 if !platform.is_empty() {
                                     pill_label(ui, display_name_for(&platform));
@@ -1218,7 +1255,10 @@ fn row(
                 // the full facts open with the row's button.
                 let titled = collection && keeps_name(row);
                 if !row.candidates.is_empty() && (open || needs_review(row) || titled) {
-                    ui.horizontal_wrapped(|ui| {
+                    // One offer per line: a long catalogue name wraps inside its
+                    // button instead of widening the page past the window (the
+                    // Rename button and the status column were cut off).
+                    ui.vertical(|ui| {
                         for candidate in &row.candidates {
                             offer(ui, row, candidate, asks);
                         }
@@ -1419,16 +1459,19 @@ const RENAMED_OUTSIDE_FULL: &str = "The library still holds the game's old entry
 fn offer(ui: &mut egui::Ui, row: &RuleRow, candidate: &CandidateName, asks: &mut RowAsks) {
     if candidate.status == CandidateStatus::RecheckRequired {
         if ui
-            .button(format!(
-                "Recheck \"{}\" ({})",
-                candidate.stem, candidate.label
-            ))
+            .add(
+                egui::Button::new(format!(
+                    "Recheck \"{}\" ({})",
+                    candidate.stem, candidate.label
+                ))
+                .wrap(),
+            )
             .clicked()
         {
             asks.recheck = Some((row.source.clone(), candidate.clone()));
         }
     } else if ui
-        .button(format!("Use \"{}\" ({})", candidate.stem, candidate.label))
+        .add(egui::Button::new(format!("Use \"{}\" ({})", candidate.stem, candidate.label)).wrap())
         .clicked()
     {
         asks.chosen = Some((row.source.clone(), NameSource::Candidate(candidate.clone())));
@@ -1553,5 +1596,63 @@ mod renamed_outside_tests {
         assert!(!kept_by_missing_entry("catalogue absolute path collision"));
         assert!(RENAMED_OUTSIDE_LINE.contains("renamed outside EmuWiz"));
         assert!(!RENAMED_OUTSIDE_LINE.contains("Choose another"));
+    }
+}
+
+#[cfg(test)]
+mod offer_layout_tests {
+    use super::*;
+    use archivefs_core::dat::rom_organisation::name_sources::CandidateStatus;
+
+    fn row_with(candidate: CandidateName) -> RuleRow {
+        RuleRow {
+            source: std::path::PathBuf::from("/library/game.gba"),
+            title: "game".into(),
+            current: "game.gba".into(),
+            proposed: None,
+            agreed: None,
+            candidates: vec![candidate],
+            preview: Err("Needs a choice.".into()),
+        }
+    }
+
+    /// An offered catalogue name far longer than the page wraps inside its
+    /// button: it never makes the page wider than the window.
+    #[test]
+    fn a_long_offered_name_wraps_inside_the_page() {
+        let stem = "2 Game Pack! - Matchbox Missions - Emergency Response + Air, Land and Sea Rescue (USA) - and some more words to be sure";
+        let candidate = CandidateName {
+            stem: stem.into(),
+            label: "catalogue No-Intro: Nintendo - Game Boy Advance".into(),
+            status: CandidateStatus::Applicable,
+            audited: None,
+            disc_tracks: Vec::new(),
+        };
+        let row = row_with(candidate.clone());
+        let ctx = egui::Context::default();
+        let room = 520.0_f32;
+        let mut right = 0.0_f32;
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_ui(egui::vec2(room, 600.0), |ui| {
+                            let left = ui.min_rect().left();
+                            let mut asks = RowAsks::default();
+                            ui.vertical(|ui| offer(ui, &row, &candidate, &mut asks));
+                            right = ui.min_rect().right() - left;
+                        });
+                    });
+                },
+            );
+        }
+        assert!(right <= room + 1.0, "the offer is {right} wide in {room}");
     }
 }

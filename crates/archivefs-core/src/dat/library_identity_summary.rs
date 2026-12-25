@@ -416,6 +416,9 @@ pub struct LibraryDatIdentitySummary {
     /// The title a person chose among entries that fit the same bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_choice: Option<crate::dat::title_choice::PersonTitleChoice>,
+    /// Every track matched exactly; only the cue sheet is not the catalogue's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cue_sheet_differs: bool,
 }
 
 impl LibraryDatIdentitySummary {
@@ -637,6 +640,7 @@ pub fn summarize_library_dat_identity(
     let candidate_provenance = candidate_provenance(query.outcome, &ambiguous_candidates);
 
     LibraryDatIdentitySummary {
+        cue_sheet_differs: false,
         person_choice: None,
         verification_state,
         source,
@@ -926,7 +930,16 @@ pub struct ArchiveMemberProvenance {
     pub archive_format: String,
     /// Algorithm the member's exact match was made on, e.g. `SHA-1`.
     pub algorithm: String,
+    /// Every track of the disc matched the catalogue exactly; only the cue
+    /// sheet (text written by whatever tool made the copy) is not the
+    /// catalogue's. Older rows say nothing and read as `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cue_sheet_differs: bool,
 }
+
+/// The words for a disc whose tracks match exactly and whose cue sheet differs.
+pub const CUE_SHEET_DIFFERS_WORDS: &str =
+    "Disc content matches the catalogue exactly; only the cue sheet differs";
 
 /// A durable pointer to one catalogue entry a library item matched. Carries
 /// only what identifies the entry to a person; the original DAT is never
@@ -1079,6 +1092,10 @@ impl PersistedLibraryDatIdentity {
         };
 
         LibraryDatIdentitySummary {
+            cue_sheet_differs: self
+                .archive_member
+                .as_ref()
+                .is_some_and(|member| member.cue_sheet_differs),
             person_choice: None,
             verification_state: self.verification_state.clone(),
             source: self.source.clone(),

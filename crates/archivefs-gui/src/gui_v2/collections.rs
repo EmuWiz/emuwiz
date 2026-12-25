@@ -306,17 +306,33 @@ impl Change {
     }
 }
 
-/// What is shown when a change could not be saved, with the database's own
-/// words when the plain message replaces them.
-fn not_saved(error: &str, whole: bool) -> (String, Option<String>) {
-    let saved = if whole {
+/// What a change that failed left behind: nothing when it saves whole.
+fn left_by(whole: bool) -> crate::library_busy::Saved {
+    if whole {
         crate::library_busy::Saved::Nothing
     } else {
         crate::library_busy::Saved::Earlier
-    };
-    match crate::library_busy::plain(error, saved) {
+    }
+}
+
+/// What is shown when a change could not be saved, with the database's own
+/// words when the plain message replaces them.
+fn not_saved(error: &str, whole: bool) -> (String, Option<String>) {
+    match crate::library_busy::plain(error, left_by(whole)) {
         Some(plain) => (plain, Some(error.to_string())),
         None => (format!("That change was not saved: {error}"), None),
+    }
+}
+
+/// [`not_saved`], told whether a scan of this EmuWiz is running (`scanning`:
+/// the files it has looked at so far). A library that is busy then is busy
+/// with that scan, which is said instead of the general advice.
+fn not_saved_while(error: &str, whole: bool, scanning: Option<u64>) -> (String, Option<String>) {
+    let during_scan = scanning
+        .and_then(|files| crate::library_busy::plain_during_scan(error, left_by(whole), files));
+    match during_scan {
+        Some(plain) => (plain, Some(error.to_string())),
+        None => not_saved(error, whole),
     }
 }
 
@@ -484,6 +500,11 @@ pub(super) struct State {
     open_after_create: bool,
     pub(super) scope: Option<i64>,
     pub(super) sort: CollectionSort,
+    /// Set by the window before every [`State::poll`]: while a scan of this
+    /// EmuWiz is running, the number of files it has looked at so far;
+    /// `None` when no scan is running. A change the library was too busy to
+    /// save is then said to wait for that scan.
+    pub(super) scanning: Option<u64>,
 }
 
 impl State {
@@ -575,7 +596,7 @@ impl State {
             };
             self.pending = self.pending.saturating_sub(1);
             if let Some(error) = &answer.error {
-                let (message, details) = not_saved(error, answer.whole);
+                let (message, details) = not_saved_while(error, answer.whole, self.scanning);
                 self.message = Some(message);
                 self.details = details;
             }

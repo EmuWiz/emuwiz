@@ -965,6 +965,29 @@ pub(super) fn show_read_folders_again(
 
 /// The one button that brings every catalogue up to date, and whether that
 /// happens by itself.
+/// Whether every catalogue EmuWiz may download is on the weekly automatic
+/// check, as the "Every week by itself" box shows.
+pub(super) fn weekly_by_itself(view: &DatSourcesPageView) -> bool {
+    let rows = view
+        .managed_rows
+        .iter()
+        .chain(&view.redump_bios_rows)
+        .chain(&view.redump_game_rows)
+        .chain(&view.fbneo_rows)
+        .filter(|row| {
+            row.configured
+                && row.update_policy != ManagedDatUpdatePolicy::Disabled
+                && ManagedDatUpdatePolicy::automatic_possible(row.provider)
+                && !is_manual_redump_games(row)
+        });
+    let (mut all, mut automatic) = (0usize, 0usize);
+    for row in rows {
+        all += 1;
+        automatic += usize::from(row.update_policy == ManagedDatUpdatePolicy::Automatic);
+    }
+    all > 0 && automatic == all
+}
+
 pub(super) fn show_updates(
     ui: &mut egui::Ui,
     view: &DatSourcesPageView,
@@ -1003,6 +1026,7 @@ pub(super) fn show_updates(
         action = Some(DatSourcesPageAction::UpdateAllManagedDats);
     }
     let mut weekly = !fetchable.is_empty() && automatic == fetchable.len();
+    // (the same figure `weekly_by_itself` reports for the summary line)
     if ui
         .add_enabled(
             can_run,

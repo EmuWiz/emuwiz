@@ -179,7 +179,10 @@ pub(super) fn picture(
 ) {
     let size = egui::vec2(ui.available_width(), height);
     let (frame, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect_filled(frame, 8, egui::Color32::BLACK);
+    // Behind a picture that does not fill the frame: the picture's own tint
+    // (from its title), dark, never black bars; the picture is fitted whole,
+    // not cropped, so the part that shows the game is never cut off.
+    ui.painter().rect_filled(frame, 8, backdrop(caption));
     if !ui.is_rect_visible(frame) {
         return;
     }
@@ -361,6 +364,21 @@ fn caption_job(caption: &str, frame_width: f32) -> egui::text::LayoutJob {
     job
 }
 
+/// Where to paint a caption galley so the middle of its text sits a little
+/// above the middle of `frame`. A centred galley's own rectangle does not
+/// start at zero, so the galley's rectangle is centred, not its size.
+fn caption_origin(frame: egui::Rect, galley: egui::Rect) -> egui::Pos2 {
+    frame.center() - galley.center().to_vec2() - egui::vec2(0.0, 8.0)
+}
+
+/// A dark colour from the title, the same hue as its picture-less panel.
+fn backdrop(caption: &str) -> egui::Color32 {
+    let hue = caption.bytes().fold(0u32, |sum, byte| {
+        sum.wrapping_mul(31).wrapping_add(u32::from(byte))
+    }) % 360;
+    egui::Color32::from(egui::ecolor::Hsva::new(hue as f32 / 360.0, 0.45, 0.14, 1.0))
+}
+
 /// What stands in for a missing picture: a panel tinted from the title, so
 /// every exhibit still has its own look, with the title on it.
 fn fallback_panel(ui: &egui::Ui, frame: egui::Rect, caption: &str) {
@@ -371,7 +389,7 @@ fn fallback_panel(ui: &egui::Ui, frame: egui::Rect, caption: &str) {
     ui.painter()
         .rect_filled(frame, 8, egui::Color32::from(tint));
     let title = ui.painter().layout_job(caption_job(caption, frame.width()));
-    let at = frame.center() - title.size() / 2.0 - egui::vec2(0.0, 8.0);
+    let at = caption_origin(frame, title.rect);
     ui.painter().galley(at, title, egui::Color32::WHITE);
     ui.painter().text(
         egui::pos2(frame.center().x, frame.bottom() - 10.0),
@@ -383,6 +401,17 @@ fn fallback_panel(ui: &egui::Ui, frame: egui::Rect, caption: &str) {
 }
 
 impl KnownView {
+    /// The width this page has: what it measured before drawing anything, or
+    /// what the ui offers now when it was not measured (never more than that).
+    fn page_width(&self, ui: &egui::Ui) -> f32 {
+        let now = ui.available_width();
+        if self.measured_width > 0.0 {
+            self.measured_width.min(now)
+        } else {
+            now
+        }
+    }
+
     /// Draws the Museum's rooms. False when the whole list should be drawn
     /// instead: it is not loaded, has no exhibits, or was asked for.
     pub(super) fn show_gallery(
@@ -420,7 +449,7 @@ impl KnownView {
         );
         let counts = list.kind_counts();
         let tiles: Vec<(MuseumKind, usize)> = MuseumKind::ALL.into_iter().zip(counts).collect();
-        let columns = kit::columns_for(ui.available_width(), 180.0).min(4);
+        let columns = kit::columns_for(self.page_width(ui), 180.0).min(4);
         ui.columns(columns, |cells| {
             for (i, (kind, count)) in tiles.iter().enumerate() {
                 let accent = match kind {
@@ -604,7 +633,8 @@ impl KnownView {
             );
         }
         let mut play = None;
-        kit::card_grid(ui, "museum_cards", CARD_WIDTH, shown, |ui, index| {
+        let width = self.page_width(ui);
+        kit::card_grid_within(ui, "museum_cards", CARD_WIDTH, width, shown, |ui, index| {
             let entry = chosen[index];
             self.card(ui, entry, copies, &mut play, artwork.as_deref_mut());
         });
@@ -681,6 +711,8 @@ impl KnownView {
         }
         let standing = Standing::of(entry);
         kit::status_chip(ui, standing.label(), standing.tone());
+        let here = crate::gui_v2::museum_starts::of(entry);
+        kit::status_chip(ui, &here.label(), here.tone());
         // A restoration's own chip already says what it is. The others say
         // how they are switched on: by Explore, with the last steps yours, or
         // by hand.
@@ -730,13 +762,18 @@ impl KnownView {
                 let label = if one {
                     word.to_string()
                 } else {
-                    format!("{word}: choose a copy ({})", copies.len())
+                    format!("{word}…")
                 };
-                if ui
+                let mut button = ui
                     .add_enabled_ui(!self.explore.busy(), |ui| kit::primary_button(ui, &label))
-                    .inner
-                    .clicked()
-                {
+                    .inner;
+                if !one {
+                    button = button.on_hover_text(format!(
+                        "You have {} copies: choose which one.",
+                        copies.len()
+                    ));
+                }
+                if button.clicked() {
                     if one {
                         *play = Some((entry.clone(), Some(copies[0].path.clone())));
                     }
@@ -795,20 +832,13 @@ impl KnownView {
         } else {
             ("Exhibit", (screen.x * 0.6).min(760.0))
         };
-        let mut window = egui::Window::new(title)
+        // Always in the middle of the window, tall enough to read, never in a
+        // corner: the exhibit is what the player just asked to see.
+        let window = crate::ui::components::centered_window(title)
             .open(&mut open)
-            .collapsible(false)
             .default_width(width)
             .max_height(screen.y * 0.8)
             .vscroll(true);
-        if entry.restoration.is_some() {
-            // A whole page of facts: opened tall and in the middle.
-            let middle = ctx.screen_rect().center();
-            window = window
-                .pivot(egui::Align2::CENTER_CENTER)
-                .default_pos(middle)
-                .default_height(screen.y * 0.8);
-        }
         window.show(ctx, |ui| {
             let mut env = RowEnv {
                 thumbs: &mut self.thumbs,
@@ -861,12 +891,65 @@ mod tests {
         let mut test = Some(test);
         let _ = context.run(egui::RawInput::default(), |context| {
             egui::CentralPanel::default().show(context, |ui| {
-                ui.set_max_width(CARD_WIDTH - 20.0);
-                if let Some(test) = test.take() {
-                    test(ui);
-                }
+                // A child ui of exactly the card's width: `set_max_width` on
+                // the panel's own ui left the test offered the whole (huge)
+                // test screen.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(CARD_WIDTH - 20.0, 2000.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        assert!(
+                            ui.available_width() <= CARD_WIDTH - 19.0,
+                            "the test ui offers {} px",
+                            ui.available_width()
+                        );
+                        if let Some(test) = test.take() {
+                            test(ui);
+                        }
+                    },
+                );
             });
         });
+    }
+
+    #[test]
+    fn a_caption_is_centred_on_its_picture_less_panel() {
+        in_card_width(|ui| {
+            let frame =
+                egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(230.0, 130.0));
+            for caption in [
+                "Made Up Maze",
+                "Made Up Knight (Europe)",
+                "1_The_Extremely_Long_Unbroken_File_Name_Of_A_Game_Nobody_Retitled_(1991)",
+            ] {
+                let galley = ui.painter().layout_job(caption_job(caption, frame.width()));
+                let at = caption_origin(frame, galley.rect);
+                let painted = galley.rect.translate(at.to_vec2());
+                assert!(
+                    (painted.center().x - frame.center().x).abs() < 1.0,
+                    "{caption}: text centre {} against panel centre {}",
+                    painted.center().x,
+                    frame.center().x
+                );
+                assert!(
+                    painted.left() >= frame.left() - 0.5 && painted.right() <= frame.right() + 0.5,
+                    "{caption}: {painted:?} outside {frame:?}"
+                );
+            }
+        });
+    }
+
+    /// The exhibit window once opened in the top left corner, over the sidebar.
+    #[test]
+    fn the_exhibit_and_screenshot_windows_open_in_the_middle() {
+        let gallery = include_str!("gallery.rs");
+        let view = include_str!("../known_discoveries_view.rs");
+        // Written in pieces so this test does not match itself.
+        let plain = concat!("egui::Window", "::new(");
+        assert!(gallery.contains(concat!("centered_window", "(title)")));
+        assert!(view.contains(concat!("centered_window", "(\"Screenshot\")")));
+        assert!(!gallery.contains(&format!("{plain}title)")));
+        assert!(!view.contains(&format!("{plain}\"Screenshot\")")));
     }
 
     #[test]

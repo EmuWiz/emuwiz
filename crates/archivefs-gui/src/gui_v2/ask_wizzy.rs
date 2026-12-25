@@ -97,7 +97,7 @@ pub(super) const ANSWERS: &[Answer] = &[
     Answer {
         pages: &["organise-library"],
         question: "How do I tidy my library?",
-        answer: "Organise Library shows a plan first. Nothing moves until you accept it, and Undo this organisation puts everything back.",
+        answer: "Organise Library shows a plan first, and nothing moves until you accept it. The exception is Organise newly confirmed games automatically: it is off unless you tick it, and then confirmed games move without a plan. Undo this organisation puts the last run back.",
         button: Some(("Open Organise Library", || nav("organise-library"))),
     },
     Answer {
@@ -157,7 +157,7 @@ pub(super) const ANSWERS: &[Answer] = &[
     Answer {
         pages: &["emulators", "game-library"],
         question: "How do I set up an emulator?",
-        answer: "Open Emulators, pick the system and use Set up. EmuWiz checks it after setup, and never replaces an emulator you already have.",
+        answer: "Open Emulators, pick the system and use Set up. EmuWiz checks it after setup. Setting up adds what is missing; it replaces a copy only where EmuWiz installed that copy itself, and warns you first. An update does replace the version you have: after you confirm it, or by itself if you switched on automatic updates.",
         button: Some(("Open Emulators", || nav("emulators"))),
     },
     Answer {
@@ -175,7 +175,7 @@ pub(super) const ANSWERS: &[Answer] = &[
     Answer {
         pages: &["home"],
         question: "Is it safe to try things?",
-        answer: "Yes. Browsing never changes your game files. Anything that does change files shows a preview first, keeps a backup and can be undone later from History & Undo.",
+        answer: "Yes. Browsing never changes your game files. A change to your game files shows a preview first, unless you ticked Organise newly confirmed games automatically. Most changes can be undone from History & Undo; a replacement you finalise and a backup you delete cannot.",
         button: Some(("Open History & Undo", || nav("history"))),
     },
     Answer {
@@ -193,7 +193,7 @@ pub(super) const ANSWERS: &[Answer] = &[
     Answer {
         pages: &["dat-catalogues"],
         question: "What is a DAT catalogue?",
-        answer: "A DAT is a trusted list of exact game names and fingerprints. EmuWiz compares your files with it to know which game and version each one is. No-Intro and TOSEC lists must be downloaded by you in a browser; import the pack here and EmuWiz keeps the rest up to date.",
+        answer: "A DAT is a trusted list of exact game names and fingerprints. EmuWiz compares your files with it to know which game and version each one is. No-Intro and TOSEC packs must be downloaded by you in a browser; add the pack here. The one exception is libretro's copy of the TOSEC list for Sharp X68000 disks: EmuWiz adds it by itself when it fits your games, unless you switch off Add compatible catalogues automatically.",
         button: None,
     },
     Answer {
@@ -211,7 +211,7 @@ pub(super) const ANSWERS: &[Answer] = &[
     Answer {
         pages: &["emulators"],
         question: "Which emulators do I need?",
-        answer: "Each system needs an emulator that can play it. This page shows what is ready and what is missing. Review missing emulators lists what could be added; nothing already installed is replaced, your settings are not touched, and you confirm each download first.",
+        answer: "Each system needs an emulator that can play it. This page shows what is ready and what is missing. Under What your emulators cover, Set up what my library is missing lists the exact releases first; only emulators you do not have yet are added, nothing already installed is replaced, your settings are not touched, and nothing downloads until you confirm.",
         button: None,
     },
     Answer {
@@ -1138,7 +1138,7 @@ impl App {
                                         greeting_count,
                                         None,
                                     ))
-                                    .color(blue::DIM_TEXT),
+                                    .color(blue::BODY_TEXT),
                                 )
                                 .wrap(),
                             );
@@ -1150,7 +1150,7 @@ impl App {
                             RichText::new(
                                 "I explain things and point you to the right page. I only advise.",
                             )
-                            .color(blue::DIM_TEXT),
+                            .color(blue::SECONDARY_TEXT),
                         );
                         ui.add_space(4.0);
                         for (index, answer) in list.iter().enumerate() {

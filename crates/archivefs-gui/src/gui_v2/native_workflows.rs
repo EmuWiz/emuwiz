@@ -23,6 +23,8 @@ mod fresh_session_cheats_tests;
 mod mesen_stop_tests;
 #[cfg(test)]
 mod play_once_tests;
+#[cfg(test)]
+mod program_press_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod retroarch_stop_tests;
 #[cfg(test)]
@@ -2211,6 +2213,10 @@ impl NativeWorkflows {
             }
             self.recheck_readiness_in_place(context);
         }
+        if let ReadinessAction::UseProgram { emulator, side } = action {
+            self.keep_program(emulator, side);
+            self.recheck_readiness_in_place(context);
+        }
         if action == ReadinessAction::LookUpOnline {
             self.lookup_online_requested = true;
         }
@@ -2371,14 +2377,6 @@ impl NativeWorkflows {
         }
     }
 
-    /// Whether the selected game is filed under `system` (case-insensitive).
-    fn filed_as(&self, system: &str) -> bool {
-        self.selected
-            .as_deref()
-            .and_then(|zip| self.filed_system(zip))
-            .is_some_and(|filed| filed.eq_ignore_ascii_case(system))
-    }
-
     /// Play pressed on a disc game kept in a ZIP (PlayStation, PlayStation 2,
     /// Xbox, Xbox 360): the same storage check, BIOS check and "already running"
     /// answer as an ordinary Play, then the unpacked disc takes the place of the
@@ -2388,24 +2386,8 @@ impl NativeWorkflows {
         if self.selected_game != Some(game_id) {
             return;
         }
-        // A one-time choice for the emulator this ZIP starts is used up only
-        // when the start has started (its claim); any other one-time choice is
-        // not what a ZIP start uses, and ends here as before.
-        let system = self
-            .selected
-            .as_deref()
-            .and_then(|zip| self.filed_system(zip))
-            .unwrap_or_default()
-            .to_owned();
-        if (self.filed_as("PSX") || self.filed_as("PS2"))
-            && zip_once_claim(
-                self.app.emulator_readiness.launch_choices.once.as_ref(),
-                &system,
-            )
-            .is_none()
-        {
-            self.end_play_once();
-        }
+        // No claim, no use: a ZIP start only uses up the one-time choice it
+        // makes a claim with, once it has started. Any other choice stands.
         self.zip_play = Some(game_id);
         self.play_shown_firmware = self
             .launch_input_memo
@@ -2450,6 +2432,8 @@ impl NativeWorkflows {
         let playstation = ps2 || system.eq_ignore_ascii_case("PSX");
         let (emulator, adapter) = if ps2 {
             ("PCSX2", "pcsx2")
+        } else if system.eq_ignore_ascii_case("PSP") {
+            ("PPSSPP", "ppsspp")
         } else if playstation {
             ("DuckStation", "duckstation")
         } else if system.eq_ignore_ascii_case("Xbox360") {
@@ -2481,8 +2465,8 @@ impl NativeWorkflows {
                 }
             }
         }
-        let roots = if playstation {
-            roots.with_known_serial(launch_readiness_page::known_zip_serial(input, ps2))
+        let roots = if playstation || system.eq_ignore_ascii_case("PSP") {
+            roots.with_known_serial(launch_readiness_page::known_zip_serial(input, &system))
         } else {
             roots
         };
@@ -4189,6 +4173,10 @@ impl NativeWorkflows {
                 Some(ask)
             }
             Ask::Pause => Some(ask),
+            Ask::UseSystem { id, system } => {
+                page.use_system_named_in_header(id, system);
+                None
+            }
             Ask::FileChosen { id, path } => {
                 page.use_file(id.clone(), path.clone());
                 None
@@ -6007,6 +5995,28 @@ impl NativeWorkflows {
     /// already running is never duplicated; a new one gets a new generation, so
     /// a late result for an older check or another game is dropped by the
     /// selected-evidence pipeline.
+    /// The player pressed which of two different programs to keep: saved in
+    /// both places (the path they set and the installation choice), only now
+    /// and only when the two are still different; otherwise nothing changes.
+    /// Never reads the disk here (the real-file comparison runs in the
+    /// background; until it answers, the press does nothing and the card asks
+    /// again).
+    fn keep_program(&mut self, emulator: &str, side: launch_readiness_summary::ProgramSide) {
+        use crate::emulator_setup_overrides::{OverridableEmulator, ProgramState};
+        let Some(which) = OverridableEmulator::from_adapter_id(emulator) else {
+            return;
+        };
+        let mut overrides = self.app.emulator_readiness.emulator_setup_overrides.clone();
+        if let ProgramState::Conflict { by_hand, saved } = overrides.program(which) {
+            let keep = match side {
+                launch_readiness_summary::ProgramSide::Set => by_hand,
+                launch_readiness_summary::ProgramSide::Chosen => saved,
+            };
+            overrides.settle_program(which, &keep);
+            self.app.emulator_readiness.emulator_setup_overrides = overrides;
+        }
+    }
+
     pub(super) fn recheck_readiness_in_place(&mut self, context: &egui::Context) {
         // The library is read again too, so a game that was renamed or moved
         // is looked for at its path in the database, not the one shown. Asked
@@ -7467,6 +7477,7 @@ mod lifecycle_setup_journey_tests {
         choices: &BTreeMap<String, Choice>,
         mut app: crate::ArchiveFsApp,
     ) -> String {
+        super::TEST_OPEN_ALL_CARDS.with(|open| open.set(true));
         let context = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -7482,6 +7493,7 @@ mod lifecycle_setup_journey_tests {
                     projections,
                     choices,
                     choices,
+                    &BTreeMap::new(),
                     &BTreeMap::new(),
                     &mut app,
                 );
@@ -7907,6 +7919,233 @@ mod lifecycle_setup_journey_tests {
     /// mGBA chosen as a Flatpak that is there: its card says Play uses
     /// RetroArch for these games; not before anything is chosen, not for a
     /// gone choice, and not for PCSX2.
+    const OPEN_CONTROL: &str = "Copies found and settings";
+
+    fn find_text(shape: &egui::Shape, wanted: &str, found: &mut Option<egui::Pos2>) {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == wanted => {
+                found.get_or_insert(text.pos + egui::vec2(12.0, 6.0));
+            }
+            egui::Shape::Vec(nested) => nested.iter().for_each(|s| find_text(s, wanted, found)),
+            _ => {}
+        }
+    }
+
+    /// Draws the page the way a person meets it: every card as it starts
+    /// (no test switch), then, when `press` is set, a real click on the
+    /// first card's "Copies found and settings" control. Returns the text
+    /// of the first frame and of the last.
+    fn frames_as_a_person(
+        projections: &[EmulatorLifecycleProjection],
+        choices: &BTreeMap<String, Choice>,
+        play: &BTreeMap<String, super::super::environment::PlayState>,
+        press: bool,
+    ) -> (String, String) {
+        super::TEST_OPEN_ALL_CARDS.with(|open| open.set(false));
+        let context = egui::Context::default();
+        let mut app = crate::tests::app_for_operation_tests();
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 4000.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            context.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    lifecycle_setup_installations(
+                        ui,
+                        projections,
+                        choices,
+                        choices,
+                        &BTreeMap::new(),
+                        play,
+                        &mut app,
+                    );
+                });
+            })
+        };
+        let first = frame(Vec::new());
+        let before = crate::transaction_outcome::test_support::rendered_text(&first);
+        if !press {
+            return (before.clone(), before);
+        }
+        let mut at = None;
+        for clipped in &first.shapes {
+            find_text(&clipped.shape, OPEN_CONTROL, &mut at);
+        }
+        let at = at.expect("the shut card shows its open control");
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(at)]);
+        frame(vec![button(true)]);
+        frame(vec![button(false)]);
+        let last = frame(Vec::new());
+        (
+            before,
+            crate::transaction_outcome::test_support::rendered_text(&last),
+        )
+    }
+
+    /// A shut card says what Play will do and shows the control that opens
+    /// it; pressing that control opens the card (the person's own step,
+    /// without the test switch).
+    #[test]
+    fn a_shut_card_shows_what_play_does_and_opens_when_its_control_is_pressed() {
+        let (emulator_id, app_id) = ASSESSED[0];
+        let projections = [native_and_flatpak(emulator_id, app_id)];
+        // One copy chosen and found: nothing needs the person, so it starts shut.
+        let chosen = choices(
+            emulator_id,
+            Choice::Path {
+                path: native_path(emulator_id),
+            },
+        );
+        let play = BTreeMap::from([(
+            emulator_id.to_ascii_lowercase(),
+            super::super::environment::PlayState {
+                kind: super::super::environment::PlayStateKind::Ready,
+                sentence: String::new(),
+                starts: Some("the installed copy".into()),
+            },
+        )]);
+        let (shut, opened) = frames_as_a_person(&projections, &chosen, &play, true);
+        assert!(shut.contains("Starts: the installed copy"), "{shut}");
+        assert!(shut.contains(OPEN_CONTROL), "{shut}");
+        assert!(!shut.contains(USE_BUTTON), "starts shut:\n{shut}");
+        assert!(opened.contains(USE_BUTTON), "pressing opens it:\n{opened}");
+    }
+
+    /// A card that needs the person never hides that behind a shut face: a
+    /// chosen copy that has gone starts open, and one Play cannot start says
+    /// so in words on its shut face.
+    /// A card never says "Not installed" when something was found: Play's
+    /// "nothing it can start" becomes "found, cannot be used" with Play's reason.
+    #[test]
+    fn a_found_copy_play_refuses_is_never_called_not_installed() {
+        let (emulator_id, app_id) = ASSESSED[0];
+        let play = BTreeMap::from([(
+            emulator_id.to_ascii_lowercase(),
+            super::super::environment::PlayState {
+                kind: super::super::environment::PlayStateKind::NotInstalled,
+                sentence: "No PCSX2 that Play can start was found. Set one up in Emulator Setup."
+                    .into(),
+                starts: None,
+            },
+        )]);
+        let found = [native_and_flatpak(emulator_id, app_id)];
+        let (face, _) = frames_as_a_person(&found, &BTreeMap::new(), &play, false);
+        assert!(!face.contains("Not installed"), "{face}");
+        assert!(
+            face.contains(
+                "EmuWiz found copies of this emulator on this computer, but Play cannot start them."
+            ),
+            "{face}"
+        );
+        assert!(
+            face.contains("No PCSX2 that Play can start was found"),
+            "{face}"
+        );
+        // Nothing found at all is not a card: one line in the shut section
+        // at the bottom, counted in its title.
+        let mut none = native_and_flatpak(emulator_id, app_id);
+        none.installations.clear();
+        let (face, _) = frames_as_a_person(&[none], &BTreeMap::new(), &play, false);
+        assert!(face.contains("Emulators you can add (1)"), "{face}");
+        assert!(!face.contains("EmuWiz found"), "{face}");
+        assert!(
+            !face.contains("Install\n"),
+            "its row is hidden while shut:\n{face}"
+        );
+    }
+
+    /// The card offers "Install another version" when the engine says yes for
+    /// a kind, and otherwise shows the engine's own reason as one sentence;
+    /// the page keeps no list of its own.
+    #[test]
+    fn the_card_shows_the_install_button_or_the_engines_reason() {
+        use archivefs_core::managed_emulator_install::beside::{BesideProfile, beside_offer};
+        let (emulator_id, app_id) = ASSESSED[0];
+        let projections = [native_and_flatpak(emulator_id, app_id)];
+        let text = render(&projections, &BTreeMap::new());
+        let id = emulator_id.to_ascii_lowercase();
+        let shared = beside_offer(&id, BesideProfile::Shared);
+        let separate = beside_offer(&id, BesideProfile::Separate);
+        assert!(text.contains("Another version"), "{text}");
+        match (&shared, &separate) {
+            (Err(_), Err(reason)) => {
+                assert!(!text.contains("Install another version"), "{text}");
+                assert!(text.contains(reason.as_str()), "{text}");
+            }
+            _ => assert!(text.contains("Install another version"), "{text}"),
+        }
+    }
+
+    /// A program in EmuWiz's own folder for versions installed beside is
+    /// recognised, so the card never lets the general choice take it.
+    #[test]
+    fn a_program_in_the_installs_folder_is_never_chosen_without_the_list() {
+        let root = std::path::Path::new("/home/user/.local/share/emuwiz");
+        let beside = root.join("emulators/cemu/installs/abc123/Cemu.AppImage");
+        assert!(super::is_in_emuwiz_installs(root, &beside));
+        for other in [
+            root.join("emulators/cemu/current/Cemu.AppImage"),
+            std::path::PathBuf::from("/usr/bin/cemu"),
+            root.join("installs/abc123/Cemu.AppImage"),
+        ] {
+            assert!(!super::is_in_emuwiz_installs(root, &other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_card_that_needs_the_person_is_never_shut_on_a_silent_face() {
+        let (emulator_id, app_id) = ASSESSED[0];
+        let mut gone = native_and_flatpak(emulator_id, app_id);
+        gone.stale_selected = true;
+        let stale = choices(
+            emulator_id,
+            Choice::Path {
+                path: PathBuf::from("/nonexistent/emuwiz-journey-fixture/removed"),
+            },
+        );
+        let (face, _) = frames_as_a_person(&[gone], &stale, &BTreeMap::new(), false);
+        assert!(face.contains(GONE_NOTICE), "starts open:\n{face}");
+
+        let several = native_and_flatpak(emulator_id, app_id);
+        let (face, _) = frames_as_a_person(&[several], &BTreeMap::new(), &BTreeMap::new(), false);
+        assert!(
+            face.contains(USE_BUTTON),
+            "several copies and none chosen start open:\n{face}"
+        );
+
+        let chosen = choices(
+            emulator_id,
+            Choice::Path {
+                path: native_path(emulator_id),
+            },
+        );
+        let play = BTreeMap::from([(
+            emulator_id.to_ascii_lowercase(),
+            super::super::environment::PlayState {
+                kind: super::super::environment::PlayStateKind::NeedsAttention,
+                sentence: "Play cannot start this copy: its program file is missing.".into(),
+                starts: None,
+            },
+        )]);
+        let projections = [native_and_flatpak(emulator_id, app_id)];
+        let (face, _) = frames_as_a_person(&projections, &chosen, &play, false);
+        assert!(
+            face.contains("Play cannot start this copy: its program file is missing."),
+            "a problem is stated in words on the shut face:\n{face}"
+        );
+    }
+
     #[test]
     fn a_chosen_mgba_card_says_play_uses_retroarch() {
         const SAID: &str =
@@ -7971,8 +8210,8 @@ fn lifecycle_setup_panel(
     environment: &EnvironmentSnapshot,
     app: &mut ArchiveFsApp,
 ) -> bool {
-    ui.heading("Emulator lifecycle health");
-    ui.label("Each emulator shows every installation EmuWiz found and which one is in use. Press Use this installation to change it; EmuWiz never runs package-manager updates here.");
+    ui.heading("Your emulators");
+    ui.label("Each emulator shows every copy EmuWiz found and which one starts your games. Press Use this installation to change it. EmuWiz never installs or updates an emulator without asking you.");
     if let Some(copy) = crate::emulator_install_choice::unreadable_choices_file() {
         ui.colored_label(
             egui::Color32::from_rgb(235, 120, 100),
@@ -8009,6 +8248,7 @@ fn lifecycle_setup_panel(
         &choices,
         &environment.lifecycle_checked_choices,
         &environment.lifecycle_chosen_notes,
+        &environment.play_states,
         app,
     )
 }
@@ -8195,6 +8435,227 @@ fn lifecycle_use_button(
     (!installation.selected).then(|| lifecycle_choice_is_launchable(&installation.launch_support))
 }
 
+const BESIDE_SHARED_TEXT: &str = "Use my existing settings and saves. Your games continue in either version. EmuWiz makes a backup before the new version starts for the first time. A different version can change settings or saves so that the other one can no longer read them.";
+const BESIDE_SEPARATE_TEXT: &str = "Keep this version separate. It starts with its own empty settings and saves, so controllers and BIOS files may need setting up again. Your existing version is not affected. This works only when you start it from EmuWiz.";
+
+fn beside_kind_text(
+    profile: archivefs_core::managed_emulator_install::beside::BesideProfile,
+) -> &'static str {
+    use archivefs_core::managed_emulator_install::beside::BesideProfile;
+    match profile {
+        BesideProfile::Shared => "uses your existing settings and saves",
+        BesideProfile::Separate => "has its own settings and saves",
+    }
+}
+
+/// An install beside or its Undo finished: History records it, the card says
+/// it (the page state keeps the sentence), and the installations are read again.
+fn lifecycle_beside_finished(app: &mut ArchiveFsApp, context: &egui::Context) {
+    use crate::activity_history::{ActivityAction, ActivityOutcome, HistoryEntry};
+    use archivefs_core::managed_emulator_install::beside::BesideChoiceChange;
+    let Some(finished) = app.emulator_download_page.take_beside_finished() else {
+        return;
+    };
+    let mut message = finished.sentence.clone();
+    if finished.undo && finished.ok {
+        match &finished.choice_change {
+            BesideChoiceChange::Unchanged => {}
+            BesideChoiceChange::WentBack(to) => {
+                message.push_str(&format!(" Play went back to {to}."));
+            }
+            BesideChoiceChange::Cleared => {
+                message.push_str(" Play follows its usual rule again.");
+            }
+        }
+    }
+    app.history.record(HistoryEntry::new(
+        ActivityAction::Setup,
+        None,
+        if finished.ok {
+            ActivityOutcome::Completed
+        } else {
+            ActivityOutcome::Failed
+        },
+        format!(
+            "{}: {}",
+            if finished.undo {
+                "Undo of another version"
+            } else {
+                "Another version installed"
+            },
+            message
+        ),
+    ));
+    app.emulator_readiness
+        .installation_choice_changed(&finished.emulator_id);
+    note_installations_changed(context);
+}
+
+/// "Another version" on one emulator's card: the copies EmuWiz installed beside
+/// the player's own with their Undo, progress and Cancel while it works, and
+/// the button that opens the window with the two kinds.
+fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_id: &str) {
+    use archivefs_core::managed_emulator_install::beside::BesideProfile;
+    let id = emulator_id.to_ascii_lowercase();
+    let name = super::emulator_centre::display_name(emulator_id);
+    let view = app.emulator_download_page.beside_view();
+    let last_key = egui::Id::new("beside-last-emulator");
+    let last: Option<String> = ui.data(|data| data.get_temp(last_key));
+    let mine_last = last.as_deref() == Some(id.as_str());
+    ui.separator();
+    ui.strong("Another version");
+    for copy in view
+        .copies
+        .iter()
+        .filter(|copy| copy.emulator_id.eq_ignore_ascii_case(&id))
+    {
+        ui.label(format!(
+            "Version {} installed by EmuWiz: {}.",
+            copy.version,
+            beside_kind_text(copy.profile)
+        ));
+        if !copy.undo_note.is_empty() {
+            ui.label(&copy.undo_note);
+        }
+        if ui
+            .add_enabled(!view.busy, egui::Button::new("Undo this installation"))
+            .clicked()
+        {
+            ui.data_mut(|data| data.insert_temp(last_key, id.clone()));
+            app.emulator_download_page
+                .begin_undo_beside(&id, &copy.install_id, ui.ctx().clone());
+        }
+    }
+    if let Some(error) = ui.data(|data| {
+        data.get_temp::<String>(egui::Id::new((
+            "beside-choose-error",
+            emulator_id.to_owned(),
+        )))
+    }) {
+        ui.colored_label(ui.visuals().error_fg_color, &error);
+        if error == BESIDE_NOT_READ && ui.button("Look again").clicked() {
+            app.emulator_download_page.refresh_beside_copies();
+            ui.data_mut(|data| {
+                data.remove::<String>(egui::Id::new((
+                    "beside-choose-error",
+                    emulator_id.to_owned(),
+                )));
+            });
+            note_installations_changed(ui.ctx());
+        }
+    }
+    if view.busy && mine_last {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            match view.total {
+                Some(total) if total > 0 => ui.label(format!(
+                    "Working on {name}: {} of {} MB",
+                    view.received / 1_000_000,
+                    total / 1_000_000
+                )),
+                _ => ui.label(format!("Working on {name}…")),
+            };
+            if ui.button("Cancel").clicked() {
+                app.emulator_download_page.cancel_beside();
+            }
+        });
+    } else if let Some(message) = view.message.as_ref().filter(|_| mine_last) {
+        ui.label(message);
+    }
+    let offers = [
+        (
+            BesideProfile::Shared,
+            app.emulator_download_page
+                .beside_offer(&id, BesideProfile::Shared),
+        ),
+        (
+            BesideProfile::Separate,
+            app.emulator_download_page
+                .beside_offer(&id, BesideProfile::Separate),
+        ),
+    ];
+    if offers.iter().all(|(_, offer)| offer.is_err()) {
+        // No button: one sentence, the engine's own reason.
+        if let Some((_, Err(reason))) = offers
+            .iter()
+            .find(|(kind, _)| *kind == BesideProfile::Separate)
+        {
+            ui.label(reason);
+        }
+        return;
+    }
+    let window_key = egui::Id::new(("beside-window-open", id.clone()));
+    if ui
+        .add_enabled(!view.busy, egui::Button::new("Install another version"))
+        .clicked()
+    {
+        ui.data_mut(|data| data.insert_temp(window_key, true));
+    }
+    let mut open = ui
+        .data(|data| data.get_temp::<bool>(window_key))
+        .unwrap_or(false);
+    if open {
+        let mut chosen = None;
+        egui::Window::new(format!("Install another version of {name}"))
+            .id(egui::Id::new(("beside-window", id.clone())))
+            .collapsible(false)
+            .open(&mut open)
+            .show(ui.ctx(), |ui| {
+                ui.label(format!(
+                    "EmuWiz installs the newest official release of {name} next to the one you have. \
+                     Your existing version, its settings and its saves are not changed. \
+                     Which version Play uses stays as it is until you choose."
+                ));
+                for (kind, offer, text) in [
+                    (BesideProfile::Shared, &offers[0].1, BESIDE_SHARED_TEXT),
+                    (BesideProfile::Separate, &offers[1].1, BESIDE_SEPARATE_TEXT),
+                ] {
+                    ui.separator();
+                    ui.label(text);
+                    match offer {
+                        Ok(()) => {
+                            if ui
+                                .button(match kind {
+                                    BesideProfile::Shared => "Install, using my existing settings and saves",
+                                    BesideProfile::Separate => "Install, keeping it separate",
+                                })
+                                .clicked()
+                            {
+                                chosen = Some(kind);
+                            }
+                        }
+                        Err(reason) => {
+                            ui.label(format!("Not available: {reason}"));
+                        }
+                    }
+                }
+            });
+        if let Some(kind) = chosen {
+            ui.data_mut(|data| data.insert_temp(last_key, id.clone()));
+            app.emulator_download_page
+                .begin_install_beside(&id, kind, ui.ctx().clone());
+            open = false;
+        }
+        ui.data_mut(|data| data.insert_temp(window_key, open));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Journey tests read what is inside each card, so they open every card.
+    static TEST_OPEN_ALL_CARDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn test_opens_all_cards() -> bool {
+    TEST_OPEN_ALL_CARDS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+const fn test_opens_all_cards() -> bool {
+    false
+}
+
 /// Every emulator's installations, with the given choices applied. Split from
 /// [`lifecycle_setup_panel`] so tests supply choices in memory and never read
 /// the saved choices file.
@@ -8204,6 +8665,7 @@ fn lifecycle_setup_installations(
     choices: &BTreeMap<String, crate::emulator_install_choice::Choice>,
     checked: &BTreeMap<String, crate::emulator_install_choice::Choice>,
     notes: &BTreeMap<String, crate::emulator_install_choice::ChosenNote>,
+    play_states: &BTreeMap<String, super::environment::PlayState>,
     app: &mut ArchiveFsApp,
 ) -> bool {
     let (view, pending) = lifecycle_setup_view_checked(projections, choices, checked);
@@ -8219,18 +8681,83 @@ fn lifecycle_setup_installations(
         readiness.emulator_setup_focus =
             Some(crate::EmulatorSetupFocus::Emulator(emulator.to_owned()));
     }
-    for projection in &view {
+    lifecycle_beside_finished(app, ui.ctx());
+    // Installed emulators first, then the ones not found here.
+    let mut view_order: Vec<&archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection> =
+        view.iter().collect();
+    // A card stays for anything that holds something for the person: a copy
+    // found, or a saved choice (even one whose program is gone: it still has
+    // its "Forget this choice").
+    let has_card =
+        |projection: &archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection| {
+            !projection.installations.is_empty()
+                || projection.selected.is_some()
+                || projection.stale_selected
+                || choices.contains_key(&projection.emulator_id.to_ascii_lowercase())
+        };
+    view_order.sort_by_key(|projection| !has_card(projection));
+    // Emulators nothing was found for are one line each in one shut section at
+    // the bottom, so the page stays as long as what the person actually has.
+    let split = view_order.partition_point(|projection| has_card(projection));
+    let (found, addable) = view_order.split_at(split);
+    for projection in found.iter().copied() {
         ui.push_id(("emulator", &projection.emulator_id), |ui| {
             let card = egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&projection.emulator_id);
-                ui.label(lifecycle_primary_state_label(
-                    projection.state,
-                    projection.installations.len(),
-                    projection.selected.is_some(),
-                    projection.stale_selected,
-                ));
+                let play = play_states.get(&projection.emulator_id.to_lowercase());
+                ui.label(super::emulator_centre::projection_status(projection, play).label());
+                if let Some(starts) = play.and_then(|play| play.starts.as_deref()) {
+                    ui.label(format!("Starts: {starts}"));
+                } else if let Some(chosen) = projection.installations.iter().find(|i| i.selected) {
+                    ui.label(format!(
+                        "Starts the {} copy · version {}",
+                        installation_type_label(chosen.installation_type).to_lowercase(),
+                        chosen.version.version.as_deref().unwrap_or("not known"),
+                    ));
+                }
             });
+            // What Play really finds wrong, in plain words, even when shut.
+            if let Some(play) = play_states.get(&projection.emulator_id.to_lowercase())
+                && !play.sentence.is_empty()
+            {
+                if play.kind == super::environment::PlayStateKind::NotInstalled
+                    && !projection.installations.is_empty()
+                {
+                    ui.label(format!(
+                        "EmuWiz found {} on this computer, but Play cannot start {}.",
+                        if projection.installations.len() == 1 {
+                            "a copy of this emulator"
+                        } else {
+                            "copies of this emulator"
+                        },
+                        if projection.installations.len() == 1 {
+                            "it"
+                        } else {
+                            "them"
+                        },
+                    ));
+                }
+                ui.label(&play.sentence);
+            }
+            // One card per emulator, shut to its name and one state word; it
+            // opens on its own for the emulator a button asked for, one that
+            // needs a choice, and one whose chosen copy has gone.
+            // With a button's request only that emulator opens (the others stay
+            // one line each); without one, those that need a choice open.
+            let open_at_first = if test_opens_all_cards() {
+                true
+            } else if super::setup_target::any_requested(ui) {
+                super::setup_target::is_requested(ui, &projection.emulator_id)
+            } else {
+                projection.stale_selected
+                    || (projection.installations.len() > 1 && projection.selected.is_none())
+            };
+            egui::CollapsingHeader::new("Copies found and settings")
+                .id_salt(("emulator-card-open", &projection.emulator_id))
+                .default_open(open_at_first)
+                .show(ui, |ui| {
             if pending.contains(&projection.emulator_id) {
                 ui.label(LIFECYCLE_CHECKING_CHOICE);
             }
@@ -8331,7 +8858,7 @@ fn lifecycle_setup_installations(
                     });
                     ui.label(format!(
                         "Version: {} · Updates: {}",
-                        installation.version.version.as_deref().unwrap_or("unknown"),
+                        installation.version.version.as_deref().unwrap_or("not known"),
                         update_authority_label(installation.update_authority)
                     ));
                     if let Some(path) = lifecycle_executable_path(&installation.exact_binding) {
@@ -8342,21 +8869,6 @@ fn lifecycle_setup_installations(
                     {
                         ui.label(format!("Flatpak app: {app_id}"));
                     }
-                    ui.label(format!(
-                        "Health: {} · Launch: {}",
-                        local_health_label(installation.local_health),
-                        installation
-                            .launch_readiness
-                            .map(launch_readiness_label)
-                            .unwrap_or("Not checked")
-                    ));
-                    ui.label(format!(
-                        "Update status: {}",
-                        installation
-                            .update_status
-                            .map(update_status_label)
-                            .unwrap_or("Latest version unknown")
-                    ));
                     ui.label(installation.launch_support.label());
                     // Said before the choice is saved; the button stays, so
                     // the player may still choose it.
@@ -8386,7 +8898,53 @@ fn lifecycle_setup_installations(
                     {
                         choose_installation(app, ui.ctx().clone(), &projection.emulator_id, installation);
                     }
+                    // An update EmuWiz can show the review for: only when this
+                    // copy's own version is known (an unknown one is never "an
+                    // update"). The review opens as a window on this page.
+                    if installation.update_status
+                        == Some(archivefs_core::emulator_update::UpdateStatus::UpdateAvailable)
+                        && installation.version.version.is_some()
+                        && let Some(program) = lifecycle_executable_path(&installation.exact_binding)
+                    {
+                        let error_id = egui::Id::new(("emulator_update_review_error", program));
+                        if ui
+                            .button("Review update")
+                            .on_hover_text("Shows what would change before anything is installed.")
+                            .clicked()
+                        {
+                            let outcome = app
+                                .emulator_readiness
+                                .emulator_inventory_page
+                                .request_update_review(ui.ctx(), program);
+                            ui.data_mut(|data| match outcome {
+                                Ok(()) => {
+                                    data.remove::<String>(error_id);
+                                }
+                                Err(sentence) => {
+                                    data.insert_temp(error_id, sentence);
+                                }
+                            });
+                        }
+                        if let Some(sentence) = ui.data(|data| data.get_temp::<String>(error_id)) {
+                            ui.label(sentence);
+                        }
+                    }
                     ui.collapsing("Advanced details", |ui| {
+                        ui.label(format!(
+                            "Condition: {} · Start check: {}",
+                            local_health_label(installation.local_health),
+                            installation
+                                .launch_readiness
+                                .map(launch_readiness_label)
+                                .unwrap_or("Not checked")
+                        ));
+                        ui.label(format!(
+                            "Newest version: {}",
+                            installation
+                                .update_status
+                                .map(update_status_label)
+                                .unwrap_or("not known")
+                        ));
                         ui.label(format!("Ownership: {}", ownership_label(installation.ownership_category)));
                         ui.label(format!("Channel: {:?} · Version source: {:?}", installation.channel, installation.version.source));
                         match &installation.exact_binding {
@@ -8401,9 +8959,39 @@ fn lifecycle_setup_installations(
                     });
                 },
             );
+                    lifecycle_beside_section(ui, app, &projection.emulator_id);
+                });
             });
             super::setup_target::reveal(ui, &projection.emulator_id, card.response.rect);
         });
+    }
+    if !addable.is_empty() {
+        // Open when a button asked for one of them, so it is never hidden.
+        let asked = addable
+            .iter()
+            .any(|projection| super::setup_target::is_requested(ui, &projection.emulator_id));
+        egui::CollapsingHeader::new(format!("Emulators you can add ({})", addable.len()))
+            .id_salt("emulators-you-can-add")
+            .default_open(asked || test_opens_all_cards())
+            .show(ui, |ui| {
+                for projection in addable {
+                    ui.push_id(("addable", &projection.emulator_id), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(super::emulator_centre::display_name(
+                                &projection.emulator_id,
+                            ));
+                            if let Some(systems) = super::emulator_centre::systems_text(
+                                &super::emulator_centre::systems_for(&projection.emulator_id),
+                            ) {
+                                ui.label(systems);
+                            }
+                            if ui.button("Install").clicked() {
+                                super::setup_target::request(ui.ctx(), &projection.emulator_id);
+                            }
+                        });
+                    });
+                }
+            });
     }
     ui.separator();
     // A program chosen since the last setup check: checked again on its
@@ -8411,6 +8999,7 @@ fn lifecycle_setup_installations(
     !pending.is_empty()
 }
 
+#[cfg(test)]
 fn lifecycle_state_label(
     state: archivefs_core::emulator_lifecycle::LifecycleState,
 ) -> &'static str {
@@ -8427,6 +9016,7 @@ fn lifecycle_state_label(
     }
 }
 
+#[cfg(test)]
 fn lifecycle_primary_state_label(
     state: archivefs_core::emulator_lifecycle::LifecycleState,
     installation_count: usize,
@@ -8586,7 +9176,82 @@ fn choose_installation(
     emulator_id: &str,
     installation: &archivefs_core::emulator_lifecycle::EmulatorLifecycleInstallation,
 ) {
+    // A copy EmuWiz installed beside remembers the earlier choice for Undo, so
+    // it is chosen through its own function, never the general choice alone.
+    if let Some(program) = lifecycle_executable_path(&installation.exact_binding)
+        && let Some(copy) = app
+            .emulator_download_page
+            .beside_view()
+            .copies
+            .into_iter()
+            .find(|copy| copy.program == program)
+        && let Ok(root) = archivefs_core::app_dirs::data_dir()
+    {
+        let key = egui::Id::new(("beside-choose-error", emulator_id.to_owned()));
+        match archivefs_core::managed_emulator_install::beside::choose_beside(
+            &root,
+            &copy.emulator_id,
+            &copy.install_id,
+        ) {
+            Ok(()) => {
+                context.data_mut(|data| data.remove::<String>(key));
+                app.emulator_readiness
+                    .installation_choice_changed(emulator_id);
+                note_installations_changed(&context);
+            }
+            Err(error) => {
+                context.data_mut(|data| {
+                    data.insert_temp(key, format!("This version was not chosen ({error})."));
+                });
+            }
+        }
+        return;
+    }
+    // A program in EmuWiz's own folder for installed versions that the list of
+    // copies does not know (not read yet, or unreadable) is never chosen
+    // through the general choice: it could be a copy with its own settings.
+    if let Some(program) = lifecycle_executable_path(&installation.exact_binding)
+        && let Ok(root) = archivefs_core::app_dirs::data_dir()
+        && is_in_emuwiz_installs(&root, program)
+    {
+        context.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new(("beside-choose-error", emulator_id.to_owned())),
+                BESIDE_NOT_READ.to_owned(),
+            );
+        });
+        return;
+    }
     choose_binding(app, context, emulator_id, &installation.exact_binding);
+}
+
+const BESIDE_NOT_READ: &str = "EmuWiz is still reading its installed versions, or could not read them, so this version was not chosen. Press Look again.";
+
+/// Whether `program` lies under `<data>/emulators/<id>/installs/`, where
+/// EmuWiz keeps the versions it installed beside the player's own.
+fn is_in_emuwiz_installs(root: &std::path::Path, program: &std::path::Path) -> bool {
+    let Ok(rest) = program.strip_prefix(root.join("emulators")) else {
+        return false;
+    };
+    rest.components()
+        .nth(1)
+        .is_some_and(|part| part.as_os_str() == "installs")
+}
+
+fn installations_changed_id() -> egui::Id {
+    egui::Id::new("emulator-installations-changed")
+}
+
+/// Asks the page to read the installed emulators again.
+fn note_installations_changed(context: &egui::Context) {
+    context.data_mut(|data| data.insert_temp(installations_changed_id(), true));
+}
+
+/// Whether a card asked for the installations to be read again (consumed).
+pub(super) fn take_installations_changed(context: &egui::Context) -> bool {
+    context
+        .data_mut(|data| data.remove_temp::<bool>(installations_changed_id()))
+        .is_some()
 }
 
 /// Emulator Setup's "Use this installation" for one exact installation:
@@ -8905,6 +9570,8 @@ fn zip_once_claim(
         "pcsx2"
     } else if system.eq_ignore_ascii_case("PSX") {
         "duckstation"
+    } else if system.eq_ignore_ascii_case("PSP") {
+        "ppsspp"
     } else {
         return None;
     };
@@ -8945,7 +9612,8 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         | ReadinessAction::LookUpOnline
         | ReadinessAction::PlayFromZip
         | ReadinessAction::InstallRatarmount
-        | ReadinessAction::UseOtherCopy(_) => None,
+        | ReadinessAction::UseOtherCopy(_)
+        | ReadinessAction::UseProgram { .. } => None,
         ReadinessAction::PrepareCopy => Some(Route::Tool(super::routes::ToolPage::GameRecovery)),
         ReadinessAction::ReviewDiscSet => Some(Route::Section(Section::MultiDisc)),
         ReadinessAction::OpenActivity => Some(Route::Section(Section::Activity)),

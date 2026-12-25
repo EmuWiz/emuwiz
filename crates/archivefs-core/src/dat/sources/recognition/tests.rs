@@ -1758,3 +1758,77 @@ fn a_list_without_comparable_checksums_is_not_in_use() {
         );
     }
 }
+
+mod refiling {
+    use super::*;
+
+    /// What an older build left: the header is the one the system was applied
+    /// from, but its mapping then gave another system (Game Boy).
+    fn filed_by_an_older_reading() -> Setup {
+        let setup = Setup::new(&[("gb", "gb.dat", "Nintendo - Game Boy Color")]);
+        setup.edit(|registry| {
+            let entry = registry.get_mut("gb").unwrap();
+            entry.platform = Some("Game Boy".into());
+            entry.platform_recognised_from = Some("Nintendo - Game Boy Color".into());
+        });
+        setup
+    }
+
+    #[test]
+    fn a_system_set_from_an_older_reading_is_filed_again_when_the_header_names_another() {
+        // Filed under Game Boy by EmuWiz; the header now says Game Boy Color
+        // for certain (an older version filed Apple IIGS lists under Apple II).
+        let setup = filed_by_an_older_reading();
+        let registry = setup.registry();
+        assert_eq!(group_of(&registry, "gb"), RecognitionGroup::Conflict);
+        let preview = safe_matches(&registry);
+        assert_eq!(preview.len(), 1, "{preview:?}");
+        assert_eq!(preview[0].platform, "Game Boy Color");
+        apply_safe_matches(&setup.config, &setup.revision(), &registry, &preview).unwrap();
+        let registry = setup.registry();
+        assert_eq!(platforms(&registry)[0].1.as_deref(), Some("Game Boy Color"));
+        assert_eq!(group_of(&registry, "gb"), RecognitionGroup::AlreadySet);
+        // Undo is offered for it, like any other apply.
+        assert!(last_undoable_apply(&registry).is_some());
+    }
+
+    #[test]
+    fn a_system_a_person_chose_is_never_filed_again() {
+        let setup = Setup::new(&[("gb", "gb.dat", "Nintendo - Game Boy Color")]);
+        setup.edit(|registry| {
+            let entry = registry.get_mut("gb").unwrap();
+            entry.platform = Some("Game Boy".into());
+            entry.platform_chosen_by_person = true;
+        });
+        let registry = setup.registry();
+        assert_eq!(group_of(&registry, "gb"), RecognitionGroup::Conflict);
+        assert!(safe_matches(&registry).is_empty());
+    }
+
+    #[test]
+    fn a_system_saved_without_a_record_of_who_set_it_is_not_filed_again() {
+        let setup = Setup::new(&[("gb", "gb.dat", "Nintendo - Game Boy Color")]);
+        setup.edit(|registry| {
+            registry.get_mut("gb").unwrap().platform = Some("Game Boy".into());
+        });
+        assert!(safe_matches(&setup.registry()).is_empty());
+    }
+
+    #[test]
+    fn a_persons_undo_of_a_refile_is_not_applied_again_at_the_next_start() {
+        let setup = filed_by_an_older_reading();
+        let registry = setup.registry();
+        let preview = safe_matches(&registry);
+        apply_safe_matches(&setup.config, &setup.revision(), &registry, &preview).unwrap();
+        let batch = last_undoable_apply(&setup.registry()).unwrap().batch;
+        undo_apply(&setup.config, &setup.revision(), &batch).unwrap();
+        assert_eq!(platforms(&setup.registry())[0].1, None);
+        // The start-up apply leaves it alone: the person's Undo sticks.
+        assert!(
+            apply_automatic_matches(&setup.config, &|| true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(platforms(&setup.registry())[0].1, None);
+    }
+}

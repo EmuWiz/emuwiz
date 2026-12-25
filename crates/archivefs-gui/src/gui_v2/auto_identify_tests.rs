@@ -206,8 +206,13 @@ fn a_closed_writer_gate_or_a_failure_waits_longer_and_says_why() {
     });
     assert!(!state.take_saved());
     assert!(state.status_line().contains("an older EmuWiz is running"));
-    assert!(!state.tick(t0 + AFTER_OTHER_WORK, ready()));
-    assert!(state.tick(t0 + AFTER_REFUSAL, ready()));
+    // A closed gate is looked at again after 30 s, not 300 s: the owner's
+    // identification waited five minutes behind a test copy that was gone.
+    assert!(!state.tick(
+        t0 + AFTER_OTHER_WORK - std::time::Duration::from_secs(1),
+        ready()
+    ));
+    assert!(state.tick(t0 + AFTER_OTHER_WORK, ready()));
     run(&mut state, t0, |_, _, _| Err("no library yet".into()));
     assert!(!state.take_saved());
     assert!(state.status_line().contains("no library yet"));
@@ -1470,4 +1475,36 @@ fn the_first_count_does_not_wait_for_identification_and_the_last_one_is_shown() 
         state.poll(now);
     }
     assert!(state.counts_wanted(ready()));
+}
+
+#[test]
+fn a_count_made_while_a_save_holds_the_library_is_not_an_unreadable_library() {
+    use archivefs_core::dat::collection_counts::STILL_BEING_UPDATED;
+    let mut state = State::default();
+    state.start_counts(|_| Err(STILL_BEING_UPDATED.to_string()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.counts_receiver.is_some() {
+        assert!(Instant::now() < deadline, "the count never answered");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(
+        state.counts_error.is_none(),
+        "not 'the library cannot be read'"
+    );
+    assert!(state.counts_stale, "counted again by itself");
+}
+
+#[test]
+fn a_closed_gate_names_the_process_in_the_way_so_it_can_be_found_and_closed() {
+    let hidden = "another copy of EmuWiz seems to be running (PID 4900061, \"emuwiz-gui\", command line unreadable) and EmuWiz cannot look inside it. Close that EmuWiz window or terminal copy, then try again. Organising, renaming and Undo are disabled until then. Nothing was changed";
+    let shown = gate_plain_text(hidden).unwrap();
+    assert!(shown.contains("(process 4900061"), "{shown}");
+    assert!(shown.starts_with("Another copy of EmuWiz seems to be running"));
+    assert!(!shown.contains("command line"));
+    let older = "an older EmuWiz is running: /home/user/emuwiz (PID 4900062). It does not seal its Undo records and could rewrite them, so organising, renaming and Undo are disabled here until it is closed. Nothing was changed";
+    assert!(gate_plain_text(older).unwrap().contains("(process 4900062"));
+    // Wording that names no process keeps the old plain sentence.
+    let none = "another copy of EmuWiz seems to be running";
+    assert!(!gate_plain_text(none).unwrap().contains("process "));
 }

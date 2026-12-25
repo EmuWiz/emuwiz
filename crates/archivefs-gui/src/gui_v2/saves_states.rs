@@ -779,10 +779,26 @@ pub(super) fn first_look(path: std::path::PathBuf) -> archivefs_core::bounded_pa
 /// shorter list is not mistaken for missing saves.
 /// `kept`: saves listed from the last check because their location was not
 /// read now. Only with none is a location's saves said to be not listed.
+/// "1 save location was" / "3 save locations were": counts said in plain
+/// English.
+fn locations(count: usize) -> String {
+    if count == 1 {
+        "1 save location was".to_string()
+    } else {
+        format!("{count} save locations were")
+    }
+}
+
 fn storage_note(ui: &mut egui::Ui, warnings: &[String], kept: usize) {
-    let listed = if kept > 0 {
+    let listed = if kept == 1 {
         format!(
-            "The {kept} save(s) EmuWiz last found there stay listed, marked, and cannot be changed until the drive answers."
+            "The {} EmuWiz last found there stays listed, marked, and cannot be changed until the drive answers.",
+            super::forget_drive::kept_items(kept)
+        )
+    } else if kept > 0 {
+        format!(
+            "The {} EmuWiz last found there stay listed, marked, and cannot be changed until the drive answers.",
+            super::forget_drive::kept_items(kept)
         )
     } else {
         "So any saves there are not listed.".to_string()
@@ -795,7 +811,8 @@ fn storage_note(ui: &mut egui::Ui, warnings: &[String], kept: usize) {
         ui.colored_label(
             theme::warning(ui),
             format!(
-                "{disconnected} save location(s) are on storage that is disconnected and were not read now. {listed} Your files are unchanged; reconnect it and Refresh."
+                "{} on storage that is disconnected and not read now. {listed} Your files are unchanged; reconnect it and Refresh.",
+                locations(disconnected)
             ),
         );
     }
@@ -807,8 +824,8 @@ fn storage_note(ui: &mut egui::Ui, warnings: &[String], kept: usize) {
         ui.colored_label(
             theme::warning(ui),
             format!(
-                "{} save location(s) did not answer in time and were not read now. {listed} The other locations were read. Your files are unchanged; Refresh tries again.",
-                silent.len()
+                "{} not read now: it did not answer in time. {listed} The other locations were read. Your files are unchanged; Refresh tries again.",
+                locations(silent.len())
             ),
         );
         ui.collapsing("Which locations did not answer", |ui| {
@@ -828,8 +845,8 @@ fn storage_note(ui: &mut egui::Ui, warnings: &[String], kept: usize) {
     ui.colored_label(
         theme::warning(ui),
         format!(
-            "{} save location(s) were not read, because saves are only read from local storage. Any memory cards there are not listed. Your files are unchanged.",
-            unread.len()
+            "{} not read, because saves are only read from local storage. Any memory cards there are not listed. Your files are unchanged.",
+            locations(unread.len())
         ),
     );
     ui.collapsing("Which locations", |ui| {
@@ -1455,7 +1472,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 app.saves_states.vault_open = false;
             }
         });
-        ui.label("PS2 memory-card operations use the existing restore records and verified-backup workflow. Other save types remain inspection-only; selecting a game does not manufacture save identity.");
+        ui.label("PS2 memory-card operations use the existing restore records and verified-backup workflow. This vault is for PS2 memory cards only. Other saves are restored, where EmuWiz can restore them, with Preview restore… on a snapshot in the game's Saves & States. Selecting a game does not manufacture save identity.");
         ui.checkbox(
             &mut app.saves_states.vault_advanced,
             "Show advanced restore history and Undo",
@@ -1508,7 +1525,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.strong("Selected game");
             ui.label(format!("{} · {}", game.title, game.system_name()));
-            ui.label("Only save evidence with an explicit identity match is shown here. Filename-only matches stay in the review view.");
+            ui.label("Shown here: saves with an explicit identity match for this game, and saves listed for it by save serial, by file name or as the same game contents. Those carry their own label and are not a confirmed identity.");
             ui.label("Snapshots are local copies kept by EmuWiz. Making one only reads your save. To put one back, use Preview restore… on that snapshot below the save: your current save is backed up first, and Undo returns it.");
             if ui.button("Back to Game Details").clicked() {
                 app.go(Route::Game(game.archive.id));
@@ -2491,6 +2508,23 @@ fn icon_button(ui: &mut egui::Ui, icon: NavIcon, label: &str, primary: bool) -> 
     } else {
         blue::RAISED_SURFACE
     };
+    // A button that does not fit the rest of the line starts the next one:
+    // left to the layout it was squeezed into the few pixels left and was
+    // cut off by the page edge ("Emulator Setup" at 1280 px).
+    if ui.layout().main_wrap() {
+        let text_width = ui
+            .painter()
+            .layout_no_wrap(
+                label.to_owned(),
+                egui::FontId::proportional(page_kit::BODY),
+                blue::PRIMARY_TEXT,
+            )
+            .size()
+            .x;
+        if ui.available_size_before_wrap().x < text_width + 2.0 * ICON_BUTTON_PADDING {
+            ui.end_row();
+        }
+    }
     // The text stays exactly the label (screen readers and tests read it);
     // the side padding leaves room for the painted icon at the left: icon
     // from 10 to 26 px, text from 34 px (it lay on the first letter).
@@ -3047,6 +3081,11 @@ fn compatibility_label(record: &PersistentStateRecord) -> (&'static str, StatusT
     if record.state_type == PersistentStateType::SaveState {
         return ("Unknown", StatusTone::Warning);
     }
+    // The console's own storage is shown so nothing goes missing, but it is
+    // never restored from here: "compatibility" means nothing for it.
+    if record.state_type == PersistentStateType::NandOrVirtualDisk {
+        return ("Restore not offered", StatusTone::Info);
+    }
     if !record.warnings.is_empty() || record.portability_class == PortabilityClass::DoNotTouch {
         ("Restore unavailable", StatusTone::Warning)
     } else {
@@ -3059,6 +3098,25 @@ fn compatibility_label(record: &PersistentStateRecord) -> (&'static str, StatusT
             PortabilityClass::NeedsReview => ("Compatibility unknown", StatusTone::Warning),
             PortabilityClass::DoNotTouch => ("Restore unavailable", StatusTone::Warning),
         }
+    }
+}
+
+/// A plain name for a console's own file, so an ordinary person can tell what
+/// "SYSCONF" or "SRAM" is. The file name is still shown beside it.
+fn system_storage_name(path: &std::path::Path) -> &'static str {
+    let lower = |c: std::path::Component<'_>| c.as_os_str().to_string_lossy().to_ascii_lowercase();
+    let parts: Vec<String> = path.components().map(lower).collect();
+    let name = parts.last().map(String::as_str).unwrap_or("");
+    let under = |folder: &str| parts.iter().any(|p| p == folder);
+    match name {
+        "sram.raw" => "GameCube clock and settings",
+        "sysconf" => "Wii system settings",
+        "fst.bin" => "Wii file list",
+        _ if under("shared2") => "Wii shared system data",
+        _ if under("wii") && under("title") => "Wii system software data",
+        _ if under("wii") => "Wii system files",
+        _ if under("gc") => "GameCube system files",
+        _ => "Console system storage",
     }
 }
 
@@ -3109,8 +3167,19 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
     use super::save_centre_rows::{SaveKind, date_label};
     let (restore_state, tone) = compatibility_label(record);
     let kind = SaveKind::of(record);
+    let system_file = (kind == SaveKind::SystemStorage && row.game.is_none())
+        .then(|| {
+            record
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .flatten();
     let title = row.game.map_or_else(
         || {
+            if system_file.is_some() {
+                return system_storage_name(&record.path).to_string();
+            }
             record
                 .path
                 .file_stem()
@@ -3124,6 +3193,9 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
         record.emulator.as_str().to_string(),
         kind.heading().to_string(),
     ];
+    if let Some(file) = system_file {
+        subtitle.push(file);
+    }
     if let Some(date) = date_label(row.modified, record, row.now) {
         subtitle.push(date);
     }
@@ -3209,7 +3281,7 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                 {
                     ui.colored_label(
                         theme::warning(ui),
-                        "Not matched to a game yet. EmuWiz never guesses from a file name.",
+                        "Not matched to a game yet. A file name alone is never proof: at most it lists a save on a game's page as \"Matched by filename\", not verified.",
                     );
                     if let Some(hint) = row.hint {
                         super::save_content_hints::show(ui, hint);
@@ -3911,6 +3983,32 @@ mod tests {
             .collect();
         assert_eq!(old_same, vec![1, 2]);
         assert_eq!(found.same_stem.get(&state.path), Some(&old_same));
+    }
+
+    /// Owner 2026-12-25 point 2: the console's own files are shown as system
+    /// storage with a plain name, and never with a "compatibility" badge.
+    #[test]
+    fn system_storage_has_a_plain_name_and_no_compatibility_badge() {
+        let mut record = record_at("/saves/User/Wii/shared2/sys/SYSCONF");
+        record.state_type = PersistentStateType::NandOrVirtualDisk;
+        assert_eq!(compatibility_label(&record).0, "Restore not offered");
+        for (path, name) in [
+            ("/saves/User/GC/SRAM.raw", "GameCube clock and settings"),
+            ("/saves/User/Wii/shared2/sys/SYSCONF", "Wii system settings"),
+            ("/saves/User/Wii/fst.bin", "Wii file list"),
+            (
+                "/saves/User/Wii/shared2/wc24/nwc24fl.bin",
+                "Wii shared system data",
+            ),
+            ("/saves/User/Wii/sys/uid.sys", "Wii system files"),
+            ("/nand/other.img", "Console system storage"),
+        ] {
+            assert_eq!(
+                system_storage_name(std::path::Path::new(path)),
+                name,
+                "{path}"
+            );
+        }
     }
 
     fn record_at(path: &str) -> PersistentStateRecord {
@@ -5372,5 +5470,57 @@ mod save_centre_note_tests {
         let icon = icon_slot(button);
         assert!(icon.right() + 4.0 <= button.left() + ICON_BUTTON_PADDING);
         assert!(icon.left() >= button.left() + 4.0);
+    }
+
+    /// A row of icon buttons in a narrow room wraps whole buttons onto the
+    /// next line: none is cut by the edge or squeezed into what is left.
+    #[test]
+    fn icon_buttons_that_do_not_fit_the_line_wrap_whole() {
+        let ctx = egui::Context::default();
+        let room = 420.0_f32;
+        let mut rects = Vec::new();
+        for _ in 0..2 {
+            rects.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_ui(egui::vec2(room, 400.0), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for label in [
+                                    "Save Editor",
+                                    "Memory Cards",
+                                    "PS2 Save Vault",
+                                    "Save Manager",
+                                    "Emulator Setup",
+                                ] {
+                                    let response = icon_button(ui, NavIcon::Card, label, false);
+                                    rects.push((label, response.rect));
+                                }
+                            });
+                        });
+                    });
+                },
+            );
+        }
+        let left = rects[0].1.left();
+        for (label, rect) in &rects {
+            assert!(
+                rect.right() <= left + room + 0.5,
+                "{label} ends at {} past the room's edge {}",
+                rect.right(),
+                left + room
+            );
+        }
+        assert!(
+            rects.last().unwrap().1.top() > rects[0].1.top(),
+            "the last button moved to a later line"
+        );
     }
 }

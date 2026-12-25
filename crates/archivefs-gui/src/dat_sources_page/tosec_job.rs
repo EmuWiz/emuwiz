@@ -1027,6 +1027,9 @@ impl DatSourcesPageState {
                         if by_itself {
                             self.start_tosec_activation(&preview.release_identifier);
                         } else if from_import
+                            // Not for the pack that is in use already: no
+                            // "Use it" is shown for that one.
+                            && (self.ticks_changed || self.prepared_is_new())
                             && let Some(notice) = self.update_all.pack_notice.as_mut()
                         {
                             notice.push_str(" Press \u{201c}Use it\u{201d} beside TOSEC to check your games against them.");

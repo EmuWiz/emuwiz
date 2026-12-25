@@ -167,16 +167,14 @@ pub(crate) enum DuckStationResolutionState {
 /// What the shared resolver authorises Launch to use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DuckStationLaunchAuthority {
-    /// Exactly this executable + configuration profile (possibly after a
-    /// permitted PREFERRED fallback, which `notes` records).
+    /// Exactly this executable + configuration profile: the one the player
+    /// chose, or the one found when nothing was chosen. A chosen copy that is
+    /// gone is never replaced by another here: that is a `Refused`.
     Authorised {
         executable: PathBuf,
         profile_root: PathBuf,
         layout: ProfileLayout,
         mode: &'static str,
-        /// A PREFERRED choice was unavailable and the resolver authorised
-        /// this fallback instead.
-        fallback: bool,
         /// Why the resolver selected this pair.
         why: Vec<String>,
         /// Every warning the resolver attached (including the bypassed
@@ -197,6 +195,10 @@ pub(crate) struct DuckStationLaunchSelection {
     pub(crate) authority: DuckStationLaunchAuthority,
 }
 
+/// What every page says when the DuckStation the player chose can't be found.
+pub(crate) const CHOSEN_GONE: &str =
+    archivefs_core::launch::play_installation::duckstation::CHOSEN_GONE;
+
 pub(crate) fn launch_authority(view: &DuckStationResolutionView) -> DuckStationLaunchAuthority {
     if view.choice_unreadable {
         return DuckStationLaunchAuthority::Refused {
@@ -206,23 +208,38 @@ pub(crate) fn launch_authority(view: &DuckStationResolutionView) -> DuckStationL
     }
     let presentation = present_resolution(view);
     match &view.outcome {
+        // The player's chosen copy is gone and the resolver found another: that
+        // other copy authorises nothing, on any page or route. The game is held
+        // with the same words Play says (Fix / Play once / Choose another).
+        ResolutionOutcome::Resolved(resolution)
+            if matches!(
+                resolution.profile.preference,
+                PreferenceState::PreferredBypassed(_)
+            ) =>
+        {
+            DuckStationLaunchAuthority::Refused {
+                reason: CHOSEN_GONE.into(),
+            }
+        }
         ResolutionOutcome::Resolved(resolution) => DuckStationLaunchAuthority::Authorised {
             executable: resolution.profile.executable.clone(),
             profile_root: resolution.profile.profile_root.clone(),
             layout: resolution.profile.layout,
             mode: presentation.mode_label,
-            fallback: matches!(
-                resolution.profile.preference,
-                PreferenceState::PreferredBypassed(_)
-            ),
             why: presentation.why,
             notes: presentation.warnings,
         },
         _ => {
-            let mut reason = format!(
-                "{} ({} mode).",
-                presentation.headline, presentation.mode_label
-            );
+            // "(AUTO mode)" tells a player nothing; a pinned choice still says
+            // which mode refused it.
+            let mut reason = if presentation.mode_label == "AUTO" {
+                format!("{}.", presentation.headline.trim_end_matches('.'))
+            } else {
+                format!(
+                    "{} ({} mode).",
+                    presentation.headline, presentation.mode_label
+                )
+            };
             for line in presentation.why.iter().chain(presentation.warnings.iter()) {
                 reason.push(' ');
                 reason.push_str(line);
@@ -275,7 +292,7 @@ pub(crate) fn select_for_launch_from_view(
             if discovery.profiles.is_empty() {
                 authority = DuckStationLaunchAuthority::Refused {
                     reason: format!(
-                        "The shared resolver selected {} with settings in {}, but Launch cannot start exactly that pair, so nothing was substituted.",
+                        "EmuWiz found {} with settings in {}, but cannot start exactly that pair, so nothing else was used.",
                         executable.display(),
                         profile_root.display()
                     ),
@@ -298,35 +315,13 @@ impl DuckStationLaunchAuthority {
     pub(crate) fn launch_notices(&self) -> Vec<String> {
         match self {
             Self::Refused { reason } => vec![format!(
-                "DuckStation is blocked by the shared resolver: {reason} Launch will not use any other installation."
+                "{reason} EmuWiz will not use any other installation."
             )],
-            Self::Authorised {
-                executable,
-                profile_root,
-                fallback,
-                why,
-                notes,
-                ..
-            } => {
-                let mut out = Vec::new();
-                if *fallback {
-                    out.push(format!(
-                        "Your preferred DuckStation is unavailable, so Launch is using the shared resolver's fallback: {} with settings in {}. {} Your saved preference was not changed.",
-                        executable.display(),
-                        profile_root.display(),
-                        why.join(" ")
-                    ));
-                }
-                out.extend(
-                    notes
-                        .iter()
-                        .filter(|note| {
-                            note.contains("preferred") || note.contains("could not be read")
-                        })
-                        .cloned(),
-                );
-                out
-            }
+            Self::Authorised { notes, .. } => notes
+                .iter()
+                .filter(|note| note.contains("preferred") || note.contains("could not be read"))
+                .cloned()
+                .collect(),
         }
     }
 }
@@ -611,7 +606,8 @@ pub(crate) fn present_resolution_for(
                 match subject {
                     // Launch consumes DuckStation's result; PPSSPP is a preview.
                     ResolverSubject::DuckStation => {
-                        "Using a fallback — your preferred DuckStation is unavailable".to_string()
+                        "Your chosen DuckStation can't be found — nothing else will be used"
+                            .to_string()
                     }
                     ResolverSubject::Ppsspp => {
                         format!("Recommending a fallback — your preferred {name} is unavailable")

@@ -553,6 +553,10 @@ mod retroarch {
             config_value(&text, "aspect_ratio_index"),
             Some(CORE_PROVIDED_ASPECT_INDEX)
         );
+        // The filter switch is on for this launch, and the folder RetroArch
+        // reads core options and overrides from is left as in an ordinary start.
+        assert_eq!(config_value(&text, "video_shader_enable"), Some("true"));
+        assert_eq!(config_value(&text, "rgui_config_directory"), None);
         // History and playlists stay the person's own files, not the copy's.
         let real_dir = play.config.parent().unwrap();
         assert_eq!(
@@ -572,6 +576,28 @@ mod retroarch {
         assert!(!folder.exists());
         // Nothing outside the launch's own folder is touched.
         assert!(play.out.exists());
+    }
+
+    #[test]
+    fn the_filter_switch_is_on_for_the_styled_start_only_and_never_kept() {
+        let seed = "video_shader_enable = \"false\"\naudio_volume = \"0.0\"\n";
+        let (text, owned) =
+            super::retroarch::styled_copy_for_test(seed, Path::new("/s/retroarch.cfg"));
+        assert_eq!(config_value(&text, "video_shader_enable"), Some("true"));
+        assert_eq!(text.matches("video_shader_enable").count(), 1);
+        assert!(owned.iter().any(|k| k == "video_shader_enable"));
+        assert!(
+            super::retroarch::STYLE_OWNED_KEYS.contains(&"video_shader_enable"),
+            "the write-back never carries the switch into the person's file"
+        );
+        // A file with no setting at all gets the same.
+        let (text, _) = super::retroarch::styled_copy_for_test("", Path::new("/s/retroarch.cfg"));
+        assert_eq!(config_value(&text, "video_shader_enable"), Some("true"));
+        // The cheat-launch settings file has it too.
+        assert_eq!(
+            config_value(&appended_settings(), "video_shader_enable"),
+            Some("true")
+        );
     }
 
     #[test]
@@ -680,6 +706,92 @@ mod retroarch {
         let real = std::fs::read_to_string(&play.config).unwrap();
         assert_eq!(config_value(&real, "audio_volume"), Some("-6.0"));
         pending.discard();
+    }
+
+    /// With the core and content known, the override files of THIS start are
+    /// looked at: one that lists the changed setting keeps it out of the main
+    /// settings (and says so), another game's does not.
+    #[test]
+    fn a_setting_of_this_games_override_is_left_out_and_another_games_is_not() {
+        use crate::launch::cheat_runtime_retroarch::settings_writeback::{Writeback, write_back};
+        let content = Path::new("/games/Folder/dizzy.zip");
+        for (override_name, left_out) in [("dizzy.cfg", true), ("other.cfg", false)] {
+            let temp = tempfile::tempdir().unwrap();
+            let play = Play::new(temp.path(), "true", "audio_volume = \"0.0\"\n");
+            // Where RetroArch looks by default: the config folder beside the
+            // player's settings file.
+            let folder = play.config.parent().unwrap().join("config").join("Core");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(override_name), "audio_volume = \"-12.0\"\n").unwrap();
+            play.choose(VisualPreset::ClassicCrt);
+            let pending = play
+                .run("dizzy")
+                .0
+                .unwrap()
+                .writeback
+                .unwrap()
+                .with_start("Core", content);
+            let copy = pending.writeback.copy.clone();
+            let saved = std::fs::read_to_string(&copy)
+                .unwrap()
+                .replace("audio_volume = \"0.0\"", "audio_volume = \"-6.0\"");
+            std::fs::write(&copy, saved).unwrap();
+            let outcome = write_back(&pending.writeback);
+            let real = std::fs::read_to_string(&play.config).unwrap();
+            if left_out {
+                assert!(matches!(outcome, Writeback::Partly { .. }), "{outcome:?}");
+                assert_eq!(config_value(&real, "audio_volume"), Some("0.0"));
+            } else {
+                assert!(matches!(outcome, Writeback::Saved { .. }), "{outcome:?}");
+                assert_eq!(config_value(&real, "audio_volume"), Some("-6.0"));
+            }
+            pending.discard();
+        }
+    }
+
+    /// With no settings file yet, the copy starts from the packaged settings
+    /// (a native RetroArch's `/etc/retroarch.cfg`) and the new file is kept
+    /// after play; without one the copy starts empty.
+    #[test]
+    fn no_settings_file_yet_starts_the_copy_from_the_packaged_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let play = Play::new(temp.path(), "true", "");
+        std::fs::remove_file(&play.config).unwrap();
+        // RetroArch's default driver (gl) loads GLSL presets.
+        let glsl = play.shaders.join("shaders_glsl/crt/crt-geom.glslp");
+        std::fs::create_dir_all(glsl.parent().unwrap()).unwrap();
+        std::fs::write(&glsl, "shaders = 1\n").unwrap();
+        let packaged = temp.path().join("packaged.cfg");
+        std::fs::write(
+            &packaged,
+            "# comments\nassets_directory = \"/usr/share/retroarch/assets\"\n",
+        )
+        .unwrap();
+        play.choose(VisualPreset::ClassicCrt);
+        for (with, expect_line) in [(Some(packaged.as_path()), true), (None, false)] {
+            let mut arguments: Vec<OsString> = vec!["game.hdf".into()];
+            let applied = apply_remembered_retroarch_style_with_packaged(
+                &play.store,
+                &play.out,
+                &play.backups,
+                "Amiga",
+                Some("dizzy"),
+                &play.config,
+                Some(&play.shaders),
+                &mut arguments,
+                with,
+            );
+            let pending = applied.unwrap().writeback.unwrap();
+            assert!(pending.writeback.absent_at_launch);
+            let text = std::fs::read_to_string(&pending.writeback.copy).unwrap();
+            assert_eq!(
+                text.contains("assets_directory = \"/usr/share/retroarch/assets\""),
+                expect_line,
+                "{text}"
+            );
+            assert_eq!(pending.writeback.template.is_empty(), !expect_line);
+            pending.discard();
+        }
     }
 
     #[test]

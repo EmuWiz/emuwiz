@@ -52,6 +52,11 @@ pub(crate) enum Ask {
     Pause,
     /// Show the catalogue with this id in the full list.
     FindCatalogue(String),
+    /// Use this system for the catalogue set to the wrong one.
+    UseSystem {
+        id: String,
+        system: String,
+    },
     /// The file the person chose for this catalogue.
     FileChosen {
         id: String,
@@ -143,6 +148,21 @@ pub(crate) fn show(
         });
         // No bar: how far the work is stands in the sentence above.
         ui.label(egui::RichText::new(status.verified_line(library)).size(18.0));
+        // Where the number comes from, said once under it. It is the number the
+        // line above already holds; EmuWiz keeps more records than games.
+        if let Some(games) = status
+            .games
+            .as_ref()
+            .filter(|games| games.games > 0 && !status.games_updating)
+        {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} is the number of games in your library now. EmuWiz keeps more records than that (missing games, older versions, removed folders): Game Library \u{203a} How your library adds up counts every one.",
+                    number(games.games)
+                ))
+                .size(13.0),
+            );
+        }
         // Why identification waits is the headline already: its button only.
         let said = |need: &&(usize, &Need)| status.headline.contains(&need.1.sentence);
         let needs: Vec<(usize, &Need)> = status
@@ -168,8 +188,18 @@ pub(crate) fn show(
         }
         // One press puts these to use, so on the catalogue page they are not
         // left below everything else.
+        // They are offers, not counted in "N things need you", so they say so:
+        // the number in the headline equals the lines above this one.
         if part == StatusPart::Top {
-            for need in needs.iter().filter(|need| takes_into_use(&need.1.step)) {
+            let mut said_also = false;
+            for need in needs
+                .iter()
+                .filter(|need| takes_into_use(&need.1.step) && !said(need))
+            {
+                if !need.1.needed && !said_also {
+                    ui.weak("You can also");
+                    said_also = true;
+                }
                 draw(ui, need, false);
             }
         }
@@ -574,7 +604,10 @@ fn show_list(ui: &mut egui::Ui, status: &WorkflowStatus, step: &Step) -> Option<
             Step::ShowCatalogueProblems => {
                 for problem in catalogues.iter().flat_map(|c| &c.problems) {
                     ui.horizontal_wrapped(|ui| {
-                        ui.strong(&problem.name);
+                        // The file's place is on hover: a long path in the line
+                        // ran across the page and showed private folders.
+                        ui.strong(&problem.name)
+                            .on_hover_text(problem.path.display().to_string());
                         ui.label(match problem.what {
                             ProblemKind::Missing => "Its file is not there.",
                             ProblemKind::Unusable => "Its file could not be read as a catalogue.",
@@ -594,10 +627,19 @@ fn show_list(ui: &mut egui::Ui, status: &WorkflowStatus, step: &Step) -> Option<
                                     path,
                                 });
                             }
-                        } else if ui.button("Open it").clicked() {
-                            ask = Some(Ask::FindCatalogue(problem.id.clone()));
+                        } else {
+                            if let Some(system) = &problem.names_system
+                                && ui.button(format!("Use {system}")).clicked()
+                            {
+                                ask = Some(Ask::UseSystem {
+                                    id: problem.id.clone(),
+                                    system: system.clone(),
+                                });
+                            }
+                            if ui.button("Open it").clicked() {
+                                ask = Some(Ask::FindCatalogue(problem.id.clone()));
+                            }
                         }
-                        ui.weak(problem.path.display().to_string());
                     });
                 }
             }
