@@ -42,7 +42,6 @@ pub fn shared_profile_root(emulator_id: &str) -> Result<PathBuf, String> {
         "ppsspp" => "ppsspp",
         "cemu" => "Cemu",
         "pcsx2" => "PCSX2",
-        "duckstation" => "duckstation",
         "rpcs3" => "rpcs3",
         _ => return Err("EmuWiz does not know where this emulator keeps its settings.".into()),
     };
@@ -219,6 +218,15 @@ pub fn put_back_saves(
     restore_emulator_backup(backup, storage_root, emulator_use, RestoreScope::SavesOnly)
 }
 
+/// How a refusal ends: the way out only when it is true.
+fn separate_way_out(emulator_id: &str) -> &'static str {
+    if beside_offer(emulator_id, BesideProfile::Separate).is_ok() {
+        "You can install one with separate settings and saves."
+    } else {
+        "EmuWiz cannot install a second version of it yet."
+    }
+}
+
 fn flatpak_id(emulator_id: &str) -> Option<&'static str> {
     match emulator_id.to_ascii_lowercase().as_str() {
         "ppsspp" => Some("org.ppsspp.PPSSPP"),
@@ -247,15 +255,17 @@ pub fn shared_version_check_in(
         .unwrap_or_else(|| emulator_id.to_string());
     match choice {
         Some(Choice::Flatpak { .. }) => Err(format!(
-            "Your {name} is a Flatpak and keeps its settings and saves in its own folder, which a second version cannot use. You can install one with separate settings and saves."
+            "Your {name} is a Flatpak and keeps its settings and saves in its own folder, which a second version cannot use. {}",
+            separate_way_out(emulator_id)
         )),
-        Some(Choice::Path { path }) => judge_program(&name, path, 0),
+        Some(Choice::Path { path }) => judge_program(emulator_id, &name, path, 0),
         None => {
             let flatpak = flatpak_id(emulator_id)
                 .is_some_and(|id| fs::symlink_metadata(home.join(".var/app").join(id)).is_ok());
             if flatpak {
                 Err(format!(
-                    "EmuWiz cannot tell which {name} you use: a Flatpak of it is installed, and it keeps its settings and saves in its own folder. Choose your version first, or install one with separate settings and saves."
+                    "EmuWiz cannot tell which {name} you use: a Flatpak of it is installed, and it keeps its settings and saves in its own folder. Choose your version first. {}",
+                    separate_way_out(emulator_id)
                 ))
             } else {
                 Ok(())
@@ -267,11 +277,12 @@ pub fn shared_version_check_in(
 /// What a chosen program path is: a Flatpak behind a launcher script or
 /// Flatpak's own exports link (never ordinary), a portable program that keeps
 /// its folders beside itself (never ordinary), or an ordinary program.
-fn judge_program(name: &str, path: &Path, depth: u8) -> Result<(), String> {
+fn judge_program(emulator_id: &str, name: &str, path: &Path, depth: u8) -> Result<(), String> {
     use crate::emulator_resolve::{WrapperTarget, wrapper_target};
     let flatpak = || {
         Err(format!(
-            "Your {name} is a Flatpak and keeps its settings and saves in its own folder, which a second version cannot use. You can install one with separate settings and saves."
+            "Your {name} is a Flatpak and keeps its settings and saves in its own folder, which a second version cannot use. {}",
+            separate_way_out(emulator_id)
         ))
     };
     if path.to_string_lossy().contains("/flatpak/exports/bin/") {
@@ -280,7 +291,7 @@ fn judge_program(name: &str, path: &Path, depth: u8) -> Result<(), String> {
     match wrapper_target(path) {
         Some(WrapperTarget::Flatpak(_)) => return flatpak(),
         Some(WrapperTarget::Executable(target)) if depth < 3 && target != path => {
-            return judge_program(name, &target, depth + 1);
+            return judge_program(emulator_id, name, &target, depth + 1);
         }
         _ => {}
     }
@@ -301,7 +312,8 @@ fn judge_program(name: &str, path: &Path, depth: u8) -> Result<(), String> {
     });
     if portable {
         Err(format!(
-            "Your {name} keeps its settings and saves beside the program, not in the ordinary folder, so a second version cannot share them. You can install one with separate settings and saves."
+            "Your {name} keeps its settings and saves beside the program, not in the ordinary folder, so a second version cannot share them. {}",
+            separate_way_out(emulator_id)
         ))
     } else {
         Ok(())
@@ -328,8 +340,16 @@ pub fn shared_version_check(emulator_id: &str) -> Result<(), String> {
 /// finished, or whose tree is unsafe never starts: the one start must not
 /// take "no record found" for "an ordinary program".
 pub(super) fn record_check(data_root: &Path, executable: &Path) -> Result<(), String> {
-    let refuse = || {
-        "This version was installed by EmuWiz beside yours, but its record cannot be read or its folder is not safe, so it was not started. Nothing was changed.".to_string()
+    let refuse = |version: Option<&str>, emulator: &str, id: &str| {
+        let name = crate::emulator_download::emulator_download_spec(emulator)
+            .map_or(emulator.to_string(), |spec| spec.display_name.to_string());
+        let which = match version {
+            Some(v) => format!("{name} {v}"),
+            None => format!("{name} (the copy {id})"),
+        };
+        format!(
+            "{which}, installed by EmuWiz beside yours, cannot be started: its record cannot be read, is not finished, or its folder is not safe. Nothing was started and nothing was changed. You can remove this version and install it again, or choose another version; your ordinary settings are never used instead."
+        )
     };
     let Ok(rest) = executable.strip_prefix(data_root.join("emulators")) else {
         return Ok(());
@@ -347,27 +367,31 @@ pub(super) fn record_check(data_root: &Path, executable: &Path) -> Result<(), St
         return Ok(());
     }
     let record = journal_path(&installs, &id);
+    let emulator = parts[0].as_os_str().to_string_lossy().into_owned();
+    let version = load(&record).ok().map(|journal| journal.version);
+    let refused = || Err(refuse(version.as_deref(), &emulator, &id));
     match fs::symlink_metadata(&record) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // No record: an ordinary program, unless the copy's own folder
             // exists or the separate choice points here (a lost record).
-            let emulator = parts[0].as_os_str().to_string_lossy().into_owned();
             let lost = fs::symlink_metadata(profile_dir(data_root, &emulator, &id)).is_ok()
                 || crate::emulator_install_choice::separate_choice(&emulator)
                     .and_then(|c| c.path().map(Path::to_path_buf))
                     .is_some_and(|chosen| {
                         crate::emulator_install_choice::same_program(&chosen, executable)
                     });
-            return if lost { Err(refuse()) } else { Ok(()) };
+            return if lost { refused() } else { Ok(()) };
         }
-        Err(_) => return Err(refuse()),
+        Err(_) => return refused(),
     }
-    check_tree(data_root, &installs).map_err(|_| refuse())?;
+    if check_tree(data_root, &installs).is_err() {
+        return refused();
+    }
     match load(&record) {
         Ok(journal) if journal.state == BesideState::Registered && journal.install_id == id => {
             Ok(())
         }
-        _ => Err(refuse()),
+        _ => refused(),
     }
 }

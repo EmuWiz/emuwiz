@@ -1038,7 +1038,7 @@ fn a_damaged_record_or_an_unsafe_folder_means_no_start_never_the_ordinary_folder
     let good = fs::read(&record).unwrap();
     fs::write(&record, b"{ not json").unwrap();
     let why = separate_start_environment_in(&root, &own.executable_path).unwrap_err();
-    assert!(why.contains("was not started"), "{why}");
+    assert!(why.contains("cannot be started"), "{why}");
     fs::write(&record, &good).unwrap();
     // Unsafe folder (others may write there): no start.
     fs::set_permissions(&installs, fs::Permissions::from_mode(0o777)).unwrap();
@@ -1147,7 +1147,7 @@ fn a_lost_record_of_a_separate_copy_means_no_start() {
     // copy; no start into the ordinary folder.
     fs::remove_file(&record).unwrap();
     let why = separate_start_environment_in(&root, &own.executable_path).unwrap_err();
-    assert!(why.contains("was not started"), "{why}");
+    assert!(why.contains("cannot be started"), "{why}");
     // An ordinary program with no record and no folder of its own starts.
     let ordinary = installs.join("plain-install/prog");
     fs::create_dir_all(ordinary.parent().unwrap()).unwrap();
@@ -1158,4 +1158,74 @@ fn a_lost_record_of_a_separate_copy_means_no_start() {
     fs::create_dir(&odd).unwrap();
     // A folder is "there": it cannot be read as a record.
     assert!(separate_start_environment_in(&root, &ordinary).is_err());
+}
+
+#[test]
+fn the_refused_start_says_which_version_and_what_to_do() {
+    let (_d, root) = data_root();
+    let own = separate_copy(&root, &program());
+    let record = journal_path(&installs(&root), &own.install_id.0);
+    // Readable but not finished: name and version number.
+    let mut journal = load(&record).unwrap();
+    journal.state = BesideState::Planned;
+    save(&installs(&root), &journal).unwrap();
+    let why = separate_start_environment_in(&root, &own.executable_path).unwrap_err();
+    assert!(
+        why.contains("mGBA") && why.contains(&journal.version),
+        "{why}"
+    );
+    assert!(
+        why.contains("Nothing was started") && why.contains("install it again"),
+        "{why}"
+    );
+    // Unreadable: the emulator's name and the copy's id.
+    fs::write(&record, b"{ not json").unwrap();
+    let why = separate_start_environment_in(&root, &own.executable_path).unwrap_err();
+    assert!(
+        why.contains("mGBA") && why.contains(&own.install_id.0),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_portable_cemu_is_refused_for_shared_and_a_marker_beside_a_separate_copy_stops_its_start() {
+    use crate::emulator_install_choice::Choice;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    // The real case: an AppImage with a folder named "portable" beside it.
+    let cemu = dir.join("cemu/Cemu.AppImage");
+    fs::create_dir_all(cemu.parent().unwrap().join("portable")).unwrap();
+    fs::write(&cemu, b"x").unwrap();
+    let why = shared_version_check_in("cemu", &home, Some(&Choice::Path { path: cemu.clone() }))
+        .unwrap_err();
+    assert!(why.contains("beside the program") && why.contains("separate settings and saves"));
+    // Separate is allowed for Cemu (the offer does not look at the marker).
+    assert!(beside_offer("cemu", BesideProfile::Separate).is_ok());
+    // The wording is only true where separate is offered.
+    let why = shared_version_check_in(
+        "rpcs3",
+        &home,
+        Some(&Choice::Flatpak { app_id: "x".into() }),
+    )
+    .unwrap_err();
+    assert!(
+        why.contains("cannot install a second version of it yet"),
+        "{why}"
+    );
+    // Nothing EmuWiz installs creates a marker, and one found stops the start.
+    let (_d, root) = data_root();
+    let own = separate_copy(&root, &program());
+    let folder = own.executable_path.parent().unwrap().to_path_buf();
+    let names: Vec<_> = fs::read_dir(&folder)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(names.iter().all(|e| {
+        let n = e.file_name().to_string_lossy().into_owned();
+        !n.starts_with("portable") && !n.ends_with(".home") && !n.ends_with(".config")
+    }));
+    fs::create_dir(folder.join("portable")).unwrap();
+    assert!(separate_start_environment_in(&root, &own.executable_path).is_err());
 }

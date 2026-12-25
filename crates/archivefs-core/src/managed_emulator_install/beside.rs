@@ -871,6 +871,27 @@ pub fn separate_start_environment_in(
     }) else {
         return Ok(Vec::new());
     };
+    // Nothing in the copy's own install folder may redirect its settings
+    // (AppImage portable folders, a portable marker): they would move them out
+    // of the profile folder. EmuWiz never creates one; one found means no start.
+    if let Some(folder) = executable.parent() {
+        let file = executable
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let marker = [
+            format!("{file}.home"),
+            format!("{file}.config"),
+            "portable".to_string(),
+            "portable.txt".to_string(),
+            "portable.ini".to_string(),
+        ]
+        .iter()
+        .any(|n| fs::symlink_metadata(folder.join(n)).is_ok());
+        if marker {
+            return Err("This version keeps its own settings and saves, but a portable marker lies beside its program, which would move them out of its own folder, so it was not started. Remove the marker or install the version again.".into());
+        }
+    }
     let dir = profile_dir(data_root, &journal.emulator_id, &journal.install_id);
     let refuse = |why: &str| {
         format!(
