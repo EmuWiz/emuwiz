@@ -1385,6 +1385,9 @@ impl RomOrganisationPageState {
             return;
         }
         transaction.entries.extend(saves.entries);
+        // Each save right after its game: a Stop finishes only the saves of
+        // the game already renamed, and nothing new starts.
+        bulk_guard::saves_after_their_games(&mut transaction.entries);
         // Read fresh, directly before the writes: a game (with its saves)
         // that would take a name an unfinished Undo still needs is held back
         // with the reason; the rest go on.
@@ -5645,16 +5648,32 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
         assert!(listing.not_checked);
         assert!(listing.lines(&BTreeSet::new()).is_empty());
-        // The drive answers again (a step given up is not started again
-        // while it still hangs), then a step that answers is used as it is.
+        // The drive answers again. The check that gave the step up never
+        // starts it again, and no check starts it while it still hangs: the
+        // next check (a new gate, as in the app) once it has returned uses a
+        // step that answers as it is.
         drop(release);
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let listing = archivefs_core::bounded_paths::with_gate(&gate, || {
+        let still = archivefs_core::bounded_paths::with_gate(&gate, || {
             external_listing_bounded(
                 Some(std::time::Duration::from_secs(5)),
                 external::ExternalListing::default,
             )
         });
+        assert!(still.not_checked, "the check that gave it up keeps it so");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let listing = loop {
+            let next = slow_drive_gate("/external-listing-silent-test");
+            let listing = archivefs_core::bounded_paths::with_gate(&next, || {
+                external_listing_bounded(
+                    Some(std::time::Duration::from_secs(5)),
+                    external::ExternalListing::default,
+                )
+            });
+            if !listing.not_checked || std::time::Instant::now() >= until {
+                break listing;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
         assert!(!listing.not_checked);
     }
 

@@ -4,7 +4,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,10 @@ pub(super) struct Server {
     seen: Arc<Mutex<Seen>>,
     thread: Option<JoinHandle<()>>,
     pub joined: Arc<AtomicBool>,
+    /// The listening socket itself, held only by the listener thread: once
+    /// that thread has ended this no longer upgrades, so the socket is
+    /// closed (whatever another listener does with the port afterwards).
+    pub listener: Weak<TcpListener>,
 }
 
 impl Server {
@@ -42,6 +46,8 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
+        let listener = Arc::new(listener);
+        let listening = Arc::downgrade(&listener);
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Arc::new(Mutex::new(Seen::default()));
         let worker_stop = stop.clone();
@@ -76,6 +82,7 @@ impl Server {
             seen,
             thread: Some(thread),
             joined: Arc::new(AtomicBool::new(false)),
+            listener: listening,
         }
     }
 

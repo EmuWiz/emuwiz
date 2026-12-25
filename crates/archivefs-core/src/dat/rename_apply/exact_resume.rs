@@ -377,7 +377,8 @@ pub fn resume_exact_transaction(
     let _live = super::journal::mark_transaction_live(
         &execution.journal_dir,
         &execution.transaction.transaction_id,
-    );
+    )
+    .map_err(ExactResumeError::Journal)?;
     super::journal::verify_applied_containment(execution.transaction)
         .map_err(|e| ExactResumeError::Journal(e.to_string()))?;
     let envelope = match read_envelope(execution.transaction) {

@@ -6379,9 +6379,18 @@ fn with_es_de_silent_the_lists_wait_untouched_and_follow_once_the_drive_answers(
     );
     assert_eq!(pending_follow_count(&lib.journal()), 1, "left for later");
 
-    // The drive answers: the catch-up follows from where the files are.
+    // The drive answers. The check that gave it up never asks it again, so
+    // its catch-up leaves the list and the mark as they are: nothing dropped.
     release.send(()).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
+    assert_eq!(
+        listed(&list),
+        [lib.game.to_string_lossy()],
+        "list untouched"
+    );
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "still noted");
+    // The next check follows from where the files are.
+    let gate = gate_once_answering(mounted, &rom_folder);
     crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
     assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
     assert_eq!(pending_follow_count(&lib.journal()), 0);
@@ -6433,9 +6442,9 @@ fn an_undo_while_es_de_is_silent_never_leaves_a_list_naming_the_new_file() {
         finish_follows(Some(&home), &lib.journal(), Some(std::slice::from_ref(&id)))
     });
     assert_eq!(listed(&list), [lib.game.to_string_lossy()]);
-    // The drive answers: the catch-up leaves the list at the old name.
+    // The drive answers (the next check): the list stays at the old name.
     release.send(()).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let gate = gate_once_answering(mounted, &Path::new(mounted).join("ROMs"));
     crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
     assert_eq!(
         listed(&list),
@@ -6468,9 +6477,10 @@ fn an_unmarked_apply_and_undo_with_es_de_silent_are_marked_and_put_right_later()
         );
         release
     };
+    // The drive answers again: the next check is a new gate.
     let answer_again = |release: std::sync::mpsc::Sender<()>| {
         release.send(()).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        gate_once_answering(mounted, &Path::new(mounted).join("ROMs"))
     };
 
     // Apply, never marked beforehand.
@@ -6506,7 +6516,7 @@ fn an_unmarked_apply_and_undo_with_es_de_silent_are_marked_and_put_right_later()
         "marked by the follow"
     );
     assert_eq!(listed(&list), [lib.game.to_string_lossy()]);
-    answer_again(release);
+    let gate = answer_again(release);
     crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
     assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
     assert_eq!(pending_follow_count(&lib.journal()), 0);
@@ -6535,7 +6545,7 @@ fn an_unmarked_apply_and_undo_with_es_de_silent_are_marked_and_put_right_later()
     assert_eq!(said.as_deref(), Some(HOME_LISTS_WAIT_UNDO));
     assert_eq!(pending_follow_count(&lib.journal()), 1);
     assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
-    answer_again(release);
+    let gate = answer_again(release);
     crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
     assert_eq!(listed(&list), [lib.game.to_string_lossy()], "put back");
     assert_eq!(pending_follow_count(&lib.journal()), 0);
@@ -6886,4 +6896,325 @@ fn a_preview_made_while_the_games_drive_is_silent_is_not_held() {
     };
     let rows = preview(&answering);
     assert!(rows[0].preview.is_ok(), "{rows:?}");
+}
+
+/// The next check once `mounted` answers again. A gate gives up for good on a
+/// drive whose look it gave up (bounded_paths: its time is spent), so, as in
+/// the app, the next check is a new gate. It is made once the released look
+/// has returned (waited for, with a deadline), and with the app's own wait.
+fn gate_once_answering(
+    mounted: &str,
+    place: &Path,
+) -> std::sync::Arc<crate::bounded_paths::PathGate> {
+    use crate::repair::duplicate_storage::StorageMap;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let gate = std::sync::Arc::new(crate::bounded_paths::PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(30),
+        ));
+        if gate.ask(place, || ()).is_some() {
+            return gate;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the released look never returned"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Two renames wait for their lists, one game on a drive that does not
+/// answer: its journal is held back unread (never waited on), its mark stays
+/// with the sentence, and the other rename's list still follows and its mark
+/// goes, in the same pass, within seconds.
+#[test]
+fn a_silent_drive_holds_back_only_its_own_rename_in_the_catch_up() {
+    use super::playlist_follow::{
+        GAMES_AWAY, finish_follows, mark_follow_pending, pending_follow_count,
+    };
+    use crate::dat::rename_apply::journal::{
+        display_read::DisplayRead, drive_did_not_answer, list_journals,
+    };
+    crate::test_environment::isolate_test_data();
+    let mut lib = Lib::new("Near Game.nes", Some("nes"));
+    let far = add_game_in_folder(&mut lib, "far", "Far Game.nes");
+    add_game_in_folder(&mut lib, "far", "Far Other.nes");
+    let home = lib.temp.path().join("home");
+    let list = playlist(
+        &home.join(".config/retroarch/playlists"),
+        "Nintendo - NES.lpl",
+        &[&lib.game, &far],
+    );
+    let mut renamed = Vec::new();
+    for (game, name) in [(&lib.game, "Near New"), (&far, "Far New")] {
+        let preview = preview_game_rename(&lib.db, game, name, 1, &none()).unwrap();
+        let outcome =
+            apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+        mark_follow_pending(&lib.journal(), &outcome.transaction.transaction_id);
+        renamed.push(preview.destination);
+    }
+    let [near_new, far_new] = <[_; 2]>::try_from(renamed).unwrap();
+    assert_eq!(far_new.parent(), far.parent(), "renamed inside its folder");
+
+    // The far folder is a drive that does not answer: one look is held.
+    let mounted = far.parent().unwrap().canonicalize().unwrap();
+    let gate = gate_with_silent(&mounted.to_string_lossy());
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    assert_eq!(gate.ask(&mounted, move || held.recv().is_ok()), None);
+    let read_gate = std::sync::Arc::try_unwrap(gate_with_silent(&mounted.to_string_lossy()))
+        .ok()
+        .unwrap();
+    // The drive still hangs from the look above: a new gate starts no second one.
+    assert_eq!(read_gate.ask(&mounted, || true), None);
+    let started = std::time::Instant::now();
+    let said = {
+        let _read = DisplayRead::begin_with(read_gate);
+        let (_, unreadable) = list_journals(&lib.journal());
+        assert!(
+            unreadable
+                .iter()
+                .any(|problem| drive_did_not_answer(problem)),
+            "the far rename's journal is held back"
+        );
+        crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None))
+    };
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert!(
+        said.as_deref()
+            .is_some_and(|said| said.contains(GAMES_AWAY))
+    );
+    assert_eq!(
+        listed(&list),
+        [near_new.to_string_lossy(), far.to_string_lossy()],
+        "the near list entry followed; the far one is untouched"
+    );
+    // Only the far rename is still noted: its entry follows below, from
+    // that note alone.
+    assert_eq!(pending_follow_count(&lib.journal()), 1);
+    release.send(()).unwrap();
+
+    // The drive answers: the far list entry follows and its mark goes.
+    gate_once_answering(&mounted.to_string_lossy(), &mounted);
+    let plain = std::sync::Arc::new(crate::bounded_paths::PathGate::new());
+    crate::bounded_paths::with_gate(&plain, || finish_follows(Some(&home), &lib.journal(), None));
+    assert_eq!(
+        listed(&list),
+        [near_new.to_string_lossy(), far_new.to_string_lossy()]
+    );
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}
+
+#[test]
+fn a_mark_stays_while_a_journal_cannot_be_read() {
+    use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let journal = lib.journal();
+    std::fs::create_dir_all(&journal).unwrap();
+    mark_follow_pending(&journal, "rename-whose-journal-is-unreadable");
+    let damaged = journal.join("rename-whose-journal-is-unreadable.json");
+    std::fs::write(&damaged, b"{ not a journal").unwrap();
+    assert!(
+        !crate::dat::rename_apply::journal::list_journals(&journal)
+            .1
+            .is_empty(),
+        "the damaged journal is reported"
+    );
+    finish_follows(None, &journal, None);
+    assert_eq!(pending_follow_count(&journal), 1, "not dropped");
+
+    // Every journal readable and this rename's is gone: nothing can follow.
+    std::fs::remove_file(&damaged).unwrap();
+    finish_follows(None, &journal, None);
+    assert_eq!(pending_follow_count(&journal), 0);
+}
+
+#[test]
+fn a_mark_stays_while_a_renamed_game_is_at_neither_name() {
+    use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let home = lib.temp.path().join("home");
+    let list = playlist(
+        &home.join(".config/retroarch/playlists"),
+        "Nintendo - NES.lpl",
+        &[&lib.game],
+    );
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    mark_follow_pending(&lib.journal(), &outcome.transaction.transaction_id);
+
+    // The game was renamed again by hand: at neither name, so nothing shows
+    // that the list needs no update.
+    let elsewhere = preview.destination.with_file_name("Renamed By Hand.nes");
+    std::fs::rename(&preview.destination, &elsewhere).unwrap();
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "kept");
+    assert_eq!(listed(&list), [lib.game.to_string_lossy()]);
+
+    // Back at its new name: the list follows and the mark goes.
+    std::fs::rename(&elsewhere, &preview.destination).unwrap();
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}
+
+#[test]
+fn a_mark_stays_while_an_es_de_gamelist_still_names_the_old_file() {
+    use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let home = lib.temp.path().join("home");
+    let settings = home.join("ES-DE/settings");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("es_settings.xml"),
+        format!(
+            "<?xml version=\"1.0\"?>\n<string name=\"ROMDirectory\" value=\"{}\" />\n",
+            lib.root.display()
+        ),
+    )
+    .unwrap();
+    let gamelist = home.join("ES-DE/gamelists/nes/gamelist.xml");
+    std::fs::create_dir_all(gamelist.parent().unwrap()).unwrap();
+    // The new name is already listed (a stale entry): ES-DE's entry for the
+    // old file is reported, not changed.
+    let both = "<?xml version=\"1.0\"?>\n<gameList>\n\t<game>\n\t\t<path>./Old Name.nes</path>\n\t\t<name>Old</name>\n\t</game>\n\t<game>\n\t\t<path>./New Name.nes</path>\n\t\t<name>Stale</name>\n\t</game>\n</gameList>\n";
+    std::fs::write(&gamelist, both).unwrap();
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    mark_follow_pending(&lib.journal(), &outcome.transaction.transaction_id);
+
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert!(
+        std::fs::read_to_string(&gamelist)
+            .unwrap()
+            .contains("./Old Name.nes"),
+        "the old entry is still there"
+    );
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "kept");
+
+    // Once the stale entry is gone the list follows and the mark goes.
+    let only_old = "<?xml version=\"1.0\"?>\n<gameList>\n\t<game>\n\t\t<path>./Old Name.nes</path>\n\t\t<name>Old</name>\n\t</game>\n</gameList>\n";
+    std::fs::write(&gamelist, only_old).unwrap();
+    finish_follows(Some(&home), &lib.journal(), None);
+    let text = std::fs::read_to_string(&gamelist).unwrap();
+    assert!(
+        text.contains("./New Name.nes") && !text.contains("./Old Name.nes"),
+        "{text}"
+    );
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}
+
+#[test]
+fn a_mark_stays_while_a_different_file_is_at_the_old_name() {
+    use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let home = lib.temp.path().join("home");
+    let list = playlist(
+        &home.join(".config/retroarch/playlists"),
+        "Nintendo - NES.lpl",
+        &[&lib.game],
+    );
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    mark_follow_pending(&lib.journal(), &outcome.transaction.transaction_id);
+    // Something new was saved under the old name: which file the list means
+    // cannot be told.
+    std::fs::write(&lib.game, b"something else").unwrap();
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "kept");
+    assert_eq!(listed(&list), [lib.game.to_string_lossy()]);
+
+    // Gone again: the list follows and the mark goes.
+    std::fs::remove_file(&lib.game).unwrap();
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}
+
+#[test]
+fn a_damaged_playlist_naming_the_old_file_holds_the_mark() {
+    use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let home = lib.temp.path().join("home");
+    let lists = home.join(".config/retroarch/playlists");
+    let list = playlist(&lists, "Nintendo - NES.lpl", &[&lib.game]);
+    // The old six-line form, never parsed by EmuWiz.
+    let old_form = lists.join("Old Form.lpl");
+    std::fs::write(
+        &old_form,
+        format!(
+            "{}\nOld Name\nDETECT\nDETECT\n0|crc\nNES.lpl\n",
+            lib.game.display()
+        ),
+    )
+    .unwrap();
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    mark_follow_pending(&lib.journal(), &outcome.transaction.transaction_id);
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "kept");
+
+    // Once it no longer names the old file, nothing holds the mark.
+    std::fs::write(&old_form, "Another Game.nes\n").unwrap();
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}
+
+#[test]
+fn an_unsettled_mark_is_never_removed_while_the_rest_of_the_rename_follows() {
+    use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let home = lib.temp.path().join("home");
+    let list = playlist(
+        &home.join(".config/retroarch/playlists"),
+        "Nintendo - NES.lpl",
+        &[&lib.game],
+    );
+    let save = lib.root.join("nes/Old Name.srm");
+    std::fs::write(&save, b"save").unwrap();
+    let saves = lib.temp.path().join("ra-saves");
+    std::fs::create_dir_all(&saves).unwrap();
+    let preview =
+        preview_game_rename(&lib.db, &lib.game, "New Name", 1, &saves_in(&saves)).unwrap();
+    assert_eq!(preview.saves.len(), 1);
+    let outcome = apply_game_rename(
+        &preview,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &saves_in(&saves),
+    )
+    .unwrap();
+    mark_follow_pending(&lib.journal(), &outcome.transaction.transaction_id);
+    // The save is at neither name now; the game itself follows.
+    std::fs::remove_file(lib.root.join("nes/New Name.srm")).unwrap();
+    // A second name for the mark: shared still afterwards only if the mark
+    // was never removed (and written again) on the way.
+    let mark = super::playlist_follow::record_folder(&lib.journal())
+        .join(format!("{}.pending", outcome.transaction.transaction_id));
+    let witness = mark.with_extension("pending-witness");
+    std::fs::hard_link(&mark, &witness).unwrap();
+    finish_follows(Some(&home), &lib.journal(), None);
+    assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "kept");
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::nlink(&std::fs::metadata(&mark).unwrap()),
+        2,
+        "never removed"
+    );
+    std::fs::remove_file(&witness).unwrap();
 }

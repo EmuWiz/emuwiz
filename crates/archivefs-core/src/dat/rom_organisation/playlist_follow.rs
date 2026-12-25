@@ -1157,7 +1157,15 @@ pub fn finish_follows(
     if ids.is_empty() {
         return None;
     }
-    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    // Read as for display: each folder a journal names is looked at through
+    // the storage gate, so a silent drive holds its rename back (its mark
+    // stays, below) instead of holding the whole catch-up until it answers
+    // (window 2026-12-24: Finish pending waited as long as the drive did).
+    let (journals, unreadable) = {
+        use crate::dat::rename_apply::journal::{display_read::DisplayRead, list_journals};
+        let _bounded = DisplayRead::begin();
+        list_journals(journal_dir)
+    };
     let before: Vec<usize> = ids
         .iter()
         .map(|id| events_of(journal_dir, id).len())
@@ -1168,23 +1176,40 @@ pub fn finish_follows(
     let staged = ids.len() > 1;
     // (history id, moves) of the batches whose lists are still to follow.
     let mut later: [Vec<(&str, BTreeMap<PathBuf, PathBuf>)>; 2] = [Vec::new(), Vec::new()];
-    let mut games_away = false;
+    let mut games_away = unreadable
+        .iter()
+        .any(|problem| crate::dat::rename_apply::journal::drive_did_not_answer(problem));
     // Every applied rename, old path to new: a game renamed again before its
     // lists followed (A to B, then B to C) is followed from A to C.
     let next = applied_renames(&journals);
+    // Renames with a game whose whereabouts are not settled (at neither
+    // name, or a different file at each): the others follow, the mark stays
+    // and is never removed meanwhile.
+    let mut unsettled: Vec<&str> = Vec::new();
     for id in &ids {
         let Some(transaction) = journals.iter().find(|j| &j.transaction_id == id) else {
-            clear_follow_pending(journal_dir, id);
+            // Gone for good only when every journal could be read: one that
+            // could not be read now may be this rename's, so its mark stays.
+            if unreadable.is_empty() {
+                clear_follow_pending(journal_dir, id);
+            }
             continue;
         };
         // Where the games are now is asked through the storage gate: on a
         // drive that is away (silent, disconnected, or not there at all)
         // nothing can be told, so the mark stays for a later catch-up.
-        let Some((forward, back)) = moves_where_games_answer(transaction, &next) else {
+        let Some(GamesNow {
+            forward,
+            back,
+            unsettled: unsettled_here,
+        }) = moves_where_games_answer(transaction, &next)
+        else {
             games_away = true;
             continue;
         };
-        if forward.is_empty() && back.is_empty() {
+        if unsettled_here {
+            unsettled.push(id.as_str());
+        } else if forward.is_empty() && back.is_empty() {
             clear_follow_pending(journal_dir, id);
         }
         for (slot, (kind, moves)) in [(FollowKind::Undo, back), (FollowKind::Follow, forward)]
@@ -1197,6 +1222,7 @@ pub fn finish_follows(
                     home,
                     journal_dir,
                     &[id.as_str()],
+                    &unsettled,
                     kind,
                     &moves,
                 ));
@@ -1207,6 +1233,7 @@ pub fn finish_follows(
                     home,
                     journal_dir,
                     &[id.as_str()],
+                    &unsettled,
                     kind,
                     &moves,
                 ));
@@ -1228,6 +1255,7 @@ pub fn finish_follows(
             home,
             journal_dir,
             &history_ids,
+            &unsettled,
             kind,
             &moves,
         ));
@@ -1245,7 +1273,14 @@ pub fn finish_follows(
             .zip(before)
             .flat_map(|(id, seen)| events_of(journal_dir, id).split_off(seen))
             .collect();
-        return summarise(&new, &lines);
+        // The account counts what followed; that some games' drive is away
+        // is said as well, or those renames would wait unmentioned.
+        let summary = summarise(&new, &lines);
+        return match (summary, games_away) {
+            (Some(summary), true) => Some(format!("{summary} {GAMES_AWAY}")),
+            (None, true) => Some(GAMES_AWAY.to_string()),
+            (summary, false) => summary,
+        };
     }
     (!lines.is_empty()).then(|| lines.join(" "))
 }
@@ -1314,33 +1349,55 @@ fn chained_applied_moves(
         .filter(|entry| entry.state == EntryState::Applied)
         .filter(|entry| entry.source_path != entry.destination_path)
         .filter_map(|entry| {
-            let mut now = entry.destination_path.clone();
             // Never round a loop (A to B, B to A) more than once.
-            for _ in 0..next.len() {
-                if std::fs::symlink_metadata(&now).is_ok() {
-                    break;
-                }
-                match next.get(&now) {
-                    Some(later) if *later != entry.source_path => now = later.clone(),
-                    _ => break,
-                }
-            }
+            let now = chained_destination(entry, next);
             is_back(&entry.source_path, &now).then(|| (entry.source_path.clone(), now))
         })
         .collect()
 }
 
+/// Where a game moved by `entry` is now: its destination, or where a later
+/// rename (`next`: old path to new, every applied rename) took it, as
+/// [`chained_applied_moves`] follows it.
+fn chained_destination(
+    entry: &crate::dat::rename_apply::model::TransactionEntry,
+    next: &BTreeMap<PathBuf, PathBuf>,
+) -> PathBuf {
+    let mut now = entry.destination_path.clone();
+    for _ in 0..next.len() {
+        if std::fs::symlink_metadata(&now).is_ok() {
+            break;
+        }
+        match next.get(&now) {
+            Some(later) if *later != entry.source_path => now = later.clone(),
+            _ => break,
+        }
+    }
+    now
+}
+
 /// Said by [`finish_follows`] when some renamed games' drive is away.
 pub const GAMES_AWAY: &str = "Some renamed games are on a drive that is not there or did not answer, so their lists were not updated yet; EmuWiz keeps them noted and updates them once that drive answers.";
 
-/// [`applied_moves`] and [`moves_now_back`] of `transaction`, looked at
-/// through the storage gate. `None` when a renamed game's drive does not
-/// answer, is disconnected, or neither its old nor its new folder is there:
-/// then where the files are cannot be told (never taken as "nothing moved").
+/// Where a rename's games are now, as [`moves_where_games_answer`] found it.
+struct GamesNow {
+    /// [`chained_applied_moves`].
+    forward: BTreeMap<PathBuf, PathBuf>,
+    /// [`moves_now_back`].
+    back: BTreeMap<PathBuf, PathBuf>,
+    /// [`at_neither_name`].
+    unsettled: bool,
+}
+
+/// [`chained_applied_moves`] and [`moves_now_back`] of `transaction`, and
+/// whether a game is at neither name ([`at_neither_name`]), looked at through
+/// the storage gate. `None` when a renamed game's drive does not answer, is
+/// disconnected, or neither its old nor its new folder is there: then where
+/// the files are cannot be told (never taken as "nothing moved").
 fn moves_where_games_answer(
     transaction: &RenameTransaction,
     next: &BTreeMap<PathBuf, PathBuf>,
-) -> Option<(BTreeMap<PathBuf, PathBuf>, BTreeMap<PathBuf, PathBuf>)> {
+) -> Option<GamesNow> {
     use crate::bounded_paths::{PathGate, Storage, current_gate, storage_of, with_gate};
     let moved: Vec<(&Path, &Path)> = transaction
         .entries
@@ -1372,17 +1429,58 @@ fn moves_where_games_answer(
             }
         }
         let Some(first) = first else {
-            return Some((
-                chained_applied_moves(transaction, next),
-                moves_now_back(transaction),
-            ));
+            return Some(GamesNow {
+                forward: chained_applied_moves(transaction, next),
+                back: moves_now_back(transaction),
+                unsettled: at_neither_name(transaction, next),
+            });
         };
         let owned = transaction.clone();
         let next = next.clone();
-        crate::look_through_a_gate(&first, move || {
-            (chained_applied_moves(&owned, &next), moves_now_back(&owned))
+        crate::look_through_a_gate(&first, move || GamesNow {
+            forward: chained_applied_moves(&owned, &next),
+            back: moves_now_back(&owned),
+            unsettled: at_neither_name(&owned, &next),
         })
     })
+}
+
+/// Whether a renamed (or put back) game's whereabouts are not settled: its
+/// file is at neither its old nor its new name, or a different file is at
+/// each (something new saved under the old name). Renames that move a file
+/// only, as [`moves_now_back`]: a link, or a name differing only in case on a
+/// drive that ignores case, is one file at both names and settles.
+///
+/// A game renamed again later is looked for where that rename took it
+/// ([`chained_destination`]): A to B then B to C is settled at C.
+fn at_neither_name(transaction: &RenameTransaction, next: &BTreeMap<PathBuf, PathBuf>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    transaction
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.state, EntryState::Applied | EntryState::RolledBack))
+        .filter(|entry| {
+            matches!(
+                entry.operation,
+                crate::dat::rename_apply::model::TransactionOperation::RenameMove
+            )
+        })
+        .filter(|entry| entry.source_path != entry.destination_path)
+        .any(|entry| {
+            let now = if entry.state == EntryState::Applied {
+                chained_destination(entry, next)
+            } else {
+                entry.destination_path.clone()
+            };
+            match (
+                std::fs::symlink_metadata(&entry.source_path),
+                std::fs::symlink_metadata(&now),
+            ) {
+                (Err(_), Err(_)) => true,
+                (Ok(old), Ok(new)) => (old.dev(), old.ino()) != (new.dev(), new.ino()),
+                _ => false,
+            }
+        })
 }
 
 /// Every follow event recorded for one History id, oldest first.
@@ -1474,6 +1572,13 @@ fn follow_is_complete(
     if super::playlist_follow_tags::open_steps(journal_dir, history_ids) > 0 {
         return false;
     }
+    // The person's own RetroArch playlists and ES-DE gamelists: done only
+    // when each could be read and none still names a path these moves left.
+    if let Some(home) = home
+        && !home_lists_settled(home, &moves.keys().cloned().collect())
+    {
+        return false;
+    }
     let mut pointed = moves.clone();
     pointed.extend(crate::rom_folder_media::folder_moves(moves));
     pointed.extend(renamed_before(journal_dir, history_ids, kind, moves));
@@ -1494,6 +1599,74 @@ fn follow_is_complete(
         let folder = list.parent().unwrap_or(Path::new(""));
         matches!(list_text(list, &text, folder, &pointed), Ok(None))
     })
+}
+
+/// Whether every RetroArch playlist and ES-DE gamelist under `home` could be
+/// opened and none still names a path in `left` (what these moves left
+/// behind). A list that never named these games does not hold the mark.
+fn home_lists_settled(home: &Path, left: &std::collections::BTreeSet<PathBuf>) -> bool {
+    use crate::es_de_gamelist_relink as es_de;
+    if left.is_empty() {
+        return true;
+    }
+    let opens = |file: &Path| std::fs::File::open(file).is_ok();
+    let dirs = playlist_dirs(home);
+    // A playlist that opens but is not RetroArch's JSON form (damaged, half
+    // written, the old six-line form) is not read by the listing below: it
+    // holds the mark when its raw text names a file these moves left.
+    let names: Vec<String> = left
+        .iter()
+        .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+        .collect();
+    for dir in &dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for file in entries.flatten().map(|entry| entry.path()) {
+            if !file
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("lpl"))
+                || !file.is_file()
+            {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&file) else {
+                return false;
+            };
+            let parsed = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .is_some_and(|value| value.get("items").is_some_and(|items| items.is_array()));
+            if !parsed {
+                let text = String::from_utf8_lossy(&bytes);
+                if names.iter().any(|name| text.contains(name.as_str())) {
+                    return false;
+                }
+            }
+        }
+    }
+    if !crate::retroarch_playlist_relink::playlists_listing(&dirs, left).is_empty() {
+        return false;
+    }
+    let root = es_de::es_de_root(home);
+    match std::fs::read_dir(root.join("gamelists")) {
+        Ok(systems) => {
+            let unopened = systems
+                .flatten()
+                .map(|system| system.path().join("gamelist.xml"))
+                .any(|list| list.is_file() && !opens(&list));
+            if unopened {
+                return false;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    }
+    crate::emulator_environment::es_de_metadata::gamelists_listing(
+        &root,
+        &es_de::rom_roots(home),
+        left,
+    )
+    .is_empty()
 }
 
 /// Every gamelist entry recorded as moved to another system for
@@ -1549,6 +1722,7 @@ pub fn follow_in_home(
         home,
         journal_dir,
         history_ids,
+        &[],
         kind,
         moves,
     )
@@ -1567,7 +1741,7 @@ pub fn follow_in_home_stage(
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
     let _one_at_a_time = follow_turn_or_mark(journal_dir, history_ids)?;
-    follow_in_home_locked(stage, home, journal_dir, history_ids, kind, moves)
+    follow_in_home_locked(stage, home, journal_dir, history_ids, &[], kind, moves)
 }
 
 /// Following changes the records, the artwork and the lists beside the games.
@@ -1647,11 +1821,14 @@ fn follow_turn_within(journal_dir: &Path, wait: std::time::Duration) -> Option<F
     })
 }
 
+/// `keep`: ids whose mark stays even when this follow is complete (a game
+/// whose whereabouts are not settled); their mark is never removed here.
 fn follow_in_home_locked(
     stage: FollowStage,
     home: Option<&Path>,
     journal_dir: &Path,
     history_ids: &[&str],
+    keep: &[&str],
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
@@ -1752,7 +1929,7 @@ fn follow_in_home_locked(
         }));
         let complete = follow_is_complete(home, journal_dir, history_ids, kind, moves);
         if complete {
-            for id in history_ids {
+            for id in history_ids.iter().filter(|id| !keep.contains(id)) {
                 clear_follow_pending(journal_dir, id);
             }
         }
@@ -2349,7 +2526,12 @@ mod list_backup_tests {
         assert_eq!(pending_follow_count(&journal), 1);
         release_tx.send(()).unwrap();
         holder.join().unwrap();
-        assert!(follow_turn_within(&journal, short).is_some(), "free again");
+        // FOLLOWING is shared with every other test in this process, any of
+        // which may be following right now: free again, within a long limit.
+        assert!(
+            follow_turn_within(&journal, std::time::Duration::from_secs(30)).is_some(),
+            "free again"
+        );
     }
 
     /// A follow in another process holds the turn: this one waits, then gives
