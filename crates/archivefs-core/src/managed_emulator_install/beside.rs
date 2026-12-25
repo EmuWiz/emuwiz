@@ -115,13 +115,13 @@ fn check_tree(data_root: &Path, installs: &Path) -> Result<(), ManagedInstallErr
                 dir.display()
             )));
         }
-        if dir.starts_with(data_root) {
-            if meta.uid() != me || meta.permissions().mode() & 0o022 != 0 {
-                return Err(ManagedInstallError::InvalidPath(format!(
-                    "the folder {} is not private to this user",
-                    dir.display()
-                )));
-            }
+        if dir.starts_with(data_root)
+            && (meta.uid() != me || meta.permissions().mode() & 0o022 != 0)
+        {
+            return Err(ManagedInstallError::InvalidPath(format!(
+                "the folder {} is not private to this user",
+                dir.display()
+            )));
         }
         if dir == data_root {
             break;
