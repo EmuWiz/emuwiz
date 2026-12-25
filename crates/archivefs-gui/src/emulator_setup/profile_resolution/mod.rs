@@ -599,7 +599,8 @@ pub(crate) fn present_resolution_for(
                 match subject {
                     // Launch consumes DuckStation's result; PPSSPP is a preview.
                     ResolverSubject::DuckStation => {
-                        "Your chosen DuckStation can't be found — nothing else will be used".to_string()
+                        "Your chosen DuckStation can't be found — nothing else will be used"
+                            .to_string()
                     }
                     ResolverSubject::Ppsspp => {
                         format!("Recommending a fallback — your preferred {name} is unavailable")
