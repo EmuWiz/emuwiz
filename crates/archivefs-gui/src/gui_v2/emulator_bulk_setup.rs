@@ -23,6 +23,19 @@ enum Stage {
 
 pub(super) struct BulkSetup(Mutex<Stage>, Mutex<Option<String>>);
 
+/// The line for an emulator whose release lookup failed. A network failure
+/// (the download library reports it as "io: ...") is said in plain words first;
+/// the technical text follows after "Details:".
+fn lookup_failure_line(name: &str, why: &str) -> String {
+    if why.starts_with("io:") {
+        format!(
+            "{name}: could not be downloaded: no connection to its download page. Nothing was installed. Details: {why}"
+        )
+    } else {
+        format!("{name}: cannot be set up automatically ({why})")
+    }
+}
+
 fn journal_path() -> Option<std::path::PathBuf> {
     archivefs_core::app_dirs::data_dir()
         .ok()
@@ -112,7 +125,7 @@ impl BulkSetup {
                     .collect();
                 if !optional.is_empty() {
                     ui.small(format!(
-                        "Optional (a system already plays through something else): {}. Not part of the one-click setup.",
+                        "Optional: {}. Their systems already play through something else, so the one-click setup leaves them out; Choose one at a time installs one.",
                         optional.join(", ")
                     ));
                 }
@@ -164,7 +177,7 @@ impl BulkSetup {
                             }
                         }
                         Err(why) => {
-                            ui.label(format!("{name}: cannot be set up automatically ({why})"));
+                            ui.label(lookup_failure_line(name, why));
                         }
                     }
                 }
@@ -227,5 +240,33 @@ impl BulkSetup {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lookup_failure_line;
+
+    #[test]
+    fn no_connection_is_said_in_plain_words_before_the_technical_text() {
+        let line = lookup_failure_line("xemu", "io: unexpected end of file");
+        assert!(
+            line.starts_with(
+                "xemu: could not be downloaded: no connection to its download page. Nothing was installed."
+            ),
+            "{line}"
+        );
+        assert!(
+            line.ends_with("Details: io: unexpected end of file"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn another_failure_keeps_its_own_words() {
+        assert_eq!(
+            lookup_failure_line("xemu", "no verified download recipe"),
+            "xemu: cannot be set up automatically (no verified download recipe)"
+        );
     }
 }
