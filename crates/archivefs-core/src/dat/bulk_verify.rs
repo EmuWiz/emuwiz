@@ -194,6 +194,27 @@ pub fn verify_games(
         }
         found
     };
+    // What the last read of a game said when it saved no result: said as it was,
+    // not as "no result was saved".
+    let attempted: HashMap<i64, String> = {
+        let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
+        let mut latest: HashMap<i64, (String, String)> = HashMap::new();
+        for note in db.dat_recheck_attempts().map_err(|e| e.to_string())? {
+            if !games.contains(&note.archive_id) {
+                continue;
+            }
+            let newer = latest
+                .get(&note.archive_id)
+                .is_none_or(|(at, _)| note.attempted_at > *at);
+            if newer {
+                latest.insert(note.archive_id, (note.attempted_at, note.reason));
+            }
+        }
+        latest
+            .into_iter()
+            .map(|(id, (_, reason))| (id, reason))
+            .collect()
+    };
     let unused_lists = unused_lists_for(database_path, &configured, games, &resolve);
     for id in games {
         let rows = after.get(id).map(Vec::as_slice).unwrap_or(&[]);
@@ -233,7 +254,10 @@ pub fn verify_games(
             // Read in this run, yet no result of any kind was saved for it: that
             // is not "no match" (nothing was proved), it is not checked.
             GameVerdict::NotChecked {
-                reason: "no result was saved for it yet; check again".into(),
+                reason: attempted
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| "no result was saved for it yet; check again".into()),
             }
         } else if result.stopped {
             GameVerdict::NotChecked {
