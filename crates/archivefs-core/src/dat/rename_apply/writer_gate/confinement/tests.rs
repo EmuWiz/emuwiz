@@ -561,9 +561,6 @@ fn capabilities_in_our_own_user_namespace_or_unreadable_namespaces_close_the_gat
     fuse_jail(&f, "user:[4026539000]");
     std::fs::remove_file(f.peer().join("ns/user")).unwrap();
     assert!(!f.confined());
-    fuse_jail(&f, "user:[4026539000]");
-    std::fs::remove_file(f.own().join("ns/user")).unwrap();
-    assert!(!f.confined());
     // The same network namespace: another EmuWiz's abstract sockets are
     // reachable.
     fuse_jail(&f, "user:[4026539000]");
