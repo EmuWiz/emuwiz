@@ -807,3 +807,42 @@ fn the_update_question_alone_changes_nothing() {
     render(&mut page);
     assert!(!page.blue.confirm_update);
 }
+
+#[test]
+fn updated_is_said_from_the_fresh_read_also_for_a_linked_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut installation = install(dir.path());
+    let real = installation.executable_path.clone();
+    // The list holds a link to the program the update changed.
+    let link = dir.path().join("cemu-link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    installation.executable_path = link;
+    let claim = |new: &str| UpdatedClaim {
+        target: std::fs::canonicalize(&real).unwrap(),
+        label: "Cemu".into(),
+        old_version: "1.0".into(),
+        new_version: new.into(),
+        rollback: dir.path().join("kept"),
+    };
+    let mut page = EmulatorInventoryPageState::default();
+    // Not read yet at the new version: not "Updated".
+    installation.version = Some("1.0".into());
+    page.inventory = Some(EmulatorInventory {
+        installations: vec![installation.clone()],
+        ..Default::default()
+    });
+    page.blue.updated_claim = Some(claim("2.0"));
+    page.confirm_updated_claim();
+    let said = page.feedback.clone().unwrap();
+    assert!(said.contains("now reads as version 1.0, not 2.0"), "{said}");
+    // The fresh read shows the new version: now it is said.
+    installation.version = Some("2.0".into());
+    page.inventory = Some(EmulatorInventory {
+        installations: vec![installation],
+        ..Default::default()
+    });
+    page.blue.updated_claim = Some(claim("2.0"));
+    page.confirm_updated_claim();
+    let said = page.feedback.unwrap();
+    assert!(said.contains("Updated Cemu from 1.0 to 2.0"), "{said}");
+}

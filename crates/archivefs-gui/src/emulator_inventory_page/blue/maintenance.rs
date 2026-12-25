@@ -798,6 +798,8 @@ impl EmulatorInventoryPageState {
         // What was planned is out of date after any action.
         self.blue.plan.clear();
         self.refresh_maintenance_records();
+        // The card's version comes from a fresh read made after the action.
+        self.read_installations_again();
     }
 }
 

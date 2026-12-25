@@ -366,6 +366,18 @@ impl EmulatorInventoryPageState {
         }
     }
 
+    /// A fresh read of the installed emulators after a Flatpak or package
+    /// action, so the card shows what is installed now. Unlike
+    /// [`Self::refresh`] it keeps the message just shown (a failure included)
+    /// and the Undo review.
+    pub(crate) fn read_installations_again(&mut self) {
+        let Ok(remembered) = discovery_roots() else {
+            return;
+        };
+        self.blue.search_may_probe = true;
+        self.start_records_read(InventorySource::Discover, remembered);
+    }
+
     /// Says what an update came to from the fresh read made after it: the
     /// version now installed, never the update route's own return value.
     fn confirm_updated_claim(&mut self) {
@@ -378,7 +390,13 @@ impl EmulatorInventoryPageState {
             .and_then(|i| {
                 i.installations
                     .iter()
-                    .find(|i| i.executable_path == claim.target)
+                    // The list may hold a link to the program the update changed.
+                    .find(|i| {
+                        i.executable_path == claim.target
+                            || archivefs_core::emulator_update_centre::real_executable(
+                                &i.executable_path,
+                            ) == claim.target
+                    })
             })
             .map(|i| i.version.clone());
         let same =
