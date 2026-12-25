@@ -250,6 +250,7 @@ mod stale_inspection_tests;
 mod start_page;
 mod status_words;
 mod storage_recompress;
+mod storage_return;
 mod storage_review;
 mod surprise_me;
 #[cfg(test)]
@@ -306,6 +307,25 @@ use std::{
 
 /// Stable release identity used by packaging and `--version` verification.
 pub const GUI_GENERATION: &str = "native-v2";
+
+/// The catch-up of playlists, gamelists and artwork that renames still owe
+/// (at start, and when storage that was away answers again), on a worker of
+/// its own; it takes the follow turn, so two never run at once.
+fn catch_up_follows_in_background() {
+    if cfg!(test) {
+        return;
+    }
+    std::thread::spawn(|| {
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        if let Ok(journal) =
+            archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
+            && let Some(line) =
+                follow::finish_follows(follow::home_folder().as_deref(), &journal, None)
+        {
+            eprintln!("EmuWiz: {line}");
+        }
+    });
+}
 
 /// Run the native EmuWiz GUI v2 application.
 pub fn run() -> eframe::Result<()> {
@@ -399,16 +419,7 @@ pub fn run() -> eframe::Result<()> {
     }
     // A rename or Undo that was stopped, or met an open ES-DE or RetroArch,
     // may still owe its playlists, gamelists and artwork: finish those now.
-    std::thread::spawn(|| {
-        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
-        if let Ok(journal) =
-            archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
-            && let Some(line) =
-                follow::finish_follows(follow::home_folder().as_deref(), &journal, None)
-        {
-            eprintln!("EmuWiz: {line}");
-        }
-    });
+    catch_up_follows_in_background();
     let handoff = args.iter().position(|arg| arg == "--legacy").map(|index| {
         let section = args
             .get(index + 1)
@@ -655,6 +666,8 @@ pub(super) struct App {
     moved_game: Option<i64>,
     /// A library reload that was asked for and has not started yet.
     library_reload_wanted: bool,
+    /// Storage the library holds as away, asked again now and then.
+    storage_return: storage_return::StorageReturn,
     /// The game the person last worked on. Tools that are not about one game
     /// (saves, cards, cheats extras, options) open already knowing it, so the
     /// game never has to be picked again.
@@ -892,6 +905,7 @@ impl App {
             library_repair,
             moved_game: None,
             library_reload_wanted: false,
+            storage_return: Default::default(),
             active_game: None,
             review: Default::default(),
             game_dat_check: Default::default(),
@@ -4812,6 +4826,18 @@ impl eframe::App for App {
         }
         reload_library |= self.take_later_catalogue_verdicts();
         reload_library |= self.take_folder_names_reload();
+        // Storage that comes back reads the library again quietly, and never
+        // while a review a fresh library would throw away is open.
+        let reviewing = self.reviewing_library_results();
+        if self.storage_return.reload_due(
+            ui.ctx(),
+            &self.library,
+            self.load_job.is_some(),
+            reviewing,
+        ) {
+            self.quiet_reload = true;
+            reload_library = true;
+        }
         let reload_library = optical_patch_apply::take_reload_request(ui.ctx()) || reload_library;
         if self.library_reload_due(reload_library) {
             self.load(false);

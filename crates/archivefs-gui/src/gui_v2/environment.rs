@@ -255,15 +255,16 @@ pub(super) fn gather() -> EnvironmentSnapshot {
     let (source_count, available_sources, unavailable_sources, source_error) =
         match archivefs_core::load_source_folder_configs_default() {
             Ok(sources) => {
-                let unavailable = sources
+                // Each enabled source looked at once (through the gate).
+                let (present, unavailable): (Vec<_>, Vec<_>) = sources
                     .iter()
-                    .filter(|source| source.enabled && !path_present(&source.path))
+                    .filter(|source| source.enabled)
+                    .partition(|source| path_present(&source.path));
+                let unavailable = unavailable
+                    .into_iter()
                     .map(|source| source.path.clone())
                     .collect::<Vec<_>>();
-                let available = sources
-                    .iter()
-                    .filter(|source| source.enabled && path_present(&source.path))
-                    .count();
+                let available = present.len();
                 (sources.len(), available, unavailable, None)
             }
             Err(_error) if !config_present => (0, 0, Vec::new(), None),
@@ -374,11 +375,15 @@ fn core_names(folders: Vec<PathBuf>) -> std::collections::BTreeSet<String> {
     cores
 }
 
+/// Through the storage gate: a folder on a drive that does not answer is
+/// counted as not available now, never waited on.
 fn path_present(path: &std::path::Path) -> bool {
-    match fs::symlink_metadata(path) {
+    let asked = path.to_path_buf();
+    archivefs_core::look_through_a_gate(path, move || match fs::symlink_metadata(&asked) {
         Ok(_) => true,
         Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-    }
+    })
+    .unwrap_or(false)
 }
 
 /// The emulators Setup lists, with the saved installation choices applied,
@@ -483,6 +488,29 @@ fn legacy_roots() -> (bool, bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_on_a_silent_drive_counts_as_not_available_without_waiting() {
+        use archivefs_core::bounded_paths::{PathGate, with_gate};
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        let mounted = "/environment-silent-drive-test";
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_secs(30),
+        ));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let source = std::path::PathBuf::from(format!("{mounted}/games"));
+        assert_eq!(gate.ask(&source, move || held.recv().is_ok()), None);
+        let started = std::time::Instant::now();
+        assert!(!with_gate(&gate, || path_present(&source)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let here = tempfile::tempdir().unwrap();
+        assert!(path_present(here.path()));
+        release.send(()).unwrap();
+    }
 
     #[test]
     fn a_default_snapshot_is_conservative_and_not_fresh_when_legacy_exists() {
