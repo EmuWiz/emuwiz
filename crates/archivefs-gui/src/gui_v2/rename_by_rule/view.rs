@@ -1475,7 +1475,7 @@ mod explain_tests {
         assert!(
             rename_blocked_reason(0, false)
                 .unwrap()
-                .contains("Check names")
+                .contains("Check the games first")
         );
         assert!(
             rename_blocked_reason(5, true)
