@@ -127,6 +127,10 @@ pub(super) struct ReviewUi {
     pub get_catalogue: get_catalogue::State,
     /// Set when a setup page was opened from a review, so it can offer a way back.
     pub dat_context: Option<(i64, String)>,
+    /// Where "back" goes and what it says, when the setup page was opened
+    /// from somewhere other than one game (Rename Games): then `dat_context`
+    /// holds no single game (id 0).
+    pub dat_back: Option<(Route, &'static str)>,
 }
 
 impl ReviewUi {
@@ -346,6 +350,19 @@ impl App {
     /// remembering which game they came from.
     pub(super) fn open_identification_data(&mut self, game: i64, platform: &str) {
         self.review.dat_context = Some((game, platform.to_string()));
+        self.review.dat_back = None;
+        self.go(Route::Section(Section::Dat));
+    }
+
+    /// The same, from a page about no single game (Rename Games): the system
+    /// first, with the way back to `back`.
+    pub(super) fn open_catalogue_for_system(
+        &mut self,
+        platform: &str,
+        back: (Route, &'static str),
+    ) {
+        self.review.dat_context = Some((0, platform.to_string()));
+        self.review.dat_back = Some(back);
         self.go(Route::Section(Section::Dat));
     }
 
