@@ -93,7 +93,9 @@ pub use preflight::{
     DirectoryPolicy, PreflightFailure, PreflightOptions, batch_destinations,
     destination_is_confined, run_preflight,
 };
-pub use reconcile::{RecoveryIssue, RecoveryIssueKind, reconcile_recovery};
+pub use reconcile::{
+    RecoveryIssue, RecoveryIssueKind, reconcile_recovery, settled_anywhere, settled_generation,
+};
 pub use rollback::{
     JOURNAL_INTEGRITY_LOST, RollbackOutcome, abandon_unavailable_links, is_journal_integrity_loss,
     link_unavailable_now, reenter_recovery_reconciliation, rollback_disc_sets,

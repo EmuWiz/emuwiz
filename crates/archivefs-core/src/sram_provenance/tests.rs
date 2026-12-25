@@ -2895,6 +2895,15 @@ fn a_record_is_current_only_under_the_scope_of_its_own_retroarch() {
     assert!(inventory::context_current(&flatpak, &[][..] as &[Scope]).is_err());
 }
 
+/// A made-up, empty process list: what else runs on the machine (GitHub run
+/// 51683679512: a parallel test's live non-dumpable helper) never changes the
+/// result.
+fn no_processes(tmp: &tempfile::TempDir) -> PathBuf {
+    let proc_root = tmp.path().join("made-up-proc");
+    fs::create_dir_all(&proc_root).unwrap();
+    proc_root
+}
+
 #[test]
 fn a_stale_observer_folder_is_swept_and_nothing_else_is() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2908,13 +2917,21 @@ fn a_stale_observer_folder_is_swept_and_nothing_else_is() {
     std::os::unix::fs::symlink(&target, tmp.path().join("emuwiz-sram-observer-link")).unwrap();
     // Too young: kept.
     assert_eq!(
-        sweep_stale_observer_folders(tmp.path(), std::time::Duration::from_secs(3600)),
+        capture::sweep_stale_observer_folders_with(
+            tmp.path(),
+            std::time::Duration::from_secs(3600),
+            &no_processes(&tmp)
+        ),
         0
     );
     assert!(stale.exists());
     // Old enough and mapped by nobody: gone; a link and other names stay.
     assert_eq!(
-        sweep_stale_observer_folders(tmp.path(), std::time::Duration::ZERO),
+        capture::sweep_stale_observer_folders_with(
+            tmp.path(),
+            std::time::Duration::ZERO,
+            &no_processes(&tmp)
+        ),
         1
     );
     assert!(!stale.exists());
@@ -2929,8 +2946,71 @@ fn an_observer_folder_with_anything_else_in_it_is_never_swept() {
     fs::write(folder.join("observer.so"), b"x").unwrap();
     fs::write(folder.join("capture.srm"), b"players bytes").unwrap();
     assert_eq!(
-        sweep_stale_observer_folders(tmp.path(), std::time::Duration::ZERO),
+        capture::sweep_stale_observer_folders_with(
+            tmp.path(),
+            std::time::Duration::ZERO,
+            &no_processes(&tmp)
+        ),
         0
     );
     assert!(folder.join("capture.srm").exists());
+}
+
+/// The process list decides, never the machine: a live process of this user
+/// whose map cannot be read stops the sweep (nothing is removed); one that
+/// has ended (a zombie, or gone) is passed over; a folder a running process
+/// has mapped stays.
+#[test]
+fn the_sweep_waits_only_for_live_processes_it_cannot_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stale = tmp.path().join("emuwiz-sram-observer-live");
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join("observer.so"), b"x").unwrap();
+    let proc_root = tmp.path().join("made-up-proc");
+    // A process whose map cannot be read (a folder where the file should
+    // be reads as an error, as a non-dumpable process's map does).
+    let process = |pid: &str, state: &str| {
+        let folder = proc_root.join(pid);
+        fs::create_dir_all(folder.join("maps")).unwrap();
+        fs::write(folder.join("stat"), format!("{pid} (helper) {state} 1 1 1")).unwrap();
+        folder
+    };
+    let sweep = || {
+        capture::sweep_stale_observer_folders_with(
+            tmp.path(),
+            std::time::Duration::ZERO,
+            &proc_root,
+        )
+    };
+    // Live and unreadable: unknown, so nothing goes.
+    let live = process("200", "S");
+    assert_eq!(sweep(), 0);
+    assert!(stale.exists());
+    // It has ended (a zombie waiting to be reaped): passed over.
+    fs::write(live.join("stat"), "200 (helper) Z 1 1 1").unwrap();
+    // Another that is mid-way through ending (state X), and one whose name
+    // holds a bracket and a space.
+    process("201", "X");
+    process("202", "Z");
+    fs::write(proc_root.join("202/stat"), "202 (a) b) Z 1 1 1").unwrap();
+    // A running emulator with another folder mapped does not hold this one.
+    fs::create_dir_all(proc_root.join("300")).unwrap();
+    fs::write(
+        proc_root.join("300/maps"),
+        "7f00-7f01 r-xp 0 00:00 1 /tmp/emuwiz-sram-observer-other/observer.so\n",
+    )
+    .unwrap();
+    assert_eq!(sweep(), 1);
+    assert!(!stale.exists());
+
+    // A folder a running process has mapped stays.
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join("observer.so"), b"x").unwrap();
+    fs::write(
+        proc_root.join("300/maps"),
+        format!("7f00-7f01 r-xp 0 00:00 1 {}/observer.so\n", stale.display()),
+    )
+    .unwrap();
+    assert_eq!(sweep(), 0);
+    assert!(stale.exists());
 }

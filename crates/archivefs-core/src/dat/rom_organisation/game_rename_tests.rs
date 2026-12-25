@@ -6674,14 +6674,11 @@ fn a_silent_drive_holds_back_only_its_own_rename_in_the_catch_up() {
     let gate = gate_with_silent(&mounted.to_string_lossy());
     let (release, held) = std::sync::mpsc::channel::<()>();
     assert_eq!(gate.ask(&mounted, move || held.recv().is_ok()), None);
-    let (release_read, held_read) = std::sync::mpsc::channel::<()>();
     let read_gate = std::sync::Arc::try_unwrap(gate_with_silent(&mounted.to_string_lossy()))
         .ok()
         .unwrap();
-    assert_eq!(
-        read_gate.ask(&mounted, move || held_read.recv().is_ok()),
-        None
-    );
+    // The drive still hangs from the look above: a new gate starts no second one.
+    assert_eq!(read_gate.ask(&mounted, || true), None);
     let started = std::time::Instant::now();
     let said = {
         let _read = DisplayRead::begin_with(read_gate);
@@ -6708,7 +6705,6 @@ fn a_silent_drive_holds_back_only_its_own_rename_in_the_catch_up() {
     // that note alone.
     assert_eq!(pending_follow_count(&lib.journal()), 1);
     release.send(()).unwrap();
-    release_read.send(()).unwrap();
 
     // The drive answers: the far list entry follows and its mark goes.
     gate_once_answering(&mounted.to_string_lossy(), &mounted);
