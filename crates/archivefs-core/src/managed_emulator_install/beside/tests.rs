@@ -313,3 +313,37 @@ fn a_folder_that_is_not_private_is_never_written_into() {
     assert!(install(&root, &bytes).is_err());
     assert!(left_over(&root).is_empty());
 }
+
+#[test]
+fn the_folder_check_accepts_my_folders_and_refuses_shared_or_linked_ones() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("data");
+    let installs = root.join("emulators").join("installs");
+    std::fs::create_dir_all(&installs).unwrap();
+    let mode = |path: &std::path::Path, bits: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    };
+    for path in [&root, &root.join("emulators"), &installs] {
+        mode(path, 0o755);
+    }
+    super::check_tree(&root, &installs).unwrap();
+    // Any folder on the way that anyone can write refuses the whole path.
+    for path in [&root, &root.join("emulators"), &installs] {
+        mode(path, 0o777);
+        let error = super::check_tree(&root, &installs).unwrap_err().to_string();
+        assert!(error.contains("not private"), "{error}");
+        mode(path, 0o755);
+    }
+    // The same rule as an ordinary update for the person's own group.
+    mode(&root, 0o775);
+    let private = crate::emulator_update::directory_is_private(&std::fs::metadata(&root).unwrap());
+    assert_eq!(super::check_tree(&root, &installs).is_ok(), private);
+    mode(&root, 0o755);
+    // A link in the path is refused even when it leads to a folder of mine.
+    let real = root.join("elsewhere");
+    std::fs::rename(root.join("emulators"), &real).unwrap();
+    std::os::unix::fs::symlink(&real, root.join("emulators")).unwrap();
+    let error = super::check_tree(&root, &installs).unwrap_err().to_string();
+    assert!(error.contains("not a real folder"), "{error}");
+}

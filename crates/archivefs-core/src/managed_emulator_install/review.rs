@@ -651,6 +651,29 @@ mod tests {
         assert!(review.refusals.iter().any(|s| s.contains("already exists")));
         assert_eq!(fs::read(saved).unwrap(), b"config");
     }
+    /// Independent of the account's group: 0755 is accepted, 0777 is not,
+    /// for the folder itself and for the one above it.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_only_i_can_write_is_accepted_and_one_anyone_can_write_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, plan, _) = fixture();
+        let root = dir.path().join("data");
+        fs::create_dir(&root).unwrap();
+        for (above, own, accepted) in [
+            (0o755, 0o755, true),
+            (0o777, 0o755, false),
+            (0o755, 0o777, false),
+        ] {
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(above)).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(own)).unwrap();
+            let refusals = review_appimage_install(&root, &plan, None).refusals;
+            let refused = refusals
+                .iter()
+                .any(|s| s.contains("ancestor ownership") || s.contains("owned by this user"));
+            assert_eq!(refused, !accepted, "{above:o}/{own:o}: {refusals:?}");
+        }
+    }
     /// The owner's home folder is 0775 with a group of its own: the review
     /// refused it, the update path did not (found in the window, 2026-12-25).
     #[cfg(unix)]
