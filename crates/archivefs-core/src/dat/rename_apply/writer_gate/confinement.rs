@@ -381,6 +381,15 @@ impl Inspector<'_> {
             if before.user_namespace == own_user_namespace {
                 return Err("it holds capabilities in this process's own user namespace");
             }
+            // In our network namespace it could reach this user's abstract
+            // sockets (services that write for it, such as another EmuWiz).
+            let own_network = std::fs::read_link(own_process.join("ns/net"))
+                .map_err(|_| "this process's own network namespace could not be read")?;
+            let peer_network = std::fs::read_link(self.table.join(pid.to_string()).join("ns/net"))
+                .map_err(|_| "its network namespace could not be read")?;
+            if own_network == peer_network {
+                return Err("it holds capabilities in this process's network namespace");
+            }
         }
         // This process's /proc: through /proc/<pid>/root it reaches every
         // file here, whatever its own mount flags say.
