@@ -783,6 +783,16 @@ pub(super) fn show(
             Err(missing) => unavailable.push((preset, missing)),
         }
     }
+    // Never an empty panel: when nothing can be offered, say why and what
+    // to do, in front.
+    if unavailable.len() == VisualPreset::ALL.len()
+        && let Some((_, why)) = unavailable.first()
+    {
+        ui.label(format!(
+            "No picture style can be offered for this game right now: {}. Check the emulator in Emulator Setup; until then the game plays with {own}.",
+            why.trim_end_matches('.')
+        ));
+    }
 
     ui.add_space(4.0);
     // Wrapped: a long system name must not widen the panel past the window.
