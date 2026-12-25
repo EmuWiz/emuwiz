@@ -6,9 +6,10 @@
 //! and History Undo. Nothing is changed until the person confirms a preview.
 
 use archivefs_core::dat::reaudit::{GameRecheck, ReauditCatalogues, recheck_game};
+use archivefs_core::dat::rename_apply::ApplyOutcome;
 use archivefs_core::dat::rom_organisation::game_rename::{
-    ApplyOutcome, ApprovalSurface, GameRenamePreview, RetroArchSaveLocations, apply_game_rename,
-    approve_preview, preview_game_folder_rename, preview_game_rename, refuse_if_unfinished_rename,
+    ApprovalSurface, GameRenamePreview, RetroArchSaveLocations, apply_game_rename, approve_preview,
+    preview_game_folder_rename, preview_game_rename, refuse_if_unfinished_rename,
 };
 use eframe::egui::{self, RichText};
 
