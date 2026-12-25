@@ -512,7 +512,7 @@ fn the_offer_is_one_answer_and_the_installer_obeys_it() {
     assert!(
         beside_offer("duckstation", BesideProfile::Separate)
             .unwrap_err()
-            .contains("has not shown")
+            .contains("does not download DuckStation itself")
     );
     assert!(beside_offer("nonsense", BesideProfile::Shared).is_err());
     // The installer refuses what the offer refuses, before anything is made.
@@ -745,7 +745,12 @@ fn an_unknown_emulator_is_decided_by_the_folder_a_write_lands_in() {
     let ordinary = Path::new("/home/p/.config/mgba/saves/a.sav");
     let elsewhere = Path::new("/home/p/Documents/a.sav");
     // Not chosen: never refuses.
-    assert!(!separate_copy_chosen_among(&["mgba"], None, ordinary));
+    assert!(!separate_copy_chosen_among(
+        &["mgba"],
+        None,
+        ordinary,
+        Some(&root)
+    ));
     set_in_memory_for_test(
         "mgba",
         Some(Choice::Path {
@@ -756,18 +761,112 @@ fn an_unknown_emulator_is_decided_by_the_folder_a_write_lands_in() {
     assert!(separate_copy_chosen_among(
         &["mgba"],
         Some("MGBA"),
-        elsewhere
+        elsewhere,
+        Some(&root)
     ));
     assert!(separate_copy_chosen_among(
         &["mgba"],
         Some("MgbaGraphic"),
-        elsewhere
+        elsewhere,
+        Some(&root)
     ));
-    assert!(separate_copy_chosen_among(&["mgba"], None, ordinary));
-    assert!(!separate_copy_chosen_among(&["mgba"], None, elsewhere));
+    assert!(separate_copy_chosen_among(
+        &["mgba"],
+        None,
+        ordinary,
+        Some(&root)
+    ));
+    assert!(!separate_copy_chosen_among(
+        &["mgba"],
+        None,
+        elsewhere,
+        Some(&root)
+    ));
     assert!(!separate_copy_chosen_among(
         &["mgba"],
         Some("retroarch"),
-        ordinary
+        ordinary,
+        Some(&root)
     ));
+}
+
+fn separate_copy(root: &Path, bytes: &[u8]) -> ManagedInstallManifest {
+    install_beside_unchecked(
+        root,
+        &plan(bytes),
+        &Feed(bytes.to_vec()),
+        &EmulatorDownloadOptions::default(),
+        None,
+        BesideProfile::Separate,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_separate_choice_lives_in_its_own_layer_and_undo_puts_back_the_right_one() {
+    use crate::emulator_install_choice::{
+        Choice, old_layer_choice, separate_choice, set_in_memory_for_test,
+    };
+    let (_d, root) = data_root();
+    let (old_exe, _) = existing_copy(&root);
+    let bytes = program();
+    set_in_memory_for_test(
+        "mgba",
+        Some(Choice::Path {
+            path: old_exe.clone(),
+        }),
+    );
+    let own = |m: &ManagedInstallManifest| Choice::Path {
+        path: m.executable_path.clone(),
+    };
+
+    // Choosing a separate copy: the old layer is untouched, the new layer holds it.
+    let t1 = separate_copy(&root, &bytes);
+    choose_beside(&root, "mgba", &t1.install_id.0).unwrap();
+    assert_eq!(
+        old_layer_choice("mgba"),
+        Some(Choice::Path {
+            path: old_exe.clone()
+        })
+    );
+    assert_eq!(separate_choice("mgba"), Some(own(&t1)));
+
+    // An earlier choice that was itself separate goes back to the new layer.
+    let t2 = separate_copy(&root, &bytes);
+    choose_beside(&root, "mgba", &t2.install_id.0).unwrap();
+    assert_eq!(separate_choice("mgba"), Some(own(&t2)));
+    undo_beside(&root, "mgba", &t2.install_id.0, &|_| None, &|| false).unwrap();
+    assert_eq!(separate_choice("mgba"), Some(own(&t1)));
+    assert_eq!(
+        old_layer_choice("mgba"),
+        Some(Choice::Path {
+            path: old_exe.clone()
+        })
+    );
+
+    // Undo of the separate copy: its entry goes, the old layer is as it was.
+    undo_beside(&root, "mgba", &t1.install_id.0, &|_| None, &|| false).unwrap();
+    assert_eq!(separate_choice("mgba"), None);
+    assert_eq!(
+        old_layer_choice("mgba"),
+        Some(Choice::Path {
+            path: old_exe.clone()
+        })
+    );
+
+    // An ordinary copy chosen in the old layer, then a separate one over it
+    // (hidden): undoing the hidden ordinary copy corrects the OLD layer, so
+    // dev.10.6 never points at a removed program, and the separate choice stays.
+    let shared = install(&root, &bytes).unwrap();
+    choose_beside(&root, "mgba", &shared.install_id.0).unwrap();
+    assert_eq!(old_layer_choice("mgba"), Some(own(&shared)));
+    let t3 = separate_copy(&root, &bytes);
+    choose_beside(&root, "mgba", &t3.install_id.0).unwrap();
+    assert_eq!(old_layer_choice("mgba"), Some(own(&shared)));
+    undo_beside(&root, "mgba", &shared.install_id.0, &|_| None, &|| false).unwrap();
+    assert_eq!(
+        old_layer_choice("mgba"),
+        Some(Choice::Path { path: old_exe })
+    );
+    assert_eq!(separate_choice("mgba"), Some(own(&t3)));
 }
