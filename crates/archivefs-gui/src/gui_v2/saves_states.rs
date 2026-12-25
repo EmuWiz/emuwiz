@@ -2491,6 +2491,23 @@ fn icon_button(ui: &mut egui::Ui, icon: NavIcon, label: &str, primary: bool) -> 
     } else {
         blue::RAISED_SURFACE
     };
+    // A button that does not fit the rest of the line starts the next one:
+    // left to the layout it was squeezed into the few pixels left and was
+    // cut off by the page edge ("Emulator Setup" at 1280 px).
+    if ui.layout().main_wrap() {
+        let text_width = ui
+            .painter()
+            .layout_no_wrap(
+                label.to_owned(),
+                egui::FontId::proportional(page_kit::BODY),
+                blue::PRIMARY_TEXT,
+            )
+            .size()
+            .x;
+        if ui.available_size_before_wrap().x < text_width + 2.0 * ICON_BUTTON_PADDING {
+            ui.end_row();
+        }
+    }
     // The text stays exactly the label (screen readers and tests read it);
     // the side padding leaves room for the painted icon at the left: icon
     // from 10 to 26 px, text from 34 px (it lay on the first letter).
@@ -5436,5 +5453,57 @@ mod save_centre_note_tests {
         let icon = icon_slot(button);
         assert!(icon.right() + 4.0 <= button.left() + ICON_BUTTON_PADDING);
         assert!(icon.left() >= button.left() + 4.0);
+    }
+
+    /// A row of icon buttons in a narrow room wraps whole buttons onto the
+    /// next line: none is cut by the edge or squeezed into what is left.
+    #[test]
+    fn icon_buttons_that_do_not_fit_the_line_wrap_whole() {
+        let ctx = egui::Context::default();
+        let room = 420.0_f32;
+        let mut rects = Vec::new();
+        for _ in 0..2 {
+            rects.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_ui(egui::vec2(room, 400.0), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for label in [
+                                    "Save Editor",
+                                    "Memory Cards",
+                                    "PS2 Save Vault",
+                                    "Save Manager",
+                                    "Emulator Setup",
+                                ] {
+                                    let response = icon_button(ui, NavIcon::Card, label, false);
+                                    rects.push((label, response.rect));
+                                }
+                            });
+                        });
+                    });
+                },
+            );
+        }
+        let left = rects[0].1.left();
+        for (label, rect) in &rects {
+            assert!(
+                rect.right() <= left + room + 0.5,
+                "{label} ends at {} past the room's edge {}",
+                rect.right(),
+                left + room
+            );
+        }
+        assert!(
+            rects.last().unwrap().1.top() > rects[0].1.top(),
+            "the last button moved to a later line"
+        );
     }
 }
