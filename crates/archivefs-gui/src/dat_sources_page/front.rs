@@ -323,6 +323,20 @@ pub(super) fn summary(view: &DatSourcesPageView) -> Summary {
     summary
 }
 
+/// The first line of the summary when no family row is working: a catalogue in
+/// the list that is valid, switched on and set to a system is in use, so the
+/// line must not say none is. `None` when a family row says what works.
+pub(super) fn in_use_line(no_family_working: bool, in_use_in_list: usize) -> Option<String> {
+    match (no_family_working, in_use_in_list) {
+        (false, _) => None,
+        (true, 0) => Some("No catalogue is in use yet.".to_string()),
+        (true, 1) => Some("1 catalogue is in use (see the list of catalogues below).".to_string()),
+        (true, n) => Some(format!(
+            "{n} catalogues are in use (see the list of catalogues below)."
+        )),
+    }
+}
+
 fn show_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
     let mut action = None;
     let summary = summary(view);
@@ -334,8 +348,22 @@ fn show_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
     };
     // A "Working" mark beside "nothing is in use" would read as a
     // contradiction: with nothing in use the line is plain words.
-    if summary.working.is_empty() {
-        ui.label("No catalogue is in use yet.");
+    // A catalogue added as a single file is in use too, though no family
+    // row counts it: the list below says so, so this line must not deny it.
+    let in_use_in_list = view
+        .rows
+        .iter()
+        .filter(|row| {
+            row.enabled
+                && row.platform_id.is_some()
+                && matches!(
+                    row.health_state,
+                    DatHealthState::Valid | DatHealthState::ValidWithWarnings
+                )
+        })
+        .count();
+    if let Some(said) = in_use_line(summary.working.is_empty(), in_use_in_list) {
+        ui.label(said);
     } else {
         line(
             ui,
