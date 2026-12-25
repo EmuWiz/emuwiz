@@ -556,7 +556,7 @@ fn healthy_preferred_and_auto_add_no_resolver_notice() {
             !drawn
                 .iter()
                 .any(|(s, ..)| s.contains("preferred DuckStation is unavailable")
-                    || s.contains("blocked by the shared resolver"))
+                    || s.contains("will not use any other installation"))
         );
 
         // AUTO: no remembered selection at all.
