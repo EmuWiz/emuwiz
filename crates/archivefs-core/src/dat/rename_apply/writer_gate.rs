@@ -773,6 +773,19 @@ fn parent_pid(process: &Path) -> Option<u32> {
         .ok()
 }
 
+/// Whether `pid` is a helper this process started from its own program file
+/// (the core probe, the storage probe, a manual's pages, a disc's check).
+/// Such a child is this build at work and registers nothing by design: it is
+/// this process's child and runs the very file this process runs, so it can
+/// be neither an older EmuWiz nor a second copy. Another program file, or
+/// another parent, is judged exactly as before.
+fn own_helper(root: &Path, own: u32, pid: u32) -> bool {
+    let own_program = executable_identity(root, own);
+    own_program.is_some()
+        && parent_pid(&root.join(pid.to_string())) == Some(own)
+        && executable_identity(root, pid) == own_program
+}
+
 /// One `Uid:`/`Gid:`/`CapPrm:` line of `status`, as its fields.
 fn status_fields(process: &Path, key: &str) -> Option<Vec<String>> {
     let status = std::fs::read_to_string(process.join("status")).ok()?;
@@ -986,6 +999,7 @@ fn try_finalise_incompatible_writers() -> Result<Vec<OlderWriter>, String> {
             .unwrap_or_default()
             .trim_end_matches(" (deleted)");
         if EMUWIZ_EXECUTABLES.contains(&name)
+            && !own_helper(&root, own, pid)
             && !finalise_capable(&root, pid)
             && !profile::verified_isolated(&root, pid)
         {
@@ -1178,6 +1192,9 @@ fn try_older_writers() -> Result<(Vec<OlderWriter>, bool), String> {
             .unwrap_or_default()
             .trim_end_matches(" (deleted)");
         if !EMUWIZ_EXECUTABLES.contains(&name) {
+            continue;
+        }
+        if own_helper(&root, own, pid) {
             continue;
         }
         if registered(&root, pid) {
@@ -2441,6 +2458,75 @@ pub(crate) mod tests {
             vec![4_200_002]
         );
         assert!(is_older_writer_refusal(&check().unwrap_err()));
+    }
+
+    /// A table with this test process itself ("emuwiz") and one more
+    /// unregistered "emuwiz" process: started by `parent`, running this
+    /// process's own program file or, with `own_file` false, another file of
+    /// the same name. Returns the table and the other process's PID.
+    fn table_with_own_process_and_one_more(
+        parent: u32,
+        own_file: bool,
+    ) -> (tempfile::TempDir, u32) {
+        let own = std::process::id();
+        let other = own + 1;
+        let table = fake_table("emuwiz", own, "71");
+        if own_file {
+            let process = table.path().join(other.to_string());
+            std::fs::create_dir_all(&process).unwrap();
+            let program =
+                std::fs::read_link(table.path().join(own.to_string()).join("exe")).unwrap();
+            std::os::unix::fs::symlink(program, process.join("exe")).unwrap();
+        } else {
+            add_process(table.path(), "emuwiz", other, "72");
+        }
+        std::fs::write(
+            table.path().join(other.to_string()).join("stat"),
+            format!("{other} (emuwiz) S {parent} 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 72 0 0"),
+        )
+        .unwrap();
+        (table, other)
+    }
+
+    fn found_by_both_lists() -> (Vec<u32>, Vec<u32>) {
+        let pids = |writers: Vec<OlderWriter>| writers.iter().map(|w| w.pid).collect::<Vec<_>>();
+        (
+            pids(try_older_writers().unwrap().0),
+            pids(try_finalise_incompatible_writers().unwrap()),
+        )
+    }
+
+    #[test]
+    fn a_helper_this_process_started_from_its_own_program_file_closes_neither_gate() {
+        let (table, _) = table_with_own_process_and_one_more(std::process::id(), true);
+        set_process_root_for_this_thread(Some(table.path().to_path_buf()));
+        let _reset = Reset;
+        assert_eq!(found_by_both_lists(), (vec![], vec![]));
+        check().unwrap();
+        check_finalise().unwrap();
+    }
+
+    #[test]
+    fn a_child_of_this_process_running_another_emuwiz_file_still_closes_both_gates() {
+        let (table, child) = table_with_own_process_and_one_more(std::process::id(), false);
+        set_process_root_for_this_thread(Some(table.path().to_path_buf()));
+        let _reset = Reset;
+        assert_eq!(found_by_both_lists(), (vec![child], vec![child]));
+        let refusal = check().unwrap_err();
+        assert!(is_older_writer_refusal(&refusal), "{refusal}");
+        assert!(refusal.contains(&format!("PID {child}")), "{refusal}");
+    }
+
+    #[test]
+    fn a_process_running_this_program_file_that_this_process_did_not_start_still_closes_both_gates()
+    {
+        let (table, stranger) = table_with_own_process_and_one_more(1, true);
+        set_process_root_for_this_thread(Some(table.path().to_path_buf()));
+        let _reset = Reset;
+        assert_eq!(found_by_both_lists(), (vec![stranger], vec![stranger]));
+        let refusal = check().unwrap_err();
+        assert!(is_older_writer_refusal(&refusal), "{refusal}");
+        assert!(refusal.contains(&format!("PID {stranger}")), "{refusal}");
     }
 
     #[test]
