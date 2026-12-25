@@ -5458,43 +5458,32 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_preferred_fallback_is_visible_in_launch_readiness_and_play_stays_available() {
-        use crate::emulator_setup::profile_resolution::DuckStationLaunchAuthority as A;
+    fn a_gone_chosen_copy_is_said_in_launch_readiness_and_nothing_else_is_used() {
+        use crate::emulator_setup::profile_resolution::{
+            CHOSEN_GONE, DuckStationLaunchAuthority as A,
+        };
         let summary = project(
-            &duckstation_input(A::Authorised {
-                executable: PathBuf::from("/apps/DuckStation.AppImage"),
-                profile_root: PathBuf::from("/apps"),
-                layout: archivefs_core::emulator_profile_resolver::ProfileLayout::Portable,
-                mode: "PREFERRED",
-                fallback: true,
-                why: vec!["It is the only installation with a usable configuration.".into()],
-                notes: Vec::new(),
+            &duckstation_input(A::Refused {
+                reason: CHOSEN_GONE.into(),
             }),
             ReadinessFreshness::Current,
         );
         let text = summary.warnings.join("\n");
+        assert!(text.contains("you chose can't be found"), "{text}");
         assert!(
-            text.contains("preferred DuckStation is unavailable"),
+            text.contains("will not use any other installation"),
             "{text}"
         );
-        assert!(text.contains("/apps/DuckStation.AppImage"), "{text}");
-        assert!(
-            text.contains("only installation with a usable configuration"),
-            "{text}"
-        );
+        assert!(!text.contains("fallback"), "{text}");
     }
 
     #[test]
-    fn a_preferred_fallback_survives_the_two_warning_display_limit() {
-        use crate::emulator_setup::profile_resolution::DuckStationLaunchAuthority as A;
-        let mut input = duckstation_input(A::Authorised {
-            executable: PathBuf::from("/apps/DuckStation.AppImage"),
-            profile_root: PathBuf::from("/apps"),
-            layout: archivefs_core::emulator_profile_resolver::ProfileLayout::Portable,
-            mode: "PREFERRED",
-            fallback: true,
-            why: vec!["It is the only installation with a usable configuration.".into()],
-            notes: Vec::new(),
+    fn the_gone_chosen_copy_survives_the_two_warning_display_limit() {
+        use crate::emulator_setup::profile_resolution::{
+            CHOSEN_GONE, DuckStationLaunchAuthority as A,
+        };
+        let mut input = duckstation_input(A::Refused {
+            reason: CHOSEN_GONE.into(),
         });
         if let LaunchReadinessInput::Plan { plan, .. } = &mut input {
             let candidate = plan.candidates.first_mut().expect("candidate");
@@ -5516,10 +5505,7 @@ pub(crate) mod tests {
         let summary = project(&input, ReadinessFreshness::Current);
         // Exactly what the summary draws: its first two warnings.
         let shown: Vec<&String> = summary.warnings.iter().take(2).collect();
-        assert!(
-            shown[0].contains("preferred DuckStation is unavailable"),
-            "{shown:?}"
-        );
+        assert!(shown[0].contains("you chose can't be found"), "{shown:?}");
         let all = summary.warnings.join("\n");
         for general in ["First general", "Second general", "Third general"] {
             assert!(all.contains(general), "general warning kept: {all}");
@@ -5552,7 +5538,6 @@ pub(crate) mod tests {
                 profile_root: PathBuf::from("/apps"),
                 layout: archivefs_core::emulator_profile_resolver::ProfileLayout::Portable,
                 mode: "AUTO",
-                fallback: false,
                 why: Vec::new(),
                 notes: Vec::new(),
             }),
