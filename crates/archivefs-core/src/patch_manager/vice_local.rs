@@ -118,12 +118,16 @@ fn profile(
     installation_type: ViceInstallationType,
     versions: &BTreeMap<PathBuf, String>,
 ) -> ViceProfile {
+    // The name the player runs decides the kind (x64sc or x64); a launcher
+    // link is followed once to the real program, which is what is bound.
     let kind = ViceC64ExecutableKind::from_path(&path);
-    let safe = kind.is_some() && executable(&path);
+    let target = crate::path_alias::launcher_target(&path);
+    let safe = kind.is_some() && target.as_deref().is_ok_and(executable);
+    let link_problem = target.as_ref().err().cloned();
     let executable = safe.then(|| ViceExecutable {
         version: versions.get(&path).and_then(|v| parse_vice_version(v)),
         kind: kind.unwrap(),
-        path: path.clone(),
+        path: target.clone().unwrap(),
         installation_type,
     });
     ViceProfile {
@@ -139,8 +143,10 @@ fn profile(
         eligible: executable.is_some(),
         executable,
         blocker: (!safe).then(|| {
-            "VICE requires an exact regular executable named x64sc or x64 with an execute bit"
-                .into()
+            link_problem.unwrap_or_else(|| {
+                "VICE requires an exact regular executable named x64sc or x64 with an execute bit"
+                    .into()
+            })
         }),
     }
 }
@@ -282,6 +288,54 @@ mod tests {
         #[cfg(unix)]
         mark_exec(&exe);
         assert!(discover_vice_profiles(&roots).profiles[0].eligible);
+    }
+    /// The owner's machine: `~/.local/bin/x64sc` is a link to a program with
+    /// another name. The link is followed once and the real program is bound;
+    /// a broken link or one to a program others can change stays refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_link_is_followed_to_the_real_program_and_unsafe_links_are_refused() {
+        let d = tempdir().unwrap();
+        let real = d.path().join("x64sc-real");
+        fs::write(&real, b"x").unwrap();
+        mark_exec(&real);
+        let bin = d.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink(&real, bin.join("x64sc")).unwrap();
+        let roots = ViceProfileDiscoveryRoots {
+            path_env: Some(bin.as_os_str().to_owned()),
+            ..Default::default()
+        };
+        let found = discover_vice_profiles(&roots);
+        assert_eq!(found.profiles.len(), 1);
+        assert!(
+            found.profiles[0].eligible,
+            "{:?}",
+            found.profiles[0].blocker
+        );
+        let binding = resolve_vice_native_launch_binding(&found.profiles[0]).unwrap();
+        assert_eq!(binding.executable, fs::canonicalize(&real).unwrap());
+
+        // A program other users can change is refused, in words.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = fs::metadata(&real).unwrap().permissions();
+            p.set_mode(0o775);
+            fs::set_permissions(&real, p).unwrap();
+        }
+        let open = discover_vice_profiles(&roots);
+        assert!(!open.profiles[0].eligible);
+        assert!(
+            open.profiles[0]
+                .blocker
+                .as_deref()
+                .unwrap()
+                .contains("other users")
+        );
+        // A link that leads nowhere is refused.
+        fs::remove_file(&real).unwrap();
+        let gone = discover_vice_profiles(&roots);
+        assert!(gone.profiles.is_empty() || !gone.profiles[0].eligible);
     }
     #[test]
     fn unknown_explicit_name_is_never_accepted() {
