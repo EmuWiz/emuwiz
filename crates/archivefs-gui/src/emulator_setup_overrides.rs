@@ -139,6 +139,45 @@ impl OverridableEmulator {
     }
 }
 
+/// The program question for one emulator, as the page sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProgramState {
+    /// Use exactly this program (or the finder's own rules when `None`).
+    Use(Option<PathBuf>),
+    /// A hand-set path and a saved choice name different programs: start
+    /// neither until the player says which.
+    Conflict { by_hand: PathBuf, saved: PathBuf },
+    /// The real files are still being compared: hold and repaint.
+    Checking,
+}
+
+impl From<archivefs_core::emulator_install_choice::ProgramAnswer> for ProgramState {
+    fn from(answer: archivefs_core::emulator_install_choice::ProgramAnswer) -> Self {
+        use archivefs_core::emulator_install_choice::ProgramAnswer;
+        match answer {
+            ProgramAnswer::Nothing => Self::Use(None),
+            ProgramAnswer::Chosen(path) => Self::Use(Some(path)),
+            ProgramAnswer::Conflict { by_hand, saved } => Self::Conflict { by_hand, saved },
+            ProgramAnswer::Checking => Self::Checking,
+        }
+    }
+}
+
+impl ProgramState {
+    /// Plain words for a held start; `None` when the program is settled.
+    pub(crate) fn hold_words(&self, name: &str) -> Option<String> {
+        match self {
+            Self::Use(_) => None,
+            Self::Conflict { by_hand, saved } => Some(format!(
+                "{name} is set to two different programs: {} (set by you in Emulator Setup) and {} (the installation you chose). Say which one to use; nothing starts until then.",
+                by_hand.display(),
+                saved.display()
+            )),
+            Self::Checking => Some(format!("Checking which {name} program you chose…")),
+        }
+    }
+}
+
 /// In-memory session state for every override this pass supports - a plain
 /// projection of the on-disk files above, loaded once at startup.
 #[derive(Debug, Clone, Default)]
@@ -279,12 +318,65 @@ impl EmulatorPathOverrides {
         self.set_configuration_folder_in_memory(emulator, path);
     }
 
+    /// The program to use for `emulator`, from the two things the player can
+    /// do: set a path by hand, or choose an installation in Emulator Setup.
+    /// Never reads the disk (window thread): see
+    /// [`archivefs_core::emulator_install_choice::program_answer_without_waiting`].
+    pub(crate) fn program(&self, emulator: OverridableEmulator) -> ProgramState {
+        ProgramState::from(
+            archivefs_core::emulator_install_choice::program_answer_without_waiting(
+                emulator.adapter_id(),
+                self.executable(emulator),
+            ),
+        )
+    }
+
+    /// The program to start for `emulator`, `None` when nothing is chosen
+    /// or the choice is not settled (two different programs named, or the
+    /// comparison still running): then nothing starts and no other copy is
+    /// used in its place.
+    pub(crate) fn program_in_force(&self, emulator: OverridableEmulator) -> Option<PathBuf> {
+        match self.program(emulator) {
+            ProgramState::Use(path) => path,
+            _ => None,
+        }
+    }
+
+    /// [`Self::program`] for a worker (the real files are compared at once).
+    pub(crate) fn program_blocking(&self, emulator: OverridableEmulator) -> ProgramState {
+        ProgramState::from(archivefs_core::emulator_install_choice::program_answer(
+            emulator.adapter_id(),
+            self.executable(emulator),
+        ))
+    }
+
+    /// The player's answer to a conflict, saved only on that press and in both
+    /// places, through the existing saving routes: the hand-set path and the
+    /// installation choice both name `keep` from now on, so it never asks again.
+    pub(crate) fn settle_program(&mut self, emulator: OverridableEmulator, keep: &Path) {
+        // A test keeps the hand-set side in memory: it never writes the real
+        // settings file.
+        #[cfg(test)]
+        self.set_executable_in_memory(emulator, Some(keep.to_path_buf()));
+        #[cfg(not(test))]
+        self.set_executable(emulator, Some(keep.to_path_buf()));
+        archivefs_core::emulator_install_choice::set(
+            emulator.adapter_id(),
+            Some(archivefs_core::emulator_install_choice::Choice::Path {
+                path: keep.to_path_buf(),
+            }),
+        );
+    }
+
     /// Projects this GUI-only state into the typed core overrides
     /// `DiscoveredProfiles::from_environment_with_overrides` accepts - the
     /// one place these two shapes are translated, so they can never drift.
     pub(crate) fn as_core_overrides(&self) -> DiscoveredProfilesOverrides {
         DiscoveredProfilesOverrides {
-            mame_executable: self.mame_executable.clone(),
+            mame_executable: match self.program(OverridableEmulator::Mame) {
+                ProgramState::Use(path) => path,
+                _ => None,
+            },
             dolphin_configuration_root: self.dolphin_configuration_folder.clone(),
             pcsx2_executable: self.pcsx2_executable.clone(),
             ppsspp_executable: self.ppsspp_executable.clone(),
@@ -454,6 +546,65 @@ mod tests {
             OverridableEmulator::Dolphin.executable_override_file_name(),
             None
         );
+    }
+
+    /// A player who only ever set the path by hand notices no change; two
+    /// different programs (by hand and in Emulator Setup) hold everything and
+    /// say so; the answer is saved in both places, once.
+    #[test]
+    fn a_hand_set_program_is_the_choice_and_a_conflict_holds_until_answered() {
+        use archivefs_core::emulator_install_choice::{Choice, set_in_memory_for_test};
+        let hand = PathBuf::from("/apps/mame-by-hand");
+        let saved = PathBuf::from("/apps/mame-chosen");
+        let mut overrides = EmulatorPathOverrides::default();
+        let mame = OverridableEmulator::Mame;
+
+        // Only set by hand (most players): exactly as before.
+        set_in_memory_for_test("mame", None);
+        overrides.set_executable_in_memory(mame, Some(hand.clone()));
+        assert_eq!(
+            overrides.program(mame),
+            ProgramState::Use(Some(hand.clone()))
+        );
+        assert_eq!(overrides.program_in_force(mame), Some(hand.clone()));
+        assert_eq!(
+            overrides.as_core_overrides().mame_executable,
+            Some(hand.clone())
+        );
+        assert!(overrides.program(mame).hold_words("MAME").is_none());
+
+        // Nothing set at all: the finder's own rules, as before.
+        let none = EmulatorPathOverrides::default();
+        assert_eq!(none.program(mame), ProgramState::Use(None));
+
+        // Two different programs: held in every reader, said in words.
+        set_in_memory_for_test(
+            "mame",
+            Some(Choice::Path {
+                path: saved.clone(),
+            }),
+        );
+        let conflict = ProgramState::Conflict {
+            by_hand: hand.clone(),
+            saved: saved.clone(),
+        };
+        assert!(matches!(
+            overrides.program(mame),
+            ProgramState::Conflict { .. } | ProgramState::Checking
+        ));
+        assert_eq!(overrides.program_in_force(mame), None);
+        assert_eq!(overrides.as_core_overrides().mame_executable, None);
+        let words = conflict.hold_words("MAME").unwrap();
+        assert!(
+            words.contains("mame-by-hand") && words.contains("mame-chosen"),
+            "{words}"
+        );
+
+        // The answer, once: both places name the program; nothing asks again.
+        overrides.settle_program(mame, &saved);
+        assert_eq!(overrides.executable(mame), Some(saved.as_path()));
+        assert_eq!(overrides.program(mame), ProgramState::Use(Some(saved)));
+        set_in_memory_for_test("mame", None);
     }
 
     #[test]

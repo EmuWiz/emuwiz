@@ -77,7 +77,8 @@ pub(crate) fn disc_zip_roots(
             &readiness.xenia_profiles,
             readiness
                 .emulator_setup_overrides
-                .executable(crate::emulator_setup_overrides::OverridableEmulator::Xenia),
+                .program_in_force(crate::emulator_setup_overrides::OverridableEmulator::Xenia)
+                .as_deref(),
             archivefs_core::patch_manager::xenia_data_home_from_environment().as_deref(),
         );
         return Some(DiscZipRoots::Xbox360(roots));
@@ -669,10 +670,11 @@ impl ReadinessSources<'_> {
         // An extracted Arcade set folder is routed by the installed MAME's own
         // per-set data (driver status, ROM verify incl. extra read-only
         // rompaths), not by the old DAT join. No category is a gate.
-        let mame_executable = self
+        let mame_program = self
             .readiness
             .emulator_setup_overrides
-            .executable(crate::emulator_setup_overrides::OverridableEmulator::Mame);
+            .program_in_force(crate::emulator_setup_overrides::OverridableEmulator::Mame);
+        let mame_executable = mame_program.as_deref();
         // Only a catalogued Arcade set folder is ever handed to MAME here; any
         // other game (ScummVM, DOS, PS3 ...) never reaches the probe and its
         // identity is left exactly as the other routes resolved it.
@@ -1850,7 +1852,8 @@ impl ReadinessSources<'_> {
         if let Some(executable) = self
             .readiness
             .emulator_setup_overrides
-            .executable(crate::emulator_setup_overrides::OverridableEmulator::Mame)
+            .program_in_force(crate::emulator_setup_overrides::OverridableEmulator::Mame)
+            .as_deref()
             // A set MAME gave no answer for (took too long, could not start)
             // keeps its MAME candidate: the verdict then marks it with the
             // real reason, and a remembered choice of MAME is not dropped for
@@ -2364,7 +2367,8 @@ impl ReadinessSources<'_> {
         if let Some(executable) = self
             .readiness
             .emulator_setup_overrides
-            .executable(crate::emulator_setup_overrides::OverridableEmulator::Stella)
+            .program_in_force(crate::emulator_setup_overrides::OverridableEmulator::Stella)
+            .as_deref()
         {
             stella_roots
                 .explicit_executables
@@ -2472,7 +2476,8 @@ impl ReadinessSources<'_> {
             &self.readiness.xenia_profiles,
             self.readiness
                 .emulator_setup_overrides
-                .executable(crate::emulator_setup_overrides::OverridableEmulator::Xenia),
+                .program_in_force(crate::emulator_setup_overrides::OverridableEmulator::Xenia)
+                .as_deref(),
             archivefs_core::patch_manager::xenia_data_home_from_environment().as_deref(),
         );
         standalone_profiles.extend(xenia_discovery.profiles.iter().map(|profile| {
@@ -3105,7 +3110,7 @@ impl ReadinessSources<'_> {
             &mut plan,
             self.readiness
                 .emulator_setup_overrides
-                .executable(crate::emulator_setup_overrides::OverridableEmulator::Mame)
+                .program_in_force(crate::emulator_setup_overrides::OverridableEmulator::Mame)
                 .is_some(),
         );
         if let Some(snapshot) = &mesen_context {

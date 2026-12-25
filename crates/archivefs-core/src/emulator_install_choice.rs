@@ -677,23 +677,39 @@ pub fn get_in_force(emulator_id: &str) -> Option<Choice> {
 pub enum ProgramAnswer {
     /// Neither was given: the finder's own rules apply.
     Nothing,
-    /// Exactly this program is the player's choice ("Chosen by you").
+    /// Exactly this program is the player's choice ("Chosen by you"). A
+    /// program that has gone is still the choice: the finder then refuses
+    /// (Fix / Play once / Choose another); no other copy takes its place.
     Chosen(PathBuf),
     /// Both were given and name different programs, and nothing says which is
     /// newer (the saved choices carry no time): ask once, start neither.
     Conflict { by_hand: PathBuf, saved: PathBuf },
+    /// Both were given with different text and the real files are still being
+    /// compared in the background (window thread only): hold, repaint.
+    Checking,
 }
 
 /// A program path set by hand IS the player's choice. Nothing is deleted or
-/// rewritten: the answer is worked out, never stored.
+/// rewritten: the answer is worked out, never stored. "The same program" is
+/// the same real file (links resolved: [`same_program`]); this reads the
+/// disk, so it belongs on a worker, never on the window thread (use
+/// [`program_answer_without_waiting`] there).
 #[must_use]
 pub fn program_answer(emulator_id: &str, by_hand: Option<&Path>) -> ProgramAnswer {
+    program_answer_with(emulator_id, by_hand, same_program)
+}
+
+fn program_answer_with(
+    emulator_id: &str,
+    by_hand: Option<&Path>,
+    same: impl FnOnce(&Path, &Path) -> bool,
+) -> ProgramAnswer {
     let saved = get_in_force(emulator_id).and_then(|choice| choice.path().map(Path::to_path_buf));
     match (by_hand, saved) {
         (None, None) => ProgramAnswer::Nothing,
         (Some(path), None) => ProgramAnswer::Chosen(path.to_path_buf()),
         (None, Some(path)) => ProgramAnswer::Chosen(path),
-        (Some(hand), Some(saved)) if same_program(&saved, hand) => {
+        (Some(hand), Some(saved)) if saved == hand || same(&saved, hand) => {
             ProgramAnswer::Chosen(hand.to_path_buf())
         }
         (Some(hand), Some(saved)) => ProgramAnswer::Conflict {
@@ -701,6 +717,44 @@ pub fn program_answer(emulator_id: &str, by_hand: Option<&Path>) -> ProgramAnswe
             saved,
         },
     }
+}
+
+static SAME_FILE_ANSWERS: Mutex<Vec<(PathBuf, PathBuf, bool)>> = Mutex::new(Vec::new());
+
+/// [`program_answer`] for the window thread: it never touches the disk. Two
+/// different texts are compared by their real files on a background thread;
+/// until that answers, the result is [`ProgramAnswer::Checking`]. A player
+/// who only set the path by hand (or only chose in Emulator Setup) never
+/// reaches the comparison.
+#[must_use]
+pub fn program_answer_without_waiting(emulator_id: &str, by_hand: Option<&Path>) -> ProgramAnswer {
+    let mut missing: Option<(PathBuf, PathBuf)> = None;
+    let answer = program_answer_with(emulator_id, by_hand, |saved, hand| {
+        let known = SAME_FILE_ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|(a, b, _)| a == saved && b == hand)
+            .map(|(_, _, same)| *same);
+        known.unwrap_or_else(|| {
+            missing = Some((saved.to_path_buf(), hand.to_path_buf()));
+            false
+        })
+    });
+    let Some((saved, hand)) = missing else {
+        return answer;
+    };
+    std::thread::spawn(move || {
+        let same = same_program(&saved, &hand);
+        let mut known = SAME_FILE_ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if known.len() >= 16 {
+            known.remove(0);
+        }
+        known.push((saved, hand, same));
+    });
+    ProgramAnswer::Checking
 }
 
 /// [`choices_unreadable`], but nothing inside [`without_choice`].
@@ -1420,6 +1474,47 @@ mod tests {
             }
         );
         set_in_memory_for_test("mame", None);
+    }
+
+    /// Two texts for one real file are the same program (a link); on the
+    /// window thread the comparison happens in the background and the answer
+    /// is `Checking` until it is known. A hand-set program that has gone never
+    /// hands the choice to the saved one.
+    #[test]
+    fn the_same_real_file_is_one_program_and_a_gone_one_never_falls_back() {
+        let _guard = test_guard();
+        let folder = tempfile::TempDir::new().unwrap();
+        let real = folder.path().join("mame");
+        std::fs::write(&real, b"x").unwrap();
+        let link = folder.path().join("link-to-mame");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        set_in_memory_for_test("mame", Some(Choice::Path { path: real.clone() }));
+        // The hand-set path is a link to the saved real file: one program.
+        assert_eq!(
+            program_answer("mame", Some(&link)),
+            ProgramAnswer::Chosen(link.clone())
+        );
+        // Window thread: never the disk; settles after the background look.
+        let mut answer = program_answer_without_waiting("mame", Some(&link));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while answer == ProgramAnswer::Checking && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            answer = program_answer_without_waiting("mame", Some(&link));
+        }
+        assert_eq!(answer, ProgramAnswer::Chosen(link));
+        // A hand-set program that has gone, beside a saved one: a conflict,
+        // never the saved program.
+        let gone = folder.path().join("gone").join("mame");
+        assert!(matches!(
+            program_answer("mame", Some(&gone)),
+            ProgramAnswer::Conflict { .. }
+        ));
+        // Only ever set by hand: exactly that path, no comparison at all.
+        set_in_memory_for_test("mame", None);
+        assert_eq!(
+            program_answer_without_waiting("mame", Some(&gone)),
+            ProgramAnswer::Chosen(gone)
+        );
     }
 
     /// Each emulator in [`PROGRAM_CHOICE_EMULATORS`] has a finder that asks
