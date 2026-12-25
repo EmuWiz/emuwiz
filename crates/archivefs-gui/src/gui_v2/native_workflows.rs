@@ -8228,9 +8228,14 @@ fn lifecycle_setup_installations(
         readiness.emulator_setup_focus =
             Some(crate::EmulatorSetupFocus::Emulator(emulator.to_owned()));
     }
-    for projection in &view {
+    // Installed emulators first, then the ones not found here.
+    let mut view_order: Vec<&archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection> =
+        view.iter().collect();
+    view_order.sort_by_key(|projection| projection.installations.is_empty());
+    for projection in view_order {
         ui.push_id(("emulator", &projection.emulator_id), |ui| {
             let card = egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&projection.emulator_id);
                 let play = play_states.get(&projection.emulator_id.to_lowercase());
