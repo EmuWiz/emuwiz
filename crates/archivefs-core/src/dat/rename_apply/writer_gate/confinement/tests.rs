@@ -505,12 +505,14 @@ fn our_proc_fully_covered_by_the_jails_own_proc_does_not_close_the_gate() {
 /// every capability inside it (measured 2026-12-25: CapEff 000001ffffffffff,
 /// NoNewPrivs 1).
 fn fuse_jail(f: &Fixture, peer_user_namespace: &str) {
-    for (process, namespace) in [
-        (f.own(), "user:[4026531837]"),
-        (f.peer(), peer_user_namespace),
+    for (process, namespace, network) in [
+        (f.own(), "user:[4026531837]", "net:[4026531840]"),
+        (f.peer(), peer_user_namespace, "net:[4026539111]"),
     ] {
         let _ = std::fs::remove_file(process.join("ns/user"));
         symlink(namespace, process.join("ns/user")).unwrap();
+        let _ = std::fs::remove_file(process.join("ns/net"));
+        symlink(network, process.join("ns/net")).unwrap();
     }
     f.status("000001ffffffffff", "1");
 }
@@ -541,6 +543,14 @@ fn capabilities_in_our_own_user_namespace_or_unreadable_namespaces_close_the_gat
     fuse_jail(&f, "user:[4026539000]");
     std::fs::remove_file(f.own().join("ns/user")).unwrap();
     assert!(!f.confined());
+    // The same network namespace: another EmuWiz's abstract sockets are
+    // reachable.
+    fuse_jail(&f, "user:[4026539000]");
+    std::fs::remove_file(f.peer().join("ns/net")).unwrap();
+    symlink("net:[4026531840]", f.peer().join("ns/net")).unwrap();
+    assert!(!f.confined());
+    fuse_jail(&f, "user:[4026539000]");
+    assert!(f.confined());
     // Without `NoNewPrivs` it could gain more.
     fuse_jail(&f, "user:[4026539000]");
     f.status("000001ffffffffff", "0");
