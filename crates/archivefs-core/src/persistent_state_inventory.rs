@@ -973,10 +973,6 @@ mod tests {
         }
     }
 
-    /// RetroArch sorts saves into a folder per core: the folder is not a
-    /// second "save" beside the file inside it (Save Centre counted 2 where
-    /// the game's own page counted 1).
-    #[test]
     /// Owner 2026-12-25: the Save Centre listed "DSUClient", "Dolphin" and
     /// "FreeLook" as game saves: the RetroArch Dolphin core's settings files
     /// in RetroArch's save folder. Settings and caches are no save; the
@@ -1043,6 +1039,9 @@ mod tests {
         );
     }
 
+    /// RetroArch sorts saves into a folder per core: the folder is not a
+    /// second "save" beside the file inside it (Save Centre counted 2 where
+    /// the game's own page counted 1).
     #[test]
     fn a_retroarch_sort_folder_is_not_a_save_but_its_files_are() {
         let directory = tempdir().unwrap();
