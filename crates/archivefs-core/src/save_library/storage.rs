@@ -59,6 +59,47 @@ pub struct Place {
     pub through_link: bool,
 }
 
+impl Place {
+    /// Whether a look at this place is made directly, as on the disks of the
+    /// system and the home folder. False for anything on a mount of its own
+    /// (a network share, a mounted archive, a second or removable disk that
+    /// [`OwnDisks`] named): that is asked off the calling thread.
+    pub fn reads_in_place(&self) -> bool {
+        self.storage == Storage::Local && self.mount_id.is_none()
+    }
+}
+
+/// The disks of this computer that are neither the system's nor the home
+/// folder's: a second internal disk, a USB drive. They can be asleep, so a
+/// look at one must not be made by the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnDisks {
+    system: Option<u64>,
+    home: Option<u64>,
+}
+
+impl Mounts {
+    /// Which local mounts count as the system's and the home folder's, by the
+    /// spelling of `/` and of `home` alone: nothing is asked of any drive.
+    pub fn own_disks(&self, home: Option<&Path>) -> OwnDisks {
+        let id_of = |path: &Path| self.on(path).map(|mount| mount.id);
+        OwnDisks {
+            system: id_of(Path::new("/")),
+            home: home.and_then(id_of),
+        }
+    }
+}
+
+impl OwnDisks {
+    fn is_own(&self, mount: &Mount) -> bool {
+        mount.storage == Storage::Local
+            && Some(mount.id) != self.system
+            && Some(mount.id) != self.home
+            // Without a known system mount nothing can be called a second disk.
+            && self.system.is_some()
+    }
+}
+
 /// Notices any mount or unmount since it was started. Mount ids are reused,
 /// so nothing else tells that a mount is still the one that was looked at.
 /// Asks the kernel about its mount table only, never any storage.
@@ -254,7 +295,7 @@ impl Mounts {
         if !path.is_absolute() {
             return (UNKNOWN_PLACE, path.to_path_buf());
         }
-        let (place, resolved, _) = self.walk(PathBuf::from("/"), names(path), 0);
+        let (place, resolved, _) = self.walk(PathBuf::from("/"), names(path), 0, None);
         (place, resolved)
     }
 
@@ -286,7 +327,7 @@ impl Mounts {
         // on from; for any other the walk had already stopped above, at the
         // same place, with the rest of the path spelt as it is.
         if above.storage == Storage::Local {
-            self.walk(resolved, vec![name.to_os_string()], links)
+            self.walk(resolved, vec![name.to_os_string()], links, None)
         } else {
             (above, resolved.join(name), links)
         }
@@ -296,22 +337,29 @@ impl Mounts {
     /// several threads share. The memo is locked only to read or to store one
     /// folder, never while a drive is being looked at, so a drive that is slow
     /// to answer holds up the thread that asked about it and nobody else.
+    ///
+    /// With `own`, the walk stops at a mount of [`OwnDisks`] without looking at
+    /// any name on it: the place then says `Local` with that mount's id, so
+    /// [`Place::reads_in_place`] is false and the answer is asked off the
+    /// calling thread.
     pub fn place_remembering_shared(
         &self,
         path: &Path,
         folders: &std::sync::Mutex<FolderMemo>,
+        own: Option<&OwnDisks>,
     ) -> Place {
-        self.follow_remembering_shared(path, folders).0
+        self.follow_remembering_shared(path, folders, own).0
     }
 
     fn follow_remembering_shared(
         &self,
         path: &Path,
         folders: &std::sync::Mutex<FolderMemo>,
+        own: Option<&OwnDisks>,
     ) -> Followed {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            let (place, resolved) = self.follow(path);
-            return (place, resolved, 0);
+            let (place, resolved, links) = self.walk(PathBuf::from("/"), names(path), 0, own);
+            return (place, resolved, links);
         };
         if !path.is_absolute() {
             return (UNKNOWN_PLACE, path.to_path_buf(), 0);
@@ -325,7 +373,7 @@ impl Mounts {
         let (above, resolved, links) = match known {
             Some(known) => known,
             None => {
-                let found = self.follow_remembering_shared(parent, folders);
+                let found = self.follow_remembering_shared(parent, folders, own);
                 folders
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -334,8 +382,9 @@ impl Mounts {
                 found
             }
         };
-        if above.storage == Storage::Local {
-            self.walk(resolved, vec![name.to_os_string()], links)
+        // A folder that stopped at a mount of its own is not walked on from.
+        if above.storage == Storage::Local && above.mount_id.is_none() {
+            self.walk(resolved, vec![name.to_os_string()], links, own)
         } else {
             (above, resolved.join(name), links)
         }
@@ -343,7 +392,13 @@ impl Mounts {
 
     /// The walk from `at` through `left` (names in reverse order), with
     /// `links` links followed already.
-    fn walk(&self, mut at: PathBuf, mut left: Vec<OsString>, mut links: usize) -> Followed {
+    fn walk(
+        &self,
+        mut at: PathBuf,
+        mut left: Vec<OsString>,
+        mut links: usize,
+        own: Option<&OwnDisks>,
+    ) -> Followed {
         let mut place = UNKNOWN_PLACE;
         // How many of the names left are from a link's target.
         let mut from_link = 0;
@@ -360,6 +415,12 @@ impl Mounts {
                     place.mount_id = Some(mount.id);
                     return (place, whole(&at, &left), links);
                 }
+                // A disk of its own: nothing on it is looked at from here.
+                Some(mount) if own.is_some_and(|own| own.is_own(mount)) => {
+                    place.storage = Storage::Local;
+                    place.mount_id = Some(mount.id);
+                    return (place, whole(&at, &left), links);
+                }
                 Some(_) => {}
             }
             let Some(name) = left.pop() else { break };
@@ -371,10 +432,9 @@ impl Mounts {
             }
             let next = at.join(&name);
             // A mount on this very folder decides before it is looked at.
-            if self
-                .on(&next)
-                .is_some_and(|mount| mount.storage != Storage::Local)
-            {
+            if self.on(&next).is_some_and(|mount| {
+                mount.storage != Storage::Local || own.is_some_and(|own| own.is_own(mount))
+            }) {
                 at = next;
                 continue;
             }
