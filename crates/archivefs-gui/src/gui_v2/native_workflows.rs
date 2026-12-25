@@ -8107,6 +8107,20 @@ mod lifecycle_setup_journey_tests {
     }
 
     #[test]
+    fn a_freshly_installed_profile_is_first_time_until_something_is_inside() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(dir.path().join(".config")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".local/share")).unwrap();
+        assert!(!super::profile_has_settings(dir.path()));
+        std::fs::create_dir_all(dir.path().join(".config/ppsspp")).unwrap();
+        assert!(super::profile_has_settings(dir.path()));
+        let other = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(other.path().join(".local/share/cemu")).unwrap();
+        assert!(super::profile_has_settings(other.path()));
+        assert!(!super::profile_has_settings(&other.path().join("missing")));
+    }
+
+    #[test]
     fn a_program_in_the_installs_folder_is_never_chosen_without_the_list() {
         let root = std::path::Path::new("/home/user/.local/share/emuwiz");
         let beside = root.join("emulators/cemu/installs/abc123/Cemu.AppImage");
@@ -8587,6 +8601,14 @@ enum OpenOnce {
 static OPEN_ONCE: std::sync::Mutex<BTreeMap<String, OpenOnce>> =
     std::sync::Mutex::new(BTreeMap::new());
 
+/// Whether a copy's own profile folder holds anything the emulator wrote:
+/// something inside `.config` or `.local/share` (installing makes both, empty).
+fn profile_has_settings(profile: &std::path::Path) -> bool {
+    [".config", ".local/share"].iter().any(|sub| {
+        std::fs::read_dir(profile.join(sub)).is_ok_and(|mut entries| entries.next().is_some())
+    })
+}
+
 /// "Open this version once to set it up" for a copy with its own settings: the
 /// start goes through the one common start (never a plain command), on a worker.
 fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::BesideCopy) {
@@ -8595,22 +8617,20 @@ fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::
     // it was opened once or already holds its own settings. Looked at once per
     // copy (then again after it was opened), never on every redraw.
     let own_settings_key = egui::Id::new(("beside-own-settings", key.as_str()));
-    let was_opened = OPEN_ONCE.lock().is_ok_and(|map| map.contains_key(&key));
     let has_own_settings = ui.data_mut(|data| {
         *data.get_temp_mut_or_insert_with(own_settings_key, || {
             archivefs_core::app_dirs::data_dir().is_ok_and(|root| {
-                std::fs::read_dir(
-                    archivefs_core::managed_emulator_install::beside::profile_dir(
+                profile_has_settings(
+                    &archivefs_core::managed_emulator_install::beside::profile_dir(
                         &root,
                         &copy.emulator_id,
                         &copy.install_id,
                     ),
                 )
-                .is_ok_and(|mut entries| entries.next().is_some())
             })
         })
     });
-    let first_time = !was_opened && !has_own_settings;
+    let first_time = !has_own_settings;
     if first_time {
         ui.label("This version starts with its own empty settings. Open it once, then Play works.");
     }
@@ -8659,6 +8679,8 @@ fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::
             }
         }
         if closed_now {
+            // Look at the folders again after it was closed.
+            ui.data_mut(|data| data.remove_temp::<bool>(own_settings_key));
             map.insert(key.clone(), OpenOnce::Closed);
             note_installations_changed(ui.ctx());
         }
