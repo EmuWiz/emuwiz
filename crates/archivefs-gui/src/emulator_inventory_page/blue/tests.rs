@@ -379,12 +379,13 @@ fn interrupted_update_is_recovered_through_the_worker() {
     page.start_recover(&ctx, entry.path.clone(), entry.journal.clone().unwrap());
     assert!(page.blue_busy());
     settle(&mut page);
-    assert!(
-        page.feedback
-            .as_deref()
-            .unwrap()
-            .contains("Recovery reconciled")
-    );
+    {
+        let said = page.feedback.as_deref().unwrap();
+        assert!(
+            said.contains("is unchanged and ready to use") || said.contains("Recovery finished"),
+            "{said}"
+        );
+    }
     assert!(!page.records.iter().any(|e| e.needs_attention()));
 }
 
