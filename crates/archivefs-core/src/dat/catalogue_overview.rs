@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 use super::catalogue_recognition::CatalogueRecognition;
 use super::model::DatEcosystem;
-use super::sources::recognition::{CatalogueUse, RecognitionState, recognition_rows};
+use super::sources::recognition::{
+    CatalogueUse, RecognitionState, recognition_rows, recognition_state,
+};
 use super::sources::{DatHealthState, DatSourceEntry, DatSourceKind, DatSourceRegistry};
 use super::tosec_release_pack::PersistedTosecPack;
 
@@ -74,6 +76,9 @@ pub struct CatalogueProblem {
     /// Where its file is expected.
     pub path: PathBuf,
     pub what: ProblemKind,
+    /// For a catalogue set to the wrong system: the one system its header
+    /// names for certain, which the person can press to use.
+    pub names_system: Option<String>,
 }
 
 /// A catalogue without a system whose header names systems, but not in a way
@@ -304,6 +309,13 @@ pub fn catalogue_overview(
                 name: entry.display_name.clone(),
                 path: entry.path.clone(),
                 what,
+                names_system: match (what, recognition_state(entry)) {
+                    (
+                        ProblemKind::WrongSystem,
+                        RecognitionState::Recognised(CatalogueRecognition::Games { platform }),
+                    ) => Some(platform.to_string()),
+                    _ => None,
+                },
             });
         }
         let has_system = system.is_some();

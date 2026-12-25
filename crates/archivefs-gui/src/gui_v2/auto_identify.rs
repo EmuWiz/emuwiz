@@ -717,6 +717,14 @@ impl State {
                 self.counts_error = None;
                 self.counts_receiver = None;
             }
+            // A save held the library while it was read: not an unreadable library.
+            // What was counted before stays shown, as "counting again".
+            Ok(Err(error))
+                if error.contains(archivefs_core::dat::collection_counts::STILL_BEING_UPDATED) =>
+            {
+                self.counts_stale = true;
+                self.counts_receiver = None;
+            }
             Ok(Err(error)) => {
                 self.nothing_scanned = is_never_scanned(&error);
                 if !self.nothing_scanned {

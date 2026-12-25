@@ -179,8 +179,18 @@ fn probe_live_lock(journal_dir: &Path, transaction_id: &str) -> LiveLock {
         Ok(file) => file,
         Err(error) => return LiveLock::Unknown(error.to_string()),
     };
+    probe_open_lock(&file)
+}
+
+/// The look itself, on the open of the lock file made for it.
+fn probe_open_lock(file: &std::fs::File) -> LiveLock {
     match file.try_lock() {
-        Ok(()) => LiveLock::Free,
+        Ok(()) => {
+            // Released explicitly before the close, for the reason given in
+            // `LiveTransactionGuard`'s drop.
+            let _ = file.unlock();
+            LiveLock::Free
+        }
         Err(std::fs::TryLockError::WouldBlock) => LiveLock::Held,
         Err(std::fs::TryLockError::Error(error)) => LiveLock::Unknown(error.to_string()),
     }
@@ -303,13 +313,18 @@ impl Drop for LiveTransactionGuard {
         let mut state = live_state();
         release(&mut state.live, &self.key);
         if !state.live.contains_key(&self.key) {
-            // Closing the last open of it releases the lock; the file stays,
+            // The lock is released explicitly, not left to the close: a
+            // program another thread is starting at this instant holds a
+            // copy of the open file until its exec, and closing ours alone
+            // would leave the lock taken until then (the next review or run
+            // would be told this one is still running). The file stays,
             // unless this run made it and never wrote its journal (refused
             // by its checks): then it is removed while still held.
             if let Some(held) = state.locks.remove(&self.key) {
                 if held.made_for.is_some_and(|journal| !journal.exists()) {
                     let _ = std::fs::remove_file(&held.lock_path);
                 }
+                let _ = held.file.unlock();
                 drop(held.file);
             }
         }
@@ -354,7 +369,7 @@ impl Drop for UndoSerialGuard {
 /// transaction (or settles it) while this one reads and writes its journal.
 pub(super) struct ReconcileGuard {
     key: LiveKey,
-    _lock: Option<std::fs::File>,
+    lock: Option<std::fs::File>,
 }
 
 /// Atomically refuses a live transaction or claims it for reconciliation;
@@ -382,13 +397,18 @@ pub(super) fn begin_reconcile(journal_dir: &Path, transaction_id: &str) -> Optio
         Err(_) => return None,
     };
     *state.reconciling.entry(key.clone()).or_insert(0) += 1;
-    Some(ReconcileGuard { key, _lock: lock })
+    Some(ReconcileGuard { key, lock })
 }
 
 impl Drop for ReconcileGuard {
     fn drop(&mut self) {
         release(&mut live_state().reconciling, &self.key);
         LIVE_CHANGED.notify_all();
+        // Released explicitly before the file closes, for the reason given
+        // in `LiveTransactionGuard`'s drop.
+        if let Some(lock) = &self.lock {
+            let _ = lock.unlock();
+        }
     }
 }
 
@@ -1736,5 +1756,81 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(std::fs::read(&target).unwrap(), target_before);
+    }
+
+    /// A program that another thread starts holds, from its fork until its
+    /// exec, a second descriptor of every file open here. `try_clone` makes
+    /// exactly such a copy without starting anything. A run that has ended
+    /// has given its lock back, whatever copy of it is still open: recovery
+    /// review is not told the run is still going.
+    #[cfg(unix)]
+    #[test]
+    fn a_released_transaction_is_free_at_once_even_while_a_copy_of_its_lock_is_open() {
+        let journals = tempfile::tempdir().unwrap();
+        let tx = transaction(TransactionState::Planned);
+        let id = tx.transaction_id.as_str();
+        let live = mark_transaction_live(journals.path(), id).unwrap();
+        // The run wrote its journal, so its lock file stays when it ends.
+        write_journal(journals.path(), &tx).unwrap();
+        let copy = live_state()
+            .locks
+            .get(&live_key(journals.path(), id))
+            .expect("the run holds its lock")
+            .file
+            .try_clone()
+            .unwrap();
+        drop(live);
+        assert!(live_lock_path(journals.path(), id).unwrap().exists());
+        let review = begin_reconcile(journals.path(), id);
+        assert!(
+            review.is_some(),
+            "the run has ended: recovery review must not be told it is still running"
+        );
+        drop(review);
+        assert_eq!(probe_live_lock(journals.path(), id), LiveLock::Free);
+        drop(copy);
+    }
+
+    /// The same for recovery review's own hold on the lock: the change can
+    /// start the moment the review has ended, with a copy of its lock open.
+    #[cfg(unix)]
+    #[test]
+    fn a_change_starts_at_once_after_recovery_review_even_while_a_copy_of_its_lock_is_open() {
+        let journals = tempfile::tempdir().unwrap();
+        let id = "reviewed-then-started";
+        let review = begin_reconcile(journals.path(), id).expect("nothing runs it");
+        let copy = review
+            .lock
+            .as_ref()
+            .expect("the review holds the lock")
+            .try_clone()
+            .unwrap();
+        drop(review);
+        let live = mark_transaction_live(journals.path(), id)
+            .expect("the review has ended: the change must not be told it runs elsewhere");
+        assert!(is_transaction_live(journals.path(), id));
+        drop(live);
+        drop(copy);
+    }
+
+    /// And for a look at a free lock, which takes it for an instant: the lock
+    /// is free again when the look returns, with a copy of the look's own
+    /// descriptor open.
+    #[cfg(unix)]
+    #[test]
+    fn looking_at_a_free_lock_leaves_it_free_even_while_a_copy_of_the_look_is_open() {
+        let journals = tempfile::tempdir().unwrap();
+        let id = "only-looked-at";
+        let path = live_lock_path(journals.path(), id).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        let look = open_live_lock(&path, false).unwrap();
+        let copy = look.try_clone().unwrap();
+        assert_eq!(probe_open_lock(&look), LiveLock::Free);
+        drop(look);
+        assert!(
+            begin_reconcile(journals.path(), id).is_some(),
+            "nobody runs it: a look must not leave it taken"
+        );
+        drop(copy);
     }
 }

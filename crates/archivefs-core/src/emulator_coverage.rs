@@ -171,6 +171,26 @@ pub fn is_automatic(emulator: &str) -> bool {
         .is_some_and(|spec| spec.distribution == EmulatorDistribution::GithubAppImage)
 }
 
+/// The emulators the one-click plan may fetch. Narrower than
+/// [`is_automatic`] on purpose: EmuWiz's own managed copy is found, and
+/// started by Play, only for these (read 2026-12-25):
+/// * PCSX2, PPSSPP, RPCS3 and xemu: `launch::play_installation::managed_appimages`
+///   feeds the managed AppImage into Play's discovery (`emulator_setup/play_copy.rs`),
+///   and Play starts an AppImage of each.
+/// * Flycast, RMG, mGBA and Amiberry have a download recipe, but no launch
+///   code looks at the managed copy (their discovery reads PATH, the home
+///   Applications folder and the program the person chose), so a one-click
+///   download would sit unused. They are offered as "get it yourself" instead.
+const BULK_FETCHABLE: &[&str] = &["pcsx2", "ppsspp", "rpcs3", "xemu"];
+
+/// True when the one-click plan may fetch `emulator` (a preference-table
+/// name such as "PCSX2"; case does not matter).
+#[must_use]
+pub fn is_bulk_fetchable(emulator: &str) -> bool {
+    let id = emulator.to_ascii_lowercase();
+    BULK_FETCHABLE.contains(&id.as_str()) && is_automatic(&id)
+}
+
 /// Coverage for every library system, most games first. Systems with no
 /// preference row are reported `Unsupported` rather than hidden.
 #[must_use]
@@ -236,7 +256,7 @@ fn state_for(row: &SystemPreference, installed: &InstalledSet) -> CoverageState 
     match first_standalone {
         Some(emulator) => CoverageState::Available {
             emulator: emulator.to_string(),
-            automatic: is_automatic(emulator),
+            automatic: is_bulk_fetchable(emulator),
         },
         None if row.cores.is_empty() => CoverageState::Unsupported,
         None => CoverageState::Available {
@@ -280,7 +300,9 @@ pub fn bulk_resolve(
     items
         .iter()
         .map(|item| {
-            let plan = emulator_download_spec(&item.emulator)
+            // The preference table spells names with capitals ("PCSX2"); the
+            // catalogue ids are lower case.
+            let plan = emulator_download_spec(&item.emulator.to_ascii_lowercase())
                 .ok_or_else(|| "no verified download recipe".to_string())
                 .and_then(|spec| {
                     resolve_download_plan(
@@ -445,7 +467,7 @@ pub fn bulk_setup_plan(
         let Some(wanted) = row
             .standalone
             .iter()
-            .find(|id| is_automatic(id) && !installed.has_standalone(id))
+            .find(|id| is_bulk_fetchable(id) && !installed.has_standalone(id))
         else {
             continue;
         };
@@ -494,7 +516,7 @@ pub fn manual_suggestions(
         } = &entry.state
             && !emulator.is_empty()
             && emulator != "RetroArch"
-            && !is_automatic(emulator)
+            && !is_bulk_fetchable(emulator)
             && !installed.has_standalone(emulator)
         {
             *out.entry(emulator.clone()).or_default() += entry.items;
@@ -671,8 +693,11 @@ mod tests {
         let names: Vec<_> = plan.iter().map(|p| p.emulator.as_str()).collect();
         assert!(!names.contains(&"RPCS3"));
         assert!(!names.contains(&"mGBA"));
-        // Amiberry is only in the plan once the download catalogue lists it.
-        assert_eq!(names.contains(&"Amiberry"), is_automatic("Amiberry"));
+        // Amiberry has a recipe but nothing starts EmuWiz's own copy, so the
+        // one-click plan leaves it out and the page lists it as "get it yourself".
+        assert!(!names.contains(&"Amiberry"));
+        let manual = manual_suggestions(&c, &have);
+        assert!(manual.iter().any(|(e, _)| e == "Amiberry"));
     }
 
     #[test]
@@ -734,6 +759,69 @@ mod tests {
             automatic: true,
         });
         assert!(text.contains("can be set up for you"));
+    }
+
+    struct Offline;
+    impl crate::emulator_download::EmulatorDownloadTransport for Offline {
+        fn get(
+            &self,
+            _url: &str,
+            _maximum_bytes: u64,
+            _destination: &mut dyn std::io::Write,
+            _context: crate::emulator_download::EmulatorTransferContext<'_>,
+        ) -> Result<
+            crate::emulator_download::EmulatorHttpResponse,
+            crate::emulator_download::DownloadError,
+        > {
+            Err(crate::emulator_download::DownloadError::Io(
+                "offline".into(),
+            ))
+        }
+    }
+
+    #[test]
+    fn a_name_spelled_as_the_table_spells_it_is_looked_up_in_the_catalogue() {
+        // Regression: the lookup used the table's capitals and answered
+        // "no verified download recipe" for every emulator but one.
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["PCSX2", "PPSSPP", "RPCS3", "xemu"] {
+            let item = BulkSetupItem {
+                emulator: name.to_string(),
+                systems: Vec::new(),
+                fills_a_gap: true,
+            };
+            let answer = bulk_resolve(dir.path(), &[item], &Offline);
+            let error = answer[0].1.clone().unwrap_err();
+            assert!(
+                !error.contains("no verified download recipe"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_plan_offers_only_emulators_whose_own_copy_play_starts() {
+        let lib = library(&[
+            ("PS2", 10),
+            ("PSP", 10),
+            ("PS3", 10),
+            ("N64", 10),
+            ("Game Boy", 10),
+            ("Dreamcast", 10),
+            ("Amiga", 10),
+            ("Xbox", 10),
+        ]);
+        let have = installed(&[], false, &[]);
+        let c = coverage(&lib, &have);
+        let plan = bulk_setup_plan(&c, &have);
+        let mut names: Vec<_> = plan.iter().map(|p| p.emulator.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["PCSX2", "PPSSPP", "RPCS3", "xemu"]);
+        // The four left out are named for the person to get themselves.
+        let manual = manual_suggestions(&c, &have);
+        for name in ["RMG", "mGBA", "Flycast", "Amiberry"] {
+            assert!(manual.iter().any(|(e, _)| e == name), "{name}");
+        }
     }
 
     struct NoNetwork;

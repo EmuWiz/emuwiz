@@ -557,44 +557,57 @@ struct Facts<'a> {
 }
 
 fn current_platforms(database_path: &Path) -> Result<HashMap<i64, String>, String> {
-    let conn =
-        crate::database::open_read_only_connection(database_path).map_err(|e| e.to_string())?;
+    let conn = crate::database::open_read_only_connection(database_path).map_err(open_error)?;
     let mut statement = conn
         .prepare("SELECT archive_id, platform FROM platform_assignments WHERE is_current = 1")
-        .map_err(|e| e.to_string())?;
+        .map_err(read_error)?;
     let rows = statement
         .query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })
-        .map_err(|e| e.to_string())?
-        .filter_map(Result::ok)
-        .collect();
+        .map_err(read_error)?
+        .collect::<Result<HashMap<_, _>, _>>()
+        .map_err(read_error)?;
     Ok(rows)
+}
+
+/// What a count says when the library could not be read completely (a save is
+/// in progress): never a short or empty number, always this.
+pub const STILL_BEING_UPDATED: &str = "the library is still being updated";
+
+fn open_error(error: impl std::fmt::Display) -> String {
+    let text = error.to_string();
+    let lower = text.to_lowercase();
+    if lower.contains("database is locked") || lower.contains("busy") {
+        STILL_BEING_UPDATED.to_string()
+    } else {
+        text
+    }
+}
+
+fn read_error(error: rusqlite::Error) -> String {
+    open_error(error)
 }
 
 fn families_used(
     database_path: &Path,
 ) -> Result<BTreeMap<String, BTreeSet<super::model::DatEcosystem>>, String> {
-    let conn = rusqlite::Connection::open_with_flags(
-        database_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(|e| e.to_string())?;
+    let conn = crate::database::open_read_only_connection(database_path).map_err(open_error)?;
     let mut statement = conn
         .prepare(
             "SELECT DISTINCT p.platform, d.dat_ecosystem FROM library_dat_identities d \
              JOIN platform_assignments p ON p.archive_id = d.archive_id AND p.is_current = 1 \
              WHERE d.dat_ecosystem IS NOT NULL",
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(read_error)?;
     let mut used: BTreeMap<String, BTreeSet<_>> = BTreeMap::new();
-    for (system, family) in statement
+    for row in statement
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
-        .map_err(|e| e.to_string())?
-        .filter_map(Result::ok)
+        .map_err(read_error)?
     {
+        let (system, family) = row.map_err(read_error)?;
         if let Ok(family) = serde_json::from_value(serde_json::Value::String(family)) {
             used.entry(system).or_default().insert(family);
         }
@@ -607,16 +620,17 @@ fn families_used(
 /// that the saved result of the file does not say.
 fn audited_sets(database_path: &Path) -> Result<HashMap<i64, bool>, String> {
     use super::model::DatEcosystem as E;
-    let conn =
-        crate::database::open_read_only_connection(database_path).map_err(|e| e.to_string())?;
+    let conn = crate::database::open_read_only_connection(database_path).map_err(open_error)?;
     let mut statement = match conn.prepare(
         "SELECT archive_id, ecosystem, stale = 0 AND set_state_json = '\"complete\"' \
                 AND dependency_state_json IN ('\"satisfied\"', '\"not_applicable\"') \
          FROM dat_set_audit_results WHERE archive_id IS NOT NULL",
     ) {
         Ok(statement) => statement,
-        // A library from before set audits has none.
-        Err(_) => return Ok(HashMap::new()),
+        // A library from before set audits has none; any other failure (a save
+        // holding the library) is not "none".
+        Err(error) if error.to_string().contains("no such table") => return Ok(HashMap::new()),
+        Err(error) => return Err(read_error(error)),
     };
     let rows = statement
         .query_map([], |row| {
@@ -626,9 +640,10 @@ fn audited_sets(database_path: &Path) -> Result<HashMap<i64, bool>, String> {
                 row.get::<_, bool>(2)?,
             ))
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(read_error)?;
     let mut sets = HashMap::new();
-    for (id, list, complete) in rows.filter_map(Result::ok) {
+    for row in rows {
+        let (id, list, complete) = row.map_err(read_error)?;
         // An audit from before the kind of list was noted was an arcade one.
         let list = list.and_then(|list| serde_json::from_str::<E>(&list).ok());
         if list.is_none_or(|list| matches!(list, E::MAMEArcade | E::MAMESoftwareList | E::FBNeo)) {
@@ -775,5 +790,34 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         buckets.needs_checking_again += 1;
     } else {
         buckets.unplaced += 1;
+    }
+}
+
+#[cfg(test)]
+mod locked_library_tests {
+    use super::*;
+
+    /// A count read while a save holds the library is an error that says the
+    /// library is still being updated: never a short or empty table.
+    #[test]
+    fn a_count_read_against_a_locked_library_is_an_error_not_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite3");
+        drop(Database::open_or_create(&path).unwrap());
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        for result in [
+            current_platforms(&path).map(|rows| rows.len()),
+            families_used(&path).map(|rows| rows.len()),
+            audited_sets(&path).map(|rows| rows.len()),
+        ] {
+            let error = result.expect_err("a locked library is not an empty count");
+            assert!(
+                error.contains(STILL_BEING_UPDATED),
+                "the error must say the library is still being updated: {error}"
+            );
+        }
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(current_platforms(&path).unwrap().is_empty());
     }
 }

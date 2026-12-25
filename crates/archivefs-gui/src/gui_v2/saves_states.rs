@@ -791,10 +791,14 @@ fn locations(count: usize) -> String {
 
 fn storage_note(ui: &mut egui::Ui, warnings: &[String], kept: usize) {
     let listed = if kept == 1 {
-        "The 1 save EmuWiz last found there stays listed, marked, and cannot be changed until the drive answers.".to_string()
+        format!(
+            "The {} EmuWiz last found there stays listed, marked, and cannot be changed until the drive answers.",
+            super::forget_drive::kept_items(kept)
+        )
     } else if kept > 0 {
         format!(
-            "The {kept} saves EmuWiz last found there stay listed, marked, and cannot be changed until the drive answers."
+            "The {} EmuWiz last found there stay listed, marked, and cannot be changed until the drive answers.",
+            super::forget_drive::kept_items(kept)
         )
     } else {
         "So any saves there are not listed.".to_string()
@@ -1469,7 +1473,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 app.saves_states.vault_open = false;
             }
         });
-        ui.label("PS2 memory-card operations use the existing restore records and verified-backup workflow. Other save types remain inspection-only; selecting a game does not manufacture save identity.");
+        ui.label("PS2 memory-card operations use the existing restore records and verified-backup workflow. This vault is for PS2 memory cards only. Other saves are restored, where EmuWiz can restore them, with Preview restore… on a snapshot in the game's Saves & States. Selecting a game does not manufacture save identity.");
         ui.checkbox(
             &mut app.saves_states.vault_advanced,
             "Show advanced restore history and Undo",
@@ -1522,7 +1526,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.strong("Selected game");
             ui.label(format!("{} · {}", game.title, game.system_name()));
-            ui.label("Only save evidence with an explicit identity match is shown here. Filename-only matches stay in the review view.");
+            ui.label("Shown here: saves with an explicit identity match for this game, and saves listed for it by save serial, by file name or as the same game contents. Those carry their own label and are not a confirmed identity.");
             ui.label("Snapshots are local copies kept by EmuWiz. Making one only reads your save. To put one back, use Preview restore… on that snapshot below the save: your current save is backed up first, and Undo returns it.");
             if ui.button("Back to Game Details").clicked() {
                 app.go(Route::Game(game.archive.id));
@@ -3278,7 +3282,7 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                 {
                     ui.colored_label(
                         theme::warning(ui),
-                        "Not matched to a game yet. EmuWiz never guesses from a file name.",
+                        "Not matched to a game yet. A file name alone is never proof: at most it lists a save on a game's page as \"Matched by filename\", not verified.",
                     );
                     if let Some(hint) = row.hint {
                         super::save_content_hints::show(ui, hint);

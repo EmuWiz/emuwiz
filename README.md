@@ -143,12 +143,18 @@ Add games → Identify → Verify → Organise → Configure → Play
 - Scanning, inspection, identity, and previews are read-only.
 - Source archives are not rewritten by library organisation or mounting.
 - Existing files are not silently overwritten.
-- Network retrieval is limited to explicit supported source workflows.
+- Network retrieval is limited to supported source workflows. Most start only
+  when you ask. Unless you switch them off, EmuWiz also does a few by itself,
+  such as looking for emulator updates once a day and adding a catalogue that
+  fits your games.
 - Applied changes are verified and journaled where the workflow supports it.
 - Rollback is available for supported transactions, subject to the original
   files and destination remaining verifiable.
 - EmuWiz does not silently change emulator configuration or execute retrieved
-  content.
+  content. The one exception: after a RetroArch game started with cheats or a
+  picture style has closed, the settings you changed in RetroArch during play
+  are written to your own `retroarch.cfg`, with a backup first
+  ([details](docs/LAUNCH_SUPPORT.md#retroarch-settings-changed-during-play)).
 
 Read the [security model](docs/security.md) and [security policy](SECURITY.md)
 for detailed guarantees and boundaries.
@@ -250,7 +256,10 @@ Important examples:
   ambiguous formats and selected unverified sources.
 - EmuWiz does not bundle or distribute games, ROMs, BIOS, firmware, or
   copyrighted patches.
-- EmuWiz does not silently edit emulator configuration files.
+- EmuWiz does not silently edit emulator configuration files, except that
+  RetroArch settings you change while playing a game started with cheats or a
+  picture style are saved to your own `retroarch.cfg` afterwards, with a backup
+  first.
 - ES-DE export and RomM integration are scoped workflows, not universal
   frontend integration.
 - A rollback can refuse to act when a destination, backup, or journal no

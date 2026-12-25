@@ -703,6 +703,77 @@ fn scoped_persistence_refuses_an_outcome_from_different_catalogue_bytes() {
     assert_eq!(database.expected_dat_entry_count("synthetic").unwrap(), 0);
 }
 
+/// While it holds the library's write lock the save asks only which games
+/// the library has, where they are and which system each belongs to. It
+/// reads no saved identity report for that: with one in place that the
+/// whole-library reader cannot take, a library that changed since the
+/// preview is still refused, in the same words.
+#[test]
+fn a_changed_library_is_refused_by_the_save_without_reading_saved_reports() {
+    let f = Fixture::new();
+    f.add(
+        1,
+        "a.tap",
+        Some(b"matching synthetic tape"),
+        Some("ZX Spectrum"),
+    );
+    let preview = f.preview();
+    let mut request = preview.request.clone();
+    request.scan_root = f.root.clone();
+    let targets = AuditTargets::Catalogue(CatalogueAuditTargets {
+        files: preview.scope.eligible.keys().cloned().collect(),
+        catalogue_rows: preview.eligible_games,
+        ..Default::default()
+    });
+    let outcome = run_dat_audit_with_targets(
+        &request,
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+        AuditCacheConfig::Disabled,
+        &targets,
+    )
+    .unwrap();
+    {
+        // The short list answers the membership question as the whole one does.
+        let database = Database::open_or_create(&f.db).unwrap();
+        assert_eq!(
+            membership(&database.load_archives_without_reports().unwrap()),
+            membership(&database.load_archives().unwrap())
+        );
+    }
+
+    // Text where a report's bytes belong: the whole-library reader fails on it.
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "UPDATE archives SET identity_report_json = 'not a saved report' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    f.add(2, "b.tap", Some(b"extra"), Some("ZX Spectrum"));
+    let mut database = Database::open_or_create(&f.db).unwrap();
+    assert!(database.load_archives().is_err());
+
+    let refusal = database
+        .persist_scoped_library_dat_verification(&outcome, &preview.scope)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.contains(
+            "Library membership changed. Preview again; no verification results were saved."
+        ),
+        "{refusal}"
+    );
+    assert!(
+        database
+            .library_dat_identities_for_item(1)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(database.expected_dat_entry_count("synthetic").unwrap(), 0);
+}
+
 /// A CUE disc is one library row; its track files are not rows. Confirming a
 /// verification must still hash the tracks so the whole disc can be judged,
 /// without counting or saving the tracks as games of their own.

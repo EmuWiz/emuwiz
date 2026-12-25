@@ -351,6 +351,7 @@ fn every_whats_new_button_opens_its_own_page() {
         .into_iter()
         .map(|e| e.card)
         .collect();
+    every.extend(super::whats_new::earlier_dev106_cards());
     every.extend(super::whats_new::earlier_cards());
     for card in every {
         let mut app = fixture(&context);
@@ -369,6 +370,7 @@ fn every_whats_new_button_opens_its_own_page() {
             Route::Section(section) => section.title(),
             Route::Tool(page) => page.title(),
             Route::FolderSystems => "Detect Systems",
+            Route::RenameGames => "Rename Games",
             other => panic!("{}: unexpected route {other:?}", card.title),
         };
         assert!(
@@ -377,7 +379,7 @@ fn every_whats_new_button_opens_its_own_page() {
             card.title
         );
         assert!(
-            !text.contains("New in this build"),
+            !text.contains(super::whats_new::HEADING),
             "{}: still on Home",
             card.title
         );

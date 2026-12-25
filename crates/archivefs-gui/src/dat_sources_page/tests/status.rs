@@ -1220,3 +1220,49 @@ fn a_system_without_a_catalogue_has_a_way_on() {
         assert!(rendered_text_contains(&drawn, words), "{words}");
     }
 }
+
+/// "N things need you" is the number of lines counted under it: a catalogue
+/// that only waits to be put to use is an offer and says so.
+#[test]
+fn the_number_in_the_headline_is_the_number_of_lines_under_it() {
+    let page = Fixture::new().page();
+    let mut status = page.workflow_status(counted());
+    status.headline = "2 things need you.".into();
+    status.needs = vec![
+        Need {
+            sentence: "3 catalogues can\u{2019}t be used: missing.".into(),
+            step: Step::ShowCatalogueProblems,
+            or: None,
+            needed: true,
+        },
+        Need {
+            sentence: "2 games need you to say which title is yours.".into(),
+            step: Step::ChooseMatches,
+            or: None,
+            needed: true,
+        },
+        Need {
+            sentence: "4 catalogues for games you have are not in use yet.".into(),
+            step: Step::UseForNamedSystems {
+                choices: vec![
+                    ("a".into(), "GameBoy".into()),
+                    ("b".into(), "GameBoy".into()),
+                ],
+                others: false,
+            },
+            or: Some(Step::ChooseSystems),
+            needed: false,
+        },
+    ];
+    let drawn = egui::Context::default().run(egui::RawInput::default(), |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            let state = &mut StatusUi::default();
+            show(ui, &status, state, StatusPart::Top, Default::default());
+        });
+    });
+    assert!(rendered_text_contains(&drawn, "2 things need you"));
+    assert!(
+        rendered_text_contains(&drawn, "You can also"),
+        "the offer is not one of the two things that need you"
+    );
+}

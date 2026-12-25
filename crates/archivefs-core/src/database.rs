@@ -94,6 +94,9 @@ mod newer_schema;
 #[cfg(test)]
 #[path = "database/newer_schema_tests.rs"]
 mod newer_schema_tests;
+#[cfg(test)]
+#[path = "database/page_cache_tests.rs"]
+mod page_cache_tests;
 mod skip_counts;
 #[cfg(test)]
 #[path = "database/skip_counts_tests.rs"]
@@ -1698,6 +1701,15 @@ impl Database {
                 requirements: Vec::new(),
             },
         }))
+    }
+
+    /// Sets this connection's page cache (see [`LIBRARY_PAGE_CACHE`]). The
+    /// setting is memory of this connection only, so a refusal changes
+    /// nothing in the library: the work goes on with the cache it had.
+    fn set_page_cache(&self, size: i64) {
+        if let Err(error) = set_page_cache(&self.connection, size) {
+            log::warn!("library page cache not set to {size}: {error}");
+        }
     }
 
     fn begin_catalogue_refresh(&mut self) -> Result<()> {
@@ -3621,6 +3633,91 @@ fn sqlite_diagnostic(error: &rusqlite::Error) -> DatabaseDiagnostic {
     }
 }
 
+/// The page cache of every library connection, as `PRAGMA cache_size` takes
+/// it: a negative number is KiB, so this is 64 MiB. SQLite's own default,
+/// which every library connection had before, is about 2 MB.
+///
+/// Why it matters: a write transaction that changes more pages than its cache
+/// holds has to write changed pages into the library file before the commit
+/// (it "spills"). Spilling starts when the changed pages reach about nine
+/// tenths of the cache, and from the first spill SQLite holds the exclusive
+/// lock until COMMIT. That is what locked readers out, and it turns each
+/// further row into scattered disk writes.
+///
+/// Measured on 2026-12-25 on a copy of a 1.2 GB library (rollback journal,
+/// synchronous FULL): one write transaction doing a scan's three writes for
+/// 60,000 files, while a reader tried ten times a second.
+///
+/// | page cache | the writes took | readers were refused |
+/// |---|---|---|
+/// | about 2 MB (the default) | 52.2 s | from 0.7 s to the end, 51.6 s |
+/// | 64 MiB (this constant) | 15.1 s | from 8.3 s, when the cache was full, for 7.0 s |
+/// | 512 MiB ([`SCAN_PAGE_CACHE`]) | 15.0 s | only during the commit, 0.5 s |
+///
+/// This is memory of one connection only, used as it is needed and given back
+/// when the connection closes. Nothing about it is stored in the library
+/// file, and the journal, the sync setting, rollback and crash safety are
+/// exactly as before.
+const LIBRARY_PAGE_CACHE: i64 = -65_536;
+
+/// The page cache of the one connection that runs "Search for Games", for as
+/// long as its transaction lasts: 512 MiB, in the same `PRAGMA cache_size`
+/// form as [`LIBRARY_PAGE_CACHE`].
+///
+/// The scan saves all its folders in one transaction, so it changes far more
+/// pages than any other task. With the everyday 64 MiB its changed pages
+/// reached nine tenths of the cache part-way through, SQLite spilled, and
+/// from then until COMMIT it held the exclusive lock: in the measurement
+/// under [`LIBRARY_PAGE_CACHE`], readers were refused for 7.0 s, against
+/// 0.5 s (the commit itself) with 512 MiB. With room for its changed pages
+/// the scan keeps only the lock that lets other tasks go on reading the
+/// library while it works. [`ScanPageCache`] sets this and puts
+/// [`LIBRARY_PAGE_CACHE`] back.
+const SCAN_PAGE_CACHE: i64 = -524_288;
+
+/// Sets `connection`'s page cache to `size` (see [`LIBRARY_PAGE_CACHE`]).
+fn set_page_cache(connection: &Connection, size: i64) -> rusqlite::Result<()> {
+    connection.pragma_update(None, "cache_size", size)
+}
+
+/// Gives a library connection that was just opened [`LIBRARY_PAGE_CACHE`].
+///
+/// SQLite reads the library's table list before it takes this setting, which
+/// needs a moment of shared access to the file. So it is asked without
+/// waiting and its answer is not a reason to refuse the connection: a library
+/// that is locked at this instant, or cannot be read at all, is reported by
+/// the caller's own first statement in the caller's own words and after the
+/// caller's own bounded wait, exactly as before this setting existed. Such a
+/// connection keeps SQLite's default cache; nothing else about it differs.
+fn give_page_cache_at_open(connection: &Connection) {
+    if connection.busy_timeout(Duration::ZERO).is_ok() {
+        let _ = set_page_cache(connection, LIBRARY_PAGE_CACHE);
+    }
+}
+
+/// Holds [`SCAN_PAGE_CACHE`] on a library connection for the length of a scan
+/// and puts [`LIBRARY_PAGE_CACHE`] back when dropped, so every way out of the
+/// scan restores it: saved, failed, refused before it began, or a panic.
+/// Raised before the scan's transaction begins and dropped after it has ended.
+struct ScanPageCache<'d>(&'d mut Database);
+
+impl<'d> ScanPageCache<'d> {
+    fn raise(database: &'d mut Database) -> Self {
+        database.set_page_cache(SCAN_PAGE_CACHE);
+        Self(database)
+    }
+
+    fn database(&mut self) -> &mut Database {
+        self.0
+    }
+}
+
+impl Drop for ScanPageCache<'_> {
+    fn drop(&mut self) {
+        self.0.set_page_cache(LIBRARY_PAGE_CACHE);
+    }
+}
+
 fn open_connection(path: &Path) -> Result<Connection> {
     open_connection_with(path, true)
 }
@@ -3636,6 +3733,7 @@ fn open_connection_with(path: &Path, create: bool) -> Result<Connection> {
     let connection = Connection::open_with_flags(path, flags).map_err(|error| {
         ArchiveFsError::Database(format!("failed to open {}: {error}", path.display()))
     })?;
+    give_page_cache_at_open(&connection);
     connection
         .busy_timeout(Duration::from_secs(5))
         .map_err(|error| {
@@ -3662,6 +3760,7 @@ pub(crate) fn open_read_only_connection(path: &Path) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|error| read_only_database_error(path, "open database", &error))?;
+    give_page_cache_at_open(&connection);
     // Read-only callers share the writer's bounded wait policy. Without a
     // busy handler SQLite can report SQLITE_BUSY immediately while a normal
     // catalogue refresh briefly owns the database lock, making Sources and
@@ -10382,8 +10481,11 @@ impl Database {
         };
         let tx: &Connection = own.as_deref().unwrap_or(&self.connection);
         if let Some(scope) = scope {
+            // Membership is each game's id, place and system. The saved
+            // identity reports are no part of it and are not read here,
+            // where the library's write lock is already held.
             scope
-                .validate(&self.load_archives()?, outcome)
+                .validate(&self.load_archives_without_reports()?, outcome)
                 .map_err(ArchiveFsError::Database)?;
         }
         let now = now_utc_string();
@@ -12442,6 +12544,11 @@ pub(crate) fn scan_and_persist_folders_controlled(
         folders.iter().map(|folder| folder.path.as_path()),
     )
     .map_err(ArchiveFsError::Database)?;
+    // The scan's larger page cache, from before its transaction begins. The
+    // guard puts the everyday one back on every way out of this function,
+    // which is always after the commit or rollback below.
+    let mut scan_cache = ScanPageCache::raise(database);
+    let database = scan_cache.database();
     database.begin_catalogue_refresh()?;
     // From here until the commit or rollback below: a closing EmuWiz does
     // not end the process once this transaction has written into the
@@ -12547,6 +12654,8 @@ fn scan_and_persist_folders_transaction(
     let mut arcade_ingestion = crate::ingestion::ArcadeIngestionDiagnostics::default();
     let mut whdload_catalogues = crate::ingestion::whdload_dat::ScanCatalogues::default();
 
+    // Files looked at in the folders read so far, for the progress line.
+    let mut files_looked_at = 0_u64;
     let mut stopped = false;
     for (index, folder) in folders.iter().enumerate() {
         if control.stopped() {
@@ -12557,12 +12666,6 @@ fn scan_and_persist_folders_transaction(
             ));
             break;
         }
-        control.report(
-            crate::job_progress::JobProgress::new("Scanning game folders", "folders")
-                .with_total(folders.len() as u64)
-                .at(index as u64)
-                .with_message(folder.path.display().to_string()),
-        );
         let covered = coverage
             .iter_mut()
             .find(|c| c.source_id == folder.id)
@@ -12585,6 +12688,25 @@ fn scan_and_persist_folders_transaction(
             // ingestion, or reconcile existing archives for this source.
             continue;
         }
+
+        // What the person watching is told while this folder is read: which
+        // folder it is and how many files the scan has looked at so far, a
+        // number that is measured. How many files there are is not known
+        // before the walk ends, so no total and no percentage is given.
+        let folder_name = folder
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| folder.path.display().to_string());
+        let reading = |files: u64| {
+            crate::job_progress::JobProgress::reading_folder(
+                index + 1,
+                folders.len(),
+                &folder_name,
+                files,
+            )
+        };
+        control.report(reading(files_looked_at));
 
         covered.root_identity = crate::catalogue_health::source_root_identity(&folder.path);
         if let Some(identity) = covered.root_identity
@@ -12675,8 +12797,13 @@ fn scan_and_persist_folders_transaction(
             .with_trusted_nested_areas(nested_scan::trusted_paths(&area_plans))
             .with_listed_discs(database.listed_disc_paths(folder)?)
             .with_stop(control.cancel)
-            .scan_archives_with_cache_excluding(&fingerprint_refs, &excluded_roots)
-        {
+            .scan_archives_watched(
+                &fingerprint_refs,
+                &excluded_roots,
+                &mut |in_this_folder: u64| {
+                    (control.progress)(reading(files_looked_at + in_this_folder))
+                },
+            ) {
             Ok(discovery) => discovery,
             Err(error) => {
                 counts.errors_count += 1;
@@ -12699,6 +12826,9 @@ fn scan_and_persist_folders_transaction(
                 continue;
             }
         };
+        // The walk of this folder has ended: its final count, told once.
+        files_looked_at += discovery.timings.candidates;
+        control.report(reading(files_looked_at));
         #[cfg(test)]
         nested_scan::test_hook::run();
         // Every nested mount is its own ownership boundary, settled against
@@ -13276,6 +13406,21 @@ fn scan_and_persist_folders_transaction(
         }
         database.record_scan_coverage(scan_run_id, covered)?;
         database.begin_folder_refresh()?;
+        // Saving this folder begins. When it is not wholly reused, every game
+        // found in it is looked at again and that can take minutes: the
+        // person watching is told how many of them are saved so far, at most
+        // twice a second.
+        let games_found = archives.len() as u64;
+        let mut tell_saved = |saved: u64| {
+            (control.progress)(crate::job_progress::JobProgress::saving_folder(
+                index + 1,
+                folders.len(),
+                &folder_name,
+                saved,
+                games_found,
+            ))
+        };
+        let mut saving = crate::ScanWatch::new(&mut tell_saved);
         let identities_recorded = match crate::catalogue_health::BoundRoot::open(&folder.path)
             .filter(|root| Some(root.identity) == covered.root_identity)
         {
@@ -13316,7 +13461,7 @@ fn scan_and_persist_folders_transaction(
                         &archives,
                         persist_complete,
                         withheld_missing_kinds,
-                        (&settled_areas, control.cancel),
+                        (&settled_areas, control.cancel, &mut saving),
                     )
                 }),
             Ok(()) => persist_one_folder(
@@ -13326,7 +13471,7 @@ fn scan_and_persist_folders_transaction(
                 &archives,
                 persist_complete,
                 withheld_missing_kinds,
-                (&settled_areas, control.cancel),
+                (&settled_areas, control.cancel, &mut saving),
             ),
         };
         let persisted = persisted.and_then(|result| {
@@ -13678,8 +13823,13 @@ fn persist_one_folder(
     archives: &[Archive],
     complete: bool,
     withheld_missing_kinds: &[&str],
-    // The settled scan areas, and Cancel for the disc reads after the rows.
-    (areas, cancel): (&nested_scan::SettledAreas, &std::sync::atomic::AtomicBool),
+    // The settled scan areas, Cancel for the disc reads after the rows, and
+    // whoever is told how many games are saved so far.
+    (areas, cancel, saving): (
+        &nested_scan::SettledAreas,
+        &std::sync::atomic::AtomicBool,
+        &mut crate::ScanWatch<'_>,
+    ),
 ) -> Result<ScanRunCounts> {
     let mut counts = ScanRunCounts::default();
     let mut seen_archive_ids = Vec::with_capacity(archives.len());
@@ -13687,6 +13837,7 @@ fn persist_one_folder(
 
     let identity = crate::catalogue_health::source_root_identity(&folder.path);
     for archive in archives {
+        saving.count(seen_archive_ids.len() as u64);
         // Inside a nested mount, ownership is proven from that mount's own
         // pinned root (still no crossing of any further mount); elsewhere
         // from the source root. A game in an unsaved mount never gets here.

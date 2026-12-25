@@ -307,7 +307,10 @@ fn refused_steps_and_unsupported_records_are_explained() {
     let strings = shown(&context, &mut app);
     assert!(has(&strings, "listed more than once"), "{strings:?}");
     assert!(
-        has(&strings, "Savestates cannot be restored"),
+        has(
+            &strings,
+            "Save states of other emulators cannot be restored yet"
+        ),
         "{strings:?}"
     );
     assert!(!has(&strings, "Restore a save folder…"));
