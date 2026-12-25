@@ -6819,3 +6819,71 @@ fn a_rename_whose_library_folder_is_silent_stops_at_once_with_nothing_changed() 
     .expect("renames once the drive answers");
     assert!(preview.destination.exists() && !lib.game.exists());
 }
+
+/// The drive with the games falls silent while Bulk Rename's preview is made:
+/// that game's row says so within the gate's wait, the preview is not held
+/// until the drive answers, and nothing is planned for it.
+#[test]
+fn a_preview_made_while_the_games_drive_is_silent_is_not_held() {
+    use super::name_sources::{DRIVE_DID_NOT_ANSWER_ROW, NameSource, RuleGame, preview_by_rule};
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let games = vec![RuleGame {
+        title: "Old Name".into(),
+        path: lib.game.clone(),
+        platform: "NES".into(),
+    }];
+    let rule = NameSource::FindReplace {
+        find: "Old".into(),
+        replace: "New".into(),
+        case_sensitive: false,
+    };
+    let preview = |gate: &std::sync::Arc<crate::bounded_paths::PathGate>| {
+        crate::bounded_paths::with_gate(gate, || {
+            preview_by_rule(
+                &lib.db,
+                &games,
+                &rule,
+                &Default::default(),
+                &Default::default(),
+                1,
+                &none(),
+                false,
+            )
+        })
+    };
+    let mounted = lib.root.canonicalize().unwrap();
+    let gate = gate_with_silent(&mounted.to_string_lossy());
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    assert_eq!(gate.ask(&mounted, move || held.recv().is_ok()), None);
+
+    let started = std::time::Instant::now();
+    let rows = preview(&gate);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "held: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].preview.as_ref().err().map(String::as_str),
+        Some(DRIVE_DID_NOT_ANSWER_ROW)
+    );
+
+    // Once the drive answers, a new preview plans the game.
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let answering = loop {
+        let fresh = gate_with_silent(&mounted.to_string_lossy());
+        if fresh.ask(&mounted, || ()).is_some() {
+            break fresh;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the released look never returned"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let rows = preview(&answering);
+    assert!(rows[0].preview.is_ok(), "{rows:?}");
+}

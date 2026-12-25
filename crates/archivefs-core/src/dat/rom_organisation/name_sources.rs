@@ -397,6 +397,24 @@ pub struct RuleRow {
 /// nothing to do, as opposed to a rename that cannot be done.
 pub const NAME_UNCHANGED: &str = "The name stays as it is.";
 
+/// A game's row when its drive did not answer while the preview was made.
+pub const DRIVE_DID_NOT_ANSWER_ROW: &str = "Its drive did not answer, so this game was not checked and keeps its name. Preview again once the drive answers.";
+
+/// Whether the folder of the game at `path` answers, asked through `gate`
+/// (bounded; a drive already given up is not asked again).
+fn game_folder_answers(gate: &std::sync::Arc<crate::bounded_paths::PathGate>, path: &Path) -> bool {
+    let Some(folder) = path.parent() else {
+        return true;
+    };
+    let asked = folder.to_path_buf();
+    crate::bounded_paths::with_gate(gate, || {
+        crate::look_through_a_gate(folder, move || {
+            let _ = std::fs::symlink_metadata(&asked);
+        })
+    })
+    .is_some()
+}
+
 /// The reason for a game the catalogue source cannot name: it has no current
 /// check. Checking the game again is what can fix it, so the Rename page
 /// offers that (it finds these rows by this text).
@@ -597,6 +615,10 @@ fn preview_by_rule_streaming_inner(
     use std::sync::atomic::Ordering;
     let mut taken: std::collections::HashSet<std::path::PathBuf> = Default::default();
     let mut rows = Vec::with_capacity(PREVIEW_CHUNK);
+    // One gate for the whole preview: a drive that falls silent while it is
+    // made is waited on once, and every later game on it is not asked again.
+    let gate = crate::bounded_paths::current_gate()
+        .unwrap_or_else(|| std::sync::Arc::new(crate::bounded_paths::PathGate::new()));
     for (index, game) in games.iter().enumerate() {
         if let Some(control) = control {
             if control.cancel.load(Ordering::Relaxed) {
@@ -664,6 +686,10 @@ fn preview_by_rule_streaming_inner(
                     == crate::dat::rename_policy::NamePolicy::KeepsItsName =>
             {
                 (Some(candidate), Err(KEEPS_ITS_NAME_ROW.into()))
+            }
+            // Planning reads the game's files: its folder is asked first.
+            Ok(Some(candidate)) if !game_folder_answers(&gate, &game.path) => {
+                (Some(candidate), Err(DRIVE_DID_NOT_ANSWER_ROW.into()))
             }
             Ok(Some(candidate)) => {
                 let file_only = || {
