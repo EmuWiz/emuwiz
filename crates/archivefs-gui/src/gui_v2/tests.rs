@@ -8216,7 +8216,7 @@ fn history_lists_other_emulator_versions_and_says_undo_is_on_the_emulators_page(
         &context,
         &mut app,
         [1280.0, 820.0],
-        "Emulator versions",
+        "Version 1.18 was installed beside yours.",
     ));
     assert!(has(&strings, "Emulator versions"), "{strings:?}");
     assert!(
