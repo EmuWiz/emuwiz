@@ -223,6 +223,9 @@ pub(crate) fn owner_and_mode_message(
     match verdict {
         Verdict::OnlyYou => Ok(()),
         Verdict::OtherOwner => Err("the executable is owned by another user".into()),
+        Verdict::OwnerNotShown => {
+            Err("who owns the executable cannot be identified from in here".into())
+        }
         Verdict::WorldWritable | Verdict::SharedGroup | Verdict::HasAccessList => {
             Err("the executable can be changed by other users".into())
         }

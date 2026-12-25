@@ -500,6 +500,10 @@ pub fn check_folder(
         Verdict::OtherOwner => check
             .problems
             .push("The folder belongs to another user.".into()),
+        Verdict::OwnerNotShown => check.problems.push(
+            "Who owns this folder cannot be identified from in here, so EmuWiz cannot tell whether only you can change it."
+                .into(),
+        ),
         Verdict::GroupNotShown | Verdict::AccessListNotShown => check.problems.push(
             "The folder's group may write to it, and EmuWiz could not confirm that group is yours alone. Choose a folder only you can change."
                 .into(),

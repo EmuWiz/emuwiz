@@ -97,6 +97,13 @@ pub fn launcher_target(path: &Path) -> Result<PathBuf, String> {
         true,
     );
     if !verdict.is_safe() {
+        if verdict == crate::only_owner_writes::Verdict::OwnerNotShown {
+            return Err(format!(
+                "{} leads to {}, whose owner cannot be identified from in here",
+                path.display(),
+                target.display()
+            ));
+        }
         return Err(if verdict.others_can_write() {
             format!(
                 "{} leads to {}, which other users on this computer can change",

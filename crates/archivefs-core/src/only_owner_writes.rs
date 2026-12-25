@@ -84,6 +84,9 @@ impl Accounts {
     }
 }
 
+/// The id a jail or container shows for an owner it has no mapping for.
+const OVERFLOW_ID: u32 = 65534;
+
 /// What the rule found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
@@ -91,6 +94,10 @@ pub(crate) enum Verdict {
     OnlyYou,
     /// Another account owns it (and the caller does not accept root here).
     OtherOwner,
+    /// The owner shows as the overflow id (what a jail or container shows
+    /// for root): who owns it cannot be told from in here, which is not the
+    /// same as it being unsafe.
+    OwnerNotShown,
     /// Everyone can write to it, or root's file is group- or world-writable.
     WorldWritable,
     /// Its group can write and that group is not the person's own, or it
@@ -131,6 +138,9 @@ pub(crate) fn judge(
     who: Who,
     accounts: &Accounts,
 ) -> Verdict {
+    if facts.owner == OVERFLOW_ID && who.user != OVERFLOW_ID {
+        return Verdict::OwnerNotShown;
+    }
     if facts.owner == 0 && who.user != 0 {
         if !root_ok {
             return Verdict::OtherOwner;
@@ -373,6 +383,15 @@ mod tests {
         let (_dir, a) = accounts("", "");
         let v = judged(facts(ME, MY_GROUP, 0o777), Acl::Absent, false, &a);
         assert_eq!(v, Verdict::WorldWritable);
+    }
+
+    #[test]
+    fn an_owner_shown_as_the_overflow_id_is_refused_as_not_identifiable() {
+        let (_dir, a) = accounts("", "");
+        let v = judged(facts(65534, MY_GROUP, 0o755), Acl::Absent, true, &a);
+        assert_eq!(v, Verdict::OwnerNotShown);
+        assert!(!v.is_safe());
+        assert!(!v.others_can_write());
     }
 
     #[test]
