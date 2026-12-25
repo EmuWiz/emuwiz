@@ -667,7 +667,7 @@ impl RenameGroup {
 
 /// The group of one row. "Needs verification" is not a failure: the game has
 /// no current check (never checked, or its check went stale), and checking it
-/// again in DAT Management can make it ready.
+/// again in DAT Catalogues can make it ready.
 /// The evidence-first planner holds back every ready rename that has no raw
 /// SHA-1 from a current catalogue check as "Needs verification". When the
 /// name is not a verified catalogue name at all (a RomM title, or a name the

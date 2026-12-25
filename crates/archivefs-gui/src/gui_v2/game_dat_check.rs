@@ -959,7 +959,7 @@ pub(super) fn catalogue_choice_note(count: usize, platform: &str) -> String {
     }
 }
 
-pub(super) const MISSING_CATALOGUE_HELP: &str = "A catalogue is offered here only when it is enabled, has passed its catalogue check, is set to this game's system, and can check individual games (a folder of catalogues cannot). Choose a catalogue uses one you already installed. Set up verification opens DAT Management, where you can add a catalogue or choose its system. Having a catalogue installed does not verify any game.";
+pub(super) const MISSING_CATALOGUE_HELP: &str = "A catalogue is offered here only when it is enabled, has passed its catalogue check, is set to this game's system, and can check individual games (a folder of catalogues cannot). Choose a catalogue uses one you already installed. Set up verification opens DAT Catalogues, where you can add a catalogue or choose its system. Having a catalogue installed does not verify any game.";
 
 pub(super) enum PageAction {
     BackToGame,
@@ -1024,7 +1024,7 @@ pub(super) fn show(
                 ui.label(MISSING_CATALOGUE_HELP);
                 // Two different next steps, side by side: use a catalogue that
                 // is already installed (asks before saving any system for it),
-                // or open DAT Management to add one.
+                // or open DAT Catalogues to add one.
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button(choose_for_system_label(&target.platform))

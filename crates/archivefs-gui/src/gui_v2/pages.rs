@@ -1881,10 +1881,10 @@ impl App {
                 &mut self.imagery,
                 EmptyArt::Mascot,
                 "Let's find your games",
-                "No games are listed yet. Start by discovering your game folders. Next: review the folders found before choosing what to scan.",
+                "No games are listed yet. Choose the folder your games are in: EmuWiz adds it, looks through it, and then you can see which system each folder is for.",
                 Some("Add my games"),
             ) {
-                self.go(Route::Section(Section::Sources));
+                self.quick_target(super::quick_actions::QuickTarget::AddFolder);
             }
         } else if self.loaded {
             self.home_systems(ui);
@@ -3806,7 +3806,7 @@ impl App {
             ui.spacing_mut().button_padding.y = 4.0;
             // This game only, through the existing one-game DAT check (or the
             // existing system choice when the game has no known system). That
-            // page explains a missing catalogue and links DAT Management.
+            // page explains a missing catalogue and links DAT Catalogues.
             // Read the card's answer first, so this label and the card's
             // pointer to it agree on the frame that answer arrives.
             self.review.verification_guidance.poll(game, ui.ctx());
@@ -4327,6 +4327,19 @@ impl App {
             }
             Action::CheckAgain => self.refresh_environment(context),
             Action::Dismiss => self.clear_setup_for_game(),
+            Action::OpenFirmware => self.go(Route::Section(Section::Firmware)),
+            // The same start the Download emulator button below makes: the
+            // plan is shown there and nothing is installed without approval.
+            Action::Download(id) => {
+                if let Some(workflows) = self.native_workflows.as_mut() {
+                    workflows.app.emulator_download_page.handle(
+                        crate::emulator_download_page::EmulatorDownloadPageAction::Resolve(
+                            id.to_string(),
+                        ),
+                        context.clone(),
+                    );
+                }
+            }
         }
     }
 
@@ -4529,7 +4542,7 @@ impl App {
             ui.label("Mounts, media-set inspection, storage and journal details remain available in the existing technical interface.");
             ui.add_space(8.0);
             ui.strong("Normal pages");
-            if ui.button("Open DAT Management").clicked() {
+            if ui.button("Open DAT Catalogues").clicked() {
                 self.go(Route::Section(Section::Dat));
             }
             if ui.button("Open Organisation").clicked() {

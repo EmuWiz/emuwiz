@@ -1997,7 +1997,7 @@ mod tests {
             )),
             Some(Destination::Settings)
         );
-        // Opening DAT Management from its hub no longer moves the highlight.
+        // Opening DAT Catalogues from its hub no longer moves the highlight.
         assert_eq!(
             destination_for(&Route::Section(Section::DatVerification)),
             destination_for(&Route::Section(Section::Dat))

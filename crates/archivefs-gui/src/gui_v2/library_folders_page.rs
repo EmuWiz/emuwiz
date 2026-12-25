@@ -17,6 +17,7 @@ use eframe::egui;
 use super::activity::CancelPolicy;
 use super::backend::Command;
 use super::quick_actions::QuickTarget;
+use super::routes::Section;
 use super::{App, Route};
 
 #[derive(Default)]
@@ -357,6 +358,9 @@ impl App {
         if let Some(error) = &self.library_folders.error {
             ui.colored_label(ui.visuals().warn_fg_color, error);
         }
+        // What comes next after a scan that found games; the buttons are here
+        // so the person is never left on a result with nowhere to go.
+        let mut next_step = None;
         if let Some((folder, report)) = &self.library_folders.report {
             page_kit::card_frame(ui, |ui| {
                 ui.label(
@@ -369,11 +373,32 @@ impl App {
                         page_kit::status_chip(ui, &line, Chip::Neutral);
                     }
                 });
+                if report.found > 0 {
+                    ui.add_space(page_kit::GAP);
+                    ui.label(
+                        "Next: see which system each folder is for, then check what was found.",
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if page_kit::primary_button(ui, "Detect Systems").clicked() {
+                            next_step = Some(Route::FolderSystems);
+                        }
+                        if page_kit::secondary_button(ui, "Open Game Library").clicked() {
+                            next_step = Some(Route::BrowsePlay);
+                        }
+                        if page_kit::secondary_button(ui, "Identify Games").clicked() {
+                            next_step = Some(Route::Section(Section::Check));
+                        }
+                    });
+                }
                 page_kit::advanced_section(ui, "folders-report-path", |ui| {
                     ui.label(folder);
                 });
             });
             ui.add_space(page_kit::GAP);
+        }
+        if let Some(route) = next_step {
+            self.go(route);
+            return;
         }
         let mut choice = None;
         let mut check = None;

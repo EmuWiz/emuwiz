@@ -32,6 +32,16 @@ fn an_emulator_emuwiz_downloads_itself_points_to_the_download_section() {
     let found = rows("PS2", &[], &RetroArchCores::default());
     assert_eq!(found[0].name, "PCSX2");
     assert_eq!(found[0].how, How::DownloadBelow);
+    // The panel has a button that starts that download; it carries the
+    // managed id, so the emulator is already picked.
+    assert_eq!(found[0].download, Some("pcsx2"));
+}
+
+#[test]
+fn an_emulator_only_installed_by_hand_gets_no_download_button() {
+    let found = rows("Game Boy", &[], &RetroArchCores::default());
+    assert_eq!(found[0].name, "mGBA");
+    assert!(found.iter().all(|row| row.download.is_none()));
 }
 
 #[test]
@@ -194,4 +204,15 @@ fn a_row_the_launch_check_cannot_start_is_never_called_installed() {
     // A system with no launch check of its own is never held back by it.
     let context = egui::Context::default();
     assert_eq!(launch_check_answer(&context, "PS2"), Some(true));
+}
+
+#[test]
+fn the_setting_up_panel_and_the_game_cards_name_the_same_bios_kind() {
+    use archivefs_core::bios_projection::usual_bios_file_kind_for_platform;
+    assert_eq!(
+        usual_bios_file_kind_for_platform("PS2").as_deref(),
+        Some("PS2 BIOS")
+    );
+    // A system whose emulators differ or need nothing of the kind says none.
+    assert_eq!(usual_bios_file_kind_for_platform("NES"), None);
 }
