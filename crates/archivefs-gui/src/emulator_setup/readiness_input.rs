@@ -2835,7 +2835,8 @@ impl ReadinessSources<'_> {
                     crate::emulator_setup::program_facts::ProgramFacts::Copies {
                         problem, ..
                     } => problem.clone(),
-                    crate::emulator_setup::program_facts::ProgramFacts::Xemu(_) => None,
+                    crate::emulator_setup::program_facts::ProgramFacts::Xemu(_)
+                    | crate::emulator_setup::program_facts::ProgramFacts::DuckStation(_) => None,
                 }
             },
             |choice_id| {
@@ -2866,9 +2867,11 @@ impl ReadinessSources<'_> {
                         others,
                         ..
                     }) => others.clone(),
-                    Some(crate::emulator_setup::program_facts::ProgramFacts::Xemu(_)) | None => {
-                        Vec::new()
-                    }
+                    Some(
+                        crate::emulator_setup::program_facts::ProgramFacts::Xemu(_)
+                        | crate::emulator_setup::program_facts::ProgramFacts::DuckStation(_),
+                    )
+                    | None => Vec::new(),
                 }
             },
         );
