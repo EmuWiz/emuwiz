@@ -1240,7 +1240,7 @@ fn the_refused_start_says_which_version_and_what_to_do() {
         "{why}"
     );
     assert!(
-        why.contains("Nothing was started") && why.contains("install it again"),
+        why.contains("Nothing was started") && why.contains("Choose another version to play"),
         "{why}"
     );
     // Unreadable: the emulator's name and the copy's id.
