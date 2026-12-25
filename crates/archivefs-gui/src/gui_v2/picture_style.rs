@@ -578,8 +578,15 @@ pub(super) fn offered_for(platform: &str, target: Option<&DisplayTarget>) -> boo
         || (is_retroarch_style_system(platform)
             && target.is_some_and(|t| t.retroarch_profile.is_some()))
         || (is_mame_style_platform(platform) && target.is_some_and(plays_in_mame))
-        || (is_dolphin_style_platform(platform) && target.is_some_and(plays_in_dolphin))
+        || (DOLPHIN_STYLES_SHOWN
+            && is_dolphin_style_platform(platform)
+            && target.is_some_and(plays_in_dolphin))
 }
+
+/// Dolphin's styles stay hidden until a real, isolated start has shown that
+/// the options EmuWiz adds change the picture (CHRONOS review, ORACLE: the
+/// source was read, a start was not run yet). Switch on after that evidence.
+const DOLPHIN_STYLES_SHOWN: bool = false;
 
 /// GameCube and Wii games, which standalone Dolphin can style.
 pub(super) fn is_dolphin_style_platform(platform: &str) -> bool {
@@ -1024,15 +1031,23 @@ mod tests {
             profile_id: Some("dolphin-native".into()),
             retroarch_profile: None,
         };
-        assert!(offered_for("GameCube", Some(&dolphin)));
-        assert!(offered_for("Wii", Some(&dolphin)));
-        assert!(!offered_for("GameCube", None));
-        assert!(!offered_for("SNES", Some(&dolphin)));
+        let qualifies = |platform: &str, t: Option<&DisplayTarget>| {
+            is_dolphin_style_platform(platform) && t.is_some_and(plays_in_dolphin)
+        };
+        assert!(qualifies("GameCube", Some(&dolphin)));
+        assert!(qualifies("Wii", Some(&dolphin)));
+        assert!(!qualifies("GameCube", None));
+        assert!(!qualifies("SNES", Some(&dolphin)));
         let other = DisplayTarget {
             adapter_id: "duckstation".into(),
             ..dolphin.clone()
         };
-        assert!(!offered_for("GameCube", Some(&other)));
+        assert!(!qualifies("GameCube", Some(&other)));
+        // Hidden until a real start has shown the options work.
+        assert_eq!(
+            offered_for("GameCube", Some(&dolphin)),
+            DOLPHIN_STYLES_SHOWN
+        );
     }
 
     #[test]
