@@ -355,7 +355,7 @@ impl EmulatorDownloadPageState {
         ui.separator();
         ui.heading("Side-by-side AppImage review");
         ui.label("Review a curated release and an optional local artifact. Review never downloads an AppImage, installs files, runs it, or changes the selected executable.");
-        ui.label("Install alongside adds the newest official release as a second copy in EmuWiz's own folder. Your own copy is not changed and keeps starting as it does now. Undo removes the second copy. If an installation is interrupted, EmuWiz finishes or removes it the next time it starts.");
+        ui.label("To install another version of an emulator, open Emulators and choose it there. Undo of a copy installed beside stays here.");
         if let Some(said) = &self.beside_message {
             ui.label(said);
         }
@@ -377,10 +377,6 @@ impl EmulatorDownloadPageState {
                         let clicked=ui.add_enabled(self.task.is_none(),egui::Button::new("Verify local AppImage…")).clicked();
                         if let Some(path)=crate::ui::picker::Dialog::new().of(spec.id).set_title("Choose an already downloaded AppImage for read-only verification").pick_file_if(ui.ctx(),clicked) {action=Some(EmulatorDownloadPageAction::ReviewSideBySide(spec.id.into(),Some(path)));}
                     });
-                    match archivefs_core::managed_emulator_install::beside::beside_offer(spec.id, BesideProfile::Shared) {
-                        Ok(()) => { if ui.add_enabled(self.task.is_none(),egui::Button::new("Install alongside")).on_hover_text("Adds the newest official release beside your own copy. Your own copy is not changed.").clicked() {action=Some(EmulatorDownloadPageAction::InstallBeside(spec.id.into()));} }
-                        Err(why) => { ui.label(why); }
-                    }
                     if self.task.as_ref().is_some_and(|(id,_)|id==spec.id) && !self.beside_busy {ui.label("Checking…");}
                     for copy in self.beside_copies.iter().filter(|c|c.emulator_id==spec.id) {
                         ui.horizontal_wrapped(|ui| {

@@ -120,9 +120,6 @@ pub(crate) enum EmulatorDownloadPageAction {
     Cancel(String),
     /// Dismiss a terminal (Complete / Failed / Cancelled) card for `id`.
     Dismiss(String),
-    /// Download the newest official release and put it beside the current
-    /// copy, changing nothing that starts.
-    InstallBeside(String),
     /// Undo one copy installed beside: (emulator id, install id).
     UndoBeside(String, String),
 }
@@ -486,9 +483,6 @@ impl EmulatorDownloadPageState {
                 if let Some(cancellation) = &self.cancellation {
                     cancellation.cancel();
                 }
-            }
-            EmulatorDownloadPageAction::InstallBeside(id) => {
-                self.start_install_beside(id, BesideProfile::Shared, context)
             }
             EmulatorDownloadPageAction::UndoBeside(id, install) => {
                 self.start_undo_beside(id, install, context)
