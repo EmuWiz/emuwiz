@@ -551,18 +551,27 @@ impl PendingStyleWriteback {
     /// Just before RetroArch starts: the settings journal, so what is
     /// changed during play is kept even when EmuWiz is closed first.
     /// Never blocks Play: without it, changes are kept while EmuWiz runs.
+    ///
+    /// `Err`: the record could not be written. Then the caller must NOT start
+    /// RetroArch on this copy (it holds the player's sign-in and any change
+    /// they make, and nothing would remember it): call [`Self::discard`] and
+    /// tell the person they can start once without the style.
     pub fn record(
         &mut self,
         program: Option<&Path>,
         launched_at: Option<crate::cheat_finder::running_guard::LaunchMoment>,
-    ) {
+    ) -> Result<(), String> {
         self.program = program.map(Path::to_path_buf);
         self.launched_at = launched_at;
         match settings_writeback::pending::record_style(&self.writeback, program, launched_at) {
-            Ok(()) => self.recorded = true,
-            Err(error) => log::warn!(
-                "APOLLO: settings changed during play are kept only while EmuWiz runs: {error}"
-            ),
+            Ok(()) => {
+                self.recorded = true;
+                Ok(())
+            }
+            Err(error) => {
+                log::warn!("APOLLO: the settings record could not be written: {error}");
+                Err(error)
+            }
         }
     }
 
@@ -889,4 +898,39 @@ pub fn discover_retroarch_display(
         shader_dir,
         capabilities,
     })
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    /// A copy whose record cannot be written is never used: `record` says so
+    /// (the start then does not happen) and `discard` leaves nothing on disk.
+    #[test]
+    fn a_copy_without_a_record_is_refused_and_leaves_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("retroarch.cfg");
+        std::fs::write(&real, "video_fullscreen = \"true\"\n").unwrap();
+        let output = temp.path().join("apollo");
+        let mut arguments: Vec<OsString> = Vec::new();
+        let mut pending = prepare_copy(
+            "video_fullscreen = \"true\"\n",
+            &real,
+            &temp.path().join("preset.slangp"),
+            &output,
+            &temp.path().join("backups"),
+            &mut arguments,
+            false,
+        )
+        .unwrap();
+        let folder = pending.scratch_dir.clone();
+        assert!(folder.join("retroarch.cfg").is_file());
+        // The launch folder is taken away: the record cannot be written.
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(pending.record(None, None).is_err());
+        assert!(!pending.recorded);
+        pending.discard();
+        assert!(!folder.exists());
+        assert_eq!(std::fs::read_dir(&output).unwrap().count(), 0);
+    }
 }

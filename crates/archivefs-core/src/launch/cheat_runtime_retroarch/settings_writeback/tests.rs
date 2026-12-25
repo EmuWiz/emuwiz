@@ -644,7 +644,10 @@ fn an_override_value_is_never_added_to_a_short_file() {
         assert_eq!(keys, &["fps_show"], "{name}");
         let now = fs::read_to_string(&c.w.real).unwrap();
         assert!(!now.contains(line), "{name}: {now}");
-        assert!(!r.words().contains("61"), "{name}");
+        // The value itself, never the bare digits: the words name the backup
+        // (a clock-made name inside a random temporary folder), and "61" can
+        // appear there by chance (found in a CI run).
+        assert!(!r.words().contains("61.000000"), "{name}");
     }
 }
 

@@ -1956,7 +1956,7 @@ pub(super) fn spawn_with_style(
     style: Option<crate::apollo::retroarch::PendingStyleWriteback>,
 ) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
     let mut style = style;
-    if let Some(style) = style.as_mut() {
+    let recorded = style.as_mut().map(|style| {
         // The RetroArch program itself; the Flatpak launcher names every
         // Flatpak app, so then the launch folder alone tells.
         let program = Some(command.executable.clone())
@@ -1964,7 +1964,19 @@ pub(super) fn spawn_with_style(
         style.record(
             program.as_deref(),
             crate::cheat_finder::running_guard::LaunchMoment::now(),
-        );
+        )
+    });
+    // No record, no copy: nothing would remember a copy that holds the
+    // player's sign-in and the changes they make, so the styled start is not
+    // made (the person can start once without the style).
+    if recorded.is_some_and(|result| result.is_err()) {
+        if let Some(style) = style.take() {
+            style.discard();
+        }
+        return Err(LaunchSpawnError::Spawn(std::io::Error::other(
+            "The picture style could not be prepared safely, so the game was not started. \
+             Start it once without the style; nothing of your settings was changed.",
+        )));
     }
     match spawn_retroarch(command) {
         Ok(process) => {
