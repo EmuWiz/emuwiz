@@ -174,16 +174,154 @@ fn sha256_of(path: &Path) -> Option<String> {
     Some(hex(&Sha256::digest(&bytes)))
 }
 
-/// The core to explore with and the RetroArch it belongs to. A core of the
-/// tested build comes first, wherever it is; otherwise another build is tried
-/// (the session says so). The other installation's program is used only when
-/// the core's own RetroArch is not installed.
+/// Which RetroArch is meant: the Flatpak, or the one installed on the system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Side {
+    Flatpak,
+    System,
+}
+
+impl Side {
+    fn index(self) -> usize {
+        match self {
+            Self::Flatpak => 0,
+            Self::System => 1,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Flatpak => "RetroArch (Flatpak)",
+            Self::System => "RetroArch (installed on your system)",
+        }
+    }
+}
+
+/// What Explore will run, decided before anything starts.
+#[derive(Debug)]
+pub(super) struct Found {
+    core: PathBuf,
+    runner: Runner,
+    side: Side,
+    /// The very build of the core this was tested with.
+    exact: bool,
+}
+
+/// The RetroArch the player chose in the installation picker, read the way
+/// Play reads it. `None` when nothing was chosen.
+fn saved_side(home: Option<&Path>) -> Result<Option<Side>, String> {
+    use archivefs_core::emulator_environment::retroarch::installation_selection::{
+        EXECUTABLE_OVERRIDE_FILE, FLATPAK_SELECTION_FILE, load_installation_selection_at,
+        selected_flatpak_scope,
+    };
+    let file = |name| archivefs_core::app_dirs::config_path(name).map_err(|e| e.to_string());
+    let user = home.map_or_else(PathBuf::new, |h| h.join(".local/share/flatpak"));
+    let system = PathBuf::from("/var/lib/flatpak");
+    let chosen = load_installation_selection_at(
+        &file(EXECUTABLE_OVERRIDE_FILE)?,
+        &file(FLATPAK_SELECTION_FILE)?,
+        &user,
+        &system,
+    )
+    .map_err(|error| {
+        format!(
+            "Your saved RetroArch choice cannot be read ({error}), so nothing is started in its \
+             place. Choose a RetroArch again under Emulators."
+        )
+    })?;
+    Ok(chosen.map(|path| {
+        if selected_flatpak_scope(&path, &user, &system).is_some() {
+            Side::Flatpak
+        } else {
+            Side::System
+        }
+    }))
+}
+
+/// One plain sentence: which RetroArch and which core Explore uses.
+fn plan_text(core: &str, found: &Found) -> String {
+    format!(
+        "Explore uses {} with the {core} core{}.",
+        found.side.label(),
+        if found.exact {
+            " this was tested with"
+        } else {
+            ""
+        }
+    )
+}
+
+type Plans = std::sync::Mutex<Option<std::collections::HashMap<String, Option<String>>>>;
+static PLANS: Plans = std::sync::Mutex::new(None);
+
+/// What the exhibit's page says before a start about which RetroArch and
+/// core Explore will use, or why it cannot start. Worked out once per
+/// exhibit on a thread of its own; `None` until it is known.
+pub(super) fn plan_before_start(entry: &KnownDiscovery) -> Option<String> {
+    let launch = entry.launch.as_ref()?;
+    if launch.core == EXPLORE_MAME || ["pcsx2", "scummvm"].contains(&launch.core.as_str()) {
+        return None;
+    }
+    {
+        let mut held = PLANS.lock().unwrap_or_else(|held| held.into_inner());
+        let plans = held.get_or_insert_with(Default::default);
+        if let Some(known) = plans.get(&entry.id) {
+            return known.clone();
+        }
+        plans.insert(entry.id.clone(), None);
+    }
+    let (id, core, sha) = (
+        entry.id.clone(),
+        launch.core.clone(),
+        launch.core_sha256.clone(),
+    );
+    let _ = std::thread::Builder::new()
+        .name("museum-plan".into())
+        .spawn(move || {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let text = match saved_side(home.as_deref()).and_then(|chosen| {
+                choose(
+                    &core,
+                    &sha,
+                    core_folders(home.as_deref()),
+                    runners(home.as_deref()),
+                    chosen,
+                )
+            }) {
+                Ok(found) => plan_text(&core, &found),
+                Err(why) => format!("Explore cannot start yet. {why}"),
+            };
+            let mut held = PLANS.lock().unwrap_or_else(|held| held.into_inner());
+            held.get_or_insert_with(Default::default)
+                .insert(id, Some(text));
+        });
+    None
+}
+
+/// The core to explore with and the RetroArch it belongs to. A core is only
+/// ever run by the RetroArch whose folder it is in, and only the very build it
+/// was tested with is used: another RetroArch or another build of the core
+/// would show something other than what was tested, so nothing is swapped in.
+/// A RetroArch the player chose is the only one looked at. With none chosen,
+/// the tested build is used when one installation has it (the Flatpak first
+/// when both do); `Found` says which, so the person is told before the start.
 fn choose(
     name: &str,
     want: &str,
     folders: [Vec<PathBuf>; 2],
     runners: [Option<Runner>; 2],
-) -> Result<(PathBuf, Runner), String> {
+    chosen: Option<Side>,
+) -> Result<Found, String> {
+    let sides = [Side::Flatpak, Side::System];
+    if let Some(side) = chosen
+        && runners[side.index()].is_none()
+    {
+        return Err(format!(
+            "You chose {}, but it cannot be found, so nothing is started in its place. \
+             Fix: install it again, or choose another RetroArch under Emulators.",
+            side.label()
+        ));
+    }
     if runners.iter().all(Option::is_none) {
         return Err(
             "RetroArch was not found. Install RetroArch (the Flatpak or your system's own), then \
@@ -192,23 +330,49 @@ fn choose(
         );
     }
     let want = want.to_ascii_lowercase();
-    let mut best: Option<((bool, bool), PathBuf, Runner)> = None;
-    for (at, folders) in folders.into_iter().enumerate() {
-        let Some(runner) = runners[at].as_ref().or(runners[1 - at].as_ref()) else {
+    let mut exact: Option<Found> = None;
+    let mut other_build: Option<Side> = None;
+    for side in sides {
+        let at = side.index();
+        if chosen.is_some_and(|c| c != side) {
+            continue;
+        }
+        let Some(runner) = runners[at].as_ref() else {
             continue;
         };
-        for path in folders.iter().map(|f| f.join(format!("{name}.so"))) {
+        for path in folders[at].iter().map(|f| f.join(format!("{name}.so"))) {
             let Some(found) = sha256_of(&path) else {
                 continue;
             };
-            let rank = (found == want, runners[at].is_some());
-            if best.as_ref().is_none_or(|(best, ..)| rank > *best) {
-                best = Some((rank, path, runner.clone()));
+            if found == want {
+                exact.get_or_insert(Found {
+                    core: path,
+                    runner: runner.clone(),
+                    side,
+                    exact: true,
+                });
+            } else {
+                other_build.get_or_insert(side);
             }
         }
     }
-    best.map(|(_, path, runner)| (path, runner)).ok_or_else(|| {
-        format!("No {name} core is installed. Install it in RetroArch, then try again.")
+    if let Some(found) = exact {
+        return Ok(found);
+    }
+    let in_which = |side: Side| side.label();
+    Err(match other_build {
+        Some(side) => format!(
+            "{} has a {name} core, but not the build this was tested with. Explore does not \
+             swap in another build, or another RetroArch, because it would not show what was \
+             tested. Fix: install the tested core in {}, or choose another RetroArch under \
+             Emulators. You can still play the game itself with Play.",
+            in_which(side),
+            in_which(side),
+        ),
+        None => format!(
+            "No {name} core is installed{}. Install it in RetroArch, then try again.",
+            chosen.map_or(String::new(), |side| format!(" in {}", side.label()))
+        ),
     })
 }
 
@@ -510,17 +674,27 @@ pub(super) fn run(
     }
     // For PlayStation 2 the "core" is the player's BIOS, and the exact
     // emulator build is checked instead of a core file.
+    let mut plan_line: Option<String> = None;
     let found = if launch.core == "pcsx2" {
         find_pcsx2(launch, home.as_deref())
     } else if launch.core == "scummvm" {
         find_scummvm()
     } else {
-        choose(
-            &launch.core,
-            &launch.core_sha256,
-            core_folders(home.as_deref()),
-            runners(home.as_deref()),
-        )
+        match saved_side(home.as_deref()).and_then(|chosen| {
+            choose(
+                &launch.core,
+                &launch.core_sha256,
+                core_folders(home.as_deref()),
+                runners(home.as_deref()),
+                chosen,
+            )
+        }) {
+            Ok(found) => {
+                plan_line = Some(plan_text(&launch.core, &found));
+                Ok((found.core, found.runner))
+            }
+            Err(message) => Err(message),
+        }
     };
     let (core, runner) = match found {
         Ok(found) => found,
@@ -568,10 +742,13 @@ pub(super) fn run(
         real_home: home.as_deref(),
         passthrough_env: passthrough_env(),
     };
-    let prepared = match prepare(&request) {
+    let mut prepared = match prepare(&request) {
         Ok(prepared) => prepared,
         Err(refusal) => return fail(describe(&refusal)),
     };
+    if let Some(line) = plan_line {
+        prepared.instructions.insert(0, line);
+    }
     // The session now holds its own copy. Removing this one before the emulator
     // starts means a killed EmuWiz cannot leave it behind.
     drop(opened);
@@ -865,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn each_core_runs_in_its_own_retroarch_and_the_tested_build_comes_first() {
+    fn explore_never_swaps_in_another_retroarch_or_another_build_of_the_core() {
         let home = tempfile::tempdir().unwrap();
         let folders = || {
             [
@@ -890,27 +1067,49 @@ mod tests {
             })
         };
         let want = hex(&Sha256::digest(b"tested"));
-        let pick = |runners| {
-            choose("x_libretro", &want, folders(), runners).map(|(core, runner)| {
+        let pick = |runners, chosen| {
+            choose("x_libretro", &want, folders(), runners, chosen).map(|found| {
                 (
-                    core.starts_with(home.path().join("flatpak")),
-                    matches!(runner, Runner::Flatpak { .. }),
+                    found.core.starts_with(home.path().join("flatpak")),
+                    matches!(found.runner, Runner::Flatpak { .. }),
+                    found.exact,
                 )
             })
         };
-        let none = pick([flatpak(), system()]).unwrap_err();
+        let none = pick([flatpak(), system()], None).unwrap_err();
         assert!(none.contains("Install it in RetroArch"), "{none}");
-        // Only there, and another build: still used, with its own program.
+        // Another build of the core only on the system: not used, and the
+        // reason names the choices. (Before: it was run, silently.)
         put("system/x_libretro.so", b"newer");
-        assert_eq!(pick([flatpak(), system()]), Ok((false, false)));
-        put("flatpak/x_libretro.so", b"newer still");
-        assert_eq!(pick([flatpak(), system()]), Ok((true, true)));
-        // The tested build wins, whichever installation has it.
+        let refused = pick([flatpak(), system()], None).unwrap_err();
+        assert!(
+            refused.contains("not the build this was tested with"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("Fix:") && refused.contains("Play"),
+            "{refused}"
+        );
+        // A core of the system folder never runs in the Flatpak, and the
+        // other way round, even when only one program is installed.
+        put("flatpak/x_libretro.so", b"tested");
+        assert_eq!(pick([flatpak(), None], None), Ok((true, true, true)));
+        assert!(
+            pick([None, system()], None)
+                .unwrap_err()
+                .contains("not the build")
+        );
+        // The tested build is used from whichever installation has it.
         put("system/x_libretro.so", b"tested");
-        assert_eq!(pick([flatpak(), system()]), Ok((false, false)));
-        // Its own program is gone: the other one tries it.
-        assert_eq!(pick([flatpak(), None]), Ok((false, true)));
-        assert!(pick([None, None]).unwrap_err().contains("not found"));
+        assert_eq!(pick([flatpak(), system()], None), Ok((true, true, true)));
+        // A chosen RetroArch is the only one looked at.
+        assert_eq!(
+            pick([flatpak(), system()], Some(Side::System)),
+            Ok((false, false, true))
+        );
+        let gone = pick([flatpak(), None], Some(Side::System)).unwrap_err();
+        assert!(gone.contains("nothing is started in its place"), "{gone}");
+        assert!(pick([None, None], None).unwrap_err().contains("not found"));
     }
 
     #[test]
