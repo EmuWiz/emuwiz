@@ -67,11 +67,17 @@ pub(super) fn counted(value: u64, one: &str, many: &str) -> String {
     format!("{} {}", count(value), if value == 1 { one } else { many })
 }
 
+/// The name of a library scan's last phase, as the scan itself reports it
+/// when every folder is done and what it found is written into the library.
+/// The scan counts nothing in that phase.
+const SAVING_THE_LIBRARY: &str = "Saving the library";
+
 /// What a library scan is doing right now, in one sentence with the numbers
 /// it has measured: which folder it is reading and how many files it has
 /// looked at so far (no total is known then, so there is no percentage), or
 /// which folder it is saving and how many of the games found there are saved.
-/// `None` for every other kind of progress.
+/// Its last phase has no numbers, so it is said in words alone and not as
+/// "0 steps so far". `None` for every other kind of progress.
 pub(super) fn scan_sentence(progress: &super::activity::JobProgress) -> Option<String> {
     if let Some((folder, files)) = progress.reading_folder_now() {
         return Some(format!(
@@ -79,12 +85,15 @@ pub(super) fn scan_sentence(progress: &super::activity::JobProgress) -> Option<S
             counted(files, "file", "files")
         ));
     }
-    let (folder, saved, games) = progress.saving_folder_now()?;
-    Some(format!(
-        "{folder}. {} of {} so far.",
-        count(saved),
-        counted(games, "game", "games")
-    ))
+    if let Some((folder, saved, games)) = progress.saving_folder_now() {
+        return Some(format!(
+            "{folder}. {} of {} so far.",
+            count(saved),
+            counted(games, "game", "games")
+        ));
+    }
+    (progress.phase == SAVING_THE_LIBRARY && progress.total.is_none())
+        .then(|| "Saving what was found.".to_string())
 }
 
 pub(super) fn describe(job: &Job) -> JobText {
@@ -367,7 +376,7 @@ mod tests {
         );
         // Any other progress keeps the ordinary wording.
         assert_eq!(
-            scan_sentence(&JobProgress::new("Saving the library", "steps")),
+            scan_sentence(&JobProgress::new("Saving arcade results", "steps")),
             None
         );
         // The total is of this folder's games and the time so far is the
@@ -381,6 +390,31 @@ mod tests {
             !timing.contains("remaining") && !timing.contains("Estimating"),
             "{timing}"
         );
+    }
+
+    #[test]
+    fn a_scan_saving_what_it_found_says_so_in_words_and_counts_no_steps() {
+        let (mut activity, id) = running(CancelPolicy::AfterCurrentStep);
+        activity.update_progress(
+            id,
+            JobProgress::saving_folder(1, 5, "Nintendo 64", 4_000, 4_000),
+        );
+        // The scan's last report: it has no numbers of its own.
+        activity.update_progress(id, JobProgress::new("Saving the library", "steps"));
+        let text = describe(&activity.jobs[&id]);
+        assert_eq!(text.counts.as_deref(), Some("Saving what was found."));
+        // The sentence stands for the phase's name too.
+        assert_eq!(text.phase, None);
+        let rendered = card_text(&activity.jobs[&id]);
+        assert!(rendered.contains("Saving what was found."), "{rendered}");
+        assert!(!rendered.contains("steps so far"), "{rendered}");
+        assert!(!rendered.contains('%'), "{rendered}");
+
+        // The same line stays while a Cancel waits for this phase to end.
+        activity.jobs[&id].request_cancel();
+        let rendered = card_text(&activity.jobs[&id]);
+        assert!(rendered.contains("Saving what was found."), "{rendered}");
+        assert!(!rendered.contains("steps so far"), "{rendered}");
     }
 
     #[test]
