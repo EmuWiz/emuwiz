@@ -168,8 +168,18 @@ pub(crate) fn show(
         }
         // One press puts these to use, so on the catalogue page they are not
         // left below everything else.
+        // They are offers, not counted in "N things need you", so they say so:
+        // the number in the headline equals the lines above this one.
         if part == StatusPart::Top {
-            for need in needs.iter().filter(|need| takes_into_use(&need.1.step)) {
+            let mut said_also = false;
+            for need in needs
+                .iter()
+                .filter(|need| takes_into_use(&need.1.step) && !said(need))
+            {
+                if !need.1.needed && !said_also {
+                    ui.weak("You can also");
+                    said_also = true;
+                }
                 draw(ui, need, false);
             }
         }
