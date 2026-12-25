@@ -15,6 +15,7 @@
 use std::fs;
 use std::path::Path;
 
+pub mod graphics;
 pub mod installation;
 
 use super::pcsx2::controller::{PadKey, PadSpec, RunState};

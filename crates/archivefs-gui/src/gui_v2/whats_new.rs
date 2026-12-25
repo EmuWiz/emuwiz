@@ -127,7 +127,7 @@ pub(super) fn entries() -> Vec<Entry> {
                 line: "Settings you change in RetroArch's own menu while playing a game started from EmuWiz are kept after you close it, even when your settings file is short.",
                 button: "Open your games",
                 route: Route::Section(Section::Games),
-                limit: "Nothing is kept when there is no settings file yet. A picture style shows only when RetroArch's shader switch is on.",
+                limit: "Nothing is kept without a settings file. Old settings backups lose their sign-in lines at first start; your live file is not touched.",
             },
             find: "Game Library, open a RetroArch game and press Play.",
             picture: None,

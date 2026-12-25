@@ -3207,9 +3207,27 @@ impl App {
                 }
             }
         }
-        if super::ps2_style::applies_to_platform(&game.platform) {
+        if super::duckstation_style::DUCKSTATION_STYLES_SHOWN
+            && super::duckstation_style::applies_to_platform(&game.platform)
+        {
             ui.add_space(theme::SPACE_SM);
-            egui::CollapsingHeader::new("Picture, performance and audio")
+            egui::CollapsingHeader::new("Picture style")
+                .id_salt(("v2_duckstation_style", id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    super::duckstation_style::show(
+                        ui,
+                        &mut self.duckstation_style,
+                        id,
+                        &game.archive.absolute_path,
+                    )
+                });
+        }
+        if super::ps2_style::PS2_STYLES_SHOWN
+            && super::ps2_style::applies_to_platform(&game.platform)
+        {
+            ui.add_space(theme::SPACE_SM);
+            egui::CollapsingHeader::new("Picture style")
                 .id_salt(("v2_ps2_style", id))
                 .default_open(false)
                 .show(ui, |ui| {

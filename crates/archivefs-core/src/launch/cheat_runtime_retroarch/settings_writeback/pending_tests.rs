@@ -69,6 +69,7 @@ fn launch(base: &Path, id: &str, created: u64, owner: (u32, Option<u64>)) -> Lau
             reason: None,
             kept_file: None,
             override_paths: None,
+            absent_at_launch: false,
         }),
     };
     fs::write(
@@ -441,6 +442,8 @@ fn the_journal_holds_no_value_and_the_copies_are_private() {
         kept_dir: l.data.join("kept"),
         game: "Game rec".into(),
         override_paths: None,
+        absent_at_launch: false,
+        template: String::new(),
     };
     record(&w, None, None).unwrap();
     let journal = fs::read_to_string(root.join(WORKSPACE_MARKER_NAME)).unwrap();
@@ -451,11 +454,11 @@ fn the_journal_holds_no_value_and_the_copies_are_private() {
         fs::metadata(&at_launch).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    assert!(
-        fs::read_to_string(at_launch)
-            .unwrap()
-            .contains("player-name")
-    );
+    // The settings as launched hold no account value, only the named gap.
+    let kept = fs::read_to_string(at_launch).unwrap();
+    assert!(!kept.contains("player-name"), "{kept}");
+    assert!(kept.contains("# cheevos_username: left out"), "{kept}");
+    assert!(kept.contains("video_fullscreen"), "{kept}");
 }
 
 /// A picture-style start (APOLLO) as it is left when EmuWiz closes while
@@ -481,6 +484,8 @@ fn style_launch(base: &Path, name: &str) -> (PathBuf, PathBuf, SettingsWriteback
         kept_dir: base.join("data/retroarch-settings-kept"),
         game: format!("Style {name}"),
         override_paths: None,
+        absent_at_launch: false,
+        template: String::new(),
     };
     record_style(&w, None, None).unwrap();
     (style_root, root, w)
@@ -865,7 +870,7 @@ fn a_dropped_account_setting_is_said_after_a_restart_by_name() {
     let done = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
     let said = done[0].words();
     assert!(
-        said.contains("cheevos_token") && said.contains("different value"),
+        said.contains("cheevos_token") && said.contains("not copied into your settings"),
         "{said}"
     );
     assert!(
@@ -875,4 +880,61 @@ fn a_dropped_account_setting_is_said_after_a_restart_by_name() {
     assert!(fs::read_to_string(&l.real).unwrap().contains("tok-other"));
     // It is in the journal, so the next look says the same.
     assert!(state(&l).reason.unwrap().contains("cheevos_token"));
+}
+
+/// The launch copy holds the player's whole settings, sign-ins included: it
+/// goes as soon as the result is saved or put aside, and never while the
+/// change still waits.
+#[test]
+fn a_cheat_launchs_copy_goes_once_the_result_is_saved_or_put_aside_and_never_before() {
+    let d = tempfile::tempdir().unwrap();
+    // Saved.
+    let l = launch(d.path(), "s", 10, (gone_pid(), None));
+    let copy = l.root.join("profile/retroarch.cfg");
+    played(&l, &[("video_fullscreen", "true")]);
+    let r = resume_with(std::slice::from_ref(&l.approved), &[], &free, &running);
+    assert_eq!(r[0].state, WaitingState::Waiting);
+    assert!(copy.exists(), "kept while the change waits");
+    let r = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
+    assert_eq!(r[0].state, WaitingState::Saved);
+    assert!(!copy.exists(), "gone once saved");
+    // Put aside (a newer value in the player's file, kept for their choice).
+    let d = tempfile::tempdir().unwrap();
+    let l = launch(d.path(), "k", 10, (gone_pid(), None));
+    let copy = l.root.join("profile/retroarch.cfg");
+    played(&l, &[("audio_volume", "-3.000000")]);
+    fs::write(&l.real, REAL.replace("0.000000", "-9.000000")).unwrap();
+    let r = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
+    assert_eq!(r[0].state, WaitingState::KeptAside);
+    assert!(!copy.exists(), "gone once put aside");
+    // The put-aside value is still there for the player's choice.
+    assert_eq!(kept_aside::list(&l.data.join("kept")).len(), 1);
+    // A link in its place is never followed or removed.
+    let d = tempfile::tempdir().unwrap();
+    let l = launch(d.path(), "l", 10, (gone_pid(), None));
+    let copy = l.root.join("profile/retroarch.cfg");
+    let outside = d.path().join("outside.cfg");
+    fs::write(&outside, "x").unwrap();
+    super::remove_launch_copy(&copy, &l.root);
+    assert!(!copy.exists());
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside, &copy).unwrap();
+    super::remove_launch_copy(&copy, &l.root);
+    assert!(fs::symlink_metadata(&copy).is_ok(), "a link is left alone");
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "x");
+}
+
+/// A picture-style launch put aside ends with its whole folder, copy included,
+/// gone.
+#[test]
+fn a_picture_style_start_put_aside_ends_with_its_launch_folder_gone() {
+    let d = tempfile::tempdir().unwrap();
+    let (style_root, root, w) = style_launch(d.path(), "ka");
+    fs::write(&w.copy, REAL.replace("0.000000", "-3.000000")).unwrap();
+    fs::write(&w.real, REAL.replace("0.000000", "-9.000000")).unwrap();
+    owner_gone(&root);
+    let r = resume_with(&[], std::slice::from_ref(&style_root), &free, &closed);
+    assert_eq!(r[0].state, WaitingState::KeptAside);
+    assert!(!root.exists(), "the folder with the copy is gone");
+    assert_eq!(kept_aside::list(&w.kept_dir).len(), 1);
 }
