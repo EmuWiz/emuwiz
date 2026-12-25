@@ -557,8 +557,7 @@ struct Facts<'a> {
 }
 
 fn current_platforms(database_path: &Path) -> Result<HashMap<i64, String>, String> {
-    let conn =
-        crate::database::open_read_only_connection(database_path).map_err(|e| e.to_string())?;
+    let conn = crate::database::open_read_only_connection(database_path).map_err(open_error)?;
     let mut statement = conn
         .prepare("SELECT archive_id, platform FROM platform_assignments WHERE is_current = 1")
         .map_err(|e| e.to_string())?;
@@ -576,6 +575,16 @@ fn current_platforms(database_path: &Path) -> Result<HashMap<i64, String>, Strin
 /// in progress): never a short or empty number, always this.
 pub const STILL_BEING_UPDATED: &str = "the library is still being updated";
 
+fn open_error(error: impl std::fmt::Display) -> String {
+    let text = error.to_string();
+    let lower = text.to_lowercase();
+    if lower.contains("database is locked") || lower.contains("busy") {
+        STILL_BEING_UPDATED.to_string()
+    } else {
+        text
+    }
+}
+
 fn read_error(error: rusqlite::Error) -> String {
     match error.sqlite_error_code() {
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
@@ -588,8 +597,7 @@ fn read_error(error: rusqlite::Error) -> String {
 fn families_used(
     database_path: &Path,
 ) -> Result<BTreeMap<String, BTreeSet<super::model::DatEcosystem>>, String> {
-    let conn =
-        crate::database::open_read_only_connection(database_path).map_err(|e| e.to_string())?;
+    let conn = crate::database::open_read_only_connection(database_path).map_err(open_error)?;
     let mut statement = conn
         .prepare(
             "SELECT DISTINCT p.platform, d.dat_ecosystem FROM library_dat_identities d \
@@ -617,8 +625,7 @@ fn families_used(
 /// that the saved result of the file does not say.
 fn audited_sets(database_path: &Path) -> Result<HashMap<i64, bool>, String> {
     use super::model::DatEcosystem as E;
-    let conn =
-        crate::database::open_read_only_connection(database_path).map_err(|e| e.to_string())?;
+    let conn = crate::database::open_read_only_connection(database_path).map_err(open_error)?;
     let mut statement = match conn.prepare(
         "SELECT archive_id, ecosystem, stale = 0 AND set_state_json = '\"complete\"' \
                 AND dependency_state_json IN ('\"satisfied\"', '\"not_applicable\"') \
