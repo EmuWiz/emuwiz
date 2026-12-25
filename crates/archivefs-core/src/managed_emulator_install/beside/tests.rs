@@ -685,3 +685,89 @@ fn the_shared_question_is_yes_only_for_a_chosen_copy_with_its_own_settings() {
     assert!(separate_copy_chosen_in(&root, "mgba"));
     set_unreadable_for_test(None);
 }
+
+#[test]
+fn a_separate_copy_starts_in_its_own_folder_only_and_never_falls_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_d, root) = data_root();
+    let bytes = program();
+    let shared = install(&root, &bytes).unwrap();
+    // Any other program: nothing is added to its environment.
+    assert!(
+        separate_start_environment_in(&root, &shared.executable_path)
+            .unwrap()
+            .is_empty()
+    );
+    let own = install_beside_unchecked(
+        &root,
+        &plan(&bytes),
+        &Feed(bytes.clone()),
+        &EmulatorDownloadOptions::default(),
+        None,
+        BesideProfile::Separate,
+    )
+    .unwrap();
+    let dir = profile_dir(&root, "mgba", &own.install_id.0);
+    let env = separate_start_environment_in(&root, &own.executable_path).unwrap();
+    let get = |k: &str| {
+        env.iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| PathBuf::from(v))
+    };
+    assert_eq!(get("HOME"), Some(dir.clone()));
+    assert_eq!(get("XDG_CONFIG_HOME"), Some(dir.join(".config")));
+    assert_eq!(get("XDG_DATA_HOME"), Some(dir.join(".local/share")));
+    assert_eq!(get("XDG_CACHE_HOME"), Some(dir.join(".cache")));
+    assert_eq!(get("XDG_STATE_HOME"), Some(dir.join(".local/state")));
+    // Unsafe (writable by others): no start.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(separate_start_environment_in(&root, &own.executable_path).is_err());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    // Missing: no start, and it does not fall back to anything else.
+    fs::remove_dir_all(dir.join(".config")).unwrap();
+    assert!(separate_start_environment_in(&root, &own.executable_path).is_err());
+}
+
+#[test]
+fn an_unknown_emulator_is_decided_by_the_folder_a_write_lands_in() {
+    use crate::emulator_install_choice::{Choice, set_in_memory_for_test};
+    let (_d, root) = data_root();
+    let bytes = program();
+    let own = install_beside_unchecked(
+        &root,
+        &plan(&bytes),
+        &Feed(bytes.clone()),
+        &EmulatorDownloadOptions::default(),
+        None,
+        BesideProfile::Separate,
+    )
+    .unwrap();
+    let ordinary = Path::new("/home/p/.config/mgba/saves/a.sav");
+    let elsewhere = Path::new("/home/p/Documents/a.sav");
+    // Not chosen: never refuses.
+    assert!(!separate_copy_chosen_among(&["mgba"], None, ordinary));
+    set_in_memory_for_test(
+        "mgba",
+        Some(Choice::Path {
+            path: own.executable_path.clone(),
+        }),
+    );
+    // Chosen: the name in any case, a longer label, or (unknown) the folder.
+    assert!(separate_copy_chosen_among(
+        &["mgba"],
+        Some("MGBA"),
+        elsewhere
+    ));
+    assert!(separate_copy_chosen_among(
+        &["mgba"],
+        Some("MgbaGraphic"),
+        elsewhere
+    ));
+    assert!(separate_copy_chosen_among(&["mgba"], None, ordinary));
+    assert!(!separate_copy_chosen_among(&["mgba"], None, elsewhere));
+    assert!(!separate_copy_chosen_among(
+        &["mgba"],
+        Some("retroarch"),
+        ordinary
+    ));
+}

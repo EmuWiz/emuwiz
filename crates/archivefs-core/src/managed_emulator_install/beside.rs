@@ -729,6 +729,91 @@ pub fn separate_copy_chosen_in(data_root: &Path, emulator_id: &str) -> bool {
         .any(|j| same_program(&chosen, &beside_program(data_root, j)))
 }
 
+/// What a start of `executable` must add to the child's environment so a
+/// copy installed beside with its OWN settings and saves keeps everything in
+/// its own folder: `HOME` and the XDG folders. Empty for every other program.
+/// `Err` (no start) when the copy is such a copy and its folder is missing or
+/// unsafe: it never falls back to the ordinary folder.
+pub fn separate_start_environment(
+    executable: &Path,
+) -> Result<Vec<(std::ffi::OsString, std::ffi::OsString)>, String> {
+    let Ok(root) = crate::app_dirs::data_dir() else {
+        return Ok(Vec::new());
+    };
+    separate_start_environment_in(&root, executable)
+}
+
+/// [`separate_start_environment`] for one data folder.
+pub fn separate_start_environment_in(
+    data_root: &Path,
+    executable: &Path,
+) -> Result<Vec<(std::ffi::OsString, std::ffi::OsString)>, String> {
+    use crate::emulator_install_choice::same_program;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let Some(journal) = registered_beside(data_root).into_iter().find(|j| {
+        j.profile == BesideProfile::Separate
+            && same_program(executable, &beside_program(data_root, j))
+    }) else {
+        return Ok(Vec::new());
+    };
+    let dir = profile_dir(data_root, &journal.emulator_id, &journal.install_id);
+    let refuse = |why: &str| {
+        format!(
+            "This version keeps its own settings and saves, but its folder {why}, so it was not started. Nothing was changed."
+        )
+    };
+    let real_dir = |p: &Path| {
+        fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_dir() && m.mode() & 0o022 == 0)
+            .unwrap_or(false)
+    };
+    if !real_dir(&dir) || !real_dir(&dir.join(".config")) || !real_dir(&dir.join(".local/share")) {
+        return Err(refuse("is missing or not safe"));
+    }
+    for sub in [".cache", ".local/state"] {
+        let p = dir.join(sub);
+        if fs::symlink_metadata(&p).is_err() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&p)
+                .map_err(|_| refuse("cannot be completed"))?;
+        }
+        if !real_dir(&p) {
+            return Err(refuse("is not safe"));
+        }
+    }
+    let var = |k: &str, v: PathBuf| (k.into(), v.into_os_string());
+    Ok(vec![
+        var("HOME", dir.clone()),
+        var("XDG_CONFIG_HOME", dir.join(".config")),
+        var("XDG_DATA_HOME", dir.join(".local/share")),
+        var("XDG_CACHE_HOME", dir.join(".cache")),
+        var("XDG_STATE_HOME", dir.join(".local/state")),
+    ])
+}
+
+/// [`separate_copy_chosen`] for a write whose emulator is only known by the
+/// name written into a snapshot or record (any letter case, or a longer
+/// label such as an adapter's name) or, when that is missing, by the folder
+/// it lands in: a path that names the emulator counts. Fails closed: with a
+/// separate copy chosen, an unknown target that looks like its folder is
+/// refused, and so is one that lies inside the copy's own folder.
+#[must_use]
+pub fn separate_copy_chosen_for(emulator: Option<&str>, path: &Path) -> bool {
+    separate_copy_chosen_among(SEPARATE_MEASURED, emulator, path)
+}
+
+fn separate_copy_chosen_among(ids: &[&str], emulator: Option<&str>, path: &Path) -> bool {
+    let name = emulator.map(str::to_ascii_lowercase);
+    let path_text = path.to_string_lossy().to_ascii_lowercase();
+    ids.iter().any(|id| {
+        let by_name = name.as_deref().is_some_and(|n| n.starts_with(id));
+        let by_path = name.is_none() && path_text.contains(id);
+        (by_name || by_path) && separate_copy_chosen(id)
+    })
+}
+
 /// Run at start only (never while an install is running in this process: it
 /// would roll back that install's own journal): every unfinished beside install is finished or rolled back.
 pub fn recover_beside(data_root: &Path) -> Vec<(String, BesideRecovery)> {

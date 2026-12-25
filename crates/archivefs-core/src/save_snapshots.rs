@@ -1122,12 +1122,10 @@ fn apply_single_file(
 ) -> Result<SaveRestoreResult, SaveRestoreError> {
     // R4: nothing is put back into the ordinary folder while the version
     // installed beside, with its own saves, is the one Play uses.
-    if snapshot
-        .manifest
-        .emulator
-        .as_deref()
-        .is_some_and(crate::managed_emulator_install::beside::separate_copy_chosen)
-    {
+    if crate::managed_emulator_install::beside::separate_copy_chosen_for(
+        snapshot.manifest.emulator.as_deref(),
+        &snapshot.manifest.original_save_path,
+    ) {
         return Err(SaveRestoreError::Refused(
             SaveRestoreRefusal::SeparateVersionChosen,
         ));
@@ -1825,6 +1823,15 @@ fn undo_single_file_restore_inner(
     still_safe: &dyn Fn() -> bool,
     keep: Option<&NewerProgressKeep>,
 ) -> Result<Option<PathBuf>, SaveRestoreError> {
+    // R4: undoing an earlier restore into the ordinary folder is a write too.
+    if crate::managed_emulator_install::beside::separate_copy_chosen_for(
+        receipt.target_binding.emulator.as_deref(),
+        &receipt.target_binding.target_path,
+    ) {
+        return Err(SaveRestoreError::Refused(
+            SaveRestoreRefusal::SeparateVersionChosen,
+        ));
+    }
     match quiescence {
         SaveQuiescenceRequirement::ConfirmedClosed => {}
         SaveQuiescenceRequirement::Running => {
