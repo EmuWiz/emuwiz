@@ -605,12 +605,54 @@ fn keep_chosen<T>(
         return Vec::new();
     }
     let Some(chosen) = get(emulator_id) else {
-        return items;
+        // No choice: the copy last played with is the one used, but only when
+        // exactly one installed copy is that one. It is never recorded as the
+        // player's choice, so Play once / Choose another stay available.
+        return auto_pick(emulator_id, items, is_chosen);
     };
     items
         .into_iter()
         .filter(|item| is_chosen(&chosen, item))
         .collect()
+}
+
+/// With no saved choice: only the copy last started when exactly one of
+/// `items` is it; otherwise every item, as before.
+fn auto_pick<T>(
+    emulator_id: &str,
+    items: Vec<T>,
+    is_chosen: impl Fn(&Choice, &T) -> bool,
+) -> Vec<T> {
+    if items.len() < 2 {
+        return items;
+    }
+    let Some(last) = crate::emulator_last_started::last_started(emulator_id) else {
+        return items;
+    };
+    let mut matching = items.iter().filter(|item| is_chosen(&last, item));
+    if matching.next().is_some() && matching.next().is_none() {
+        return items
+            .into_iter()
+            .filter(|item| is_chosen(&last, item))
+            .collect();
+    }
+    items
+}
+
+/// Why Play uses this copy with no saved choice: the sentence a card shows,
+/// or `None` when the copy is chosen by the player or there was nothing to
+/// pick between. `program` is the copy Play starts.
+#[must_use]
+pub fn auto_pick_reason(emulator_id: &str, program: &Path) -> Option<String> {
+    if get(emulator_id).is_some() {
+        return None;
+    }
+    match crate::emulator_last_started::last_started(emulator_id)? {
+        Choice::Path { path } if same_program(&path, program) => Some(
+            "Picked automatically: it is the one you last played with. You can change it.".into(),
+        ),
+        _ => None,
+    }
 }
 
 /// How a finder identifies one installation it found.
@@ -1676,5 +1718,50 @@ mod same_program_tests {
         let stable = folder.path().join("Emu.AppImage");
         std::os::unix::fs::symlink(&versioned, &stable).unwrap();
         assert!(same_program(&stable, &stable));
+    }
+
+    /// The copy last played with is used only with no saved choice and only
+    /// when exactly one installed copy is it.
+    #[test]
+    fn the_copy_last_played_with_is_picked_only_when_nothing_is_chosen_and_it_is_the_one() {
+        use crate::emulator_last_started::{forget_for_test, note_started};
+        let a = PathBuf::from("/apps/a/Emu.AppImage");
+        let b = PathBuf::from("/apps/b/Emu.AppImage");
+        let items = || vec![a.clone(), b.clone()];
+        let id = "autopick-emulator";
+        set_in_memory_for_test(id, None);
+        forget_for_test();
+        // Two copies and nothing last started: both, as before.
+        assert_eq!(prefer_chosen(id, items(), PathBuf::as_path), items());
+        assert_eq!(auto_pick_reason(id, &b), None);
+        // Two copies and one last started: that one, with a reason.
+        note_started(id, Choice::Path { path: b.clone() });
+        assert_eq!(
+            prefer_chosen(id, items(), PathBuf::as_path),
+            vec![b.clone()]
+        );
+        assert!(auto_pick_reason(id, &b).unwrap().contains("last played"));
+        assert_eq!(auto_pick_reason(id, &a), None);
+        // It is never shown as the player's choice.
+        assert_eq!(get(id), None);
+        // The last copy is gone: both again, as before.
+        assert_eq!(
+            prefer_chosen(
+                id,
+                vec![a.clone(), PathBuf::from("/apps/c/Emu.AppImage")],
+                PathBuf::as_path
+            )
+            .len(),
+            2
+        );
+        // An explicit choice always wins over it.
+        set_in_memory_for_test(id, Some(Choice::Path { path: a.clone() }));
+        assert_eq!(
+            prefer_chosen(id, items(), PathBuf::as_path),
+            vec![a.clone()]
+        );
+        assert_eq!(auto_pick_reason(id, &a), None);
+        set_in_memory_for_test(id, None);
+        forget_for_test();
     }
 }
