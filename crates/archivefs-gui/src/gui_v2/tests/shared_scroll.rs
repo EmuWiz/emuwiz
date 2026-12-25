@@ -325,7 +325,7 @@ fn assert_card_reachable_with_deferred_placement(title: &str) {
 #[test]
 fn ppsspp_card_remains_reachable_with_deferred_placement() {
     assert_card_reachable_with_deferred_placement(
-        "PPSSPP: shared resolver recommendation (preview)",
+        "PPSSPP: copies EmuWiz looked at",
     );
 }
 
@@ -333,7 +333,7 @@ fn ppsspp_card_remains_reachable_with_deferred_placement() {
 // primary action stays visible at 1024x600); it is reached the same way.
 #[test]
 fn duckstation_card_remains_reachable_with_deferred_placement() {
-    assert_card_reachable_with_deferred_placement("DuckStation: shared resolver selection");
+    assert_card_reachable_with_deferred_placement("DuckStation: copies EmuWiz looked at");
 }
 
 /// Every text that is fully inside its clip rectangle (what a user can read).
