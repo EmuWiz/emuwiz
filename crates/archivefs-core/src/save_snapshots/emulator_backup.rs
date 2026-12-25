@@ -14,9 +14,14 @@
 //!   is not known, every file verified, published by one rename. A place not
 //!   there yet (the emulator never opened) is recorded as such, so a later
 //!   "go back" knows nothing was lost there.
-//! - [`restore_emulator_backup`] first backs up what is there now (the same
-//!   way), then puts every place back, verifies it, and rolls back the places
-//!   already swapped if any step fails.
+//! - [`restore_emulator_backup`] puts back the settings only (the usual way
+//!   back to the older version) or the settings and saves (its own press,
+//!   after [`newer_save_files`] is said). It first backs up what is there now
+//!   (the same way), then swaps every chosen folder, checks it, and puts back
+//!   and checks the folders already swapped if anything differs or fails.
+//! - One backup or restore of an emulator at a time (a lock file), and
+//!   [`recover_interrupted_restores`] settles what one that stopped part-way
+//!   left behind before anything else runs.
 //!
 //! Settings can hold sign-ins: copies are only the user's (folders 0700,
 //! files 0600), and no message, error or manifest names a file inside a
@@ -31,9 +36,10 @@ use crate::persistent_state_inventory::StateEmulator;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, UNIX_EPOCH},
 };
 
 #[cfg(test)]
@@ -45,6 +51,9 @@ const SPACE_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
 /// not read and the layout counts as not known.
 const MAX_SETTINGS_READ: u64 = 1024 * 1024;
 const GROUP_FILE: &str = "emulator-backup.json";
+const LOCK_FILE: &str = ".lock";
+const LINK: &str =
+    "One of the emulator's folders is a shortcut, which EmuWiz does not follow for backups.";
 static NEXT_BACKUP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +148,7 @@ pub struct EmulatorRestore {
     /// What was there before, kept first.
     pub before: EmulatorBackup,
     pub restored_backup_id: String,
+    pub scope: RestoreScope,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,10 +156,20 @@ pub enum EmulatorBackupError {
     EmulatorRunning,
     EmulatorUseUnknown,
     NotKnown(String),
-    InsufficientSpace { available: u64, required: u64 },
+    InsufficientSpace {
+        available: u64,
+        required: u64,
+    },
     SpaceUnknown,
+    /// Another backup or restore of this emulator is running.
+    Busy,
+    /// Something a restore that stopped part-way left behind needs the
+    /// person (the sentence says what).
+    NeedsAttention(String),
     CopyFailed(String),
     VerifyFailed(String),
+    /// The backup itself no longer checks out; nothing was changed.
+    Damaged(String),
     RestoreFailed(String),
 }
 
@@ -178,15 +198,19 @@ impl std::fmt::Display for EmulatorBackupError {
                 f,
                 "EmuWiz could not tell how much space is free for the backup. Nothing was copied."
             ),
-            Self::CopyFailed(what) => {
-                write!(
-                    f,
-                    "The backup could not be made ({what}). Nothing was kept."
-                )
-            }
+            Self::Busy => write!(
+                f,
+                "EmuWiz is already backing up or putting back this emulator's settings and saves. Wait for that to finish and try again."
+            ),
+            Self::NeedsAttention(what) => write!(f, "{what}"),
+            Self::CopyFailed(what) => write!(f, "The backup could not be made: {what}."),
             Self::VerifyFailed(what) => write!(
                 f,
-                "The backup copy did not match the original ({what}). Nothing was kept."
+                "The backup could not be made: a copied file came out different from the original in {what}."
+            ),
+            Self::Damaged(what) => write!(
+                f,
+                "This backup is damaged ({what}), so it was not put back. Nothing was changed."
             ),
             Self::RestoreFailed(what) => write!(f, "{what}"),
         }
@@ -207,35 +231,47 @@ pub fn default_emulator_backup_root() -> crate::Result<PathBuf> {
 /// The settings files and save folders of one emulator profile, or why they
 /// are not known.
 pub fn emulator_places(emulator: StateEmulator, profile_root: &Path) -> EmulatorPlaces {
-    places_with(emulator, profile_root, data_home().as_deref())
+    places_with(emulator, profile_root, &Homes::from_environment())
 }
 
-fn data_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
+/// The person's ordinary settings and data folders (XDG), used only to tell
+/// whether an emulator folder is the ordinary one.
+#[derive(Clone, Debug, Default)]
+struct Homes {
+    config: Option<PathBuf>,
+    data: Option<PathBuf>,
+}
+
+impl Homes {
+    fn from_environment() -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        let xdg = |name: &str, fallback: &str| {
+            std::env::var_os(name)
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
-                .map(|home| home.join(".local/share"))
-        })
+                .or_else(|| home.as_ref().map(|home| home.join(fallback)))
+        };
+        Self {
+            config: xdg("XDG_CONFIG_HOME", ".config"),
+            data: xdg("XDG_DATA_HOME", ".local/share"),
+        }
+    }
 }
 
-fn places_with(emulator: StateEmulator, root: &Path, data_home: Option<&Path>) -> EmulatorPlaces {
+fn places_with(emulator: StateEmulator, root: &Path, homes: &Homes) -> EmulatorPlaces {
     if !root.is_absolute() || root.parent().is_none() {
         return EmulatorPlaces::NotKnown(
-            "The emulator's folder is not a usable absolute folder.".into(),
+            "EmuWiz could not tell where the emulator's folder is.".into(),
         );
     }
     if fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
-        return EmulatorPlaces::NotKnown(
-            "The emulator's folder is a link; EmuWiz does not follow links for backups.".into(),
-        );
+        return EmulatorPlaces::NotKnown(LINK.into());
     }
     let places = match emulator {
         StateEmulator::Ppsspp => ppsspp(root),
-        StateEmulator::Cemu => cemu(root, data_home),
+        StateEmulator::Cemu => cemu(root, homes),
         StateEmulator::Pcsx2 => pcsx2(root),
         StateEmulator::DuckStation => duckstation(root),
         StateEmulator::Rpcs3 => rpcs3(root),
@@ -248,10 +284,7 @@ fn places_with(emulator: StateEmulator, root: &Path, data_home: Option<&Path>) -
         Ok(places) => {
             for place in &places {
                 if fs::symlink_metadata(&place.path).is_ok_and(|m| m.file_type().is_symlink()) {
-                    return EmulatorPlaces::NotKnown(
-                        "One of the emulator's folders is a link; EmuWiz does not follow links for backups."
-                            .into(),
-                    );
+                    return EmulatorPlaces::NotKnown(LINK.into());
                 }
             }
             EmulatorPlaces::Known(places)
@@ -313,7 +346,29 @@ fn ppsspp(root: &Path) -> Result<Vec<EmulatorPlace>, String> {
 /// therefore never copied whole. A data folder set in `settings.xml` is used;
 /// one that is set but missing, or a used Cemu whose data folder cannot be
 /// found, is not known.
-fn cemu(root: &Path, data_home: Option<&Path>) -> Result<Vec<EmulatorPlace>, String> {
+/// Cemu's own data folder when `settings.xml` names none, taken from where
+/// this Cemu's settings are: the ordinary data folder only for the ordinary
+/// settings folder, a Flatpak's own data folder for a Flatpak's settings
+/// folder, otherwise nothing (only a folder inside the Cemu folder counts),
+/// so one installation's settings are never paired with another's saves.
+fn cemu_default_mlc(root: &Path, homes: &Homes) -> Option<PathBuf> {
+    if let (Some(config), Some(data)) = (&homes.config, &homes.data)
+        && config.join("Cemu") == root
+    {
+        return Some(data.join("Cemu/mlc01"));
+    }
+    // <home>/.var/app/<id>/config/Cemu → <home>/.var/app/<id>/data/Cemu/mlc01
+    let config = root.parent()?;
+    let app = config.parent()?;
+    let apps = app.parent()?;
+    let flatpak = root.file_name()? == "Cemu"
+        && config.file_name()? == "config"
+        && apps.file_name()? == "app"
+        && apps.parent()?.file_name()? == ".var";
+    flatpak.then(|| app.join("data/Cemu/mlc01"))
+}
+
+fn cemu(root: &Path, homes: &Homes) -> Result<Vec<EmulatorPlace>, String> {
     let config = root.join("settings.xml");
     let opened = config.exists();
     let mlc = match xml_tag(&config, "mlc_path")? {
@@ -321,7 +376,7 @@ fn cemu(root: &Path, data_home: Option<&Path>) -> Result<Vec<EmulatorPlace>, Str
             let set = PathBuf::from(set);
             if !set.is_absolute() || !set.is_dir() {
                 return Err(
-                    "Cemu's data folder is set to a folder that is not there; EmuWiz cannot back up its saves."
+                    "Cemu is set to keep its game data in a folder that is not there, so EmuWiz cannot tell where its saves are."
                         .into(),
                 );
             }
@@ -329,17 +384,17 @@ fn cemu(root: &Path, data_home: Option<&Path>) -> Result<Vec<EmulatorPlace>, Str
         }
         None => {
             let portable = root.join("mlc01");
-            let default = data_home.map(|home| home.join("Cemu/mlc01"));
+            let default = cemu_default_mlc(root, homes);
             if portable.is_dir() {
                 portable
-            } else if let Some(default) = default.filter(|path| path.is_dir()) {
+            } else if let Some(default) = default.filter(|path| path.is_dir() || !opened) {
                 default
             } else if !opened {
                 // Never opened: nothing to keep anywhere yet.
                 portable
             } else {
                 return Err(
-                    "EmuWiz could not find Cemu's data folder, so it cannot tell where its saves are."
+                    "EmuWiz could not find the folder where Cemu keeps its game data, so it cannot tell where its saves are."
                         .into(),
                 );
             }
@@ -423,18 +478,20 @@ fn rpcs3(root: &Path) -> Result<Vec<EmulatorPlace>, String> {
     ])
 }
 
+const UNREADABLE: &str = "One of the emulator's settings files could not be read, so EmuWiz cannot tell where its settings and saves are.";
+
 /// A small settings file's text, `None` when it is not there. Too large or
 /// unreadable is an error (the layout is then not known).
 fn read_small(path: &Path) -> Result<Option<String>, String> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("An emulator settings file could not be read.".into()),
+        Err(_) => return Err(UNREADABLE.into()),
         Ok(meta) if !meta.is_file() || meta.len() > MAX_SETTINGS_READ => {
-            return Err("An emulator settings file is not a small regular file.".into());
+            return Err(UNREADABLE.into());
         }
         Ok(_) => {}
     }
-    let bytes = fs::read(path).map_err(|_| "An emulator settings file could not be read.")?;
+    let bytes = fs::read(path).map_err(|_| UNREADABLE)?;
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
@@ -475,10 +532,10 @@ fn xml_tag(path: &Path, tag: &str) -> Result<Option<String>, String> {
     };
     let rest = &text[start + open.len()..];
     let Some(end) = rest.find(&close) else {
-        return Err("An emulator settings file could not be read.".into());
+        return Err(UNREADABLE.into());
     };
     let value = quick_xml::escape::unescape(rest[..end].trim())
-        .map_err(|_| "An emulator settings file could not be read.")?
+        .map_err(|_| UNREADABLE)?
         .trim()
         .to_string();
     Ok((!value.is_empty()).then_some(value))
@@ -492,6 +549,8 @@ pub struct BackupSummary {
     pub files: usize,
     /// Places that do not exist yet (nothing to keep there).
     pub empty_places: usize,
+    /// Plain words for what is taken.
+    pub taken: &'static str,
     /// Plain words for what is deliberately not taken.
     pub not_taken: &'static str,
 }
@@ -511,7 +570,8 @@ pub fn backup_summary(
         saves_bytes: 0,
         files: 0,
         empty_places: 0,
-        not_taken: "Installed games, game updates and add-ons, caches, shader caches and texture packs are not taken.",
+        taken: "Taken: the emulator's main settings and controls, its saves and its save states.",
+        not_taken: "Not taken: settings made for single games, trophies and achievements, installed games, game updates and add-ons, caches, shader caches and texture packs.",
     };
     for (index, place) in places.iter().enumerate() {
         if fs::symlink_metadata(&place.path).is_err() {
@@ -520,7 +580,7 @@ pub fn backup_summary(
         }
         let entries = super::collect_files(&place.path).map_err(|error| {
             EmulatorBackupError::CopyFailed(format!(
-                "{}: {}",
+                "{} {}. Nothing was copied",
                 describe(place, index),
                 reason(&error)
             ))
@@ -568,32 +628,65 @@ fn describe(place: &EmulatorPlace, index: usize) -> String {
         PlaceKind::Settings => "settings",
         PlaceKind::Saves => "saves",
     };
-    format!("{kind}, place {}", index + 1)
+    format!("the {kind} (folder {})", index + 1)
 }
 
 /// Why a snapshot failed, without any path or file name.
 fn reason(error: &SaveSnapshotError) -> &'static str {
     match error {
-        SaveSnapshotError::Io { .. } => "a file could not be read or written",
-        SaveSnapshotError::InvalidPath { .. } => "a link or unsafe path is inside",
-        SaveSnapshotError::SourceChanged(_) => "it changed while it was copied",
-        SaveSnapshotError::InsufficientSpace { .. } => "not enough free space",
+        SaveSnapshotError::Io { .. } => "could not be read or written",
+        SaveSnapshotError::InvalidPath { .. } => "holds a shortcut, which EmuWiz does not follow",
+        SaveSnapshotError::SourceChanged(_) => {
+            "changed while it was copied (is the emulator open?)"
+        }
+        SaveSnapshotError::InsufficientSpace { .. } => "needs more free space than there is",
         SaveSnapshotError::EmulatorRunning
         | SaveSnapshotError::CardInUse
-        | SaveSnapshotError::EmulatorUseUnknown => "the emulator may be using it",
-        SaveSnapshotError::TooManyFiles => "it holds more files than a backup may",
-        SaveSnapshotError::TooLarge => "it is larger than a backup may be",
-        SaveSnapshotError::Serialization(_) => "its record could not be written",
+        | SaveSnapshotError::EmulatorUseUnknown => "may be in use by the emulator",
+        // MAX_SNAPSHOT_FILES and MAX_SNAPSHOT_BYTES (a known limit).
+        SaveSnapshotError::TooManyFiles => {
+            "holds more than 4,096 files, more than one backup can take; nothing of yours is wrong"
+        }
+        SaveSnapshotError::TooLarge => {
+            "is larger than 4 GB, more than one backup can take; nothing of yours is wrong"
+        }
+        SaveSnapshotError::Serialization(_) => "could not have its list of files saved",
     }
 }
 
+/// Names (relative), sizes and times of a folder's files; a single file is
+/// one entry with an empty name, so a file looks the same under any name.
 type Look = Vec<(PathBuf, u64, Option<std::time::SystemTime>)>;
 
-fn look(entries: &[(PathBuf, fs::Metadata)]) -> Look {
-    entries
-        .iter()
-        .map(|(relative, meta)| (relative.clone(), meta.len(), meta.modified().ok()))
-        .collect()
+fn look_at(path: &Path) -> Result<Option<Look>, String> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("a folder could not be read".into()),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err("a folder is a shortcut, which EmuWiz does not follow".into())
+        }
+        Ok(meta) if meta.is_file() => Ok(Some(vec![(
+            PathBuf::new(),
+            meta.len(),
+            meta.modified().ok(),
+        )])),
+        Ok(_) => super::collect_files(path)
+            .map(|entries| {
+                Some(
+                    entries
+                        .iter()
+                        .map(|(relative, meta)| {
+                            (relative.clone(), meta.len(), meta.modified().ok())
+                        })
+                        .collect(),
+                )
+            })
+            .map_err(|error| format!("a folder {}", reason(&error))),
+    }
+}
+
+fn is_file_look(look: &Look) -> bool {
+    matches!(look.as_slice(), [(name, _, _)] if name.as_os_str().is_empty())
 }
 
 fn private_dir(path: &Path) -> Result<(), EmulatorBackupError> {
@@ -602,10 +695,14 @@ fn private_dir(path: &Path) -> Result<(), EmulatorBackupError> {
         .mode(0o700)
         .create(path)
         .map_err(|_| {
-            EmulatorBackupError::CopyFailed("the backup folder could not be made".into())
+            EmulatorBackupError::CopyFailed(
+                "EmuWiz's backup folder could not be made. Nothing was copied".into(),
+            )
         })?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|_| {
-        EmulatorBackupError::CopyFailed("the backup folder could not be made private".into())
+        EmulatorBackupError::CopyFailed(
+            "EmuWiz's backup folder could not be made private. Nothing was copied".into(),
+        )
     })
 }
 
@@ -634,53 +731,38 @@ fn back_up(
         EmulatorPlaces::Known(places) => places,
         EmulatorPlaces::NotKnown(why) => return Err(EmulatorBackupError::NotKnown(why)),
     };
-    back_up_places(request, purpose, space, places, after_place)
+    let (_lock, dir) = lock_emulator(&request.storage_root, request.emulator)?;
+    settle(request.emulator, &request.profile_root, &dir)?;
+    back_up_places(request, purpose, space, places, after_place).map(|(backup, _)| backup)
 }
 
+/// Copies `places` (the caller holds the emulator's lock). Returns the backup
+/// and what each folder looked like when it was copied (`None`: not there).
 fn back_up_places(
     request: &EmulatorBackupRequest,
     purpose: BackupPurpose,
     space: &dyn RestoreSpaceProvider,
     places: Vec<EmulatorPlace>,
     after_place: &mut dyn FnMut(usize),
-) -> Result<EmulatorBackup, EmulatorBackupError> {
+) -> Result<(EmulatorBackup, Vec<Option<Look>>), EmulatorBackupError> {
     use_check(request.emulator_use)?;
     // Measure first: nothing is written before the space is known.
-    let mut measured = Vec::with_capacity(places.len());
     let mut first_look = Vec::with_capacity(places.len());
     let mut required = 0u64;
     for (index, place) in places.iter().enumerate() {
-        match fs::symlink_metadata(&place.path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                measured.push(None);
-                first_look.push(None);
-            }
-            Err(_) => {
-                return Err(EmulatorBackupError::CopyFailed(format!(
-                    "{}: it could not be read",
-                    describe(place, index)
-                )));
-            }
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(EmulatorBackupError::NotKnown(
-                    "One of the emulator's folders is a link; EmuWiz does not follow links for backups."
-                        .into(),
-                ));
-            }
-            Ok(meta) => {
-                let entries = super::collect_files(&place.path).map_err(|error| {
-                    EmulatorBackupError::CopyFailed(format!(
-                        "{}: {}",
-                        describe(place, index),
-                        reason(&error)
-                    ))
-                })?;
-                let size = entries.iter().map(|(_, m)| m.len()).sum::<u64>();
-                required = required.saturating_add(size);
-                measured.push(Some(meta.is_file()));
-                first_look.push(Some(look(&entries)));
-            }
+        if fs::symlink_metadata(&place.path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(EmulatorBackupError::NotKnown(LINK.into()));
         }
+        let seen = look_at(&place.path).map_err(|why| {
+            EmulatorBackupError::CopyFailed(format!(
+                "{}: {why}. Nothing was copied",
+                describe(place, index)
+            ))
+        })?;
+        if let Some(seen) = &seen {
+            required = required.saturating_add(seen.iter().map(|(_, size, _)| *size).sum());
+        }
+        first_look.push(seen);
     }
     private_dir(&request.storage_root)?;
     let available = space
@@ -709,14 +791,15 @@ fn back_up_places(
     let partial = emulator_dir.join(format!(".{backup_id}.partial"));
     if final_dir.exists() || partial.exists() {
         return Err(EmulatorBackupError::CopyFailed(
-            "a backup with the same name already exists".into(),
+            "a backup with the same name already exists. Nothing was copied".into(),
         ));
     }
     private_dir(&partial)?;
+    let not_saved = || EmulatorBackupError::CopyFailed("it could not be saved safely".into());
     let made = (|| -> Result<EmulatorBackup, EmulatorBackupError> {
         let mut backed = Vec::with_capacity(places.len());
-        for (index, (place, was_file)) in places.iter().zip(&measured).enumerate() {
-            let Some(was_file) = *was_file else {
+        for (index, (place, seen)) in places.iter().zip(&first_look).enumerate() {
+            let Some(seen) = seen else {
                 backed.push(BackedUpPlace {
                     place: place.clone(),
                     existed: false,
@@ -727,6 +810,20 @@ fn back_up_places(
                 });
                 continue;
             };
+            let was_file = is_file_look(seen);
+            if seen.is_empty() {
+                // An empty folder: nothing to copy, but it is put back.
+                backed.push(BackedUpPlace {
+                    place: place.clone(),
+                    existed: true,
+                    was_file: false,
+                    snapshot: None,
+                    size_bytes: 0,
+                    files: 0,
+                });
+                after_place(index);
+                continue;
+            }
             let folder = format!("place-{index}");
             let snapshot = super::create_snapshot(&SaveSnapshotRequest {
                 location: SaveLocation {
@@ -734,9 +831,8 @@ fn back_up_places(
                     emulator: Some(request.emulator.as_str().to_string()),
                     profile: None,
                     artifact_type: match place.kind {
-                        PlaceKind::Settings => SaveArtifactType::Other,
-                        PlaceKind::Saves if was_file => SaveArtifactType::Other,
-                        PlaceKind::Saves => SaveArtifactType::SaveDirectory,
+                        PlaceKind::Saves if !was_file => SaveArtifactType::SaveDirectory,
+                        _ => SaveArtifactType::Other,
                     },
                     provenance: SaveProvenance::EmulatorProfile,
                 },
@@ -750,7 +846,7 @@ fn back_up_places(
             })
             .map_err(|error| {
                 EmulatorBackupError::CopyFailed(format!(
-                    "{}: {}",
+                    "{} {}",
                     describe(place, index),
                     reason(&error)
                 ))
@@ -767,21 +863,12 @@ fn back_up_places(
             });
             after_place(index);
         }
-        // Every place once more as a whole: a file changed, added or removed
+        // Every folder once more as a whole: a file changed, added or removed
         // after its own copy means the backup is not one moment's state.
         for (index, (place, first)) in places.iter().zip(&first_look).enumerate() {
-            let now = match fs::symlink_metadata(&place.path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(_) => Some(Vec::new()),
-                Ok(_) => Some(
-                    super::collect_files(&place.path)
-                        .map(|entries| look(&entries))
-                        .unwrap_or_default(),
-                ),
-            };
-            if &now != first {
+            if look_at(&place.path).ok().as_ref() != Some(first) {
                 return Err(EmulatorBackupError::CopyFailed(format!(
-                    "{}: it changed while it was copied",
+                    "{} changed while it was copied (is the emulator open?)",
                     describe(place, index)
                 )));
             }
@@ -797,29 +884,37 @@ fn back_up_places(
             places: backed,
             storage_path: final_dir.clone(),
         };
-        let bytes = serde_json::to_vec_pretty(&backup).map_err(|_| {
-            EmulatorBackupError::CopyFailed("the backup record could not be written".into())
-        })?;
-        super::write_file(&partial.join(GROUP_FILE), &bytes).map_err(|_| {
-            EmulatorBackupError::CopyFailed("the backup record could not be written".into())
-        })?;
-        make_private(&partial).map_err(|_| {
-            EmulatorBackupError::CopyFailed("the backup could not be made private".into())
-        })?;
-        fs::rename(&partial, &final_dir).map_err(|_| {
-            EmulatorBackupError::CopyFailed("the backup could not be published".into())
-        })?;
+        let bytes = serde_json::to_vec_pretty(&backup).map_err(|_| not_saved())?;
+        super::write_file(&partial.join(GROUP_FILE), &bytes).map_err(|_| not_saved())?;
+        make_private(&partial).map_err(|_| not_saved())?;
+        fs::rename(&partial, &final_dir).map_err(|_| not_saved())?;
         for dir in [&final_dir, &emulator_dir] {
-            super::sync_parent(dir).map_err(|_| {
-                EmulatorBackupError::CopyFailed("the backup could not be made durable".into())
-            })?;
+            super::sync_parent(dir).map_err(|_| not_saved())?;
         }
         Ok(backup)
     })();
-    if made.is_err() {
-        let _ = fs::remove_dir_all(&partial);
+    match made {
+        Ok(backup) => Ok((backup, first_look)),
+        Err(error) => {
+            // Say "nothing was kept" only once the half-made folder is gone.
+            let gone =
+                fs::remove_dir_all(&partial).is_ok() || fs::symlink_metadata(&partial).is_err();
+            let ending = if gone {
+                "No backup was kept"
+            } else {
+                "An unfinished copy is still in EmuWiz's own private folder; EmuWiz removes it before the next backup or restore of this emulator"
+            };
+            Err(match error {
+                EmulatorBackupError::CopyFailed(what) => {
+                    EmulatorBackupError::CopyFailed(format!("{what}. {ending}"))
+                }
+                EmulatorBackupError::VerifyFailed(what) => {
+                    EmulatorBackupError::VerifyFailed(format!("{what}. {ending}"))
+                }
+                other => other,
+            })
+        }
     }
-    made
 }
 
 /// Every emulator backup kept under `storage_root`, newest first. A folder
@@ -831,17 +926,7 @@ pub fn list_emulator_backups(storage_root: &Path) -> Vec<EmulatorBackup> {
         return found;
     };
     for emulator in emulators.flatten() {
-        let Ok(backups) = fs::read_dir(emulator.path()) else {
-            continue;
-        };
-        for backup in backups.flatten() {
-            if backup.file_name().to_string_lossy().starts_with('.') {
-                continue;
-            }
-            if let Some(loaded) = load_backup(&backup.path()) {
-                found.push(loaded);
-            }
-        }
+        found.extend(backups_in(&emulator.path()));
     }
     found.sort_by(|a, b| {
         b.made_unix_seconds
@@ -849,6 +934,18 @@ pub fn list_emulator_backups(storage_root: &Path) -> Vec<EmulatorBackup> {
             .then_with(|| b.backup_id.cmp(&a.backup_id))
     });
     found
+}
+
+/// The published backups in one emulator's folder (hidden names skipped).
+fn backups_in(dir: &Path) -> Vec<EmulatorBackup> {
+    let Ok(backups) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    backups
+        .flatten()
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|entry| load_backup(&entry.path()))
+        .collect()
 }
 
 fn load_backup(folder: &Path) -> Option<EmulatorBackup> {
@@ -862,9 +959,9 @@ fn load_snapshot(folder: &Path) -> Result<SaveSnapshot, EmulatorBackupError> {
     let text = read_small(&folder.join("manifest.json"))
         .ok()
         .flatten()
-        .ok_or_else(|| EmulatorBackupError::VerifyFailed("a backup record is missing".into()))?;
+        .ok_or_else(|| EmulatorBackupError::Damaged("its list of files is missing".into()))?;
     let manifest: SaveSnapshotManifest = serde_json::from_str(&text)
-        .map_err(|_| EmulatorBackupError::VerifyFailed("a backup record is damaged".into()))?;
+        .map_err(|_| EmulatorBackupError::Damaged("its list of files is damaged".into()))?;
     Ok(SaveSnapshot {
         manifest,
         storage_path: folder.to_path_buf(),
@@ -872,8 +969,222 @@ fn load_snapshot(folder: &Path) -> Result<SaveSnapshot, EmulatorBackupError> {
 }
 
 // ---------------------------------------------------------------------------
+// One at a time, and what an interrupted restore left behind
+// ---------------------------------------------------------------------------
+
+/// Held for a whole backup, restore or clean-up of one emulator. The lock is
+/// an flock on a descriptor std opens close-on-exec, so no program EmuWiz
+/// starts meanwhile keeps it after we are done.
+struct EmulatorLock {
+    _file: fs::File,
+}
+
+fn lock_emulator(
+    storage_root: &Path,
+    emulator: StateEmulator,
+) -> Result<(EmulatorLock, PathBuf), EmulatorBackupError> {
+    private_dir(storage_root)?;
+    let dir = storage_root.join(super::safe_component(emulator.as_str()));
+    private_dir(&dir)?;
+    let not_started = || {
+        EmulatorBackupError::CopyFailed("EmuWiz could not start safely. Nothing was copied".into())
+    };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join(LOCK_FILE))
+        .map_err(|_| not_started())?;
+    match file.try_lock() {
+        Ok(()) => Ok((EmulatorLock { _file: file }, dir)),
+        Err(fs::TryLockError::WouldBlock) => Err(EmulatorBackupError::Busy),
+        Err(_) => Err(not_started()),
+    }
+}
+
+/// What [`recover_interrupted_restores`] found and did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// Folders missing after a restore stopped part-way, put back as they
+    /// were.
+    pub put_back: Vec<PlaceKind>,
+    /// Folders that already had the restored copy when the restore stopped;
+    /// what was there before is in the backup made just before that restore
+    /// (checked file by file before the hidden copy was removed).
+    pub kept_restored: Vec<PlaceKind>,
+    /// Unfinished copies removed: half-made backups in EmuWiz's own folder
+    /// and hidden copies beside the emulator's folders that are also in a
+    /// checked backup.
+    pub removed_copies: usize,
+    /// Hidden folders EmuWiz could not settle. Backups and restores of this
+    /// emulator are refused until they are.
+    pub needs_attention: Vec<PlaceKind>,
+}
+
+impl RecoveryReport {
+    /// A plain sentence for the page, or `None` when nothing was found.
+    pub fn message(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if !self.put_back.is_empty() || !self.kept_restored.is_empty() {
+            parts.push(
+                "A restore of this emulator stopped part-way earlier. EmuWiz finished tidying it up: \
+                 what was there before is kept in the backup made just before that restore."
+                    .to_string(),
+            );
+        }
+        if !self.put_back.is_empty() {
+            parts.push(format!(
+                "The emulator's {} folder was put back as it was.",
+                kinds(&self.put_back)
+            ));
+        }
+        if !self.kept_restored.is_empty() {
+            parts.push(format!(
+                "The emulator's {} folder kept the restored copy.",
+                kinds(&self.kept_restored)
+            ));
+        }
+        if !self.needs_attention.is_empty() {
+            parts.push(format!(
+                "Beside the emulator's {} folder is a hidden folder whose name contains \"emuwiz-old\" \
+                 holding files that are not all in a backup. EmuWiz left it there and will not back up \
+                 or restore this emulator until it is gone: open the emulator's folder, move what you \
+                 need out of it, then delete it.",
+                kinds(&self.needs_attention)
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+fn kinds(list: &[PlaceKind]) -> &'static str {
+    match (
+        list.contains(&PlaceKind::Settings),
+        list.contains(&PlaceKind::Saves),
+    ) {
+        (true, true) => "settings and saves",
+        (true, false) => "settings",
+        _ => "saves",
+    }
+}
+
+/// Settles what a restore or backup that stopped part-way (EmuWiz closed,
+/// power lost) left behind for this emulator. The pages call it when they
+/// open; every backup and restore calls it first and is refused while
+/// anything needs attention.
+pub fn recover_interrupted_restores(
+    emulator: StateEmulator,
+    profile_root: &Path,
+    storage_root: &Path,
+) -> Result<RecoveryReport, EmulatorBackupError> {
+    if !storage_root
+        .join(super::safe_component(emulator.as_str()))
+        .is_dir()
+    {
+        return Ok(RecoveryReport::default());
+    }
+    let (_lock, dir) = lock_emulator(storage_root, emulator)?;
+    Ok(recover_locked(emulator, profile_root, &dir))
+}
+
+fn settle(
+    emulator: StateEmulator,
+    profile_root: &Path,
+    dir: &Path,
+) -> Result<(), EmulatorBackupError> {
+    let report = recover_locked(emulator, profile_root, dir);
+    if report.needs_attention.is_empty() {
+        Ok(())
+    } else {
+        Err(EmulatorBackupError::NeedsAttention(
+            report.message().unwrap_or_default(),
+        ))
+    }
+}
+
+fn recover_locked(emulator: StateEmulator, profile_root: &Path, dir: &Path) -> RecoveryReport {
+    let mut report = RecoveryReport::default();
+    // Half-made backups: never listed; under the lock none is being made.
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') && name.ends_with(".partial") {
+                remove_any(&entry.path());
+                report.removed_copies += 1;
+            }
+        }
+    }
+    for backup in backups_in(dir) {
+        if backup.purpose != BackupPurpose::BeforeRestore
+            || backup.emulator != emulator.as_str()
+            || backup.profile_root != profile_root
+        {
+            continue;
+        }
+        let token = backup.backup_id.as_str();
+        for place in &backup.places {
+            let target = &place.place.path;
+            let kind = place.place.kind;
+            if let Some(stage) = beside(target, "stage", token)
+                && fs::symlink_metadata(&stage).is_ok()
+            {
+                remove_any(&stage);
+                report.removed_copies += 1;
+            }
+            let Some(aside) = beside(target, "old", token) else {
+                continue;
+            };
+            if fs::symlink_metadata(&aside).is_err() {
+                continue;
+            }
+            if fs::symlink_metadata(target).is_err() {
+                if fs::rename(&aside, target).is_ok() {
+                    report.put_back.push(kind);
+                } else {
+                    report.needs_attention.push(kind);
+                }
+                continue;
+            }
+            // The restored copy is in place; the hidden one may go only if
+            // the backup made just before holds every file of it.
+            let kept = content_of(&backup, place)
+                .is_ok_and(|content| holds(&aside, &content, place.was_file));
+            if kept {
+                remove_any(&aside);
+                report.removed_copies += 1;
+                report.kept_restored.push(kind);
+            } else {
+                report.needs_attention.push(kind);
+            }
+        }
+    }
+    report
+}
+
+// ---------------------------------------------------------------------------
 // Restore
 // ---------------------------------------------------------------------------
+
+/// Which kinds of folder a restore puts back. Folders of a kind not chosen
+/// are not touched at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreScope {
+    /// Going back to the older version: its settings come back, newer
+    /// progress stays where it is.
+    SettingsOnly,
+    /// Also puts the older saves back (its own press: say
+    /// [`newer_save_files`] first). The newer ones are kept in the backup
+    /// made just before.
+    SettingsAndSaves,
+}
+
+impl RestoreScope {
+    fn takes(self, kind: PlaceKind) -> bool {
+        kind == PlaceKind::Settings || self == RestoreScope::SettingsAndSaves
+    }
+}
 
 fn emulator_named(name: &str) -> Option<StateEmulator> {
     [
@@ -905,121 +1216,283 @@ fn remove_any(path: &Path) {
     }
 }
 
-/// Writes the snapshot's files at `stage` (a file, or a folder tree) and
-/// checks every one against the snapshot.
+/// What one folder of a backup holds.
+enum Content {
+    Absent,
+    EmptyFolder,
+    Copy(SaveSnapshot),
+}
+
+/// The folder's content in `backup`, its copy checked file by file.
+fn content_of(
+    backup: &EmulatorBackup,
+    place: &BackedUpPlace,
+) -> Result<Content, EmulatorBackupError> {
+    match (&place.snapshot, place.existed) {
+        (Some(relative), true) => {
+            let snapshot = load_snapshot(&backup.storage_path.join(relative))?;
+            super::verify_snapshot(&snapshot).map_err(|_| {
+                EmulatorBackupError::Damaged("a copied file no longer matches".into())
+            })?;
+            Ok(Content::Copy(snapshot))
+        }
+        (None, true) if !place.was_file && place.files == 0 => Ok(Content::EmptyFolder),
+        (None, false) => Ok(Content::Absent),
+        _ => Err(EmulatorBackupError::Damaged(
+            "its list of files is damaged".into(),
+        )),
+    }
+}
+
+/// True when `path` holds exactly `content`: the same files (no more, no
+/// fewer) with the same bytes.
+fn holds(path: &Path, content: &Content, was_file: bool) -> bool {
+    let meta = fs::symlink_metadata(path);
+    match content {
+        Content::Absent => meta.is_err(),
+        Content::EmptyFolder => {
+            meta.is_ok_and(|m| m.is_dir())
+                && super::collect_files(path).is_ok_and(|files| files.is_empty())
+        }
+        Content::Copy(snapshot) => {
+            let same = |file: &Path, sha256: &str| {
+                super::hash_and_metadata(file).is_ok_and(|(_, digest, _)| digest == sha256)
+            };
+            if was_file {
+                let [artifact] = snapshot.manifest.artifacts.as_slice() else {
+                    return false;
+                };
+                return meta.is_ok_and(|m| m.is_file()) && same(path, &artifact.sha256);
+            }
+            if !meta.is_ok_and(|m| m.is_dir()) {
+                return false;
+            }
+            let Ok(entries) = super::collect_files(path) else {
+                return false;
+            };
+            let mut found: Vec<&PathBuf> = entries.iter().map(|(relative, _)| relative).collect();
+            let mut wanted: Vec<&PathBuf> = snapshot
+                .manifest
+                .artifacts
+                .iter()
+                .map(|artifact| &artifact.relative_path)
+                .collect();
+            found.sort();
+            wanted.sort();
+            found == wanted
+                && snapshot.manifest.artifacts.iter().all(|artifact| {
+                    super::safe_join(path, &artifact.relative_path)
+                        .is_ok_and(|file| same(&file, &artifact.sha256))
+                })
+        }
+    }
+}
+
+/// Writes the folder's content at `stage` (a file, or a folder tree), every
+/// file checked against the backup and given back its original time.
 fn materialize(
-    snapshot: &SaveSnapshot,
+    content: &Content,
     was_file: bool,
     kind: PlaceKind,
     stage: &Path,
 ) -> Result<(), String> {
-    let files = snapshot.storage_path.join("files");
     let mode = match kind {
         PlaceKind::Settings => 0o600,
         PlaceKind::Saves => 0o644,
     };
+    let snapshot = match content {
+        Content::Absent => return Ok(()),
+        Content::EmptyFolder => {
+            return fs::DirBuilder::new()
+                .mode(0o755)
+                .create(stage)
+                .map_err(|_| "a folder could not be made".into());
+        }
+        Content::Copy(snapshot) => snapshot,
+    };
+    let files = snapshot.storage_path.join("files");
+    let unsafe_name = |_| "the backup's list of files is damaged".to_string();
     if was_file {
         let [artifact] = snapshot.manifest.artifacts.as_slice() else {
-            return Err("a backed-up file is not one file".into());
+            return Err("the backup's list of files is damaged".into());
         };
-        let source = super::safe_join(&files, &artifact.relative_path).map_err(|_| "unsafe")?;
-        copy_checked(&source, stage, &artifact.sha256, mode)?;
-        return Ok(());
+        let source = super::safe_join(&files, &artifact.relative_path).map_err(unsafe_name)?;
+        return copy_checked(&source, stage, artifact, mode);
     }
     fs::DirBuilder::new()
         .mode(0o755)
         .create(stage)
         .map_err(|_| "a folder could not be made")?;
     for artifact in &snapshot.manifest.artifacts {
-        let source = super::safe_join(&files, &artifact.relative_path).map_err(|_| "unsafe")?;
-        let target = super::safe_join(stage, &artifact.relative_path).map_err(|_| "unsafe")?;
+        let source = super::safe_join(&files, &artifact.relative_path).map_err(unsafe_name)?;
+        let target = super::safe_join(stage, &artifact.relative_path).map_err(unsafe_name)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|_| "a folder could not be made")?;
         }
-        copy_checked(&source, &target, &artifact.sha256, mode)?;
+        copy_checked(&source, &target, artifact, mode)?;
     }
     Ok(())
 }
 
-fn copy_checked(source: &Path, target: &Path, sha256: &str, mode: u32) -> Result<(), String> {
+fn copy_checked(
+    source: &Path,
+    target: &Path,
+    artifact: &super::SaveArtifact,
+    mode: u32,
+) -> Result<(), String> {
     fs::copy(source, target).map_err(|_| "a file could not be copied")?;
     fs::set_permissions(target, fs::Permissions::from_mode(mode))
         .map_err(|_| "a file could not be copied")?;
-    let file = fs::File::open(target).map_err(|_| "a file could not be checked")?;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(target)
+        .map_err(|_| "a file could not be checked")?;
+    // Save lists and sync tools go by the time: keep the original one.
+    if let Some(seconds) = artifact.modified_unix_seconds {
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+            .map_err(|_| "a file could not be copied")?;
+    }
     file.sync_all()
-        .map_err(|_| "a file could not be made durable")?;
+        .map_err(|_| "a file could not be saved safely")?;
     let (_, digest, _) =
         super::hash_and_metadata(target).map_err(|_| "a file could not be checked")?;
-    if digest != sha256 {
-        return Err("a copied file does not match the backup".into());
+    if digest != artifact.sha256 {
+        return Err("a copied file came out different from the backup".into());
     }
     Ok(())
 }
 
-/// Puts an emulator backup back. What is there now is backed up first (its
-/// own entry, [`BackupPurpose::BeforeRestore`]); then every place is staged
-/// and checked beside its live place, swapped in, and checked again. If any
-/// step fails, the places already swapped are put back as they were and
-/// nothing else changes.
+/// How many save files are newer than `backup` or exist only now: the newer
+/// progress a [`RestoreScope::SettingsAndSaves`] restore would replace (it is
+/// kept in the backup made just before). Said on the card before that press.
+pub fn newer_save_files(backup: &EmulatorBackup) -> Result<usize, EmulatorBackupError> {
+    let mut count = 0;
+    for (index, place) in backup.places.iter().enumerate() {
+        if place.place.kind != PlaceKind::Saves {
+            continue;
+        }
+        if fs::symlink_metadata(&place.place.path).is_err() {
+            continue;
+        }
+        let entries = super::collect_files(&place.place.path).map_err(|error| {
+            EmulatorBackupError::CopyFailed(format!(
+                "{} {}. Nothing was copied",
+                describe(&place.place, index),
+                reason(&error)
+            ))
+        })?;
+        let known: Vec<PathBuf> = match content_of(backup, place)? {
+            Content::Copy(snapshot) => snapshot
+                .manifest
+                .artifacts
+                .into_iter()
+                .map(|artifact| artifact.relative_path)
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (relative, meta) in entries {
+            let newer = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .is_some_and(|age| age.as_secs() > backup.made_unix_seconds);
+            if newer || !known.contains(&relative) {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Points a test can stop a restore at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Staged(usize),
+    SetAside(usize),
+}
+
+/// One folder being put back.
+struct Swap {
+    target: PathBuf,
+    kind: PlaceKind,
+    /// What the backup made just before saw there.
+    before_look: Option<Look>,
+    stage: Option<PathBuf>,
+    stage_look: Option<Look>,
+    aside: Option<PathBuf>,
+    put: bool,
+}
+
+/// Puts the chosen kinds of folder of an emulator backup back. What is there
+/// now is backed up first (its own entry, [`BackupPurpose::BeforeRestore`]);
+/// every folder is then prepared and checked beside its live folder, swapped
+/// in, and checked again. If anything differs or fails, the folders already
+/// swapped are put back and checked, and the sentence says what is certain.
 pub fn restore_emulator_backup(
     backup: &EmulatorBackup,
     storage_root: &Path,
     emulator_use: EmulatorUseStatus,
+    scope: RestoreScope,
 ) -> Result<EmulatorRestore, EmulatorBackupError> {
     restore_with(
         backup,
         storage_root,
         emulator_use,
+        scope,
         &FilesystemSpace,
         &mut |_| Ok(()),
     )
 }
 
+#[allow(clippy::needless_range_loop)] // swaps[index] is changed while &swaps is handed to undo
 fn restore_with(
     backup: &EmulatorBackup,
     storage_root: &Path,
     emulator_use: EmulatorUseStatus,
+    scope: RestoreScope,
     space: &dyn RestoreSpaceProvider,
-    fail_at: &mut dyn FnMut(usize) -> Result<(), String>,
+    hook: &mut dyn FnMut(Step) -> Result<(), String>,
 ) -> Result<EmulatorRestore, EmulatorBackupError> {
     use_check(emulator_use)?;
     let emulator = emulator_named(&backup.emulator).ok_or_else(|| {
-        EmulatorBackupError::NotKnown("This backup is of an emulator EmuWiz cannot restore.".into())
+        EmulatorBackupError::NotKnown(
+            "This backup is of an emulator EmuWiz cannot put back.".into(),
+        )
     })?;
-    // Every copy is checked before anything changes.
-    let mut snapshots = Vec::with_capacity(backup.places.len());
-    for (index, place) in backup.places.iter().enumerate() {
-        match (&place.snapshot, place.existed) {
-            (Some(relative), true) => {
-                let snapshot = load_snapshot(&backup.storage_path.join(relative))?;
-                super::verify_snapshot(&snapshot).map_err(|_| {
-                    EmulatorBackupError::VerifyFailed(describe(&place.place, index))
-                })?;
-                snapshots.push(Some(snapshot));
-            }
-            (None, false) => snapshots.push(None),
-            _ => {
-                return Err(EmulatorBackupError::VerifyFailed(
-                    "the backup record is damaged".into(),
-                ));
-            }
-        }
+    let (_lock, dir) = lock_emulator(storage_root, emulator)?;
+    settle(emulator, &backup.profile_root, &dir)?;
+    let chosen: Vec<&BackedUpPlace> = backup
+        .places
+        .iter()
+        .filter(|place| scope.takes(place.place.kind))
+        .collect();
+    if chosen.is_empty() {
+        return Err(EmulatorBackupError::RestoreFailed(
+            "This backup holds nothing of that kind to put back. Nothing was changed.".into(),
+        ));
     }
-    // The places must still be the ones backed up (a moved data folder
-    // would otherwise be restored to the wrong place).
+    // Every copy is checked before anything changes.
+    let contents = chosen
+        .iter()
+        .map(|place| content_of(backup, place))
+        .collect::<Result<Vec<_>, _>>()?;
+    // The folders must still be the ones backed up (a moved data folder
+    // would otherwise be put back in the wrong place).
     let now_places = match emulator_places(emulator, &backup.profile_root) {
         EmulatorPlaces::Known(places) => places,
         EmulatorPlaces::NotKnown(why) => return Err(EmulatorBackupError::NotKnown(why)),
     };
-    let then: Vec<&EmulatorPlace> = backup.places.iter().map(|p| &p.place).collect();
-    if now_places.iter().collect::<Vec<_>>() != then {
+    if chosen
+        .iter()
+        .any(|place| !now_places.contains(&place.place))
+    {
         return Err(EmulatorBackupError::RestoreFailed(
-            "The emulator's folders changed since this backup, so it was not put back. Nothing was changed."
+            "The emulator's folders moved since this backup was made, so it was not put back. Nothing was changed."
                 .into(),
         ));
     }
-    // Keep what is there now.
-    let before = back_up_places(
+    // Keep what is there now (only the folders about to be replaced).
+    let (before, looks) = back_up_places(
         &EmulatorBackupRequest {
             emulator,
             profile_root: backup.profile_root.clone(),
@@ -1030,125 +1503,164 @@ fn restore_with(
         },
         BackupPurpose::BeforeRestore,
         space,
-        now_places,
+        chosen.iter().map(|place| place.place.clone()).collect(),
         &mut |_| {},
     )?;
     let token = before.backup_id.clone();
-    let failed = |what: &str| {
-        EmulatorBackupError::RestoreFailed(format!(
-            "The backup could not be put back ({what}). Everything was left as it was; what was there is also kept as its own backup."
-        ))
-    };
-    // Stage every place beside its live place.
-    let mut staged: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut swaps: Vec<Swap> = chosen
+        .iter()
+        .zip(looks)
+        .map(|(place, before_look)| Swap {
+            target: place.place.path.clone(),
+            kind: place.place.kind,
+            before_look,
+            stage: None,
+            stage_look: None,
+            aside: None,
+            put: false,
+        })
+        .collect();
+    // Prepare every folder beside its live folder.
     let staging = (|| -> Result<(), String> {
-        for (index, (place, snapshot)) in backup.places.iter().zip(&snapshots).enumerate() {
-            let target = place.place.path.clone();
-            let Some(snapshot) = snapshot else {
-                staged.push((target, None));
-                continue;
-            };
-            let stage = beside(&target, "stage", &token).ok_or("unsafe")?;
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|_| "a folder could not be made")?;
+        for (index, (place, content)) in chosen.iter().zip(&contents).enumerate() {
+            if !matches!(content, Content::Absent) {
+                let swap = &mut swaps[index];
+                let stage = beside(&swap.target, "stage", &token).ok_or("a folder has no name")?;
+                if let Some(parent) = swap.target.parent() {
+                    fs::create_dir_all(parent).map_err(|_| "a folder could not be made")?;
+                }
+                swap.stage = Some(stage.clone());
+                materialize(content, place.was_file, place.place.kind, &stage)?;
+                swap.stage_look = look_at(&stage)?;
             }
-            staged.push((target, Some(stage.clone())));
-            materialize(snapshot, place.was_file, place.place.kind, &stage)?;
-            fail_at(index)?;
+            hook(Step::Staged(index))?;
         }
         Ok(())
     })();
-    let clean_stages = |staged: &[(PathBuf, Option<PathBuf>)]| {
-        for (_, stage) in staged {
-            if let Some(stage) = stage {
+    if let Err(what) = staging {
+        for swap in &swaps {
+            if let Some(stage) = &swap.stage {
                 remove_any(stage);
             }
         }
-    };
-    if let Err(what) = staging {
-        clean_stages(&staged);
-        return Err(failed(&what));
+        return Err(EmulatorBackupError::RestoreFailed(format!(
+            "The backup could not be put back: {what}. The emulator's own folders were not touched; what is there is also kept as its own backup."
+        )));
     }
-    // Swap in, keeping each live place aside until all are in.
-    let mut swapped: Vec<(PathBuf, Option<PathBuf>, bool)> = Vec::new();
-    let roll_back = |swapped: &[(PathBuf, Option<PathBuf>, bool)]| {
-        for (target, aside, put) in swapped.iter().rev() {
-            if *put {
-                remove_any(target);
+    // Swap in, keeping each live folder aside until all are in and checked.
+    for index in 0..swaps.len() {
+        let target = swaps[index].target.clone();
+        if fs::symlink_metadata(&target).is_ok() {
+            let Some(aside) = beside(&target, "old", &token) else {
+                return Err(undo(&swaps, "a folder has no name", &token));
+            };
+            if fs::rename(&target, &aside).is_err() {
+                return Err(undo(&swaps, "a folder could not be moved", &token));
             }
-            if let Some(aside) = aside {
-                let _ = fs::rename(aside, target);
-            }
+            swaps[index].aside = Some(aside);
         }
-    };
-    for (target, stage) in &staged {
-        let had = fs::symlink_metadata(target).is_ok();
-        let aside = if had {
-            let aside = beside(target, "old", &token);
-            match aside {
-                Some(aside) if fs::rename(target, &aside).is_ok() => Some(aside),
-                _ => {
-                    roll_back(&swapped);
-                    clean_stages(&staged);
-                    return Err(failed("a place could not be set aside"));
-                }
-            }
-        } else {
-            None
+        if let Err(what) = hook(Step::SetAside(index)) {
+            return Err(undo(&swaps, &what, &token));
+        }
+        // Anything written since the backup made just before looked would be
+        // only in the set-aside folder: it must be exactly what that backup
+        // saw.
+        let now = match &swaps[index].aside {
+            Some(aside) => look_at(aside).ok().flatten(),
+            None => None,
         };
-        let put = match stage {
-            Some(stage) => {
-                if fs::rename(stage, target).is_err() {
-                    if let Some(aside) = &aside {
-                        let _ = fs::rename(aside, target);
-                    }
-                    roll_back(&swapped);
-                    clean_stages(&staged);
-                    return Err(failed("a place could not be put back"));
-                }
-                true
+        if now != swaps[index].before_look {
+            return Err(undo(
+                &swaps,
+                "the emulator's files changed while they were being put back (is the emulator open?)",
+                &token,
+            ));
+        }
+        if let Some(stage) = swaps[index].stage.clone() {
+            if fs::rename(&stage, &target).is_err() {
+                return Err(undo(&swaps, "a folder could not be moved", &token));
             }
-            None => false,
-        };
-        swapped.push((target.clone(), aside, put));
+            swaps[index].put = true;
+        }
     }
-    // Check every place as it now is.
-    for (place, snapshot) in backup.places.iter().zip(&snapshots) {
-        let target = &place.place.path;
-        let good = match snapshot {
-            None => fs::symlink_metadata(target).is_err(),
-            Some(snapshot) => snapshot.manifest.artifacts.iter().all(|artifact| {
-                let path = if place.was_file {
-                    Ok(target.clone())
-                } else {
-                    super::safe_join(target, &artifact.relative_path)
-                };
-                path.ok()
-                    .and_then(|path| super::hash_and_metadata(&path).ok())
-                    .is_some_and(|(_, digest, _)| digest == artifact.sha256)
-            }),
-        };
-        if !good {
-            roll_back(&swapped);
-            clean_stages(&staged);
-            return Err(failed(
-                "a place did not match the backup after it was put back",
+    // Check every folder as it now is.
+    for ((place, content), swap) in chosen.iter().zip(&contents).zip(&swaps) {
+        if !holds(&swap.target, content, place.was_file) {
+            return Err(undo(
+                &swaps,
+                "a folder did not match the backup after it was put back",
+                &token,
             ));
         }
     }
-    // What was set aside is kept in `before` (verified): only now removed.
-    for (_, aside, _) in &swapped {
-        if let Some(aside) = aside {
+    // What was set aside is in `before` (checked, and compared above): only
+    // now removed.
+    for swap in &swaps {
+        if let Some(aside) = &swap.aside {
             remove_any(aside);
         }
-    }
-    for (target, _, _) in &swapped {
-        if let Some(parent) = target.parent() {
+        if let Some(parent) = swap.target.parent() {
             let _ = super::sync_parent(parent);
         }
     }
     Ok(EmulatorRestore {
         before,
         restored_backup_id: backup.backup_id.clone(),
+        scope,
     })
+}
+
+/// Puts back every folder a failed restore touched, checks each one, and
+/// says only what the checks proved.
+fn undo(swaps: &[Swap], what: &str, token: &str) -> EmulatorBackupError {
+    let mut not_back: Vec<PlaceKind> = Vec::new();
+    let mut kept_changed = false;
+    for swap in swaps.iter().rev() {
+        let touched = swap.put || swap.aside.is_some();
+        if swap.put {
+            // The restored copy is removed only while it is exactly what was
+            // put there; anything written into it meanwhile is kept beside.
+            if look_at(&swap.target).ok().flatten() == swap.stage_look {
+                remove_any(&swap.target);
+            } else if let Some(changed) = beside(&swap.target, "changed", token)
+                && fs::rename(&swap.target, &changed).is_ok()
+            {
+                kept_changed = true;
+            }
+        } else if let Some(stage) = &swap.stage {
+            remove_any(stage);
+        }
+        if let Some(aside) = &swap.aside {
+            let _ = fs::rename(aside, &swap.target);
+        }
+        if !touched {
+            continue;
+        }
+        let back = match &swap.aside {
+            Some(aside) => {
+                fs::symlink_metadata(aside).is_err() && fs::symlink_metadata(&swap.target).is_ok()
+            }
+            None => fs::symlink_metadata(&swap.target).is_err(),
+        };
+        if !back && !not_back.contains(&swap.kind) {
+            not_back.push(swap.kind);
+        }
+    }
+    let mut sentence = format!("The backup could not be put back: {what}.");
+    if not_back.is_empty() {
+        sentence.push_str(
+            " EmuWiz checked every folder it had touched: each is back as it was. What was there is also kept as its own backup.",
+        );
+    } else {
+        sentence.push_str(&format!(
+            " EmuWiz could not put the emulator's {} folder back as it was. Nothing is lost: what was there is in the backup made just before this restore, and also still beside that folder in a hidden folder whose name contains \"emuwiz-old\".",
+            kinds(&not_back)
+        ));
+    }
+    if kept_changed {
+        sentence.push_str(
+            " Something wrote into the emulator's folders during the restore; what it wrote is kept beside them in a hidden folder whose name contains \"emuwiz-changed\".",
+        );
+    }
+    EmulatorBackupError::RestoreFailed(sentence)
 }

@@ -32,8 +32,9 @@ pub mod emulator_backup;
 pub use emulator_backup::{
     BackedUpPlace, BackupPurpose, BackupSummary, EmulatorBackup, EmulatorBackupError,
     EmulatorBackupRequest, EmulatorPlace, EmulatorPlaces, EmulatorRestore, PlaceKind,
-    back_up_emulator_for_shared, backup_summary, default_emulator_backup_root, emulator_places,
-    list_emulator_backups, restore_emulator_backup,
+    RecoveryReport, RestoreScope, back_up_emulator_for_shared, backup_summary,
+    default_emulator_backup_root, emulator_places, list_emulator_backups, newer_save_files,
+    recover_interrupted_restores, restore_emulator_backup,
 };
 
 use serde::{Deserialize, Serialize};

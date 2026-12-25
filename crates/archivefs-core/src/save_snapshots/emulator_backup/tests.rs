@@ -16,20 +16,31 @@ fn write(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
 }
 
-/// A made-up PPSSPP profile: settings, one game save, one state.
+fn read(path: &Path) -> Vec<u8> {
+    fs::read(path).unwrap()
+}
+
+fn set_time(path: &Path, seconds: u64) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+        .unwrap();
+}
+
+const SAVE: &str = "PSP/SAVEDATA/ULUS00000/DATA.BIN";
+const INI: &str = "PSP/SYSTEM/ppsspp.ini";
+
+/// A made-up PPSSPP folder: settings, one game save, one state, all dated
+/// well before "now".
 fn ppsspp_profile(root: &Path) {
-    write(
-        &root.join("PSP/SYSTEM/ppsspp.ini"),
-        b"[General]\nLanguage = en_US\n",
-    );
+    write(&root.join(INI), b"[General]\nLanguage = en_US\n");
     write(
         &root.join("PSP/SYSTEM/controls.ini"),
         b"[ControlMapping]\nUp = 1-19\n",
     );
-    write(
-        &root.join("PSP/SAVEDATA/ULUS00000/DATA.BIN"),
-        b"made-up save 1",
-    );
+    write(&root.join(SAVE), b"made-up save 1");
     write(
         &root.join("PSP/SAVEDATA/ULUS00000/PARAM.SFO"),
         b"made-up sfo",
@@ -40,6 +51,15 @@ fn ppsspp_profile(root: &Path) {
     );
     // Installed game data: never part of the backup.
     write(&root.join("PSP/GAME/HOMEBREW/EBOOT.PBP"), b"made-up game");
+    for file in [
+        INI,
+        "PSP/SYSTEM/controls.ini",
+        SAVE,
+        "PSP/SAVEDATA/ULUS00000/PARAM.SFO",
+        "PSP/PPSSPP_STATE/ULUS00000_1.00_0.ppst",
+    ] {
+        set_time(&root.join(file), 1_500_000_000);
+    }
 }
 
 fn request(emulator: StateEmulator, root: &Path, store: &Path) -> EmulatorBackupRequest {
@@ -48,9 +68,13 @@ fn request(emulator: StateEmulator, root: &Path, store: &Path) -> EmulatorBackup
         profile_root: root.to_path_buf(),
         storage_root: store.to_path_buf(),
         emulator_use: EmulatorUseStatus::NotDetected,
-        now_unix_seconds: Some(1_000),
+        now_unix_seconds: None,
         for_version: Some("made-up 2.0".into()),
     }
+}
+
+fn backup_of(root: &Path, store: &Path) -> EmulatorBackup {
+    back_up_emulator_for_shared(&request(StateEmulator::Ppsspp, root, store)).expect("backup")
 }
 
 fn every_mode(root: &Path, out: &mut Vec<(PathBuf, u32, bool)>) {
@@ -64,14 +88,39 @@ fn every_mode(root: &Path, out: &mut Vec<(PathBuf, u32, bool)>) {
     }
 }
 
+fn hidden_neighbours(folder: &Path) -> Vec<String> {
+    fs::read_dir(folder)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".emuwiz-"))
+        .collect()
+}
+
+/// The person plays on with the second version: newer progress, a new
+/// save, changed settings.
+fn play_on(root: &Path) {
+    write(&root.join(SAVE), b"newer progress");
+    write(&root.join("PSP/SAVEDATA/ULUS11111/DATA.BIN"), b"only now");
+    write(&root.join(INI), b"[General]\nLanguage = de_DE\n");
+}
+
+fn stop_at(step: Step) -> impl FnMut(Step) -> Result<(), String> {
+    move |now| {
+        if now == step {
+            panic!("made-up stop");
+        }
+        Ok(())
+    }
+}
+
 #[test]
-fn settings_and_saves_go_back_byte_for_byte_and_what_was_there_is_kept_first() {
+fn settings_and_saves_go_back_byte_for_byte_with_their_times_and_the_restore_has_a_way_back() {
     let profile = tempdir().unwrap();
     let store = tempdir().unwrap();
     let root = profile.path().join("ppsspp");
     ppsspp_profile(&root);
-    let backup = back_up_emulator_for_shared(&request(StateEmulator::Ppsspp, &root, store.path()))
-        .expect("backup");
+    let backup = backup_of(&root, store.path());
     assert!(!backup.nothing_yet());
     assert_eq!(backup.for_version.as_deref(), Some("made-up 2.0"));
     // The sign-in file did not exist: recorded as not there, not as missing.
@@ -79,9 +128,9 @@ fn settings_and_saves_go_back_byte_for_byte_and_what_was_there_is_kept_first() {
     assert_eq!(
         backup.files(),
         5,
-        "two settings, two save files and one state, no game: {backup:?}"
+        "settings, saves and state, no game: {backup:?}"
     );
-    // Only the user's: folders 0700, files 0600.
+    // Only the user's: folders 0700, files 0600 (the lock file too).
     let mut modes = Vec::new();
     every_mode(store.path(), &mut modes);
     for (path, mode, dir) in &modes {
@@ -92,32 +141,31 @@ fn settings_and_saves_go_back_byte_for_byte_and_what_was_there_is_kept_first() {
             path.display()
         );
     }
-    // The person plays on with the second version: a newer save, a new save,
-    // changed settings.
-    write(
-        &root.join("PSP/SAVEDATA/ULUS00000/DATA.BIN"),
-        b"newer progress",
-    );
-    write(&root.join("PSP/SAVEDATA/ULUS11111/DATA.BIN"), b"only now");
-    write(
-        &root.join("PSP/SYSTEM/ppsspp.ini"),
-        b"[General]\nLanguage = de_DE\n",
-    );
-    let restore = restore_emulator_backup(&backup, store.path(), EmulatorUseStatus::NotDetected)
-        .expect("restore");
-    assert_eq!(
-        fs::read(root.join("PSP/SAVEDATA/ULUS00000/DATA.BIN")).unwrap(),
-        b"made-up save 1"
-    );
-    assert_eq!(
-        fs::read(root.join("PSP/SYSTEM/ppsspp.ini")).unwrap(),
-        b"[General]\nLanguage = en_US\n"
-    );
+    play_on(&root);
+    let restore = restore_emulator_backup(
+        &backup,
+        store.path(),
+        EmulatorUseStatus::NotDetected,
+        RestoreScope::SettingsAndSaves,
+    )
+    .expect("restore");
+    assert_eq!(read(&root.join(SAVE)), b"made-up save 1");
+    assert_eq!(read(&root.join(INI)), b"[General]\nLanguage = en_US\n");
     assert!(!root.join("PSP/SAVEDATA/ULUS11111").exists());
     assert_eq!(
-        fs::read(root.join("PSP/GAME/HOMEBREW/EBOOT.PBP")).unwrap(),
+        read(&root.join("PSP/GAME/HOMEBREW/EBOOT.PBP")),
         b"made-up game"
     );
+    // Original times, not today's.
+    for file in [INI, SAVE] {
+        assert_eq!(
+            fs::metadata(root.join(file)).unwrap().modified().unwrap(),
+            UNIX_EPOCH + Duration::from_secs(1_500_000_000),
+            "{file}"
+        );
+    }
+    assert!(hidden_neighbours(&root.join("PSP")).is_empty());
+    assert!(hidden_neighbours(&root.join("PSP/SYSTEM")).is_empty());
     // The newer and the new save are in the "before restore" backup...
     assert_eq!(restore.before.purpose, BackupPurpose::BeforeRestore);
     assert_eq!(list_emulator_backups(store.path()).len(), 2);
@@ -126,19 +174,50 @@ fn settings_and_saves_go_back_byte_for_byte_and_what_was_there_is_kept_first() {
         &restore.before,
         store.path(),
         EmulatorUseStatus::NotDetected,
+        RestoreScope::SettingsAndSaves,
     )
     .expect("restore the restore");
+    assert_eq!(read(&root.join(SAVE)), b"newer progress");
     assert_eq!(
-        fs::read(root.join("PSP/SAVEDATA/ULUS00000/DATA.BIN")).unwrap(),
-        b"newer progress"
-    );
-    assert_eq!(
-        fs::read(root.join("PSP/SAVEDATA/ULUS11111/DATA.BIN")).unwrap(),
+        read(&root.join("PSP/SAVEDATA/ULUS11111/DATA.BIN")),
         b"only now"
     );
+    assert_eq!(read(&root.join(INI)), b"[General]\nLanguage = de_DE\n");
+}
+
+#[test]
+fn settings_only_leaves_every_save_alone_and_newer_saves_are_counted_first() {
+    let profile = tempdir().unwrap();
+    let store = tempdir().unwrap();
+    let root = profile.path().join("ppsspp");
+    ppsspp_profile(&root);
+    let backup = backup_of(&root, store.path());
+    play_on(&root);
+    // Dated after the backup: one newer save, one that exists only now.
+    let later = backup.made_unix_seconds + 100;
+    set_time(&root.join(SAVE), later);
+    set_time(&root.join("PSP/SAVEDATA/ULUS11111/DATA.BIN"), later);
+    assert_eq!(newer_save_files(&backup).unwrap(), 2);
+    let restore = restore_emulator_backup(
+        &backup,
+        store.path(),
+        EmulatorUseStatus::NotDetected,
+        RestoreScope::SettingsOnly,
+    )
+    .expect("settings only");
+    assert_eq!(read(&root.join(INI)), b"[General]\nLanguage = en_US\n");
+    assert_eq!(read(&root.join(SAVE)), b"newer progress");
     assert_eq!(
-        fs::read(root.join("PSP/SYSTEM/ppsspp.ini")).unwrap(),
-        b"[General]\nLanguage = de_DE\n"
+        read(&root.join("PSP/SAVEDATA/ULUS11111/DATA.BIN")),
+        b"only now"
+    );
+    // The backup made just before holds only the folders it replaced.
+    assert!(
+        restore
+            .before
+            .places
+            .iter()
+            .all(|place| place.place.kind == PlaceKind::Settings)
     );
 }
 
@@ -148,28 +227,32 @@ fn a_file_changing_during_the_copy_fails_the_backup_and_leaves_nothing() {
     let store = tempdir().unwrap();
     let root = profile.path().join("ppsspp");
     ppsspp_profile(&root);
-    let changing = root.join("PSP/SAVEDATA/ULUS00000/DATA.BIN");
+    let changing = root.join(SAVE);
     let result = back_up(
         &request(StateEmulator::Ppsspp, &root, store.path()),
         BackupPurpose::BeforeSharedVersion,
         &PLENTY,
         &mut |index| {
-            // After the first place is copied, the game writes its save.
+            // After the first folder is copied, the game writes its save.
             if index == 0 {
                 fs::write(&changing, b"written meanwhile, longer").unwrap();
             }
         },
     );
+    let Err(EmulatorBackupError::CopyFailed(why)) = &result else {
+        panic!("{result:?}");
+    };
     assert!(
-        matches!(&result, Err(EmulatorBackupError::CopyFailed(why)) if why.contains("changed")),
-        "{result:?}"
+        why.contains("changed") && why.contains("No backup was kept"),
+        "{why}"
     );
     assert!(list_emulator_backups(store.path()).is_empty());
     let mut left = Vec::new();
     every_mode(store.path(), &mut left);
     assert!(
         left.iter()
-            .all(|(path, _, dir)| *dir && !path.to_string_lossy().contains("place-")),
+            .all(|(path, _, dir)| !path.to_string_lossy().contains("place-")
+                && (*dir || path.ends_with(LOCK_FILE))),
         "nothing that looks like a backup remains: {left:?}"
     );
 }
@@ -190,7 +273,14 @@ fn not_enough_space_is_refused_before_anything_is_copied() {
         matches!(result, Err(EmulatorBackupError::InsufficientSpace { .. })),
         "{result:?}"
     );
-    assert_eq!(fs::read_dir(store.path()).unwrap().count(), 0);
+    assert!(list_emulator_backups(store.path()).is_empty());
+    let mut left = Vec::new();
+    every_mode(store.path(), &mut left);
+    assert!(
+        left.iter()
+            .all(|(path, _, dir)| *dir || path.ends_with(LOCK_FILE)),
+        "{left:?}"
+    );
 }
 
 #[test]
@@ -211,10 +301,17 @@ fn an_open_or_maybe_open_emulator_is_refused_for_backup_and_restore() {
         Err(EmulatorBackupError::EmulatorUseUnknown)
     );
     assert_eq!(fs::read_dir(store.path()).unwrap().count(), 0);
-    let backup =
-        back_up_emulator_for_shared(&request(StateEmulator::Ppsspp, &root, store.path())).unwrap();
+    let backup = backup_of(&root, store.path());
     for status in [EmulatorUseStatus::Running, EmulatorUseStatus::Unknown] {
-        assert!(restore_emulator_backup(&backup, store.path(), status).is_err());
+        assert!(
+            restore_emulator_backup(
+                &backup,
+                store.path(),
+                status,
+                RestoreScope::SettingsAndSaves
+            )
+            .is_err()
+        );
     }
     assert_eq!(
         list_emulator_backups(store.path()).len(),
@@ -224,13 +321,213 @@ fn an_open_or_maybe_open_emulator_is_refused_for_backup_and_restore() {
 }
 
 #[test]
-fn a_link_out_of_the_profile_is_never_followed() {
+fn a_second_backup_or_restore_of_the_same_emulator_waits_its_turn() {
+    let profile = tempdir().unwrap();
+    let store = tempdir().unwrap();
+    let root = profile.path().join("ppsspp");
+    ppsspp_profile(&root);
+    let backup = backup_of(&root, store.path());
+    let held = lock_emulator(store.path(), StateEmulator::Ppsspp).unwrap();
+    assert_eq!(
+        back_up_emulator_for_shared(&request(StateEmulator::Ppsspp, &root, store.path())),
+        Err(EmulatorBackupError::Busy)
+    );
+    assert_eq!(
+        restore_emulator_backup(
+            &backup,
+            store.path(),
+            EmulatorUseStatus::NotDetected,
+            RestoreScope::SettingsOnly
+        ),
+        Err(EmulatorBackupError::Busy)
+    );
+    drop(held);
+    assert!(
+        back_up_emulator_for_shared(&request(StateEmulator::Ppsspp, &root, store.path())).is_ok()
+    );
+}
+
+#[test]
+fn a_file_written_after_the_before_backup_survives_and_the_restore_is_refused() {
+    let profile = tempdir().unwrap();
+    let store = tempdir().unwrap();
+    let root = profile.path().join("ppsspp");
+    ppsspp_profile(&root);
+    let backup = backup_of(&root, store.path());
+    play_on(&root);
+    let late = root.join("PSP/SAVEDATA/ULUS22222/DATA.BIN");
+    let last = backup.places.len() - 1;
+    let result = restore_with(
+        &backup,
+        store.path(),
+        EmulatorUseStatus::NotDetected,
+        RestoreScope::SettingsAndSaves,
+        &PLENTY,
+        &mut |step| {
+            // Everything is prepared; the emulator saves just before the swap.
+            if step == Step::Staged(last) {
+                write(&late, b"saved during the restore");
+            }
+            Ok(())
+        },
+    );
+    let Err(EmulatorBackupError::RestoreFailed(why)) = &result else {
+        panic!("{result:?}");
+    };
+    assert!(
+        why.contains("changed") && why.contains("each is back as it was"),
+        "{why}"
+    );
+    assert_eq!(read(&late), b"saved during the restore");
+    assert_eq!(read(&root.join(SAVE)), b"newer progress");
+    assert_eq!(
+        read(&root.join(INI)),
+        b"[General]\nLanguage = de_DE\n",
+        "settings put back too"
+    );
+    assert!(hidden_neighbours(&root.join("PSP")).is_empty());
+    assert!(hidden_neighbours(&root.join("PSP/SYSTEM")).is_empty());
+}
+
+#[test]
+fn a_restore_that_fails_part_way_says_only_what_it_checked() {
+    let profile = tempdir().unwrap();
+    let store = tempdir().unwrap();
+    let root = profile.path().join("ppsspp");
+    ppsspp_profile(&root);
+    let backup = backup_of(&root, store.path());
+    play_on(&root);
+    let result = restore_with(
+        &backup,
+        store.path(),
+        EmulatorUseStatus::NotDetected,
+        RestoreScope::SettingsAndSaves,
+        &PLENTY,
+        &mut |step| match step {
+            Step::SetAside(3) => Err("made-up failure".into()),
+            _ => Ok(()),
+        },
+    );
+    let Err(EmulatorBackupError::RestoreFailed(why)) = &result else {
+        panic!("{result:?}");
+    };
+    assert!(why.contains("each is back as it was"), "{why}");
+    assert_eq!(read(&root.join(SAVE)), b"newer progress");
+    assert_eq!(read(&root.join(INI)), b"[General]\nLanguage = de_DE\n");
+    assert!(hidden_neighbours(&root.join("PSP")).is_empty());
+}
+
+#[test]
+fn a_restore_stopped_between_set_aside_and_swap_is_settled_next_time() {
+    let profile = tempdir().unwrap();
+    let store = tempdir().unwrap();
+    let root = profile.path().join("ppsspp");
+    ppsspp_profile(&root);
+    let backup = backup_of(&root, store.path());
+    play_on(&root);
+    // EmuWiz is stopped right after the saves folder was set aside: no
+    // roll-back runs (an unwinding panic stands in for the stop).
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        restore_with(
+            &backup,
+            store.path(),
+            EmulatorUseStatus::NotDetected,
+            RestoreScope::SettingsAndSaves,
+            &PLENTY,
+            &mut stop_at(Step::SetAside(3)),
+        )
+    }));
+    assert!(stopped.is_err());
+    assert!(
+        !root.join("PSP/SAVEDATA").exists(),
+        "the saves folder is missing now"
+    );
+    let report = recover_interrupted_restores(StateEmulator::Ppsspp, &root, store.path()).unwrap();
+    assert_eq!(report.put_back, vec![PlaceKind::Saves]);
+    assert!(
+        report.kept_restored.contains(&PlaceKind::Settings),
+        "{report:?}"
+    );
+    assert!(report.needs_attention.is_empty(), "{report:?}");
+    assert!(report.removed_copies >= 1);
+    assert!(report.message().is_some());
+    assert_eq!(read(&root.join(SAVE)), b"newer progress");
+    assert_eq!(
+        read(&root.join("PSP/SAVEDATA/ULUS11111/DATA.BIN")),
+        b"only now"
+    );
+    assert!(hidden_neighbours(&root.join("PSP")).is_empty());
+    assert!(hidden_neighbours(&root.join("PSP/SYSTEM")).is_empty());
+    // Settled: the next backup runs, and nothing is left to report.
+    assert!(
+        back_up_emulator_for_shared(&request(StateEmulator::Ppsspp, &root, store.path())).is_ok()
+    );
+    assert_eq!(
+        recover_interrupted_restores(StateEmulator::Ppsspp, &root, store.path()).unwrap(),
+        RecoveryReport::default()
+    );
+}
+
+#[test]
+fn a_hidden_folder_not_in_any_backup_blocks_until_the_person_sorts_it_out() {
+    let profile = tempdir().unwrap();
+    let store = tempdir().unwrap();
+    let root = profile.path().join("ppsspp");
+    ppsspp_profile(&root);
+    let backup = backup_of(&root, store.path());
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        restore_with(
+            &backup,
+            store.path(),
+            EmulatorUseStatus::NotDetected,
+            RestoreScope::SettingsAndSaves,
+            &PLENTY,
+            &mut stop_at(Step::SetAside(3)),
+        )
+    }));
+    assert!(stopped.is_err());
+    // Meanwhile the emulator made a fresh saves folder, and the hidden one
+    // was changed: it is no longer what the backup holds.
+    write(&root.join("PSP/SAVEDATA/ULUS33333/DATA.BIN"), b"fresh");
+    let aside = hidden_neighbours(&root.join("PSP"))
+        .into_iter()
+        .find(|name| name.contains("emuwiz-old"))
+        .unwrap();
+    write(
+        &root.join("PSP").join(&aside).join("EXTRA.BIN"),
+        b"only here",
+    );
+    let result = back_up_emulator_for_shared(&request(StateEmulator::Ppsspp, &root, store.path()));
+    assert!(
+        matches!(result, Err(EmulatorBackupError::NeedsAttention(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        read(&root.join("PSP").join(&aside).join("EXTRA.BIN")),
+        b"only here"
+    );
+}
+
+#[test]
+fn a_half_made_backup_left_by_a_stop_is_removed_before_the_next_one() {
+    let profile = tempdir().unwrap();
+    let store = tempdir().unwrap();
+    let root = profile.path().join("ppsspp");
+    ppsspp_profile(&root);
+    let half = store.path().join("ppsspp/.1-2-3.partial/place-0");
+    write(&half.join("copy/files/ppsspp.ini"), b"[General]\n");
+    backup_of(&root, store.path());
+    assert!(!store.path().join("ppsspp/.1-2-3.partial").exists());
+}
+
+#[test]
+fn a_shortcut_out_of_the_emulators_folder_is_never_followed() {
     let profile = tempdir().unwrap();
     let elsewhere = tempdir().unwrap();
     let store = tempdir().unwrap();
     let root = profile.path().join("ppsspp");
     ppsspp_profile(&root);
-    // A save folder that is a link to somewhere else.
+    // A saves folder that is a shortcut to somewhere else.
     fs::remove_dir_all(root.join("PSP/SAVEDATA")).unwrap();
     write(&elsewhere.path().join("ULUS00000/DATA.BIN"), b"elsewhere");
     symlink(elsewhere.path(), root.join("PSP/SAVEDATA")).unwrap();
@@ -238,9 +535,9 @@ fn a_link_out_of_the_profile_is_never_followed() {
         emulator_places(StateEmulator::Ppsspp, &root),
         EmulatorPlaces::NotKnown(_)
     ));
-    // A link inside a save folder.
+    // A shortcut inside a saves folder.
     fs::remove_file(root.join("PSP/SAVEDATA")).unwrap();
-    write(&root.join("PSP/SAVEDATA/ULUS00000/DATA.BIN"), b"here");
+    write(&root.join(SAVE), b"here");
     symlink(
         elsewhere.path().join("ULUS00000/DATA.BIN"),
         root.join("PSP/SAVEDATA/ULUS00000/LINK.BIN"),
@@ -266,17 +563,26 @@ fn a_never_opened_emulator_is_nothing_yet_not_unknown() {
         emulator_places(StateEmulator::Ppsspp, &root),
         EmulatorPlaces::Known(_)
     ));
-    let backup =
-        back_up_emulator_for_shared(&request(StateEmulator::Ppsspp, &root, store.path())).unwrap();
+    let backup = backup_of(&root, store.path());
     assert!(backup.nothing_yet());
     assert_eq!(list_emulator_backups(store.path()).len(), 1);
 }
 
+fn cemu_saves(root: &Path, homes: &Homes) -> Option<PathBuf> {
+    match places_with(StateEmulator::Cemu, root, homes) {
+        EmulatorPlaces::Known(places) => places
+            .into_iter()
+            .find(|place| place.kind == PlaceKind::Saves)
+            .map(|place| place.path),
+        EmulatorPlaces::NotKnown(_) => None,
+    }
+}
+
 #[test]
-fn cemu_takes_only_saves_of_the_data_folder_its_settings_name() {
+fn cemu_takes_only_saves_of_the_game_data_folder_its_settings_name() {
     let base = tempdir().unwrap();
     let root = base.path().join("Cemu");
-    let data_home = base.path().join("share");
+    let homes = Homes::default();
     let moved = base.path().join("my-mlc");
     fs::create_dir_all(moved.join("usr/save")).unwrap();
     fs::create_dir_all(moved.join("usr/title")).unwrap();
@@ -288,45 +594,50 @@ fn cemu_takes_only_saves_of_the_data_folder_its_settings_name() {
         )
         .as_bytes(),
     );
-    let EmulatorPlaces::Known(places) = places_with(StateEmulator::Cemu, &root, Some(&data_home))
-    else {
-        panic!("known");
-    };
-    let saves: Vec<&EmulatorPlace> = places
-        .iter()
-        .filter(|p| p.kind == PlaceKind::Saves)
-        .collect();
-    assert_eq!(saves.len(), 1);
     assert_eq!(
-        saves[0].path,
-        moved.join("usr/save"),
-        "never usr/title, never the default"
+        cemu_saves(&root, &homes),
+        Some(moved.join("usr/save")),
+        "never usr/title"
     );
-    // Set to a folder that is not there: not known, not the empty default.
+    // Set to a folder that is not there: not known, not an empty default.
     write(
         &root.join("settings.xml"),
         b"<content><mlc_path>/nowhere/mlc</mlc_path></content>",
     );
-    assert!(matches!(
-        places_with(StateEmulator::Cemu, &root, Some(&data_home)),
-        EmulatorPlaces::NotKnown(_)
-    ));
-    // Not set, used, and no data folder anywhere: not known.
-    write(&root.join("settings.xml"), b"<content></content>");
-    assert!(matches!(
-        places_with(StateEmulator::Cemu, &root, Some(&data_home)),
-        EmulatorPlaces::NotKnown(_)
-    ));
-    // Not set: the default data folder.
-    fs::create_dir_all(data_home.join("Cemu/mlc01/usr/save")).unwrap();
-    let EmulatorPlaces::Known(places) = places_with(StateEmulator::Cemu, &root, Some(&data_home))
-    else {
-        panic!("known");
+    assert_eq!(cemu_saves(&root, &homes), None);
+}
+
+#[test]
+fn cemu_settings_are_never_paired_with_another_installations_saves() {
+    let base = tempdir().unwrap();
+    let homes = Homes {
+        config: Some(base.path().join("config")),
+        data: Some(base.path().join("share")),
     };
-    assert!(
-        places
-            .iter()
-            .any(|p| p.path == data_home.join("Cemu/mlc01/usr/save"))
+    let ordinary_saves = base.path().join("share/Cemu/mlc01/usr/save");
+    fs::create_dir_all(&ordinary_saves).unwrap();
+    // The ordinary settings folder: the ordinary data folder.
+    let ordinary = base.path().join("config/Cemu");
+    write(&ordinary.join("settings.xml"), b"<content></content>");
+    assert_eq!(cemu_saves(&ordinary, &homes), Some(ordinary_saves.clone()));
+    // A Flatpak: its own data folder, even though the ordinary one exists.
+    let app = base.path().join(".var/app/info.cemu.Cemu");
+    let flatpak = app.join("config/Cemu");
+    write(&flatpak.join("settings.xml"), b"<content></content>");
+    fs::create_dir_all(app.join("data/Cemu/mlc01/usr/save")).unwrap();
+    assert_eq!(
+        cemu_saves(&flatpak, &homes),
+        Some(app.join("data/Cemu/mlc01/usr/save"))
+    );
+    // Any other used Cemu folder without a data folder inside: not known.
+    let other = base.path().join("Games/Cemu");
+    write(&other.join("settings.xml"), b"<content></content>");
+    assert_eq!(cemu_saves(&other, &homes), None);
+    // ...with one inside: that one.
+    fs::create_dir_all(other.join("mlc01/usr/save")).unwrap();
+    assert_eq!(
+        cemu_saves(&other, &homes),
+        Some(other.join("mlc01/usr/save"))
     );
 }
 
@@ -354,43 +665,101 @@ fn an_emulator_without_a_known_layout_is_not_known() {
     ));
 }
 
+/// Save Centre and the backup must not disagree: every save, card or state
+/// Save Centre lists is inside a folder the backup takes as saves, and every
+/// save the backup takes is shown by Save Centre.
 #[test]
-fn a_restore_that_fails_part_way_leaves_every_place_as_it_was() {
-    let profile = tempdir().unwrap();
-    let store = tempdir().unwrap();
-    let root = profile.path().join("ppsspp");
-    ppsspp_profile(&root);
-    let backup =
-        back_up_emulator_for_shared(&request(StateEmulator::Ppsspp, &root, store.path())).unwrap();
-    write(
-        &root.join("PSP/SAVEDATA/ULUS00000/DATA.BIN"),
-        b"newer progress",
-    );
-    let result = restore_with(
-        &backup,
-        store.path(),
-        EmulatorUseStatus::NotDetected,
-        &PLENTY,
-        &mut |index| {
-            if index == 3 {
-                Err("made-up failure".into())
-            } else {
-                Ok(())
+fn save_centre_and_the_backup_agree_on_where_the_saves_are() {
+    use crate::persistent_state_inventory::{
+        PersistentStateRoot, PersistentStateType, inventory_persistent_state,
+    };
+    let base = tempdir().unwrap();
+    let cases: [(StateEmulator, &str, &[&str]); 5] = [
+        (
+            StateEmulator::Ppsspp,
+            "ppsspp",
+            &[
+                INI,
+                "PSP/SAVEDATA/ULUS00000/DATA.BIN",
+                "PSP/SAVEDATA/ULUS00000/PARAM.SFO",
+                "PSP/PPSSPP_STATE/ULUS00000_1.00_0.ppst",
+            ],
+        ),
+        (
+            StateEmulator::Pcsx2,
+            "pcsx2",
+            &[
+                "inis/PCSX2.ini",
+                "memcards/Mcd001.ps2",
+                "sstates/SLUS-00000 (ABCD1234).00.p2s",
+            ],
+        ),
+        (
+            StateEmulator::DuckStation,
+            "duckstation",
+            &[
+                "settings.ini",
+                "memcards/shared_card_1.mcd",
+                "savestates/SLUS-00000_1.sav",
+            ],
+        ),
+        (
+            StateEmulator::Rpcs3,
+            "rpcs3",
+            &[
+                "config.yml",
+                "dev_hdd0/home/00000001/savedata/BLUS00000/PARAM.SFO",
+            ],
+        ),
+        (
+            StateEmulator::Cemu,
+            "cemu",
+            &[
+                "settings.xml",
+                "mlc01/usr/save/00050000/10100000/user/80000001/save.dat",
+            ],
+        ),
+    ];
+    for (emulator, name, files) in cases {
+        let root = base.path().join(name);
+        for file in files {
+            write(&root.join(file), b"made-up");
+        }
+        let EmulatorPlaces::Known(places) = places_with(emulator, &root, &Homes::default()) else {
+            panic!("{name}: known");
+        };
+        let saves: Vec<&Path> = places
+            .iter()
+            .filter(|place| place.kind == PlaceKind::Saves)
+            .map(|place| place.path.as_path())
+            .collect();
+        let inventory =
+            inventory_persistent_state(&[PersistentStateRoot::configured(emulator, &root, None)]);
+        for record in &inventory.records {
+            if matches!(
+                record.state_type,
+                PersistentStateType::NativeSave
+                    | PersistentStateType::MemoryCard
+                    | PersistentStateType::SaveState
+            ) {
+                assert!(
+                    saves.iter().any(|folder| record.path.starts_with(folder)),
+                    "{name}: Save Centre lists a save the backup would not take: {:?}",
+                    record.path.strip_prefix(&root)
+                );
             }
-        },
-    );
-    assert!(
-        matches!(result, Err(EmulatorBackupError::RestoreFailed(_))),
-        "{result:?}"
-    );
-    assert_eq!(
-        fs::read(root.join("PSP/SAVEDATA/ULUS00000/DATA.BIN")).unwrap(),
-        b"newer progress"
-    );
-    let leftovers: Vec<_> = fs::read_dir(root.join("PSP"))
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().contains(".emuwiz-"))
-        .collect();
-    assert!(leftovers.is_empty(), "no staging left beside the places");
+        }
+        for file in files.iter().map(|file| root.join(file)) {
+            if saves.iter().any(|folder| file.starts_with(folder)) {
+                assert!(
+                    inventory
+                        .records
+                        .iter()
+                        .any(|record| file.starts_with(&record.path)),
+                    "{name}: a save the backup takes is not shown by Save Centre: {:?}",
+                    file.strip_prefix(&root)
+                );
+            }
+        }
+    }
 }
