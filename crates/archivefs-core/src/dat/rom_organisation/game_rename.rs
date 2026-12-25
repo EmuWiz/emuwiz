@@ -2537,6 +2537,22 @@ pub fn rename_group_of(transaction: &RenameTransaction) -> Option<RenameGroup> {
 }
 
 /// [`apply_game_rename_batch`] stamping the step's group on its journal.
+/// The first of `folders` whose drive does not answer, asked through the
+/// caller's storage gate or one gate for all of them, so a silent drive is
+/// asked once only.
+fn first_silent_folder<'a>(mut folders: impl Iterator<Item = &'a PathBuf>) -> Option<PathBuf> {
+    use crate::bounded_paths::{PathGate, current_gate, with_gate};
+    let gate = current_gate().unwrap_or_else(|| std::sync::Arc::new(PathGate::new()));
+    with_gate(&gate, || {
+        folders.find_map(|folder| {
+            let asked = folder.clone();
+            crate::look_through_a_gate(folder, move || std::fs::canonicalize(&asked))
+                .is_none()
+                .then(|| folder.clone())
+        })
+    })
+}
+
 pub fn apply_game_rename_batch_in_group(
     previews: &[&GameRenamePreview],
     approval: &RenameApproval,
@@ -2551,8 +2567,30 @@ pub fn apply_game_rename_batch_in_group(
     if previews.is_empty() {
         return Err("There is nothing to rename. Nothing was changed.".into());
     }
-    // Before anything is read or changed: the go-ahead must be for exactly
-    // these previews, fresh, unused, with a History record writable.
+    // Before anything is read or changed, even the games' own bytes: every
+    // folder the rename works in (the library folders, the saves' folders)
+    // is asked through the storage gate once. A silent drive stops the
+    // rename here, with nothing changed and the go-ahead unused, instead of
+    // holding it (and every job behind it) until the drive answers.
+    let folders: BTreeSet<PathBuf> = previews
+        .iter()
+        .flat_map(|preview| {
+            std::iter::once(preview.source_root.clone()).chain(
+                preview
+                    .saves
+                    .iter()
+                    .filter_map(|save| save.source.parent().map(Path::to_path_buf)),
+            )
+        })
+        .collect();
+    if let Some(silent) = first_silent_folder(folders.iter()) {
+        return Err(format!(
+            "The drive with {} did not answer, so nothing was renamed. Try again once it answers.",
+            silent.display()
+        ));
+    }
+    // The go-ahead must be for exactly these previews, fresh, unused, with a
+    // History record writable.
     consume_approval(approval, previews, journal_dir)?;
     // A 7z or RAR keeps its file name (owner decision 26 Nov 2026), whatever
     // an old preview says: checked again here, by name and by content, on the

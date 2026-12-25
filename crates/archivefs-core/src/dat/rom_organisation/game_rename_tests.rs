@@ -6763,3 +6763,59 @@ fn a_playlist_folder_chosen_in_retroarch_on_a_silent_drive_holds_nothing() {
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
     release.send(()).unwrap();
 }
+
+/// The library folder's drive falls silent after the preview: Apply stops at
+/// once with nothing renamed and nothing noted, instead of waiting until the
+/// drive answers with every job behind it; once it answers, it renames.
+#[test]
+fn a_rename_whose_library_folder_is_silent_stops_at_once_with_nothing_changed() {
+    use super::playlist_follow::pending_follow_count;
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let mounted = lib.root.canonicalize().unwrap();
+    let gate = gate_with_silent(&mounted.to_string_lossy());
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    assert_eq!(gate.ask(&mounted, move || held.recv().is_ok()), None);
+
+    let started = std::time::Instant::now();
+    let refused = crate::bounded_paths::with_gate(&gate, || {
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+    })
+    .expect_err("a silent library folder stops the rename");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "not held: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        refused.contains("did not answer") && refused.contains("nothing was renamed"),
+        "{refused}"
+    );
+    assert!(
+        lib.game.exists() && !preview.destination.exists(),
+        "nothing renamed"
+    );
+    assert_eq!(pending_follow_count(&lib.journal()), 0, "nothing noted");
+
+    // The drive answers: a new look finds it, and the rename goes through.
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let answering = loop {
+        let fresh = gate_with_silent(&mounted.to_string_lossy());
+        if fresh.ask(&mounted, || ()).is_some() {
+            break fresh;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the released look never returned"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    crate::bounded_paths::with_gate(&answering, || {
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+    })
+    .expect("renames once the drive answers");
+    assert!(preview.destination.exists() && !lib.game.exists());
+}
