@@ -320,7 +320,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mut p = fs::metadata(&real).unwrap().permissions();
-            p.set_mode(0o775);
+            p.set_mode(0o757);
             fs::set_permissions(&real, p).unwrap();
         }
         let open = discover_vice_profiles(&roots);
