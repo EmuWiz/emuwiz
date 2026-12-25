@@ -8061,6 +8061,27 @@ mod lifecycle_setup_journey_tests {
         );
     }
 
+    /// The card offers "Install another version" when the engine says yes for
+    /// a kind, and otherwise shows the engine's own reason as one sentence;
+    /// the page keeps no list of its own.
+    #[test]
+    fn the_card_shows_the_install_button_or_the_engines_reason() {
+        use archivefs_core::managed_emulator_install::beside::{BesideProfile, beside_offer};
+        let (emulator_id, app_id) = ASSESSED[0];
+        let projections = [native_and_flatpak(emulator_id, app_id)];
+        let text = render(&projections, &BTreeMap::new());
+        let id = emulator_id.to_ascii_lowercase();
+        let shared = beside_offer(&id, BesideProfile::Shared);
+        let separate = beside_offer(&id, BesideProfile::Separate);
+        assert!(text.contains("Another version"), "{text}");
+        if shared.is_ok() || separate.is_ok() {
+            assert!(text.contains("Install another version"), "{text}");
+        } else {
+            assert!(!text.contains("Install another version"), "{text}");
+            assert!(text.contains(&separate.unwrap_err()), "{text}");
+        }
+    }
+
     #[test]
     fn a_card_that_needs_the_person_is_never_shut_on_a_silent_face() {
         let (emulator_id, app_id) = ASSESSED[0];
@@ -8393,6 +8414,201 @@ fn lifecycle_use_button(
     (!installation.selected).then(|| lifecycle_choice_is_launchable(&installation.launch_support))
 }
 
+const BESIDE_SHARED_TEXT: &str = "Use my existing settings and saves. Your games continue in either version. EmuWiz makes a backup before the new version starts for the first time. A different version can change settings or saves so that the other one can no longer read them.";
+const BESIDE_SEPARATE_TEXT: &str = "Keep this version separate. It starts with its own empty settings and saves, so controllers and BIOS files may need setting up again. Your existing version is not affected. This works only when you start it from EmuWiz.";
+
+fn beside_kind_text(
+    profile: archivefs_core::managed_emulator_install::beside::BesideProfile,
+) -> &'static str {
+    use archivefs_core::managed_emulator_install::beside::BesideProfile;
+    match profile {
+        BesideProfile::Shared => "uses your existing settings and saves",
+        BesideProfile::Separate => "has its own settings and saves",
+    }
+}
+
+/// An install beside or its Undo finished: History records it, the card says
+/// it (the page state keeps the sentence), and the installations are read again.
+fn lifecycle_beside_finished(app: &mut ArchiveFsApp, context: &egui::Context) {
+    use crate::activity_history::{ActivityAction, ActivityOutcome, HistoryEntry};
+    use archivefs_core::managed_emulator_install::beside::BesideChoiceChange;
+    let Some(finished) = app.emulator_download_page.take_beside_finished() else {
+        return;
+    };
+    let mut message = finished.sentence.clone();
+    if finished.undo && finished.ok {
+        match &finished.choice_change {
+            BesideChoiceChange::Unchanged => {}
+            BesideChoiceChange::WentBack(to) => {
+                message.push_str(&format!(" Play went back to {to}."));
+            }
+            BesideChoiceChange::Cleared => {
+                message.push_str(" Play follows its usual rule again.");
+            }
+        }
+    }
+    app.history.record(HistoryEntry::new(
+        ActivityAction::Setup,
+        None,
+        if finished.ok {
+            ActivityOutcome::Completed
+        } else {
+            ActivityOutcome::Failed
+        },
+        format!(
+            "{}: {}",
+            if finished.undo {
+                "Undo of another version"
+            } else {
+                "Another version installed"
+            },
+            message
+        ),
+    ));
+    app.emulator_readiness
+        .installation_choice_changed(&finished.emulator_id);
+    note_installations_changed(context);
+}
+
+/// "Another version" on one emulator's card: the copies EmuWiz installed beside
+/// the player's own with their Undo, progress and Cancel while it works, and
+/// the button that opens the window with the two kinds.
+fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_id: &str) {
+    use archivefs_core::managed_emulator_install::beside::BesideProfile;
+    let id = emulator_id.to_ascii_lowercase();
+    let name = super::emulator_centre::display_name(emulator_id);
+    let view = app.emulator_download_page.beside_view();
+    let last_key = egui::Id::new("beside-last-emulator");
+    let last: Option<String> = ui.data(|data| data.get_temp(last_key));
+    let mine_last = last.as_deref() == Some(id.as_str());
+    ui.separator();
+    ui.strong("Another version");
+    for copy in view
+        .copies
+        .iter()
+        .filter(|copy| copy.emulator_id.eq_ignore_ascii_case(&id))
+    {
+        ui.label(format!(
+            "Version {} installed by EmuWiz: {}.",
+            copy.version,
+            beside_kind_text(copy.profile)
+        ));
+        if !copy.undo_note.is_empty() {
+            ui.label(&copy.undo_note);
+        }
+        if ui
+            .add_enabled(!view.busy, egui::Button::new("Undo this installation"))
+            .clicked()
+        {
+            ui.data_mut(|data| data.insert_temp(last_key, id.clone()));
+            app.emulator_download_page
+                .begin_undo_beside(&id, &copy.install_id, ui.ctx().clone());
+        }
+    }
+    if let Some(error) = ui.data(|data| {
+        data.get_temp::<String>(egui::Id::new((
+            "beside-choose-error",
+            emulator_id.to_owned(),
+        )))
+    }) {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+    if view.busy && mine_last {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            match view.total {
+                Some(total) if total > 0 => ui.label(format!(
+                    "Working on {name}: {} of {} MB",
+                    view.received / 1_000_000,
+                    total / 1_000_000
+                )),
+                _ => ui.label(format!("Working on {name}…")),
+            };
+            if ui.button("Cancel").clicked() {
+                app.emulator_download_page.cancel_beside();
+            }
+        });
+    } else if let Some(message) = view.message.as_ref().filter(|_| mine_last) {
+        ui.label(message);
+    }
+    let offers = [
+        (
+            BesideProfile::Shared,
+            app.emulator_download_page
+                .beside_offer(&id, BesideProfile::Shared),
+        ),
+        (
+            BesideProfile::Separate,
+            app.emulator_download_page
+                .beside_offer(&id, BesideProfile::Separate),
+        ),
+    ];
+    if offers.iter().all(|(_, offer)| offer.is_err()) {
+        // No button: one sentence, the engine's own reason.
+        if let Some((_, Err(reason))) = offers
+            .iter()
+            .find(|(kind, _)| *kind == BesideProfile::Separate)
+        {
+            ui.label(reason);
+        }
+        return;
+    }
+    let window_key = egui::Id::new(("beside-window-open", id.clone()));
+    if ui
+        .add_enabled(!view.busy, egui::Button::new("Install another version"))
+        .clicked()
+    {
+        ui.data_mut(|data| data.insert_temp(window_key, true));
+    }
+    let mut open = ui
+        .data(|data| data.get_temp::<bool>(window_key))
+        .unwrap_or(false);
+    if open {
+        let mut chosen = None;
+        egui::Window::new(format!("Install another version of {name}"))
+            .id(egui::Id::new(("beside-window", id.clone())))
+            .collapsible(false)
+            .open(&mut open)
+            .show(ui.ctx(), |ui| {
+                ui.label(format!(
+                    "EmuWiz installs the newest official release of {name} next to the one you have. \
+                     Your existing version, its settings and its saves are not changed. \
+                     Which version Play uses stays as it is until you choose."
+                ));
+                for (kind, offer, text) in [
+                    (BesideProfile::Shared, &offers[0].1, BESIDE_SHARED_TEXT),
+                    (BesideProfile::Separate, &offers[1].1, BESIDE_SEPARATE_TEXT),
+                ] {
+                    ui.separator();
+                    ui.label(text);
+                    match offer {
+                        Ok(()) => {
+                            if ui
+                                .button(match kind {
+                                    BesideProfile::Shared => "Install, using my existing settings and saves",
+                                    BesideProfile::Separate => "Install, keeping it separate",
+                                })
+                                .clicked()
+                            {
+                                chosen = Some(kind);
+                            }
+                        }
+                        Err(reason) => {
+                            ui.label(format!("Not available: {reason}"));
+                        }
+                    }
+                }
+            });
+        if let Some(kind) = chosen {
+            ui.data_mut(|data| data.insert_temp(last_key, id.clone()));
+            app.emulator_download_page
+                .begin_install_beside(&id, kind, ui.ctx().clone());
+            open = false;
+        }
+        ui.data_mut(|data| data.insert_temp(window_key, open));
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     // Journey tests read what is inside each card, so they open every card.
@@ -8434,6 +8650,7 @@ fn lifecycle_setup_installations(
         readiness.emulator_setup_focus =
             Some(crate::EmulatorSetupFocus::Emulator(emulator.to_owned()));
     }
+    lifecycle_beside_finished(app, ui.ctx());
     // Installed emulators first, then the ones not found here.
     let mut view_order: Vec<&archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection> =
         view.iter().collect();
@@ -8701,6 +8918,7 @@ fn lifecycle_setup_installations(
                     });
                 },
             );
+                    lifecycle_beside_section(ui, app, &projection.emulator_id);
                 });
             });
             super::setup_target::reveal(ui, &projection.emulator_id, card.response.rect);
@@ -8917,7 +9135,54 @@ fn choose_installation(
     emulator_id: &str,
     installation: &archivefs_core::emulator_lifecycle::EmulatorLifecycleInstallation,
 ) {
+    // A copy EmuWiz installed beside remembers the earlier choice for Undo, so
+    // it is chosen through its own function, never the general choice alone.
+    if let Some(program) = lifecycle_executable_path(&installation.exact_binding)
+        && let Some(copy) = app
+            .emulator_download_page
+            .beside_view()
+            .copies
+            .into_iter()
+            .find(|copy| copy.program == program)
+        && let Ok(root) = archivefs_core::app_dirs::data_dir()
+    {
+        let key = egui::Id::new(("beside-choose-error", emulator_id.to_owned()));
+        match archivefs_core::managed_emulator_install::beside::choose_beside(
+            &root,
+            &copy.emulator_id,
+            &copy.install_id,
+        ) {
+            Ok(()) => {
+                context.data_mut(|data| data.remove::<String>(key));
+                app.emulator_readiness
+                    .installation_choice_changed(emulator_id);
+                note_installations_changed(&context);
+            }
+            Err(error) => {
+                context.data_mut(|data| {
+                    data.insert_temp(key, format!("This version was not chosen ({error})."));
+                });
+            }
+        }
+        return;
+    }
     choose_binding(app, context, emulator_id, &installation.exact_binding);
+}
+
+fn installations_changed_id() -> egui::Id {
+    egui::Id::new("emulator-installations-changed")
+}
+
+/// Asks the page to read the installed emulators again.
+fn note_installations_changed(context: &egui::Context) {
+    context.data_mut(|data| data.insert_temp(installations_changed_id(), true));
+}
+
+/// Whether a card asked for the installations to be read again (consumed).
+pub(super) fn take_installations_changed(context: &egui::Context) -> bool {
+    context
+        .data_mut(|data| data.remove_temp::<bool>(installations_changed_id()))
+        .is_some()
 }
 
 /// Emulator Setup's "Use this installation" for one exact installation:

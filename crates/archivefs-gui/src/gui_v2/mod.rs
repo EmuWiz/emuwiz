@@ -4736,6 +4736,11 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         archivefs_core::identity_source::hashing::mark_interface_thread();
+        // The Emulators card asks for the installations to be read again after
+        // a copy was installed beside, undone or chosen.
+        if native_workflows::take_installations_changed(ui.ctx()) {
+            self.refresh_environment(ui.ctx());
+        }
         if std::mem::take(&mut self.pcsx2_controller.open_setup)
             | std::mem::take(&mut self.ps2_style.open_setup)
         {
