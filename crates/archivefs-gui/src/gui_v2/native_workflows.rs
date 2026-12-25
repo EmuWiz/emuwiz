@@ -7445,6 +7445,7 @@ mod lifecycle_setup_journey_tests {
         choices: &BTreeMap<String, Choice>,
         mut app: crate::ArchiveFsApp,
     ) -> String {
+        super::TEST_OPEN_ALL_CARDS.with(|open| open.set(true));
         let context = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -8178,6 +8179,22 @@ fn lifecycle_use_button(
 /// Every emulator's installations, with the given choices applied. Split from
 /// [`lifecycle_setup_panel`] so tests supply choices in memory and never read
 /// the saved choices file.
+#[cfg(test)]
+thread_local! {
+    /// Journey tests read what is inside each card, so they open every card.
+    static TEST_OPEN_ALL_CARDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn test_opens_all_cards() -> bool {
+    TEST_OPEN_ALL_CARDS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+const fn test_opens_all_cards() -> bool {
+    false
+}
+
 fn lifecycle_setup_installations(
     ui: &mut egui::Ui,
     projections: &[archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection],
@@ -8233,7 +8250,9 @@ fn lifecycle_setup_installations(
             // needs a choice, and one whose chosen copy has gone.
             // With a button's request only that emulator opens (the others stay
             // one line each); without one, those that need a choice open.
-            let open_at_first = if super::setup_target::any_requested(ui) {
+            let open_at_first = if test_opens_all_cards() {
+                true
+            } else if super::setup_target::any_requested(ui) {
                 super::setup_target::is_requested(ui, &projection.emulator_id)
             } else {
                 projection.stale_selected
