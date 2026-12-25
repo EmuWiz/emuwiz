@@ -62,7 +62,9 @@ pub(super) fn hero_panel(
                 .size(kit::BODY)
                 .color(blue::PRIMARY_TEXT),
         )
-        .truncate(),
+        // The whole line, on a second line when it needs one: it ended in
+        // "…" before (the hero's height leaves room for both lines).
+        .wrap(),
     );
     words.add_space(if compact { 6.0 } else { 12.0 });
     words.horizontal_wrapped(|ui| {
@@ -152,6 +154,53 @@ mod tests {
         }
         assert!(drawn, "the stats slot is called");
         assert!(used >= HEIGHT.min(COMPACT_HEIGHT));
+    }
+
+    /// A long hero line wraps onto a second line inside the fixed height; it
+    /// is never cut off with "…" (the owner's "truncated information").
+    #[test]
+    fn a_long_hero_line_wraps_instead_of_ending_in_dots() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(700.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let line = "Your game saves, memory cards and save states in one place. Inspection never changes them.";
+        let mut used = [0.0_f32; 2];
+        let mut text = String::new();
+        for (round, slot) in used.iter_mut().enumerate() {
+            let full = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let before = ui.cursor().top();
+                    let subtitle = if round == 0 { "Short." } else { line };
+                    hero_panel(
+                        ui,
+                        "hero-test",
+                        &[],
+                        NavIcon::Card,
+                        "Title",
+                        subtitle,
+                        |ui| {
+                            stat_pill(ui, "2", "game saves", blue::CYAN);
+                        },
+                    );
+                    *slot = ui.cursor().top() - before;
+                });
+            });
+            text.clear();
+            for clipped in &full.shapes {
+                if let egui::Shape::Text(shape) = &clipped.shape {
+                    text.push_str(&shape.galley.text());
+                    text.push('\n');
+                }
+            }
+        }
+        assert!(!text.contains('…'), "the line was cut off: {text}");
+        assert!(text.contains("Inspection never changes them."));
+        assert_eq!(used[0], used[1], "a longer line does not change the height");
     }
 
     /// A page hero keeps its title as real text (not part of the picture) and
