@@ -28,7 +28,7 @@ pub const MAX_RELEASE_METADATA_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_REDIRECTS: usize = 3;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_PROGRESS_EVENTS: usize = 1024;
-const PROGRESS_STEP_BYTES: u64 = 1024 * 1024;
+const PROGRESS_STEP_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -530,7 +530,8 @@ impl EmulatorDownloadTransport for HttpsEmulatorDownloadTransport {
 
 /// Copies one response body to `destination` within `maximum_bytes`, asking
 /// for a cancel before every piece and saying how far it is: once for every
-/// hundredth of a known size, otherwise once for every MiB.
+/// hundredth of a known size (never more often than every piece), otherwise
+/// once for every 4 MiB, so the later phases always still fit the reporter.
 fn transfer_body(
     reader: &mut dyn Read,
     destination: &mut dyn Write,
@@ -538,7 +539,9 @@ fn transfer_body(
     total: Option<u64>,
     context: EmulatorTransferContext<'_>,
 ) -> Result<u64, DownloadError> {
-    let step = total.map_or(PROGRESS_STEP_BYTES, |total| (total / 100).max(1));
+    let step = total.map_or(PROGRESS_STEP_BYTES, |total| {
+        (total / 100).max(DOWNLOAD_CHUNK_BYTES as u64)
+    });
     let mut buffer = [0u8; DOWNLOAD_CHUNK_BYTES];
     let mut received = 0u64;
     let mut next_report = step;
