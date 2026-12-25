@@ -23,6 +23,8 @@ pub(super) struct Summary {
     pub asked: usize,
     pub verified: usize,
     pub not_in_catalogue: usize,
+    /// Of those, the games an installed list that is not in use may name.
+    pub in_unused_catalogue: usize,
     pub need_choice: usize,
     /// Plain reasons a game could not be checked, with how many.
     pub waiting: Vec<(String, usize)>,
@@ -39,6 +41,9 @@ pub(super) enum GameOutcome {
     NotInCatalogue,
     /// The file fits more than one catalogue entry; EmuWiz never guesses.
     FitsSeveral,
+    /// No list in use names it, but installed lists that only a person
+    /// chooses have an entry with its title (cover discs, multimedia...).
+    InUnusedCatalogue(Vec<String>),
     /// Could not be checked, in plain words (a catalogue is missing, the
     /// drive is away, ...).
     Waiting(String),
@@ -53,8 +58,15 @@ impl GameOutcome {
     pub fn row_text(&self) -> String {
         match self {
             Self::NotInCatalogue => {
-                "Checked: no catalogue entry matches this file, so it is not renamed".into()
+                "Checked: it is not in any installed catalogue, so it is not renamed".into()
             }
+            Self::InUnusedCatalogue(lists) => format!(
+                "Not named: the lists EmuWiz uses for this system do not have it. {} an installed list you have not chosen, so it may be named once you choose it in DAT Catalogues",
+                match lists.as_slice() {
+                    [one] => format!("\u{201c}{one}\u{201d} is"),
+                    _ => format!("{} installed lists you have not chosen are", lists.len()),
+                }
+            ),
             Self::FitsSeveral => {
                 "Checked: the file fits more than one catalogue entry, so it is not renamed".into()
             }
@@ -76,6 +88,12 @@ impl Summary {
             parts.push(format!(
                 "{} not found in the catalogue",
                 games(self.not_in_catalogue)
+            ));
+        }
+        if self.in_unused_catalogue > 0 {
+            parts.push(format!(
+                "{} may be named by an installed list you have not chosen (DAT Catalogues)",
+                games(self.in_unused_catalogue)
             ));
         }
         if self.need_choice > 0 {
@@ -144,7 +162,11 @@ impl CheckGames {
     pub fn is_settled(&self, path: &Path) -> bool {
         matches!(
             self.outcome_of(path),
-            Some(GameOutcome::NotInCatalogue | GameOutcome::FitsSeveral)
+            Some(
+                GameOutcome::NotInCatalogue
+                    | GameOutcome::FitsSeveral
+                    | GameOutcome::InUnusedCatalogue(_)
+            )
         )
     }
 
@@ -285,6 +307,10 @@ fn check_now(
             Some(GameVerdict::NoMatchInInstalled) => {
                 summary.not_in_catalogue += 1;
                 Some(GameOutcome::NotInCatalogue)
+            }
+            Some(GameVerdict::InUnusedCatalogue { catalogues }) => {
+                summary.in_unused_catalogue += 1;
+                Some(GameOutcome::InUnusedCatalogue(catalogues.clone()))
             }
             Some(GameVerdict::NeedsChoice) => {
                 summary.need_choice += 1;
@@ -579,6 +605,35 @@ mod tests {
         );
     }
 
+    /// A game that only an unchosen installed list names is told so, in words
+    /// that say what to do; it is settled (not offered for checking again).
+    #[test]
+    fn a_game_an_unchosen_list_names_says_which_list() {
+        let one = GameOutcome::InUnusedCatalogue(vec!["Amiga CD32 - Coverdiscs".into()]);
+        let text = one.row_text();
+        assert!(
+            text.contains(
+                "\u{201c}Amiga CD32 - Coverdiscs\u{201d} is an installed list you have not chosen"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("no catalogue entry matches"), "{text}");
+        let mut checks = CheckGames::default();
+        let path = PathBuf::from("/g/x.zip");
+        checks.outcomes.insert(path.clone(), one);
+        assert!(checks.is_settled(&path));
+        let line = Summary {
+            in_unused_catalogue: 9,
+            not_in_catalogue: 4,
+            ..Default::default()
+        }
+        .line();
+        assert!(
+            line.contains("9 games may be named by an installed list you have not chosen"),
+            "{line}"
+        );
+    }
+
     #[test]
     fn games_read_inside_one_big_set_move_the_count_on() {
         use archivefs_core::dat::reaudit::ReauditProgress as P;
@@ -646,7 +701,7 @@ mod tests {
                 .outcome_of(&none)
                 .unwrap()
                 .row_text()
-                .starts_with("Checked: no catalogue entry matches")
+                .starts_with("Checked: it is not in any installed catalogue")
         );
         assert!(checks.outcome_of(Path::new("/g/other.dsk")).is_none());
     }
