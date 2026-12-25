@@ -234,7 +234,9 @@ pub fn preflight_cemu_launch(
         .ok_or_else(|| {
             preflight_error(
                 CemuLaunchPreflightErrorKind::ProfileNotFound,
-                "no freshly discovered Cemu profile matches the requested profile id",
+                crate::managed_emulator_install::beside::first_start_sentence("cemu").unwrap_or(
+                    "no freshly discovered Cemu profile matches the requested profile id",
+                ),
             )
         })?;
 

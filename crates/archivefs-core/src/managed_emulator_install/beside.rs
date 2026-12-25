@@ -832,6 +832,15 @@ pub fn separate_profile_roots(emulator_id: &str) -> Option<(PathBuf, PathBuf, Pa
     Some((dir.clone(), dir.join(".config"), dir.join(".local/share")))
 }
 
+/// What Play says when it finds no settings for the chosen copy installed
+/// beside with its own settings and saves: a fresh copy has none until it was
+/// opened once in its own folder. `None` for every other program.
+#[must_use]
+pub fn first_start_sentence(emulator_id: &str) -> Option<&'static str> {
+    separate_profile_roots(emulator_id)
+        .map(|_| "Open this version once to set it up, then Play works.")
+}
+
 /// Run at start only (never while an install is running in this process: it
 /// would roll back that install's own journal): every unfinished beside install is finished or rolled back.
 pub fn recover_beside(data_root: &Path) -> Vec<(String, BesideRecovery)> {
