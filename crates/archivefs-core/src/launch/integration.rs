@@ -2964,6 +2964,59 @@ mod tests {
         )
     }
 
+    /// A registered emulator is one more candidate for the systems it names:
+    /// never the automatic route (not even the only one, and it changes no
+    /// other route's decision), choosable, and a gone program is blocked so a
+    /// game that chose it is held; nothing takes its place.
+    #[test]
+    fn a_registered_emulator_is_a_choosable_candidate_and_never_automatic() {
+        use crate::custom_emulator::{CustomEmulator, Program, profile_inputs_for};
+        let mine = CustomEmulator {
+            id: "my-build".into(),
+            name: "My Build".into(),
+            copy_of: None,
+            program: Program::Executable {
+                path: "/apps/my-build".into(),
+            },
+            systems: vec!["Atari 8-bit".into()],
+            extensions: vec!["atr".into()],
+            arguments: vec!["{game}".into()],
+            settings_folder: None,
+            same_folders: false,
+        };
+        let all = [mine];
+        let identity = resolved("Atari 8-bit", "atrsha");
+        let plan_with = |present: bool, retroarch: &RetroArchEnvironmentReport| {
+            let input = profile_inputs_for(&all, "Atari 8-bit", "atr", |_| present);
+            assert_eq!(input.len(), 1);
+            native_plan(&identity, &atr_content(), &input, retroarch)
+        };
+        // Only its own systems and file types.
+        assert!(profile_inputs_for(&all, "NES", "atr", |_| true).is_empty());
+        assert!(profile_inputs_for(&all, "Atari 8-bit", "d64", |_| true).is_empty());
+        // The only route: a candidate you can choose, never picked by itself.
+        let alone = plan_with(true, &empty_retroarch());
+        assert_eq!(alone.candidates.len(), 1);
+        assert_ne!(alone.candidates[0].readiness, LaunchReadiness::Blocked);
+        assert_eq!(
+            automatic(&alone),
+            0,
+            "a registered emulator is never automatic"
+        );
+        assert!(crate::launch::launch_choice::is_choosable(
+            &alone,
+            &alone.candidates[0]
+        ));
+        // Beside a ready RetroArch core it changes nothing about that route.
+        let retroarch = retroarch_with_atari800_core(false);
+        let without = native_plan(&identity, &atr_content(), &[], &retroarch);
+        let with = plan_with(true, &retroarch);
+        assert_eq!(automatic(&with), automatic(&without));
+        // Gone: blocked, and still the candidate that was chosen.
+        let gone = plan_with(false, &empty_retroarch());
+        assert_eq!(gone.candidates[0].readiness, LaunchReadiness::Blocked);
+    }
+
     #[test]
     fn a_flatpak_core_keeps_its_existing_place_and_native_atari800_stays_choosable() {
         let mut retroarch = retroarch_with_atari800_core(false);
