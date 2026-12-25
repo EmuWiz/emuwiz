@@ -804,7 +804,7 @@ pub(super) fn setup_steps(snapshot: &EnvironmentSnapshot, library: &Library) -> 
             title: "1. Games folder",
             state: if snapshot.source_count == 0 {
                 StepState::NotStarted
-            } else if snapshot.source_needs_attention() {
+            } else if snapshot.source_needs_attention() || !library.storage_findings.is_empty() {
                 StepState::Attention
             } else {
                 StepState::Ready
@@ -813,13 +813,27 @@ pub(super) fn setup_steps(snapshot: &EnvironmentSnapshot, library: &Library) -> 
                 "Not started"
             } else if snapshot.source_needs_attention() {
                 "Game drive unavailable"
+            } else if !library.storage_findings.is_empty() {
+                "A game folder needs a look"
             } else {
                 "Folder available"
             },
-            detail: format!(
-                "{} configured · {} available",
-                snapshot.source_count, snapshot.available_sources
-            ),
+            // What the folders are NOW (the background storage check), not what
+            // they were when EmuWiz started.
+            detail: if library.checks_pending() {
+                format!("{} configured · checking…", snapshot.source_count)
+            } else {
+                let states: Vec<_> = library
+                    .storage_findings
+                    .iter()
+                    .map(|(finding, _)| finding.state)
+                    .collect();
+                format!(
+                    "{} configured · {}",
+                    snapshot.source_count,
+                    super::home_blue::front::folder_states_line(snapshot.source_count, &states)
+                )
+            },
             action: (snapshot.source_count == 0)
                 .then_some(("Add a Games folder", Section::Sources)),
         },

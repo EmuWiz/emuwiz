@@ -630,6 +630,7 @@ impl Game {
             Some(FolderState::NotResponding) => Some("Storage not responding"),
             Some(FolderState::NotConfirmed) if self.unavailable() => Some("Storage not confirmed"),
             Some(FolderState::Uncertain) => Some("Storage cannot be checked"),
+            Some(FolderState::NoPermission) => Some("No permission to read this folder"),
             _ if self.known_missing() => Some("Missing file"),
             Some(FolderState::FolderGone) => Some("Game folder not found"),
             Some(FolderState::FolderEmpty) => Some("Game folder is empty"),
