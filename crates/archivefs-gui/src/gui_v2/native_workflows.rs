@@ -2371,14 +2371,6 @@ impl NativeWorkflows {
         }
     }
 
-    /// Whether the selected game is filed under `system` (case-insensitive).
-    fn filed_as(&self, system: &str) -> bool {
-        self.selected
-            .as_deref()
-            .and_then(|zip| self.filed_system(zip))
-            .is_some_and(|filed| filed.eq_ignore_ascii_case(system))
-    }
-
     /// Play pressed on a disc game kept in a ZIP (PlayStation, PlayStation 2,
     /// Xbox, Xbox 360): the same storage check, BIOS check and "already running"
     /// answer as an ordinary Play, then the unpacked disc takes the place of the
@@ -2388,24 +2380,8 @@ impl NativeWorkflows {
         if self.selected_game != Some(game_id) {
             return;
         }
-        // A one-time choice for the emulator this ZIP starts is used up only
-        // when the start has started (its claim); any other one-time choice is
-        // not what a ZIP start uses, and ends here as before.
-        let system = self
-            .selected
-            .as_deref()
-            .and_then(|zip| self.filed_system(zip))
-            .unwrap_or_default()
-            .to_owned();
-        if (self.filed_as("PSX") || self.filed_as("PS2"))
-            && zip_once_claim(
-                self.app.emulator_readiness.launch_choices.once.as_ref(),
-                &system,
-            )
-            .is_none()
-        {
-            self.end_play_once();
-        }
+        // No claim, no use: a ZIP start only uses up the one-time choice it
+        // makes a claim with, once it has started. Any other choice stands.
         self.zip_play = Some(game_id);
         self.play_shown_firmware = self
             .launch_input_memo
