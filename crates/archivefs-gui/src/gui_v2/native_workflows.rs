@@ -7461,6 +7461,7 @@ mod lifecycle_setup_journey_tests {
                     choices,
                     choices,
                     &BTreeMap::new(),
+                    &BTreeMap::new(),
                     &mut app,
                 );
             });
@@ -7987,6 +7988,7 @@ fn lifecycle_setup_panel(
         &choices,
         &environment.lifecycle_checked_choices,
         &environment.lifecycle_chosen_notes,
+        &environment.play_states,
         app,
     )
 }
@@ -8182,6 +8184,7 @@ fn lifecycle_setup_installations(
     choices: &BTreeMap<String, crate::emulator_install_choice::Choice>,
     checked: &BTreeMap<String, crate::emulator_install_choice::Choice>,
     notes: &BTreeMap<String, crate::emulator_install_choice::ChosenNote>,
+    play_states: &BTreeMap<String, super::environment::PlayState>,
     app: &mut ArchiveFsApp,
 ) -> bool {
     let (view, pending) = lifecycle_setup_view_checked(projections, choices, checked);
@@ -8202,8 +8205,11 @@ fn lifecycle_setup_installations(
             let card = egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&projection.emulator_id);
-                ui.label(super::emulator_centre::projection_status(projection).label());
-                if let Some(chosen) = projection.installations.iter().find(|i| i.selected) {
+                let play = play_states.get(&projection.emulator_id.to_lowercase());
+                ui.label(super::emulator_centre::projection_status(projection, play).label());
+                if let Some(starts) = play.and_then(|play| play.starts.as_deref()) {
+                    ui.label(format!("Starts: {starts}"));
+                } else if let Some(chosen) = projection.installations.iter().find(|i| i.selected) {
                     ui.label(format!(
                         "Starts the {} copy · version {}",
                         installation_type_label(chosen.installation_type).to_lowercase(),
@@ -8211,6 +8217,12 @@ fn lifecycle_setup_installations(
                     ));
                 }
             });
+            // What Play really finds wrong, in plain words, even when shut.
+            if let Some(play) = play_states.get(&projection.emulator_id.to_lowercase())
+                && !play.sentence.is_empty()
+            {
+                ui.label(&play.sentence);
+            }
             // One card per emulator, shut to its name and one state word; it
             // opens on its own for the emulator a button asked for, one that
             // needs a choice, and one whose chosen copy has gone.
@@ -8365,6 +8377,33 @@ fn lifecycle_setup_installations(
                             .clicked()
                     {
                         choose_installation(app, ui.ctx().clone(), &projection.emulator_id, installation);
+                    }
+                    // An update EmuWiz can show the review for: only when this
+                    // copy's own version is known (an unknown one is never "an
+                    // update"). The review opens as a window on this page.
+                    if installation.update_status
+                        == Some(archivefs_core::emulator_update::UpdateStatus::UpdateAvailable)
+                        && installation.version.version.is_some()
+                        && let Some(program) = lifecycle_executable_path(&installation.exact_binding)
+                    {
+                        let error_id = egui::Id::new(("emulator_update_review_error", program));
+                        if ui
+                            .button("Review update")
+                            .on_hover_text("Shows what would change before anything is installed.")
+                            .clicked()
+                        {
+                            let outcome = app
+                                .emulator_readiness
+                                .emulator_inventory_page
+                                .request_update_review(ui.ctx(), program);
+                            ui.data_mut(|data| match outcome {
+                                Ok(()) => data.remove::<String>(error_id),
+                                Err(sentence) => data.insert_temp(error_id, sentence),
+                            });
+                        }
+                        if let Some(sentence) = ui.data(|data| data.get_temp::<String>(error_id)) {
+                            ui.label(sentence);
+                        }
                     }
                     ui.collapsing("Advanced details", |ui| {
                         ui.label(format!(
