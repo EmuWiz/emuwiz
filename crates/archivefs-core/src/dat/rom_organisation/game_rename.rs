@@ -3376,9 +3376,12 @@ fn undo_group(
     let group_of_found = rename_group_of(found);
     let targets: Vec<&RenameTransaction> = match &group_of_found {
         None => vec![found],
+        // Only the steps this Undo acts on: a step that never renamed
+        // anything is skipped below, and so is it here.
         Some(group) => journals
             .iter()
             .filter(|journal| rename_group_of(journal).is_some_and(|g| g.id == group.id))
+            .filter(|journal| !never_changed(journal))
             .collect(),
     };
     let moved: Vec<String> = targets
@@ -4230,6 +4233,8 @@ pub enum WayOut {
     Card,
     /// History, "Try Undo again" on that record (an Undo that failed).
     HistoryTryAgain,
+    /// Organise Library, which lists an interrupted move with its Undo.
+    Organise,
     /// History, on a record that is not a rename (Organise is a rename too),
     /// or one only its own page can finish (a MAME rebuild finalising).
     History,
@@ -4260,8 +4265,17 @@ pub fn rename_lock(transaction: &RenameTransaction) -> Option<(Vec<PathBuf>, Way
     } else if transaction.state == TransactionState::Finalising {
         // Only a MAME rebuild finalises; its own page completes or cancels it.
         WayOut::History
-    } else if super::is_organisation_transaction(transaction) {
+    } else if super::is_organisation_transaction(transaction)
+        && (rename_group_of(transaction).is_some()
+            || transaction
+                .entries
+                .iter()
+                .all(|entry| entry.source_path.parent() == entry.destination_path.parent()))
+    {
         WayOut::Card
+    } else if super::is_organisation_transaction(transaction) {
+        // A move into other folders: the Organise page lists it with its Undo.
+        WayOut::Organise
     } else {
         WayOut::History
     };
@@ -4297,6 +4311,7 @@ pub fn refuse_if_unfinished_rename(
             WayOut::HistoryTryAgain => "Open History and press Try Undo again on it",
             WayOut::Card => "Press Undo on the card at the top of Rename Games",
             WayOut::History => "Open History: that record says how to finish it",
+            WayOut::Organise => "Open Organise Library and press Undo on the interrupted move",
         };
         return Err(format!(
             "An earlier rename of this game did not finish (History: {}). {way}: the game and its saves get their old names back. Nothing was changed.",
