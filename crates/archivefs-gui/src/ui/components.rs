@@ -2036,4 +2036,30 @@ mod modal_position_tests {
             "use ui::components::centered_window for: {loose:?}"
         );
     }
+
+    /// The question asked when the window is closed during an Undo, a move or
+    /// a package change is centred like the other questions (it once opened
+    /// in the top left corner).
+    #[test]
+    fn the_close_question_while_work_runs_is_centred() {
+        let source = include_str!("../gui_v2/mod.rs");
+        for title in [
+            "EmuWiz is changing your library",
+            "EmuWiz is finishing a package change",
+        ] {
+            let at = source
+                .find(&format!("\"{title}\""))
+                .unwrap_or_else(|| panic!("no window titled {title}"));
+            let before = &source[..at];
+            let call = before.rsplit("::").next().unwrap_or("");
+            assert!(
+                call.trim_end().ends_with("centered_window("),
+                "{title} is not built with centered_window: {call:?}"
+            );
+            assert!(
+                !before.trim_end().ends_with("egui::Window::new("),
+                "{title} is a plain egui window"
+            );
+        }
+    }
 }

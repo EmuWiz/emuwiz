@@ -331,13 +331,11 @@ fn capped_label(
         break_anywhere: longest > width,
         overflow_character: Some('…'),
     };
-    ui.add(
-        egui::Label::new(job)
-            .wrap()
-            .show_tooltip_when_elided(false)
-            .sense(egui::Sense::hover()),
-    )
-    .on_hover_text(text)
+    // Laid out here, not by `Label`, which replaces the wrapping rules.
+    let galley = ui.painter().layout_job(job);
+    let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    ui.painter().galley(rect.min, galley, colour);
+    response.on_hover_text(text)
 }
 
 /// The title on a picture-less panel: at most four rows, so a long name stays
