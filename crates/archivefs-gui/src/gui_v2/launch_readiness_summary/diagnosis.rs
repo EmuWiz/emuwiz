@@ -996,6 +996,8 @@ const NOT_STARTED: &str = " was not started";
 
 /// How every cheat launch's refusal begins (retroarch_cheats, library_cheats).
 pub(crate) const CHEAT_LAUNCH_REFUSED: &str = "RetroArch was not started: ";
+/// The refusal when the chosen cheat file is not the one the player reviewed.
+pub(crate) const CHEAT_FILE_CHANGED: &str = "the cheat file has changed since you chose it";
 
 /// What happened the last time the person pressed Play.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1261,6 +1263,13 @@ impl Attempt {
     /// What EmuWiz actually knows, with no cause implied.
     pub(crate) fn why(&self) -> &str {
         match self {
+            Self::CouldNotStart {
+                cause: StartFailure::CheatsRefused,
+                technical,
+                ..
+            } if technical.contains(CHEAT_FILE_CHANGED) => {
+                "The cheat file has changed since you chose it, so EmuWiz did not start the game. RetroArch itself saves that file when a game closes. Under \"Cheats for this launch\", tick the cheats you want again, then press Play. You can also play without cheats."
+            }
             Self::CouldNotStart {
                 cause: StartFailure::CheatsRefused,
                 ..

@@ -18,6 +18,7 @@
 //! RetroArch gives no sign of whether a cheat loaded, so a launch never
 //! claims a cheat is active.
 use super::RetroArchLaunchState;
+use crate::gui_v2::launch_readiness_summary::CHEAT_FILE_CHANGED;
 use archivefs_core::emulator_environment::retroarch::discover_retroarch_environment;
 use archivefs_core::emulator_environment::retroarch::{
     DiscoveryEnvironment, PathPurpose, ProfileKind, ProfileRef,
@@ -89,6 +90,9 @@ impl Row {
         }
     }
 }
+
+/// Said when the chosen file changed and was read again for the player.
+pub(super) const READ_AGAIN: &str = "The cheat file has changed since you chose it, so EmuWiz has read it again. Nothing is ticked: look at the cheats and tick the ones you want.";
 
 /// The user's cheat file and choices, for one specific launch request.
 #[derive(Clone, Debug)]
@@ -215,6 +219,37 @@ impl Choice {
             && self.platform == request.expected_platform_id
             && self.profile == request.profile
             && self.core_stem == request.core_stem
+    }
+
+    /// The same cheat file, chosen for the same game, RetroArch and core.
+    pub(super) fn same_file_as(&self, other: &Self) -> bool {
+        self.file == other.file
+            && self.content == other.content
+            && self.game_key == other.game_key
+            && self.platform == other.platform
+            && self.profile == other.profile
+            && self.core_stem == other.core_stem
+    }
+
+    /// Whether the file is still what the player looked at. One that cannot be
+    /// read now, or has no recorded fingerprint, is left to the launch's own
+    /// check, which refuses it.
+    fn file_changed(&self) -> bool {
+        use std::io::Read;
+        let Some(seen) = (self.rows.iter())
+            .flat_map(|row| &row.candidate.variants)
+            .filter(|variant| variant.source.source_path.as_deref() == Some(&*self.file))
+            .find_map(|variant| variant.source.source_sha256.as_deref())
+        else {
+            return false;
+        };
+        const MOST: u64 = 64 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        archivefs_core::launch::process_spawn::open_regular_file_nonblocking(&self.file)
+            .and_then(|file| file.take(MOST).read_to_end(&mut bytes))
+            .is_ok()
+            && !archivefs_core::cheat_finder::native_export::sha_hex(&bytes)
+                .eq_ignore_ascii_case(seen)
     }
 
     pub(super) fn ticked_count(&self) -> usize {
@@ -387,6 +422,10 @@ pub(super) fn launch_protected(
         return Err(refuse(why.into()));
     }
     let selections = choice.selections().map_err(refuse)?;
+    // Before the saves are backed up: this launch cannot go ahead.
+    if choice.file_changed() {
+        return Err(refuse(format!("{CHEAT_FILE_CHANGED}.")));
+    }
     let candidates = choice.rows.iter().map(|r| r.candidate.clone()).collect();
     launch_selection_protected(
         request,
@@ -918,6 +957,7 @@ pub(super) fn show_chooser(
     }
     if clear {
         state.cheats = None;
+        state.cheats_message = None;
     }
     if let Some(message) = state.cheats_message.as_ref().filter(|_| mine) {
         ui.label(message.as_str());

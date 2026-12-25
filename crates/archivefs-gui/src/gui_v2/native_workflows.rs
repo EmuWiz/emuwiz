@@ -3366,8 +3366,9 @@ impl NativeWorkflows {
                         crate::navigation::MainView::EmulatorSetup
                         | crate::navigation::MainView::Doctor,
                     ) => Section::Emulators,
+                    // The cheats of the game on screen, not the general page.
                     crate::navigation::NavClick::View(crate::navigation::MainView::CheatsMods) => {
-                        Section::Mods
+                        return Some(super::cheats_centre::game_route(game, Section::Mods));
                     }
                     _ => return None,
                 }
@@ -3375,7 +3376,6 @@ impl NativeWorkflows {
             launch_readiness_page::LaunchReadinessPageAction::ReviewDetails => return None,
             launch_readiness_page::LaunchReadinessPageAction::LaunchChoice(_) => return None,
         };
-        let _ = game;
         Some(Route::Section(section))
     }
 
@@ -7187,7 +7187,10 @@ mod tests {
                     crate::navigation::NavClick::View(crate::navigation::MainView::CheatsMods),
                 )
             ),
-            Some(Route::Section(Section::Mods))
+            Some(Route::Task {
+                section: Section::Mods,
+                game: 42,
+            })
         );
         assert_eq!(
             NativeWorkflows::recovery_route(

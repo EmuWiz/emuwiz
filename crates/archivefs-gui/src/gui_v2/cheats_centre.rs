@@ -77,7 +77,7 @@ struct Action {
     route: fn(Option<i64>) -> Route,
 }
 
-fn game_route(game: Option<i64>, section: Section) -> Route {
+pub(super) fn game_route(game: Option<i64>, section: Section) -> Route {
     game.map_or(Route::Section(section), |game| Route::Task {
         section,
         game,

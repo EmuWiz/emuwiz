@@ -281,6 +281,13 @@ pub(super) fn with_switch(current: &[u8], index: u32, on: bool) -> Result<String
         new.push_str(&value[word.len()..]);
         changed += 1;
     }
+    if changed == 0 {
+        return Err(
+            "The file does not say whether this cheat is on or off, so nothing was changed. \
+             Switch it once in RetroArch (Quick Menu, then Cheats), then look again."
+                .into(),
+        );
+    }
     let good = changed == 1
         && read_certain(new.as_bytes()).is_ok_and(|read| {
             read.declared_count == old.declared_count

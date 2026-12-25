@@ -1,7 +1,8 @@
 //! Behavioural coverage for the "why can't I play this?" journey.
 
 use super::diagnosis::{
-    Attempt, AttemptTracker, Cause, StartFailure, classify_start_failure, mame_shortfall,
+    Attempt, AttemptTracker, CHEAT_FILE_CHANGED, CHEAT_LAUNCH_REFUSED, Cause, StartFailure,
+    classify_start_failure, mame_shortfall,
 };
 use super::*;
 use archivefs_core::launch::{LaunchBlocker, LaunchContentRef, LaunchPlanSummary};
@@ -877,6 +878,15 @@ fn a_refused_cheat_launch_offers_play_without_cheats() {
     assert_eq!(attempt.fix(), ReadinessAction::PlayWithoutCheats);
     assert_eq!(attempt.hint(), None);
     assert_eq!(attempt.technical(), technical);
+    // The usual reason after a game was played is said, not left to the details.
+    let technical = format!("{CHEAT_LAUNCH_REFUSED}{CHEAT_FILE_CHANGED}.");
+    let changed = Attempt::CouldNotStart {
+        cause: classify_start_failure(&technical),
+        reason: String::new(),
+        technical,
+    };
+    assert!(changed.why().contains("tick the cheats you want again"));
+    assert!(!changed.why().contains("Technical details"));
     // An ordinary failed start is unchanged.
     let other = Attempt::CouldNotStart {
         cause: classify_start_failure("NotFound"),

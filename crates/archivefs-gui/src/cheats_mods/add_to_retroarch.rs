@@ -27,6 +27,25 @@ pub(crate) struct Target {
     pub(crate) plays: super::play_pick::PlayPick,
 }
 
+impl Target {
+    /// The same cheat file, whatever Play has settled on meanwhile.
+    fn same_file(&self, other: &Self) -> bool {
+        self.request == other.request
+            && self.core_file == other.core_file
+            && self.configuration == other.configuration
+    }
+
+    /// Whether RetroArch switches on enabled cheats by itself when a game
+    /// starts; `None` when its settings do not say.
+    fn by_itself(&self) -> Option<bool> {
+        archivefs_core::patch_manager::read_config_bool(
+            self.configuration.as_deref()?,
+            None,
+            "apply_cheats_after_load",
+        )
+    }
+}
+
 /// Where EmuWiz keeps its records, and what it asks RetroArch.
 #[derive(Clone)]
 pub(crate) struct Place {
@@ -173,6 +192,7 @@ pub(crate) struct GameCheats {
 struct Listed {
     place: ChtPlace,
     cheats: Numbered,
+    by_itself: Option<bool>,
     /// The file has the last switch.
     switched: bool,
     /// What the last switch did, or what went wrong.
@@ -196,6 +216,7 @@ impl GameCheats {
             let place = place_of(&to, here)?;
             Ok(Listed {
                 cheats: cht_add::cheats_of(&place)?,
+                by_itself: to.by_itself(),
                 place,
                 switched: false,
                 said: None,
@@ -206,7 +227,12 @@ impl GameCheats {
     fn switch(&mut self, ctx: &egui::Context, listed: Listed, index: u32, on: bool) {
         let target = self.target.clone();
         self.start(ctx, move |here| {
-            let Listed { place, cheats, .. } = listed;
+            let Listed {
+                place,
+                cheats,
+                by_itself,
+                ..
+            } = listed;
             let said = still_there(target.as_ref(), &place, here, on)
                 .and_then(|()| {
                     cht_add::switch(&place, &cheats, index, on, &here.data_dir, &here.idle)
@@ -220,6 +246,7 @@ impl GameCheats {
             Ok(Listed {
                 cheats,
                 place,
+                by_itself,
                 switched: done,
                 said: Some(said),
             })
@@ -237,12 +264,20 @@ impl GameCheats {
         self.working.is_some()
     }
 
+    /// The game's cheats are looked up as soon as its RetroArch and core are
+    /// known, so a player who already has some sees them without asking.
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, target: Option<Target>) {
         self.poll();
-        if !self.busy() && self.target != target {
-            self.shown = None;
-        }
+        widgets::section_header(
+            ui,
+            "Cheats RetroArch has for this game",
+            Some("Your own and the ones EmuWiz added. A switch changes only that one cheat."),
+        );
         let Some(target) = target else {
+            if !self.busy() {
+                self.shown = None;
+                self.target = None;
+            }
             ui.label(
                 "To see this game's RetroArch cheats and switch them on or off, first choose \
                  which RetroArch to use, above.",
@@ -250,10 +285,25 @@ impl GameCheats {
             return;
         };
         let ctx = ui.ctx().clone();
-        let look = ui.add_enabled(
-            !self.busy(),
-            egui::Button::new("Show the cheats RetroArch has for this game"),
-        );
+        if !self.busy() {
+            if (self.target.as_ref()).is_some_and(|was| was.same_file(&target)) {
+                // A list stays when only Play's answer has changed.
+                self.target = Some(target.clone());
+            } else {
+                self.shown = None;
+                // A test without a place of its own reads nothing.
+                let may_look = cfg!(not(test)) || self.test_place.is_some();
+                if may_look && target.core_file.is_some() {
+                    self.look(&ctx, target.clone());
+                }
+            }
+        }
+        let word = if self.shown.is_some() {
+            "Look again"
+        } else {
+            "Show the cheats RetroArch has for this game"
+        };
+        let look = ui.add_enabled(!self.busy(), egui::Button::new(word));
         if look.clicked() {
             self.look(&ctx, target);
         }
@@ -272,6 +322,8 @@ impl GameCheats {
             Some(Ok(listed)) => widgets::card(ui, |ui| {
                 if listed.cheats.is_empty() {
                     ui.label("RetroArch has no cheats for this game yet.");
+                } else {
+                    ui.label(starts_by_itself(listed.by_itself));
                 }
                 for (index, cheat) in &listed.cheats {
                     ui.push_id(index, |ui| {
@@ -339,13 +391,7 @@ impl AddToRetroArch {
             let plan = cht_add::plan(&cheats, &place_of(&to, place)?)?;
             Ok(Checked {
                 plan,
-                by_itself: to.configuration.as_deref().and_then(|settings| {
-                    archivefs_core::patch_manager::read_config_bool(
-                        settings,
-                        None,
-                        "apply_cheats_after_load",
-                    )
-                }),
+                by_itself: to.by_itself(),
             })
         }));
         self.target = Some(target);
@@ -625,6 +671,22 @@ fn show_plan(ui: &mut egui::Ui, plan: &AddPlan) {
     ui.label(format!("File: {}", plan.place.path().display()));
 }
 
+/// What "on" means when the game starts, for the list of cheats.
+fn starts_by_itself(by_itself: Option<bool>) -> &'static str {
+    match by_itself {
+        Some(true) => "Cheats that are on work as soon as the game starts.",
+        Some(false) => {
+            "RetroArch is not set to start cheats by itself. In the game, press F1, choose Quick \
+             Menu, then Cheats, then Apply Changes. To have it do so every time, switch on \
+             Auto-Apply Cheats During Game Load on that same page."
+        }
+        None => {
+            "If a cheat that is on does not work when the game starts, press F1, choose Quick \
+             Menu, then Cheats, then Apply Changes."
+        }
+    }
+}
+
 /// What is left for the player to do, which depends on RetroArch's own setting.
 fn how_to_use(checked: &Checked) -> String {
     let core = &checked.plan.place.folder;
@@ -725,6 +787,79 @@ mod tests {
         };
         assert!(matches!(&listed.said, Some(Err(why)) if why.contains("core changed")));
         assert_eq!(cht_add::named(&listed.cheats[0].1), "Mine (off)");
+    }
+
+    /// A player who already uses cheats sees them without asking, with what
+    /// "on" means here; Play's answer coming in later does not close the list.
+    #[test]
+    fn a_games_own_cheats_are_shown_without_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("cheats/Core")).unwrap();
+        let mine = "cheats = 1\ncheat0_desc = \"Mine\"\ncheat0_code = \"AA\"\n\
+                    cheat0_enable = true\n";
+        let file = root.join("cheats/Core/Game.cht");
+        std::fs::write(&file, mine).unwrap();
+        let settings = root.join("retroarch.cfg");
+        std::fs::write(&settings, "apply_cheats_after_load = \"false\"\n").unwrap();
+        let mut target = Target {
+            request: CheatDestinationRequest {
+                profile_cheat_root: root.join("cheats"),
+                retroarch_core: Some("core".into()),
+                retroarch_core_required: true,
+                platform: None,
+                content_basename: Some("Game".into()),
+                playlist_name: None,
+                catalogue_name: "Game".into(),
+            },
+            core_file: None,
+            configuration: Some(settings),
+            settings_folder: None,
+            plays: Default::default(),
+        };
+        let mut list = GameCheats {
+            test_place: Some(Place {
+                data_dir: root.join("data"),
+                own_name: |_| Ok("Core".into()),
+                idle: |_| Ok(()),
+                plays: |_| Ok(()),
+            }),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let frame = |list: &mut GameCheats, target: &Target| {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| list.show(ui, Some(target.clone())));
+            });
+            let mut text = String::new();
+            for shape in &out.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    text += t.galley.text();
+                    text.push('\n');
+                }
+            }
+            text
+        };
+        frame(&mut list, &target);
+        assert!(!list.busy(), "the core is not known yet");
+        target.core_file = Some("/cores/core_libretro.so".into());
+        frame(&mut list, &target);
+        assert!(list.busy(), "looked up without a click");
+        for _ in 0..600 {
+            list.poll();
+            if !list.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let text = frame(&mut list, &target);
+        assert!(text.contains("Mine (on)"), "{text}");
+        assert!(text.contains("Switch off"), "{text}");
+        assert!(text.contains("not set to start cheats"), "{text}");
+        target.plays = super::super::play_pick::PlayPick::Tie;
+        let text = frame(&mut list, &target);
+        assert!(!list.busy() && text.contains("Mine (on)"), "{text}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
     }
 
     /// On a long page the question appears below the button that asked for it.
