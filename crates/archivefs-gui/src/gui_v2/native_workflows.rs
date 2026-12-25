@@ -8503,7 +8503,7 @@ fn lifecycle_use_button(
 }
 
 const BESIDE_SHARED_TEXT: &str = "Use my existing settings and saves. Your games continue in either version. EmuWiz makes a backup before the new version starts for the first time. A different version can change settings or saves so that the other one can no longer read them.";
-const BESIDE_SEPARATE_TEXT: &str = "Keep this version separate. It starts with its own empty settings and saves, so controllers and BIOS files may need setting up again. Your existing version is not affected. This works only when you start it from EmuWiz.";
+const BESIDE_SEPARATE_TEXT: &str = "Keep this version separate. It starts with its own empty settings and saves, so controllers and BIOS files may need setting up again. Your existing version is not affected. This works only when you start it from EmuWiz. Opened another way, such as from your file manager or a shortcut of your own, it uses your normal settings and saves instead, and a newer version could change them.";
 
 fn beside_kind_text(
     profile: archivefs_core::managed_emulator_install::beside::BesideProfile,
@@ -9953,7 +9953,9 @@ mod lifecycle_selection_tests {
     fn a_version_whose_program_is_gone_says_so_and_undo_says_what_is_kept() {
         assert!(super::PROGRAM_GONE.contains("Play can't start it"));
         assert!(super::PROGRAM_GONE.contains("undo this installation"));
-        assert!(!super::BESIDE_SEPARATE_TEXT.is_empty());
+        // Before the installation: what happens when it is opened another way.
+        assert!(super::BESIDE_SEPARATE_TEXT.contains("only when you start it from EmuWiz"));
+        assert!(super::BESIDE_SEPARATE_TEXT.contains("it uses your normal settings and saves"));
     }
 
     use super::*;

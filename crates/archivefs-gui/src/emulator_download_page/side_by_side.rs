@@ -23,6 +23,15 @@ fn play_after_undo(change: &BesideChoiceChange) -> String {
     }
 }
 
+/// An Undo that was refused, or that stopped after it had begun.
+fn undo_failed_sentence(untouched: bool, why: &str) -> String {
+    if untouched {
+        format!("Nothing was removed ({why}).")
+    } else {
+        format!("The Undo did not finish ({why}). EmuWiz checks it again when you next start it.")
+    }
+}
+
 impl EmulatorDownloadPageState {
     pub(super) fn start_side_by_side(
         &mut self,
@@ -339,8 +348,14 @@ impl EmulatorDownloadPageState {
                 // Read from the choice as it is BEFORE the undo; the undo
                 // itself puts the earlier choice back.
                 let change = undo_choice_change(&journal, &root);
-                undo_beside(&root, &id, &install_id, &chosen, &running)
-                    .map_err(|e| format!("The Undo did not finish ({e}). EmuWiz checks it again when you next start it."))?;
+                undo_beside(&root, &id, &install_id, &chosen, &running).map_err(|e| {
+                    // Still a finished copy in the record: it was refused
+                    // before anything was touched.
+                    let untouched = registered_beside(&root)
+                        .iter()
+                        .any(|j| j.emulator_id == id && j.install_id == install_id);
+                    undo_failed_sentence(untouched, &e.to_string())
+                })?;
                 // A separate copy's own folder stays (it may hold new saves):
                 // the sentence names it, and says a later copy starts empty.
                 let kept = (journal.profile == BesideProfile::Separate)
@@ -661,6 +676,15 @@ mod recovery_worker_tests {
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].outcome, BesideRecoveryKind::InstallRemoved);
         assert_eq!(page.beside_message, None, "the waiting sentence is over");
+    }
+
+    #[test]
+    fn a_refused_undo_never_sounds_half_done() {
+        let refused = undo_failed_sentence(true, "this emulator is running; close it first");
+        assert!(refused.starts_with("Nothing was removed"), "{refused}");
+        let stopped = undo_failed_sentence(false, "the disk is full");
+        assert!(stopped.contains("did not finish"), "{stopped}");
+        assert!(!stopped.contains("Nothing was removed"), "{stopped}");
     }
 
     #[test]
