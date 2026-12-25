@@ -461,6 +461,76 @@ fn real_area_owner_is_pinned_to_its_mount_instance() {
     let _ = fs::remove_dir_all(&fx.root);
 }
 
+/// A game found in a plain folder that stands in for a nested area (the
+/// revalidation does not ask the filesystem type), with the area as the
+/// existing test hands it over: its path, device and inode, and mount ID.
+fn game_in_a_stand_in_area(name: &str) -> (Fixture, Archive, (u64, u64), u64) {
+    let fx = Fixture::new(name);
+    write(&fx.mount_point.join("Inner.gba"), b"inner rom");
+    let area = crate::catalogue_health::BoundRoot::open(&fx.mount_point).unwrap();
+    let (identity, mount_id) = (area.identity, area.mount_id().unwrap());
+    let config = config_for(&fx.source, &fx.root.join("virtual"));
+    let discovery = ArchiveScanner::new(&config)
+        .scan_archives_with_cache_excluding(&[], &[])
+        .unwrap();
+    let game = discovery
+        .archives
+        .iter()
+        .find(|archive| archive.path.starts_with(&fx.mount_point))
+        .unwrap()
+        .clone();
+    (fx, game, identity, mount_id)
+}
+
+fn with_another_file_number(game: &Archive) -> Archive {
+    let mut renumbered = game.clone();
+    renumbered.identity.filesystem_inode = game.identity.filesystem_inode.map(|inode| inode ^ 1);
+    assert_ne!(renumbered.identity.filesystem_inode, None);
+    renumbered
+}
+
+/// Runs everywhere. An archive mount gives a file a new number once the
+/// kernel has forgotten it; inside the pinned area that alone is no change.
+#[test]
+fn a_new_file_number_inside_a_nested_area_is_not_a_changed_file() {
+    let (fx, game, identity, mount_id) = game_in_a_stand_in_area("area-file-number");
+    let area = Some((fx.mount_point.as_path(), identity, mount_id));
+    crate::revalidate_archive_within(&game, area).unwrap();
+    crate::revalidate_archive_within(&with_another_file_number(&game), area).unwrap();
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+#[test]
+fn a_new_file_number_outside_a_nested_area_is_still_a_changed_file() {
+    let (fx, game, _, _) = game_in_a_stand_in_area("plain-file-number");
+    crate::revalidate_archive_within(&game, None).unwrap();
+    let error = crate::revalidate_archive_within(&with_another_file_number(&game), None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("archive changed after scan"), "{error}");
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+#[test]
+fn another_size_or_time_inside_a_nested_area_is_still_a_changed_file() {
+    let (fx, game, identity, mount_id) = game_in_a_stand_in_area("area-size-time");
+    let area = Some((fx.mount_point.as_path(), identity, mount_id));
+    let mut resized = with_another_file_number(&game);
+    resized.identity.size_bytes = game.identity.size_bytes.map(|size| size + 1);
+    let mut retimed = with_another_file_number(&game);
+    retimed.identity.modified_time = game
+        .identity
+        .modified_time
+        .map(|time| time + std::time::Duration::from_secs(1));
+    for changed in [resized, retimed] {
+        let error = crate::revalidate_archive_within(&changed, area)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("archive changed after scan"), "{error}");
+    }
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
 /// Runs everywhere: a nested filesystem of a type that is not scanned is
 /// left alone, its existing entries are kept, and the rest of the source
 /// still reconciles (the mount ID is simulated; the type is the real one).

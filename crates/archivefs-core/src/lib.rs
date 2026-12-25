@@ -9172,9 +9172,16 @@ pub(crate) fn revalidate_archive_within(
     } else {
         metadata.is_file()
     };
+    // Inside a nested mount (an archive mount: the only kind that is ever
+    // settled, and pinned above by its unique mount ID) the mount hands out
+    // file numbers as it goes and gives a file a new one once the kernel has
+    // forgotten it, which on a long search is ordinary. There the number says
+    // nothing about whether the file changed, so it is not asked; device,
+    // size, time and shape still must match.
+    let number_can_change = owner_mount.is_some();
     if !expected_shape
         || archive.identity.filesystem_device != Some(identity.device)
-        || archive.identity.filesystem_inode != Some(identity.inode)
+        || (!number_can_change && archive.identity.filesystem_inode != Some(identity.inode))
         || archive.identity.size_bytes != Some(metadata.len())
         || archive.identity.modified_time != metadata.modified().ok()
     {
