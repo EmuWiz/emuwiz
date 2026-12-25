@@ -504,12 +504,12 @@ fn a_shared_copy_makes_no_folder_of_its_own_and_an_old_record_reads_as_shared() 
 
 #[test]
 fn the_offer_is_one_answer_and_the_installer_obeys_it() {
-    // Nothing is offered yet: shared waits for its backup, separate for the
-    // checks at each feature. Each says why, in words.
+    // A separate profile is offered for the measured emulators only; every
+    // other answer says why, in words.
+    assert!(beside_offer("ppsspp", BesideProfile::Separate).is_ok());
+    assert!(beside_offer("cemu", BesideProfile::Separate).is_ok());
     for (id, kind) in [
         ("mgba", BesideProfile::Shared),
-        ("ppsspp", BesideProfile::Separate),
-        ("cemu", BesideProfile::Separate),
         ("duckstation", BesideProfile::Separate),
         ("mgba", BesideProfile::Separate),
     ] {

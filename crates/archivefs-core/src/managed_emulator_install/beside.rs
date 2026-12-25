@@ -318,7 +318,7 @@ pub fn beside_offer_at(
 const SEPARATE_MEASURED: &[&str] = &["ppsspp", "cemu"];
 /// Every EmuWiz feature that writes an emulator's settings or saves asks the
 /// shared question first (R4). Flip only when that is in.
-const SEPARATE_PROTECTED: bool = false;
+const SEPARATE_PROTECTED: bool = true;
 
 /// The installer without the offer check: the tests use it, and
 /// [`install_beside_with`] runs it once the offer allows.
