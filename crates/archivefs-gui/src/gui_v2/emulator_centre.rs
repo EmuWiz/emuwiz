@@ -511,7 +511,7 @@ pub(super) fn projection_status(
         status = TileStatus::NeedsSetup;
     }
     use super::environment::PlayStateKind as K;
-    match (play.map(|play| play.kind), installs) {
+    let answer = match (play.map(|play| play.kind), installs) {
         (_, 0) | (None, _) => status,
         // Ready keeps an update notice, but never hides a problem.
         (Some(K::Ready), _) => match status {
@@ -521,6 +521,13 @@ pub(super) fn projection_status(
         (Some(K::ChooseOne), _) => TileStatus::ChooseInstall,
         (Some(K::NeedsAttention), _) => TileStatus::NeedsSetup,
         (Some(K::NotInstalled), _) => TileStatus::NotInstalled,
+    };
+    // A card never says "Not installed" when something was found: a copy that
+    // Play cannot start is "needs setup", with Play's reason beside it.
+    if answer == TileStatus::NotInstalled && !p.installations.is_empty() {
+        TileStatus::NeedsSetup
+    } else {
+        answer
     }
 }
 
