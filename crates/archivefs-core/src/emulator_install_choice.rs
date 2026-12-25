@@ -1117,7 +1117,15 @@ pub fn set_checked(emulator_id: &str, choice: Option<Choice>) -> Result<(), Choi
 /// settings and saves. It goes into the separate file only: the old file is
 /// not touched (dev.10.6 would not know the separation).
 pub fn set_separate(emulator_id: &str, choice: Option<Choice>) {
-    let _ = change(emulator_id, |layers, id| match choice {
+    let _ = set_separate_checked(emulator_id, choice);
+}
+
+/// [`set_separate`], saying whether the choice was written (as [`set_checked`]).
+pub fn set_separate_checked(
+    emulator_id: &str,
+    choice: Option<Choice>,
+) -> Result<(), ChoiceNotSaved> {
+    let saved = change(emulator_id, |layers, id| match choice {
         Some(choice) => {
             layers.separate.insert(id.to_string(), choice);
         }
@@ -1125,6 +1133,7 @@ pub fn set_separate(emulator_id: &str, choice: Option<Choice>) {
             layers.separate.remove(id);
         }
     });
+    if saved { Ok(()) } else { Err(ChoiceNotSaved) }
 }
 
 /// Sets or clears the OLD layer only, leaving a separate choice as it is (the
@@ -1144,7 +1153,7 @@ pub fn set_old_only(emulator_id: &str, choice: Option<Choice>) {
 fn change(emulator_id: &str, edit: impl FnOnce(&mut Layers, &str)) -> bool {
     let id = key(emulator_id);
     let edit = match change_in_memory(&id, edit) {
-        Ok(()) => return true,
+        Ok(()) => return !save_fails_for_test(),
         Err(edit) => edit,
     };
     let mut cache = CACHE
@@ -1311,6 +1320,29 @@ fn change_in_memory<F: FnOnce(&mut Layers, &str)>(id: &str, edit: F) -> Result<(
 #[cfg(not(any(test, feature = "test-support")))]
 fn change_in_memory<F: FnOnce(&mut Layers, &str)>(_id: &str, edit: F) -> Result<(), F> {
     Err(edit)
+}
+
+// A test's "the choices file cannot be written", on its own thread only.
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_SAVE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// From here on no choice of this test's thread can be written (or it can
+/// again): for the tests of what a page then says.
+#[cfg(any(test, feature = "test-support"))]
+pub fn choices_cannot_be_saved_for_test(fails: bool) {
+    TEST_SAVE_FAILS.with(|kept| kept.set(fails));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn save_fails_for_test() -> bool {
+    TEST_SAVE_FAILS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn save_fails_for_test() -> bool {
+    false
 }
 
 #[cfg(any(test, feature = "test-support"))]

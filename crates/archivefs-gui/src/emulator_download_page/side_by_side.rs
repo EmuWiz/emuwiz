@@ -2,13 +2,17 @@
 use super::*;
 use archivefs_core::emulator_update::{QuiescenceEvidence, probe_executable_quiescence};
 use archivefs_core::managed_emulator_install::beside::{
-    BesideChoiceChange, BesideProfile, BesideRecovery, beside_program, install_beside_with,
-    install_event, record_beside_event, record_recovery, recover_beside_by_emulator,
-    registered_beside, undo_beside, undo_choice_change, undo_event, undo_preview,
+    BesideChoiceChange, BesideProfile, beside_program, install_beside_with, install_event,
+    record_beside_event, record_recovery, recover_beside_by_emulator, registered_beside,
+    undo_beside, undo_choice_change, undo_event, undo_preview,
 };
 use archivefs_core::managed_emulator_install::review::{
     AppImageInstallReview, COMPATIBILITY, review_appimage_install,
 };
+
+/// Said while the look at interrupted installs is still running.
+const CHECKING_EARLIER: &str =
+    "EmuWiz is still checking an earlier installation. Try again in a moment.";
 
 /// What Play uses now, said once the undo is done (History keeps it too).
 fn play_after_undo(change: &BesideChoiceChange) -> String {
@@ -58,16 +62,54 @@ impl EmulatorDownloadPageState {
     }
 
     /// Once, when EmuWiz starts: an install beside that was interrupted is
-    /// finished or removed, and the list of copies is read. Small local file
-    /// work in EmuWiz's own folder.
-    pub(super) fn recover_beside_at_start(&mut self) {
+    /// finished or removed, and the list of copies is read. It reads whole
+    /// programs and may delete a copy, so it runs on a worker.
+    pub(super) fn recover_beside_at_start(&mut self, context: &egui::Context) {
         self.beside_recovered = true;
         let Ok(root) = managed_root() else {
             return;
         };
-        let found = recover_beside_by_emulator(&root);
-        // History first: nothing is lost when the person has left the page.
-        record_recovery(&root, &found);
+        let (sender, receiver) = mpsc::channel();
+        self.beside_recovery = Some(receiver);
+        let context = context.clone();
+        let work = move || {
+            let found = recover_beside_by_emulator(&root);
+            // History first: nothing is lost when the person has left the page.
+            record_recovery(&root, &found);
+            let _ = sender.send(found);
+            context.request_repaint();
+        };
+        // Page tests look at the very next frame.
+        if cfg!(test) {
+            work();
+        } else {
+            thread::spawn(work);
+        }
+    }
+
+    /// Takes the finished look at interrupted installs, once.
+    pub(super) fn poll_beside_recovery(&mut self, context: &egui::Context) {
+        let Some(receiver) = &self.beside_recovery else {
+            return;
+        };
+        let found = match receiver.try_recv() {
+            Ok(found) => found,
+            Err(TryRecvError::Empty) => {
+                context.request_repaint_after(Duration::from_millis(120));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.beside_message = Some(
+                    "EmuWiz could not finish checking earlier installations. It checks again at the next start."
+                        .into(),
+                );
+                Vec::new()
+            }
+        };
+        self.beside_recovery = None;
+        if self.beside_message.as_deref() == Some(CHECKING_EARLIER) {
+            self.beside_message = None;
+        }
         for (emulator_id, name, what) in found {
             let (outcome, sentence) = match what {
                 BesideRecovery::Finished => (
@@ -136,6 +178,10 @@ impl EmulatorDownloadPageState {
         context: egui::Context,
     ) {
         if self.task.is_some() {
+            return;
+        }
+        if self.beside_recovery.is_some() {
+            self.beside_message = Some(CHECKING_EARLIER.into());
             return;
         }
         let Some(spec) = emulator_download_spec(&id)
@@ -253,6 +299,10 @@ impl EmulatorDownloadPageState {
         if self.task.is_some() {
             return;
         }
+        if self.beside_recovery.is_some() {
+            self.beside_message = Some(CHECKING_EARLIER.into());
+            return;
+        }
         let (sender, receiver) = mpsc::channel();
         self.task = Some((id.clone(), receiver));
         self.beside_busy = true;
@@ -366,6 +416,9 @@ impl EmulatorDownloadPageState {
         archivefs_core::managed_emulator_install::beside::beside_offer(emulator_id, profile)?;
         if self.task.is_some() {
             return Err("EmuWiz is busy with another emulator task.".into());
+        }
+        if self.beside_recovery.is_some() {
+            return Err(CHECKING_EARLIER.into());
         }
         Ok(())
     }
@@ -572,5 +625,55 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["pcsx2", "ppsspp"]
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery_worker_tests {
+    use super::*;
+
+    #[test]
+    fn nothing_starts_while_an_interrupted_install_is_still_being_checked() {
+        let context = egui::Context::default();
+        let (sender, receiver) = mpsc::channel();
+        let mut page = EmulatorDownloadPageState {
+            beside_recovery: Some(receiver),
+            ..Default::default()
+        };
+        page.begin_undo_beside("ppsspp", "install-1", context.clone());
+        assert!(page.task.is_none(), "no Undo beside the clean-up");
+        assert_eq!(page.beside_message.as_deref(), Some(CHECKING_EARLIER));
+        page.begin_install_beside("ppsspp", BesideProfile::Separate, context.clone());
+        assert!(page.task.is_none(), "no installation beside the clean-up");
+        page.poll_beside_recovery(&context);
+        assert!(page.beside_recovery.is_some(), "still running");
+
+        sender
+            .send(vec![(
+                "ppsspp".into(),
+                "install-1".into(),
+                BesideRecovery::RolledBack,
+            )])
+            .unwrap();
+        page.poll_beside_recovery(&context);
+        assert!(page.beside_recovery.is_none());
+        let notes = page.beside_view().recovered;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].outcome, BesideRecoveryKind::InstallRemoved);
+        assert_eq!(page.beside_message, None, "the waiting sentence is over");
+    }
+
+    #[test]
+    fn a_clean_up_that_dies_says_so_and_does_not_block_for_ever() {
+        let context = egui::Context::default();
+        let (sender, receiver) = mpsc::channel();
+        drop(sender);
+        let mut page = EmulatorDownloadPageState {
+            beside_recovery: Some(receiver),
+            ..Default::default()
+        };
+        page.poll_beside_recovery(&context);
+        assert!(page.beside_recovery.is_none());
+        assert!(page.beside_message.unwrap().contains("could not finish"));
     }
 }

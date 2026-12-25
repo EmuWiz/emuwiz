@@ -308,6 +308,12 @@ pub fn beside_offer_at(
                 shared_offer_at(spec.id, &shared_profile_root(spec.id)?)
             }
         },
+        // Installing and choosing it works, but Play cannot start it: the
+        // offer would promise what the Play button then refuses.
+        BesideProfile::Separate if PLAY_REFUSES_THE_DOWNLOAD.contains(&spec.id) => Err(format!(
+            "EmuWiz cannot start games with the official {} download yet, so it does not offer a second version of it.",
+            spec.display_name
+        )),
         BesideProfile::Separate if SEPARATE_MEASURED.contains(&spec.id) && SEPARATE_PROTECTED => {
             Ok(())
         }
@@ -329,6 +335,10 @@ pub fn beside_offer_at(
 /// Emulators measured to write only into a moved HOME (first start, second
 /// start, nothing outside): evidence in the owner ledger, 2026-12-25.
 const SEPARATE_MEASURED: &[&str] = &["ppsspp", "cemu"];
+/// Measured, but Play refuses the kind of program EmuWiz downloads (Cemu's
+/// AppImage: `runtime_profile_refusal` on the launch page asks for a native program).
+/// Take an entry out only once Play has started that download in the window.
+const PLAY_REFUSES_THE_DOWNLOAD: &[&str] = &["cemu"];
 /// Every EmuWiz feature that writes an emulator's settings or saves asks the
 /// shared question first (R4). Flip only when that is in.
 const SEPARATE_PROTECTED: bool = true;
@@ -635,14 +645,16 @@ pub fn beside_program(data_root: &Path, journal: &BesideJournal) -> PathBuf {
 /// in the copy's record, so Undo can go back to it. Installing a copy never
 /// calls this; only the player's "use this version" does. The caller then
 /// tells the readiness code the choice changed, as every other choice does.
+/// [`BesideChosen::OnlyThisRun`] must be said on the page
+/// ([`crate::emulator_install_choice::CHOICE_NOT_SAVED_SENTENCE`]).
 pub fn choose_beside(
     data_root: &Path,
     emulator_id: &str,
     install_id: &str,
-) -> Result<(), ManagedInstallError> {
+) -> Result<BesideChosen, ManagedInstallError> {
     use crate::emulator_install_choice::{
-        Choice, choices_unreadable, get, old_layer_choice, same_program, separate_choice, set,
-        set_separate,
+        Choice, choices_unreadable, get, old_layer_choice, same_program, separate_choice,
+        set_checked, set_separate_checked,
     };
     validate_component(install_id)?;
     let installs = install_base(&managed_install_root(data_root, emulator_id)?);
@@ -674,12 +686,23 @@ pub fn choose_beside(
     // (the old file, which dev.10.6 acts on, is not touched); any other copy
     // is an ordinary choice, which also replaces a separate one.
     let chosen = Some(Choice::Path { path: program });
-    if journal.profile == BesideProfile::Separate {
-        set_separate(emulator_id, chosen);
+    let saved = if journal.profile == BesideProfile::Separate {
+        set_separate_checked(emulator_id, chosen)
     } else {
-        set(emulator_id, chosen);
-    }
-    Ok(())
+        set_checked(emulator_id, chosen)
+    };
+    Ok(match saved {
+        Ok(()) => BesideChosen::Saved,
+        Err(_) => BesideChosen::OnlyThisRun,
+    })
+}
+
+/// How far a choice made by [`choose_beside`] reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BesideChosen {
+    Saved,
+    /// The choices file could not be written: it holds until EmuWiz closes.
+    OnlyThisRun,
 }
 
 /// What Play will use after this copy is undone, in plain words, for the
@@ -707,7 +730,7 @@ fn undo_preview_choice(journal: &BesideJournal, data_root: &Path) -> String {
             "This version is the one Play uses. After the undo Play goes back to the Flatpak {app_id}."
         ),
         ChoiceAfterUndo::NothingBefore => "This version is the one Play uses. After the undo Play works again as it did before you chose this version.".into(),
-        ChoiceAfterUndo::Gone(_) => "This version is the one Play uses. After the undo Play goes back to your own copy, which can't be found now. Your choice is kept for when it is back.".into(),
+        ChoiceAfterUndo::Gone => "This version is the one Play uses. After the undo Play goes back to your own copy, which can't be found now. Your choice is kept for when it is back.".into(),
         ChoiceAfterUndo::Unknown => "This version is the one Play uses. After the undo Play follows its usual rule: it uses the only copy left, or asks when there are several.".into(),
     }
 }
@@ -716,7 +739,7 @@ enum ChoiceAfterUndo {
     Back(crate::emulator_install_choice::Choice),
     NothingBefore,
     /// The earlier choice is a program that cannot be found now (kept as it is).
-    Gone(PathBuf),
+    Gone,
     Unknown,
 }
 
@@ -735,7 +758,7 @@ fn undo_choice_outcome(journal: &BesideJournal) -> ChoiceAfterUndo {
         Some(Choice::Path { path }) if path.is_file() => {
             ChoiceAfterUndo::Back(Choice::Path { path })
         }
-        Some(Choice::Path { path }) => ChoiceAfterUndo::Gone(path),
+        Some(Choice::Path { .. }) => ChoiceAfterUndo::Gone,
         Some(flatpak @ Choice::Flatpak { .. }) => ChoiceAfterUndo::Back(flatpak),
     }
 }
@@ -771,8 +794,7 @@ fn restore_choice(installs: &Path, journal: &BesideJournal) {
     };
     if in_separate {
         // Only the second file changes: the earlier separate choice goes back,
-        // or the entry goes. The old file is left as it is, except that an
-        // earlier ordinary choice that is gone is not left behind.
+        // or the entry goes. The old file is left as it is.
         set_separate(
             emulator,
             journal

@@ -545,7 +545,12 @@ fn the_offer_is_one_answer_and_the_installer_obeys_it() {
     // A separate profile is offered for the measured emulators only; every
     // other answer says why, in words.
     assert!(beside_offer("ppsspp", BesideProfile::Separate).is_ok());
-    assert!(beside_offer("cemu", BesideProfile::Separate).is_ok());
+    // Cemu is measured too, but Play refuses its official download: no offer.
+    let why = beside_offer("cemu", BesideProfile::Separate).unwrap_err();
+    assert!(
+        why.contains("cannot start games with the official"),
+        "{why}"
+    );
     // PCSX2 and RPCS3 are measured but EmuWiz's own tools cannot tell two
     // versions apart yet: their own reason, and no other emulator gets it.
     for id in ["pcsx2", "rpcs3"] {
@@ -863,7 +868,7 @@ fn an_unknown_emulator_is_decided_by_the_folder_a_write_lands_in() {
     ));
 }
 
-/// The list of emulators offered a separate profile is the list of the ones
+/// The emulators that can be offered a separate profile are the ones
 /// measured to keep everything inside the copy's own folder (first start,
 /// second start, nothing outside): PPSSPP and Cemu, in
 /// 2026-12-25 `APOLLO-measure.md` of the side-by-side ledger. Changing it
@@ -1260,9 +1265,7 @@ fn a_portable_cemu_is_refused_for_shared_and_a_marker_beside_a_separate_copy_sto
     fs::write(&cemu, b"x").unwrap();
     let why = shared_version_check_in("cemu", &home, Some(&Choice::Path { path: cemu.clone() }))
         .unwrap_err();
-    assert!(why.contains("beside the program") && why.contains("separate settings and saves"));
-    // Separate is allowed for Cemu (the offer does not look at the marker).
-    assert!(beside_offer("cemu", BesideProfile::Separate).is_ok());
+    assert!(why.contains("beside the program"), "{why}");
     // The wording is only true where separate is offered.
     let why = shared_version_check_in(
         "rpcs3",
@@ -1399,4 +1402,23 @@ fn without_a_data_folder_a_program_in_a_copys_folder_is_never_started_on_the_ord
         "/h/.local/share/emuwiz/emulators/cemu/installs/id1/Cemu.AppImage"
     )));
     assert!(!looks_like_a_copy_beside(Path::new("/usr/bin/cemu")));
+}
+
+/// "Use this version" when the choices file cannot be written: the copy is
+/// used until EmuWiz closes, and that is what the page is told.
+#[test]
+fn a_choice_that_could_not_be_written_is_never_reported_as_saved() {
+    use crate::emulator_install_choice::choices_cannot_be_saved_for_test;
+    let _guard = crate::emulator_install_choice::test_guard();
+    let (_d, root) = data_root();
+    let own = separate_copy(&root, &program());
+    choices_cannot_be_saved_for_test(true);
+    let told = choose_beside(&root, "mgba", &own.install_id.0);
+    choices_cannot_be_saved_for_test(false);
+    assert_eq!(told.unwrap(), BesideChosen::OnlyThisRun);
+    assert_eq!(
+        choose_beside(&root, "mgba", &own.install_id.0).unwrap(),
+        BesideChosen::Saved
+    );
+    set_in_memory_for_test("mgba", None);
 }

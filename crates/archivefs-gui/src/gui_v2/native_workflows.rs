@@ -8531,6 +8531,7 @@ pub(super) fn lifecycle_beside_recovery_notice(ui: &mut egui::Ui, app: &mut Arch
         .unwrap_or(false)
     {
         ui.data_mut(|data| data.insert_temp(recorded_key, true));
+        note_installations_changed(ui.ctx());
         for note in &view.recovered {
             app.history.record(HistoryEntry::new(
                 ActivityAction::Setup,
@@ -9613,8 +9614,17 @@ fn choose_beside_copy(
         copy_emulator_id,
         install_id,
     ) {
-        Ok(()) => {
-            context.data_mut(|data| data.remove::<String>(key));
+        Ok(chosen) => {
+            use archivefs_core::managed_emulator_install::beside::BesideChosen;
+            context.data_mut(|data| match chosen {
+                BesideChosen::Saved => {
+                    data.remove::<String>(key);
+                }
+                BesideChosen::OnlyThisRun => data.insert_temp(
+                    key,
+                    archivefs_core::emulator_install_choice::CHOICE_NOT_SAVED_SENTENCE.to_owned(),
+                ),
+            });
             app.emulator_download_page.clear_beside_message();
             // The earlier choice is now in the record on disk: read the list
             // again so the Undo sentence is not out of date.

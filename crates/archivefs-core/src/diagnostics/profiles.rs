@@ -1534,11 +1534,12 @@ impl DiscoveredProfiles {
         )
     }
 
-    /// As [`Self::from_environment`], for the pages that list and keep SAVES:
-    /// PPSSPP is always looked for in the player's ordinary folders. While a
-    /// version installed beside with its own settings is chosen, the ordinary
-    /// discovery names that version's own folder, and the player's saves would
-    /// disappear from Save Centre although nothing happened to them.
+    /// As [`Self::from_environment`], for the inventories of SAVES: PPSSPP is
+    /// always looked for in the player's ordinary folders. While a version
+    /// installed beside with its own settings is chosen, the ordinary discovery
+    /// names that version's own folder, so the save places Save Centre's card
+    /// search and the saves report look in would follow the chosen copy, not
+    /// the player's folders.
     pub fn for_saves() -> Self {
         let mut profiles = Self::from_environment(Vec::new());
         let own = crate::managed_emulator_install::beside::separate_profile_roots("ppsspp")
