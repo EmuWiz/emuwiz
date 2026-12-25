@@ -128,6 +128,24 @@ def card(d, accent):
         rr(d, (84 + k * 15, 180, 94 + k * 15, 206), 2, (222, 190, 96, 255))
 
 
+def pda(d, accent):
+    """A pocket organiser: a large screen, a writing area, four buttons."""
+    rr(d, (62, 24, 194, 232), 20, BODY_DARK)
+    rr(d, (67, 29, 189, 227), 16, BODY)
+    rr(d, (78, 42, 178, 150), 7, (36, 42, 72, 255))
+    rr(d, (84, 48, 172, 112), 4, (86, 130, 190, 255))
+    rr(d, (90, 56, 140, 66), 2, accent)
+    rr(d, (90, 74, 156, 80), 2, WHITE)
+    rr(d, (90, 88, 132, 94), 2, WHITE)
+    # writing area, set off below the display
+    rr(d, (84, 118, 172, 144), 4, (150, 190, 226, 255), EDGE, 1.5)
+    d.line([P(94, 134), P(106, 124), P(116, 136), P(128, 126)], fill=EDGE, width=2 * S, joint="curve")
+    # four buttons
+    for k in range(4):
+        circle(d, 88 + k * 27, 190, 9, BODY_DARK, EDGE, 1.5)
+    circle(d, 128, 214, 4, EDGE)
+
+
 def handheld(d, accent):
     """A small pocket device: screen, a few buttons. No real model."""
     rr(d, (70, 28, 186, 228), 22, BODY_DARK)
@@ -169,7 +187,7 @@ SYSTEMS = {
     "j2me": ("handheld", ORANGE),
     "pokemonmini": ("small", RED),
     "oric": ("cassette", RED),
-    "palmos": ("handheld", BLUE),
+    "palmos": ("pda", BLUE),
     "videopac": ("cartridge", ORANGE),
     "segabeena": ("card", GREEN),
     "segapico": ("small", VIOLET),
@@ -193,6 +211,8 @@ def draw(name, d):
         floppy(d, accent)
     elif motif == "card":
         card(d, accent)
+    elif motif == "pda":
+        pda(d, accent)
     else:
         handheld(d, accent)
 
