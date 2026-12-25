@@ -7337,9 +7337,16 @@ fn undo_frees_the_games_of_a_rename_stopped_before_any_game_and_of_an_interrupte
                 }
             }
         } else {
-            // Nothing was renamed before the run ended.
-            std::fs::rename(&renamed_game, &lib.game).unwrap();
-            std::fs::rename(&renamed_save, &save).unwrap();
+            // Nothing was renamed before the run ended: files and library
+            // both at the old names (a real Undo puts both back), while the
+            // record still says the rename is under way.
+            super::game_rename::undo_rename_group(
+                &lib.journal(),
+                &outcome.transaction.transaction_id,
+                &no_cancel(),
+            )
+            .unwrap();
+            assert!(lib.game.exists() && save.exists() && !renamed_save.exists());
             left.state = TransactionState::Applying;
             for entry in &mut left.entries {
                 entry.state = EntryState::Planned;
