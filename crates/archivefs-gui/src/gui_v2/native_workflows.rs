@@ -8083,6 +8083,22 @@ mod lifecycle_setup_journey_tests {
         }
     }
 
+    /// A program in EmuWiz's own folder for versions installed beside is
+    /// recognised, so the card never lets the general choice take it.
+    #[test]
+    fn a_program_in_the_installs_folder_is_never_chosen_without_the_list() {
+        let root = std::path::Path::new("/home/user/.local/share/emuwiz");
+        let beside = root.join("emulators/cemu/installs/abc123/Cemu.AppImage");
+        assert!(super::is_in_emuwiz_installs(root, &beside));
+        for other in [
+            root.join("emulators/cemu/current/Cemu.AppImage"),
+            std::path::PathBuf::from("/usr/bin/cemu"),
+            root.join("installs/abc123/Cemu.AppImage"),
+        ] {
+            assert!(!super::is_in_emuwiz_installs(root, &other), "{other:?}");
+        }
+    }
+
     #[test]
     fn a_card_that_needs_the_person_is_never_shut_on_a_silent_face() {
         let (emulator_id, app_id) = ASSESSED[0];
@@ -8512,7 +8528,17 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
             emulator_id.to_owned(),
         )))
     }) {
-        ui.colored_label(ui.visuals().error_fg_color, error);
+        ui.colored_label(ui.visuals().error_fg_color, &error);
+        if error == BESIDE_NOT_READ && ui.button("Look again").clicked() {
+            app.emulator_download_page.refresh_beside_copies();
+            ui.data_mut(|data| {
+                data.remove::<String>(egui::Id::new((
+                    "beside-choose-error",
+                    emulator_id.to_owned(),
+                )));
+            });
+            note_installations_changed(ui.ctx());
+        }
     }
     if view.busy && mine_last {
         ui.horizontal(|ui| {
@@ -9167,7 +9193,35 @@ fn choose_installation(
         }
         return;
     }
+    // A program in EmuWiz's own folder for installed versions that the list of
+    // copies does not know (not read yet, or unreadable) is never chosen
+    // through the general choice: it could be a copy with its own settings.
+    if let Some(program) = lifecycle_executable_path(&installation.exact_binding)
+        && let Ok(root) = archivefs_core::app_dirs::data_dir()
+        && is_in_emuwiz_installs(&root, program)
+    {
+        context.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new(("beside-choose-error", emulator_id.to_owned())),
+                BESIDE_NOT_READ.to_owned(),
+            );
+        });
+        return;
+    }
     choose_binding(app, context, emulator_id, &installation.exact_binding);
+}
+
+const BESIDE_NOT_READ: &str = "EmuWiz is still reading its installed versions, or could not read them, so this version was not chosen. Press Look again.";
+
+/// Whether `program` lies under `<data>/emulators/<id>/installs/`, where
+/// EmuWiz keeps the versions it installed beside the player's own.
+fn is_in_emuwiz_installs(root: &std::path::Path, program: &std::path::Path) -> bool {
+    let Ok(rest) = program.strip_prefix(root.join("emulators")) else {
+        return false;
+    };
+    rest.components()
+        .nth(1)
+        .is_some_and(|part| part.as_os_str() == "installs")
 }
 
 fn installations_changed_id() -> egui::Id {
