@@ -764,12 +764,17 @@ fn publication_settled_without_output(directory: &Path) -> bool {
     let Ok(entries) = fs::read_dir(directory) else {
         return false;
     };
-    // The journal folder's own sealed identity file is not publication
-    // evidence; any other extra entry still requires review.
+    // The journal folder's own sealed identity file, and the lock file a
+    // run holds while it works (`<id>.live`, empty, never evidence), are not
+    // publication evidence; any other extra entry still requires review.
     let entries: Vec<_> = entries
         .filter(|entry| {
             !entry.as_ref().is_ok_and(|entry| {
-                entry.file_name() == crate::dat::rename_apply::seal::NAMESPACE_FILE
+                let name = entry.file_name();
+                (name == crate::dat::rename_apply::seal::NAMESPACE_FILE
+                    || name
+                        .to_string_lossy()
+                        .ends_with(crate::dat::rename_apply::journal::LIVE_LOCK_SUFFIX))
                     && entry.file_type().is_ok_and(|kind| kind.is_file())
             })
         })

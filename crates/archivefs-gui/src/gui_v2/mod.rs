@@ -251,10 +251,28 @@ mod stale_inspection_tests;
 mod start_page;
 mod status_words;
 mod storage_recompress;
+mod storage_return;
 mod storage_review;
 mod surprise_me;
 #[cfg(test)]
 mod tape_tests;
+/// Whether History must be read again because recovery review settled a
+/// journal in EmuWiz's own journal folder since History was read. `anywhere`
+/// is cheap and looked at every frame; the folder's own count only when it
+/// moved. `seen` is (anywhere, this folder) as last read.
+fn history_reload_due(seen: &mut (u64, u64), anywhere: u64, here: impl FnOnce() -> u64) -> bool {
+    if anywhere == seen.0 {
+        return false;
+    }
+    seen.0 = anywhere;
+    let here = here();
+    if here == seen.1 {
+        return false;
+    }
+    seen.1 = here;
+    true
+}
+
 #[cfg(test)]
 mod tests;
 mod text_guide_viewer;
@@ -307,6 +325,25 @@ use std::{
 
 /// Stable release identity used by packaging and `--version` verification.
 pub const GUI_GENERATION: &str = "native-v2";
+
+/// The catch-up of playlists, gamelists and artwork that renames still owe
+/// (at start, and when storage that was away answers again), on a worker of
+/// its own; it takes the follow turn, so two never run at once.
+fn catch_up_follows_in_background() {
+    if cfg!(test) {
+        return;
+    }
+    std::thread::spawn(|| {
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        if let Ok(journal) =
+            archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
+            && let Some(line) =
+                follow::finish_follows(follow::home_folder().as_deref(), &journal, None)
+        {
+            eprintln!("EmuWiz: {line}");
+        }
+    });
+}
 
 /// Run the native EmuWiz GUI v2 application.
 pub fn run() -> eframe::Result<()> {
@@ -400,16 +437,7 @@ pub fn run() -> eframe::Result<()> {
     }
     // A rename or Undo that was stopped, or met an open ES-DE or RetroArch,
     // may still owe its playlists, gamelists and artwork: finish those now.
-    std::thread::spawn(|| {
-        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
-        if let Ok(journal) =
-            archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
-            && let Some(line) =
-                follow::finish_follows(follow::home_folder().as_deref(), &journal, None)
-        {
-            eprintln!("EmuWiz: {line}");
-        }
-    });
+    catch_up_follows_in_background();
     let handoff = args.iter().position(|arg| arg == "--legacy").map(|index| {
         let section = args
             .get(index + 1)
@@ -656,6 +684,8 @@ pub(super) struct App {
     moved_game: Option<i64>,
     /// A library reload that was asked for and has not started yet.
     library_reload_wanted: bool,
+    /// Storage the library holds as away, asked again now and then.
+    storage_return: storage_return::StorageReturn,
     /// The game the person last worked on. Tools that are not about one game
     /// (saves, cards, cheats extras, options) open already knowing it, so the
     /// game never has to be picked again.
@@ -750,6 +780,15 @@ pub(super) struct App {
     canonical_organisation_generation: u64,
     canonical_organisation_history:
         Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
+    /// Settled-journal counts (any folder, this folder) History was read after (see
+    /// [`archivefs_core::dat::rename_apply::settled_generation`]).
+    history_settled_seen: (u64, u64),
+    /// Renames EmuWiz ended in the middle of, from the last History read.
+    interrupted_renames: Vec<organise::InterruptedRename>,
+    /// The once-per-start notice about them was shown.
+    interrupted_rename_told: bool,
+    /// An Undo started from the interrupted-rename card is running.
+    interrupted_rename_undoing: bool,
     mods: ModsPageState,
     /// Where the person wanted to go while a Cheat Finder game runs: asked
     /// first ("Close the game window?").
@@ -893,6 +932,7 @@ impl App {
             library_repair,
             moved_game: None,
             library_reload_wanted: false,
+            storage_return: Default::default(),
             active_game: None,
             review: Default::default(),
             game_dat_check: Default::default(),
@@ -964,6 +1004,10 @@ impl App {
             disc_play: Default::default(),
             canonical_organisation_generation: 0,
             canonical_organisation_history: Vec::new(),
+            history_settled_seen: (0, 0),
+            interrupted_renames: Vec::new(),
+            interrupted_rename_told: false,
+            interrupted_rename_undoing: false,
             mods: ModsPageState::default(),
             finder_leave: None,
             native_workflows: None,
@@ -3611,6 +3655,21 @@ impl App {
         if self.pbp_export.take_history_refresh() {
             self.send(0, Command::LoadRepairHistory);
         }
+        // Recovery review settled an interrupted journal after History read
+        // it (EmuWiz ended mid-run): read History again, or its Undo would be
+        // refused as "no longer matches" until EmuWiz was started twice.
+        if history_reload_due(
+            &mut self.history_settled_seen,
+            archivefs_core::dat::rename_apply::settled_anywhere(),
+            || {
+                archivefs_core::dat::rename_apply::default_rename_transaction_dir()
+                    .map_or(0, |dir| {
+                        archivefs_core::dat::rename_apply::settled_generation(&dir)
+                    })
+            },
+        ) {
+            self.send(0, Command::LoadRepairHistory);
+        }
         if self.discovery_import_history.poll_background() {
             self.load(false);
             if let Some(native) = &mut self.native_workflows {
@@ -4037,7 +4096,9 @@ impl App {
                                     organisations,
                                     mame_reconstructions,
                                     evidence,
+                                    interrupted_renames,
                                 } => {
+                                    self.interrupted_renames_read(interrupted_renames);
                                     self.history_view.built_for = None;
                                     self.repair_history_read = true;
                                     self.history_asked_again = false;
@@ -4816,6 +4877,18 @@ impl eframe::App for App {
         }
         reload_library |= self.take_later_catalogue_verdicts();
         reload_library |= self.take_folder_names_reload();
+        // Storage that comes back reads the library again quietly, and never
+        // while a review a fresh library would throw away is open.
+        let reviewing = self.reviewing_library_results();
+        if self.storage_return.reload_due(
+            ui.ctx(),
+            &self.library,
+            self.load_job.is_some(),
+            reviewing,
+        ) {
+            self.quiet_reload = true;
+            reload_library = true;
+        }
         let reload_library = optical_patch_apply::take_reload_request(ui.ctx()) || reload_library;
         if self.library_reload_due(reload_library) {
             self.load(false);

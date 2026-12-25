@@ -1356,15 +1356,28 @@ pub(crate) fn first_save_on_undo(
     {
         return Err("RetroArch is running and may be writing these saves, so Undo would not put them back safely. Close RetroArch, then press Undo again. Nothing was undone.".into());
     }
+    // Files the run itself put or left there. An entry that never ran (the
+    // run stopped or EmuWiz ended first) put nothing at its destination: a
+    // file there now, such as a save made under the game's new name after a
+    // crash, is a save made since and is never taken for the run's own.
+    // A failed entry is never the run's own either: whatever is at its new
+    // name now is judged as a save made since (carried with its game, or the
+    // game held), never left behind. A file number alone cannot tell (a
+    // replaced file frees its number for the next one).
     let known: Vec<&Path> = transaction
         .entries
         .iter()
         .flat_map(|entry| {
+            let ran = !matches!(
+                entry.state,
+                EntryState::Planned | EntryState::Skipped | EntryState::ApplyFailed
+            );
             [
-                entry.source_path.as_path(),
-                entry.destination_path.as_path(),
+                Some(entry.source_path.as_path()),
+                ran.then_some(entry.destination_path.as_path()),
             ]
         })
+        .flatten()
         .collect();
     let groups = GameGroups::new(&transaction.entries);
     let mut index = SaveSearchIndex::default();
@@ -2865,9 +2878,83 @@ fn undo_one(
         // Only the held games are left: name each with why, and that Undo
         // still covers them.
         Err(held_message(&opened, &done.kept_for_retroarch, &notice))
+    } else if let crate::dat::rename_apply::RollbackResult::RollbackFailed { failed }
+    | crate::dat::rename_apply::RollbackResult::PartiallyRolledBack { failed, .. } =
+        &done.rollback.result
+        && failed
+            .iter()
+            .any(|(_, why)| why.starts_with(crate::dat::rename_apply::rollback::PLAYED_SINCE_HOLD))
+    {
+        // Games held for their saves stay with the newest save: each named
+        // with its save and why (both kinds of hold); the others are back.
+        Err(played_since_message(
+            &opened,
+            failed,
+            &done.kept_for_retroarch,
+            &notice,
+        ))
     } else {
         Err(files_left_renamed_message(&opened))
     }
+}
+
+/// "Partly undone: 2 of 4 games are back. The game is B (USA).sfc …": every
+/// game Undo could not put back, held by the engine for its save or by the
+/// save checks before it, each by name with why.
+fn played_since_message(
+    transaction: &RenameTransaction,
+    failed: &[(PathBuf, String)],
+    kept: &[HeldGame],
+    notice: &str,
+) -> String {
+    use crate::dat::rename_apply::model::EntryState;
+    let (back, total) = games_back(transaction);
+    // A game back under its old name whose save is still held is not back.
+    let save_held = transaction
+        .entries
+        .iter()
+        .filter(|entry| is_game_entry(entry) && entry.state == EntryState::RolledBack)
+        .filter(|game| {
+            transaction.entries.iter().any(|save| {
+                matches!(
+                    save.state,
+                    EntryState::Applied | EntryState::Applying | EntryState::RollingBack
+                ) && save
+                    .unknown
+                    .get(SAVE_ENTRY_KEY)
+                    .and_then(|value| value.get("game"))
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|owner| std::path::Path::new(owner) == game.source_path)
+            })
+        })
+        .count();
+    let back = back.saturating_sub(save_held);
+    let head = if back == 0 {
+        "Not undone yet. ".to_string()
+    } else {
+        format!(
+            "Partly undone: {back} of {total} game{} {} back. ",
+            if total == 1 { "" } else { "s" },
+            if back == 1 { "is" } else { "are" }
+        )
+    };
+    let mut said: Vec<String> = Vec::new();
+    let reasons = failed
+        .iter()
+        .filter_map(|(_, why)| {
+            why.strip_prefix(crate::dat::rename_apply::rollback::PLAYED_SINCE_HOLD)
+        })
+        .map(|why| format!("{}.", why.trim_end_matches('.')))
+        .chain(kept.iter().map(|held| held.reason.clone()));
+    for reason in reasons {
+        if !said.contains(&reason) {
+            said.push(reason);
+        }
+    }
+    format!(
+        "{head}{} The rest stays in History.{notice}",
+        said.join(" ")
+    )
 }
 
 /// Games in `transaction` (a disc set counts once, its saves not at all):
@@ -2917,7 +3004,10 @@ pub fn files_left_renamed_message(transaction: &RenameTransaction) -> String {
         .filter(|entry| {
             matches!(
                 entry.state,
-                EntryState::Applied | EntryState::RollbackFailed
+                EntryState::Applied
+                    | EntryState::RollbackFailed
+                    | EntryState::Applying
+                    | EntryState::RollingBack
             )
         })
         .collect();
@@ -2927,6 +3017,8 @@ pub fn files_left_renamed_message(transaction: &RenameTransaction) -> String {
             "it was moved or deleted"
         } else if std::fs::symlink_metadata(&entry.source_path).is_ok() {
             "something else now has its old name"
+        } else if matches!(entry.state, EntryState::Applying | EntryState::RollingBack) {
+            "its rename was cut short and EmuWiz cannot tell yet where it is"
         } else if entry.state == EntryState::Applied && entry.failure_reason.is_none() {
             "not reached yet"
         } else {
@@ -3670,12 +3762,42 @@ pub fn unfinished_rename_paths(transaction: &RenameTransaction) -> Option<Vec<Pa
     if transaction.state != TransactionState::RollbackFailed && transaction.state.needs_recovery() {
         return every();
     }
+    let in_flight = |entry: &&crate::dat::rename_apply::model::TransactionEntry| {
+        matches!(entry.state, EntryState::Applying | EntryState::RollingBack)
+    };
     if transaction
         .entries
         .iter()
-        .any(|entry| matches!(entry.state, EntryState::Applying | EntryState::RollingBack))
+        .filter(in_flight)
+        .any(|entry| !entry.unknown.contains_key(SAVE_ENTRY_KEY))
     {
         return every();
+    }
+    // Only saves are still in flight (held with their games after an Undo):
+    // only those games are unfinished; games that are back can be renamed
+    // again.
+    if transaction.entries.iter().any(|entry| in_flight(&entry)) {
+        let groups = crate::dat::rename_apply::rollback::undo_groups(transaction);
+        let held: std::collections::BTreeSet<&String> = transaction
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| in_flight(entry))
+            .filter_map(|(index, _)| groups.get(index)?.as_ref())
+            .collect();
+        let paths: Vec<PathBuf> = transaction
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                groups
+                    .get(*index)
+                    .and_then(Option::as_ref)
+                    .is_none_or(|lead| held.contains(lead))
+            })
+            .flat_map(|(_, entry)| [entry.source_path.clone(), entry.destination_path.clone()])
+            .collect();
+        return Some(paths);
     }
     // Renamed, but a disc sheet still has the old text: the rename was cut
     // short before the sheets were rewritten (Undo puts everything back).

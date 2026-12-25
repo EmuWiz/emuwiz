@@ -771,6 +771,8 @@ pub(super) enum Payload {
         organisations: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
         mame_reconstructions: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
         evidence: Vec<archivefs_core::dat::rename_apply::seal::JournalEvidence>,
+        /// Renames EmuWiz ended in the middle of, read with History.
+        interrupted_renames: Vec<super::organise::InterruptedRename>,
     },
     /// The rename history could not be read at all (its folder unknown).
     RepairHistoryFailed(String),
@@ -3230,11 +3232,15 @@ pub(super) fn load_repair_history(journal_dir: &Path, legacy_dirs: &[PathBuf]) -
             _ => organisations.push(transaction),
         }
     }
+    // From the journals just read (bounded), never a second read: a drive
+    // that does not answer must not hold History back.
+    let interrupted_renames = super::organise::interrupted_renames(journal_dir, &organisations);
     Payload::RepairHistory {
         duplicates,
         playing_libraries,
         organisations,
         mame_reconstructions,
         evidence,
+        interrupted_renames,
     }
 }
