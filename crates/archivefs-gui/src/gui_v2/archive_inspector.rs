@@ -936,6 +936,7 @@ mod tests {
             member_index: index,
             archive_format: "zip".into(),
             algorithm: "SHA-1".into(),
+            cue_sheet_differs: false,
         }
     }
 
