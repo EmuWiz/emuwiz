@@ -70,6 +70,9 @@ pub struct BulkVerification {
     pub already_current: usize,
     /// The run was stopped on request; unreached games say so in `games`.
     pub stopped: bool,
+    /// Of the verified games, those whose disc content matches the catalogue
+    /// exactly and whose only difference is the cue sheet.
+    pub cue_sheet_differs: BTreeSet<i64>,
     /// Things that went wrong beside the checks themselves. Never a result.
     pub warnings: Vec<String>,
 }
@@ -268,6 +271,11 @@ pub fn verify_games(
                 reason: "no catalogue result was produced for it".into(),
             }
         };
+        if matches!(verdict, GameVerdict::Verified { .. })
+            && cue_sheet_differs_for(database_path, *id, rows)
+        {
+            result.cue_sheet_differs.insert(*id);
+        }
         result.games.insert(*id, verdict);
     }
     Ok(result)
@@ -398,6 +406,27 @@ fn saved_rows(
         by_game.insert(*id, rows);
     }
     Ok(by_game)
+}
+
+/// Whether the stored current exact match of this game says: every track is
+/// the catalogue's, only the cue sheet differs.
+fn cue_sheet_differs_for(
+    database_path: &Path,
+    archive_id: i64,
+    rows: &[crate::database::SavedDatEvidenceRow],
+) -> bool {
+    let Some(source) = verified_in(rows) else {
+        return false;
+    };
+    Database::open_read_only(database_path)
+        .ok()
+        .and_then(|db| {
+            db.library_dat_identity_for_item(archive_id, source)
+                .ok()
+                .flatten()
+        })
+        .and_then(|row| row.archive_member)
+        .is_some_and(|member| member.cue_sheet_differs)
 }
 
 fn known_games(database_path: &Path, games: &BTreeSet<i64>) -> Result<BTreeSet<i64>, String> {
