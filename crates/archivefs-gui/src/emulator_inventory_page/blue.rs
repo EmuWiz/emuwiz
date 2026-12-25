@@ -774,36 +774,12 @@ impl EmulatorInventoryPageState {
         let Some(review) = self.review.clone() else {
             return;
         };
-        // The review opens as a centred window over the page, where the
-        // player is looking, not under the whole list. Escape and the title
-        // bar's close do the same as "Close review": nothing is changed.
-        let context = ui.ctx().clone();
-        let mut still_open = true;
-        crate::ui::components::centered_window(format!(
+        let plan = &review.plan;
+        ui.separator();
+        ui.heading(format!(
             "Review {} update",
             review.installation.emulator.label()
-        ))
-        .id(egui::Id::new("emulator_update_review"))
-        .open(&mut still_open)
-        .resizable(false)
-        .default_width(560.0)
-        .show(&context, |ui| {
-            let height = (context.content_rect().height() * 0.8 - 120.0).max(160.0);
-            egui::ScrollArea::vertical()
-                .max_height(height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| self.blue_review_text(ui, &review));
-            ui.separator();
-            self.blue_review_actions(ui, busy, intent, &review);
-        });
-        if !busy && (!still_open || context.input(|i| i.key_pressed(egui::Key::Escape))) {
-            *intent = Some(Intent::CloseReview);
-        }
-    }
-
-    /// The facts of the review.
-    fn blue_review_text(&mut self, ui: &mut egui::Ui, review: &UpdateReview) {
-        let plan = &review.plan;
+        ));
         ui.label("Nothing changes while you review.");
         for (label, value) in [
             ("Installed version", plan.installed_version.clone()),
@@ -886,17 +862,6 @@ impl EmulatorInventoryPageState {
         if let Some(warning) = &plan.warning {
             ui.label(warning);
         }
-    }
-
-    /// The buttons: always shown under the scrolling text, never inside it.
-    fn blue_review_actions(
-        &mut self,
-        ui: &mut egui::Ui,
-        busy: bool,
-        intent: &mut Option<Intent>,
-        review: &UpdateReview,
-    ) {
-        let plan = &review.plan;
         if plan.eligibility == UpdateExecutionEligibility::Ready {
             ui.label(
                 "Nothing is changed until you type the confirmation below and press Update now.",
