@@ -52,8 +52,11 @@ pub(super) mod storage;
 #[cfg(test)]
 mod tests;
 
-/// Why savestates are never restored, here or on game pages.
-pub(super) const SAVESTATE_RESTORE_UNSUPPORTED: &str = "Savestates cannot be restored. A savestate only works with the exact emulator version and settings that made it, and EmuWiz has no reviewed way to check that. Your savestate snapshots are kept unchanged.";
+/// Why a save state has no restore where this is shown: in the all-saves
+/// list (every save state; a restore is only ever offered on its game's
+/// page), and on a game page for a state of an emulator whose states EmuWiz
+/// does not restore (`single_file_restore::restorable`).
+pub(super) const SAVESTATE_RESTORE_UNSUPPORTED: &str = "EmuWiz restores save states only for RetroArch, FS-UAE and Snes9x, and only from the game's own Saves & States page: Preview restore there says whether a state can go back. Save states of other emulators cannot be restored yet. Your savestate snapshots are kept unchanged.";
 
 /// Where a game page sends people who want a memory-card save back.
 pub(super) const CARD_RESTORE_WHERE: &str = "Memory-card saves are restored one save folder at a time from a card snapshot. Open Saves & States (all saves) and use Restore a save folder on the PCSX2 memory card.";

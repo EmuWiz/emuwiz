@@ -35,6 +35,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+/// Said for a session one of whose snapshots is still held. The page only
+/// looks, so it names no action: nothing here can put a snapshot back.
+const SNAPSHOT_KEPT: &str =
+    "A snapshot taken for this session is kept. This page cannot put it back yet.";
+
 /// How many sessions are shown, newest first.
 const SESSIONS_SHOWN: usize = 50;
 /// How many a game's own plays are counted from: all that are kept.
@@ -199,7 +204,7 @@ pub(super) fn safety_card(session: &ShownSession) -> (String, String, StatusTone
     };
     let mut lines = Vec::new();
     if session.recovery_available {
-        lines.push("Recovery available: a snapshot taken for this session is kept.".to_string());
+        lines.push(SNAPSHOT_KEPT.to_string());
     }
     lines.push("The game is not shown because play history is off or was cleared.".to_string());
     (emulator_words(session), outcome.to_string(), tone, lines)
@@ -364,7 +369,7 @@ fn session_card(ui: &mut egui::Ui, session: &ShownSession) {
             ));
         }
         if session.recovery_available {
-            ui.label("Recovery available: a snapshot taken for this session is kept.");
+            ui.label(SNAPSHOT_KEPT);
         }
         for note in &record.notes {
             ui.weak(note);

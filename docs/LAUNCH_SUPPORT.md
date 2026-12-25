@@ -40,8 +40,34 @@ the desktop workflow.
 Before execution, EmuWiz re-inspects the relevant content, rediscovers the
 emulator environment where required, rebuilds the plan and command, and
 checks the remaining preconditions. It invokes a configured executable with
-an argument vector rather than a shell command. It does not modify emulator
-configuration, download firmware, or execute unverified content.
+an argument vector rather than a shell command. It does not download firmware
+or execute unverified content, and a launch does not modify emulator
+configuration, with the one exception below.
+
+### RetroArch settings changed during play
+
+An ordinary RetroArch start runs on your own `retroarch.cfg`: RetroArch saves
+what you change, as it always does, and EmuWiz writes nothing to that file.
+
+When RetroArch is started with cheats (**Play with cheats**) or with a picture
+style, it runs on a private copy of your `retroarch.cfg`, so that the launch's
+own settings never reach your file. If your RetroArch saves its configuration
+on exit (its default), EmuWiz then writes the settings you changed in
+RetroArch's menu during play into your own `retroarch.cfg`, once that RetroArch
+has closed:
+
+- a backup of your file is made first, in EmuWiz's data folder;
+- the launch's own settings, such as cheats, memory access and save folders,
+  are never written;
+- a setting your file changed meanwhile keeps its newer value, and the value
+  from play is kept aside for you to choose;
+- with **Play with cheats**, nothing is written when you have no
+  `retroarch.cfg` yet. A picture-style start with no `retroarch.cfg` creates
+  the file with the settings you changed, if RetroArch's settings folder
+  exists, and never over a file that appeared meanwhile;
+- a picture-style start whose `retroarch.cfg` has `#include` or `#reference`
+  lines is not run on a copy: RetroArch is told not to save on exit for that
+  start, so nothing you change during it is kept and nothing is written back.
 
 RetroArch and selected standalone emulator paths may use direct loose media.
 Archive-member, multi-disc, CHD, and other container layouts are supported
