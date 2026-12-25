@@ -1234,7 +1234,13 @@ impl App {
         );
         self.rename_rule.art_ids = ids;
         if actions.open_catalogues {
-            self.go(super::routes::Route::Section(super::routes::Section::Dat));
+            match check_games::first_system_without_catalogue(&self.rename_rule) {
+                Some(system) => self.open_catalogue_for_system(
+                    &system,
+                    (super::routes::Route::RenameGames, "Back to Rename Games"),
+                ),
+                None => self.go(super::routes::Route::Section(super::routes::Section::Dat)),
+            }
         }
         if actions.preview || actions.rechoose {
             self.rename_rule.art_ids = self.rule_game_ids();

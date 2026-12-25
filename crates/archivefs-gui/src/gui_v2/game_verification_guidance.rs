@@ -929,6 +929,7 @@ impl super::App {
             // general page: the right catalogue is named there, one click away.
             if opens_catalogues_for(&route, game) {
                 self.review.dat_context = Some((game.archive.id, game.platform.clone()));
+                self.review.dat_back = None;
             }
             self.go_verification(route);
         }
