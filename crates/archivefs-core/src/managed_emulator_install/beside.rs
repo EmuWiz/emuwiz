@@ -15,6 +15,9 @@
 use super::*;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+mod shared;
+pub use shared::*;
+
 const JOURNAL_PREFIX: &str = ".beside-";
 const JOURNAL_SUFFIX: &str = ".json";
 const STAGING_PREFIX: &str = ".staging-";
@@ -58,6 +61,11 @@ pub struct BesideJournal {
     /// on nothing it does not understand.
     #[serde(default)]
     pub earlier_separate: Option<crate::emulator_install_choice::Choice>,
+    /// SHARED copy: the id of the backup of the ordinary settings and saves
+    /// made before this copy first started. The common start refuses a shared
+    /// copy without one.
+    #[serde(default)]
+    pub shared_backup_id: Option<String>,
     pub install_id: String,
     pub emulator_id: String,
     pub version: String,
@@ -258,6 +266,16 @@ pub fn install_beside_with(
 /// until every EmuWiz feature stops writing to the ordinary folder while such
 /// a copy is chosen.
 pub fn beside_offer(emulator_id: &str, profile: BesideProfile) -> Result<(), String> {
+    beside_offer_at(emulator_id, profile, None)
+}
+
+/// [`beside_offer`] with the folder of the ordinary settings given (tests; the
+/// app passes `None` and the person's own folder is used for SHARED).
+pub fn beside_offer_at(
+    emulator_id: &str,
+    profile: BesideProfile,
+    shared_root: Option<&Path>,
+) -> Result<(), String> {
     let Some(spec) = emulator_download_spec(emulator_id) else {
         return Err("EmuWiz does not know this emulator.".into());
     };
@@ -277,9 +295,10 @@ pub fn beside_offer(emulator_id: &str, profile: BesideProfile) -> Result<(), Str
         });
     }
     match profile {
-        BesideProfile::Shared => Err(
-            "A second version that shares your existing settings and saves needs a verified backup first, and EmuWiz cannot make that yet.".into(),
-        ),
+        BesideProfile::Shared => match shared_root {
+            Some(root) => shared_offer_at(spec.id, root),
+            None => shared_offer_at(spec.id, &shared_profile_root(spec.id)?),
+        },
         BesideProfile::Separate if SEPARATE_MEASURED.contains(&spec.id) && SEPARATE_PROTECTED => {
             Ok(())
         }
@@ -346,6 +365,7 @@ pub(crate) fn install_beside_unchecked(
         earlier_choice: None,
         choice_recorded: false,
         earlier_separate: None,
+        shared_backup_id: None,
         install_id: id.0.clone(),
         emulator_id: plan.emulator_id.clone(),
         version: plan.release_tag.clone(),
@@ -648,6 +668,15 @@ pub fn choose_beside(
 /// What Play will use after this copy is undone, in plain words, for the
 /// sentence shown BEFORE the press.
 pub fn undo_preview(journal: &BesideJournal, data_root: &Path) -> String {
+    let choice = undo_preview_choice(journal, data_root);
+    if journal.profile == BesideProfile::Shared {
+        format!("{choice} {SHARED_UNDO_NOTE}")
+    } else {
+        choice
+    }
+}
+
+fn undo_preview_choice(journal: &BesideJournal, data_root: &Path) -> String {
     let program = beside_program(data_root, journal);
     if !is_chosen(&journal.emulator_id, &program) {
         return "Play keeps using what it uses now.".into();
@@ -823,6 +852,15 @@ pub fn separate_start_environment_in(
 ) -> Result<Vec<(std::ffi::OsString, std::ffi::OsString)>, String> {
     use crate::emulator_install_choice::same_program;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    // A shared copy starts only when the backup of the ordinary settings and
+    // saves it needs is recorded (the same check for Play and "open once").
+    if registered_beside(data_root).iter().any(|j| {
+        j.profile == BesideProfile::Shared
+            && j.shared_backup_id.is_none()
+            && same_program(executable, &beside_program(data_root, j))
+    }) {
+        return Err(SHARED_NO_BACKUP_SENTENCE.into());
+    }
     let Some(journal) = registered_beside(data_root).into_iter().find(|j| {
         j.profile == BesideProfile::Separate
             && same_program(executable, &beside_program(data_root, j))
@@ -983,6 +1021,9 @@ pub fn open_beside_once(
     if !regular {
         return Err("The copy's program is missing, so it was not started.".into());
     }
+    // The one start's own refusals, asked here too so that nothing is spawned
+    // for a shared copy without its backup.
+    separate_start_environment_in(data_root, &program)?;
     crate::launch::process_spawn::spawn_watched_process(
         &crate::launch::process_spawn::PreparedProcessCommand {
             executable: program,

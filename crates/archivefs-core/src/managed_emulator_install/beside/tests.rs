@@ -3,6 +3,7 @@ use crate::emulator_download::{
     EmulatorDownloadCancellation, EmulatorHttpResponse, EmulatorTransferContext,
     ReleaseSelectionPolicy, sha256_hex,
 };
+use crate::save_snapshots::emulator_backup::list_emulator_backups;
 
 fn program() -> Vec<u8> {
     let mut bytes = vec![7u8; crate::emulator_download::MIN_APPIMAGE_BYTES + 16];
@@ -33,6 +34,12 @@ impl EmulatorDownloadTransport for Feed {
             bytes_received: self.0.len() as u64,
         })
     }
+}
+
+fn plan_for(emulator: &str, bytes: &[u8]) -> EmulatorDownloadPlan {
+    let mut plan = plan(bytes);
+    plan.emulator_id = emulator.into();
+    plan
 }
 
 fn plan(bytes: &[u8]) -> EmulatorDownloadPlan {
@@ -500,7 +507,7 @@ fn the_offer_is_one_answer_and_the_installer_obeys_it() {
     // Nothing is offered yet: shared waits for its backup, separate for the
     // checks at each feature. Each says why, in words.
     for (id, kind) in [
-        ("cemu", BesideProfile::Shared),
+        ("mgba", BesideProfile::Shared),
         ("ppsspp", BesideProfile::Separate),
         ("cemu", BesideProfile::Separate),
         ("duckstation", BesideProfile::Separate),
@@ -735,59 +742,76 @@ fn an_unknown_emulator_is_decided_by_the_folder_a_write_lands_in() {
     let bytes = program();
     let own = install_beside_unchecked(
         &root,
-        &plan(&bytes),
+        &plan_for("ppsspp", &bytes),
         &Feed(bytes.clone()),
         &EmulatorDownloadOptions::default(),
         None,
         BesideProfile::Separate,
     )
     .unwrap();
-    let ordinary = Path::new("/home/p/.config/mgba/saves/a.sav");
+    let ordinary = Path::new("/home/p/.config/ppsspp/saves/a.sav");
     let elsewhere = Path::new("/home/p/Documents/a.sav");
     // Not chosen: never refuses.
     assert!(!separate_copy_chosen_among(
-        &["mgba"],
+        &["ppsspp"],
         None,
         ordinary,
         Some(&root)
     ));
     set_in_memory_for_test(
-        "mgba",
+        "ppsspp",
         Some(Choice::Path {
             path: own.executable_path.clone(),
         }),
     );
     // Chosen: the name in any case, a longer label, or (unknown) the folder.
     assert!(separate_copy_chosen_among(
-        &["mgba"],
-        Some("MGBA"),
+        &["ppsspp"],
+        Some("PPSSPP"),
         elsewhere,
         Some(&root)
     ));
     assert!(separate_copy_chosen_among(
-        &["mgba"],
-        Some("MgbaGraphic"),
+        &["ppsspp"],
+        Some("PpssppGraphic"),
         elsewhere,
         Some(&root)
     ));
     assert!(separate_copy_chosen_among(
-        &["mgba"],
+        &["ppsspp"],
         None,
         ordinary,
         Some(&root)
     ));
     assert!(!separate_copy_chosen_among(
-        &["mgba"],
+        &["ppsspp"],
         None,
         elsewhere,
         Some(&root)
     ));
     assert!(!separate_copy_chosen_among(
-        &["mgba"],
+        &["ppsspp"],
         Some("retroarch"),
         ordinary,
         Some(&root)
     ));
+    // Asked through the real list: mGBA is not a measured emulator, so even
+    // with its folder named it is never treated as a separate copy.
+    assert!(!separate_copy_chosen_for(Some("mgba"), ordinary));
+    assert!(!separate_copy_chosen_for(
+        Some("mgba"),
+        Path::new("/home/p/.config/mgba/a.sav")
+    ));
+}
+
+/// The list of emulators offered a separate profile is the list of the ones
+/// measured to keep everything inside the copy's own folder (first start,
+/// second start, nothing outside): PPSSPP and Cemu, in
+/// 2026-12-25 `APOLLO-measure.md` of the side-by-side ledger. Changing it
+/// means a new measurement first.
+#[test]
+fn the_list_of_measured_emulators_is_pinned_to_its_measurement() {
+    assert_eq!(SEPARATE_MEASURED, ["ppsspp", "cemu"]);
 }
 
 fn separate_copy(root: &Path, bytes: &[u8]) -> ManagedInstallManifest {
@@ -869,4 +893,130 @@ fn a_separate_choice_lives_in_its_own_layer_and_undo_puts_back_the_right_one() {
         Some(Choice::Path { path: old_exe })
     );
     assert_eq!(separate_choice("mgba"), Some(own(&t3)));
+}
+
+fn shared_copy(root: &Path, emulator: &str, bytes: &[u8]) -> ManagedInstallManifest {
+    install_beside_unchecked(
+        root,
+        &plan_for(emulator, bytes),
+        &Feed(bytes.to_vec()),
+        &EmulatorDownloadOptions::default(),
+        None,
+        BesideProfile::Shared,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_shared_copy_without_a_recorded_backup_is_refused_by_the_one_start() {
+    let (_d, root) = data_root();
+    let bytes = program();
+    let own = shared_copy(&root, "ppsspp", &bytes);
+    // Play's start: refused with the sentence; the person's own version is
+    // another program and is not asked.
+    assert_eq!(
+        separate_start_environment_in(&root, &own.executable_path).unwrap_err(),
+        SHARED_NO_BACKUP_SENTENCE
+    );
+    assert!(separate_start_environment_in(&root, Path::new("/usr/bin/other")).is_ok());
+    // "Open this version once" has the same entry.
+    let refused = open_beside_once(&root, "ppsspp", &own.install_id.0).err();
+    assert_eq!(refused.as_deref(), Some(SHARED_NO_BACKUP_SENTENCE));
+    // Once the backup is recorded the start no longer refuses.
+    let installs = install_base(&managed_install_root(&root, "ppsspp").unwrap());
+    let path = journal_path(&installs, &own.install_id.0);
+    let mut journal = load(&path).unwrap();
+    journal.shared_backup_id = Some("b1".into());
+    save(&installs, &journal).unwrap();
+    assert!(
+        separate_start_environment_in(&root, &own.executable_path)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_backup_of_a_shared_copy_is_made_once_recorded_and_changes_nothing_of_the_players() {
+    use crate::save_snapshots::EmulatorUseStatus;
+    let (_d, root) = data_root();
+    let bytes = program();
+    let own = shared_copy(&root, "ppsspp", &bytes);
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = fs::canonicalize(tmp.path()).unwrap().join("ppsspp");
+    let system = profile.join("PSP/SYSTEM");
+    fs::create_dir_all(&system).unwrap();
+    fs::write(system.join("ppsspp.ini"), "[General]\nFoo = 1\n").unwrap();
+    let saves = profile.join("PSP/SAVEDATA/G1");
+    fs::create_dir_all(&saves).unwrap();
+    fs::write(saves.join("DATA.BIN"), b"progress").unwrap();
+    let storage = fs::canonicalize(tmp.path()).unwrap().join("backups");
+    fs::create_dir(&storage).unwrap();
+    // The offer says yes for a known layout and says what is and is not taken.
+    assert!(beside_offer_at("ppsspp", BesideProfile::Shared, Some(&profile)).is_ok());
+    assert!(
+        shared_summary_in("ppsspp", &profile)
+            .unwrap()
+            .not_taken
+            .starts_with("Not taken")
+    );
+    // Cancel before it starts: nothing is made or recorded.
+    let cancelled = back_up_shared_copy(
+        &root,
+        "ppsspp",
+        &own.install_id.0,
+        &profile,
+        &storage,
+        EmulatorUseStatus::NotDetected,
+        &|| true,
+    );
+    assert!(cancelled.unwrap_err().starts_with("Cancelled"));
+    assert!(list_emulator_backups(&storage).is_empty());
+    // An open emulator: refused in words, nothing recorded.
+    let open = back_up_shared_copy(
+        &root,
+        "ppsspp",
+        &own.install_id.0,
+        &profile,
+        &storage,
+        EmulatorUseStatus::Running,
+        &|| false,
+    );
+    assert!(open.unwrap_err().contains("open"));
+    assert!(shared_backup_of(&registered_beside(&root)[0]).is_none());
+    // Made once, recorded, and the same id comes back the second time.
+    let first = back_up_shared_copy(
+        &root,
+        "ppsspp",
+        &own.install_id.0,
+        &profile,
+        &storage,
+        EmulatorUseStatus::NotDetected,
+        &|| false,
+    )
+    .unwrap();
+    let second = back_up_shared_copy(
+        &root,
+        "ppsspp",
+        &own.install_id.0,
+        &profile,
+        &storage,
+        EmulatorUseStatus::NotDetected,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(first, second);
+    assert_eq!(list_emulator_backups(&storage).len(), 1);
+    assert_eq!(
+        shared_backup_of(&registered_beside(&root)[0]),
+        Some(first.as_str())
+    );
+    assert_eq!(fs::read(saves.join("DATA.BIN")).unwrap(), b"progress");
+    // Now the copy may start.
+    assert!(
+        separate_start_environment_in(&root, &own.executable_path)
+            .unwrap()
+            .is_empty()
+    );
+    // Undo says it leaves the settings and saves alone.
+    assert!(undo_preview(&registered_beside(&root)[0], &root).contains("left as they are"));
 }
